@@ -1,0 +1,165 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from echo_lib.install import install
+from tests.helpers import git
+from tests.test_slots import FAKE_GH, out
+
+SOURCE = Path(__file__).resolve().parent.parent
+
+# Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_DROP leaves one out of the report.
+FAKE_ADAPTER = """import json, os, subprocess, sys
+from pathlib import Path
+files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
+                       capture_output=True, text=True).stdout.split()
+if sys.argv[1] == "list":
+    items = []
+    for f in files:
+        for line in Path(f).read_text().splitlines():
+            if line.strip():
+                tid, *tags = line.split()
+                items.append({"id": tid, "file": f, "tags": tags})
+    print(json.dumps(items))
+else:
+    ids = Path(sys.argv[2]).read_text().split()
+    with open(os.environ["FAKE_RUN_LOG"], "a") as f:
+        f.write(" ".join(ids) + "\\n")
+    fail = os.environ.get("FAKE_FAIL", "").split(",")
+    report = {i: {"result": "failed" if i in fail else "passed", "seconds": 0.1}
+              for i in ids if i != os.environ.get("FAKE_DROP")}
+    Path(sys.argv[3]).write_text(json.dumps(report))
+"""
+
+
+class TestsBundleTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(self.repo, "config", k, v)
+        self.runs = self.tmp / "runs.log"
+        install(SOURCE, self.repo, ["tests"])
+        adapters = self.repo / "_echo/scripts/test-adapters"
+        adapters.mkdir()
+        (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
+        (self.tmp / "fake_gh.py").write_text(FAKE_GH, encoding="utf-8")
+        self.write("base.fake", "b1 fast\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "echo")
+        git(self.repo, "remote", "add", "origin", str(self.origin))
+        git(self.repo, "push", "-q", "-u", "origin", "main")
+        git(self.repo, "remote", "set-head", "origin", "main")
+
+    def echo(self, *args: str, **env) -> subprocess.CompletedProcess:
+        e = {**os.environ, "ECHO_GH": str(self.tmp / "fake_gh.py"), "FAKE_GH_LOG": str(self.tmp / "gh.log"),
+             "FAKE_RUN_LOG": str(self.runs), **env}
+        return subprocess.run([sys.executable, str(self.repo / "_echo/echo.py"), *args], cwd=self.repo,
+                              capture_output=True, text=True, env=e)
+
+    def run_tests(self, *args: str, **env) -> subprocess.CompletedProcess:
+        return self.echo("run", "tests", *args, **env)
+
+    def write(self, name: str, text: str) -> None:
+        (self.repo / name).write_text(text, encoding="utf-8")
+
+    def commit(self, name: str, text: str = "x\n") -> subprocess.CompletedProcess:
+        self.write(name, text)
+        git(self.repo, "add", name)
+        return subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", name], capture_output=True,
+                              text=True)
+
+    def ran(self) -> list[str]:
+        return self.runs.read_text().splitlines() if self.runs.exists() else []
+
+    def test_runs_once_per_code_exclusive_alone(self):
+        self.commit("more.fake", "t1 fast\nt2 slow exclusive\nt3 fast exclusive cpu-high\n")
+        r = self.run_tests("run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran(), ["b1 t1", "t2", "t3"])
+
+        r = self.run_tests("run")
+        self.assertIn("4 test(s) already passed on this code", r.stdout)
+        self.assertEqual(len(self.ran()), 3)
+
+        self.commit("README.md", "docs only\n")
+        self.assertEqual(self.run_tests("check").returncode, 0)
+        self.run_tests("run")
+        self.assertEqual(len(self.ran()), 3)
+
+        self.commit("code.txt")
+        self.assertIn("fake:t1: stale", self.run_tests("check").stdout)
+        self.run_tests("run", "--tag", "fast", "--not", "exclusive")
+        self.assertEqual(self.ran()[-1], "b1 t1")
+        self.assertIn("fake:t1  [fast]  passed, 2 runs", self.run_tests("list").stdout)
+
+    def test_failed_and_missing_are_not_proven(self):
+        self.commit("more.fake", "t1 fast\nt2 fast\n")
+        r = self.run_tests("run", FAKE_FAIL="t1", FAKE_DROP="t2")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("failed: fake:t1", r.stdout)
+        self.assertIn("missing: fake:t2", r.stdout)
+        r = self.run_tests("check")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("fake:t1: failed", r.stdout)
+        self.assertIn("run `python _echo/echo.py run tests run`", r.stdout)
+        self.run_tests("run")
+        self.assertEqual(self.ran()[-1], "t1 t2")  # b1 passed already
+        self.assertEqual(self.run_tests("check").returncode, 0)
+
+    def test_uncommitted_changes_are_not_recorded(self):
+        self.write("wip.txt", "x\n")
+        r = self.run_tests("run")
+        self.assertIn("not recorded: uncommitted changes (wip.txt)", r.stdout)
+        self.assertIn("fake:b1  [fast]  never, 0 runs", self.run_tests("list").stdout)
+        self.write("notes.md", "x\n")
+        (self.repo / "wip.txt").unlink()
+        self.run_tests("run")
+        self.assertIn("fake:b1  [fast]  passed, 1 run", self.run_tests("list").stdout)
+
+    def test_selection_by_tags(self):
+        self.commit("more.fake", "t1 slow cpu-high\nt2 very-slow gpu-mid perf\n")
+        listed = lambda *a: [l.split()[0] for l in self.run_tests("list", *a).stdout.splitlines()[:-1]]  # noqa: E731
+        self.assertEqual(listed("--tag", "cpu-low"), ["fake:b1", "fake:t2"])
+        self.assertEqual(listed("--tag", "perf"), ["fake:t2"])
+        self.assertEqual(listed("--not", "fast", "--not", "perf"), ["fake:t1"])
+
+    def test_unclassified_tests_block_commit_and_run(self):
+        r = self.commit("bad.fake", "t1 cpu-high cpu-low\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("fake:t1 (bad.fake): needs exactly one speed tag", r.stderr + r.stdout)
+        self.assertIn("several cpu levels: cpu-low, cpu-high", r.stderr + r.stdout)
+        r = self.run_tests("run")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("tag them first", r.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assertEqual(self.commit("bad.fake", "t1 fast cpu-high\n").returncode, 0)
+
+    def test_pr_needs_the_task_tests(self):
+        self.assertEqual(self.echo("run", "pr", "start", "t1").returncode, 0)
+        self.commit("task.fake", "n1 fast\n")
+        r = self.echo("run", "pr", "open", "--title", "F")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("fake:n1: never", r.stderr)
+        self.assertIn("run tests run --task", r.stderr)
+        self.assertNotIn("fake:b1", r.stderr)
+
+        self.assertEqual(self.run_tests("run", "--task").returncode, 0)
+        self.assertEqual(self.ran(), ["n1"])
+        r = self.echo("run", "pr", "open", "--title", "F")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("refs/heads/task/t1", out(self.origin, "ls-remote", "--heads", "."))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -22,7 +22,7 @@ GIT_HOOKS = (
     "reference-transaction", "push-to-checkout", "pre-auto-gc", "fsmonitor-watchman", "post-index-change",
 )
 STDIN_HOOKS = ("pre-push", "post-rewrite", "reference-transaction")
-ECHO_EVENTS = ("pre-pr", "post-pr")  # run by scripts (the `pr` bundle), not by git
+ECHO_EVENTS = ("pre-pr", "post-pr", "slot-created", "slot-reserved", "slot-released")  # run by bundle scripts, not by git
 STUB_MARK = "# echo: trigger stub"
 
 

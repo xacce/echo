@@ -24,6 +24,15 @@ else:
     print("https://example.test/pr/1")
 """
 
+SLOT_LOG = """import json, os, sys
+if os.environ.get("SLOT_FAIL") == os.environ["ECHO_TRIGGER"]:
+    print("failed on purpose"); sys.exit(1)
+keys = {"slot": "ECHO_SLOT", "path": "ECHO_SLOT_PATH", "main": "ECHO_MAIN_PATH", "task": "ECHO_TASK", "branch": "ECHO_BRANCH"}
+entry = {"trigger": os.environ["ECHO_TRIGGER"], **{k: os.environ[v] for k, v in keys.items()}, "cwd": os.getcwd()}
+with open(os.environ["SLOT_LOG"], "a", encoding="utf-8") as f:
+    f.write(json.dumps(entry) + "\\n")
+"""
+
 
 def out(root: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True).stdout.strip()
@@ -141,9 +150,78 @@ class SlotTests(unittest.TestCase):
     def test_main_checkout_commits_pass_and_count_default(self):
         self.assertEqual(self.commit(self.repo, "direct.txt").returncode, 0)
         (self.repo / "CLAUDE.md").write_text("Before any task, read `_echo/index.md` and follow it.\n", encoding="utf-8")
-        self.assertEqual(len(self.slots_cmd("status").stdout.splitlines()), 3)
+        lines = self.slots_cmd("status").stdout.splitlines()
+        self.assertEqual([l[:6] for l in lines if l[:6] in ("slot 1", "slot 2", "slot 3", "slot 4")],
+                         ["slot 1", "slot 2", "slot 3"])
         r = self.pr_cmd("open", "--title", "T")
         self.assertIn("not on a task branch (on main)", r.stderr)
+
+    def bind_slot_script(self) -> None:
+        (self.repo / "_echo/scripts/slot_log.py").write_text(SLOT_LOG, encoding="utf-8")
+        for event in ("slot-created", "slot-reserved", "slot-released"):
+            r = subprocess.run([sys.executable, str(self.repo / "_echo/echo.py"), "trigger", "add", f"echo:{event}",
+                                "scripts/slot_log.py"], cwd=self.repo, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "slot scripts")
+        git(self.repo, "push", "-q", "origin", "main")
+
+    def slot_log(self) -> list[dict]:
+        p = self.tmp / "slot.log"
+        return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
+
+    def test_slot_scripts(self):
+        self.assertIn("slot scripts: none; add one with", self.slots_cmd("status").stdout)
+        self.bind_slot_script()
+        env = {"SLOT_LOG": str(self.tmp / "slot.log")}
+        self.assertIn("echo:slot-created scripts/slot_log.py", self.slots_cmd("status", **env).stdout)
+
+        r = self.pr_cmd("start", "t1", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        slot1 = (self.slots / "1").resolve()
+        created, reserved = self.slot_log()
+        self.assertEqual(created, {"trigger": "echo:slot-created", "slot": "1", "path": str(self.slots / "1"),
+                                   "main": str(self.repo), "task": "", "branch": "", "cwd": str(slot1)})
+        self.assertEqual((reserved["trigger"], reserved["task"], reserved["branch"]),
+                         ("echo:slot-reserved", "t1", "task/t1"))
+        self.assertEqual(self.slots_cmd("release", cwd=slot1, **env).returncode, 0)
+        self.assertEqual(self.slot_log()[-1]["trigger"], "echo:slot-released")
+
+        self.slots_cmd("reserve", "t2", **env)  # slot 1 is prepared already: no second slot-created
+        self.assertEqual([e["trigger"] for e in self.slot_log()[3:]], ["echo:slot-reserved"])
+        self.slots_cmd("release", "--slot", "1", **env)
+
+        r = self.slots_cmd("reserve", "t3", SLOT_FAIL="echo:slot-reserved", **env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("slot 1 not reserved, echo:slot-reserved failed:\nscripts/slot_log.py: failed on purpose",
+                      r.stderr)
+        self.assertIn("slot 1: free", self.slots_cmd("status").stdout)
+        self.assertEqual(out(slot1, "branch", "--list", "task/t3"), "")
+
+        r = self.slots_cmd("reserve", "t4", SLOT_FAIL="echo:slot-released", **env)
+        r = self.slots_cmd("release", cwd=slot1, SLOT_FAIL="echo:slot-released", **env)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("warning: echo:slot-released failed (the slot is free)", r.stderr)
+        self.assertIn("slot 1: free", self.slots_cmd("status").stdout)
+
+    def test_failed_preparation_keeps_the_slot(self):
+        self.bind_slot_script()
+        env = {"SLOT_LOG": str(self.tmp / "slot.log")}
+        r = self.slots_cmd("reserve", "t1", SLOT_FAIL="echo:slot-created", **env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("slot 1 is not prepared, echo:slot-created failed", r.stderr)
+        self.assertIn("slot 2 is not prepared", r.stderr)
+        self.assertTrue((self.slots / "1").is_dir())  # never deleted
+        self.assertIn("slot 1: free, not prepared", self.slots_cmd("status").stdout)
+        self.assertEqual(self.slots_cmd("init", SLOT_FAIL="echo:slot-created", **env).returncode, 1)
+
+        r = self.slots_cmd("prepare", "--slot", "2", **env)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "slot 2: prepared"))
+        r = self.slots_cmd("reserve", "t1", **env)
+        self.assertIn("reserved slot 1 for t1", r.stdout)  # slot 1 prepared on the way
+        self.assertIn("slot 2: free  ", self.slots_cmd("status").stdout)
+        r = self.slots_cmd("prepare", **env)
+        self.assertIn("slot 1: reserved, skipped\nslot 2: prepared", r.stdout)
 
     def test_verify(self):
         def verify(body: str, head: str = "task/t1") -> subprocess.CompletedProcess:

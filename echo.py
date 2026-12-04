@@ -7,7 +7,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from echo_lib import base, bundles, changes, index, migrate, records, triggers  # noqa: E402
+from echo_lib import base, bundles, changes, history, index, migrate, records, triggers, versions  # noqa: E402
+from echo_lib import gitinfo  # noqa: E402
 from echo_lib.errors import EchoError  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
 from echo_lib.validate import validate  # noqa: E402
@@ -35,6 +36,9 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("build")
     sub.add_parser("index", help="rebuild _echo/index.md and link it from CLAUDE.md / AGENTS.md")
     sub.add_parser("migrate", help="list what the project must change for echo; exit 1 if anything")
+    sub.add_parser("version", help="installed echo version and the version the project has migrated to")
+    s = sub.add_parser("migrations", help="print the pending echo migrations; exit 1 if any")
+    s.add_argument("action", nargs="?", choices=["done"], help="mark them applied")
     s = sub.add_parser("prompt"); s.add_argument("--area", action="append", default=[]); s.add_argument("--tag", action="append", default=[])
     s.add_argument("--no-count", action="store_true", help="do not count this call in stats (reviews, checks)")
     s = sub.add_parser("new"); s.add_argument("area"); s.add_argument("--tag", action="append", default=[])
@@ -155,6 +159,25 @@ def _bundle(proj, args) -> int:
     return 0
 
 
+def _migrations(proj, args) -> int:
+    files = versions.pending(proj)
+    if args.action == "done":
+        old, new = versions.migrated(proj), versions.installed(proj)
+        versions.set_migrated(proj, new)
+        history.append_event(proj, "migrated", gitinfo.head_sha_or_none(proj.root), old=old, new=new)
+        print(f"migrated to {new}")
+        return 0
+    if not files:
+        print("no pending migrations")
+        return 0
+    print(f"Apply in order, then run `python _echo/echo.py migrations done` (echo {versions.migrated(proj)} -> "
+          f"{versions.installed(proj)}):")
+    for f in files:
+        text = f.read_text(encoding="utf-8-sig").split("\n", 1)[1].strip()
+        print(f"\n## {f.parent.name}/{f.name}\n{text}")
+    return 1
+
+
 def _run_script(proj, args) -> int:
     path = proj.scripts_dir / f"{args.name}.py"
     if not path.exists():
@@ -179,6 +202,8 @@ def run(args) -> int:
         lines = migrate.report(proj)
         print("\n".join(lines) if lines else "nothing to migrate")
         return 1 if lines else 0
+    if args.cmd == "migrations":
+        return _migrations(proj, args)
     if args.cmd == "trigger":
         return _trigger(proj, args)
     if args.cmd == "bundle":
@@ -189,6 +214,8 @@ def run(args) -> int:
         base.build(proj)
     elif args.cmd == "index":
         index.write(proj)
+    elif args.cmd == "version":
+        print(f"echo {versions.installed(proj) or '?'}, migrated to {versions.migrated(proj) or '?'}")
     elif args.cmd == "prompt":
         sys.stdout.write(base.prompt(proj, args.area, args.tag, count=not args.no_count))
         try:

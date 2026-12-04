@@ -1,6 +1,7 @@
 """Triggers: `_echo/triggers.txt` binds scripts to triggers; `echo.py trigger run` runs them.
 
 Line format: `TRIGGER SCRIPT [ARG ...]`, shell-quoted; SCRIPT is relative to `_echo/`. `#` starts a comment.
+Triggers: `git:<hook>` (run by hook stubs) and `echo:<event>` (run by echo scripts, e.g. `echo:pre-pr`).
 A script gets its binding args, then the trigger's own args (git hook args), and the trigger's stdin.
 Exit code 0 is OK; anything else is an error, and the script's output is the error text.
 """
@@ -21,6 +22,7 @@ GIT_HOOKS = (
     "reference-transaction", "push-to-checkout", "pre-auto-gc", "fsmonitor-watchman", "post-index-change",
 )
 STDIN_HOOKS = ("pre-push", "post-rewrite", "reference-transaction")
+ECHO_EVENTS = ("pre-pr", "post-pr")  # run by scripts (the `pr` bundle), not by git
 STUB_MARK = "# echo: trigger stub"
 
 
@@ -36,8 +38,9 @@ class Binding:
 
 def check_trigger(name: str) -> None:
     kind, _, hook = name.partition(":")
-    if kind != "git" or hook not in GIT_HOOKS:
-        raise EchoError(f"unknown trigger {name!r} (supported: git:<hook>, e.g. git:pre-commit)")
+    if not (kind == "git" and hook in GIT_HOOKS or kind == "echo" and hook in ECHO_EVENTS):
+        raise EchoError(f"unknown trigger {name!r} (supported: git:<hook>, e.g. git:pre-commit; "
+                        f"{', '.join('echo:' + e for e in ECHO_EVENTS)})")
 
 
 def _script_path(project, script: str) -> Path:
@@ -139,7 +142,7 @@ def _is_stub(path: Path) -> bool:
 
 
 def wanted_hooks(project) -> list[str]:
-    return sorted({b.trigger.split(":", 1)[1] for b in load(project)})
+    return sorted({b.trigger.split(":", 1)[1] for b in load(project) if b.trigger.startswith("git:")})
 
 
 def missing_hooks(project) -> list[str]:

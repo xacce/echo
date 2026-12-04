@@ -71,8 +71,8 @@ def set_text(project, area: str, tag: str | None, text: str, ref: str | None = N
     if any(HEADER_RE.match(line) for line in text.split("\n")):
         raise EchoError("text must not contain header lines (# ...)")
     files = [parse_md(p) for p in knowledge_files(project)]
-    old = _old_text(files, area, tag)
     primary_path = _primary_path(project, area)
+    old = _old_text([kf for kf in files if area != ALL or kf.path == primary_path], area, tag)
     primary = next((kf for kf in files if kf.path == primary_path), None)
     if primary is not None and primary.area != area:
         raise EchoError(f"{_rel(project, primary_path)} belongs to area {primary.area!r}, not {area!r}")
@@ -81,7 +81,8 @@ def set_text(project, area: str, tag: str | None, text: str, ref: str | None = N
         files.append(primary)
     changed = []
     for kf in files:
-        if kf.area != area:
+        # area * gathers texts from many files (bundles deliver their own); the project's text is _all.md only
+        if kf.area != area or area == ALL and kf is not primary:
             continue
         if tag is None:
             if kf.common:
@@ -111,10 +112,11 @@ def unset_text(project, area: str, tag: str, ref: str | None = None) -> None:
     _require(project, area, tag)
     sha = head_sha(project.root)
     files = [parse_md(p) for p in knowledge_files(project)]
-    changed = [kf for kf in files if kf.area == area and any(s.tag == tag for s in kf.sections)]
+    changed = [kf for kf in files if kf.area == area and any(s.tag == tag for s in kf.sections)
+               and (area != ALL or kf.path == _primary_path(project, ALL))]
     if not changed:
         raise EchoError(f"area {area!r} has no tag {tag!r}")
-    old = _old_text(files, area, tag)
+    old = _old_text(changed, area, tag)
     for kf in changed:
         kf.sections = [s for s in kf.sections if s.tag != tag]
     append_event(project, "unset", sha, area=area, tag=tag, old=old, ref=ref)

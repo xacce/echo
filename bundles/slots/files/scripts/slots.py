@@ -3,13 +3,12 @@
   init                         create the missing slots (prepared worktrees), detached at the main branch
   status                       list slots and who holds them
   reserve TASK [--branch B]    take a free slot, start branch B (default task/TASK) from the current main
-  pr --title T [--body B]      inside a slot: push, open a PR (gh) with the slots mark, on success free the slot
   release [--slot N] [--force] free a slot without a PR; the branch stays
-  verify-pr NUMBER             the PR was opened by `pr` (its mark matches its branch); for whoever merges
+  after-pr                     bound to `echo:post-pr`: a PR opened from a slot frees it
 
 Slots live next to the repo: <repo>/../<repo-name>.slots/<n>. Their count is a line `echo-slots: N` in the
 root CLAUDE.md or AGENTS.md (default 3). Who holds a slot is kept in <git-common-dir>/echo-slots/<n>.json.
-A push from a slot passes the pre-push check only when `pr` makes it (it sets ECHO_SLOTS_PUSH=1).
+`pr start` (the `pr` bundle) calls `reserve`; `pr open` from a slot frees it through `after-pr`.
 """
 import argparse
 import json
@@ -23,8 +22,6 @@ from pathlib import Path
 DEFAULT_COUNT = 3
 COUNT_RE = re.compile(r"^\s*echo-slots:\s*(\d+)\s*$", re.M)
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
-PUSH_ENV = "ECHO_SLOTS_PUSH"
-MARK_RE = re.compile(r"<!-- echo-slots: task=(\S+) branch=(\S+) -->")
 
 
 class SlotError(Exception):
@@ -179,53 +176,14 @@ def release(repo: Repo, n: int, force: bool, delete_branch: bool = False) -> Non
     print(f"released slot {n}" + ("" if delete_branch else f"; branch {h['branch']} kept"))
 
 
-def _gh() -> list[str]:
-    fake = os.environ.get("ECHO_GH")  # tests: a python script standing in for gh
-    return [sys.executable, fake] if fake else ["gh"]
-
-
-def mark(task: str, branch: str) -> str:
-    return f"<!-- echo-slots: task={task} branch={branch} -->"
-
-
-def pr(repo: Repo, title: str, body: str, draft: bool) -> None:
-    n = repo.current()
-    h = repo.holder(n)
-    path = repo.path(n)
-    if h is None:
-        raise SlotError(f"slot {n} is not reserved")
-    if git("branch", "--show-current", cwd=path) != h["branch"]:
-        raise SlotError(f"slot {n} must be on {h['branch']}")
-    if _dirty(path):
-        raise SlotError("uncommitted changes: commit them first")
-    if git("rev-list", "--count", f"{h['base']}..HEAD", cwd=path) == "0":
-        raise SlotError(f"no commits on {h['branch']} since {h['base']}")
-    push = subprocess.run(["git", "push", "-q", "-u", "origin", h["branch"]], cwd=path, capture_output=True,
-                          text=True, encoding="utf-8", env={**os.environ, PUSH_ENV: "1"})
-    if push.returncode != 0:
-        raise SlotError(f"push failed, slot {n} stays reserved: {(push.stderr or push.stdout).strip()}")
-    body = f"{body.rstrip()}\n\n{mark(h['task'], h['branch'])}".lstrip()
-    cmd = [*_gh(), "pr", "create", "--base", repo.main_branch(), "--head", h["branch"], "--title", title, "--body", body]
-    cmd += ["--draft"] if draft else []
-    r = subprocess.run(cmd, cwd=path, capture_output=True, text=True, encoding="utf-8")
-    if r.returncode != 0:
-        raise SlotError(f"PR not created, slot {n} stays reserved: {(r.stderr or r.stdout).strip()}")
-    print(r.stdout.strip())
-    release(repo, n, force=False, delete_branch=True)
-
-
-def verify_pr(repo: Repo, number: str) -> None:
-    r = subprocess.run([*_gh(), "pr", "view", number, "--json", "body,headRefName"], cwd=repo.cwd,
-                       capture_output=True, text=True, encoding="utf-8")
-    if r.returncode != 0:
-        raise SlotError(f"cannot read PR {number}: {(r.stderr or r.stdout).strip()}")
-    info = json.loads(r.stdout)
-    m = MARK_RE.search(info.get("body") or "")
-    if not m:
-        raise SlotError(f"PR {number} was not opened through slots (no mark): do not merge")
-    if m.group(2) != info.get("headRefName"):
-        raise SlotError(f"PR {number}: mark is for {m.group(2)}, the PR is from {info.get('headRefName')}: do not merge")
-    print(f"PR {number}: opened through slots (task {m.group(1)}, branch {m.group(2)})")
+def after_pr(repo: Repo) -> None:
+    """`echo:post-pr`: a PR opened from a slot frees it and deletes the local branch (it lives on the remote)."""
+    try:
+        n = repo.current()
+    except SlotError:
+        return
+    if repo.holder(n) is not None:
+        release(repo, n, force=False, delete_branch=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -234,10 +192,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("init")
     sub.add_parser("status")
     s = sub.add_parser("reserve"); s.add_argument("task"); s.add_argument("--branch")
-    s = sub.add_parser("pr"); s.add_argument("--title", required=True); s.add_argument("--body", default="")
-    s.add_argument("--draft", action="store_true")
     s = sub.add_parser("release"); s.add_argument("--slot", type=int); s.add_argument("--force", action="store_true")
-    s = sub.add_parser("verify-pr"); s.add_argument("number")
+    sub.add_parser("after-pr")
     args = p.parse_args(argv)
     try:
         repo = Repo(Path.cwd())
@@ -247,10 +203,8 @@ def main(argv: list[str] | None = None) -> int:
             status(repo)
         elif args.cmd == "reserve":
             reserve(repo, args.task, args.branch)
-        elif args.cmd == "pr":
-            pr(repo, args.title, args.body, args.draft)
-        elif args.cmd == "verify-pr":
-            verify_pr(repo, args.number)
+        elif args.cmd == "after-pr":
+            after_pr(repo)
         else:
             release(repo, args.slot or repo.current(), args.force)
     except SlotError as e:

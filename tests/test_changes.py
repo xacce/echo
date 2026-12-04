@@ -31,6 +31,16 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual((ev["event"], ev["old"], ev["new"], ev["ref"]), ("set", "A\nB", "C", "r1"))
         self.assertEqual(len(ev["sha"]), 40)
 
+    def test_set_any_area_keeps_other_files(self):
+        bundle = write_md(self.root, "bundle.md", "*\n\n## tests\n" + "B" * 400 + "\n")
+        set_text(self.proj, "*", "tests", "P" * 400)
+        self.assertIn("B" * 400, bundle.read_text(encoding="utf-8"))  # texts of * from other files stay
+        self.assertEqual(prompt(self.proj, [], ["tests"]), f"# any area\n\n## tag: tests\n{'P' * 400}\n{'B' * 400}\n")
+        self.assertEqual(self.events()[-1]["old"], "")
+        unset_text(self.proj, "*", "tests")
+        self.assertIn("B" * 400, bundle.read_text(encoding="utf-8"))
+        self.assertEqual(validate(self.proj), [])
+
     def test_set_over_limit_changes_nothing(self):
         write_md(self.root, "a.md", "server\n## tests\nA\n")
         before, hist = self.snapshot(), len(self.events())

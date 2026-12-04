@@ -41,6 +41,13 @@ only the user decides. If the user tells you directly to do it, use these comman
 immediately. `bundle upgrade` may report conflicts (the project changed what a bundle delivered): show them
 to the user and rerun with `--keep` or `--take` as they decide.
 
+## Updating echo (when the user asks)
+
+1. `git -C <echo clone> pull`, then `python <echo clone>/echo.py install .` from the repo root.
+2. `python _echo/echo.py migrations`: steps from every echo version since the project's last update. Do them
+   in order (they may need the user's consent, see above), then `python _echo/echo.py migrations done`.
+   Until then the core check fails commits.
+
 ## Rules for knowledge text (`set`)
 
 - English only: no cyrillic characters.

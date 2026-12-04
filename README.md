@@ -8,7 +8,7 @@ and only then do they become knowledge. Every change is journaled and bound to a
 Rules that must hold are **checks**: Python scripts bound to **triggers** (git hooks).
 Ready-made sets of knowledge, checks and tools come as **bundles**.
 
-Requirements: Python 3.10+, git. No dependencies. `gh` for the `slots` bundle's PRs.
+Requirements: Python 3.10+, git. No dependencies. `gh` for the `pr` bundle.
 
 ## Install into a project
 
@@ -24,8 +24,7 @@ This copies into your repo:
 - `_echo/index.md` and one line in `CLAUDE.md` and `AGENTS.md` that links to it (files are created if missing);
 - adds `_echo/base.json` (the built base) to your `.gitignore`.
 
-Update: `git pull` in the clone, run `install` again, then `python _echo/echo.py bundle upgrade`.
-Your data (areas, tags, knowledge, hints, history, checks) is kept.
+Your data (areas, tags, knowledge, hints, history, checks) is kept on every install.
 
 Commit everything under `_echo/`, `.claude/skills/echo*`, `CLAUDE.md`, `AGENTS.md` to your repo.
 Git hooks are local to each clone: after cloning run `python _echo/echo.py trigger install`
@@ -33,6 +32,20 @@ Git hooks are local to each clone: after cloning run `python _echo/echo.py trigg
 
 Then run `python _echo/echo.py migrate`: it lists what the project must change (nested `CLAUDE.md` /
 `AGENTS.md` move into echo knowledge, missing descriptions, ...). Hand the list to your agent.
+
+## Update echo
+
+```
+git -C <echo-clone> pull
+python <echo-clone>/echo.py install .
+python _echo/echo.py migrations          # steps from every version since the last update
+python _echo/echo.py migrations done     # after doing them
+```
+
+Echo has a version (`VERSION`, copied to `_echo/VERSION`). Every release comes with migrations: short steps
+for the agent that updates a project (`migrations/<version>/*.md`). `_echo/migrated` is the version the project
+has migrated to; until `migrations done` the `core` check fails commits and `migrate` lists them.
+`python _echo/echo.py version` shows both.
 
 ## Set up the project
 
@@ -59,7 +72,9 @@ on demand. Do not edit it by hand: the `core` bundle's check fails the commit wh
 ## Triggers and checks
 
 `_echo/triggers.txt` binds scripts to triggers, one per line: `TRIGGER SCRIPT [ARG ...]` (shell-quoted), the
-script path relative to `_echo/`. Triggers are git hooks: `git:pre-commit`, `git:commit-msg`, ...
+script path relative to `_echo/`. Triggers are git hooks (`git:pre-commit`, `git:commit-msg`, ...) and echo
+events run by echo scripts: `echo:pre-pr` (before `pr open` pushes; a failure stops it) and `echo:post-pr`
+(after the PR is opened).
 
 ```
 python _echo/echo.py trigger add git:pre-commit checks/max_file_lines.py 800
@@ -89,7 +104,8 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | Bundle | What |
 |---|---|
 | `core` | tags `code`, `feature`; check: index, links, descriptions, no nested CLAUDE.md / AGENTS.md |
-| `slots` | (+core) tags `pr`, `merge`; tasks that change files work in reserved worktree slots and end with a PR |
+| `pr` | (+core) tags `pr`, `merge`; tasks run on a branch and end with a PR opened by `run pr open` |
+| `slots` | (+pr) tasks work in reserved worktree slots; a PR frees the slot |
 | `file-limits` | check: a staged source file has at most 800 lines |
 | `unity-limits` | (+file-limits) check: a touched Unity assembly (.asmdef) has at most 10000 lines |
 | `dotnet-limits` | (+file-limits) check: a touched .csproj has at most 10000 lines |
@@ -99,24 +115,35 @@ Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `
 `triggers`) and `bundles/<name>/files/{checks,scripts,knowledge}/` copied into `_echo/`. Bundle knowledge is
 area `*` only. `bundle validate` checks the sources.
 
+### PR
+
+Through `python _echo/echo.py run pr`:
+
+| Command | What |
+|---|---|
+| `start TASK [--branch B]` | start `task/TASK` from the current main (with `slots`: reserve a slot) |
+| `open --title T [--body B] [--draft]` | on a task branch: run `echo:pre-pr` checks, push, `gh pr create` with a hidden mark, run `echo:post-pr`; on an open PR only push |
+| `verify NUMBER` | for whoever merges: the PR was opened by `open` (its mark matches its branch) |
+
+A branch is pushed only by `open` (`pr_push_guard.py`, pre-push); the main branch, tags and deletions pass.
+Knowledge: tag `code` says to start with `pr start`, `pr` how to open a PR, `merge` to run `verify` first.
+A project binds its own PR rules to `echo:pre-pr`; their output tells the agent what to fix.
+
 ### Slots
 
 N prepared git worktrees next to the repo (`<repo>/../<repo-name>.slots/<n>`), N from a line
-`echo-slots: N` in the root `CLAUDE.md` / `AGENTS.md` (default 3). Through `python _echo/echo.py run slots`:
+`echo-slots: N` in the root `CLAUDE.md` / `AGENTS.md` (default 3). `pr start` reserves a slot, `pr open` from a
+slot frees it (`echo:post-pr`). Through `python _echo/echo.py run slots`:
 
 | Command | What |
 |---|---|
 | `init` | create the missing slots |
 | `status` | slots and who holds them |
 | `reserve TASK [--branch B]` | take a free slot, start `task/TASK` from the current main; fails when all are taken |
-| `pr --title T [--body B] [--draft]` | inside a slot: push, `gh pr create` with a hidden slots mark, on success free the slot |
 | `release [--slot N] [--force]` | free a slot without a PR; the branch stays |
-| `verify-pr NUMBER` | for whoever merges: the PR was opened by `pr` (its mark matches its branch) |
 
-Checks: a commit inside a slot needs the slot reserved and on its branch (`slot_guard.py`, pre-commit);
-a push from a slot passes only when `pr` makes it (`slot_push_guard.py`, pre-push), so a PR cannot be opened
-from a slot by hand. Knowledge: tag `code` says how to work in a slot, `pr` how to open a PR, `merge` to run
-`verify-pr` before merging.
+Check: a commit inside a slot needs the slot reserved and on its branch (`slot_guard.py`, pre-commit).
+Knowledge: tag `code` says to work only in the slot's folder.
 
 ## Layout of `_echo/`
 
@@ -133,6 +160,7 @@ from a slot by hand. Knowledge: tag `code` says how to work in a slot, `pr` how 
 | `checks/`, `scripts/` | check scripts and tools (`run NAME` runs `scripts/NAME.py`) |
 | `bundles/`, `bundles.json` | bundle sources; what installed bundles delivered |
 | `migrate-ignore.txt` | globs `migrate` skips |
+| `VERSION`, `migrations/`, `migrated` | installed echo version, its migrations, the version the project migrated to |
 
 Knowledge file format:
 
@@ -153,6 +181,8 @@ English only: cyrillic is rejected in knowledge and dictionaries. Hints may be i
 | `validate [files]`, `build` | check knowledge files, rebuild the base |
 | `index` | rebuild `index.md`, add the link to `CLAUDE.md` / `AGENTS.md` |
 | `migrate` | list what the project must change; exit 1 if anything |
+| `version` | installed echo version and the version the project migrated to |
+| `migrations [done]` | print the pending echo migrations (exit 1 if any); `done` marks them applied |
 | `new AREA [--tag T ..]` | create `knowledge/AREA.md` |
 | `set AREA [--tag T] TEXT [--ref ID]` | replace a common/tag text; AREA `*` = any area |
 | `unset AREA --tag T [--ref ID]` | remove a tag text |
@@ -181,8 +211,17 @@ Nothing is deleted for real: removed knowledge and every decision stay in `histo
 
 Agents change knowledge only with your direct consent; this is enforced by the skills' text, not by the tool.
 
-## Tests
+## Developing echo
 
-```
-python -m unittest
-```
+Echo is installed into this repo itself (`_echo/`, bundles `core` and `pr`); agents read `_echo/index.md`
+like in any project. Its own rules:
+
+- `checks/echo_source.py` (pre-commit): `VERSION` and `migrations/` are valid; the copy in `_echo/` matches the
+  source (else `python echo.py install .`); installed bundles are at the source versions.
+- `checks/echo_pr.py` (`echo:pre-pr`): a PR that changes `echo.py`, `echo_lib/`, `bundles/` or `skills/` adds
+  `migrations/unreleased/<name>.md` (first line `bump: patch|minor|major`, then steps); a changed bundle has a
+  new version; released migrations and `VERSION` change only on release.
+- `python _echo/echo.py run release` on main: the biggest bump gives the version, `unreleased/` moves to
+  `migrations/<version>/`, commit, tag `v<version>`, push.
+
+Tests: `python -m unittest`.

@@ -1,0 +1,9 @@
+{
+ "name": "unity-limits",
+ "version": "1",
+ "description": "File limits plus: a Unity assembly has at most 10000 lines of C#.",
+ "includes": ["file-limits"],
+ "triggers": [
+  ["git:pre-commit", "checks/max_assembly_lines_unity.py", "10000"]
+ ]
+}

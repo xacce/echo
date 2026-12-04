@@ -1,0 +1,6 @@
+code Task writes or changes code.
+feature Task implements a concrete feature or ticket.
+merge Task reviews or merges pull requests.
+pr Task opens a pull request.
+migration Task writes an echo migration file.
+release Task merges PRs and releases echo.

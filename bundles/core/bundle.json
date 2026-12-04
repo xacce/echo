@@ -1,0 +1,12 @@
+{
+ "name": "core",
+ "version": "1",
+ "description": "Base tags and the check that echo's index and links are intact.",
+ "tags": {
+  "code": "Task writes or changes code.",
+  "feature": "Task implements a concrete feature or ticket."
+ },
+ "triggers": [
+  ["git:pre-commit", "checks/core_validation.py"]
+ ]
+}

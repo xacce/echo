@@ -1,0 +1,162 @@
+"""Branches and pull requests. Run through `python _echo/echo.py run pr ...`.
+
+  start TASK [--branch B]          start branch B (default task/TASK) from the current main; with the slots
+                                   bundle installed, reserve a slot for it instead
+  open --title T [--body B] [--draft]
+                                   on a task branch: run the `echo:pre-pr` checks, push, open the PR (gh) with
+                                   the PR mark, run `echo:post-pr`; on an existing PR only push
+  verify NUMBER                    the PR was opened by `open` (its mark matches its branch); for whoever merges
+
+Pushes of branches pass the pre-push check only when `open` makes them (it sets ECHO_PR_PUSH=1).
+Scripts on `echo:pre-pr` / `echo:post-pr` get ECHO_PR_BRANCH, ECHO_PR_BASE (and ECHO_PR_URL after).
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+PUSH_ENV = "ECHO_PR_PUSH"
+MARK_RE = re.compile(r"<!-- echo-pr: branch=(\S+) -->")
+TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+class PrError(Exception):
+    pass
+
+
+def git(*args: str, cwd: Path, check: bool = True) -> str:
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8")
+    if check and r.returncode != 0:
+        raise PrError(f"git {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
+    return r.stdout.strip()
+
+
+def main_branch(cwd: Path) -> str:
+    head = git("symbolic-ref", "--short", "refs/remotes/origin/HEAD", cwd=cwd, check=False)
+    if head:
+        return head.split("/", 1)[1]
+    for name in ("main", "master"):
+        if git("rev-parse", "--verify", "--quiet", f"refs/heads/{name}", cwd=cwd, check=False):
+            return name
+    return git("branch", "--show-current", cwd=cwd)
+
+
+def base(cwd: Path, fetch: bool = True) -> str:
+    branch = main_branch(cwd)
+    if "origin" not in git("remote", cwd=cwd).split():
+        return branch
+    if fetch:
+        git("fetch", "-q", "origin", branch, cwd=cwd)
+    return f"origin/{branch}"
+
+
+def gh() -> list[str]:
+    fake = os.environ.get("ECHO_GH")  # tests: a python script standing in for gh
+    return [sys.executable, fake] if fake else ["gh"]
+
+
+def mark(branch: str) -> str:
+    return f"<!-- echo-pr: branch={branch} -->"
+
+
+def run_trigger(top: Path, trigger: str, env: dict) -> list[str]:
+    from echo_lib import triggers
+    from echo_lib.project import Project
+    os.environ.update(env)
+    return triggers.run(Project(top), trigger, [])
+
+
+def start(cwd: Path, task: str, branch: str | None) -> int:
+    if (HERE / "slots.py").exists():
+        return subprocess.run([sys.executable, str(HERE / "slots.py"), "reserve", task,
+                               *(["--branch", branch] if branch else [])], cwd=cwd).returncode
+    if not TASK_RE.match(task):
+        raise PrError(f"bad task name {task!r}: letters, digits, . _ - /")
+    branch = branch or f"task/{task}"
+    if git("status", "--porcelain", "--untracked-files=no", cwd=cwd):
+        raise PrError("uncommitted changes: commit or stash them first")
+    b = base(cwd)
+    git("switch", "-q", "-c", branch, b, cwd=cwd)
+    print(f"branch {branch} from {b}")
+    return 0
+
+
+def open_pr(cwd: Path, title: str, body: str, draft: bool) -> int:
+    top = Path(git("rev-parse", "--show-toplevel", cwd=cwd))
+    branch, main = git("branch", "--show-current", cwd=top), main_branch(top)
+    if not branch or branch == main:
+        raise PrError(f"not on a task branch (on {branch or 'a detached HEAD'}): `pr start <task>` first")
+    if git("status", "--porcelain", "--untracked-files=no", cwd=top):
+        raise PrError("uncommitted changes: commit them first")
+    b = base(top)
+    if git("rev-list", "--count", f"{b}..HEAD", cwd=top) == "0":
+        raise PrError(f"no commits on {branch} since {b}")
+    env = {"ECHO_PR_BRANCH": branch, "ECHO_PR_BASE": b}
+    errors = run_trigger(top, "echo:pre-pr", env)
+    if errors:
+        raise PrError("PR not opened. Do what the checks say, then run `pr open` again:\n\n" + "\n\n".join(errors))
+    push = subprocess.run(["git", "push", "-q", "-u", "origin", branch], cwd=top, capture_output=True, text=True,
+                          encoding="utf-8", env={**os.environ, PUSH_ENV: "1"})
+    if push.returncode != 0:
+        raise PrError(f"push failed: {(push.stderr or push.stdout).strip()}")
+    view = subprocess.run([*gh(), "pr", "view", branch, "--json", "url,state"], cwd=top, capture_output=True,
+                          text=True, encoding="utf-8")
+    if view.returncode == 0 and json.loads(view.stdout).get("state") == "OPEN":
+        print(f"pushed to the open PR {json.loads(view.stdout)['url']}")
+        return 0
+    body = f"{body.rstrip()}\n\n{mark(branch)}".lstrip()
+    cmd = [*gh(), "pr", "create", "--base", main, "--head", branch, "--title", title, "--body", body]
+    r = subprocess.run(cmd + (["--draft"] if draft else []), cwd=top, capture_output=True, text=True, encoding="utf-8")
+    if r.returncode != 0:
+        raise PrError(f"PR not created: {(r.stderr or r.stdout).strip()}")
+    url = r.stdout.strip()
+    print(url)
+    errors = run_trigger(top, "echo:post-pr", {**env, "ECHO_PR_URL": url})
+    if errors:
+        raise PrError("PR opened, but echo:post-pr failed:\n\n" + "\n\n".join(errors))
+    return 0
+
+
+def verify(cwd: Path, number: str) -> int:
+    r = subprocess.run([*gh(), "pr", "view", number, "--json", "body,headRefName"], cwd=cwd,
+                       capture_output=True, text=True, encoding="utf-8")
+    if r.returncode != 0:
+        raise PrError(f"cannot read PR {number}: {(r.stderr or r.stdout).strip()}")
+    info = json.loads(r.stdout)
+    m = MARK_RE.search(info.get("body") or "")
+    if not m:
+        raise PrError(f"PR {number} was not opened by `pr open` (no mark): do not merge")
+    if m.group(1) != info.get("headRefName"):
+        raise PrError(f"PR {number}: mark is for {m.group(1)}, the PR is from {info.get('headRefName')}: do not merge")
+    print(f"PR {number}: opened by `pr open` (branch {m.group(1)})")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="pr")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("start"); s.add_argument("task"); s.add_argument("--branch")
+    s = sub.add_parser("open"); s.add_argument("--title", required=True); s.add_argument("--body", default="")
+    s.add_argument("--draft", action="store_true")
+    s = sub.add_parser("verify"); s.add_argument("number")
+    args = p.parse_args(argv)
+    cwd = Path.cwd()
+    try:
+        if args.cmd == "start":
+            return start(cwd, args.task, args.branch)
+        if args.cmd == "open":
+            return open_pr(cwd, args.title, args.body, args.draft)
+        return verify(cwd, args.number)
+    except PrError as e:
+        print(f"pr: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

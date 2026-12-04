@@ -1,0 +1,9 @@
+{
+ "name": "rust-limits",
+ "version": "1",
+ "description": "File limits plus: a Rust crate has at most 10000 lines in src/.",
+ "includes": ["file-limits"],
+ "triggers": [
+  ["git:pre-commit", "checks/max_crate_lines_rust.py", "10000"]
+ ]
+}

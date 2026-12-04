@@ -20,16 +20,16 @@ class CliTests(unittest.TestCase):
         return r
 
     def test_cli_flow(self):
-        self.run_echo("area", "add", "server")
-        self.run_echo("tag", "add", "tests")
+        self.run_echo("area", "add", "server", "Some description.")
+        self.run_echo("tag", "add", "tests", "Some description.")
         self.run_echo("set", "server", "--tag", "tests", "Use EditMode.")
         self.assertEqual(self.run_echo("prompt", "--area", "server", "--tag", "tests").stdout,
                          "# area: server\n\n## tag: tests\nUse EditMode.\n")
 
     def test_cli_stats(self):
-        self.run_echo("area", "add", "server")
+        self.run_echo("area", "add", "server", "Some description.")
         for t in ("tests", "dots", "perf"):
-            self.run_echo("tag", "add", t)
+            self.run_echo("tag", "add", t, "Some description.")
         self.run_echo("set", "server", "--tag", "tests", "T")
         self.run_echo("set", "server", "--tag", "dots", "D")
         self.run_echo("prompt", "--area", "server", "--tag", "tests", "--tag", "perf")
@@ -48,14 +48,14 @@ class CliTests(unittest.TestCase):
         self.assertTrue(r.stderr)
 
     def test_cli_validate_reports(self):
-        self.run_echo("area", "add", "server")
+        self.run_echo("area", "add", "server", "Some description.")
         (self.root / "_echo/knowledge/a.md").write_text("server\nпривет\n", encoding="utf-8")
         r = self.run_echo("validate", check=False)
         self.assertEqual(r.returncode, 1)
         self.assertIn("a.md:2", r.stdout)
 
     def test_cli_hint_roundtrip(self):
-        self.run_echo("area", "add", "server")
+        self.run_echo("area", "add", "server", "Some description.")
         self.run_echo("hint", "add", "--area", "server", "текст хинта")
         self.run_echo("request", "tag", "perf", "need perf notes")
         lines = self.run_echo("hint", "list").stdout.strip().splitlines()
@@ -67,8 +67,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(len(self.run_echo("hint", "list", "--all").stdout.strip().splitlines()), 2)
 
     def test_cli_reports_changes_and_truncation(self):
-        self.run_echo("area", "add", "server")
-        self.run_echo("tag", "add", "tests")
+        self.run_echo("area", "add", "server", "Some description.")
+        self.run_echo("tag", "add", "tests", "Some description.")
         self.assertEqual(self.run_echo("set", "server", "--tag", "tests", "X").stdout, "set server/tests\n")
         self.assertEqual(self.run_echo("set", "server", "C").stdout, "set server\n")
         self.run_echo("hint", "add", "--area", "server", "short")
@@ -80,8 +80,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.run_echo("hint", "resolve", hid, "applied", "ok").stdout, f"{hid} applied\n")
 
     def test_cli_unset_new_remove(self):
-        self.run_echo("area", "add", "server")
-        self.run_echo("tag", "add", "tests")
+        self.run_echo("area", "add", "server", "Some description.")
+        self.run_echo("tag", "add", "tests", "Some description.")
         self.run_echo("new", "server", "--tag", "tests")
         self.run_echo("set", "server", "--tag", "tests", "X", "--ref", "r1")
         self.run_echo("unset", "server", "--tag", "tests")

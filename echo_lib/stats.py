@@ -4,6 +4,7 @@ from collections import Counter
 from .errors import EchoError
 from .gitinfo import head_sha
 from .history import now
+from .project import ALL
 
 
 def log_hit(project, areas: list[str], tags: list[str], served: list, missing: list) -> None:
@@ -34,10 +35,10 @@ def stats(project) -> dict:
 
     def order(key):
         a, t = key
-        return (areas.index(a), -1 if t is None else tags.index(t))
+        return (-1 if a == ALL else areas.index(a), -1 if t is None else tags.index(t))
 
     sections = []
-    for a in areas:
+    for a in [ALL, *areas]:
         v = base.get(a, {"common": "", "tags": {}})
         if v["common"]:
             sections.append((a, None))

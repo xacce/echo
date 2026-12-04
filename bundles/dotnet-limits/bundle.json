@@ -1,0 +1,9 @@
+{
+ "name": "dotnet-limits",
+ "version": "1",
+ "description": "File limits plus: a .csproj has at most 10000 lines of C#.",
+ "includes": ["file-limits"],
+ "triggers": [
+  ["git:pre-commit", "checks/max_assembly_lines_csproj.py", "10000"]
+ ]
+}

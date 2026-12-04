@@ -37,8 +37,8 @@ def _create(project, kind, areas, tags, text, name, sha) -> dict:
 
 
 def add_hint(project, areas: list[str], tags: list[str], text: str, sha: str | None = None) -> dict:
-    if not areas:
-        raise EchoError("hint needs at least one area")
+    if not areas and not tags:
+        raise EchoError("hint needs at least one area or tag")
     known_areas, known_tags = project.areas(), project.tags()
     for a in areas:
         if not known_areas.is_active(a):

@@ -1,0 +1,8 @@
+{
+ "name": "file-limits",
+ "version": "1",
+ "description": "A source file has at most 800 lines (checked on commit).",
+ "triggers": [
+  ["git:pre-commit", "checks/max_file_lines.py", "800"]
+ ]
+}

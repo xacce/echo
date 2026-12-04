@@ -31,6 +31,16 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual((ev["event"], ev["old"], ev["new"], ev["ref"]), ("set", "A\nB", "C", "r1"))
         self.assertEqual(len(ev["sha"]), 40)
 
+    def test_set_any_area_keeps_other_files(self):
+        bundle = write_md(self.root, "bundle.md", "*\n\n## tests\n" + "B" * 400 + "\n")
+        set_text(self.proj, "*", "tests", "P" * 400)
+        self.assertIn("B" * 400, bundle.read_text(encoding="utf-8"))  # texts of * from other files stay
+        self.assertEqual(prompt(self.proj, [], ["tests"]), f"# any area\n\n## tag: tests\n{'P' * 400}\n{'B' * 400}\n")
+        self.assertEqual(self.events()[-1]["old"], "")
+        unset_text(self.proj, "*", "tests")
+        self.assertIn("B" * 400, bundle.read_text(encoding="utf-8"))
+        self.assertEqual(validate(self.proj), [])
+
     def test_set_over_limit_changes_nothing(self):
         write_md(self.root, "a.md", "server\n## tests\nA\n")
         before, hist = self.snapshot(), len(self.events())
@@ -99,15 +109,15 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual(sorted(e["text"] for e in removed), ["A", "B"])
 
     def test_area_and_tag_add(self):
-        area_add(self.proj, "editor", ref="q1")
-        tag_add(self.proj, "perf")
+        area_add(self.proj, "editor", "Editor tools.", ref="q1")
+        tag_add(self.proj, "perf", "Performance work.")
         self.assertTrue(self.proj.areas().is_active("editor"))
         self.assertTrue(self.proj.tags().is_active("perf"))
         self.assertEqual([e["event"] for e in self.events()], ["area_added", "tag_added"])
         with self.assertRaises(EchoError):
-            area_add(self.proj, "редактор")
+            area_add(self.proj, "редактор", "x")
         with self.assertRaises(EchoError):
-            area_add(self.proj, "editor")
+            area_add(self.proj, "editor", "x")
 
     def test_new_file_exists_fails(self):
         p = new_file(self.proj, "server", ["tests"])

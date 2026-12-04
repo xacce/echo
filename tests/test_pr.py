@@ -1,0 +1,101 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from echo_lib.install import install
+from tests.helpers import git
+from tests.test_slots import FAKE_GH, out
+
+SOURCE = Path(__file__).resolve().parent.parent
+
+NEEDS_NOTE = """import os, subprocess, sys
+files = subprocess.run(["git", "diff", "--name-only", os.environ["ECHO_PR_BASE"] + "...HEAD"],
+                       capture_output=True, text=True).stdout.split()
+if "NOTE.md" not in files:
+    print("add NOTE.md"); sys.exit(1)
+"""
+LOG_URL = """import os
+with open(os.environ["POST_LOG"], "w") as f:
+    f.write(os.environ["ECHO_PR_BRANCH"] + " " + os.environ["ECHO_PR_URL"])
+"""
+
+
+class PrTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(self.repo, "config", k, v)
+        self.log = self.tmp / "gh.log"
+        self.post = self.tmp / "post.log"
+        install(SOURCE, self.repo, ["pr"])
+        (self.repo / "_echo/checks/needs_note.py").write_text(NEEDS_NOTE, encoding="utf-8")
+        (self.repo / "_echo/checks/log_url.py").write_text(LOG_URL, encoding="utf-8")
+        self.echo("trigger", "add", "echo:pre-pr", "checks/needs_note.py")
+        self.echo("trigger", "add", "echo:post-pr", "checks/log_url.py")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "echo")
+        git(self.repo, "remote", "add", "origin", str(self.origin))
+        git(self.repo, "push", "-q", "-u", "origin", "main")
+        git(self.repo, "remote", "set-head", "origin", "main")
+        (self.tmp / "fake_gh.py").write_text(FAKE_GH, encoding="utf-8")
+
+    def echo(self, *args: str, **env) -> subprocess.CompletedProcess:
+        e = {**os.environ, "ECHO_GH": str(self.tmp / "fake_gh.py"), "FAKE_GH_LOG": str(self.log),
+             "POST_LOG": str(self.post), **env}
+        r = subprocess.run([sys.executable, str(self.repo / "_echo/echo.py"), *args], cwd=self.repo,
+                           capture_output=True, text=True, env=e)
+        return r
+
+    def commit(self, name: str) -> None:
+        (self.repo / name).write_text("x\n", encoding="utf-8")
+        git(self.repo, "add", name)
+        git(self.repo, "commit", "-q", "-m", name)
+
+    def test_start_checks_open(self):
+        r = self.echo("run", "pr", "start", "t1")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "branch task/t1 from origin/main"), r.stderr)
+        self.commit("feature.txt")
+        r = subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "task/t1"], capture_output=True, text=True)
+        self.assertIn("push of task/t1 only through", r.stdout + r.stderr)
+
+        r = self.echo("run", "pr", "open", "--title", "F")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("PR not opened. Do what the checks say", r.stderr)
+        self.assertIn("checks/needs_note.py: add NOTE.md", r.stderr)
+        self.assertNotIn("task/t1", out(self.origin, "ls-remote", "--heads", "."))
+        self.assertFalse(self.log.exists())
+
+        self.commit("NOTE.md")
+        r = self.echo("run", "pr", "open", "--title", "F", "--body", "B")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("refs/heads/task/t1", out(self.origin, "ls-remote", "--heads", "."))
+        calls = [json.loads(l) for l in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls[-1][:2], ["pr", "create"])
+        self.assertEqual(self.post.read_text(), "task/t1 https://example.test/pr/1")
+
+        self.commit("more.txt")
+        r = self.echo("run", "pr", "open", "--title", "F",
+                      FAKE_GH_VIEW=json.dumps({"url": "https://example.test/pr/1", "state": "OPEN"}))
+        self.assertEqual(r.stdout.strip(), "pushed to the open PR https://example.test/pr/1", r.stderr)
+        self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), len(calls) + 1)  # only a view
+
+    def test_open_refuses_on_main_and_without_commits(self):
+        self.assertIn("not on a task branch (on main)", self.echo("run", "pr", "open", "--title", "F").stderr)
+        self.echo("run", "pr", "start", "t1")
+        self.assertIn("no commits on task/t1 since origin/main", self.echo("run", "pr", "open", "--title", "F").stderr)
+        self.assertIn("bad task name", self.echo("run", "pr", "start", "a b").stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -26,7 +26,9 @@ their answer on that specific record.
      reject it if no rule follows. Never copy a change report into knowledge.
    - hint that is partly wrong → propose only what the code confirms; reject if nothing is left.
    - hint that the code contradicts, or `prompt` already says → reject.
-   - area/tag request → `python _echo/echo.py area|tag add <name> --ref <id>`, or reject.
+   - area/tag request → `python _echo/echo.py area|tag add <name> "<description>" --ref <id>`, or reject.
+     The description (≤ 50 chars, English) says when an agent should take this area/tag.
+   - hint about a tag that holds whatever the area → `set '*' --tag <tag> "<text>"` (tag texts only).
 4. Wait for the user: agree, edit, or reject. Never apply without their answer.
 5. Apply, then close the record:
    `python _echo/echo.py hint resolve <id> applied|rejected "<what was done / why>"`.

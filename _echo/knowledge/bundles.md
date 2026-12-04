@@ -1,0 +1,6 @@
+bundles
+
+bundles/<name>/bundle.json and files/{checks,scripts,knowledge}/.
+
+## code
+Any change to a bundle needs its version bumped (the PR check fails otherwise) and a migration saying `python _echo/echo.py bundle upgrade`. Bundle knowledge: area *, one file per topic; two bundles never deliver the same file. Then `python echo.py install .` and `python _echo/echo.py bundle upgrade` here.

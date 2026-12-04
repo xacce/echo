@@ -2,7 +2,7 @@ import json
 
 from .errors import EchoError
 from .knowledge import knowledge_files, merged, parse_md
-from .project import write_text
+from .project import ALL, write_text
 from .validate import validate_files
 
 
@@ -12,7 +12,7 @@ def build(project) -> None:
     if errs:
         raise EchoError("\n".join(errs))
     m = merged(files)
-    areas = {a: m.get(a, {"common": "", "tags": {}}) for a in project.areas().active}
+    areas = {a: m.get(a, {"common": "", "tags": {}}) for a in [ALL, *project.areas().active]}
     write_text(project.base_path, json.dumps({"areas": areas}, ensure_ascii=False, indent=1) + "\n")
 
 
@@ -38,15 +38,21 @@ def load(project) -> dict:
 
 def prompt(project, areas: list[str], tags: list[str], count: bool = True) -> str:
     from .stats import log_hit
+    if not areas and not tags:
+        raise EchoError("give at least one --area or --tag")
     base = load(project)
     known_tags = project.tags()
     for t in tags:
         if not known_tags.is_active(t):
             raise EchoError(f"unknown tag {t!r}")
     for a in areas:
-        if a not in base:
+        if a == ALL or a not in base:
             raise EchoError(f"unknown area {a!r}")
     blocks, served, missing = [], [], []
+    general = [(t, base[ALL]["tags"][t]) for t in tags if base[ALL]["tags"].get(t)]
+    if general:
+        blocks.append("# any area\n" + "".join(f"\n## tag: {t}\n{text}\n" for t, text in general))
+        served += [[ALL, t] for t, _ in general]
     for a in areas:
         out = f"# area: {a}\n"
         if base[a]["common"]:
@@ -57,7 +63,7 @@ def prompt(project, areas: list[str], tags: list[str], count: bool = True) -> st
             if text:
                 out += f"\n## tag: {t}\n{text}\n"
                 served.append([a, t])
-            else:
+            elif not base[ALL]["tags"].get(t):
                 missing.append([a, t])
         blocks.append(out)
     if count:

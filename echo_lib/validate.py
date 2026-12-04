@@ -2,6 +2,7 @@ from pathlib import Path
 
 from .errors import EchoError, has_cyrillic
 from .knowledge import KnowledgeFile, knowledge_files, merged, parse_md
+from .project import ALL
 
 COMMON_LIMIT = 100
 TAG_LIMIT = 500
@@ -17,7 +18,10 @@ def _where(project, path: Path, line: int) -> str:
 
 def check_file(project, kf: KnowledgeFile, areas, tags) -> list[str]:
     errs = []
-    if not areas.is_active(kf.area):
+    if kf.area == ALL:
+        if kf.common:
+            errs.append(f"{_where(project, kf.path, kf.area_line)}: area {ALL!r} has tag texts only")
+    elif not areas.is_active(kf.area):
         errs.append(f"{_where(project, kf.path, kf.area_line)}: unknown area {kf.area!r}")
     seen = set()
     for s in kf.sections:
@@ -35,7 +39,7 @@ def check_file(project, kf: KnowledgeFile, areas, tags) -> list[str]:
 def check_limits(merged_areas: dict, only: set[str] | None = None) -> list[str]:
     errs = []
     for area, v in merged_areas.items():
-        if only is not None and area not in only:
+        if area == ALL or only is not None and area not in only:
             continue
         if len(v["common"]) > COMMON_LIMIT:
             errs.append(f"common description of area {area}: {len(v['common'])} > {COMMON_LIMIT}")
@@ -54,6 +58,9 @@ def validate_files(project, files: list[KnowledgeFile], checked: list[KnowledgeF
     errs = []
     for kf in checked:
         errs += check_file(project, kf, areas, tags)
+        if kf.area == ALL:  # area * gathers texts from many files (bundles, the project): each is limited alone
+            errs += [f"{_where(project, kf.path, s.line)}: tag {s.tag}: {len(s.text)} > {TAG_LIMIT}"
+                     for s in kf.sections if len(s.text) > TAG_LIMIT]
     errs += check_limits(merged(files), {kf.area for kf in checked})
     return errs
 

@@ -1,11 +1,18 @@
-# Triggers and script checks (design draft, not implemented)
+# Triggers and script checks
 
-Status: under discussion. Nothing here is in the code yet.
+Status: implemented (see README); the open questions below are still open.
+See also [overview.md](overview.md): bundles deliver scripts and bindings; for the project they are then its own.
 
 ## Idea
 
-A project writes validation scripts in Python. Each script answers OK or an error, nothing else.
+Validation scripts are written in Python. Each script answers OK or an error, nothing else.
 All scripts run through one entry point, `echo.py`. Scripts are attached to **triggers**.
+
+Scripts are independent of each other and of echo. Each one decides by itself what and how it checks,
+including the scope: only the files in the commit, or the whole repo. A script may ship with echo or be
+written for one project. The consumer decides which script goes on which trigger, and adds their own
+scripts the same way as echo's. Echo only finds the scripts of a trigger, runs them, collects the errors
+and fails the trigger if there is at least one.
 
 ## Triggers
 
@@ -51,8 +58,3 @@ Trigger names carry a prefix to leave room for other kinds later: `git:pre-commi
    - C# outside Unity: the same, by `.csproj`.
    - Rust: a crate, i.e. a folder with `Cargo.toml`; count `.rs` under `src/`.
 
-## Open questions
-
-- What a commit checks: only files in the commit and the assemblies they touch (does not block work
-  in projects that already have long files, but old ones stay), or the whole repo (catches everything,
-  but commits fail until old files are split). Leaning to the first.

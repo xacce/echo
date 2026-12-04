@@ -42,9 +42,9 @@ if stale:
     problems.append(f"the installed copy is stale ({', '.join(stale)}): run `python echo.py install .`")
 
 cat, rec = bundles.catalog(root / "bundles"), bundles.load_record(proj)
-old = [n for n in rec if n in cat and rec[n]["version"] != cat[n].version]
+old = [n for n in rec if n in cat and (rec[n]["version"] != cat[n].version or rec[n]["items"] != bundles.desired(cat[n]))]
 if old:
-    problems.append(f"installed bundles are older than the source ({', '.join(old)}): "
+    problems.append(f"installed bundles differ from the source ({', '.join(old)}): "
                     "run `python _echo/echo.py bundle upgrade`")
 for p in problems:
     print(p)

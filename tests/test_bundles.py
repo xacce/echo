@@ -91,6 +91,11 @@ class InstallTests(unittest.TestCase):
         self.assertEqual([b.line() for b in triggers.load(self.proj)], ["git:pre-commit checks/d.py"])
         self.assertEqual(self.record()["rules"]["version"], "2")
         self.assertEqual(bundles.upgrade(self.proj, self.src), ["everything is up to date"])
+        make_bundle(self.src, "rules", version="2", includes=["base"], tags={"perf": "Speed work."},
+                    files={"checks/c.py": "print('v2')\n", "checks/d.py": "print('fixed')\n"},
+                    triggers=[["git:pre-commit", "checks/d.py"]])
+        self.assertEqual(bundles.upgrade(self.proj, self.src), ["updated rules 2 (same version)"])
+        self.assertEqual((self.root / "_echo/checks/d.py").read_text(encoding="utf-8"), "print('fixed')\n")
 
     def test_upgrade_conflict_keep_and_take(self):
         bundles.install(self.proj, self.src, "rules")

@@ -79,7 +79,7 @@ def start(cwd: Path, task: str, branch: str | None) -> int:
     if not TASK_RE.match(task):
         raise PrError(f"bad task name {task!r}: letters, digits, . _ - /")
     branch = branch or f"task/{task}"
-    if git("status", "--porcelain", cwd=cwd):
+    if git("status", "--porcelain", "--untracked-files=no", cwd=cwd):
         raise PrError("uncommitted changes: commit or stash them first")
     b = base(cwd)
     git("switch", "-q", "-c", branch, b, cwd=cwd)
@@ -92,7 +92,7 @@ def open_pr(cwd: Path, title: str, body: str, draft: bool) -> int:
     branch, main = git("branch", "--show-current", cwd=top), main_branch(top)
     if not branch or branch == main:
         raise PrError(f"not on a task branch (on {branch or 'a detached HEAD'}): `pr start <task>` first")
-    if git("status", "--porcelain", cwd=top):
+    if git("status", "--porcelain", "--untracked-files=no", cwd=top):
         raise PrError("uncommitted changes: commit them first")
     b = base(top)
     if git("rev-list", "--count", f"{b}..HEAD", cwd=top) == "0":

@@ -18,7 +18,7 @@
    "file:knowledge/branches.md": "197862a650c2d84a",
    "file:knowledge/merging.md": "35146160e7eeead2",
    "file:knowledge/pull-requests.md": "22a3a4813d6b4998",
-   "file:scripts/pr.py": "0a27fa1f615616e6",
+   "file:scripts/pr.py": "7a288993ea7873dd",
    "tag:merge": "Task reviews or merges pull requests.",
    "tag:pr": "Task opens a pull request.",
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"

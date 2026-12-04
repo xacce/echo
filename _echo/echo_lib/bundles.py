@@ -303,6 +303,9 @@ def upgrade(project, src: Path, names: list[str] | None = None, mode: str | None
             append_event(project, "bundle_upgraded", head_sha(project.root), name=n,
                          old=rec[n]["version"], new=cat[n].version)
             out.append(f"upgraded {n} {rec[n]['version']} -> {cat[n].version}")
+        elif rec[n]["items"] != desired(cat[n]):  # the source changed without a new version (echo development)
+            out += _sync(project, n, cat[n], mode)
+            out.append(f"updated {n} {cat[n].version} (same version)")
     _finish(project)
     return out or ["everything is up to date"]
 

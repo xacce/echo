@@ -113,6 +113,11 @@ First, mandatory migration: CLAUDE.md and AGENTS.md into the echo base.
 - Slots live next to the repo, not inside it, so tools that walk the repo do not see copies. Holders are lock
   files in the git common dir (shared by all worktrees, never committed). A dirty free slot is skipped.
   Default branch `task/<task>`. `pr` keeps the slot reserved if the push or `gh` fails.
+- Project steps for slots are triggers, not a slot config: `echo:slot-created` (once, when the worktree is
+  made), `echo:slot-reserved`, `echo:slot-released`. Scripts run inside the slot with ECHO_SLOT, ECHO_SLOT_PATH,
+  ECHO_MAIN_PATH, ECHO_TASK, ECHO_BRANCH. Slots are never deleted: a failed slot-created leaves the slot
+  unprepared (a `<n>.ready` marker is missing), it is skipped by `reserve` and prepared again on the next
+  `reserve` / `init` / `prepare`. A failed slot-reserved frees the slot; a failed slot-released only warns.
 - Git hook stubs call `_echo/echo.py` of the checkout being committed; a checkout without `_echo/` passes.
 
 ## Open questions

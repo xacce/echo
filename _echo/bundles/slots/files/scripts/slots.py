@@ -1,7 +1,8 @@
 """Slots: N prepared git worktrees that tasks reserve. Run through `python _echo/echo.py run slots ...`.
 
   init                         create the missing slots (prepared worktrees), detached at the main branch
-  status                       list slots and who holds them
+  status                       list slots, who holds them and the slot scripts
+  prepare [--slot N]           run the `echo:slot-created` scripts again on free slots (after adding a script)
   reserve TASK [--branch B]    take a free slot, start branch B (default task/TASK) from the current main
   release [--slot N] [--force] free a slot without a PR; the branch stays
   after-pr                     bound to `echo:post-pr`: a PR opened from a slot frees it
@@ -9,6 +10,15 @@
 Slots live next to the repo: <repo>/../<repo-name>.slots/<n>. Their count is a line `echo-slots: N` in the
 root CLAUDE.md or AGENTS.md (default 3). Who holds a slot is kept in <git-common-dir>/echo-slots/<n>.json.
 `pr start` (the `pr` bundle) calls `reserve`; `pr open` from a slot frees it through `after-pr`.
+
+Slot scripts: the project's own steps, bound with `python _echo/echo.py trigger add <trigger> scripts/<x>.py`.
+They run inside the slot and get ECHO_SLOT, ECHO_SLOT_PATH, ECHO_MAIN_PATH (and ECHO_TASK, ECHO_BRANCH on
+reserve / release).
+  echo:slot-created   once per slot, when its worktree is made (copy local configs, install dependencies, warm
+                      caches). A failure leaves the slot unprepared: it is not given to tasks, and the next
+                      `reserve`, `init` or `prepare` runs the scripts again. Slots are never deleted.
+  echo:slot-reserved  on every reserve, after the task branch is made. A failure frees the slot again.
+  echo:slot-released  on every release (by hand or after a PR). A failure is a warning; the slot is freed.
 """
 import argparse
 import json
@@ -19,13 +29,21 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
 DEFAULT_COUNT = 3
 COUNT_RE = re.compile(r"^\s*echo-slots:\s*(\d+)\s*$", re.M)
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+SLOT_EVENTS = ("echo:slot-created", "echo:slot-reserved", "echo:slot-released")
 
 
 class SlotError(Exception):
     pass
+
+
+class Unprepared(SlotError):
+    """The slot cannot be given to a task now; `reserve` tries the next one."""
 
 
 def git(*args: str, cwd: Path, check: bool = True) -> str:
@@ -60,6 +78,9 @@ class Repo:
     def lock(self, n: int) -> Path:
         return self.state / f"{n}.json"
 
+    def ready(self, n: int) -> Path:
+        return self.state / f"{n}.ready"
+
     def holder(self, n: int) -> dict | None:
         p = self.lock(n)
         return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
@@ -89,14 +110,37 @@ class Repo:
         return {Path(l.split(" ", 1)[1]).resolve() for l in lines if l.startswith("worktree ")}
 
     def ensure(self, n: int, base: str) -> Path:
+        """The slot's worktree, made and prepared (its `echo:slot-created` scripts passed) if it is not yet."""
         p = self.path(n)
-        if p.resolve() in self.worktrees():
-            return p
-        if p.exists():
-            raise SlotError(f"{p} exists but is not a worktree of this repo")
-        self.root.mkdir(parents=True, exist_ok=True)
-        git("worktree", "add", "-q", "--detach", str(p), base, cwd=self.main)
+        if p.resolve() not in self.worktrees():
+            if p.exists():
+                raise SlotError(f"{p} exists but is not a worktree of this repo")
+            self.ready(n).unlink(missing_ok=True)
+            self.root.mkdir(parents=True, exist_ok=True)
+            git("worktree", "add", "-q", "--detach", str(p), base, cwd=self.main)
+        if not self.ready(n).exists():
+            self.prepare(n)
         return p
+
+    def prepare(self, n: int) -> None:
+        self.ready(n).unlink(missing_ok=True)
+        errors = self.run_trigger(n, "echo:slot-created")
+        if errors:
+            raise Unprepared(f"slot {n} is not prepared, echo:slot-created failed:\n" + "\n".join(errors))
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.ready(n).write_text("", encoding="utf-8")
+
+    def run_trigger(self, n: int, trigger: str, task: str = "", branch: str = "") -> list[str]:
+        from echo_lib import triggers
+        from echo_lib.project import Project
+        os.environ.update({"ECHO_SLOT": str(n), "ECHO_SLOT_PATH": str(self.path(n)), "ECHO_MAIN_PATH": str(self.main),
+                           "ECHO_TASK": task, "ECHO_BRANCH": branch})
+        return triggers.run(Project(self.path(n)), trigger, [])
+
+    def scripts(self) -> list[str]:
+        from echo_lib import triggers
+        from echo_lib.project import Project
+        return [b.line() for b in triggers.load(Project(self.main)) if b.trigger in SLOT_EVENTS]
 
     def current(self) -> int:
         top = Path(git("rev-parse", "--show-toplevel", cwd=self.cwd)).resolve()
@@ -109,10 +153,46 @@ def _dirty(path: Path) -> bool:
     return bool(git("status", "--porcelain", cwd=path))
 
 
+def print_scripts(repo: Repo) -> None:
+    lines = repo.scripts()
+    if lines:
+        print("slot scripts:\n" + "\n".join(f"  {l}" for l in lines))
+    else:
+        print("slot scripts: none; add one with `python _echo/echo.py trigger add echo:slot-created scripts/<x>.py`"
+              " (also echo:slot-reserved, echo:slot-released; see `run slots --help`)")
+
+
 def init(repo: Repo) -> None:
     base = repo.base()
+    failed = []
     for n in range(1, repo.count() + 1):
-        print(f"slot {n}: {repo.ensure(n, base)}")
+        try:
+            print(f"slot {n}: {repo.ensure(n, base)}")
+        except Unprepared as e:
+            failed.append(str(e))
+    print_scripts(repo)
+    if failed:
+        raise SlotError("\n".join(failed))
+
+
+def prepare(repo: Repo, only: int | None) -> None:
+    failed = []
+    for n in [only] if only else range(1, repo.count() + 1):
+        if repo.holder(n) is not None:
+            if only:
+                raise SlotError(f"slot {n} is reserved; prepare it when it is free")
+            print(f"slot {n}: reserved, skipped")
+            continue
+        if repo.path(n).resolve() not in repo.worktrees():
+            print(f"slot {n}: not created, `init` makes it")
+            continue
+        try:
+            repo.prepare(n)
+            print(f"slot {n}: prepared")
+        except Unprepared as e:
+            failed.append(str(e))
+    if failed:
+        raise SlotError("\n".join(failed))
 
 
 def status(repo: Repo) -> None:
@@ -120,7 +200,10 @@ def status(repo: Repo) -> None:
         h = repo.holder(n)
         where = repo.path(n) if repo.path(n).exists() else "(not created)"
         who = f"reserved: {h['task']} on {h['branch']} since {h['time']}" if h else "free"
+        if repo.path(n).exists() and not repo.ready(n).exists():
+            who += ", not prepared"
         print(f"slot {n}: {who}  {where}")
+    print_scripts(repo)
 
 
 def reserve(repo: Repo, task: str, branch: str | None) -> None:
@@ -138,18 +221,24 @@ def reserve(repo: Repo, task: str, branch: str | None) -> None:
         try:
             path = repo.ensure(n, base)
             if _dirty(path):
-                skipped.append(f"slot {n} has uncommitted changes")
-                raise SlotError("dirty")
+                raise Unprepared(f"slot {n} has uncommitted changes")
             git("switch", "-q", "-c", branch, base, cwd=path)
         except SlotError as e:
             os.close(fd)
             repo.lock(n).unlink()
-            if str(e) == "dirty":
+            if isinstance(e, Unprepared):
+                skipped.append(str(e))
                 continue
             raise
         info = {"task": task, "branch": branch, "base": base, "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         os.write(fd, json.dumps(info).encode("utf-8"))
         os.close(fd)
+        errors = repo.run_trigger(n, "echo:slot-reserved", task, branch)
+        if errors:
+            git("switch", "-q", "--detach", cwd=path)
+            git("branch", "-q", "-D", branch, cwd=path)
+            repo.lock(n).unlink()
+            raise SlotError(f"slot {n} not reserved, echo:slot-reserved failed:\n" + "\n".join(errors))
         print(f"reserved slot {n} for {task}: branch {branch} from {base}")
         print(f"work only in: {path}")
         return
@@ -174,6 +263,9 @@ def release(repo: Repo, n: int, force: bool, delete_branch: bool = False) -> Non
             git("branch", "-q", "-D", h["branch"], cwd=path)
     repo.lock(n).unlink()
     print(f"released slot {n}" + ("" if delete_branch else f"; branch {h['branch']} kept"))
+    errors = repo.run_trigger(n, "echo:slot-released", h["task"], h["branch"]) if path.exists() else []
+    if errors:
+        print("warning: echo:slot-released failed (the slot is free):\n" + "\n".join(errors), file=sys.stderr)
 
 
 def after_pr(repo: Repo) -> None:
@@ -187,10 +279,11 @@ def after_pr(repo: Repo) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="slots")
+    p = argparse.ArgumentParser(prog="slots", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
     sub.add_parser("status")
+    s = sub.add_parser("prepare"); s.add_argument("--slot", type=int)
     s = sub.add_parser("reserve"); s.add_argument("task"); s.add_argument("--branch")
     s = sub.add_parser("release"); s.add_argument("--slot", type=int); s.add_argument("--force", action="store_true")
     sub.add_parser("after-pr")
@@ -201,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
             init(repo)
         elif args.cmd == "status":
             status(repo)
+        elif args.cmd == "prepare":
+            prepare(repo, args.slot)
         elif args.cmd == "reserve":
             reserve(repo, args.task, args.branch)
         elif args.cmd == "after-pr":

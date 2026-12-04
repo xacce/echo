@@ -18,6 +18,16 @@ def head_sha(root: Path) -> str:
     return verify_sha(root, "HEAD")
 
 
+def head_sha_or_none(root: Path) -> str | None:
+    """HEAD for the journal; None in a repository without commits yet."""
+    try:
+        return head_sha(root)
+    except EchoError as e:
+        if str(e) == "commit not found: HEAD":
+            return None
+        raise
+
+
 def verify_sha(root: Path, sha: str) -> str:
     try:
         return _git(root, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")

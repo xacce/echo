@@ -1,26 +1,27 @@
 ---
 name: echo
-description: Use at the start of any implementation task in a repo that has `_echo/` — tag the task with the project's areas and tags and load the matching knowledge with `python _echo/echo.py prompt`. Also use during work to leave a hint or request a new area/tag.
+description: Use at the start of any task in a repo that has `_echo/` — pick the task's tags and areas from `_echo/index.md` and load the matching knowledge with `python _echo/echo.py prompt`. Also use during work to leave a hint or request a new area/tag.
 ---
 
 # echo
 
-Project knowledge is stored per area, split by tag. Load it before you work.
+Project knowledge is stored per tag and area. Load it before you work.
 
 ## Before the task
 
-1. Read `_echo/areas.txt` and `_echo/tags.txt`. Lines starting with `!` are removed; ignore them.
-2. Pick every area the task touches and every tag that applies.
+1. Read `_echo/index.md`: the project's tags and areas, each with a short description of when it is yours.
+   A project may have no areas.
+2. Pick every tag that applies and every area the task touches.
 3. Run:
    ```
-   python _echo/echo.py prompt --area <area> [--area <area> ...] [--tag <tag> ...]
+   python _echo/echo.py prompt [--area <area> ...] [--tag <tag> ...]
    ```
-4. Follow what it prints. Say which areas and tags you used.
+4. Follow what it prints. Say which tags and areas you used.
 
 ## During the task
 
 - You learned something the next agent should know:
-  `python _echo/echo.py hint add --area <area> [--tag <tag>] "<text>"` (any language, any length).
+  `python _echo/echo.py hint add [--area <area>] [--tag <tag>] "<text>"` (any language, any length).
   - A hint is a rule, convention or trap that holds beyond your task: "storage errors are wrapped into
     CalcError, never leak OSError". Write what to do or avoid, and why.
   - Not a hint: a report of what you changed ("load_history now returns []"). The code and commit say that.
@@ -30,17 +31,22 @@ Project knowledge is stored per area, split by tag. Load it before you work.
 - Every hint and request is bound to the current commit (HEAD) plus the list of uncommitted files at that
   moment — that is where the work behind it lives. Use `--sha <sha>` to bind another commit instead.
 - Commit `_echo/hints/`, `_echo/history.jsonl` and `_echo/hits.jsonl` together with your task's changes.
+- A commit fails with `FAIL checks/...`: a project check rejected it. Fix what it says; do not bypass hooks.
 
 ## Never without the user's direct consent
 
-Do not run `set`, `unset`, `new`, `area add|remove`, `tag add|remove`, `hint resolve`, and do not edit
-`_echo/` files by hand. Those change the project's knowledge; only the user decides. If the user tells you
-directly to add or describe areas/tags, do it with these commands — the change is live immediately.
+Do not run `set`, `unset`, `new`, `area|tag add|remove|describe`, `hint resolve`, `bundle install|upgrade|remove`,
+`trigger add|remove`, and do not edit `_echo/` files by hand. Those change the project's knowledge and rules;
+only the user decides. If the user tells you directly to do it, use these commands — the change is live
+immediately. `bundle upgrade` may report conflicts (the project changed what a bundle delivered): show them
+to the user and rerun with `--keep` or `--take` as they decide.
 
 ## Rules for knowledge text (`set`)
 
 - English only: no cyrillic characters.
 - Common area description: at most 100 characters. Text of one tag in one area: at most 500 characters.
+- Area/tag description (`add`, `describe`): at most 50 characters, says when an agent should take it.
+- `set '*' --tag <tag> "<text>"`: a tag text that applies whatever the task's areas are.
 
 ## Usage stats (when the user asks)
 

@@ -1,0 +1,9 @@
+{
+ "name": "slots",
+ "version": "1",
+ "description": "Tasks that change files work in reserved worktree slots and end with a PR.",
+ "includes": ["core"],
+ "triggers": [
+  ["git:pre-commit", "checks/slot_guard.py"]
+ ]
+}

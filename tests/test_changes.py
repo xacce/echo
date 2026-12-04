@@ -99,15 +99,15 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual(sorted(e["text"] for e in removed), ["A", "B"])
 
     def test_area_and_tag_add(self):
-        area_add(self.proj, "editor", ref="q1")
-        tag_add(self.proj, "perf")
+        area_add(self.proj, "editor", "Editor tools.", ref="q1")
+        tag_add(self.proj, "perf", "Performance work.")
         self.assertTrue(self.proj.areas().is_active("editor"))
         self.assertTrue(self.proj.tags().is_active("perf"))
         self.assertEqual([e["event"] for e in self.events()], ["area_added", "tag_added"])
         with self.assertRaises(EchoError):
-            area_add(self.proj, "редактор")
+            area_add(self.proj, "редактор", "x")
         with self.assertRaises(EchoError):
-            area_add(self.proj, "editor")
+            area_add(self.proj, "editor", "x")
 
     def test_new_file_exists_fails(self):
         p = new_file(self.proj, "server", ["tests"])

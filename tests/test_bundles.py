@@ -146,13 +146,14 @@ class ProjectInstallTests(unittest.TestCase):
     def test_install_with_bundles(self):
         repo = make_git_dir(self)
         out = install(SOURCE, repo, ["slots", "unity-limits"])
-        self.assertEqual(out[:4], ["installed core 1", "installed slots 1", "installed file-limits 1", "installed unity-limits 1"])
+        self.assertEqual(out[:4], ["installed core 1", "installed slots 2", "installed file-limits 1", "installed unity-limits 1"])
         for p in ("_echo/bundles/slots/bundle.json", "_echo/scripts/slots.py", "_echo/checks/slot_guard.py",
-                  "_echo/checks/core_validation.py", "_echo/checks/max_assembly_lines_unity.py", "_echo/knowledge/slots.md"):
+                  "_echo/checks/core_validation.py", "_echo/checks/max_assembly_lines_unity.py", "_echo/knowledge/slots.md", "_echo/knowledge/pr.md",
+                  "_echo/knowledge/merge.md", "_echo/checks/slot_push_guard.py"):
             self.assertTrue((repo / p).exists(), p)
         proj = Project(repo)
-        self.assertEqual(proj.tags().active, ["code", "feature"])
-        self.assertEqual(len(triggers.load(proj)), 4)
+        self.assertEqual(proj.tags().active, ["code", "feature", "merge", "pr"])
+        self.assertEqual(len(triggers.load(proj)), 5)
         self.assertEqual(triggers.run(proj, "git:pre-commit", []), [])
 
 

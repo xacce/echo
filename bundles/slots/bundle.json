@@ -1,9 +1,14 @@
 {
  "name": "slots",
- "version": "1",
+ "version": "2",
  "description": "Tasks that change files work in reserved worktree slots and end with a PR.",
  "includes": ["core"],
+ "tags": {
+  "pr": "Task opens a pull request.",
+  "merge": "Task reviews or merges pull requests."
+ },
  "triggers": [
-  ["git:pre-commit", "checks/slot_guard.py"]
+  ["git:pre-commit", "checks/slot_guard.py"],
+  ["git:pre-push", "checks/slot_push_guard.py"]
  ]
 }

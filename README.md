@@ -89,7 +89,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | Bundle | What |
 |---|---|
 | `core` | tags `code`, `feature`; check: index, links, descriptions, no nested CLAUDE.md / AGENTS.md |
-| `slots` | (+core) tasks that change files work in reserved worktree slots and end with a PR |
+| `slots` | (+core) tags `pr`, `merge`; tasks that change files work in reserved worktree slots and end with a PR |
 | `file-limits` | check: a staged source file has at most 800 lines |
 | `unity-limits` | (+file-limits) check: a touched Unity assembly (.asmdef) has at most 10000 lines |
 | `dotnet-limits` | (+file-limits) check: a touched .csproj has at most 10000 lines |
@@ -109,10 +109,14 @@ N prepared git worktrees next to the repo (`<repo>/../<repo-name>.slots/<n>`), N
 | `init` | create the missing slots |
 | `status` | slots and who holds them |
 | `reserve TASK [--branch B]` | take a free slot, start `task/TASK` from the current main; fails when all are taken |
-| `pr [--title T --body B] [--draft]` | inside a slot: push, `gh pr create`, and on success free the slot |
+| `pr --title T [--body B] [--draft]` | inside a slot: push, `gh pr create` with a hidden slots mark, on success free the slot |
 | `release [--slot N] [--force]` | free a slot without a PR; the branch stays |
+| `verify-pr NUMBER` | for whoever merges: the PR was opened by `pr` (its mark matches its branch) |
 
-A commit inside a slot needs the slot reserved and on its branch (check `slot_guard.py`).
+Checks: a commit inside a slot needs the slot reserved and on its branch (`slot_guard.py`, pre-commit);
+a push from a slot passes only when `pr` makes it (`slot_push_guard.py`, pre-push), so a PR cannot be opened
+from a slot by hand. Knowledge: tag `code` says how to work in a slot, `pr` how to open a PR, `merge` to run
+`verify-pr` before merging.
 
 ## Layout of `_echo/`
 

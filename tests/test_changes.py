@@ -1,0 +1,122 @@
+import json
+import unittest
+
+from echo_lib.base import prompt
+from echo_lib.changes import area_add, area_remove, new_file, set_text, tag_add, tag_remove, unset_text
+from echo_lib.errors import EchoError
+from echo_lib.project import Project
+from echo_lib.validate import validate
+from tests.helpers import make_repo, write_md
+
+
+class ChangeTests(unittest.TestCase):
+    def setUp(self):
+        self.root = make_repo(self, areas=["server", "client"], tags=["tests", "dots"])
+        self.proj = Project(self.root)
+
+    def events(self):
+        if not self.proj.history_path.exists():
+            return []
+        return [json.loads(l) for l in self.proj.history_path.read_text(encoding="utf-8").splitlines()]
+
+    def snapshot(self):
+        return {p.name: p.read_text(encoding="utf-8") for p in self.proj.knowledge_dir.rglob("*.md")}
+
+    def test_set_replaces_across_files_and_logs_old(self):
+        write_md(self.root, "a.md", "server\n## tests\nA\n")
+        write_md(self.root, "b.md", "server\n## tests\nB\n")
+        set_text(self.proj, "server", "tests", "C", ref="r1")
+        self.assertEqual(prompt(self.proj, ["server"], ["tests"]), "# area: server\n\n## tag: tests\nC\n")
+        ev = self.events()[-1]
+        self.assertEqual((ev["event"], ev["old"], ev["new"], ev["ref"]), ("set", "A\nB", "C", "r1"))
+        self.assertEqual(len(ev["sha"]), 40)
+
+    def test_set_over_limit_changes_nothing(self):
+        write_md(self.root, "a.md", "server\n## tests\nA\n")
+        before, hist = self.snapshot(), len(self.events())
+        for bad in ["t" * 501, "кириллица"]:
+            with self.assertRaises(EchoError):
+                set_text(self.proj, "server", "tests", bad)
+        with self.assertRaises(EchoError):
+            set_text(self.proj, "server", None, "c" * 101)
+        with self.assertRaises(EchoError):
+            set_text(self.proj, "server", "nope", "x")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(len(self.events()), hist)
+
+    def test_set_primary_file_of_other_area_fails(self):
+        write_md(self.root, "server.md", "client\nCLIENT COMMON\n")
+        before, hist = self.snapshot(), len(self.events())
+        for tag in (None, "tests"):
+            with self.assertRaises(EchoError):
+                set_text(self.proj, "server", tag, "x")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(len(self.events()), hist)
+
+    def test_set_header_like_text_fails(self):
+        write_md(self.root, "a.md", "server\n## tests\nA\n")
+        before, hist = self.snapshot(), len(self.events())
+        for tag, text in [("tests", "a\n## dots\nb"), ("tests", "a\n## zzz\nb"), (None, "x\n# tests\ny")]:
+            with self.assertRaises(EchoError):
+                set_text(self.proj, "server", tag, text)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(len(self.events()), hist)
+
+    def test_set_common(self):
+        set_text(self.proj, "server", None, "Relay.")
+        self.assertTrue(prompt(self.proj, ["server"], []).startswith("# area: server\nRelay."))
+
+    def test_set_rebuilds_base(self):
+        set_text(self.proj, "server", "tests", "X")
+        self.assertIn("X", self.proj.base_path.read_text(encoding="utf-8"))
+
+    def test_unset(self):
+        write_md(self.root, "a.md", "server\n## tests\nA\n## dots\nD\n")
+        unset_text(self.proj, "server", "tests", ref="r2")
+        self.assertEqual(prompt(self.proj, ["server"], ["tests", "dots"]), "# area: server\n\n## tag: dots\nD\n")
+        ev = self.events()[-1]
+        self.assertEqual((ev["event"], ev["old"], ev["ref"]), ("unset", "A", "r2"))
+        with self.assertRaises(EchoError):
+            unset_text(self.proj, "server", "tests")
+
+    def test_area_remove_logs_content_and_deletes_files(self):
+        write_md(self.root, "a.md", "server\nX\n")
+        area_remove(self.proj, "server")
+        self.assertFalse((self.proj.knowledge_dir / "a.md").exists())
+        self.assertIn("server", self.proj.areas().removed)
+        ev = [e for e in self.events() if e["event"] == "area_removed"][0]
+        self.assertEqual(ev["content"], "server\nX\n")
+        with self.assertRaises(EchoError):
+            prompt(self.proj, ["server"], [])
+
+    def test_tag_remove_strips_sections_everywhere(self):
+        write_md(self.root, "a.md", "server\n## tests\nA\n## dots\nD\n")
+        write_md(self.root, "c.md", "client\n## tests\nB\n")
+        tag_remove(self.proj, "tests")
+        self.assertEqual(validate(self.proj), [])
+        self.assertNotIn("tests", (self.proj.knowledge_dir / "a.md").read_text(encoding="utf-8"))
+        removed = [e for e in self.events() if e["event"] == "tag_removed"]
+        self.assertEqual(sorted(e["text"] for e in removed), ["A", "B"])
+
+    def test_area_and_tag_add(self):
+        area_add(self.proj, "editor", ref="q1")
+        tag_add(self.proj, "perf")
+        self.assertTrue(self.proj.areas().is_active("editor"))
+        self.assertTrue(self.proj.tags().is_active("perf"))
+        self.assertEqual([e["event"] for e in self.events()], ["area_added", "tag_added"])
+        with self.assertRaises(EchoError):
+            area_add(self.proj, "редактор")
+        with self.assertRaises(EchoError):
+            area_add(self.proj, "editor")
+
+    def test_new_file_exists_fails(self):
+        p = new_file(self.proj, "server", ["tests"])
+        self.assertEqual(p.read_text(encoding="utf-8"), "server\n\n## tests\n")
+        with self.assertRaises(EchoError):
+            new_file(self.proj, "server", [])
+        with self.assertRaises(EchoError):
+            new_file(self.proj, "client", ["nope"])
+
+
+if __name__ == "__main__":
+    unittest.main()

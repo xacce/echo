@@ -1,0 +1,94 @@
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+from tests.helpers import make_repo
+
+ECHO = Path(__file__).resolve().parent.parent / "echo.py"
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.root = make_repo(self)
+
+    def run_echo(self, *args, check=True):
+        r = subprocess.run([sys.executable, str(ECHO), "--root", str(self.root), *args],
+                           capture_output=True, text=True, encoding="utf-8")
+        if check:
+            self.assertEqual(r.returncode, 0, r.stderr)
+        return r
+
+    def test_cli_flow(self):
+        self.run_echo("area", "add", "server")
+        self.run_echo("tag", "add", "tests")
+        self.run_echo("set", "server", "--tag", "tests", "Use EditMode.")
+        self.assertEqual(self.run_echo("prompt", "--area", "server", "--tag", "tests").stdout,
+                         "# area: server\n\n## tag: tests\nUse EditMode.\n")
+
+    def test_cli_stats(self):
+        self.run_echo("area", "add", "server")
+        for t in ("tests", "dots", "perf"):
+            self.run_echo("tag", "add", t)
+        self.run_echo("set", "server", "--tag", "tests", "T")
+        self.run_echo("set", "server", "--tag", "dots", "D")
+        self.run_echo("prompt", "--area", "server", "--tag", "tests", "--tag", "perf")
+        self.assertEqual(self.run_echo("stats").stdout,
+                         "calls: 1\n"
+                         "sections (hits ascending):\n  0  server/dots  never\n  1  server/tests\n"
+                         "requested, no text:\n  1  server/perf\n")
+        self.assertEqual(self.run_echo("stats", "--low", "0").stdout,
+                         "calls: 1\n"
+                         "sections (hits ascending):\n  0  server/dots  never\n"
+                         "requested, no text:\n  1  server/perf\n")
+
+    def test_cli_error_exit_code(self):
+        r = self.run_echo("prompt", "--area", "nope", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stderr)
+
+    def test_cli_validate_reports(self):
+        self.run_echo("area", "add", "server")
+        (self.root / "_echo/knowledge/a.md").write_text("server\nпривет\n", encoding="utf-8")
+        r = self.run_echo("validate", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("a.md:2", r.stdout)
+
+    def test_cli_hint_roundtrip(self):
+        self.run_echo("area", "add", "server")
+        self.run_echo("hint", "add", "--area", "server", "текст хинта")
+        self.run_echo("request", "tag", "perf", "need perf notes")
+        lines = self.run_echo("hint", "list").stdout.strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("текст хинта", lines[0])
+        hid = lines[0].split()[0]
+        self.run_echo("hint", "resolve", hid, "rejected", "dup")
+        self.assertEqual(len(self.run_echo("hint", "list").stdout.strip().splitlines()), 1)
+        self.assertEqual(len(self.run_echo("hint", "list", "--all").stdout.strip().splitlines()), 2)
+
+    def test_cli_reports_changes_and_truncation(self):
+        self.run_echo("area", "add", "server")
+        self.run_echo("tag", "add", "tests")
+        self.assertEqual(self.run_echo("set", "server", "--tag", "tests", "X").stdout, "set server/tests\n")
+        self.assertEqual(self.run_echo("set", "server", "C").stdout, "set server\n")
+        self.run_echo("hint", "add", "--area", "server", "short")
+        self.run_echo("hint", "add", "--area", "server", "long " * 40)
+        short, long_ = self.run_echo("hint", "list").stdout.strip().splitlines()
+        self.assertTrue(short.endswith("short"))
+        self.assertTrue(long_.endswith("... (full text: _echo/hints/" + long_.split()[0] + ".json)"))
+        hid = short.split()[0]
+        self.assertEqual(self.run_echo("hint", "resolve", hid, "applied", "ok").stdout, f"{hid} applied\n")
+
+    def test_cli_unset_new_remove(self):
+        self.run_echo("area", "add", "server")
+        self.run_echo("tag", "add", "tests")
+        self.run_echo("new", "server", "--tag", "tests")
+        self.run_echo("set", "server", "--tag", "tests", "X", "--ref", "r1")
+        self.run_echo("unset", "server", "--tag", "tests")
+        self.run_echo("tag", "remove", "tests")
+        self.run_echo("area", "remove", "server")
+        self.run_echo("build")
+
+
+if __name__ == "__main__":
+    unittest.main()

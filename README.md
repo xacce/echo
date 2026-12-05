@@ -110,6 +110,8 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `unity-limits` | (+file-limits) check: a touched Unity assembly (.asmdef) has at most 10000 lines |
 | `dotnet-limits` | (+file-limits) check: a touched .csproj has at most 10000 lines |
 | `rust-limits` | (+file-limits) check: a touched crate has at most 10000 lines in `src/` |
+| `tests` | (+pr) tag `tests`; tests carry speed/load tags, passed runs are not repeated, a PR needs its task's tests passed |
+| `tests-dotnet` | (+tests) .NET tests (NUnit, xUnit, MSTest) from C# sources, run with `dotnet test` |
 
 Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `includes`, `tags`, `areas`,
 `triggers`) and `bundles/<name>/files/{checks,scripts,knowledge}/` copied into `_echo/`. Bundle knowledge is
@@ -145,6 +147,36 @@ slot frees it (`echo:post-pr`). Through `python _echo/echo.py run slots`:
 Check: a commit inside a slot needs the slot reserved and on its branch (`slot_guard.py`, pre-commit).
 Knowledge: tag `code` says to work only in the slot's folder.
 
+### Tests
+
+Every test is classified by tags, which are the test framework's own categories (C#: `[Category("fast")]`).
+Speed, exactly one: `fast`, `slow`, `very-slow`. Load, at most one level per resource: `cpu-`, `gpu-`, `disk-`
+`low|mid|high`; none means low. `perf`: the test proves performance. `exclusive`: the test runs alone.
+A commit with an unclassified test fails (pre-commit).
+
+Through `python _echo/echo.py run tests`:
+
+| Command | What |
+|---|---|
+| `list [SELECT]` | tests, tags, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs |
+| `run [SELECT] [--force]` | run the selected tests not yet passed on this code; exclusive ones alone, one by one, last |
+| `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
+| `lint [--staged]` | every test is classified |
+
+SELECT: `--tag T` (has all), `--not T` (has none), `--task` (tests in files the branch changed since main).
+`echo:pre-pr` runs `check --task`: `pr open` refuses while the task's tests have not passed. A project adds its
+own rules the same way, e.g. `trigger add echo:pre-pr scripts/tests.py check --tag fast`.
+
+A test passed on this code when its latest run on a commit that differs from HEAD only in ignored files passed.
+Ignored files: `_echo/tests-ignore.txt`, one glob per line; default `*.md` and `_echo/*`. Runs with other
+uncommitted changes are not recorded. Runs are kept in `<git-common-dir>/echo-tests/runs.jsonl`: local to the
+clone, shared by its worktrees and slots.
+
+Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file and tags,
+`run IDS REPORT` runs them; contract in `run tests --help`). A project can write its own. `tests-dotnet` reads
+the C# sources and runs `dotnet build` + `dotnet test`; the target `.sln`/`.csproj` goes in
+`_echo/tests-dotnet.txt` (default: the one in the repo root).
+
 ## Layout of `_echo/`
 
 | Path | What |
@@ -160,6 +192,7 @@ Knowledge: tag `code` says to work only in the slot's folder.
 | `checks/`, `scripts/` | check scripts and tools (`run NAME` runs `scripts/NAME.py`) |
 | `bundles/`, `bundles.json` | bundle sources; what installed bundles delivered |
 | `migrate-ignore.txt` | globs `migrate` skips |
+| `tests-ignore.txt`, `tests-dotnet.txt` | `tests` bundle: changes that do not need a rerun; the .NET test target |
 | `VERSION`, `migrations/`, `migrated` | installed echo version, its migrations, the version the project migrated to |
 
 Knowledge file format:

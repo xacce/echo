@@ -22,6 +22,9 @@ CODE = "int Parse(string s)\n{\n    if (s == null) return -1;\n    if (s.Length 
 FAKE_AGENT = r"""import json, re, sys
 import os
 text = sys.stdin.read()
+if os.environ.get("FAKE_HANG"):
+    open(os.environ["FAKE_HANG"], "a").write("x")
+    import time; time.sleep(60)
 flaky = os.environ.get("FAKE_FLAKY")
 if flaky and not os.path.exists(flaky):
     open(flaky, "w").close()
@@ -182,6 +185,22 @@ class AgentsTest(unittest.TestCase):
         self.assertIn("command not found", (d / "l.log").read_text(encoding="utf-8"))
 
 
+class TimeoutLimitTest(unittest.TestCase):
+    def test_above_limit_runs_nothing(self):
+        with self.assertRaisesRegex(ValueError, "above the limit of 600s"):
+            agents.batch([{"id": "j", "backend": "claude", "model": "m", "prompt_file": "p.md", "timeout": 601}], 1)
+        self.assertEqual(600, agents.timeout_of({}))
+        self.assertEqual(600, agents.timeout_of({"timeout": None}))
+
+    def test_config_above_limit_fails(self):
+        root = make_git_dir(self, commit=False)
+        (root / "_echo").mkdir()
+        (root / "_echo" / "analysis.json").write_text(json.dumps(
+            {"timeout": 3600, "analyses": [{"profile": "defensive-checks", "paths": ["src"]}]}), encoding="utf-8")
+        with self.assertRaisesRegex(analysis.AnalysisError, "above the limit"):
+            analysis.load_config(root)
+
+
 class GateTest(unittest.TestCase):
     def setUp(self):
         self.root = make_git_dir(self)
@@ -233,6 +252,19 @@ class GateTest(unittest.TestCase):
         self.assertEqual(1, r.returncode, r.stdout + r.stderr)
         self.assertIn("src/a.cs:5: A SILENT-RETURN:", r.stdout)
         self.assertNotIn("not trusted", r.stdout)
+
+    def test_timeout_blocks_and_is_not_run_again(self):
+        self.commit(CODE.replace("return 1;", "return 2;"))
+        cfg = self.root / "_echo" / "analysis.json"
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace('"timeout": 60', '"timeout": 2'), encoding="utf-8")
+        starts = self.root.parent / (self.root.name + ".hang")
+        os.environ["FAKE_HANG"] = str(starts)
+        self.addCleanup(os.environ.pop, "FAKE_HANG")
+        r = self.gate()
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertIn("run not trusted", r.stdout)
+        self.assertIn("timed out", r.stdout)
+        self.assertEqual("x", starts.read_text())
 
     def test_no_config_fails_loud(self):
         (self.root / "_echo" / "analysis.json").unlink()

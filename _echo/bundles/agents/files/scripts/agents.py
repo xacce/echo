@@ -6,6 +6,7 @@
 
 A job is a dict with the call's fields: backend, model, effort, prompt_file, message, cwd, timeout, log.
 `batch` prints a JSON list of {"id", "code", "seconds", "log"}; code 124 = timeout, 127 = CLI not found.
+Timeout: at most MAX_TIMEOUT (600 s), which is also the default; a bigger one is an error, nothing runs.
 With --check-clean DIR it fails (exit 1) when the agents changed the git working tree of DIR.
 The agent's own output files are the caller's business; this script only runs the CLI and keeps its log.
 
@@ -30,6 +31,7 @@ from pathlib import Path
 
 BACKENDS = ("claude", "codex", "opencode")
 TIMEOUT_CODE, MISSING_CODE = 124, 127
+MAX_TIMEOUT = 600
 IGNORED_CHANGES = ("_echo/hits.jsonl",)  # echo's own usage stats, written by any agent that loads knowledge
 
 
@@ -60,6 +62,14 @@ def command(job: dict) -> tuple[list[str], str | None]:
     raise ValueError(f"unknown backend {backend!r}, expected one of {', '.join(BACKENDS)}")
 
 
+def timeout_of(job: dict) -> float:
+    """The job's timeout in seconds: MAX_TIMEOUT when unset, ValueError when above it."""
+    t = job.get("timeout") or MAX_TIMEOUT
+    if t > MAX_TIMEOUT:
+        raise ValueError(f"timeout {t}s of job {job.get('id', '')!r} is above the limit of {MAX_TIMEOUT}s")
+    return t
+
+
 def _kill_tree(p: subprocess.Popen) -> None:
     if os.name == "nt":
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
@@ -72,6 +82,7 @@ def _kill_tree(p: subprocess.Popen) -> None:
 
 def call(job: dict) -> dict:
     """Run one job to the end or its timeout. Returns {"id", "code", "seconds", "log"}."""
+    timeout = timeout_of(job)
     argv, stdin = command(job)
     exe = shutil.which(argv[0])
     log = Path(job["log"]) if job.get("log") else Path(os.devnull)
@@ -88,12 +99,12 @@ def call(job: dict) -> dict:
                              stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                              text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt")
         try:
-            p.communicate(stdin, timeout=job.get("timeout"))
+            p.communicate(stdin, timeout=timeout)
             code = p.returncode
         except subprocess.TimeoutExpired:
             _kill_tree(p)
             p.wait()
-            out.write(f"\n[agents] killed after {job.get('timeout')}s\n")
+            out.write(f"\n[agents] killed after {timeout}s\n")
             code = TIMEOUT_CODE
     return {**res, "code": code, "seconds": round(time.monotonic() - start, 1)}
 
@@ -107,6 +118,8 @@ def worktree_changes(repo: str) -> set[str]:
 
 def batch(jobs: list[dict], parallel: int, check_clean: str | None = None) -> tuple[list[dict], list[str]]:
     """Run jobs in parallel. Returns the results and the working-tree changes the agents left in check_clean."""
+    for j in jobs:
+        timeout_of(j)
     before = worktree_changes(check_clean) if check_clean else set()
     with ThreadPoolExecutor(max_workers=max(1, parallel)) as pool:
         results = list(pool.map(call, jobs))
@@ -136,11 +149,15 @@ def main(argv=None) -> int:
     b.add_argument("--parallel", type=int, default=4)
     b.add_argument("--check-clean", metavar="DIR")
     a = ap.parse_args(argv)
-    if a.cmd == "call":
-        r = call(_job_from_args(a))
-        print(json.dumps(r))
-        return r["code"]
-    results, left = batch(json.loads(Path(a.jobs).read_text(encoding="utf-8")), a.parallel, a.check_clean)
+    try:
+        if a.cmd == "call":
+            r = call(_job_from_args(a))
+            print(json.dumps(r))
+            return r["code"]
+        results, left = batch(json.loads(Path(a.jobs).read_text(encoding="utf-8")), a.parallel, a.check_clean)
+    except ValueError as e:
+        print(f"agents: {e}", file=sys.stderr)
+        return 2
     print(json.dumps(results, indent=1))
     if left:
         print("agents changed the working tree:\n" + "\n".join(left), file=sys.stderr)

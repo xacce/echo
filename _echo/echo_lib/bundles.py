@@ -1,7 +1,7 @@
 """Bundles: knowledge, scripts and trigger bindings that echo ships and a project installs.
 
 Source: `bundles/<name>/bundle.json` plus `bundles/<name>/files/{checks,scripts,knowledge}/...`, copied as is
-into `_echo/`. After install the content is ordinary project content. `_echo/bundles.json` remembers what each
+into `_echo/`, and `files/skills/<skill>/...`, copied into the repo's `.claude/skills/`. After install the content is ordinary project content. `_echo/bundles.json` remembers what each
 installed bundle delivered (version and items), so it can be upgraded or removed later without touching what
 the project changed: such items are conflicts, and the user decides (`keep` the project's, or `take` the bundle's).
 """
@@ -20,7 +20,7 @@ from .knowledge import knowledge_files, parse_md
 from .project import ALL, write_text
 from .validate import TAG_LIMIT
 
-DEST_DIRS = ("checks", "scripts", "knowledge")
+DEST_DIRS = ("checks", "scripts", "knowledge", "skills")
 KIND_ORDER = ("area", "tag", "file", "trigger")
 MODES = ("keep", "take")
 
@@ -118,6 +118,10 @@ def validate(src: Path) -> list[str]:
                 errs.append(f"{w}: files/{rel}: must be under one of {', '.join(DEST_DIRS)}")
             elif rel.startswith("knowledge/"):
                 errs += _check_knowledge(f"{w}/files/{rel}", p, tags)
+        skills = {rel.split("/")[1] for rel in b.files if rel.startswith("skills/") and rel.count("/") >= 2}
+        for skill in sorted(skills):
+            if f"skills/{skill}/SKILL.md" not in b.files:
+                errs.append(f"{w}: files/skills/{skill}: no SKILL.md")
         for bd in b.bindings:
             try:
                 triggers.check_trigger(bd.trigger)
@@ -162,13 +166,18 @@ def _binding(line: str) -> triggers.Binding:
     return triggers.Binding(parts[0], parts[1], tuple(parts[2:]))
 
 
+def _dest(project, rel: str) -> Path:
+    """Where a bundle file lives in the project: skills in `.claude/skills/`, the rest under `_echo/`."""
+    return project.root / ".claude" / rel if rel.startswith("skills/") else project.echo_dir / rel
+
+
 def current(project, key: str) -> str | None:
     kind, _, rest = key.partition(":")
     if kind in ("area", "tag"):
         d = project.areas() if kind == "area" else project.tags()
         return d.description(rest) if d.is_active(rest) else None
     if kind == "file":
-        p = project.echo_dir / rest
+        p = _dest(project, rest)
         return _hash(p.read_bytes()) if p.exists() else None
     return "bound" if _binding(rest) in triggers.load(project) else None
 
@@ -194,9 +203,11 @@ def _apply(project, b: Bundle | None, key: str, want: str | None, notes: list[st
         else:
             getattr(changes, f"{kind}_add")(project, rest, want, ref=ref)
     elif kind == "file":
-        p = project.echo_dir / rest
+        p = _dest(project, rest)
         if want is None:
             p.unlink(missing_ok=True)
+            if rest.startswith("skills/"):
+                _prune(p.parent, project.root / ".claude" / "skills")
         else:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(b.files[rest].read_bytes())
@@ -204,6 +215,13 @@ def _apply(project, b: Bundle | None, key: str, want: str | None, notes: list[st
         triggers.remove(project, _binding(rest))
     else:
         triggers.add(project, _binding(rest))
+
+
+def _prune(d: Path, stop: Path) -> None:
+    """Removes `d` and its parents up to `stop` (excluded) while they are empty."""
+    while d != stop and d.is_dir() and not any(d.iterdir()):
+        d.rmdir()
+        d = d.parent
 
 
 def _sorted_ops(ops: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:

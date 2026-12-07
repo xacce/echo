@@ -11,6 +11,12 @@ from pathlib import Path
 
 EXTENSIONS = (".cs", ".rs", ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".java", ".kt", ".swift", ".c", ".h",
               ".cpp", ".hpp", ".cc", ".m", ".mm", ".lua", ".shader", ".hlsl", ".cginc", ".compute", ".gd", ".rb", ".php")
+GUIDANCE = """\
+A file this long usually holds more than one responsibility. Before you cut it, name the responsibilities it
+holds today and decide which one owns which code. Split along those boundaries, so that every new file's name
+says what it is responsible for. Often the file grew because code that belongs elsewhere was added to it: move
+that code to its owner. Cutting by size (Part1/Part2, *Helpers, *Utils, moving the bottom half out) passes this
+check and keeps the problem. If you cannot name a boundary, stop and tell the user why the file is this big."""
 
 
 def git_files(staged: bool) -> list[str]:
@@ -37,8 +43,8 @@ def main() -> int:
         if path.suffix.lower() in exts and path.is_file():
             n = count_lines(path)
             if n > args.limit:
-                errors.append(f"{f}: {n} lines > {args.limit}; split the file")
-    print("\n".join(errors))
+                errors.append(f"{f}: {n} lines, limit {args.limit}")
+    print("\n".join(errors + ["", GUIDANCE]) if errors else "")
     return 1 if errors else 0
 
 

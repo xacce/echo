@@ -133,6 +133,11 @@ class MergeTest(unittest.TestCase):
         self.assertIn("not in OWN", m["rejected"][0][2])
 
 
+class ProfileTest(unittest.TestCase):
+    def test_every_kind_has_guidance(self):
+        self.assertEqual(set(SCHEMA["guidance"]), set(SCHEMA["kinds"]) | {"_"})
+
+
 class SplitTest(unittest.TestCase):
     def test_module_chunk_and_pack(self):
         root = make_git_dir(self, commit=False)
@@ -236,6 +241,9 @@ class GateTest(unittest.TestCase):
         self.assertIn("src/a.cs:5: A SILENT-RETURN:", r.stdout)
         self.assertNotIn("src/a.cs:3:", r.stdout)
         self.assertIn("full report", r.stdout)
+        self.assertIn("Each line is a symptom", r.stdout)
+        self.assertEqual(r.stdout.count("SILENT-RETURN: The caller cannot tell"), 1)
+        self.assertNotIn("DUPLICATE:", r.stdout)  # guidance only for the kinds found
 
     def test_passes_when_changed_lines_are_clean(self):
         self.commit(CODE.replace("return 1;", "return 2;"))

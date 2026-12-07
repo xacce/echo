@@ -10,6 +10,13 @@ import sys
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
+GUIDANCE = """\
+A crate is an area of responsibility with its own dependencies, not a folder that got full. Find out why it
+grew. Code that belongs to another area: move it to the crate that owns it. A part with its own reason to change
+and a narrower set of dependencies: that part is a new crate; name its responsibility and the direction of its
+dependencies before you create it. Moving modules out by size, or a common/shared/utils crate that everything
+depends on, passes this check and makes the architecture worse. If you cannot justify a new boundary, stop and
+tell the user: the code has outgrown its layout, and that is a design decision."""
 
 def git_files(*cmd: str) -> list[str]:
     r = subprocess.run(["git", *cmd, "-z"], capture_output=True, check=True)
@@ -47,9 +54,9 @@ def main() -> int:
     else:
         staged = git_files("diff", "--cached", "--name-only", "--diff-filter=ACMR")
         wanted = {crate_of(f, crates) for f in staged if f.endswith(".rs")} - {None}
-    errors = [f"crate {crate}: {totals[crate]} lines > {args.limit}; split the crate"
+    errors = [f"crate {crate}: {totals[crate]} lines in src/, limit {args.limit}"
               for crate in sorted(wanted) if totals[crate] > args.limit]
-    print("\n".join(errors))
+    print("\n".join(errors + ["", GUIDANCE]) if errors else "")
     return 1 if errors else 0
 
 

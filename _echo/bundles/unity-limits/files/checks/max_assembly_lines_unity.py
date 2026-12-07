@@ -15,6 +15,13 @@ from collections import defaultdict
 from pathlib import PurePosixPath, Path
 
 FIRSTPASS = ("Plugins", "Standard Assets", "Pro Standard Assets")
+GUIDANCE = """\
+An assembly is an area of responsibility with its own dependencies, not a folder that got full. Find out why it
+grew. Code that belongs to another area: move it to the assembly that owns it. A part with its own reason to
+change and a narrower set of dependencies: that part is a new assembly; name its responsibility and the
+direction of its references before you create its .asmdef. Moving files out by size, or a Common/Shared/Utils
+assembly that everything references, passes this check and makes the architecture worse. If you cannot justify
+a new boundary, stop and tell the user: the code has outgrown its layout, and that is a design decision."""
 
 
 def git_files(*cmd: str) -> list[str]:
@@ -94,9 +101,9 @@ def main() -> int:
     else:
         staged = git_files("diff", "--cached", "--name-only", "--diff-filter=ACMR")
         wanted = {assembly_of(f, folders) for f in staged if f.endswith(".cs")} - {None}
-    errors = [f"assembly {name} ({where}): {totals[(name, where)]} lines > {args.limit}; split the assembly"
+    errors = [f"assembly {name} ({where}): {totals[(name, where)]} lines of C#, limit {args.limit}"
               for name, where in sorted(wanted) if totals[(name, where)] > args.limit]
-    print("\n".join(errors))
+    print("\n".join(errors + ["", GUIDANCE]) if errors else "")
     return 1 if errors else 0
 
 

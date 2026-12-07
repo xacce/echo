@@ -31,3 +31,10 @@
 {"time": "2026-12-07T19:39:31+00:00", "event": "bundle_installed", "sha": "0f2195bdfd76276ecbb8c6426438c4bded793c9a", "name": "mattpocock-skills", "version": "1"}
 {"time": "2026-12-07T19:50:57+00:00", "event": "bundle_upgraded", "sha": "21468e6b64195c411688f8449918ab62a848fa12", "name": "mattpocock-skills", "old": "1", "new": "2"}
 {"time": "2026-12-07T19:51:17+00:00", "event": "set", "sha": "21468e6b64195c411688f8449918ab62a848fa12", "area": "bundles", "tag": null, "old": "bundles/<name>/bundle.json and files/{checks,scripts,knowledge}/.", "new": "bundles/<name>/bundle.json and files/{checks,scripts,knowledge,skills}/.", "ref": null}
+{"time": "2026-12-07T20:07:29+00:00", "event": "tag_added", "sha": "b7e11b249fc613bc080d0830ff861d23cf3d84a8", "name": "design", "description": "Task shapes a plan, design or spec; no code.", "ref": null}
+{"time": "2026-12-07T20:07:30+00:00", "event": "set", "sha": "b7e11b249fc613bc080d0830ff861d23cf3d84a8", "area": "*", "tag": "design", "old": "", "new": "Work the design with the user through the bound skills: grilling for open decisions, domain-modeling for terms. The result goes to docs/design/<topic>.md; skip the issue tracker and the setup-matt-pocock-skills steps.", "ref": null}
+{"time": "2026-12-07T20:07:30+00:00", "event": "skill_bind", "sha": "b7e11b249fc613bc080d0830ff861d23cf3d84a8", "binding": "grilling * design"}
+{"time": "2026-12-07T20:07:30+00:00", "event": "skill_bind", "sha": "b7e11b249fc613bc080d0830ff861d23cf3d84a8", "binding": "domain-modeling * design"}
+{"time": "2026-12-07T20:07:30+00:00", "event": "skill_bind", "sha": "b7e11b249fc613bc080d0830ff861d23cf3d84a8", "binding": "to-spec * design"}
+{"time": "2026-12-07T20:07:30+00:00", "event": "skill_bind", "sha": "b7e11b249fc613bc080d0830ff861d23cf3d84a8", "binding": "tdd * code"}
+{"time": "2026-12-07T20:07:31+00:00", "event": "skill_bind", "sha": "b7e11b249fc613bc080d0830ff861d23cf3d84a8", "binding": "code-review * merge"}

@@ -1,0 +1,5 @@
+grilling * design
+domain-modeling * design
+to-spec * design
+tdd * code
+code-review * merge

@@ -8,3 +8,6 @@ A PR that changes what echo ships (echo.py, echo_lib/, bundles/, skills/) adds o
 
 ## release
 Merge each PR: `gh pr merge <n> --squash --delete-branch`. Conflicts in migrations/unreleased/: keep every file. Then on main: `python _echo/echo.py run release`. It pulls, takes the biggest bump, moves the migrations to migrations/<version>/, writes VERSION, refreshes _echo/, commits, tags v<version>, pushes. Nothing in unreleased/: no release.
+
+## design
+Work the design with the user through the bound skills: grilling for open decisions, domain-modeling for terms. The result goes to docs/design/<topic>.md; skip the issue tracker and the setup-matt-pocock-skills steps.

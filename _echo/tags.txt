@@ -4,3 +4,4 @@ merge Task reviews or merges pull requests.
 pr Task opens a pull request.
 migration Task writes an echo migration file.
 release Task merges PRs and releases echo.
+design Task shapes a plan, design or spec; no code.

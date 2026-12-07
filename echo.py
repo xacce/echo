@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from echo_lib import base, bundles, changes, history, index, migrate, records, triggers, versions  # noqa: E402
+from echo_lib import base, bundles, changes, history, index, migrate, records, skills, triggers, versions  # noqa: E402
 from echo_lib import gitinfo  # noqa: E402
 from echo_lib.errors import EchoError  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
@@ -73,6 +73,14 @@ def _parser() -> argparse.ArgumentParser:
     s = b.add_parser("upgrade"); s.add_argument("names", nargs="*"); _mode_flags(s)
     s = b.add_parser("remove"); s.add_argument("name"); _mode_flags(s)
 
+    k = sub.add_parser("skill", help="skills in the catalog: _echo/skills/NAME/, bound to areas and tags").add_subparsers(
+        dest="skill_cmd", required=True)
+    s = k.add_parser("add", help="copy a skill folder (with SKILL.md) into the catalog"); s.add_argument("path", type=Path)
+    s = k.add_parser("remove"); s.add_argument("name")
+    for name in ("bind", "unbind"):
+        s = k.add_parser(name, help="`prompt` lists the skill for this area and tag (* = any)"); s.add_argument("name")
+        s.add_argument("--area", default="*"); s.add_argument("--tag", default="*")
+    k.add_parser("list")
     s = sub.add_parser("run", help="run _echo/scripts/NAME.py"); s.add_argument("name"); s.add_argument("args", nargs=argparse.REMAINDER)
     return p
 
@@ -178,6 +186,23 @@ def _migrations(proj, args) -> int:
     return 1
 
 
+def _skill(proj, args) -> None:
+    if args.skill_cmd == "add":
+        print(f"added {skills.add(proj, args.path)}")
+    elif args.skill_cmd == "remove":
+        skills.remove(proj, args.name)
+        print(f"removed {args.name}")
+    elif args.skill_cmd in ("bind", "unbind"):
+        bd = skills.Binding(args.name, args.area, args.tag)
+        done = getattr(skills, args.skill_cmd)(proj, bd)
+        print(("" if done else "unchanged: ") + f"{args.skill_cmd} {bd.line()}")
+    else:
+        bound = skills.load(proj)
+        for name in skills.names(proj):
+            where = ", ".join(f"{b.area}/{b.tag}" for b in bound if b.skill == name) or "not bound"
+            print(f"{name}  [{where}]  {skills.description(proj, name)}")
+
+
 def _run_script(proj, args) -> int:
     path = proj.scripts_dir / f"{args.name}.py"
     if not path.exists():
@@ -234,6 +259,8 @@ def run(args) -> int:
         changes.unset_text(proj, args.area, args.tag, ref=args.ref)
     elif args.cmd in ("area", "tag"):
         _dictionary(proj, args)
+    elif args.cmd == "skill":
+        _skill(proj, args)
     elif args.cmd == "hint":
         if args.hint_cmd == "add":
             print(records.add_hint(proj, args.area, args.tag, args.text, sha=args.sha)["id"])

@@ -138,23 +138,28 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.proj.tags().active, ["perf"])
         self.assertEqual(self.record(), {})
 
-    def test_skills_go_to_claude_skills(self):
-        make_bundle(self.src, "sk", files={"skills/s1/SKILL.md": "---\nname: s1\n---\n",
-                                           "skills/s1/ref/more.md": "more\n"})
+    def test_skills_go_to_the_catalog(self):
+        make_bundle(self.src, "sk", includes=["base"], skills=[["s1", "*", "code"]],
+                    files={"skills/s1/SKILL.md": "---\nname: s1\ndescription: Does s1.\n---\n",
+                           "skills/s1/ref/more.md": "more\n"})
         bundles.install(self.proj, self.src, "sk")
-        skill = self.root / ".claude/skills/s1"
+        skill = self.root / "_echo/skills/s1"
         self.assertEqual((skill / "ref/more.md").read_text(encoding="utf-8"), "more\n")
-        self.assertFalse((self.root / "_echo/skills").exists())
-        (skill / "SKILL.md").write_text("changed\n", encoding="utf-8")
+        self.assertIn("_echo/skills/s1/SKILL.md`: Does s1.", prompt(self.proj, [], ["code"]))
+        (skill / "ref/more.md").write_text("changed\n", encoding="utf-8")
         with self.assertRaises(bundles.BundleConflict):
             bundles.remove(self.proj, "sk")
         bundles.remove(self.proj, "sk", mode="take")
         self.assertFalse(skill.exists())
-        self.assertTrue((self.root / ".claude/skills").exists())
+        self.assertEqual((self.root / "_echo/skills.txt").read_text(encoding="utf-8"), "")
 
     def test_skill_needs_skill_md(self):
         make_bundle(self.src, "sk", files={"skills/s1/notes.md": "x\n"})
         self.assertIn("bundles/sk: files/skills/s1: no SKILL.md", bundles.validate(self.src))
+        make_bundle(self.src, "sb", skills=[["nope", "*", "t"]])
+        errs = "\n".join(bundles.validate(self.src))
+        self.assertIn("skill 'nope' is not delivered", errs)
+        self.assertIn("tag 't' is not declared", errs)
 
     def test_install_conflicts_with_existing_project_content(self):
         from echo_lib.changes import tag_add

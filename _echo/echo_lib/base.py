@@ -68,4 +68,8 @@ def prompt(project, areas: list[str], tags: list[str], count: bool = True) -> st
         blocks.append(out)
     if count:
         log_hit(project, areas, tags, served, missing)
+    from .skills import prompt_block
+    skill_block = prompt_block(project, areas, tags)
+    if skill_block:
+        blocks.append(skill_block)
     return "\n".join(blocks)

@@ -79,4 +79,8 @@ def validate(project, paths: list[Path] | None = None) -> list[str]:
             kf = parse_md(p)
             checked.append(kf)
             all_files.append(kf)
-    return validate_files(project, all_files, checked)
+    errs = validate_files(project, all_files, checked)
+    if paths is None:
+        from .skills import validate as validate_skills
+        errs += validate_skills(project)
+    return errs

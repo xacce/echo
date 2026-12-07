@@ -1,5 +1,5 @@
 {
  "name": "mattpocock-skills",
- "version": "1",
- "description": "Matt Pocock's agent skills (grilling, spec, tickets, TDD, code review, ...) into .claude/skills/."
+ "version": "2",
+ "description": "Matt Pocock's agent skills (grilling, spec, tickets, TDD, code review, ...) in the catalog, not bound."
 }

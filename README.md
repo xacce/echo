@@ -69,6 +69,20 @@ live immediately.
 `AGENTS.md` only link to it, so they stay small. `area|tag add|remove|describe` rebuild it; `index` rebuilds it
 on demand. Do not edit it by hand: the `core` bundle's check fails the commit when it differs from the base.
 
+## Skills
+
+A skill is a folder `_echo/skills/<name>/` with `SKILL.md` (frontmatter `name`, `description`) and any files
+it needs; no size limit. `_echo/skills.txt` binds it to an area and a tag (`NAME AREA TAG`, `*` = any). `prompt`
+lists the skills bound to the task's areas and tags, each as its `SKILL.md` path and description; the agent
+reads the ones it needs.
+
+```
+python _echo/echo.py skill add path/to/tdd                  # copy the folder into the catalog
+python _echo/echo.py skill bind tdd --tag code              # any area
+python _echo/echo.py skill bind review --area server --tag merge
+python _echo/echo.py skill list
+```
+
 ## Triggers and checks
 
 `_echo/triggers.txt` binds scripts to triggers, one per line: `TRIGGER SCRIPT [ARG ...]` (shell-quoted), the
@@ -115,12 +129,11 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `agents` | `run agents call|batch`: claude, codex or opencode agents by model and effort, alone or in parallel |
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
-| `mattpocock-skills` | [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) in `.claude/skills/`; start with `/ask-matt` |
+| `mattpocock-skills` | [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
 Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `includes`, `tags`, `areas`,
-`triggers`) and `bundles/<name>/files/{checks,scripts,knowledge}/` copied into `_echo/`;
-`files/skills/<skill>/` goes to the repo's `.claude/skills/<skill>/`. Bundle knowledge is
-area `*` only. `bundle validate` checks the sources.
+`triggers`, `skills`: `[NAME, AREA, TAG]` bindings) and `bundles/<name>/files/{checks,scripts,knowledge,skills}/`
+copied into `_echo/`. Bundle knowledge is area `*` only. `bundle validate` checks the sources.
 
 ### PR
 
@@ -194,6 +207,7 @@ the C# sources and runs `dotnet build` + `dotnet test`; the target `.sln`/`.cspr
 | `history.jsonl` | journal of every change, request and decision |
 | `hits.jsonl` | usage log of `prompt` (for `stats`) |
 | `triggers.txt` | trigger bindings |
+| `skills/`, `skills.txt` | catalog skills; their bindings to areas and tags |
 | `checks/`, `scripts/` | check scripts and tools (`run NAME` runs `scripts/NAME.py`) |
 | `bundles/`, `bundles.json` | bundle sources; what installed bundles delivered |
 | `migrate-ignore.txt` | globs `migrate` skips |
@@ -230,6 +244,7 @@ English only: cyrillic is rejected in knowledge and dictionaries. Hints may be i
 | `request area\|tag NAME REASON [--sha SHA]` | agent: ask for a new area/tag |
 | `hint list [--all]`, `hint resolve ID applied\|rejected COMMENT` | review |
 | `stats [--low N]` | hits per section, lowest first; requested sections with no text |
+| `skill add PATH`, `skill remove NAME`, `skill bind\|unbind NAME [--area A] [--tag T]`, `skill list` | catalog skills |
 | `trigger add\|remove TRIGGER SCRIPT [ARG ..]`, `trigger list\|install`, `trigger run TRIGGER [-- ARG ..]` | triggers |
 | `bundle list\|validate`, `bundle install\|remove NAME`, `bundle upgrade [NAME ..]` (`--keep`/`--take`) | bundles |
 | `run NAME [ARG ..]` | run `_echo/scripts/NAME.py` |

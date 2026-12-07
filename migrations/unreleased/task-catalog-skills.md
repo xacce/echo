@@ -1,0 +1,2 @@
+bump: minor
+Catalog skills: `_echo/skills/<name>/` bound to areas and tags in `_echo/skills.txt`, listed by `prompt`; commands `skill add|remove|bind|unbind|list`. Bundles deliver `files/skills/` into `_echo/skills/`. If `mattpocock-skills` is installed: delete its skill folders from `.claude/skills/` (the names in `_echo/bundles/mattpocock-skills/files/skills/`), then `python _echo/echo.py bundle upgrade mattpocock-skills --take`.

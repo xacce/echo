@@ -1,7 +1,7 @@
 """Bundles: knowledge, scripts and trigger bindings that echo ships and a project installs.
 
 Source: `bundles/<name>/bundle.json` plus `bundles/<name>/files/{checks,scripts,knowledge}/...`, copied as is
-into `_echo/`, and `files/skills/<skill>/...`, copied into the repo's `.claude/skills/`. After install the content is ordinary project content. `_echo/bundles.json` remembers what each
+into `_echo/` (`files/skills/<skill>/` makes catalog skills; `skills` in bundle.json binds them). After install the content is ordinary project content. `_echo/bundles.json` remembers what each
 installed bundle delivered (version and items), so it can be upgraded or removed later without touching what
 the project changed: such items are conflicts, and the user decides (`keep` the project's, or `take` the bundle's).
 """
@@ -11,7 +11,7 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import changes, index, triggers
+from . import changes, index, skills, triggers
 from .base import build
 from .errors import EchoError, check_name, has_cyrillic
 from .gitinfo import head_sha_or_none as head_sha
@@ -21,7 +21,7 @@ from .project import ALL, write_text
 from .validate import TAG_LIMIT
 
 DEST_DIRS = ("checks", "scripts", "knowledge", "skills")
-KIND_ORDER = ("area", "tag", "file", "trigger")
+KIND_ORDER = ("area", "tag", "file", "skill", "trigger")
 MODES = ("keep", "take")
 
 
@@ -38,6 +38,7 @@ class Bundle:
     areas: dict[str, str]
     tags: dict[str, str]
     bindings: list[triggers.Binding]
+    skills: list[skills.Binding]
     files: dict[str, Path]  # path under _echo/ -> source file
 
 
@@ -54,6 +55,7 @@ def _load_one(d: Path) -> Bundle:
         name=meta["name"], version=str(meta["version"]), description=meta.get("description", ""),
         includes=list(meta.get("includes", [])), areas=dict(meta.get("areas", {})), tags=dict(meta.get("tags", {})),
         bindings=[triggers.Binding(t[0], t[1], tuple(t[2:])) for t in meta.get("triggers", [])], files=files,
+        skills=[skills.Binding(*s) for s in meta.get("skills", [])],
     )
 
 
@@ -122,6 +124,15 @@ def validate(src: Path) -> list[str]:
         for skill in sorted(skills):
             if f"skills/{skill}/SKILL.md" not in b.files:
                 errs.append(f"{w}: files/skills/{skill}: no SKILL.md")
+        for sb in b.skills:
+            if f"skills/{sb.skill}/SKILL.md" not in files:
+                errs.append(f"{w}: skill {sb.skill!r} is not delivered by the bundle or its includes")
+            if sb.tag != ALL and sb.tag not in tags:
+                errs.append(f"{w}: skill {sb.skill}: tag {sb.tag!r} is not declared by the bundle or its includes")
+            if sb.area != ALL and sb.area not in {a for n in names for a in cat[n].areas}:
+                errs.append(f"{w}: skill {sb.skill}: area {sb.area!r} is not declared by the bundle or its includes")
+            if sb.area == ALL and sb.tag == ALL:
+                errs.append(f"{w}: skill {sb.skill}: bind it to an area, a tag or both")
         for bd in b.bindings:
             try:
                 triggers.check_trigger(bd.trigger)
@@ -157,6 +168,7 @@ def desired(b: Bundle) -> dict[str, str]:
     items = {f"area:{n}": d for n, d in b.areas.items()}
     items.update({f"tag:{n}": d for n, d in b.tags.items()})
     items.update({f"file:{rel}": _hash(p.read_bytes()) for rel, p in b.files.items()})
+    items.update({f"skill:{sb.line()}": "bound" for sb in b.skills})
     items.update({f"trigger:{bd.line()}": "bound" for bd in b.bindings})
     return items
 
@@ -166,19 +178,16 @@ def _binding(line: str) -> triggers.Binding:
     return triggers.Binding(parts[0], parts[1], tuple(parts[2:]))
 
 
-def _dest(project, rel: str) -> Path:
-    """Where a bundle file lives in the project: skills in `.claude/skills/`, the rest under `_echo/`."""
-    return project.root / ".claude" / rel if rel.startswith("skills/") else project.echo_dir / rel
-
-
 def current(project, key: str) -> str | None:
     kind, _, rest = key.partition(":")
     if kind in ("area", "tag"):
         d = project.areas() if kind == "area" else project.tags()
         return d.description(rest) if d.is_active(rest) else None
     if kind == "file":
-        p = _dest(project, rest)
+        p = project.echo_dir / rest
         return _hash(p.read_bytes()) if p.exists() else None
+    if kind == "skill":
+        return "bound" if skills.parse_line(rest) in skills.load(project) else None
     return "bound" if _binding(rest) in triggers.load(project) else None
 
 
@@ -203,14 +212,16 @@ def _apply(project, b: Bundle | None, key: str, want: str | None, notes: list[st
         else:
             getattr(changes, f"{kind}_add")(project, rest, want, ref=ref)
     elif kind == "file":
-        p = _dest(project, rest)
+        p = project.echo_dir / rest
         if want is None:
             p.unlink(missing_ok=True)
             if rest.startswith("skills/"):
-                _prune(p.parent, project.root / ".claude" / "skills")
+                _prune(p.parent, skills.skills_dir(project))
         else:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(b.files[rest].read_bytes())
+    elif kind == "skill":
+        (skills.bind if want else skills.unbind)(project, skills.parse_line(rest))
     elif want is None:
         triggers.remove(project, _binding(rest))
     else:

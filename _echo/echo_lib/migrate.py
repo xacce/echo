@@ -3,7 +3,7 @@ import fnmatch
 import subprocess
 from pathlib import PurePosixPath
 
-from . import index, versions
+from . import index, skills, versions
 from .errors import EchoError
 
 
@@ -35,7 +35,7 @@ def nested_agent_files(project) -> list[str]:
 
 
 def core_problems(project) -> list[str]:
-    errs = index.problems(project) + versions.problems(project)
+    errs = index.problems(project) + versions.problems(project) + skills.validate(project)
     nested = nested_agent_files(project)
     if nested:
         errs.append(f"nested {'/'.join(index.AGENT_FILES)} ({len(nested)}): {', '.join(nested)}; "
@@ -45,7 +45,7 @@ def core_problems(project) -> list[str]:
 
 def report(project) -> list[str]:
     """Everything to do, with instructions. Empty = nothing to migrate."""
-    out = [f"- {e}" for e in index.problems(project) + versions.problems(project)]
+    out = [f"- {e}" for e in index.problems(project) + versions.problems(project) + skills.validate(project)]
     nested = nested_agent_files(project)
     if nested:
         out.append(f"- Nested {' / '.join(index.AGENT_FILES)} must move into echo knowledge, then be deleted entirely:")

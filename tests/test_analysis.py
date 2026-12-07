@@ -1,0 +1,222 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+from tests.helpers import git, make_git_dir
+
+BUNDLES = Path(__file__).resolve().parents[1] / "bundles"
+SCRIPTS = BUNDLES / "agentic-code-analysis" / "files" / "scripts"
+sys.path.insert(0, str(BUNDLES / "agents" / "files" / "scripts"))
+sys.path.insert(0, str(SCRIPTS))
+import agents  # noqa: E402
+import analysis  # noqa: E402
+
+SCHEMA = json.loads((SCRIPTS / "analysis_profiles" / "defensive-checks.json").read_text(encoding="utf-8"))
+CODE = "int Parse(string s)\n{\n    if (s == null) return -1;\n    if (s.Length == 0) return -1;\n    return 1;\n}\n"
+
+# Fake agent CLI: finds OUT in its input, reports every line containing `return -1` as a problem.
+FAKE_AGENT = r"""import json, re, sys
+text = sys.stdin.read()
+out = re.search(r"^OUT: (.+)$", text, re.M)[1].strip()
+own = re.findall(r"^- (.+)$", text.split("OWN:")[-1].split("OUT: ")[0], re.M)
+with open(out, "w", encoding="utf-8") as h:
+    n = 0
+    for rel in own:
+        for i, line in enumerate(open(rel, encoding="utf-8").read().split("\n"), 1):
+            if "return -1" in line:
+                n += 1
+                h.write(json.dumps({"type": "problem", "grade": "A", "kind": "SILENT-RETURN", "path": rel,
+                    "line": i, "check": line.strip(), "source": "external input", "reachable": "Parse",
+                    "why": "the caller cannot tell an empty string from null"}) + "\n")
+    h.write(json.dumps({"type": "summary", "candidates": n, "problems": n, "keep": 0, "normal": 0,
+                        "findings": 0}) + "\n")
+"""
+
+
+def fake_cli(case, name="claude") -> Path:
+    d = make_git_dir(case, commit=False)
+    (d / "fake.py").write_text(FAKE_AGENT, encoding="utf-8")
+    if os.name == "nt":
+        (d / f"{name}.bat").write_text(f'@"{sys.executable}" "{d / "fake.py"}" %*\n', encoding="utf-8")
+    else:
+        p = d / name
+        p.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{d / "fake.py"}" "$@"\n', encoding="utf-8")
+        p.chmod(0o755)
+    old = os.environ["PATH"]
+    os.environ["PATH"] = str(d) + os.pathsep + old
+    case.addCleanup(lambda: os.environ.__setitem__("PATH", old))
+    return d
+
+
+def problem(**kw):
+    r = {"type": "problem", "grade": "A", "kind": "SILENT-RETURN", "path": "src/a.cs", "line": 3,
+         "check": "if (s == null) return -1;", "source": "external input", "reachable": "Parse",
+         "why": "null and other failures look the same"}
+    r.update(kw)
+    return r
+
+
+SUMMARY = {"type": "summary", "candidates": 1, "problems": 1, "keep": 0, "normal": 0, "findings": 0}
+
+
+def jsonl(*recs) -> str:
+    return "".join(json.dumps(r) + "\n" for r in recs)
+
+
+class MergeTest(unittest.TestCase):
+    def setUp(self):
+        self.root = make_git_dir(self, commit=False)
+        (self.root / "src").mkdir()
+        (self.root / "src" / "a.cs").write_text(CODE, encoding="utf-8")
+
+    def merge(self, *recs):
+        inp = self.root / "u@m.jsonl"
+        inp.write_text(jsonl(*recs, SUMMARY), encoding="utf-8")
+        return analysis.merge(self.root, SCHEMA, [inp])
+
+    def test_valid_problem_is_kept(self):
+        m = self.merge(problem())
+        self.assertEqual(([], []), (m["rejected"], m["errors"]))
+        self.assertEqual(1, len(m["problems"]))
+
+    def test_invalid_records_are_rejected(self):
+        cases = {"recommendation": problem(why="you should throw here"),
+                 "check text not found": problem(check="if (x) throw;"),
+                 "extra fields": problem(fix="throw"),
+                 "bad kind": problem(kind="STYLE"),
+                 "requires returns": problem(kind="AMBIGUOUS-FAILURE"),
+                 "at least 2": problem(kind="AMBIGUOUS-FAILURE", returns=[3]),
+                 "missing fields": problem(why="")}
+        for err, rec in cases.items():
+            with self.subTest(err):
+                m = self.merge(rec)
+                self.assertEqual([], m["problems"])
+                self.assertIn(err, m["rejected"][0][2])
+
+    def test_not_json_and_missing_summary(self):
+        inp = self.root / "u@m.jsonl"
+        inp.write_text("garbage\n", encoding="utf-8")
+        m = analysis.merge(self.root, SCHEMA, [inp, self.root / "none.jsonl"])
+        self.assertEqual("not JSON", m["rejected"][0][2])
+        self.assertEqual(["u@m: no summary record", "none: no output file"], m["errors"])
+
+    def test_ambiguous_failure_with_returns(self):
+        m = self.merge(problem(kind="AMBIGUOUS-FAILURE", line=1, check="int Parse(string s)", returns=[3, 4]))
+        self.assertEqual(1, len(m["problems"]), m["rejected"])
+
+    def test_models_unite_and_higher_grade_wins(self):
+        a, b = self.root / "u@a.jsonl", self.root / "u@b.jsonl"
+        a.write_text(jsonl(problem(grade="C", kind="DEFAULT-VALUE"), SUMMARY), encoding="utf-8")
+        b.write_text(jsonl(problem(), problem(line=4, check="if (s.Length == 0)"), SUMMARY), encoding="utf-8")
+        m = analysis.merge(self.root, SCHEMA, [a, b])
+        self.assertEqual([("A", 3), ("A", 4)], [(p["grade"], p["line"]) for p in m["problems"]])
+
+    def test_path_outside_own_is_rejected(self):
+        inp = self.root / "u@m.jsonl"
+        inp.write_text(jsonl(problem(), SUMMARY), encoding="utf-8")
+        m = analysis.merge(self.root, SCHEMA, [inp], {"u@m": {"src/b.cs"}})
+        self.assertIn("not in OWN", m["rejected"][0][2])
+
+
+class SplitTest(unittest.TestCase):
+    def test_module_chunk_and_pack(self):
+        root = make_git_dir(self, commit=False)
+        for d in ("big", "small1", "small2"):
+            (root / d).mkdir()
+            (root / d / "package.json").write_text("{}", encoding="utf-8")
+        for i in range(3):
+            (root / "big" / f"f{i}.js").write_text("x\n" * 59, encoding="utf-8")
+        (root / "small1" / "a.js").write_text("x\n" * 9, encoding="utf-8")
+        (root / "small2" / "b.js").write_text("x\n" * 9, encoding="utf-8")
+        (root / "small2" / "b.test.js").write_text("x\n", encoding="utf-8")
+        files = analysis.select(root, ["big", "small1", "small2"])
+        self.assertNotIn("small2/b.test.js", files)
+        units = analysis.split(root, files, 130)
+        self.assertEqual([2, 3], sorted(len(u["files"]) for u in units))
+        self.assertTrue(all(u["lines"] <= 130 for u in units))
+
+
+class AgentsTest(unittest.TestCase):
+    def test_commands(self):
+        p = make_git_dir(self, commit=False) / "p.md"
+        p.write_text("PROMPT", encoding="utf-8")
+        argv, stdin = agents.command({"backend": "claude", "model": "haiku", "effort": "low", "prompt_file": p,
+                                      "message": "MSG"})
+        self.assertEqual(["claude", "-p", "--model", "haiku", "--dangerously-skip-permissions", "--effort", "low"],
+                         argv)
+        self.assertIn("PROMPT", stdin)
+        self.assertIn("MSG", stdin)
+        argv, stdin = agents.command({"backend": "opencode", "model": "x/y", "effort": "high", "prompt_file": p,
+                                      "message": "MSG"})
+        self.assertEqual(["opencode", "run", "--standalone", "-m", "x/y#high", "--auto", "-f", str(p), "MSG"], argv)
+        self.assertIsNone(stdin)
+        argv, _ = agents.command({"backend": "codex", "model": "gpt", "effort": "high", "prompt_file": p})
+        self.assertEqual("-", argv[-1])
+        self.assertIn("model_reasoning_effort=high", argv)
+
+    def test_missing_cli(self):
+        d = make_git_dir(self, commit=False)
+        (d / "p.md").write_text("P", encoding="utf-8")
+        old = os.environ["PATH"]
+        os.environ["PATH"] = str(d)
+        self.addCleanup(lambda: os.environ.__setitem__("PATH", old))
+        r = agents.call({"id": "j", "backend": "claude", "model": "m", "prompt_file": d / "p.md",
+                         "log": d / "l.log"})
+        self.assertEqual(agents.MISSING_CODE, r["code"])
+        self.assertIn("command not found", (d / "l.log").read_text(encoding="utf-8"))
+
+
+class GateTest(unittest.TestCase):
+    def setUp(self):
+        self.root = make_git_dir(self)
+        git(self.root, "branch", "-M", "main")
+        echo = self.root / "_echo"
+        shutil.copytree(SCRIPTS, echo / "scripts")
+        shutil.copy(BUNDLES / "agents" / "files" / "scripts" / "agents.py", echo / "scripts")
+        (echo / "checks").mkdir()
+        shutil.copy(BUNDLES / "analysis-gate" / "files" / "checks" / "analysis_gate.py", echo / "checks")
+        (echo / "analysis.json").write_text(json.dumps(
+            {"models": [{"backend": "claude", "model": "haiku"}], "timeout": 60,
+             "analyses": [{"profile": "defensive-checks", "paths": ["src"], "block": ["A"]}]}), encoding="utf-8")
+        (self.root / "src").mkdir()
+        (self.root / "src" / "a.cs").write_text(CODE, encoding="utf-8")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "base")
+        git(self.root, "checkout", "-q", "-b", "task/x")
+        fake_cli(self)
+
+    def gate(self):
+        env = {**os.environ, "ECHO_ROOT": str(self.root), "ECHO_PR_BASE": "main"}
+        return subprocess.run([sys.executable, str(self.root / "_echo" / "checks" / "analysis_gate.py")],
+                              cwd=self.root, env=env, capture_output=True, text=True)
+
+    def commit(self, text):
+        (self.root / "src" / "a.cs").write_text(text, encoding="utf-8")
+        git(self.root, "commit", "-q", "-am", "change")
+
+    def test_blocks_problem_on_changed_line_only(self):
+        self.commit(CODE.replace("return 1;", "if (s == \"x\") return -1;\n    return 1;"))
+        r = self.gate()
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertIn("src/a.cs:5: A SILENT-RETURN:", r.stdout)
+        self.assertNotIn("src/a.cs:3:", r.stdout)
+        self.assertIn("full report", r.stdout)
+
+    def test_passes_when_changed_lines_are_clean(self):
+        self.commit(CODE.replace("return 1;", "return 2;"))
+        r = self.gate()
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+
+    def test_no_config_fails_loud(self):
+        (self.root / "_echo" / "analysis.json").unlink()
+        r = self.gate()
+        self.assertEqual(1, r.returncode)
+        self.assertIn("no _echo/analysis.json", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

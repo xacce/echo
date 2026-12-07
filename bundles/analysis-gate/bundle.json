@@ -1,0 +1,9 @@
+{
+ "name": "analysis-gate",
+ "version": "1",
+ "description": "pr open runs the project's agentic code analyses on the PR's changed files and refuses while a blocking problem sits on a changed line.",
+ "includes": ["agentic-code-analysis", "pr"],
+ "triggers": [
+  ["echo:pre-pr", "checks/analysis_gate.py"]
+ ]
+}

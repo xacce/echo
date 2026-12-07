@@ -1,6 +1,6 @@
 {
  "name": "unity-limits",
- "version": "1",
+ "version": "2",
  "description": "File limits plus: a Unity assembly has at most 10000 lines of C#.",
  "includes": ["file-limits"],
  "triggers": [

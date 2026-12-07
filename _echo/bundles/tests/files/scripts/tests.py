@@ -259,7 +259,9 @@ def cmd_check(tests: list[Test], runs: Runs, argv: list[str]) -> int:
     pending = [f"  {t.id}: {runs.state(t.id)}" for t in tests if not runs.proven(t.id)]
     if pending:
         cmd = shlex.join(["python", "_echo/echo.py", "run", "tests", "run", *argv])
-        errors += ["tests not passed on this commit:"] + pending + [f"run `{cmd}`, fix what fails, commit"]
+        errors += ["tests not passed on this commit:"] + pending + [
+            f"run `{cmd}`; for each failure find out whether the code or the test is wrong and fix that cause "
+            "(never loosen or skip a test to make it pass), commit"]
     if errors:
         print("\n".join(errors))
         return 1

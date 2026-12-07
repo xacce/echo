@@ -4,5 +4,19 @@
  "kinds": ["SILENT-DROP", "SILENT-RETURN", "DEAD-CHECK", "DUPLICATE", "DEFAULT-VALUE", "CLAMP", "SWALLOW",
            "IGNORED-RESULT", "UNREAD-COUNTER", "HANG", "AMBIGUOUS-FAILURE"],
  "returns_kinds": ["AMBIGUOUS-FAILURE"],
- "sources": ["generated", "module invariant", "public API", "external input", "config", "reflection"]
+ "sources": ["generated", "module invariant", "public API", "external input", "config", "reflection"],
+ "guidance": {
+  "_": "Each line is a symptom, and the cause is often not on that line. Before you edit it, trace where the value comes from and which layer decides what a failure means. Deleting the check, adding a log line nobody reads, or reshaping the code until the analysis stops seeing it hides the problem again.",
+  "SILENT-DROP": "Something is lost without a trace. Decide who must learn about it: the layer that can act on it, or an operator. Make the loss visible there (error, counter that is read, rejection to the sender). If dropping is truly normal here, the reason belongs to the contract of the code that produces the value, not to a skip on this line.",
+  "SILENT-RETURN": "The caller cannot tell 'nothing to do' from 'something failed'. Decide what each case means to the caller, and give the failure its own signal (error, result type, throw) at the layer that owns the decision.",
+  "DEAD-CHECK": "Something already guarantees this value: generated code, the type system or the module's own setup. Find that guarantee. If it is real, remove the check; if it is not, the bug is at the source, so make the guarantee real there instead of checking every consumer.",
+  "DUPLICATE": "The same value is validated twice on one path. Decide which layer owns this guarantee, keep one loud check there and remove the others. If no layer clearly owns it, that missing owner is the real problem: each layer guessing for itself is how duplicates appear.",
+  "DEFAULT-VALUE": "A bad value turns into a plausible one, and the error moves downstream where nobody can trace it. Decide whether the bad value can be legal. If not, reject it loudly where it enters (config load, input parsing); if yes, its meaning belongs in the contract, not in a silent fallback.",
+  "CLAMP": "A bad value is bent into range, and the error moves downstream where nobody can trace it. Decide whether an out-of-range value is legal input or a bug upstream. Legal: document the range in the contract. Bug: reject it where it enters, so the producer gets fixed.",
+  "SWALLOW": "An error is caught and dropped. Decide which layer can actually handle it; let it reach that layer, or handle it here for real. Catching to keep running hides the failure from everyone who could fix it.",
+  "IGNORED-RESULT": "The only production caller discards the result. Either the result matters, and the caller must act on it, or it does not, and the callee's contract is wrong. Decide which, and fix that side.",
+  "UNREAD-COUNTER": "A signal exists that nobody reads, so the failure it counts is silent in practice. Decide who should see it (a caller, a health check, an operator) and wire it there, or replace it with a signal that reaches someone.",
+  "HANG": "Malformed input can make a consumer loop forever or read garbage. The reader's contract is incomplete: decide how malformed input ends (an error the consumer must handle) and make every consumer handle that end.",
+  "AMBIGUOUS-FAILURE": "Causes that mean different things (normal absence, bad input, a bug) reach the caller as one value. Decide what each cause means to the caller and give each its own signal; a bug must not look like normal absence."
+ }
 }

@@ -17,7 +17,8 @@ which profile, on which paths, by which models. Steps, all scripts except the ag
    A job that hit its `timeout` (default and limit: agents.MAX_TIMEOUT, 600 s) is not run again: the run is not
    trusted and the gate blocks the PR.
 
-Profile = `<name>.md` (the agent prompt) + `<name>.json` (grades, kinds, sources), looked up in
+Profile = `<name>.md` (the agent prompt) + `<name>.json` (grades, kinds, sources; optional `guidance`: advice per kind
+that the gate prints, `_` = the general note), looked up in
 `_echo/analysis/profiles/` (project) first, then `_echo/scripts/analysis_profiles/` (bundled).
 Run output (outside the repo, so agents never see earlier reports): DIR/<analysis>/{report.md, merged.jsonl,
 units.json, <unit>@<model>.jsonl, <unit>@<model>.log}.

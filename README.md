@@ -112,6 +112,9 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `rust-limits` | (+file-limits) check: a touched crate has at most 10000 lines in `src/` |
 | `tests` | (+pr) tag `tests`; tests carry speed/load tags, passed runs are not repeated, a PR needs its task's tests passed |
 | `tests-dotnet` | (+tests) .NET tests (NUnit, xUnit, MSTest) from C# sources, run with `dotnet test` |
+| `agents` | `run agents call|batch`: claude, codex or opencode agents by model and effort, alone or in parallel |
+| `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
+| `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
 
 Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `includes`, `tags`, `areas`,
 `triggers`) and `bundles/<name>/files/{checks,scripts,knowledge}/` copied into `_echo/`. Bundle knowledge is
@@ -193,6 +196,7 @@ the C# sources and runs `dotnet build` + `dotnet test`; the target `.sln`/`.cspr
 | `bundles/`, `bundles.json` | bundle sources; what installed bundles delivered |
 | `migrate-ignore.txt` | globs `migrate` skips |
 | `tests-ignore.txt`, `tests-dotnet.txt` | `tests` bundle: changes that do not need a rerun; the .NET test target |
+| `analysis.json`, `analysis/profiles/` | `agentic-code-analysis`: what to analyse, with which models; project profiles |
 | `VERSION`, `migrations/`, `migrated` | installed echo version, its migrations, the version the project migrated to |
 
 Knowledge file format:

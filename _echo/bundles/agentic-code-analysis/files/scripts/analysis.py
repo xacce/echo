@@ -13,6 +13,7 @@ which profile, on which paths, by which models. Steps, all scripts except the ag
 2. agents: one job per unit per model (agents bundle). Message: SCOPE, OWN (the unit's files), OUT, NOTES.
 3. merge: every record is validated against the profile schema and the source; invalid records are rejected
    and listed, never fixed. Models are united: same location -> the higher grade wins.
+   A job whose agent failed, wrote no summary or mostly invalid records runs again (`retries`, default 1).
 
 Profile = `<name>.md` (the agent prompt) + `<name>.json` (grades, kinds, sources), looked up in
 `_echo/analysis/profiles/` (project) first, then `_echo/scripts/analysis_profiles/` (bundled).
@@ -351,6 +352,16 @@ def _slug(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", s).strip("-")
 
 
+def _broken(root: Path, schema: dict, d: Path, job: dict, result: dict, own: dict) -> bool:
+    """A job to run again: the agent failed, wrote no summary, or most of its records are invalid
+    (a model that ignored the format)."""
+    if result["code"] != 0:
+        return True
+    m = merge(root, schema, [d / f"{job['id']}.jsonl"], own)
+    kept = len(m["problems"]) + len(m["findings"]) + len(m["keeps"])
+    return bool(m["errors"]) or len(m["rejected"]) > kept
+
+
 def run_one(root: Path, cfg: dict, a: dict, out: Path, base: str | None = None) -> dict:
     """Run one analysis of the config. Returns {"name", "dir", "units", ...merge result} with "errors" holding
     every reason the run cannot be trusted (agent failed, no output, working tree changed)."""
@@ -376,8 +387,21 @@ def run_one(root: Path, cfg: dict, a: dict, out: Path, base: str | None = None) 
                    + f"\nOUT: {(d / (jid + '.jsonl')).as_posix()}\nNOTES: {a.get('notes', '')}")
             jobs.append({"id": jid, "backend": mdl["backend"], "model": mdl["model"], "effort": mdl.get("effort"),
                          "prompt_file": str(prompt), "message": msg, "cwd": str(root),
-                         "timeout": cfg.get("timeout", 1800), "log": str(d / f"{jid}.log")})
+                         "timeout": cfg.get("timeout", 3600), "log": str(d / f"{jid}.log")})
     results, left = agents.batch(jobs, int(cfg.get("parallel", 8)), str(root))
+    for attempt in range(1, int(cfg.get("retries", 1)) + 1):
+        redo = [j for j, r in zip(jobs, results) if _broken(root, schema, d, j, r, own)]
+        if not redo:
+            break
+        for j in redo:  # the failed attempt stays next to the new one: <id>.try<N>.{jsonl,log}
+            for ext in (".jsonl", ".log"):
+                p = d / f"{j['id']}{ext}"
+                if p.exists():
+                    p.replace(d / f"{j['id']}.try{attempt}{ext}")
+        again, more = agents.batch(redo, int(cfg.get("parallel", 8)), str(root))
+        by_id = {r["id"]: r for r in again}
+        results = [by_id.get(r["id"], r) for r in results]
+        left = sorted(set(left) | set(more))
     m = merge(root, schema, [d / f"{j['id']}.jsonl" for j in jobs], own)
     m["errors"] = [f"{r['id']}: agent exit code {r['code']} (log {r['log']})" for r in results if r["code"] != 0] \
         + m["errors"] + ([f"agents changed the working tree: {', '.join(left)}"] if left else [])

@@ -12,7 +12,8 @@ The agent's own output files are the caller's business; this script only runs th
 Backends:
 - claude: `claude -p --model M [--effort E]`, permissions bypassed, prompt + message on stdin.
 - codex: `codex exec -m M [-c model_reasoning_effort=E]`, sandbox and approvals bypassed, prompt + message on stdin.
-- opencode: `opencode run --standalone -m M[#E] --auto -f PROMPT MESSAGE`. `--standalone` is required: without it
+- opencode: `opencode run --standalone -m M[#E] --auto -f TASK`, TASK = prompt + message in one file (next to the
+  log): on Windows opencode is a .cmd shim that cuts a multi-line argument. `--standalone` is required: without it
   the session keeps running in the background service after the client is killed.
 """
 import argparse
@@ -22,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -44,9 +46,17 @@ def command(job: dict) -> tuple[list[str], str | None]:
         argv = ["codex", "exec", "-m", model, "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"]
         return argv + (["-c", f"model_reasoning_effort={effort}"] if effort else []) + ["-"], stdin
     if backend == "opencode":
+        # The message goes into the attached file, not argv: on Windows opencode is a .cmd shim and cmd.exe
+        # cuts a multi-line argument at its first line break.
+        task = Path(job["prompt_file"])
+        if message:
+            task = Path(job["log"]).with_suffix(".task.md") if job.get("log") else \
+                Path(tempfile.mkstemp(suffix=".md", prefix="agents-task-")[1])
+            task.parent.mkdir(parents=True, exist_ok=True)
+            task.write_text(stdin, encoding="utf-8")
         m = f"{model}#{effort}" if effort else model
-        argv = ["opencode", "run", "--standalone", "-m", m, "--auto", "-f", str(job["prompt_file"])]
-        return argv + [message or "Execute the task in the attached file."], None
+        argv = ["opencode", "run", "--standalone", "-m", m, "--auto", "-f", str(task)]
+        return argv + ["Execute the task in the attached file."], None
     raise ValueError(f"unknown backend {backend!r}, expected one of {', '.join(BACKENDS)}")
 
 

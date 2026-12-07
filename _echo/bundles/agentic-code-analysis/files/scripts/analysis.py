@@ -13,7 +13,9 @@ which profile, on which paths, by which models. Steps, all scripts except the ag
 2. agents: one job per unit per model (agents bundle). Message: SCOPE, OWN (the unit's files), OUT, NOTES.
 3. merge: every record is validated against the profile schema and the source; invalid records are rejected
    and listed, never fixed. Models are united: same location -> the higher grade wins.
-   A job whose agent failed, wrote no summary or mostly invalid records runs again (`retries`, default 1).
+   A job whose agent failed, wrote no summary or mostly invalid records runs again (`retries`, default 2).
+   A job that hit its `timeout` (default and limit: agents.MAX_TIMEOUT, 600 s) is not run again: the run is not
+   trusted and the gate blocks the PR.
 
 Profile = `<name>.md` (the agent prompt) + `<name>.json` (grades, kinds, sources), looked up in
 `_echo/analysis/profiles/` (project) first, then `_echo/scripts/analysis_profiles/` (bundled).
@@ -77,6 +79,8 @@ def load_config(root: Path = ROOT) -> dict:
         if not a.get("profile") or not a.get("paths"):
             raise AnalysisError(f"{CONFIG}: every analysis needs 'profile' and 'paths'")
         a.setdefault("name", a["profile"])
+    if cfg.get("timeout", 0) > agents.MAX_TIMEOUT:
+        raise AnalysisError(f"{CONFIG}: timeout {cfg['timeout']}s is above the limit of {agents.MAX_TIMEOUT}s")
     return cfg
 
 
@@ -354,12 +358,18 @@ def _slug(s: str) -> str:
 
 def _broken(root: Path, schema: dict, d: Path, job: dict, result: dict, own: dict) -> bool:
     """A job to run again: the agent failed, wrote no summary, or most of its records are invalid
-    (a model that ignored the format)."""
+    (a model that ignored the format). A timed-out job is never run again."""
+    if result["code"] == agents.TIMEOUT_CODE:
+        return False
     if result["code"] != 0:
         return True
     m = merge(root, schema, [d / f"{job['id']}.jsonl"], own)
     kept = len(m["problems"]) + len(m["findings"]) + len(m["keeps"])
     return bool(m["errors"]) or len(m["rejected"]) > kept
+
+
+def _failure(code: int) -> str:
+    return "timed out" if code == agents.TIMEOUT_CODE else f"agent exit code {code}"
 
 
 def run_one(root: Path, cfg: dict, a: dict, out: Path, base: str | None = None) -> dict:
@@ -387,9 +397,9 @@ def run_one(root: Path, cfg: dict, a: dict, out: Path, base: str | None = None) 
                    + f"\nOUT: {(d / (jid + '.jsonl')).as_posix()}\nNOTES: {a.get('notes', '')}")
             jobs.append({"id": jid, "backend": mdl["backend"], "model": mdl["model"], "effort": mdl.get("effort"),
                          "prompt_file": str(prompt), "message": msg, "cwd": str(root),
-                         "timeout": cfg.get("timeout", 3600), "log": str(d / f"{jid}.log")})
+                         "timeout": cfg.get("timeout", agents.MAX_TIMEOUT), "log": str(d / f"{jid}.log")})
     results, left = agents.batch(jobs, int(cfg.get("parallel", 8)), str(root))
-    for attempt in range(1, int(cfg.get("retries", 1)) + 1):
+    for attempt in range(1, int(cfg.get("retries", 2)) + 1):
         redo = [j for j, r in zip(jobs, results) if _broken(root, schema, d, j, r, own)]
         if not redo:
             break
@@ -403,7 +413,7 @@ def run_one(root: Path, cfg: dict, a: dict, out: Path, base: str | None = None) 
         results = [by_id.get(r["id"], r) for r in results]
         left = sorted(set(left) | set(more))
     m = merge(root, schema, [d / f"{j['id']}.jsonl" for j in jobs], own)
-    m["errors"] = [f"{r['id']}: agent exit code {r['code']} (log {r['log']})" for r in results if r["code"] != 0] \
+    m["errors"] = [f"{r['id']}: {_failure(r['code'])} (log {r['log']})" for r in results if r["code"] != 0] \
         + m["errors"] + ([f"agents changed the working tree: {', '.join(left)}"] if left else [])
     (d / "report.md").write_text(report(m, f"{a['name']} ({a['profile']})", schema["grades"]), encoding="utf-8")
     with open(d / "merged.jsonl", "w", encoding="utf-8") as h:

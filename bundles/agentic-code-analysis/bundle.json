@@ -1,6 +1,6 @@
 {
  "name": "agentic-code-analysis",
- "version": "2",
+ "version": "3",
  "description": "LLM code analysis by profile: scripts split the code into units, agents return strict JSONL, a script validates and merges it.",
  "includes": ["agents"]
 }

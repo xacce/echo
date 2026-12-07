@@ -1,0 +1,8 @@
+{
+ "description": "Null / invalid-input / range / existence checks that hide failures, duplicate guarantees or merge distinct failures.",
+ "grades": ["A", "B", "C"],
+ "kinds": ["SILENT-DROP", "SILENT-RETURN", "DEAD-CHECK", "DUPLICATE", "DEFAULT-VALUE", "CLAMP", "SWALLOW",
+           "IGNORED-RESULT", "UNREAD-COUNTER", "HANG", "AMBIGUOUS-FAILURE"],
+ "returns_kinds": ["AMBIGUOUS-FAILURE"],
+ "sources": ["generated", "module invariant", "public API", "external input", "config", "reflection"]
+}

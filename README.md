@@ -115,9 +115,11 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `agents` | `run agents call|batch`: claude, codex or opencode agents by model and effort, alone or in parallel |
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
+| `mattpocock-skills` | [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) in `.claude/skills/`; start with `/ask-matt` |
 
 Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `includes`, `tags`, `areas`,
-`triggers`) and `bundles/<name>/files/{checks,scripts,knowledge}/` copied into `_echo/`. Bundle knowledge is
+`triggers`) and `bundles/<name>/files/{checks,scripts,knowledge}/` copied into `_echo/`;
+`files/skills/<skill>/` goes to the repo's `.claude/skills/<skill>/`. Bundle knowledge is
 area `*` only. `bundle validate` checks the sources.
 
 ### PR

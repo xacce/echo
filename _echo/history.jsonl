@@ -28,3 +28,4 @@
 {"time": "2026-12-07T17:10:18+00:00", "event": "migrated", "sha": "57986d81a3fb11e646324179b4c9756fe3bf9d94", "old": "0.3.0", "new": "0.4.0"}
 {"time": "2026-12-07T17:41:13+00:00", "event": "migrated", "sha": "014825d143fbcc70014fdda4ead27a7667ce1a2b", "old": "0.4.0", "new": "0.4.1"}
 {"time": "2026-12-07T18:10:00+00:00", "event": "migrated", "sha": "b7cb1533b58a48392f9525792ab94c729002805c", "old": "0.4.1", "new": "0.4.2"}
+{"time": "2026-12-07T19:39:31+00:00", "event": "bundle_installed", "sha": "0f2195bdfd76276ecbb8c6426438c4bded793c9a", "name": "mattpocock-skills", "version": "1"}

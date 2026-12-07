@@ -138,6 +138,24 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.proj.tags().active, ["perf"])
         self.assertEqual(self.record(), {})
 
+    def test_skills_go_to_claude_skills(self):
+        make_bundle(self.src, "sk", files={"skills/s1/SKILL.md": "---\nname: s1\n---\n",
+                                           "skills/s1/ref/more.md": "more\n"})
+        bundles.install(self.proj, self.src, "sk")
+        skill = self.root / ".claude/skills/s1"
+        self.assertEqual((skill / "ref/more.md").read_text(encoding="utf-8"), "more\n")
+        self.assertFalse((self.root / "_echo/skills").exists())
+        (skill / "SKILL.md").write_text("changed\n", encoding="utf-8")
+        with self.assertRaises(bundles.BundleConflict):
+            bundles.remove(self.proj, "sk")
+        bundles.remove(self.proj, "sk", mode="take")
+        self.assertFalse(skill.exists())
+        self.assertTrue((self.root / ".claude/skills").exists())
+
+    def test_skill_needs_skill_md(self):
+        make_bundle(self.src, "sk", files={"skills/s1/notes.md": "x\n"})
+        self.assertIn("bundles/sk: files/skills/s1: no SKILL.md", bundles.validate(self.src))
+
     def test_install_conflicts_with_existing_project_content(self):
         from echo_lib.changes import tag_add
         tag_add(self.proj, "code", "Our own meaning.")

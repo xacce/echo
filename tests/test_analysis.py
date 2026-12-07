@@ -20,7 +20,15 @@ CODE = "int Parse(string s)\n{\n    if (s == null) return -1;\n    if (s.Length 
 
 # Fake agent CLI: finds OUT in its input, reports every line containing `return -1` as a problem.
 FAKE_AGENT = r"""import json, re, sys
+import os
 text = sys.stdin.read()
+flaky = os.environ.get("FAKE_FLAKY")
+if flaky and not os.path.exists(flaky):
+    open(flaky, "w").close()
+    print("wrong format")
+    out = re.search(r"^OUT: (.+)$", text, re.M)[1].strip()
+    open(out, "w").write('{"type": "problem", "class": "X"}')
+    sys.exit(0)
 out = re.search(r"^OUT: (.+)$", text, re.M)[1].strip()
 own = re.findall(r"^- (.+)$", text.split("OWN:")[-1].split("OUT: ")[0], re.M)
 with open(out, "w", encoding="utf-8") as h:
@@ -152,8 +160,12 @@ class AgentsTest(unittest.TestCase):
         self.assertIn("MSG", stdin)
         argv, stdin = agents.command({"backend": "opencode", "model": "x/y", "effort": "high", "prompt_file": p,
                                       "message": "MSG"})
-        self.assertEqual(["opencode", "run", "--standalone", "-m", "x/y#high", "--auto", "-f", str(p), "MSG"], argv)
+        self.assertEqual(["opencode", "run", "--standalone", "-m", "x/y#high", "--auto", "-f"], argv[:7])
         self.assertIsNone(stdin)
+        task = Path(argv[7]).read_text(encoding="utf-8")
+        self.assertIn("PROMPT", task)
+        self.assertIn("MSG", task)
+        self.assertNotIn("\n", argv[8])
         argv, _ = agents.command({"backend": "codex", "model": "gpt", "effort": "high", "prompt_file": p})
         self.assertEqual("-", argv[-1])
         self.assertIn("model_reasoning_effort=high", argv)
@@ -210,6 +222,17 @@ class GateTest(unittest.TestCase):
         self.commit(CODE.replace("return 1;", "return 2;"))
         r = self.gate()
         self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+
+    def test_broken_output_runs_again(self):
+        self.commit(CODE.replace("return 1;", "if (s == \"x\") return -1;\n    return 1;"))
+        flag = self.root.parent / (self.root.name + ".flaky")
+        os.environ["FAKE_FLAKY"] = str(flag)
+        self.addCleanup(os.environ.pop, "FAKE_FLAKY")
+        r = self.gate()
+        self.assertTrue(flag.exists())
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertIn("src/a.cs:5: A SILENT-RETURN:", r.stdout)
+        self.assertNotIn("not trusted", r.stdout)
 
     def test_no_config_fails_loud(self):
         (self.root / "_echo" / "analysis.json").unlink()

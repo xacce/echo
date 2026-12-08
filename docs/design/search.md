@@ -77,7 +77,14 @@ words are ASCII letters, digits and `_`.
   - each query word in the area path or the tag name: 3;
   - each query word in the text: 1 per occurrence, at most 3 per word.
 - Two words: every word must match somewhere (key, name or text); else score 0.
-- Sections with score > 0, best first; ties: area order of `areas.txt`, then tag order.
+- Relevance cut, so search never returns everything that mentions a word:
+  - a section needs a key or name hit (score >= 3): a word only somewhere in the text is not enough, unless
+    nothing at all has a key or name hit, then text-only hits (score >= 2) are shown, marked `weak`;
+  - a section below a third of the best score is dropped;
+  - at most 25 sections in all (5 full + 20 listed).
+- Then best first; ties: area order of `areas.txt`, then tag order.
+- Thresholds are constants in `search.py`, tuned on real queries by the stats (queries with nothing found,
+  sections never found).
 - Stale or missing keys: the section is still matched by names and text, just without the key score.
 
 ### Output

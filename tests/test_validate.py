@@ -1,8 +1,8 @@
 import unittest
 
-from echo_lib.knowledge import parse_md, render_md
+from catalog_lib.knowledge import parse_md, render_md
 from echo_lib.project import Project
-from echo_lib.validate import validate
+from catalog_lib.validate import validate
 from tests.helpers import make_repo, write_md
 
 
@@ -43,14 +43,15 @@ class ValidateTests(unittest.TestCase):
         self.assertIn("a.md:1", validate(self.proj)[0])
 
     def test_limits_merged_across_files(self):
-        write_md(self.root, "a.md", "server\n" + "c" * 60 + "\n## tests\n" + "t" * 300 + "\n")
-        write_md(self.root, "b.md", "server\n" + "c" * 60 + "\n## tests\n" + "t" * 300 + "\n")
+        common, tag = "".join(f"c{i}\n" for i in range(60)), "".join(f"t{i}\n" for i in range(60))
+        write_md(self.root, "a.md", "server\n" + common + "## tests\n" + tag)
+        write_md(self.root, "b.md", "server\n" + common + "## tests\n" + tag + "x" * 501 + "\n")
         errs = "\n".join(validate(self.proj))
-        self.assertIn("> 100", errs)
-        self.assertIn("> 500", errs)
+        self.assertIn("241 lines > 200", errs)
+        self.assertIn("b.md:123: 501 chars > 500", errs)
 
     def test_limits_exact_ok(self):
-        write_md(self.root, "a.md", "server\n" + "c" * 100 + "\n## tests\n" + "t" * 500 + "\n")
+        write_md(self.root, "a.md", "server\n" + "c\n" * 100 + "## tests\n" + "t\n" * 99 + "t" * 500 + "\n")
         self.assertEqual(validate(self.proj), [])
 
 

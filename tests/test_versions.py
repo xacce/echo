@@ -8,7 +8,6 @@ from pathlib import Path
 from echo_lib import versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
-from echo_lib.migrate import core_problems
 from echo_lib.project import Project
 from tests.helpers import make_git_dir
 
@@ -60,7 +59,7 @@ class ProjectTests(unittest.TestCase):
         self.src = Path(tmp.name) / "echo"
         self.src.mkdir()
         shutil.copy2(SOURCE / "echo.py", self.src / "echo.py")
-        for d in ("echo_lib", "bundles", "skills"):
+        for d in ("echo_lib", "bundles"):
             shutil.copytree(SOURCE / d, self.src / d, ignore=shutil.ignore_patterns("__pycache__"))
         write(self.src / "VERSION", "1.0.0\n")
         self.repo = make_git_dir(self)
@@ -88,13 +87,13 @@ class ProjectTests(unittest.TestCase):
         self.release("1.1.1", {"b.md": "bump: patch\nRun `bundle upgrade`.\n"})
         out = install(self.src, self.repo)
         self.assertIn("echo 1.1.1: 2 migration(s) to apply: run `python _echo/echo.py migrations`", out)
-        self.assertIn("echo was updated to 1.1.1; 2 migration(s) since 1.0.0 are not applied", "\n".join(core_problems(self.proj)))
+        self.assertIn("echo was updated to 1.1.1; 2 migration(s) since 1.0.0 are not applied", "\n".join(versions.problems(self.proj)))
         r = self.cli("migrations")
         self.assertEqual(r.returncode, 1)
         self.assertIn("## 1.1.0/a.md\nRename the tag.\n\n## 1.1.1/b.md\nRun `bundle upgrade`.", r.stdout)
         self.assertEqual(self.cli("migrations", "done").stdout.strip(), "migrated to 1.1.1")
         self.assertEqual(versions.pending(self.proj), [])
-        self.assertEqual(core_problems(self.proj), [])
+        self.assertEqual(versions.problems(self.proj), [])
         self.assertIn('"event": "migrated"', self.proj.history_path.read_text(encoding="utf-8"))
         self.assertEqual(self.cli("version").stdout.strip(), "echo 1.1.1, migrated to 1.1.1")
 

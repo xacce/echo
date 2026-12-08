@@ -2,11 +2,15 @@
 
 Project knowledge for coding agents, split by **tag** and **area**, plus project rules kept by scripts.
 
-An agent picks its task's tags and areas from `_echo/index.md` and gets back only the matching knowledge.
-While working it leaves **hints** and **requests** for new areas/tags; the user reviews them with an agent
-and only then do they become knowledge. Every change is journaled and bound to a commit.
-Rules that must hold are **checks**: Python scripts bound to **triggers** (git hooks).
-Ready-made sets of knowledge, checks and tools come as **bundles**.
+The core keeps the project's areas and tags (each with a description) and its rules. Rules that must hold are
+**checks**: Python scripts bound to **triggers** (git hooks and echo events). Ready-made sets of knowledge,
+checks and tools come as **bundles**.
+
+The **catalog** bundle replaces `CLAUDE.md` as the agents' knowledge: an agent picks its task's tags and areas
+from `_echo/index.md` and gets back only the matching knowledge. While working it leaves **hints** and
+**requests** for new areas/tags; the user reviews them with an agent and only then do they become knowledge.
+Every change is journaled and bound to a commit. The catalog is optional: without it agents work from
+`CLAUDE.md` / `AGENTS.md` as usual.
 
 Requirements: Python 3.10+, git. No dependencies. `gh` for the `pr` bundle.
 
@@ -17,20 +21,22 @@ git clone https://github.com/xacce/echo
 python echo/echo.py install <path-to-your-repo> [--bundle NAME ...]
 ```
 
-This copies into your repo:
+This copies `_echo/` into your repo: the tool (`echo.py`, `echo_lib/`, bundle sources in `bundles/`), the
+project's data and the `core` bundle. `--bundle catalog` (or `bundle install catalog` later) adds:
 
-- `_echo/` — the tool (`echo.py`, `echo_lib/`, bundle sources in `bundles/`) and the project's data;
-- `.claude/skills/echo/` and `.claude/skills/echo-hints/` — skills for Claude Code agents;
 - `_echo/index.md` and one line in `CLAUDE.md` and `AGENTS.md` that links to it (files are created if missing);
-- adds `_echo/base.json` (the built base) to your `.gitignore`.
+- `.claude/skills/echo/` and `.claude/skills/echo-hints/` — skills for Claude Code agents;
+- `_echo/base.json` (the built base) in your `.gitignore`.
 
-Your data (areas, tags, knowledge, hints, history, checks) is kept on every install.
+Your data (areas, tags, knowledge, hints, history, checks) is kept on every install. A project that already
+has `_echo/index.md` from an echo before the catalog bundle gets the catalog installed by `install`, with all
+its knowledge.
 
 Commit everything under `_echo/`, `.claude/skills/echo*`, `CLAUDE.md`, `AGENTS.md` to your repo.
 Git hooks are local to each clone: after cloning run `python _echo/echo.py trigger install`
 (`prompt` warns when they are missing).
 
-Then run `python _echo/echo.py migrate`: it lists what the project must change (nested `CLAUDE.md` /
+With the catalog, run `python _echo/echo.py migrate`: it lists what the project must change (nested `CLAUDE.md` /
 `AGENTS.md` move into echo knowledge, missing descriptions, ...). Hand the list to your agent.
 
 ### Private mode
@@ -43,13 +49,13 @@ python echo/echo.py install <path-to-your-repo> --private [--bundle NAME ...]
 
 - `_echo/` is committed as usual (with `_echo/config.json`: `mode: private`); `_echo/.gitattributes` marks its
   files generated, so GitHub folds them in PR diffs.
-- The link to `_echo/index.md` goes to `CLAUDE.local.md` (with `@AGENTS.md` first in an `AGENTS.md`-only repo:
+- With the catalog, the link to `_echo/index.md` goes to `CLAUDE.local.md` (with `@AGENTS.md` first in an `AGENTS.md`-only repo:
   Claude Code skips `AGENTS.md` once `CLAUDE.local.md` exists), the skills to `.claude/skills/echo*`. Both are
   ignored in `.git/info/exclude`, per clone, on every branch; the team's `.gitignore` is not touched.
   `CLAUDE.md` / `AGENTS.md` carry no link, so neither the team's agents nor Codex see echo.
 - On top of a shared install, `--private` removes the link from `CLAUDE.md` / `AGENTS.md` (an emptied file is
   deleted) and untracks `.claude/skills/echo*`; commit that.
-- `migrate` and the core check leave nested `CLAUDE.md` / `AGENTS.md` alone: they are the team's.
+- `migrate` and the catalog check leave nested `CLAUDE.md` / `AGENTS.md` alone: they are the team's.
 - Each worktree gets its local files from `python _echo/echo.py local`, bound to `git:post-checkout`; slots write
   them on creation. A failing `post-*` hook never fails the git command. On a new clone: `python _echo/echo.py
   local` and `trigger install`.
@@ -74,13 +80,16 @@ has migrated to; until `migrations done` the `core` check fails commits and `mig
 
 ## Set up the project
 
-All commands run from your repo root:
+All commands run from your repo root. Areas and tags are the core's; texts and `prompt` are the catalog's:
 
 ```
 python _echo/echo.py area add server "Relay server code."     # areas are local to the project
+python _echo/echo.py area add server.net "Server networking."  # areas nest by dots; the parent comes first
 python _echo/echo.py tag add tests "Task writes or fixes tests."  # description <= 50 chars: when it is yours
-python _echo/echo.py set server "Relay server, authoritative state."            # common text, <= 100 chars
-python _echo/echo.py set server --tag tests "Use EditMode tests; no sleeps."     # tag text, <= 500 chars
+python _echo/echo.py bundle install catalog
+python _echo/echo.py set server "Relay server, authoritative state."            # common text of the area
+python _echo/echo.py set server --tag tests "Use EditMode tests; no sleeps."     # text of a tag in the area
+python _echo/echo.py set server --tag tests "No mocks." --file team.md          # another author's file
 python _echo/echo.py set '*' --tag tests "Name tests after the behavior."       # tag text for any area
 python _echo/echo.py prompt --area server --tag tests
 ```
@@ -88,15 +97,25 @@ python _echo/echo.py prompt --area server --tag tests
 Or tell your agent: "add area X and tag Y, describe them so-and-so" — that is your consent, the change is
 live immediately.
 
+Areas nest by dots to any depth (`server`, `server.net`, `server.net.relay`): a child needs its parent, removing
+an area removes its subtree, tags do not nest. `prompt --area server` prints the text of `server` itself and
+lists its children; the agent asks again with the full path of the child it needs. An area may have several
+knowledge files (authors, bundles): `prompt` serves them together, in file-name order.
+
+Limit: what `prompt` serves for one area and tag (the area's common text plus the tag's text, from all its
+files) is at most 200 non-blank lines, each at most 500 chars. Over it, `set` and bundle installs are refused
+before anything changes: it needs your decision (split the area into children, or the text).
+
 ## Index: what agents read first
 
-`_echo/index.md` lists every tag and area with its description and says how to call `prompt`. `CLAUDE.md` and
-`AGENTS.md` only link to it, so they stay small. `area|tag add|remove|describe` rebuild it; `index` rebuilds it
-on demand. Do not edit it by hand: the `core` bundle's check fails the commit when it differs from the base.
+Catalog bundle. `_echo/index.md` lists every tag and top-level area with its description and says how to call `prompt`.
+`CLAUDE.md` and `AGENTS.md` only link to it, so they stay small. `area|tag add|remove|describe` rebuild it
+(the core fires `echo:dictionary-changed`, the catalog listens); `index` rebuilds it on demand. Do not edit it
+by hand: the catalog's check fails the commit when it differs from the base.
 
 ## Skills
 
-A skill is a folder `_echo/skills/<name>/` with `SKILL.md` (frontmatter `name`, `description`) and any files
+Catalog bundle. A skill is a folder `_echo/skills/<name>/` with `SKILL.md` (frontmatter `name`, `description`) and any files
 it needs; no size limit. `_echo/skills.txt` binds it to an area and a tag (`NAME AREA TAG`, `*` = any). `prompt`
 lists the skills bound to the task's areas and tags, each as its `SKILL.md` path and description; the agent
 reads the ones it needs.
@@ -112,8 +131,9 @@ python _echo/echo.py skill list
 
 `_echo/triggers.txt` binds scripts to triggers, one per line: `TRIGGER SCRIPT [ARG ...]` (shell-quoted), the
 script path relative to `_echo/`. Triggers are git hooks (`git:pre-commit`, `git:commit-msg`, ...) and echo
-events run by echo scripts: `echo:pre-pr` (before `pr open` pushes; a failure stops it) and `echo:post-pr`
-(after the PR is opened).
+events run by echo scripts: `echo:pre-pr` (before `pr open` pushes; a failure stops it), `echo:post-pr`
+(after the PR is opened), `echo:dictionary-changed` (an area or tag was added, described or removed; args
+`KIND ACTION NAME [--ref=ID]`) and `echo:bundles-changed` (after a bundle install, upgrade or remove).
 
 ```
 python _echo/echo.py trigger add git:pre-commit checks/max_file_lines.py 800
@@ -132,18 +152,27 @@ content; `_echo/bundles.json` remembers what each bundle delivered so it can be 
 
 ```
 python _echo/echo.py bundle list
-python _echo/echo.py bundle install slots         # also installs what it includes (core)
+python _echo/echo.py bundle install slots         # also installs what it includes (pr, core, catalog)
+python _echo/echo.py bundle install NAME --area tests=qa    # an area `tests` the bundle creates is `qa` here
 python _echo/echo.py bundle upgrade [NAME ...]    # to the versions in _echo/bundles/
 python _echo/echo.py bundle remove slots
 ```
+
+`--area FROM=TO` (repeatable, also on `install REPO --bundle NAME`, for the last bundle) puts an area the
+bundle creates under your name, its children with it (`tests=qa.tests` puts `tests.unit` at `qa.tests.unit`;
+the parent `qa` must exist); the mapping is kept for upgrades. An area your project already has keeps its
+description; bundle knowledge joins the project's text of the area, and an install or upgrade that would take
+an area and tag over the 200-line limit is refused before anything changes. Removing a bundle whose area has
+children the project added is a conflict.
 
 If the project changed something a bundle delivered, `upgrade`/`remove` change nothing and list the
 conflicts; rerun with `--keep` (keep the project's version) or `--take` (take the bundle's).
 
 | Bundle | What |
 |---|---|
-| `core` | tags `code`, `feature`; check: index, links, descriptions, no nested CLAUDE.md / AGENTS.md |
-| `pr` | (+core) tags `pr`, `merge`; tasks run on a branch and end with a PR opened by `run pr open` |
+| `core` | tags `code`, `feature`; check: areas and tags described, echo migrations applied |
+| `catalog` | knowledge by area and tag in place of `CLAUDE.md`: `index.md`, `prompt`, hints, stats, catalog skills, skills `echo` / `echo-hints`; check: index, links, knowledge, no nested CLAUDE.md / AGENTS.md |
+| `pr` | (+core, catalog) tags `pr`, `merge`; tasks run on a branch and end with a PR opened by `run pr open` |
 | `slots` | (+pr) tasks work in reserved worktree slots; a PR frees the slot |
 | `file-limits` | check: a staged source file has at most 800 lines |
 | `unity-limits` | (+file-limits) check: a touched Unity assembly (.asmdef) has at most 10000 lines |
@@ -154,14 +183,18 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `agents` | `run agents call|batch`: claude, codex, opencode (or a project script) agents by model and effort, alone or in parallel; session ids and resume for claude |
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
-| `tasks` | (+core) tag `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
+| `tasks` | (+core, catalog) tag `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
 | `runner` | (+tasks, agents) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
 | `matt-flow` | (+tasks, slots, mattpocock-skills) tag `plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, a PR into the chain's branch and a human check; the chain ends with a PR into main |
-| `mattpocock-skills` | [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
+| `mattpocock-skills` | (+catalog) [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
 Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `includes`, `tags`, `areas`,
-`triggers`, `skills`: `[NAME, AREA, TAG]` bindings) and `bundles/<name>/files/{checks,scripts,knowledge,skills}/`
-copied into `_echo/`. Bundle knowledge is area `*` only. `bundle validate` checks the sources.
+`triggers`, `skills`: `[NAME, AREA, TAG]` bindings, `link`: a line for `CLAUDE.md` / `AGENTS.md`, `generated`:
+files under `_echo/` the bundle's scripts write, deleted on remove) and
+`bundles/<name>/files/{checks,scripts,knowledge,skills,claude-skills}/` copied into `_echo/`;
+`claude-skills/` also goes to `.claude/skills/`. Bundle knowledge is area `*` or an area the bundle or its
+includes declare. A bundle that delivers knowledge or skills includes `catalog`. `bundle validate` checks the
+sources.
 
 ### PR
 
@@ -273,16 +306,17 @@ files. Events are kept 30 days. Settings: `runner` in `_echo/config.json`; detai
 | Path | What |
 |---|---|
 | `areas.txt`, `tags.txt` | `name description` per line; `!name` = removed |
-| `index.md` | generated list of tags and areas for agents |
-| `knowledge/*.md` | knowledge files (below); `_all.md` holds area `*` |
-| `base.json` | built from knowledge, rebuilt automatically, not committed |
-| `hints/*.json` | hints and requests from agents |
+| `index.md` | catalog: generated list of tags and areas for agents |
+| `knowledge/*.md` | catalog: knowledge files (below); `_all.md` holds area `*` |
+| `base.json` | catalog: built from knowledge, rebuilt automatically, not committed |
+| `hints/*.json` | catalog: hints and requests from agents |
 | `history.jsonl` | journal of every change, request and decision |
-| `hits.jsonl` | usage log of `prompt` (for `stats`) |
+| `hits.jsonl` | catalog: usage log of `prompt` (for `stats`) |
 | `triggers.txt` | trigger bindings |
-| `skills/`, `skills.txt` | catalog skills; their bindings to areas and tags |
+| `skills/`, `skills.txt` | catalog: skills; their bindings to areas and tags |
+| `claude-skills/` | skills bundles place in `.claude/skills/` |
 | `checks/`, `scripts/` | check scripts and tools (`run NAME` runs `scripts/NAME.py`) |
-| `bundles/`, `bundles.json` | bundle sources; what installed bundles delivered |
+| `bundles/`, `bundles.json` | bundle sources; what installed bundles delivered, area mappings |
 | `migrate-ignore.txt` | globs `migrate` skips |
 | `tests-ignore.txt`, `tests-dotnet.txt` | `tests` bundle: changes that do not need a rerun; the .NET test target |
 | `analysis.json`, `analysis/profiles/` | `agentic-code-analysis`: what to analyse, with which models; project profiles |
@@ -291,42 +325,47 @@ files. Events are kept 30 days. Settings: `runner` in `_echo/config.json`; detai
 Knowledge file format:
 
 ```
-server                      <- first line: the area, or * for any area
-Relay server.               <- text before any header: common description, <= 100 chars (not for *)
+server.net                  <- first line: the area (full dotted path), or * for any area
+Relay networking.           <- text before any header: the area's common text (not for *)
 ## tests                    <- header: a tag
-Use EditMode tests.         <- text of the tag in this area, <= 500 chars
+Use EditMode tests.         <- text of the tag in this area; common + tag <= 200 lines
 ```
 
 English only: cyrillic is rejected in knowledge and dictionaries. Hints may be in any language.
 
 ## Commands
 
+Catalog commands (`prompt` to `skill`) are aliases of `run catalog ...`; without the catalog they say to
+install it.
+
 | Command | What |
 |---|---|
 | `prompt [--area A ..] [--tag T ..] [--no-count]` | print the knowledge for the task |
 | `validate [files]`, `build` | check knowledge files, rebuild the base |
-| `index` | rebuild `index.md`, add the link to `CLAUDE.md` / `AGENTS.md` |
+| `index` | rebuild `index.md`, add the links to `CLAUDE.md` / `AGENTS.md` |
 | `migrate` | list what the project must change; exit 1 if anything |
 | `version` | installed echo version and the version the project migrated to |
 | `migrations [done]` | print the pending echo migrations (exit 1 if any); `done` marks them applied |
-| `new AREA [--tag T ..]` | create `knowledge/AREA.md` |
-| `set AREA [--tag T] TEXT [--ref ID]` | replace a common/tag text; AREA `*` = any area |
-| `unset AREA --tag T [--ref ID]` | remove a tag text |
-| `area\|tag add NAME DESC`, `area\|tag describe NAME DESC`, `area\|tag remove NAME` | dictionaries; remove also deletes its knowledge |
+| `new AREA [--tag T ..] [--file NAME.md]` | create `knowledge/AREA.md` (or NAME.md) |
+| `set AREA [--tag T] TEXT [--ref ID] [--file NAME.md]` | replace a common/tag text in the area's file (or NAME.md); AREA `*` = any area |
+| `unset AREA --tag T [--ref ID] [--file NAME.md]` | remove a tag text |
+| `area\|tag add NAME DESC`, `area\|tag describe NAME DESC`, `area\|tag remove NAME` | core: dictionaries; with the catalog remove also deletes its knowledge |
 | `hint add [--area A] [--tag T] [--sha SHA] TEXT` | agent: leave a hint |
 | `request area\|tag NAME REASON [--sha SHA]` | agent: ask for a new area/tag |
 | `hint list [--all]`, `hint resolve ID applied\|rejected COMMENT` | review |
 | `stats [--low N]` | hits per section, lowest first; requested sections with no text |
 | `skill add PATH`, `skill remove NAME`, `skill bind\|unbind NAME [--area A] [--tag T]`, `skill list` | catalog skills |
 | `trigger add\|remove TRIGGER SCRIPT [ARG ..]`, `trigger list\|install`, `trigger run TRIGGER [-- ARG ..]` | triggers |
-| `bundle list\|validate`, `bundle install\|remove NAME`, `bundle upgrade [NAME ..]` (`--keep`/`--take`) | bundles |
+| `bundle list\|validate`, `bundle install NAME [--area FROM=TO ..]`, `bundle remove NAME`, `bundle upgrade [NAME ..]` (`--keep`/`--take`) | bundles |
 | `run NAME [ARG ..]` | run `_echo/scripts/NAME.py` |
-| `install REPO [--private] [--bundle NAME ..]` | install into a repo |
-| `local` | private mode: write this worktree's `CLAUDE.local.md` and `.claude/skills/echo*` |
+| `install REPO [--private] [--bundle NAME ..] [--area FROM=TO ..]` | install into a repo |
+| `local` | private mode: write this worktree's `CLAUDE.local.md` and the bundles' `.claude/skills/` |
 
 Nothing is deleted for real: removed knowledge and every decision stay in `history.jsonl`.
 
 ## Workflow
+
+With the catalog:
 
 1. Agent starts a task → reads `_echo/index.md` (linked from `CLAUDE.md` / `AGENTS.md`) → `prompt` with the
    task's tags and areas.
@@ -341,15 +380,15 @@ Agents change knowledge only with your direct consent; this is enforced by the s
 
 ## Developing echo
 
-Echo is installed into this repo itself (`_echo/`, bundles `core` and `pr`); agents read `_echo/index.md`
+Echo is installed into this repo itself (`_echo/`, bundles `core`, `catalog`, `pr` and more); agents read `_echo/index.md`
 like in any project. Its own rules:
 
 - `checks/echo_source.py` (pre-commit): `VERSION` and `migrations/` are valid; the copy in `_echo/` matches the
   source (else `python echo.py install .`); installed bundles are at the source versions.
-- `checks/echo_pr.py` (`echo:pre-pr`): a PR that changes `echo.py`, `echo_lib/`, `bundles/` or `skills/` adds
+- `checks/echo_pr.py` (`echo:pre-pr`): a PR that changes `echo.py`, `echo_lib/` or `bundles/` adds
   `migrations/unreleased/<name>.md` (first line `bump: patch|minor|major`, then steps); a changed bundle has a
   new version; released migrations and `VERSION` change only on release.
 - `python _echo/echo.py run release` on main: the biggest bump gives the version, `unreleased/` moves to
   `migrations/<version>/`, commit, tag `v<version>`, push.
 
-Tests: `python -m unittest`.
+Tests: `python -m tests` runs the suite in parallel (`python -m unittest` still works, one test at a time).

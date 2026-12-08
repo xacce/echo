@@ -1,5 +1,6 @@
 {
  "name": "mattpocock-skills",
- "version": "2",
+ "version": "3",
+ "includes": ["catalog"],
  "description": "Matt Pocock's agent skills (grilling, spec, tickets, TDD, code review, ...) in the catalog, not bound."
 }

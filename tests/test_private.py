@@ -4,7 +4,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from echo_lib import index
+from catalog_lib import index
 from echo_lib.install import install
 from echo_lib.project import Project
 from tests.helpers import git, make_git_dir
@@ -32,7 +32,7 @@ class PrivateModeTests(unittest.TestCase):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "team")
 
-    def install_and_commit(self, bundles=("core",)):
+    def install_and_commit(self, bundles=("core", "catalog")):
         install(SOURCE, self.repo, list(bundles), private=True)
         git(self.repo, "add", "-A")
         r = subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "echo"], capture_output=True, text=True)
@@ -104,7 +104,7 @@ class PrivateModeTests(unittest.TestCase):
 
     def test_shared_install_turns_private(self):
         (self.repo / "CLAUDE.md").write_text("team rules\n", encoding="utf-8")
-        install(SOURCE, self.repo, ["core"])
+        install(SOURCE, self.repo, ["core", "catalog"])
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "--no-verify", "-m", "shared echo")
         self.assertIn(index.LINK, (self.repo / "CLAUDE.md").read_text(encoding="utf-8"))
@@ -120,7 +120,7 @@ class PrivateModeTests(unittest.TestCase):
 
     def test_agents_only_repo_keeps_agents_md_for_claude(self):
         (self.repo / "CLAUDE.md").unlink()
-        install(SOURCE, self.repo, private=True)
+        install(SOURCE, self.repo, ["catalog"], private=True)
         self.assertEqual((self.repo / "CLAUDE.local.md").read_text(encoding="utf-8").splitlines(),
                          ["@AGENTS.md", index.LINK])
 

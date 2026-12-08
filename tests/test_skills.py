@@ -1,10 +1,10 @@
 import unittest
 from pathlib import Path
 
-from echo_lib import skills
-from echo_lib.base import build, prompt
+from catalog_lib import skills
+from catalog_lib.base import build, prompt
 from echo_lib.errors import EchoError
-from echo_lib.migrate import core_problems
+from catalog_lib.migrate import catalog_problems
 from echo_lib.project import Project
 from tests.helpers import make_repo, write_md
 
@@ -58,7 +58,7 @@ class SkillTests(unittest.TestCase):
         skills.add(self.proj, make_skill(self.root, "tdd"))
         skills.bind(self.proj, skills.Binding("tdd", "*", "code"))
         (self.root / "_echo/skills.txt").write_text("tdd * code\nghost * code\n", encoding="utf-8")
-        self.assertIn("skill ghost: no _echo/skills/ghost/SKILL.md", core_problems(self.proj))
+        self.assertIn("skill ghost: no _echo/skills/ghost/SKILL.md", catalog_problems(self.proj))
         skills.remove(self.proj, "tdd")
         self.assertEqual(skills.load(self.proj), [skills.Binding("ghost", "*", "code")])
         self.assertFalse((self.root / "_echo/skills/tdd").exists())

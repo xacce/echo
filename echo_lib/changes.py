@@ -1,127 +1,13 @@
-from pathlib import Path
-
-from . import index
-from .base import build
+"""Areas and tags: the core keeps the dictionaries and their descriptions. Every change is journaled and runs
+`echo:dictionary-changed` (args: `area|tag add|describe|remove NAME`), so installed bundles follow it (the
+catalog rebuilds its index and drops the knowledge of a removed area or tag)."""
+from . import triggers
 from .errors import EchoError, check_name, has_cyrillic
 from .gitinfo import head_sha_or_none as head_sha
 from .history import append_event
-from .knowledge import HEADER_RE, KnowledgeFile, Section, knowledge_files, merged, parse_md, read_md, render_md
-from .project import ALL, DESC_LIMIT, write_text
-from .validate import validate_files
+from .project import DESC_LIMIT, parent
 
-
-def _rel(project, path: Path) -> str:
-    return path.relative_to(project.root).as_posix()
-
-
-def _primary_path(project, area: str) -> Path:
-    return project.knowledge_dir / ("_all.md" if area == ALL else f"{area}.md")
-
-
-def _require(project, area: str, tag: str | None) -> None:
-    if area == ALL and tag is None:
-        raise EchoError(f"area {ALL!r} has tag texts only")
-    if area != ALL and not project.areas().is_active(area):
-        raise EchoError(f"unknown area {area!r}")
-    if tag is not None and not project.tags().is_active(tag):
-        raise EchoError(f"unknown tag {tag!r}")
-
-
-def _refresh(kf: KnowledgeFile) -> None:
-    kf.lines = render_md(kf).rstrip("\n").split("\n")
-
-
-def _old_text(files: list[KnowledgeFile], area: str, tag: str | None) -> str:
-    v = merged([kf for kf in files if kf.area == area]).get(area, {"common": "", "tags": {}})
-    return v["common"] if tag is None else v["tags"].get(tag, "")
-
-
-def _commit_files(project, files: list[KnowledgeFile], changed: list[KnowledgeFile]) -> None:
-    for kf in changed:
-        _refresh(kf)
-    errs = validate_files(project, files, files)
-    if errs:
-        raise EchoError("\n".join(errs))
-
-
-def _write(changed: list[KnowledgeFile]) -> None:
-    for kf in changed:
-        write_text(kf.path, render_md(kf))
-
-
-def new_file(project, area: str, tags: list[str]) -> Path:
-    _require(project, area, None)
-    for t in tags:
-        _require(project, area, t)
-    path = _primary_path(project, area)
-    if path.exists():
-        raise EchoError(f"{_rel(project, path)} already exists")
-    sha = head_sha(project.root)
-    kf = KnowledgeFile(path=path, area=area, sections=[Section(t, 0, "") for t in tags])
-    append_event(project, "new", sha, path=_rel(project, path), area=area, tags=list(tags))
-    _write([kf])
-    build(project)
-    return path
-
-
-def set_text(project, area: str, tag: str | None, text: str, ref: str | None = None) -> None:
-    _require(project, area, tag)
-    sha = head_sha(project.root)
-    text = text.strip()
-    if any(HEADER_RE.match(line) for line in text.split("\n")):
-        raise EchoError("text must not contain header lines (# ...)")
-    files = [parse_md(p) for p in knowledge_files(project)]
-    primary_path = _primary_path(project, area)
-    old = _old_text([kf for kf in files if area != ALL or kf.path == primary_path], area, tag)
-    primary = next((kf for kf in files if kf.path == primary_path), None)
-    if primary is not None and primary.area != area:
-        raise EchoError(f"{_rel(project, primary_path)} belongs to area {primary.area!r}, not {area!r}")
-    if primary is None:
-        primary = KnowledgeFile(path=primary_path, area=area)
-        files.append(primary)
-    changed = []
-    for kf in files:
-        # area * gathers texts from many files (bundles deliver their own); the project's text is _all.md only
-        if kf.area != area or area == ALL and kf is not primary:
-            continue
-        if tag is None:
-            if kf.common:
-                kf.common = ""
-                changed.append(kf)
-        else:
-            idx = next((i for i, s in enumerate(kf.sections) if s.tag == tag), None)
-            if kf is primary:
-                if idx is None:
-                    kf.sections.append(Section(tag, 0, text))
-                else:
-                    kf.sections[idx].text = text
-            elif idx is not None:
-                del kf.sections[idx]
-                changed.append(kf)
-    if tag is None:
-        primary.common = text
-    if primary not in changed:
-        changed.append(primary)
-    _commit_files(project, files, changed)
-    append_event(project, "set", sha, area=area, tag=tag, old=old, new=text, ref=ref)
-    _write(changed)
-    build(project)
-
-
-def unset_text(project, area: str, tag: str, ref: str | None = None) -> None:
-    _require(project, area, tag)
-    sha = head_sha(project.root)
-    files = [parse_md(p) for p in knowledge_files(project)]
-    changed = [kf for kf in files if kf.area == area and any(s.tag == tag for s in kf.sections)
-               and (area != ALL or kf.path == _primary_path(project, ALL))]
-    if not changed:
-        raise EchoError(f"area {area!r} has no tag {tag!r}")
-    old = _old_text(changed, area, tag)
-    for kf in changed:
-        kf.sections = [s for s in kf.sections if s.tag != tag]
-    append_event(project, "unset", sha, area=area, tag=tag, old=old, ref=ref)
-    _write(changed)
-    build(project)
+EVENT = "echo:dictionary-changed"
 
 
 def check_description(description: str) -> str:
@@ -135,76 +21,93 @@ def check_description(description: str) -> str:
     return description
 
 
-def _dictionary(project, kind: str):
+def dictionary(project, kind: str):
     return project.areas() if kind == "area" else project.tags()
 
 
-def _dict_add(project, kind: str, name: str, description: str, ref: str | None) -> None:
+def notify(project, kind: str, action: str, name: str, ref: str | None = None) -> None:
+    errors = triggers.run(project, EVENT, [kind, action, name] + ([f"--ref={ref}"] if ref else []))
+    if errors:
+        raise EchoError(f"{kind} {name}: {action} is saved, but {EVENT} failed:\n" + "\n".join(errors))
+
+
+def _dict_add(project, kind: str, name: str, description: str, ref: str | None, events: bool) -> None:
     check_name(name, kind)
     description = check_description(description)
-    d = _dictionary(project, kind)
+    d = dictionary(project, kind)
     if d.is_active(name):
         raise EchoError(f"{kind} {name!r} already exists")
-    sha = head_sha(project.root)
-    append_event(project, f"{kind}_added", sha, name=name, description=description, ref=ref)
+    if kind == "area" and parent(name) and not d.is_active(parent(name)):
+        raise EchoError(f"area {name!r} needs its parent: add area {parent(name)!r} first")
+    append_event(project, f"{kind}_added", head_sha(project.root), name=name, description=description, ref=ref)
     d.add(name, description)
     d.save()
-    build(project)
-    index.write(project)
+    if events:
+        notify(project, kind, "add", name, ref)
 
 
-def area_add(project, name: str, description: str, ref: str | None = None) -> None:
-    _dict_add(project, "area", name, description, ref)
+def area_add(project, name: str, description: str, ref: str | None = None, events: bool = True) -> None:
+    _dict_add(project, "area", name, description, ref, events)
 
 
-def tag_add(project, name: str, description: str, ref: str | None = None) -> None:
-    _dict_add(project, "tag", name, description, ref)
+def tag_add(project, name: str, description: str, ref: str | None = None, events: bool = True) -> None:
+    _dict_add(project, "tag", name, description, ref, events)
 
 
-def describe(project, kind: str, name: str, description: str, ref: str | None = None) -> None:
+def describe(project, kind: str, name: str, description: str, ref: str | None = None, events: bool = True) -> None:
     description = check_description(description)
-    d = _dictionary(project, kind)
+    d = dictionary(project, kind)
     if not d.is_active(name):
         raise EchoError(f"unknown {kind} {name!r}")
-    sha = head_sha(project.root)
-    append_event(project, f"{kind}_described", sha, name=name, old=d.description(name), new=description, ref=ref)
+    append_event(project, f"{kind}_described", head_sha(project.root), name=name, old=d.description(name),
+                 new=description, ref=ref)
     d.add(name, description)
     d.save()
-    index.write(project)
+    if events:
+        notify(project, kind, "describe", name, ref)
 
 
-def area_remove(project, name: str, ref: str | None = None) -> None:
-    d = project.areas()
+def _dict_remove(project, kind: str, name: str, ref: str | None, events: bool) -> None:
+    """An area goes with its whole subtree, deepest first: one event and one notification per area."""
+    d = dictionary(project, kind)
     if not d.is_active(name):
-        raise EchoError(f"unknown area {name!r}")
+        raise EchoError(f"unknown {kind} {name!r}")
+    names = (d.subtree(name) if kind == "area" else []) + [name]
     sha = head_sha(project.root)
-    for p in knowledge_files(project):
-        if parse_md(p).area == name:
-            append_event(project, "area_removed", sha, name=name, path=_rel(project, p), content=read_md(p), ref=ref)
-            p.unlink()
-    append_event(project, "area_marked_removed", sha, name=name, ref=ref)
-    d.mark_removed(name)
+    for n in names:
+        append_event(project, f"{kind}_marked_removed", sha, name=n, ref=ref)
+        d.mark_removed(n)
     d.save()
-    build(project)
-    index.write(project)
+    if events:
+        for n in names:
+            notify(project, kind, "remove", n, ref)
 
 
-def tag_remove(project, name: str, ref: str | None = None) -> None:
-    d = project.tags()
-    if not d.is_active(name):
-        raise EchoError(f"unknown tag {name!r}")
-    sha = head_sha(project.root)
-    for p in knowledge_files(project):
-        kf = parse_md(p)
-        hit = [s for s in kf.sections if s.tag == name]
-        if not hit:
-            continue
-        for s in hit:
-            append_event(project, "tag_removed", sha, name=name, path=_rel(project, p), area=kf.area, text=s.text, ref=ref)
-        kf.sections = [s for s in kf.sections if s.tag != name]
-        _write([kf])
-    append_event(project, "tag_marked_removed", sha, name=name, ref=ref)
-    d.mark_removed(name)
-    d.save()
-    build(project)
-    index.write(project)
+def area_remove(project, name: str, ref: str | None = None, events: bool = True) -> None:
+    _dict_remove(project, "area", name, ref, events)
+
+
+def tag_remove(project, name: str, ref: str | None = None, events: bool = True) -> None:
+    _dict_remove(project, "tag", name, ref, events)
+
+
+def orphans(project) -> list[str]:
+    """Areas whose parent is not active (made before areas nested). They work; `migrate` asks to fix them."""
+    areas = project.areas()
+    return [f"area {a!r} has no parent area {parent(a)!r}: add it (`python _echo/echo.py area add {parent(a)} "
+            f"\"...\"`) or move the area's knowledge to a name without dots"
+            for a in areas.active if parent(a) and not areas.is_active(parent(a))]
+
+
+def problems(project) -> list[str]:
+    """Every area and tag has a description within the limit."""
+    errs = []
+    for kind in ("area", "tag"):
+        d = dictionary(project, kind)
+        for n in d.active:
+            desc = d.description(n)
+            if not desc:
+                errs.append(f"{kind} {n!r} has no description: run `python _echo/echo.py {kind} describe {n} \"...\"`")
+            elif len(desc) > DESC_LIMIT:
+                errs.append(f"{kind} {n!r}: description {len(desc)} > {DESC_LIMIT} chars")
+    return errs

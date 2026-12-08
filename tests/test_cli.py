@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from tests.helpers import make_repo
+from tests.helpers import install_catalog, make_repo
 
 ECHO = Path(__file__).resolve().parent.parent / "echo.py"
 
@@ -11,6 +11,7 @@ ECHO = Path(__file__).resolve().parent.parent / "echo.py"
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.root = make_repo(self)
+        install_catalog(self.root)
 
     def run_echo(self, *args, check=True):
         r = subprocess.run([sys.executable, str(ECHO), "--root", str(self.root), *args],

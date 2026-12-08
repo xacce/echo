@@ -1,11 +1,12 @@
 """Tasks: echo's task system. Run through `python _echo/echo.py run tasks ...`; add --json to any read for JSON.
 
-  add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT]   make a task, print its id
+  add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT]   make a draft, print its id
+  release ID                        the task and every draft it depends on: draft -> open (the runner's pool)
   show ID [--all]                   the task: fields, sections, findings, time per status
   list [--status S] [--label L] [--type T] [--area A] [--dep-of ID] [--text X] [--ready]
   edit ID [--title T] [--type T]
   move ID STATUS [--reason TEXT]    change the status (only allowed moves; see `statuses`)
-  dep ID ON [--remove]              ID depends on ON (an epic is a task that depends on its tasks)
+  dep ID ON [--remove]              ID starts only after ON is done
   label ID L [--remove] | area ID A [--remove]
   field ID KEY [VALUE] [--remove]   VALUE is JSON if it parses, else a string
   section ID NAME [TEXT] [--opens-at STATUS] [--append] [--remove]   TEXT `-` or absent: read stdin
@@ -15,7 +16,8 @@
   export [FILE] | import FILE       JSONL, one task per line
 
 Storage: _echo/tasks/tasks.db in the main checkout (not committed); slots and worktrees find it themselves.
-Statuses and moves: _echo/scripts/tasks.d/*.json, {"statuses": [...], "moves": [[from, to], ...]}, `*` = any.
+Statuses and moves: _echo/scripts/tasks.d/*.json, {"statuses": [...], "moves": [[from, to], ...]}, `*` = any;
+also {"types": {"TYPE": "scripts/x.py"}}: a task type's script, for the runner.
 A section with --opens-at shows only once the task has reached that status.
 ECHO_TASK_SCOPE=ID: the caller works on task ID; it sees that task, the tasks it made and their dependencies,
 and changes only those.
@@ -23,8 +25,9 @@ Triggers (bind with `python _echo/echo.py trigger add`); scripts get ECHO_TASK_I
   echo:task-created    after `add`
   echo:task-changed    after edit, label, area, dep, field, section; ECHO_TASK_CHANGE names the command
   echo:finding-added   after `finding`; ECHO_FINDING_ID
-  echo:task-pre-move   before `move`, with ECHO_TASK_FROM and ECHO_TASK_TO; a failure refuses the move
-  echo:task-moved      after `move`, same variables
+  echo:task-pre-move   before `move` and each move of `release`, with ECHO_TASK_FROM and ECHO_TASK_TO; a
+                       failure refuses the move
+  echo:task-moved      after it, same variables
 A failure of any trigger but task-pre-move is printed as a warning.
 """
 import argparse
@@ -38,7 +41,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
-from tasks_lib.store import SCOPE_ENV, Store, TaskError, main_checkout  # noqa: E402
+from tasks_lib.hooks import fire, move, warn  # noqa: E402
+from tasks_lib.store import POOL, Store, TaskError, main_checkout  # noqa: E402
 
 
 def checkout() -> Path:
@@ -48,25 +52,6 @@ def checkout() -> Path:
     if r.returncode != 0:
         raise TaskError("not inside a git repository")
     return Path(r.stdout.strip())
-
-
-def fire(root: Path, trigger: str, tid: int, **env) -> list[str]:
-    """Runs the scripts bound to `trigger`; returns their errors. They see every task (no scope)."""
-    from echo_lib import triggers
-    from echo_lib.project import Project
-    saved = dict(os.environ)
-    os.environ.pop(SCOPE_ENV, None)
-    os.environ.update({"ECHO_TASK_ID": str(tid), **{k: str(v) for k, v in env.items()}})
-    try:
-        return triggers.run(Project(root), trigger, [])
-    finally:
-        os.environ.clear()
-        os.environ.update(saved)
-
-
-def warn(errors: list[str]) -> None:
-    for e in errors:
-        print(f"warning: {e}", file=sys.stderr)
 
 
 def parse_value(text: str):
@@ -138,6 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--text", default=""); s.add_argument("--ready", action="store_true", help="open, deps done")
     s = cmd("edit", "id"); s.add_argument("--title"); s.add_argument("--type")
     s = cmd("move", "id"); s.add_argument("status"); s.add_argument("--reason", default="")
+    cmd("release", "id")
     s = cmd("dep", "id", "on"); s.add_argument("--remove", action="store_true")
     for name in ("label", "area"):
         s = cmd(name, "id"); s.add_argument("value"); s.add_argument("--remove", action="store_true")
@@ -177,14 +163,13 @@ def run(args, root: Path, store: Store) -> int:
             found = [t for t in found if t["id"] in deps]
         emit(args, found, "\n".join(line(t) for t in found) or "no tasks")
     elif c == "move":
-        old = store.check_move(args.id, args.status)
-        env = {"ECHO_TASK_FROM": old, "ECHO_TASK_TO": args.status}
-        errors = fire(root, "echo:task-pre-move", args.id, **env)
-        if errors:
-            raise TaskError("move refused:\n" + "\n".join(errors))
-        store.move(args.id, args.status, args.reason)
-        warn(fire(root, "echo:task-moved", args.id, **env))
+        old = move(store, root, args.id, args.status, args.reason)
         emit(args, {"id": args.id, "from": old, "to": args.status}, f"#{args.id}: {old} -> {args.status}")
+    elif c == "release":
+        ids = store.release_order(args.id)
+        for tid in ids:
+            move(store, root, tid, POOL, f"released with #{args.id}")
+        emit(args, ids, f"released: {' '.join('#' + str(t) for t in ids)}" if ids else "nothing to release")
     elif c == "finding":
         fid = store.finding(args.id, args.text)
         warn(fire(root, "echo:finding-added", args.id, ECHO_FINDING_ID=fid))

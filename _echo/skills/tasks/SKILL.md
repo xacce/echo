@@ -12,12 +12,14 @@ output as JSON. The database is shared by the main checkout and every slot; neve
 
     run tasks add "Title" --type task --label backend --area server --body "What and why; how we know it is done."
 
-It prints the new id. One task = one piece of work an agent can finish in one session and check by itself.
-Say in the body what is done when it is done.
+It prints the new id. A new task is a `draft`: nothing runs it yet. One task = one piece of work an agent can
+finish in one session and check by itself. Say in the body what is done when it is done.
 
 - **Order**: `--dep ID` (or `run tasks dep ID ON`): the task starts only after ID is done. Tasks without a path
   between them run in parallel, so add only the dependencies that are real.
-- **Epic**: a task that depends on its tasks. Make the tasks first, then the epic with `--dep` on each.
+- **Chains**: no epics; a bigger piece of work is tasks with dependencies, and its last task depends on the
+  rest. `run tasks release ID` moves ID and every draft it depends on to `open`: the runner may take them.
+  Release only when the user says the plan is ready.
 - **Type**: a plain word (`task` by default). Workflow bundles give some types their own steps; use the type
   they tell you to.
 - **Fields**: `--field agent=codex --field fallback='["claude"]' --field model=opus` or `run tasks field ID KEY VALUE`.
@@ -33,7 +35,8 @@ Say in the body what is done when it is done.
 
 ## Work on a task
 
-- Moves follow `run tasks statuses`: base ones are open, work, repeat, blocked, done, dropped; bundles add more.
+- Moves follow `run tasks statuses`: base ones are draft, open, work, repeat, blocked, done, dropped; bundles
+  add more. `dropped` stops a task, also one an agent is running.
   `run tasks move ID done --reason "..."`. A refused move says why and where it can go.
 - Found something outside the task (a bug, a risk, an idea)? `run tasks finding ID "text"`. Do not fix it on
   the side.

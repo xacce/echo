@@ -66,8 +66,11 @@ class TaskTests(unittest.TestCase):
     def test_graph_ready_and_moves(self):
         self.assertEqual(self.out("add", "Form", "--label", "ui", "--body", "Posts to /login."), "1")
         self.out("add", "API", "--field", "agent=codex", "--field", 'fallback=["claude"]')
-        self.out("add", "Login", "--type", "epic", "--dep", "1", "--dep", "2")
+        self.out("add", "Login", "--type", "feature", "--dep", "1", "--dep", "2")
         self.out("dep", "1", "2")
+        self.assertEqual([t["id"] for t in self.js("list", "--ready")], [])  # drafts
+        self.assertEqual(self.js("release", "1"), [2, 1])
+        self.assertEqual(self.js("show", "3")["status"], "draft")
         self.assertEqual([t["id"] for t in self.js("list", "--ready")], [2])
         t = self.js("show", "2")
         self.assertEqual(t["fields"], {"agent": "codex", "fallback": ["claude"]})
@@ -81,8 +84,8 @@ class TaskTests(unittest.TestCase):
         self.out("move", "2", "done", "--reason", "merged")
         self.assertEqual([t["id"] for t in self.js("list", "--ready")], [1])
         self.assertIn("dependency cycle", self.run_tasks("dep", "2", "3", check=False).stderr)
-        self.assertEqual([e["event"] for e in self.js("log", "2")], ["created", "moved", "moved"])
-        self.assertEqual(set(self.js("show", "2")["times"]), {"open", "work", "done"})
+        self.assertEqual([e["event"] for e in self.js("log", "2")], ["created", "moved", "moved", "moved"])
+        self.assertEqual(set(self.js("show", "2")["times"]), {"draft", "open", "work", "done"})
 
     def test_sections_open_at_a_status(self):
         self.out("add", "API")
@@ -90,6 +93,7 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("show", "1")["sections"], [])
         self.assertEqual(len(self.js("show", "1", "--all")["sections"]), 1)
         self.assertEqual(self.js("show", "1", "--all", scope=1)["sections"], [])
+        self.out("release", "1")
         self.out("move", "1", "work")
         self.out("move", "1", "done")
         self.out("move", "1", "repeat")
@@ -114,17 +118,17 @@ class TaskTests(unittest.TestCase):
         self.out("add", "A")
         self.out("label", "1", "x", scope=1)
         self.out("finding", "1", "the cache is never cleared")
-        self.out("move", "1", "work")
-        r = self.run_tasks("move", "1", "done", env={"HOOK_REFUSE": "1"}, check=False)
+        self.out("move", "1", "open")
+        r = self.run_tasks("move", "1", "work", env={"HOOK_REFUSE": "1"}, check=False)
         self.assertIn("move refused", r.stderr)
         self.assertIn("not now", r.stderr)
-        self.assertEqual(self.js("show", "1")["status"], "work")
+        self.assertEqual(self.js("show", "1")["status"], "open")
         self.assertEqual(self.hooks(), [
             {"ECHO_TRIGGER": "echo:task-created", "ECHO_TASK_ID": "1"},
             {"ECHO_TRIGGER": "echo:task-changed", "ECHO_TASK_ID": "1", "ECHO_TASK_CHANGE": "label"},
             {"ECHO_TRIGGER": "echo:finding-added", "ECHO_TASK_ID": "1", "ECHO_FINDING_ID": "1"},
-            {"ECHO_TRIGGER": "echo:task-pre-move", "ECHO_TASK_ID": "1", "ECHO_TASK_FROM": "open", "ECHO_TASK_TO": "work"},
-            {"ECHO_TRIGGER": "echo:task-moved", "ECHO_TASK_ID": "1", "ECHO_TASK_FROM": "open", "ECHO_TASK_TO": "work"},
+            {"ECHO_TRIGGER": "echo:task-pre-move", "ECHO_TASK_ID": "1", "ECHO_TASK_FROM": "draft", "ECHO_TASK_TO": "open"},
+            {"ECHO_TRIGGER": "echo:task-moved", "ECHO_TASK_ID": "1", "ECHO_TASK_FROM": "draft", "ECHO_TASK_TO": "open"},
         ])
         self.assertEqual(self.js("show", "1")["findings"][0]["text"], "the cache is never cleared")
 
@@ -132,6 +136,7 @@ class TaskTests(unittest.TestCase):
         (self.repo / "_echo/scripts/tasks.d/review.json").write_text(
             json.dumps({"statuses": ["check"], "moves": [["work", "check"], ["check", "done"]]}), encoding="utf-8")
         self.out("add", "A")
+        self.out("move", "1", "open")
         self.out("move", "1", "work")
         self.out("move", "1", "check")
         self.out("move", "1", "done")

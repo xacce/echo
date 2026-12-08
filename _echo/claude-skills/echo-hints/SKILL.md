@@ -35,6 +35,10 @@ their answer on that specific record.
 4. Wait for the user: agree, edit, or reject. Never apply without their answer.
 5. Apply, then close the record:
    `python _echo/echo.py hint resolve <id> applied|rejected "<what was done / why>"`.
+   If `python _echo/echo.py run compress --help` works (bundle `compress`), apply an accepted hint with
+   `python _echo/echo.py run compress hint <id> --area <area> [--tag <tag>] [--text "<whole new text>"]`
+   instead of `set` and `resolve`: the runner compresses the text with a cheap model, `set`s it and resolves
+   the hint. Without `--text` the hint joins the current text; `--text` may be in any language.
    Every command prints what it did; `python _echo/echo.py validate` must print nothing.
 6. Next record. At the end, list what was applied and rejected, and commit `_echo/` changes.
 

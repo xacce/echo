@@ -174,7 +174,7 @@ class ProjectInstallTests(unittest.TestCase):
     def test_install_with_bundles(self):
         repo = make_git_dir(self)
         out = install(SOURCE, repo, ["slots", "unity-limits"])
-        self.assertEqual(out[:5], ["installed core 2", "installed pr 1", "installed slots 5", "installed file-limits 2",
+        self.assertEqual(out[:5], ["installed core 2", "installed pr 1", "installed slots 6", "installed file-limits 2",
                                    "installed unity-limits 2"])
         for p in ("_echo/bundles/slots/bundle.json", "_echo/scripts/slots.py", "_echo/checks/slot_guard.py",
                   "_echo/checks/core_validation.py", "_echo/checks/max_assembly_lines_unity.py", "_echo/knowledge/slots.md",

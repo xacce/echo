@@ -34,7 +34,8 @@ def _parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("validate"); s.add_argument("files", nargs="*", type=Path)
     sub.add_parser("build")
-    sub.add_parser("index", help="rebuild _echo/index.md and link it from CLAUDE.md / AGENTS.md")
+    sub.add_parser("index", help="rebuild _echo/index.md and link it from CLAUDE.md / AGENTS.md "
+                   "(private mode: CLAUDE.local.md)")
     sub.add_parser("migrate", help="list what the project must change for echo; exit 1 if anything")
     sub.add_parser("version", help="installed echo version and the version the project has migrated to")
     s = sub.add_parser("migrations", help="print the pending echo migrations; exit 1 if any")
@@ -59,9 +60,8 @@ def _parser() -> argparse.ArgumentParser:
     s = sub.add_parser("install"); s.add_argument("repo", type=Path); s.add_argument("--bundle", action="append", default=[])
     s.add_argument("--private", action="store_true", help="only you use echo in this repo: the team's files and "
                    "agents never see it")
-    s.add_argument("--slots", type=int, help="slot count, kept in _echo/config.json")
     s = sub.add_parser("local", help="private mode: write this worktree's CLAUDE.local.md link and agent skills")
-    s.add_argument("args", nargs=argparse.REMAINDER, help="ignored (git hook args)")
+    s.add_argument("args", nargs=argparse.REMAINDER, help="git:post-checkout args; a file checkout (flag 0) is skipped")
 
     t = sub.add_parser("trigger").add_subparsers(dest="trigger_cmd", required=True)
     for name in ("add", "remove"):
@@ -219,7 +219,7 @@ def _run_script(proj, args) -> int:
 def run(args) -> int:
     if args.cmd == "install":
         from echo_lib.install import install
-        for line in install(Path(__file__).resolve().parent, args.repo, args.bundle, args.private, args.slots):
+        for line in install(Path(__file__).resolve().parent, args.repo, args.bundle, args.private):
             print(line)
         return 0
     proj = Project(args.root or _git_root())
@@ -241,6 +241,8 @@ def run(args) -> int:
     if args.cmd == "run":
         return _run_script(proj, args)
     if args.cmd == "local":
+        if _rest(args.args)[2:3] == ["0"]:
+            return 0
         for f in local.ensure(proj):
             print(f"wrote {f}")
         return 0

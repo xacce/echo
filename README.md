@@ -38,18 +38,25 @@ Then run `python _echo/echo.py migrate`: it lists what the project must change (
 You alone use echo in a shared repo; the team works as before:
 
 ```
-python echo/echo.py install <path-to-your-repo> --private [--slots N] [--bundle NAME ...]
+python echo/echo.py install <path-to-your-repo> --private [--bundle NAME ...]
 ```
 
-- `_echo/` is committed as usual (with `_echo/config.json`: `mode: private`, `slots`); `_echo/.gitattributes`
-  marks its files generated, so GitHub folds them in PR diffs.
-- The link to `_echo/index.md` goes to `CLAUDE.local.md`, the skills to `.claude/skills/echo*`; both are in
-  `.gitignore`. `CLAUDE.md` / `AGENTS.md` stay untouched, so the team's agents never see echo; Codex reads only
-  `AGENTS.md` and does not see it either.
+- `_echo/` is committed as usual (with `_echo/config.json`: `mode: private`); `_echo/.gitattributes` marks its
+  files generated, so GitHub folds them in PR diffs.
+- The link to `_echo/index.md` goes to `CLAUDE.local.md` (with `@AGENTS.md` first in an `AGENTS.md`-only repo:
+  Claude Code skips `AGENTS.md` once `CLAUDE.local.md` exists), the skills to `.claude/skills/echo*`. Both are
+  ignored in `.git/info/exclude`, per clone, on every branch; the team's `.gitignore` is not touched.
+  `CLAUDE.md` / `AGENTS.md` carry no link, so neither the team's agents nor Codex see echo.
+- On top of a shared install, `--private` removes the link from `CLAUDE.md` / `AGENTS.md` (an emptied file is
+  deleted) and untracks `.claude/skills/echo*`; commit that.
 - `migrate` and the core check leave nested `CLAUDE.md` / `AGENTS.md` alone: they are the team's.
 - Each worktree gets its local files from `python _echo/echo.py local`, bound to `git:post-checkout`; slots write
-  them on creation. On a new clone: `python _echo/echo.py local` and `trigger install`.
-- `core.hooksPath` inside the repo: no hooks are installed (they would reach the team).
+  them on creation. A failing `post-*` hook never fails the git command. On a new clone: `python _echo/echo.py
+  local` and `trigger install`.
+- `core.hooksPath` on the team's tracked hooks: echo writes no hooks there, install says so; commit checks then
+  do not run, and a new worktree needs `python _echo/echo.py local`.
+- Team linters, spellcheck or CI that scan the whole tree also see `_echo/` (Python, Markdown): exclude it there
+  if they complain.
 
 ## Update echo
 
@@ -170,7 +177,7 @@ A project binds its own PR rules to `echo:pre-pr`; their output tells the agent 
 ### Slots
 
 N prepared git worktrees next to the repo (`<repo>/../<repo-name>.slots/<n>`), N from `slots` in
-`_echo/config.json`, else a line `echo-slots: N` in the root `CLAUDE.md` / `AGENTS.md` (default 3). `pr start` reserves a slot, `pr open` from a
+`_echo/config.json` (set with `run slots count N`), else a line `echo-slots: N` in the root `CLAUDE.md` / `AGENTS.md` (default 3). `pr start` reserves a slot, `pr open` from a
 slot frees it (`echo:post-pr`). Through `python _echo/echo.py run slots`:
 
 | Command | What |
@@ -179,6 +186,7 @@ slot frees it (`echo:post-pr`). Through `python _echo/echo.py run slots`:
 | `status` | slots and who holds them |
 | `reserve TASK [--branch B]` | take a free slot, start `task/TASK` from the current main; fails when all are taken |
 | `release [--slot N] [--force]` | free a slot without a PR; the branch stays |
+| `count [N]` | print the slot count, or set it in `_echo/config.json` |
 
 Check: a commit inside a slot needs the slot reserved and on its branch (`slot_guard.py`, pre-commit).
 Knowledge: tag `code` says to work only in the slot's folder.
@@ -266,7 +274,7 @@ English only: cyrillic is rejected in knowledge and dictionaries. Hints may be i
 | `trigger add\|remove TRIGGER SCRIPT [ARG ..]`, `trigger list\|install`, `trigger run TRIGGER [-- ARG ..]` | triggers |
 | `bundle list\|validate`, `bundle install\|remove NAME`, `bundle upgrade [NAME ..]` (`--keep`/`--take`) | bundles |
 | `run NAME [ARG ..]` | run `_echo/scripts/NAME.py` |
-| `install REPO [--private] [--slots N] [--bundle NAME ..]` | install into a repo |
+| `install REPO [--private] [--bundle NAME ..]` | install into a repo |
 | `local` | private mode: write this worktree's `CLAUDE.local.md` and `.claude/skills/echo*` |
 
 Nothing is deleted for real: removed knowledge and every decision stay in `history.jsonl`.

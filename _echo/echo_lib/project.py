@@ -122,13 +122,20 @@ class Project:
         return self.echo_dir / "config.json"
 
     def config(self) -> dict:
-        """`_echo/config.json`: `mode` (`private` = only one developer of the repo uses echo), `slots`."""
+        """`_echo/config.json`: `mode` (`private` = only one developer of the repo uses echo); bundles keep
+        their settings there too (`slots`)."""
         if not self.config_path.exists():
             return {}
         try:
-            return json.loads(self.config_path.read_text(encoding="utf-8-sig"))
+            cfg = json.loads(self.config_path.read_text(encoding="utf-8-sig"))
         except ValueError as e:
             raise EchoError(f"_echo/config.json: {e}")
+        if not isinstance(cfg, dict):
+            raise EchoError("_echo/config.json: expected an object")
+        return cfg
+
+    def save_config(self, cfg: dict) -> None:
+        write_text(self.config_path, json.dumps(cfg, indent=1) + "\n")
 
     @property
     def private(self) -> bool:

@@ -42,3 +42,4 @@
 {"time": "2026-12-08T13:10:21+00:00", "event": "bundle_upgraded", "sha": "de4e98c47dde5350d9f541e515b3566b857e4c6c", "name": "core", "old": "1", "new": "2"}
 {"time": "2026-12-08T13:28:54+00:00", "event": "created", "sha": "de4e98c47dde5350d9f541e515b3566b857e4c6c", "id": "20261208-132854-add0", "kind": "hint"}
 {"time": "2026-12-08T13:30:39+00:00", "event": "migrated", "sha": "e4cc0763e289dd7fba8900d19ce95cd6d42f120a", "old": "0.5.0", "new": "0.6.0"}
+{"time": "2026-12-08T13:57:31+00:00", "event": "resolved", "sha": "176c36cf967a2a373e858b86870827c5ab1725ac", "id": "20261208-132854-add0", "decision": "rejected", "comment": "fixed in the test: setUp resolves the temp dir"}

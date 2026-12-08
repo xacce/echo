@@ -1,16 +1,14 @@
-import json
 import shutil
 from pathlib import Path
 
 from . import bundles, index, local, triggers, versions
 from .errors import EchoError
-from .project import Project, write_text
+from .project import Project
 
 IGNORE_LINE = "_echo/base.json"
 
 
-def install(source: Path, repo: Path, bundle_names: list[str] = (), private: bool = False,
-            slots: int | None = None) -> list[str]:
+def install(source: Path, repo: Path, bundle_names: list[str] = (), private: bool = False) -> list[str]:
     """`private`: only this developer of the repo uses echo (see echo_lib/local.py); a private install stays
     private on reinstall."""
     source, repo = Path(source).resolve(), Path(repo).resolve()
@@ -19,14 +17,11 @@ def install(source: Path, repo: Path, bundle_names: list[str] = (), private: boo
     proj = Project(repo)
     target = proj.echo_dir
     target.mkdir(exist_ok=True)
-    private = private or proj.private
-    if private or slots is not None:
-        cfg = proj.config()
-        if private:
-            cfg["mode"] = "private"
-        if slots is not None:
-            cfg["slots"] = slots
-        write_text(proj.config_path, json.dumps(cfg, indent=1) + "\n")
+    out = []
+    if private and not proj.private:
+        out += local.unshare(proj)
+        proj.save_config({**proj.config(), "mode": "private"})
+    private = proj.private
 
     existing = (target / "echo.py").exists()
     old_version = versions.installed(proj)
@@ -59,8 +54,7 @@ def install(source: Path, repo: Path, bundle_names: list[str] = (), private: boo
 
     gitignore = repo / ".gitignore"
     lines = gitignore.read_text(encoding="utf-8").splitlines() if gitignore.exists() else []
-    have = {l.strip() for l in lines}
-    add = [l for l in [IGNORE_LINE] + (local.ignore_lines(proj) if private else []) if l not in have]
+    add = [] if private or IGNORE_LINE in {l.strip() for l in lines} else [IGNORE_LINE]  # private: info/exclude
     if add:
         prefix = "" if not lines or gitignore.read_text(encoding="utf-8").endswith("\n") else "\n"
         with gitignore.open("a", encoding="utf-8", newline="\n") as f:
@@ -70,11 +64,14 @@ def install(source: Path, repo: Path, bundle_names: list[str] = (), private: boo
         # a fresh install has nothing to migrate; an install older than versioning starts from 0.0.0
         versions.set_migrated(proj, old_version or ("0.0.0" if existing else versions.installed(proj)))
     index.write(proj)
-    out = []
     if private:
+        local.exclude(proj)
         local.ensure(proj)
         triggers.add(proj, local.POST_CHECKOUT)
         triggers.install_hooks(proj)
+        if triggers.team_hooks(proj):
+            out.append(f"core.hooksPath {triggers.hooks_dir(proj)} holds the team's hooks: echo writes none, so "
+                       "commit checks do not run; in a new worktree run `python _echo/echo.py local`")
     pending = versions.pending(proj)
     if pending:
         out.append(f"echo {versions.installed(proj)}: {len(pending)} migration(s) to apply: "

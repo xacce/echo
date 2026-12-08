@@ -233,13 +233,30 @@ class Runner:
 
     # --- watching ---
 
+    def learn_session(self, a: Active) -> None:
+        """codex picks its session id itself and prints it in the log: kept on the run and the task once seen."""
+        if a.job.get("session") or a.job.get("resume"):
+            return
+        sid = agents.session_of(a.job)
+        if sid:
+            a.job["session"] = sid
+            chat = agents.chat_file(a.job)
+            self.db.update_run(a.rid, session=sid, chat=str(chat) if chat else None)
+            self.store.field(a.task, "session", sid)
+
     def stuck(self, a: Active) -> str | None:
-        chat = Path(self.db.run(a.rid)["chat"] or a.job["log"])
-        since_cmd = agents.running_command(chat)
+        run = self.db.run(a.rid)
+        if run["chat"] and run["chat"] == a.job["log"]:
+            fresh = agents.chat_file(a.job)  # a transcript can appear after the start
+            if fresh and str(fresh) != run["chat"] and fresh.exists():
+                self.db.update_run(a.rid, chat=str(fresh))
+                run = self.db.run(a.rid)
+        chat = Path(run["chat"] or a.job["log"])
+        since_cmd = agents.running_command(chat, a.job["backend"], run["session"])
         if since_cmd:
             hours = ago(since_cmd) / 3600
             return f"one command has run for {hours:.1f} h" if hours > self.cfg["command_hours"] else None
-        started = self.db.run(a.rid)["started"]
+        started = run["started"]
         activity = min(ago(started), *(time.time() - p.stat().st_mtime for p in {chat, Path(a.job["log"])}
                                          if p.exists()))
         minutes = activity / 60
@@ -247,6 +264,7 @@ class Runner:
 
     def watch(self) -> None:
         for rid, a in list(self.active.items()):
+            self.learn_session(a)
             code = a.proc.poll()
             if code is not None:
                 self.finished(a, code)

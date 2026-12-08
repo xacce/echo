@@ -13,31 +13,37 @@ The agent's own output files are the caller's business; this script only runs th
 
 Backends:
 - claude: `claude -p --model M [--effort E]`, permissions bypassed, prompt + message on stdin.
-- codex: `codex exec -m M [-c model_reasoning_effort=E]`, sandbox and approvals bypassed, prompt + message on stdin.
-- opencode: `opencode run --standalone -m M[#E] --auto -f TASK`, TASK = prompt + message in one file (next to the
-  log): on Windows opencode is a .cmd shim that cuts a multi-line argument. `--standalone` is required: without it
-  the session keeps running in the background service after the client is killed.
+- codex: `codex exec [resume ID] -m M [-c model_reasoning_effort=E]`, sandbox and approvals bypassed, prompt +
+  message on stdin.
+- opencode: `opencode run --standalone -m M[#E] --auto --session ID -f TASK`, TASK = prompt + message in one file
+  (next to the log): on Windows opencode is a .cmd shim that cuts a multi-line argument. `--standalone` is required:
+  without it the session keeps running in the background service after the client is killed.
 - script: `python M` (M = a .py path), prompt + message on stdin, ECHO_AGENT_SESSION / ECHO_AGENT_RESUME set: a
   project's own agent wrapper, or a stand-in for tests.
-Sessions (an id given at start, resume, the chat file): claude and script; codex and opencode start a new session
-every time.
+Sessions (resume, the chat file): every backend. claude, opencode and script take the id given at start; codex
+picks its own and prints it in the log (`session_of`). Chat: claude's and codex's JSONL transcripts; the log for
+opencode (its chat is in its database, where `running_command` looks) and script.
+A CLI not on PATH is also looked for where its desktop app puts it on Windows.
 """
 import argparse
+import glob
 import json
 import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 BACKENDS = ("claude", "codex", "opencode", "script")
-SESSION_BACKENDS = ("claude", "script")
+SESSION_BACKENDS = BACKENDS
 TIMEOUT_CODE, MISSING_CODE = 124, 127
 IGNORED_CHANGES = ("_echo/hits.jsonl",)  # echo's own usage stats, written by any agent that loads knowledge
 
@@ -46,7 +52,7 @@ def command(job: dict) -> tuple[list[str], str | None]:
     """The CLI argv and its stdin text for a job."""
     backend, model, effort = job["backend"], job["model"], job.get("effort")
     message = job.get("message") or ""
-    if job.get("resume") and backend in SESSION_BACKENDS:
+    if job.get("resume"):
         stdin = message + "\n"
     else:
         prompt = Path(job["prompt_file"]).read_text(encoding="utf-8")
@@ -59,19 +65,22 @@ def command(job: dict) -> tuple[list[str], str | None]:
             argv += ["--session-id", job["session"]]
         return argv + (["--effort", effort] if effort else []), stdin
     if backend == "codex":
-        argv = ["codex", "exec", "-m", model, "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"]
+        argv = ["codex", "exec"] + (["resume", job["resume"]] if job.get("resume") else [])
+        argv += ["-m", model, "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"]
         return argv + (["-c", f"model_reasoning_effort={effort}"] if effort else []) + ["-"], stdin
     if backend == "opencode":
         # The message goes into the attached file, not argv: on Windows opencode is a .cmd shim and cmd.exe
         # cuts a multi-line argument at its first line break.
-        task = Path(job["prompt_file"])
-        if message:
+        task = None if job.get("resume") else Path(job["prompt_file"])
+        if message or task is None:
             task = Path(job["log"]).with_suffix(".task.md") if job.get("log") else \
                 Path(tempfile.mkstemp(suffix=".md", prefix="agents-task-")[1])
             task.parent.mkdir(parents=True, exist_ok=True)
             task.write_text(stdin, encoding="utf-8")
         m = f"{model}#{effort}" if effort else model
-        argv = ["opencode", "run", "--standalone", "-m", m, "--auto", "-f", str(task)]
+        sid = job.get("resume") or job.get("session")
+        argv = ["opencode", "run", "--standalone", "-m", m, "--auto"] + (["--session", sid] if sid else [])
+        argv += ["-f", str(task)]
         return argv + ["Execute the task in the attached file."], None
     if backend == "script":
         return [sys.executable, model], stdin
@@ -84,13 +93,39 @@ def timeout_of(job: dict) -> float | None:
 
 
 def new_session(backend: str) -> str | None:
-    """A fresh session id for a backend that takes one, else None."""
-    return str(uuid.uuid4()) if backend in SESSION_BACKENDS else None
+    """A fresh session id for a backend that takes one at start; None for codex, which picks its own."""
+    if backend == "opencode":
+        return "ses_echo" + uuid.uuid4().hex
+    return str(uuid.uuid4()) if backend in ("claude", "script") else None
+
+
+def session_of(job: dict) -> str | None:
+    """The job's session id: the one it was given, or for codex the one it printed in the log."""
+    sid = job.get("resume") or job.get("session")
+    if sid or job["backend"] != "codex" or not job.get("log") or not Path(job["log"]).exists():
+        return sid
+    with open(job["log"], encoding="utf-8", errors="replace") as f:
+        head = f.read(16384)
+    m = re.search(r"^session id: ([0-9a-f-]{36})\s*$", head, re.M)
+    return m.group(1) if m else None
+
+
+def codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def opencode_db() -> Path:
+    base = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
+    return Path(base) / "opencode" / "opencode.db"
 
 
 def chat_file(job: dict) -> Path | None:
-    """The file the agent writes its chat to: claude's session transcript; the log for the other backends."""
-    sid = job.get("resume") or job.get("session")
+    """The file the agent writes its chat to: claude's or codex's session transcript; the log for the others."""
+    sid = session_of(job)
+    if job["backend"] == "codex" and sid:
+        found = glob.glob(str(codex_home() / "sessions" / "*" / "*" / "*" / f"rollout-*-{sid}.jsonl"))
+        if found:
+            return Path(found[0])
     if job["backend"] == "claude" and sid:
         base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
         cwd = str(Path(job.get("cwd") or os.getcwd()).resolve())
@@ -102,9 +137,14 @@ def chat_file(job: dict) -> Path | None:
     return Path(job["log"]) if job.get("log") else None
 
 
-def running_command(chat: Path | None) -> str | None:
-    """When the agent waits for a command it started (a tool call with no result yet in a JSONL transcript): the
-    time the call was made, as in the transcript. None otherwise, or when the chat is not a transcript."""
+CALLS = ("function_call", "custom_tool_call", "local_shell_call")  # codex transcript items
+
+
+def running_command(chat: Path | None, backend: str = "", session: str | None = None) -> str | None:
+    """When the agent waits for a command it started (a tool call with no result yet): the time the call was made,
+    an ISO string. Read from claude's or codex's JSONL transcript, or opencode's database. None otherwise."""
+    if backend == "opencode" and session:
+        return _opencode_running(session)
     if chat is None or chat.suffix != ".jsonl" or not chat.exists():
         return None
     with open(chat, "rb") as f:
@@ -114,8 +154,16 @@ def running_command(chat: Path | None) -> str | None:
     for raw in lines:
         try:
             e = json.loads(raw)
+            item = e.get("payload") if e.get("type") == "response_item" else None
             content = e.get("message", {}).get("content")
         except (ValueError, AttributeError):
+            continue
+        if isinstance(item, dict):
+            kind = item.get("type", "")
+            if kind in CALLS:
+                pending[item.get("call_id")] = e.get("timestamp", "")
+            elif kind.endswith("_output"):
+                pending.pop(item.get("call_id"), None)
             continue
         for part in content if isinstance(content, list) else []:
             if isinstance(part, dict) and part.get("type") == "tool_use":
@@ -123,6 +171,37 @@ def running_command(chat: Path | None) -> str | None:
             elif isinstance(part, dict) and part.get("type") == "tool_result":
                 pending.pop(part.get("tool_use_id"), None)
     return min(pending.values()) if pending else None
+
+
+def _opencode_running(session: str) -> str | None:
+    db = opencode_db()
+    if not db.exists():
+        return None
+    try:
+        c = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = c.execute("SELECT time_created, data FROM session_part WHERE session_id=? AND type='tool' "
+                             "ORDER BY time_created DESC LIMIT 50", (session,)).fetchall()
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return None
+    times = [t for t, data in rows if json.loads(data).get("state", {}).get("status") in ("pending", "running")]
+    if not times:
+        return None
+    return datetime.fromtimestamp(min(times) / 1000, timezone.utc).isoformat(timespec="seconds")
+
+
+def find_exe(name: str) -> str | None:
+    """The CLI's path: on PATH, else where the codex or opencode desktop app keeps it on Windows."""
+    exe = shutil.which(name)
+    if exe or os.name != "nt":
+        return exe
+    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    places = {"codex": local / "OpenAI" / "Codex" / "bin" / "*" / "codex.exe",
+              "opencode": local / "Programs" / "ai.opencode.desktop" / "resources" / "opencode-cli.exe"}
+    found = glob.glob(str(places[name])) if name in places else []
+    return max(found, key=os.path.getmtime) if found else None
 
 
 def _kill_tree(p: subprocess.Popen) -> None:
@@ -145,7 +224,7 @@ def start(job: dict, out) -> subprocess.Popen | None:
     """Starts the job's agent writing to the open file `out`; None when its CLI is not found (said in `out`).
     `env` in the job adds environment variables."""
     argv, stdin = command(job)
-    exe = shutil.which(argv[0])
+    exe = find_exe(argv[0])
     if exe is None:
         out.write(f"{argv[0]}: command not found\n")
         out.flush()

@@ -132,13 +132,25 @@ def unset_text(project, area: str, tag: str, ref: str | None = None, file: str |
     build(project)
 
 
+def _gone_with(area: str, name: str, areas) -> bool:
+    """A subtree goes deepest first, one notification per area, with the whole subtree already out of the
+    dictionary: each notification drops the files of every removed area on `name`'s branch, so that no file
+    is left with an unknown area in between."""
+    if area == name:
+        return True
+    related = area.startswith(name + ".") or name.startswith(area + ".")
+    return related and area != ALL and not areas.is_active(area)
+
+
 def _drop(project, kind: str, name: str, ref: str | None) -> None:
     """The area or tag is gone from the dictionary: its knowledge goes too, journaled so nothing is lost."""
     sha = head_sha(project.root)
+    areas = project.areas()
     for p in knowledge_files(project):
         kf = parse_md(p)
-        if kind == "area" and kf.area == name:
-            append_event(project, "area_removed", sha, name=name, path=_rel(project, p), content=read_md(p), ref=ref)
+        if kind == "area" and _gone_with(kf.area, name, areas):
+            append_event(project, "area_removed", sha, name=kf.area, path=_rel(project, p), content=read_md(p),
+                         ref=ref)
             p.unlink()
         elif kind == "tag" and (hit := [s for s in kf.sections if s.tag == name]):
             for s in hit:

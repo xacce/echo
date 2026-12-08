@@ -170,6 +170,19 @@ class NestedBundleTests(unittest.TestCase):
         bundles.remove(self.proj, "kit", mode="take")
         self.assertEqual(self.proj.areas().active, [])
 
+    def test_keep_on_a_child_keeps_its_parent(self):
+        bundles.install(self.proj, self.src, "kit")
+        self.assertEqual(echo(self.root, "area", "describe", "tests.unit", "Our unit tests.").returncode, 0)
+        bundles.remove(self.proj, "kit", mode="keep")
+        self.assertEqual(self.proj.areas().active, ["tests", "tests.unit"])
+
+    def test_missing_parent_stops_the_install_before_its_includes(self):
+        make_bundle(self.src, "suite", includes=["kit"], areas={"own": "Own."})
+        with self.assertRaisesRegex(EchoError, "'qa' is not an area"):
+            bundles.install(self.proj, self.src, "suite", areas={"own": "qa.own"})
+        self.assertNotIn("kit", bundles.load_record(self.proj))
+        self.assertEqual(self.proj.areas().active, [])
+
     def test_validate_wants_the_parent_declared(self):
         make_bundle(self.src, "orphan", includes=["catalog"], areas={"a.b": "Child."})
         self.assertTrue(any("'a.b'" in e and "parent" in e for e in bundles.validate(self.src)))

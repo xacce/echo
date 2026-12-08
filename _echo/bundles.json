@@ -12,7 +12,7 @@
    "file:scripts/catalog.py": "e3c4c8b1448e44aa",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "70413d1d60164592",
-   "file:scripts/catalog_lib/changes.py": "0b9f1728ee8f3175",
+   "file:scripts/catalog_lib/changes.py": "68138c70ba22ebdd",
    "file:scripts/catalog_lib/index.py": "a7bef7122eb69e3f",
    "file:scripts/catalog_lib/knowledge.py": "ed8fb69b442e5635",
    "file:scripts/catalog_lib/limits.py": "c2a1502a47508ad5",

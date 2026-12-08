@@ -110,6 +110,16 @@ class WalkDownTests(unittest.TestCase):
         self.assertEqual(list((self.root / "_echo/knowledge").glob("*.md")), [])
         self.assertEqual(self.proj.areas().active, [])
 
+    def test_remove_drops_the_knowledge_of_every_level(self):
+        changes.set_text(self.proj, "server", "code", "Server rule.")
+        changes.set_text(self.proj, "server.net", "code", "Net rule.")
+        changes.set_text(self.proj, "server.db", "code", "Db rule.")
+        changes.area_remove(self.proj, "server.net")
+        self.assertEqual(sorted(p.name for p in (self.root / "_echo/knowledge").glob("*.md")),
+                         ["server.db.md", "server.md"])
+        changes.area_remove(self.proj, "server")
+        self.assertEqual(list((self.root / "_echo/knowledge").glob("*.md")), [])
+
     def test_orphan_is_a_root_and_migrate_lists_it(self):
         (self.root / "_echo/areas.txt").write_text("legacy.part Old area.\n", encoding="utf-8")
         index.write(self.proj)

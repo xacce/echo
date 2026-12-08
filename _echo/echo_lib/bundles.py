@@ -340,14 +340,27 @@ def _foreign_children(project, key: str, items: set[str]) -> list[str]:
     return [a for a in project.areas().subtree(key[5:]) if f"area:{a}" not in items]
 
 
-def _check_parents(project, name: str, items: dict[str, str]) -> None:
+def _check_parents(project, name: str, items: dict[str, str], present: set[str] = frozenset()) -> None:
+    """Every area the bundle brings has its parent: the project's, the bundle's or one of `present` (areas
+    that bundles synced before it in the same operation bring)."""
     for key in items:
         if not key.startswith("area:") or not parent(key[5:]):
             continue
         p = parent(key[5:])
-        if f"area:{p}" not in items and not project.areas().is_active(p):
+        if f"area:{p}" not in items and p not in present and not project.areas().is_active(p):
             raise EchoError(f"bundle {name}: area {key[5:]!r} needs its parent, and {p!r} is not an area of the "
                             "project or of the bundle; add it first or map the bundle's area elsewhere")
+
+
+def _preflight(project, src: Path, plan: list[tuple[str, Bundle, dict[str, str]]]) -> None:
+    """What would stop `_sync` halfway through an install or upgrade fails here, before anything changes."""
+    present = set()
+    for name, b, amap in plan:
+        check_mapping(b, amap)
+        items = desired(b, amap)
+        _check_parents(project, name, items, present)
+        present |= {k[5:] for k in items if k.startswith("area:")}
+    _check_limits(project, src, plan)
 
 
 def _check_limits(project, src: Path, plan: list[tuple[str, Bundle, dict[str, str]]]) -> None:
@@ -478,6 +491,14 @@ def _sync(project, name: str, b: Bundle | None, mode: str | None, amap: dict[str
             ops.append((key, want))
         else:
             conflicts.append((key, old, cur, want))
+    # removing an area takes its subtree: not while an area under it stays (a conflict, another bundle's)
+    stay = [k[5:] for k in [c[0] for c in conflicts] + sorted(others) if k.startswith("area:")]
+    for op in [o for o in ops if o[0].startswith("area:") and o[1] is None]:
+        under = [a for a in stay if a.startswith(op[0][5:] + ".")]
+        if under:
+            ops.remove(op)
+            conflicts.append((op[0], old_items.get(op[0]), Blocked(f"areas under it stay: {', '.join(under)}"),
+                              None))
     if conflicts and mode is None:
         lines = [_describe_conflict(name, *c) for c in conflicts]
         raise BundleConflict(f"bundle {name}: the project changed what the bundle delivered; nothing was changed.\n"
@@ -527,7 +548,7 @@ def install(project, src: Path, name: str, mode: str | None = None, areas: dict[
     if areas and name in rec:
         raise EchoError(f"bundle {name!r} is already installed; its areas are mapped at install")
     plan = [(n, cat[n], areas if n == name and areas else {}) for n in closure(cat, name) if n not in rec]
-    _check_limits(project, src, plan)
+    _preflight(project, src, plan)
     out = []
     for n, b, amap in plan:
         out += _sync(project, n, b, mode, amap)
@@ -543,7 +564,7 @@ def upgrade(project, src: Path, names: list[str] | None = None, mode: str | None
     rec = load_record(project)
     wanted = names or sorted(rec)
     order = [n for w in wanted for n in closure(cat, w)]
-    _check_limits(project, src, [(n, cat[n], rec.get(n, {}).get("areas", {})) for n in dict.fromkeys(order)
+    _preflight(project, src, [(n, cat[n], rec.get(n, {}).get("areas", {})) for n in dict.fromkeys(order)
                                  if n not in rec or rec[n]["version"] != cat[n].version
                                  or rec[n]["items"] != _expected(project, cat[n], rec[n])])
     out = []

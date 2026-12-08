@@ -5,7 +5,7 @@ from . import triggers
 from .errors import EchoError, check_name, has_cyrillic
 from .gitinfo import head_sha_or_none as head_sha
 from .history import append_event
-from .project import DESC_LIMIT
+from .project import DESC_LIMIT, parent
 
 EVENT = "echo:dictionary-changed"
 
@@ -37,6 +37,8 @@ def _dict_add(project, kind: str, name: str, description: str, ref: str | None, 
     d = dictionary(project, kind)
     if d.is_active(name):
         raise EchoError(f"{kind} {name!r} already exists")
+    if kind == "area" and parent(name) and not d.is_active(parent(name)):
+        raise EchoError(f"area {name!r} needs its parent: add area {parent(name)!r} first")
     append_event(project, f"{kind}_added", head_sha(project.root), name=name, description=description, ref=ref)
     d.add(name, description)
     d.save()
@@ -66,14 +68,19 @@ def describe(project, kind: str, name: str, description: str, ref: str | None = 
 
 
 def _dict_remove(project, kind: str, name: str, ref: str | None, events: bool) -> None:
+    """An area goes with its whole subtree, deepest first: one event and one notification per area."""
     d = dictionary(project, kind)
     if not d.is_active(name):
         raise EchoError(f"unknown {kind} {name!r}")
-    append_event(project, f"{kind}_marked_removed", head_sha(project.root), name=name, ref=ref)
-    d.mark_removed(name)
+    names = (d.subtree(name) if kind == "area" else []) + [name]
+    sha = head_sha(project.root)
+    for n in names:
+        append_event(project, f"{kind}_marked_removed", sha, name=n, ref=ref)
+        d.mark_removed(n)
     d.save()
     if events:
-        notify(project, kind, "remove", name, ref)
+        for n in names:
+            notify(project, kind, "remove", n, ref)
 
 
 def area_remove(project, name: str, ref: str | None = None, events: bool = True) -> None:

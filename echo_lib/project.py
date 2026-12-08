@@ -7,6 +7,11 @@ ALL = "*"  # pseudo-area: tag texts that apply whatever the task's areas are
 DESC_LIMIT = 50
 
 
+def parent(area: str) -> str | None:
+    """The parent of a dot-path area (`a.b` -> `a`); None for a root."""
+    return area.rpartition(".")[0] or None
+
+
 def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8", newline="\n")
@@ -38,6 +43,19 @@ class Dictionary:
 
     def is_active(self, name: str) -> bool:
         return name in self.active
+
+    def children(self, name: str) -> list[str]:
+        """Active direct children of area `name`."""
+        return [a for a in self.active if parent(a) == name]
+
+    def subtree(self, name: str) -> list[str]:
+        """Active descendants of area `name`, deepest first (not `name` itself)."""
+        below = [a for a in self.active if a.startswith(name + ".")]
+        return sorted(below, key=lambda a: -a.count("."))
+
+    def roots(self) -> list[str]:
+        """Active areas whose parent is not active: the top of the tree, and orphans left by older projects."""
+        return [a for a in self.active if parent(a) is None or not self.is_active(parent(a))]
 
     def description(self, name: str) -> str:
         return self.descriptions.get(name, "")

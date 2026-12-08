@@ -12,7 +12,7 @@
    "file:scripts/catalog.py": "6b58cebd6438aaa4",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "6ef6590a55bb377d",
-   "file:scripts/catalog_lib/changes.py": "f6da18e32cadb099",
+   "file:scripts/catalog_lib/changes.py": "f41692617ae78c9a",
    "file:scripts/catalog_lib/index.py": "01d003a2a02a7393",
    "file:scripts/catalog_lib/knowledge.py": "0cc0b50da9b910b7",
    "file:scripts/catalog_lib/migrate.py": "e4088b187d4e38c5",

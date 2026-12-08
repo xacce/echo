@@ -167,8 +167,10 @@ def describe(project, kind: str, name: str, description: str, ref: str | None = 
 
 
 def area_remove(project, name: str, ref: str | None = None) -> None:
+    gone = project.areas().subtree(name) + [name]  # the core removes the subtree with it
     dictionary.area_remove(project, name, ref, events=False)
-    on_dictionary(project, "area", "remove", name, ref)
+    for n in gone:
+        on_dictionary(project, "area", "remove", n, ref)
 
 
 def tag_remove(project, name: str, ref: str | None = None) -> None:

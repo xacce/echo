@@ -38,6 +38,12 @@ def _parser() -> argparse.ArgumentParser:
     s = h.add_parser("resolve"); s.add_argument("id"); s.add_argument("decision", choices=list(records.DECISIONS)); s.add_argument("comment")
 
     s = sub.add_parser("request"); s.add_argument("kind", choices=["area", "tag"]); s.add_argument("name"); s.add_argument("reason"); s.add_argument("--sha")
+    s = sub.add_parser("search", help="knowledge for one or two words, best first"); s.add_argument("words", nargs="+")
+    s.add_argument("--no-count", action="store_true", help="do not count this call in stats")
+    s = sub.add_parser("keys", help="write search keys for changed knowledge with a cheap model (agents bundle)")
+    s.add_argument("--all", action="store_true", help="every section, not only the changed ones")
+    s.add_argument("--backend", default="claude"); s.add_argument("--model", default="haiku")
+    s.add_argument("--parallel", type=int, default=8)
     s = sub.add_parser("stats"); s.add_argument("--low", type=int, help="only sections with at most this many hits")
 
     k = sub.add_parser("skill", help="skills in the catalog: _echo/skills/NAME/, bound to areas and tags").add_subparsers(
@@ -76,6 +82,19 @@ def _print_stats(s: dict, low: int | None) -> None:
     print("requested, no text:")
     for x in s["missing"]:
         print(f"  {x['hits']}  {_section(x)}")
+    q = s["searches"]
+    if not q["calls"]:
+        return
+    print(f"searches: {q['calls']}; sections with stale search keys: {q['stale_keys']} (run `keys`)")
+    print("searches that found nothing:")
+    for text, n in q["nothing"]:
+        print(f"  {n}  {text}")
+    print("most frequent searches:")
+    for text, n in q["top"]:
+        print(f"  {n}  {text}")
+    print("sections no search found:")
+    for x in q["never"]:
+        print(f"  {_section(x)}")
 
 
 def _skill(proj, args) -> None:
@@ -137,6 +156,16 @@ def run(proj, args) -> int:
         else:
             records.resolve(proj, args.id, args.decision, args.comment)
             print(f"{args.id} {args.decision}")
+    elif args.cmd == "search":
+        from catalog_lib.search import search
+        if len(args.words) > 2:
+            raise EchoError("search takes one or two words")
+        sys.stdout.write(search(proj, args.words, count=not args.no_count))
+    elif args.cmd == "keys":
+        from catalog_lib.search import make_keys
+        r = make_keys(proj, args.all, args.backend, args.model, args.parallel)
+        print(f"keys made: {r['made']}, failed: {r['failed']}, sections left without fresh keys: {r['stale']}")
+        return 1 if r["failed"] else 0
     elif args.cmd == "stats":
         from catalog_lib.stats import stats
         _print_stats(stats(proj), args.low)

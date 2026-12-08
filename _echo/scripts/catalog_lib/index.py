@@ -16,6 +16,8 @@ Before any task:
 2. Run `python _echo/echo.py prompt [--area A ...] [--tag T ...]` and follow what it prints.
 3. Areas nest: `prompt` lists the children of every area it was given. When a child fits the task, run `prompt`
    again with the child (`--area parent.child`) and the same tags. Go down only as far as the task needs.
+4. Not sure which area holds it: `python _echo/echo.py search WORD [WORD]` (one or two words of the task)
+   prints the matching knowledge from every area and tag, best first.
 
 Learned a rule the next agent should know: `python _echo/echo.py hint add [--area A] [--tag T] "text"`.
 An area or tag you need is missing: `python _echo/echo.py request area|tag NAME "why"`.

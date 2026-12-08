@@ -27,7 +27,11 @@ def read_md(path: Path) -> str:
 
 
 def parse_md(path: Path) -> KnowledgeFile:
-    lines = read_md(path).split("\n")
+    return parse_text(read_md(path), path)
+
+
+def parse_text(text: str, path: Path) -> KnowledgeFile:
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     area = lines[0].lstrip("#").strip() if lines else ""
     kf = KnowledgeFile(path=path, area=area, lines=lines)
     buf: list[str] = []

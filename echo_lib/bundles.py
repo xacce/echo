@@ -3,9 +3,10 @@
 Source: `bundles/<name>/bundle.json` plus `bundles/<name>/files/{checks,scripts,knowledge,skills,claude-skills}/...`,
 copied into `_echo/` (`files/skills/<skill>/` makes catalog skills, `skills` in bundle.json binds them;
 `files/claude-skills/<skill>/` and `link` are placed for the agent by echo_lib/local.py). Knowledge and catalog
-skills need the `catalog` bundle. A bundle's areas can be mapped onto the project's (`install --area FROM=TO`):
-the area items, the first line of its knowledge files and its skill bindings follow the mapping, kept in
-`_echo/bundles.json`. After install the content is ordinary project content. `_echo/bundles.json` remembers what each
+skills need the `catalog` bundle. Areas nest by dots; a bundle's areas can be mapped onto the project's
+(`install --area FROM=TO`, FROM's children follow it): the area items, the first line of its knowledge files and its
+skill bindings follow the mapping, kept in `_echo/bundles.json`. A bundle never makes the knowledge of an area and
+a tag longer than the catalog allows: such an install or upgrade is refused before anything changes. After install the content is ordinary project content. `_echo/bundles.json` remembers what each
 installed bundle delivered (version and items), so it can be upgraded or removed later without touching what
 the project changed: such items are conflicts, and the user decides (`keep` the project's, or `take` the bundle's).
 """
@@ -22,9 +23,7 @@ from . import changes, local, triggers
 from .errors import EchoError, check_name, has_cyrillic
 from .gitinfo import head_sha_or_none as head_sha
 from .history import append_event
-from .project import ALL, write_text
-
-TAG_LIMIT = 500  # the catalog's limit for the text of one tag in one area
+from .project import ALL, parent, write_text
 
 DEST_DIRS = ("checks", "scripts", "knowledge", "skills", "claude-skills")
 KIND_ORDER = ("area", "tag", "file", "skill", "link", "trigger")
@@ -124,15 +123,16 @@ def _sections(text: str) -> tuple[str, bool, set[str]]:
     return (lines[first].strip() if first < len(lines) else ""), common, tags
 
 
-def _catalog_parser(src: Path):
-    """The knowledge parser of the catalog bundle in `src`, to check bundle knowledge; None without it."""
+def _catalog_lib(src: Path):
+    """The knowledge parser and limits of the catalog bundle in `src`, or None without it. Knowledge is the
+    catalog's format; the core uses the catalog's own code to check what bundles deliver."""
     scripts = src / CATALOG / "files" / "scripts"
-    if not (scripts / "catalog_lib" / "knowledge.py").exists():
+    if not (scripts / "catalog_lib" / "limits.py").exists():
         return None
     if str(scripts) not in sys.path:
         sys.path.append(str(scripts))
-    from catalog_lib.knowledge import parse_md
-    return parse_md
+    from catalog_lib import knowledge, limits
+    return knowledge, limits
 
 
 def validate(src: Path) -> list[str]:
@@ -140,7 +140,7 @@ def validate(src: Path) -> list[str]:
         cat = catalog(src)
     except EchoError as e:
         return [str(e)]
-    parse_md = _catalog_parser(src)
+    lib = _catalog_lib(src)
     errs = []
     for dname, b in cat.items():
         w = f"bundles/{dname}"
@@ -166,11 +166,14 @@ def validate(src: Path) -> list[str]:
                     changes.check_description(desc)
                 except EchoError as e:
                     errs.append(f"{w}: {kind} {n}: {e}")
+                if kind == "area" and parent(n) and parent(n) not in areas:
+                    errs.append(f"{w}: area {n!r}: its parent {parent(n)!r} is not declared by the bundle or its "
+                                "includes")
         for rel, p in b.files.items():
             if rel.split("/")[0] not in DEST_DIRS or "/" not in rel:
                 errs.append(f"{w}: files/{rel}: must be under one of {', '.join(DEST_DIRS)}")
             elif rel.startswith("knowledge/"):
-                errs += _check_knowledge(f"{w}/files/{rel}", p, tags, areas, parse_md)
+                errs += _check_knowledge(f"{w}/files/{rel}", p, tags, areas, lib)
         for d in ("skills", "claude-skills"):
             for skill in sorted({rel.split("/")[1] for rel in b.files if rel.startswith(f"{d}/") and rel.count("/") >= 2}):
                 if f"{d}/{skill}/SKILL.md" not in b.files:
@@ -204,10 +207,11 @@ def validate(src: Path) -> list[str]:
     return errs
 
 
-def _check_knowledge(where: str, path: Path, tags: set[str], areas: set[str], parse_md) -> list[str]:
-    if parse_md is None:
+def _check_knowledge(where: str, path: Path, tags: set[str], areas: set[str], lib) -> list[str]:
+    if lib is None:
         return [f"{where}: no {CATALOG} bundle in the source to check knowledge with"]
-    kf = parse_md(path)
+    knowledge, limits = lib
+    kf = knowledge.parse_md(path)
     errs = []
     if kf.area == ALL and kf.common:
         errs.append(f"{where}: area {ALL!r} has tag sections only")
@@ -216,8 +220,8 @@ def _check_knowledge(where: str, path: Path, tags: set[str], areas: set[str], pa
     for s in kf.sections:
         if s.tag not in tags:
             errs.append(f"{where}:{s.line}: tag {s.tag!r} is not declared by the bundle or its includes")
-        if len(s.text) > TAG_LIMIT:
-            errs.append(f"{where}:{s.line}: tag {s.tag!r}: {len(s.text)} > {TAG_LIMIT} chars")
+    errs += [f"{where}: {e}" for e in limits.problems(knowledge.merged([kf]))]
+    errs += limits.line_problems(where, kf.lines)
     if any(has_cyrillic(l) for l in kf.lines):
         errs.append(f"{where}: cyrillic is not allowed")
     return errs
@@ -229,6 +233,16 @@ def _hash(data: bytes) -> str:
     return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()[:16]
 
 
+def map_area(area: str, amap: dict[str, str]) -> str:
+    """Where the project keeps bundle area `area`: the longest mapped FROM that is the area or its ancestor
+    takes it (`tests=qa.tests` maps `tests.unit` to `qa.tests.unit`)."""
+    hits = [f for f in amap if area == f or area.startswith(f + ".")]
+    if not hits:
+        return area
+    f = max(hits, key=len)
+    return amap[f] + area[len(f):]
+
+
 def _content(b: Bundle, rel: str, amap: dict[str, str]) -> bytes:
     """The file as the project gets it: a knowledge file names the mapped area on its first line."""
     data = b.files[rel].read_bytes()
@@ -237,7 +251,7 @@ def _content(b: Bundle, rel: str, amap: dict[str, str]) -> bytes:
     lines = data.decode("utf-8-sig").replace("\r\n", "\n").split("\n")
     i = next((i for i, l in enumerate(lines) if l.strip()), None)
     if i is not None:
-        lines[i] = amap.get(lines[i].strip(), lines[i].strip())
+        lines[i] = map_area(lines[i].strip(), amap)
     return "\n".join(lines).encode("utf-8")
 
 
@@ -248,6 +262,8 @@ def check_mapping(b: Bundle, amap: dict[str, str]) -> None:
             raise EchoError(f"bundle {b.name} has no area {src!r} (areas: {', '.join(sorted(known)) or 'none'})")
         if dst != ALL:
             check_name(dst, "area")
+        elif any(a.startswith(src + ".") for a in known):
+            raise EchoError(f"bundle {b.name}: area {src!r} has children; area {ALL!r} takes none")
         elif any(_sections(p.read_text(encoding="utf-8-sig"))[:2] == (src, True)
                  for rel, p in b.files.items() if rel.startswith("knowledge/")):
             raise EchoError(f"bundle {b.name}: area {src!r} has a common text; area {ALL!r} takes tag texts only")
@@ -255,12 +271,12 @@ def check_mapping(b: Bundle, amap: dict[str, str]) -> None:
 
 def _skill_line(line: str, amap: dict[str, str]) -> str:
     skill, area, tag = line.split()
-    return f"{skill} {amap.get(area, area)} {tag}"
+    return f"{skill} {map_area(area, amap)} {tag}"
 
 
 def desired(b: Bundle, amap: dict[str, str] | None = None) -> dict[str, str]:
     amap = amap or {}
-    items = {f"area:{amap.get(n, n)}": d for n, d in b.areas.items() if amap.get(n, n) != ALL}
+    items = {f"area:{map_area(n, amap)}": d for n, d in b.areas.items() if map_area(n, amap) != ALL}
     items.update({f"tag:{n}": d for n, d in b.tags.items()})
     items.update({f"file:{rel}": _hash(_content(b, rel, amap)) for rel in b.files})
     items.update({f"skill:{_skill_line(line, amap)}": "bound" for line in b.skills})
@@ -313,25 +329,47 @@ def _in_use(project, tag: str) -> list[str]:
 
 
 @dataclass(frozen=True)
-class Collision:
+class Blocked:
     text: str
 
 
-def _collision(project, data: bytes, own: set[str]) -> Collision | None:
-    """A bundle knowledge file names a project area where the project already has the common text or a text of
-    the same tag. Until an area takes several texts, that is a conflict for the user."""
-    area, common, tags = _sections(data.decode("utf-8-sig"))
-    if area == ALL:
-        return None
-    for p in _knowledge(project):
-        rel = p.relative_to(project.echo_dir).as_posix()
-        if rel in own:
+def _foreign_children(project, key: str, items: set[str]) -> list[str]:
+    """Areas under bundle area `key` that the bundle did not deliver: the project grew them."""
+    if not key.startswith("area:"):
+        return []
+    return [a for a in project.areas().subtree(key[5:]) if f"area:{a}" not in items]
+
+
+def _check_parents(project, name: str, items: dict[str, str]) -> None:
+    for key in items:
+        if not key.startswith("area:") or not parent(key[5:]):
             continue
-        a, c, t = _sections(p.read_text(encoding="utf-8-sig"))
-        both = sorted(tags & t) + (["the common text"] if common and c else [])
-        if a == area and both:
-            return Collision(f"_echo/{rel} already has {', '.join(both)} in area {area!r}")
-    return None
+        p = parent(key[5:])
+        if f"area:{p}" not in items and not project.areas().is_active(p):
+            raise EchoError(f"bundle {name}: area {key[5:]!r} needs its parent, and {p!r} is not an area of the "
+                            "project or of the bundle; add it first or map the bundle's area elsewhere")
+
+
+def _check_limits(project, src: Path, plan: list[tuple[str, Bundle, dict[str, str]]]) -> None:
+    """The knowledge after syncing every bundle of `plan` stays within the catalog's limits."""
+    lib = _catalog_lib(src)
+    if lib is None:
+        return
+    knowledge, limits = lib
+    rec = load_record(project)
+    texts = {p.relative_to(project.echo_dir).as_posix(): p.read_text(encoding="utf-8-sig") for p in _knowledge(project)}
+    touched = set()
+    for name, b, amap in plan:
+        for key in rec.get(name, {}).get("items", {}):
+            texts.pop(key[5:], None) if key.startswith("file:knowledge/") else None
+        for rel in b.files:
+            if rel.startswith("knowledge/"):
+                texts[rel] = _content(b, rel, amap).decode("utf-8-sig")
+                touched.add(_knowledge_area(texts[rel]))
+    files = [knowledge.parse_text(t, project.echo_dir / rel) for rel, t in sorted(texts.items())]
+    errs = limits.problems(knowledge.merged(files), touched)
+    if errs:
+        raise EchoError(f"knowledge would exceed the limit; nothing was changed:\n" + "\n".join(errs))
 
 
 def _apply(project, b: Bundle | None, key: str, want: str | None, notes: list[str], amap: dict[str, str]) -> None:
@@ -391,7 +429,7 @@ def _sorted_ops(ops: list[tuple[str, str | None]]) -> list[tuple[str, str | None
 
 
 def _describe_conflict(name: str, key: str, old, cur, want) -> str:
-    if isinstance(cur, Collision):
+    if isinstance(cur, Blocked):
         return f"  {key}: {cur.text}"
     show = lambda v: "absent" if v is None else (v if not key.startswith(("file:", "trigger:")) else "present")  # noqa: E731
     if key.startswith("file:") and cur is not None and want is not None:
@@ -425,18 +463,17 @@ def _sync(project, name: str, b: Bundle | None, mode: str | None, amap: dict[str
     for key in [k for k in new_items if k.startswith("area:") and k not in old_items]:
         if current(project, key) is not None:  # the project's own area: a bundle never describes it
             del new_items[key]
+    _check_parents(project, name, new_items)
     others = {k for n, r in rec.items() if n != name for k in r["items"]}
-    own = {k[5:] for k in old_items if k.startswith("file:")}
     ops, conflicts = [], []
     for key in sorted(set(old_items) | set(new_items)):
         old, want, cur = old_items.get(key), new_items.get(key), current(project, key)
         if (want is None and key in others) or cur == want:
             continue
-        if key.startswith("file:knowledge/") and want is not None and cur is None and old is None:
-            hit = _collision(project, _content(b, key[5:], amap), own)
-            if hit:
-                conflicts.append((key, old, hit, want))
-                continue
+        grown = _foreign_children(project, key, set(old_items) | set(new_items)) if want is None else []
+        if grown and cur == old:  # removing the area would take the project's own areas under it
+            conflicts.append((key, old, Blocked(f"the project has areas under it: {', '.join(grown)}"), want))
+            continue
         if cur == old:
             ops.append((key, want))
         else:
@@ -489,12 +526,11 @@ def install(project, src: Path, name: str, mode: str | None = None, areas: dict[
     rec = load_record(project)
     if areas and name in rec:
         raise EchoError(f"bundle {name!r} is already installed; its areas are mapped at install")
+    plan = [(n, cat[n], areas if n == name and areas else {}) for n in closure(cat, name) if n not in rec]
+    _check_limits(project, src, plan)
     out = []
-    for n in closure(cat, name):
-        if n in rec:
-            continue
-        amap = areas if n == name and areas else None
-        out += _sync(project, n, cat[n], mode, amap or {})
+    for n, b, amap in plan:
+        out += _sync(project, n, b, mode, amap)
         append_event(project, "bundle_installed", head_sha(project.root), name=n, version=cat[n].version,
                      **({"areas": amap} if amap else {}))
         out.append(f"installed {n} {cat[n].version}")
@@ -507,6 +543,9 @@ def upgrade(project, src: Path, names: list[str] | None = None, mode: str | None
     rec = load_record(project)
     wanted = names or sorted(rec)
     order = [n for w in wanted for n in closure(cat, w)]
+    _check_limits(project, src, [(n, cat[n], rec.get(n, {}).get("areas", {})) for n in dict.fromkeys(order)
+                                 if n not in rec or rec[n]["version"] != cat[n].version
+                                 or rec[n]["items"] != _expected(project, cat[n], rec[n])])
     out = []
     for n in dict.fromkeys(order):
         if n not in rec:

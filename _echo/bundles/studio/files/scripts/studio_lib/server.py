@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS runners (root TEXT PRIMARY KEY, name TEXT, host TEXT,
 """
 BEAT_FIELDS = ("name", "host", "pid", "started", "threads", "busy", "version", "python", "path")
 STATIC = Path(__file__).resolve().parent / "static"
+STATIC_FILES = {"studio.js": "text/javascript; charset=utf-8", "studio.css": "text/css; charset=utf-8"}
 
 
 def now() -> str:
@@ -104,8 +105,14 @@ def cli_json(r: dict, *args: str):
 def details(r: dict) -> dict:
     if not (Path(r["root"]) / "_echo" / "echo.py").exists():
         return {"missing": True}
-    return {"status": cli_json(r, "runner", "status"), "events": cli_json(r, "runner", "log", "--tail", "30"),
-            "tasks": cli_json(r, "tasks", "list")}
+    return {"status": cli_json(r, "runner", "status"), "events": cli_json(r, "runner", "log", "--tail", "30")}
+
+
+def tasks(r: dict) -> dict:
+    """Every task in full (deps, fields, sections, findings, times) and the statuses in their order."""
+    if not (Path(r["root"]) / "_echo" / "echo.py").exists():
+        return {"missing": True}
+    return {"tasks": cli_json(r, "tasks", "list"), "statuses": cli_json(r, "tasks", "statuses")}
 
 
 def host_ok(host: str | None) -> bool:
@@ -151,13 +158,22 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         if u.path in ("/", "/index.html"):
             return self.reply(200, (STATIC / "index.html").read_bytes(), "text/html; charset=utf-8")
+        name = u.path.lstrip("/")
+        if name in STATIC_FILES:
+            return self.reply(200, (STATIC / name).read_bytes(), STATIC_FILES[name])
         if u.path == "/api/health":
             return self.reply(200, {"version": paths.version(), "pid": os.getpid()})
         if u.path == "/api/runners":
             return self.reply(200, self.db.runners())
-        if u.path == "/api/runners/details":
+        if u.path in ("/api/runners/details", "/api/tasks", "/api/tasks/log"):
             r = self.db.get(q.get("root", ""))
-            return self.reply(200, details(r)) if r else self.reply(404, {"error": "unknown runner"})
+            if not r:
+                return self.reply(404, {"error": "unknown runner"})
+            if u.path == "/api/tasks/log":
+                if not q.get("id", "").isdigit():
+                    return self.reply(400, {"error": "id is required"})
+                return self.reply(200, cli_json(r, "tasks", "log", q["id"]))
+            return self.reply(200, (details if u.path.endswith("details") else tasks)(r))
         self.reply(404, {"error": "not found"})
 
     def do_POST(self) -> None:

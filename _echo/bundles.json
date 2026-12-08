@@ -172,10 +172,12 @@
    "file:scripts/studio_lib/autostart.py": "6c5209fdfc33a060",
    "file:scripts/studio_lib/client.py": "fb25ccd8069b5fb6",
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
-   "file:scripts/studio_lib/server.py": "1582fe83711d50f2",
-   "file:scripts/studio_lib/static/index.html": "e188ec26719a0013"
+   "file:scripts/studio_lib/server.py": "2394d60959b5f80c",
+   "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
+   "file:scripts/studio_lib/static/studio.css": "ff2fd0f15e9a9905",
+   "file:scripts/studio_lib/static/studio.js": "b6f0a3bf2a08eb0c"
   },
-  "version": "1"
+  "version": "2"
  },
  "tasks": {
   "includes": [

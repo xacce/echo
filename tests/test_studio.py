@@ -10,6 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import quote
 
 from echo_lib.install import install
 from tests.helpers import git
@@ -74,6 +75,36 @@ class StudioServerTests(unittest.TestCase):
         status, page = request(self.port, "GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b"echo studio", page)
+        for name in ("studio.js", "studio.css"):
+            self.assertEqual(request(self.port, "GET", "/" + name)[0], 200)
+        for name in ("/server.py", "/../server.py", "/static/index.html"):
+            self.assertEqual(request(self.port, "GET", name)[0], 404)
+
+    def test_tasks_of_a_project(self):
+        repo = self.home / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        install(SOURCE, repo, ["tasks"])
+
+        def tasks(*args):
+            subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", *args], cwd=repo, check=True,
+                           capture_output=True)
+        tasks("add", "Design", "--label", "auth")
+        tasks("add", "Build", "--dep", "1", "--body", "What and why.")
+        tasks("finding", "2", "A loose end.")
+        root = str(repo)
+        request(self.port, "POST", "/api/beat", {"root": root, "name": "repo", "python": sys.executable})
+        q = "?root=" + quote(root)
+        d = request(self.port, "GET", "/api/tasks" + q)[1]
+        self.assertEqual([(t["id"], t["status"], t["deps"]) for t in d["tasks"]], [(1, "draft", []), (2, "draft", [1])])
+        self.assertEqual(d["tasks"][0]["dependents"], [2])
+        self.assertEqual(d["tasks"][1]["sections"][0]["text"], "What and why.")
+        self.assertEqual(d["tasks"][1]["findings"][0]["text"], "A loose end.")
+        self.assertIn("done", d["statuses"]["statuses"])
+        log = request(self.port, "GET", "/api/tasks/log" + q + "&id=2")[1]
+        self.assertEqual(log[0]["event"], "created")
+        self.assertEqual(request(self.port, "GET", "/api/tasks/log" + q + "&id=x")[0], 400)
+        self.assertEqual(request(self.port, "GET", "/api/tasks?root=nowhere")[0], 404)
 
     def test_only_this_machine(self):
         self.assertEqual(request(self.port, "GET", "/api/runners", host="evil.example")[0], 403)
@@ -152,9 +183,10 @@ class StudioWithRunnerTests(unittest.TestCase):
         self.assertTrue((self.tmp / "studio" / "app" / "studio.py").exists())
         r = self.mine()
         self.assertEqual((r["name"], r["threads"], r["busy"]), ("repo", 8, 0))
-        d = self.api("GET", "/api/runners/details?root=" + r["root"])
+        d = self.api("GET", "/api/runners/details?root=" + quote(r["root"]))
         self.assertTrue(d["status"]["alive"])
-        self.assertEqual((d["tasks"], d["events"][0]["event"]), ([], "runner-started"))
+        self.assertEqual(d["events"][0]["event"], "runner-started")
+        self.assertEqual(self.api("GET", "/api/tasks?root=" + quote(r["root"]))["tasks"], [])
 
         self.assertTrue(self.api("POST", "/api/runners/stop", {"root": r["root"]})["ok"])
         p.wait(30)

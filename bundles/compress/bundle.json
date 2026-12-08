@@ -1,0 +1,9 @@
+{
+ "name": "compress",
+ "version": "1",
+ "description": "Knowledge set into the catalog is compressed by a cheap model, then gets its search keys: runner tasks.",
+ "includes": ["catalog", "runner"],
+ "triggers": [
+  ["echo:knowledge-changed", "scripts/compress.py", "changed"]
+ ]
+}

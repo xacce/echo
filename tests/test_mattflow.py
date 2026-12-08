@@ -20,7 +20,10 @@ with open(os.environ["FAKE_GH_LOG"], "a", encoding="utf-8") as f:
     f.write(json.dumps(args) + "\\n")
 def g(*a):
     subprocess.run(["git", "-C", os.environ["FAKE_GH_CLONE"], *a], check=True, capture_output=True)
-if args[:2] == ["pr", "view"]:
+if args[:2] == ["pr", "view"] and args[2].startswith("https://"):
+    pr = next(p for p in state.values() if p["url"] == args[2])
+    print(json.dumps({"state": pr["state"]}))
+elif args[:2] == ["pr", "view"]:
     pr = state.get(args[2])
     if not pr or pr["state"] != "OPEN":
         print("no pull requests found", file=sys.stderr); sys.exit(1)
@@ -38,6 +41,11 @@ elif args[:2] == ["pr", "merge"]:
     g("commit", "-q", "-m", "merge " + head)
     g("push", "-q", "origin", base)
     state[head]["state"] = "MERGED"
+    used = subprocess.run(["git", "worktree", "list", "--porcelain"], capture_output=True, text=True).stdout
+    if "--delete-branch" in args and "branch refs/heads/" + head + "\\n" in used:  # as gh does
+        json.dump(state, open(path, "w", encoding="utf-8"))
+        print("failed to delete local branch " + head + ": used by worktree", file=sys.stderr)
+        sys.exit(1)
 json.dump(state, open(path, "w", encoding="utf-8"))
 """
 
@@ -63,6 +71,11 @@ if t["type"] == "work":
         commit("task" + tid + ".txt", "work")
         if t["title"] == "Login API":
             tasks("finding", tid, "the session cache is global")
+        if t["title"] == "Login form":
+            open("left.txt", "w", encoding="utf-8").write("not committed\\n")
+    elif "uncommitted changes" in prompt:
+        subprocess.run(["git", "add", "left.txt"], check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "left.txt"], check=True)
     elif "test wishes" in prompt:
         commit("test_task" + tid + ".txt", "test")
     else:
@@ -75,8 +88,10 @@ tasks("move", tid, "done")
 """
 
 # Cheap-model stand-in for choosing findings: keeps the first one.
-PICK = """import sys
-print(sys.stdin.read().split("- ")[1].splitlines()[0])
+PICK = """import os, sys
+if os.listdir("."):  # the picker runs in an empty folder, away from the project
+    sys.exit(1)
+print(sys.stdin.read().split("<notes>\\n")[1].split("- ")[1].splitlines()[0])
 """
 
 
@@ -147,13 +162,15 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual(statuses, dict.fromkeys(range(1, 6), "done"), log)
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([(c["task"], c["resume"]) for c in calls],
-                         [(1, False), (1, True), (2, False), (1, True), (2, False), (3, False), (4, False),
-                          (5, False)])
+                         [(1, False), (1, True), (2, False), (1, True), (2, False), (3, False), (3, True),
+                          (4, False), (5, False)])
         w1 = [c for c in calls if c["task"] == 1]
         self.assertIn("An empty password.", w1[1]["prompt"])
         self.assertIn("I'd rather name the handler login.", w1[2]["prompt"])
         self.assertEqual(len({c["cwd"] for c in w1}), 1)  # the same slot all along
         self.assertIn("the session cache is global", calls[5]["prompt"])
+        self.assertIn(".gitignore", calls[6]["prompt"])  # the uncommitted file went back to the agent
+        self.assertNotIn("commit", [s["name"] for s in self.task(3)["sections"]])  # and the note went once it passed
         for c in calls:
             if c["type"] == "work":
                 for word in ("critic", "review", "acceptance"):

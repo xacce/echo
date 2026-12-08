@@ -212,14 +212,20 @@ def select_findings(task: dict, findings: list[str]) -> str:
         return ""
     import agents
     cfg = config()
-    prompt = ("Below are notes other agents left while working on the same feature, then a task. Keep only the "
-              "notes that matter for this task, each shortened to one line. Print just those lines; print "
-              "nothing when none matters.\n\n# Notes\n" + "\n".join(f"- {f}" for f in findings) +
-              f"\n\n# Task\n{task['title']}\n{section(task, 'description')}\n")
+    prompt = ("You filter notes. You do not do any task. Below, in <notes>, are notes agents left while working on "
+              "a feature; in <task> is the next task someone else will do. Reply with only the notes that matter "
+              "for that task, each shortened to one line starting with \"- \". Nothing else: no greeting, no "
+              "advice, no code. Reply with an empty message when none matters.\n\n<notes>\n" +
+              "\n".join(f"- {f}" for f in findings) +
+              f"\n</notes>\n\n<task>\n{task['title']}\n{section(task, 'description')}\n</task>\n")
     d = Path(tempfile.mkdtemp(prefix="mattflow-"))
     (d / "prompt.md").write_text(prompt, encoding="utf-8")
+    # No tools and an empty folder: in the project the model reads its CLAUDE.md, takes the task for its own and
+    # does it.
+    work = d / "empty"
+    work.mkdir()
     job = {"backend": cfg.get("findings_agent", "claude"), "model": cfg.get("findings_model", "haiku"),
-           "prompt_file": str(d / "prompt.md"), "log": str(d / "out.log"), "cwd": str(root())}
+           "prompt_file": str(d / "prompt.md"), "log": str(d / "out.log"), "cwd": str(work), "tools": False}
     if agents.call(job)["code"] != 0:
         return ""
     text = Path(job["log"]).read_text(encoding="utf-8", errors="replace").strip()
@@ -269,20 +275,29 @@ def send_back(tid: int, name: str, text: str) -> None:
     tasks("move", str(tid), "repeat")
 
 
+def settled(task: dict, name: str) -> None:
+    """Removes a hand-in note whose step passes now, so no one later reads it as still to do."""
+    if any(s["name"] == name for s in task["sections"]):
+        tasks("section", str(task["id"]), name, "--remove")
+
+
 def hand_in(task: dict, cwd: Path, keep_slot: bool) -> None:
     """Commit, tests, PR: what fails goes back to the agent; 5 refused PRs block the task."""
     tid = task["id"]
     left = dirty(cwd)
     if left:
-        send_back(tid, "commit", "There are uncommitted changes; commit them, then move the task to done again:\n"
+        send_back(tid, "commit", "There are uncommitted changes. Commit your work; files that are build output or "
+                  "caches (bytecode, build dirs) go to .gitignore instead. Then move the task to done again:\n"
                   + "\n".join(left[:20]))
         return
+    settled(task, "commit")
     if (root() / "_echo" / "scripts" / "tests.py").exists():
         r = echo("tests", "check", "--task", cwd=cwd, check=False)
         if r.returncode != 0:
             send_back(tid, "tests", "The tests are not passing yet; fix them, then move the task to done again:\n"
                       + (r.stdout + r.stderr).strip()[-3000:])
             return
+    settled(task, "tests")
     body = section(task, "result") or task["title"]
     r = echo("pr", "open", "--title", f"#{tid} {task['title']}", "--body", body, cwd=cwd,
              env=KEEP if keep_slot else {}, check=False)
@@ -295,6 +310,7 @@ def hand_in(task: dict, cwd: Path, keep_slot: bool) -> None:
         send_back(tid, "pr", "The PR could not be opened; fix this, then move the task to done again:\n"
                   + (r.stdout + r.stderr).strip()[-3000:])
         return
+    settled(task, "pr")
     url = next((w for w in r.stdout.split() if w.startswith("http")), "")
     if url:
         tasks("field", str(tid), "pr", json.dumps(url))
@@ -350,17 +366,27 @@ def gh() -> list[str]:
 
 
 def accept(work: dict) -> None:
-    """The work is taken: its PR is merged into the chain's branch and its slot freed."""
+    """The work is taken: its slot freed and its PR merged into the chain's branch. The slot goes first: gh
+    deletes the local branch after the merge and fails while a slot still has it checked out."""
+    slot = work["fields"].get("slot")
+    if slot and Path(slot).exists():
+        echo("slots", "release", "--force", cwd=Path(slot), check=False)
     url = work["fields"].get("pr")
     if url:
         r = subprocess.run([*gh(), "pr", "merge", url, "--squash", "--delete-branch"], cwd=root(),
                            capture_output=True, text=True, encoding="utf-8")
-        if r.returncode != 0:
+        if r.returncode != 0 and pr_state(url) != "MERGED":
             raise FlowError(f"merging {url}: {(r.stderr or r.stdout).strip()}")
-    slot = work["fields"].get("slot")
-    if slot and Path(slot).exists():
-        echo("slots", "release", "--force", cwd=Path(slot), check=False)
     tasks("field", str(work["id"]), "merged", "true")
+
+
+def pr_state(url: str) -> str:
+    r = subprocess.run([*gh(), "pr", "view", url, "--json", "state"], cwd=root(), capture_output=True, text=True,
+                       encoding="utf-8")
+    try:
+        return json.loads(r.stdout)["state"] if r.returncode == 0 else ""
+    except (ValueError, KeyError):
+        return ""
 
 
 def finish_check(data: dict) -> None:

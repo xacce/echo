@@ -2,10 +2,10 @@ import json
 import secrets
 from datetime import datetime, timezone
 
-from .errors import EchoError, check_name
-from .gitinfo import head_sha, uncommitted_files, verify_sha
-from .history import append_event, now
-from .project import write_text
+from echo_lib.errors import EchoError, check_name
+from echo_lib.gitinfo import head_sha, uncommitted_files, verify_sha
+from echo_lib.history import append_event, now
+from echo_lib.project import write_text
 
 DECISIONS = ("applied", "rejected")
 

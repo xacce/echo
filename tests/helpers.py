@@ -38,3 +38,12 @@ def write_md(root: Path, name: str, text: str) -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(text, encoding="utf-8", newline="\n")
     return p
+
+
+SOURCE = Path(__file__).resolve().parent.parent
+
+
+def install_catalog(root: Path) -> None:
+    """echo with the catalog bundle, as a project gets it."""
+    from echo_lib.install import install
+    install(SOURCE, root, ["catalog"])

@@ -1,0 +1,12 @@
+{
+ "name": "catalog",
+ "version": "1",
+ "description": "Knowledge by area and tag in place of CLAUDE.md: index.md, prompt, hints, stats, catalog skills.",
+ "link": "Before any task, read `_echo/index.md` and follow it.",
+ "generated": ["index.md", "base.json"],
+ "triggers": [
+  ["git:pre-commit", "checks/catalog_check.py"],
+  ["echo:dictionary-changed", "scripts/catalog.py", "dictionary-changed"],
+  ["echo:bundles-changed", "scripts/catalog.py", "bundles-changed"]
+ ]
+}

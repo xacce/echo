@@ -1,8 +1,8 @@
 from pathlib import Path
 
-from .errors import EchoError, has_cyrillic
+from echo_lib.errors import EchoError, has_cyrillic
 from .knowledge import KnowledgeFile, knowledge_files, merged, parse_md
-from .project import ALL
+from echo_lib.project import ALL
 
 COMMON_LIMIT = 100
 TAG_LIMIT = 500

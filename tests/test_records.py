@@ -4,7 +4,7 @@ import unittest
 from echo_lib.errors import EchoError
 from echo_lib.gitinfo import head_sha
 from echo_lib.project import Project
-from echo_lib.records import add_hint, add_request, list_records, resolve
+from catalog_lib.records import add_hint, add_request, list_records, resolve
 from tests.helpers import make_repo
 
 

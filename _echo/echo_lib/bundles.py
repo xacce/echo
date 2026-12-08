@@ -1,28 +1,37 @@
 """Bundles: knowledge, scripts and trigger bindings that echo ships and a project installs.
 
-Source: `bundles/<name>/bundle.json` plus `bundles/<name>/files/{checks,scripts,knowledge}/...`, copied as is
-into `_echo/` (`files/skills/<skill>/` makes catalog skills; `skills` in bundle.json binds them). After install the content is ordinary project content. `_echo/bundles.json` remembers what each
+Source: `bundles/<name>/bundle.json` plus `bundles/<name>/files/{checks,scripts,knowledge,skills,claude-skills}/...`,
+copied into `_echo/` (`files/skills/<skill>/` makes catalog skills, `skills` in bundle.json binds them;
+`files/claude-skills/<skill>/` and `link` are placed for the agent by echo_lib/local.py). Knowledge and catalog
+skills need the `catalog` bundle. A bundle's areas can be mapped onto the project's (`install --area FROM=TO`):
+the area items, the first line of its knowledge files and its skill bindings follow the mapping, kept in
+`_echo/bundles.json`. After install the content is ordinary project content. `_echo/bundles.json` remembers what each
 installed bundle delivered (version and items), so it can be upgraded or removed later without touching what
 the project changed: such items are conflicts, and the user decides (`keep` the project's, or `take` the bundle's).
 """
 import hashlib
 import json
+import re
 import shlex
-from dataclasses import dataclass
+import shutil
+import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import changes, index, skills, triggers
-from .base import build
+from . import changes, local, triggers
 from .errors import EchoError, check_name, has_cyrillic
 from .gitinfo import head_sha_or_none as head_sha
 from .history import append_event
-from .knowledge import knowledge_files, parse_md
 from .project import ALL, write_text
-from .validate import TAG_LIMIT
 
-DEST_DIRS = ("checks", "scripts", "knowledge", "skills")
-KIND_ORDER = ("area", "tag", "file", "skill", "trigger")
+TAG_LIMIT = 500  # the catalog's limit for the text of one tag in one area
+
+DEST_DIRS = ("checks", "scripts", "knowledge", "skills", "claude-skills")
+KIND_ORDER = ("area", "tag", "file", "skill", "link", "trigger")
 MODES = ("keep", "take")
+CATALOG = "catalog"
+BUNDLES_CHANGED = "echo:bundles-changed"
+HEADER_RE = re.compile(r"^##\s+(\S+)\s*$")
 
 
 class BundleConflict(EchoError):
@@ -38,8 +47,14 @@ class Bundle:
     areas: dict[str, str]
     tags: dict[str, str]
     bindings: list[triggers.Binding]
-    skills: list[skills.Binding]
+    skills: list[str]  # `NAME AREA TAG` lines for _echo/skills.txt
     files: dict[str, Path]  # path under _echo/ -> source file
+    link: str | None = None  # a line for CLAUDE.md / AGENTS.md
+    generated: list[str] = field(default_factory=list)  # files under _echo/ the bundle's scripts write
+
+    def area_names(self) -> set[str]:
+        return set(self.areas) | {_knowledge_area(p.read_text(encoding="utf-8-sig"))
+                                  for rel, p in self.files.items() if rel.startswith("knowledge/")} - {ALL}
 
 
 def source_dir() -> Path:
@@ -55,7 +70,8 @@ def _load_one(d: Path) -> Bundle:
         name=meta["name"], version=str(meta["version"]), description=meta.get("description", ""),
         includes=list(meta.get("includes", [])), areas=dict(meta.get("areas", {})), tags=dict(meta.get("tags", {})),
         bindings=[triggers.Binding(t[0], t[1], tuple(t[2:])) for t in meta.get("triggers", [])], files=files,
-        skills=[skills.Binding(*s) for s in meta.get("skills", [])],
+        skills=[" ".join(s) for s in meta.get("skills", [])], link=meta.get("link"),
+        generated=list(meta.get("generated", [])),
     )
 
 
@@ -89,11 +105,42 @@ def closure(cat: dict[str, Bundle], name: str) -> list[str]:
     return order
 
 
+def _knowledge_area(text: str) -> str:
+    return next((l.strip() for l in text.splitlines() if l.strip()), "")
+
+
+def _sections(text: str) -> tuple[str, bool, set[str]]:
+    """A knowledge file at a glance: its area, whether it has a common text, its tags. The format is the
+    catalog's; the core reads only this much of it, to find collisions and tags in use."""
+    lines = text.splitlines()
+    first = next((i for i, l in enumerate(lines) if l.strip()), len(lines))
+    tags, common = set(), False
+    for line in lines[first + 1:]:
+        m = HEADER_RE.match(line)
+        if m:
+            tags.add(m.group(1))
+        elif line.strip() and not tags:
+            common = True
+    return (lines[first].strip() if first < len(lines) else ""), common, tags
+
+
+def _catalog_parser(src: Path):
+    """The knowledge parser of the catalog bundle in `src`, to check bundle knowledge; None without it."""
+    scripts = src / CATALOG / "files" / "scripts"
+    if not (scripts / "catalog_lib" / "knowledge.py").exists():
+        return None
+    if str(scripts) not in sys.path:
+        sys.path.append(str(scripts))
+    from catalog_lib.knowledge import parse_md
+    return parse_md
+
+
 def validate(src: Path) -> list[str]:
     try:
         cat = catalog(src)
     except EchoError as e:
         return [str(e)]
+    parse_md = _catalog_parser(src)
     errs = []
     for dname, b in cat.items():
         w = f"bundles/{dname}"
@@ -107,7 +154,11 @@ def validate(src: Path) -> list[str]:
             errs.append(f"{w}: {e}")
             names = [dname]
         tags = {t for n in names for t in cat[n].tags}
+        areas = {a for n in names for a in cat[n].areas}
         files = {f for n in names for f in cat[n].files}
+        needs_catalog = [rel for rel in b.files if rel.startswith(("knowledge/", "skills/"))] or b.skills
+        if needs_catalog and CATALOG not in names:
+            errs.append(f"{w}: delivers knowledge or catalog skills: include {CATALOG!r}")
         for kind, d in (("area", b.areas), ("tag", b.tags)):
             for n, desc in d.items():
                 try:
@@ -119,20 +170,30 @@ def validate(src: Path) -> list[str]:
             if rel.split("/")[0] not in DEST_DIRS or "/" not in rel:
                 errs.append(f"{w}: files/{rel}: must be under one of {', '.join(DEST_DIRS)}")
             elif rel.startswith("knowledge/"):
-                errs += _check_knowledge(f"{w}/files/{rel}", p, tags)
-        skills = {rel.split("/")[1] for rel in b.files if rel.startswith("skills/") and rel.count("/") >= 2}
-        for skill in sorted(skills):
-            if f"skills/{skill}/SKILL.md" not in b.files:
-                errs.append(f"{w}: files/skills/{skill}: no SKILL.md")
-        for sb in b.skills:
-            if f"skills/{sb.skill}/SKILL.md" not in files:
-                errs.append(f"{w}: skill {sb.skill!r} is not delivered by the bundle or its includes")
-            if sb.tag != ALL and sb.tag not in tags:
-                errs.append(f"{w}: skill {sb.skill}: tag {sb.tag!r} is not declared by the bundle or its includes")
-            if sb.area != ALL and sb.area not in {a for n in names for a in cat[n].areas}:
-                errs.append(f"{w}: skill {sb.skill}: area {sb.area!r} is not declared by the bundle or its includes")
-            if sb.area == ALL and sb.tag == ALL:
-                errs.append(f"{w}: skill {sb.skill}: bind it to an area, a tag or both")
+                errs += _check_knowledge(f"{w}/files/{rel}", p, tags, areas, parse_md)
+        for d in ("skills", "claude-skills"):
+            for skill in sorted({rel.split("/")[1] for rel in b.files if rel.startswith(f"{d}/") and rel.count("/") >= 2}):
+                if f"{d}/{skill}/SKILL.md" not in b.files:
+                    errs.append(f"{w}: files/{d}/{skill}: no SKILL.md")
+        for line in b.skills:
+            parts = line.split()
+            if len(parts) != 3:
+                errs.append(f"{w}: skill binding {line!r}: expected [NAME, AREA, TAG]")
+                continue
+            skill, area, tag = parts
+            if f"skills/{skill}/SKILL.md" not in files:
+                errs.append(f"{w}: skill {skill!r} is not delivered by the bundle or its includes")
+            if tag != ALL and tag not in tags:
+                errs.append(f"{w}: skill {skill}: tag {tag!r} is not declared by the bundle or its includes")
+            if area != ALL and area not in areas:
+                errs.append(f"{w}: skill {skill}: area {area!r} is not declared by the bundle or its includes")
+            if area == ALL and tag == ALL:
+                errs.append(f"{w}: skill {skill}: bind it to an area, a tag or both")
+        if b.link is not None and (not b.link.strip() or "\n" in b.link):
+            errs.append(f"{w}: link must be one non-empty line")
+        for g in b.generated:
+            if g in b.files or "/" in g:
+                errs.append(f"{w}: generated {g!r}: a file directly in _echo/ that the bundle does not deliver")
         for bd in b.bindings:
             try:
                 triggers.check_trigger(bd.trigger)
@@ -143,11 +204,15 @@ def validate(src: Path) -> list[str]:
     return errs
 
 
-def _check_knowledge(where: str, path: Path, tags: set[str]) -> list[str]:
+def _check_knowledge(where: str, path: Path, tags: set[str], areas: set[str], parse_md) -> list[str]:
+    if parse_md is None:
+        return [f"{where}: no {CATALOG} bundle in the source to check knowledge with"]
     kf = parse_md(path)
     errs = []
-    if kf.area != ALL or kf.common:
-        errs.append(f"{where}: bundle knowledge must be area {ALL!r} with tag sections only")
+    if kf.area == ALL and kf.common:
+        errs.append(f"{where}: area {ALL!r} has tag sections only")
+    elif kf.area != ALL and kf.area not in areas:
+        errs.append(f"{where}: area {kf.area!r} is not declared by the bundle or its includes")
     for s in kf.sections:
         if s.tag not in tags:
             errs.append(f"{where}:{s.line}: tag {s.tag!r} is not declared by the bundle or its includes")
@@ -164,11 +229,43 @@ def _hash(data: bytes) -> str:
     return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()[:16]
 
 
-def desired(b: Bundle) -> dict[str, str]:
-    items = {f"area:{n}": d for n, d in b.areas.items()}
+def _content(b: Bundle, rel: str, amap: dict[str, str]) -> bytes:
+    """The file as the project gets it: a knowledge file names the mapped area on its first line."""
+    data = b.files[rel].read_bytes()
+    if not rel.startswith("knowledge/") or not amap:
+        return data
+    lines = data.decode("utf-8-sig").replace("\r\n", "\n").split("\n")
+    i = next((i for i, l in enumerate(lines) if l.strip()), None)
+    if i is not None:
+        lines[i] = amap.get(lines[i].strip(), lines[i].strip())
+    return "\n".join(lines).encode("utf-8")
+
+
+def check_mapping(b: Bundle, amap: dict[str, str]) -> None:
+    known = b.area_names()
+    for src, dst in amap.items():
+        if src not in known:
+            raise EchoError(f"bundle {b.name} has no area {src!r} (areas: {', '.join(sorted(known)) or 'none'})")
+        if dst != ALL:
+            check_name(dst, "area")
+        elif any(_sections(p.read_text(encoding="utf-8-sig"))[:2] == (src, True)
+                 for rel, p in b.files.items() if rel.startswith("knowledge/")):
+            raise EchoError(f"bundle {b.name}: area {src!r} has a common text; area {ALL!r} takes tag texts only")
+
+
+def _skill_line(line: str, amap: dict[str, str]) -> str:
+    skill, area, tag = line.split()
+    return f"{skill} {amap.get(area, area)} {tag}"
+
+
+def desired(b: Bundle, amap: dict[str, str] | None = None) -> dict[str, str]:
+    amap = amap or {}
+    items = {f"area:{amap.get(n, n)}": d for n, d in b.areas.items() if amap.get(n, n) != ALL}
     items.update({f"tag:{n}": d for n, d in b.tags.items()})
-    items.update({f"file:{rel}": _hash(p.read_bytes()) for rel, p in b.files.items()})
-    items.update({f"skill:{sb.line()}": "bound" for sb in b.skills})
+    items.update({f"file:{rel}": _hash(_content(b, rel, amap)) for rel in b.files})
+    items.update({f"skill:{_skill_line(line, amap)}": "bound" for line in b.skills})
+    if b.link:
+        items[f"link:{b.link}"] = "present"
     items.update({f"trigger:{bd.line()}": "bound" for bd in b.bindings})
     return items
 
@@ -178,29 +275,70 @@ def _binding(line: str) -> triggers.Binding:
     return triggers.Binding(parts[0], parts[1], tuple(parts[2:]))
 
 
+def _skills_path(project) -> Path:
+    return project.echo_dir / "skills.txt"
+
+
+def _skill_lines(project) -> list[str]:
+    p = _skills_path(project)
+    if not p.exists():
+        return []
+    return [" ".join(l.split()) for l in p.read_text(encoding="utf-8-sig").splitlines()
+            if l.strip() and not l.strip().startswith("#")]
+
+
 def current(project, key: str) -> str | None:
     kind, _, rest = key.partition(":")
     if kind in ("area", "tag"):
-        d = project.areas() if kind == "area" else project.tags()
+        d = changes.dictionary(project, kind)
         return d.description(rest) if d.is_active(rest) else None
     if kind == "file":
         p = project.echo_dir / rest
         return _hash(p.read_bytes()) if p.exists() else None
     if kind == "skill":
-        return "bound" if skills.parse_line(rest) in skills.load(project) else None
+        return "bound" if rest in _skill_lines(project) else None
+    if kind == "link":
+        return "present" if local.has_link(project, rest) else None
     return "bound" if _binding(rest) in triggers.load(project) else None
 
 
+def _knowledge(project) -> list[Path]:
+    d = project.echo_dir / "knowledge"
+    return sorted(d.rglob("*.md")) if d.is_dir() else []
+
+
 def _in_use(project, tag: str) -> list[str]:
-    return [p.relative_to(project.root).as_posix() for p in knowledge_files(project)
-            if any(s.tag == tag for s in parse_md(p).sections)]
+    return [p.relative_to(project.root).as_posix() for p in _knowledge(project)
+            if tag in _sections(p.read_text(encoding="utf-8-sig"))[2]]
 
 
-def _apply(project, b: Bundle | None, key: str, want: str | None, notes: list[str]) -> None:
+@dataclass(frozen=True)
+class Collision:
+    text: str
+
+
+def _collision(project, data: bytes, own: set[str]) -> Collision | None:
+    """A bundle knowledge file names a project area where the project already has the common text or a text of
+    the same tag. Until an area takes several texts, that is a conflict for the user."""
+    area, common, tags = _sections(data.decode("utf-8-sig"))
+    if area == ALL:
+        return None
+    for p in _knowledge(project):
+        rel = p.relative_to(project.echo_dir).as_posix()
+        if rel in own:
+            continue
+        a, c, t = _sections(p.read_text(encoding="utf-8-sig"))
+        both = sorted(tags & t) + (["the common text"] if common and c else [])
+        if a == area and both:
+            return Collision(f"_echo/{rel} already has {', '.join(both)} in area {area!r}")
+    return None
+
+
+def _apply(project, b: Bundle | None, key: str, want: str | None, notes: list[str], amap: dict[str, str]) -> None:
     kind, _, rest = key.partition(":")
     ref = f"bundle:{b.name if b else '?'}"
     if kind in ("area", "tag"):
-        d = project.areas() if kind == "area" else project.tags()
+        d = changes.dictionary(project, kind)
         if want is None:
             used = _in_use(project, rest) if kind == "tag" else []
             if used:
@@ -208,20 +346,30 @@ def _apply(project, b: Bundle | None, key: str, want: str | None, notes: list[st
             elif d.is_active(rest):
                 getattr(changes, f"{kind}_remove")(project, rest, ref=ref)
         elif d.is_active(rest):
-            changes.describe(project, kind, rest, want, ref=ref)
+            changes.describe(project, kind, rest, want, ref=ref, events=False)
         else:
-            getattr(changes, f"{kind}_add")(project, rest, want, ref=ref)
+            getattr(changes, f"{kind}_add")(project, rest, want, ref=ref, events=False)
     elif kind == "file":
         p = project.echo_dir / rest
         if want is None:
             p.unlink(missing_ok=True)
-            if rest.startswith("skills/"):
-                _prune(p.parent, skills.skills_dir(project))
+            _prune(p.parent, project.echo_dir)
+            if rest.startswith("claude-skills/"):
+                placed = project.root / ".claude" / "skills" / rest.split("/", 1)[1]
+                placed.unlink(missing_ok=True)
+                _prune(placed.parent, project.root)
         else:
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(b.files[rest].read_bytes())
+            p.write_bytes(_content(b, rest, amap))
     elif kind == "skill":
-        (skills.bind if want else skills.unbind)(project, skills.parse_line(rest))
+        lines = _skill_lines(project)
+        lines = lines + [rest] if want else [l for l in lines if l != rest]
+        write_text(_skills_path(project), "".join(f"{l}\n" for l in dict.fromkeys(lines)))
+    elif kind == "link":
+        if want:
+            local.ensure_links(project, [rest])
+        else:
+            local.remove_link(project, rest)
     elif want is None:
         triggers.remove(project, _binding(rest))
     else:
@@ -229,9 +377,9 @@ def _apply(project, b: Bundle | None, key: str, want: str | None, notes: list[st
 
 
 def _prune(d: Path, stop: Path) -> None:
-    """Removes `d` and its parents up to `stop` (excluded) while they are empty."""
-    while d != stop and d.is_dir() and not any(d.iterdir()):
-        d.rmdir()
+    """Removes `d` and its parents up to `stop` (excluded) while they hold nothing but `__pycache__`."""
+    while d != stop and stop in d.parents and d.is_dir() and all(c.name == "__pycache__" for c in d.iterdir()):
+        shutil.rmtree(d)
         d = d.parent
 
 
@@ -243,6 +391,8 @@ def _sorted_ops(ops: list[tuple[str, str | None]]) -> list[tuple[str, str | None
 
 
 def _describe_conflict(name: str, key: str, old, cur, want) -> str:
+    if isinstance(cur, Collision):
+        return f"  {key}: {cur.text}"
     show = lambda v: "absent" if v is None else (v if not key.startswith(("file:", "trigger:")) else "present")  # noqa: E731
     if key.startswith("file:") and cur is not None and want is not None:
         return f"  {key}: changed in the project; bundle {name} has another version"
@@ -261,19 +411,32 @@ def _save_record(project, rec: dict) -> None:
     write_text(project.bundles_path, json.dumps(rec, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
 
 
-def _sync(project, name: str, b: Bundle | None, mode: str | None) -> list[str]:
-    """Brings the project to bundle `b` (None = remove `name`). Returns notes; raises BundleConflict."""
+def _sync(project, name: str, b: Bundle | None, mode: str | None, amap: dict[str, str] | None = None) -> list[str]:
+    """Brings the project to bundle `b` (None = remove `name`). `amap`: the area mapping (None = the recorded
+    one). Returns notes; raises BundleConflict."""
     if mode not in (None, *MODES):
         raise EchoError(f"mode must be one of {MODES}")
     rec = load_record(project)
+    amap = rec.get(name, {}).get("areas", {}) if amap is None else amap
+    if b is not None:
+        check_mapping(b, amap)
     old_items = rec.get(name, {}).get("items", {})
-    new_items = desired(b) if b else {}
+    new_items = desired(b, amap) if b else {}
+    for key in [k for k in new_items if k.startswith("area:") and k not in old_items]:
+        if current(project, key) is not None:  # the project's own area: a bundle never describes it
+            del new_items[key]
     others = {k for n, r in rec.items() if n != name for k in r["items"]}
+    own = {k[5:] for k in old_items if k.startswith("file:")}
     ops, conflicts = [], []
     for key in sorted(set(old_items) | set(new_items)):
         old, want, cur = old_items.get(key), new_items.get(key), current(project, key)
         if (want is None and key in others) or cur == want:
             continue
+        if key.startswith("file:knowledge/") and want is not None and cur is None and old is None:
+            hit = _collision(project, _content(b, key[5:], amap), own)
+            if hit:
+                conflicts.append((key, old, hit, want))
+                continue
         if cur == old:
             ops.append((key, want))
         else:
@@ -287,33 +450,55 @@ def _sync(project, name: str, b: Bundle | None, mode: str | None) -> list[str]:
         ops += [(key, want) for key, _, _, want in conflicts]
     notes = [f"kept the project's {key}" for key, *_ in conflicts] if mode == "keep" else []
     for key, want in _sorted_ops(ops):
-        _apply(project, b, key, want, notes)
+        _apply(project, b, key, want, notes, amap)
     rec = load_record(project)
     if b is None:
+        for g in rec.get(name, {}).get("generated", []):
+            (project.echo_dir / g).unlink(missing_ok=True)
         rec.pop(name, None)
     else:
         rec[name] = {"version": b.version, "includes": b.includes, "items": new_items}
+        if amap:
+            rec[name]["areas"] = amap
+        if b.generated:
+            rec[name]["generated"] = b.generated
     _save_record(project, rec)
     return notes
 
 
-def _finish(project) -> None:
-    build(project)
-    index.write(project)
+def _finish(project) -> list[str]:
     triggers.install_hooks(project)
+    local.place(project)
+    return [f"{BUNDLES_CHANGED} failed: {e}" for e in triggers.run(project, BUNDLES_CHANGED, [])]
 
 
-def install(project, src: Path, name: str, mode: str | None = None) -> list[str]:
+def parse_mapping(pairs: list[str]) -> dict[str, str]:
+    """`FROM=TO` pairs: the bundle's area FROM goes to the project's area TO (`*` = any area)."""
+    out = {}
+    for p in pairs:
+        src, sep, dst = p.partition("=")
+        if not sep or not src.strip() or not dst.strip():
+            raise EchoError(f"--area expects FROM=TO, got {p!r}")
+        out[src.strip()] = dst.strip()
+    return out
+
+
+def install(project, src: Path, name: str, mode: str | None = None, areas: dict[str, str] | None = None) -> list[str]:
+    """`areas` maps the areas of bundle `name` (not of its includes) onto the project's."""
     cat = catalog(src)
     rec = load_record(project)
+    if areas and name in rec:
+        raise EchoError(f"bundle {name!r} is already installed; its areas are mapped at install")
     out = []
     for n in closure(cat, name):
         if n in rec:
             continue
-        out += _sync(project, n, cat[n], mode)
-        append_event(project, "bundle_installed", head_sha(project.root), name=n, version=cat[n].version)
+        amap = areas if n == name and areas else None
+        out += _sync(project, n, cat[n], mode, amap or {})
+        append_event(project, "bundle_installed", head_sha(project.root), name=n, version=cat[n].version,
+                     **({"areas": amap} if amap else {}))
         out.append(f"installed {n} {cat[n].version}")
-    _finish(project)
+    out += _finish(project)
     return out or [f"{name} is already installed"]
 
 
@@ -332,11 +517,18 @@ def upgrade(project, src: Path, names: list[str] | None = None, mode: str | None
             append_event(project, "bundle_upgraded", head_sha(project.root), name=n,
                          old=rec[n]["version"], new=cat[n].version)
             out.append(f"upgraded {n} {rec[n]['version']} -> {cat[n].version}")
-        elif rec[n]["items"] != desired(cat[n]):  # the source changed without a new version (echo development)
+        elif rec[n]["items"] != _expected(project, cat[n], rec[n]):  # source changed, same version (echo development)
             out += _sync(project, n, cat[n], mode)
             out.append(f"updated {n} {cat[n].version} (same version)")
-    _finish(project)
+    out += _finish(project)
     return out or ["everything is up to date"]
+
+
+def _expected(project, b: Bundle, r: dict) -> dict[str, str]:
+    """What `_sync` would record now: the project's own areas it found at install are not the bundle's."""
+    items = desired(b, r.get("areas"))
+    return {k: v for k, v in items.items() if not (k.startswith("area:") and k not in r["items"]
+                                                   and current(project, k) is not None)}
 
 
 def remove(project, name: str, mode: str | None = None) -> list[str]:
@@ -348,7 +540,7 @@ def remove(project, name: str, mode: str | None = None) -> list[str]:
         raise EchoError(f"bundle {name!r} is included by {', '.join(users)}; remove those first")
     out = _sync(project, name, None, mode)
     append_event(project, "bundle_removed", head_sha(project.root), name=name, version=rec[name]["version"])
-    _finish(project)
+    out += _finish(project)
     return out + [f"removed {name}"] + [f"{inc} stays installed" for inc in rec[name].get("includes", [])]
 
 

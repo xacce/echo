@@ -1,0 +1,4 @@
+bump: minor
+New: the knowledge catalog (index.md, prompt, knowledge, hints, requests, stats, catalog skills, the skills `echo` / `echo-hints`, the nested CLAUDE.md rule) is the bundle `catalog`, not installed by default; the core keeps areas, tags and their descriptions and fires `echo:dictionary-changed` / `echo:bundles-changed`. Catalog commands (`prompt`, `set`, `hint`, ...) keep working as aliases of `run catalog`. `install` installs `catalog` itself into a project that already has `_echo/index.md`, with all its knowledge, and upgrades `core`. Bundles that deliver knowledge or skills include `catalog`; `bundle install NAME --area FROM=TO` maps the bundle's areas onto the project's. Bundles `core` 3, `pr` 2, `mattpocock-skills` 3, new `catalog` 1.
+1. `python _echo/echo.py bundle upgrade`.
+2. `python _echo/echo.py migrate` (with the catalog): fix what it lists.

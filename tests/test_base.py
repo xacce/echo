@@ -2,7 +2,7 @@ import os
 import time
 import unittest
 
-from echo_lib.base import build, is_stale, prompt
+from catalog_lib.base import build, is_stale, prompt
 from echo_lib.errors import EchoError
 from echo_lib.project import Project
 from tests.helpers import make_repo, write_md

@@ -1,8 +1,8 @@
 import unittest
 
-from echo_lib.knowledge import parse_md, render_md
+from catalog_lib.knowledge import parse_md, render_md
 from echo_lib.project import Project
-from echo_lib.validate import validate
+from catalog_lib.validate import validate
 from tests.helpers import make_repo, write_md
 
 

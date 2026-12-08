@@ -2,3 +2,6 @@ git:pre-commit checks/core_validation.py
 git:pre-push checks/pr_push_guard.py
 git:pre-commit checks/echo_source.py
 echo:pre-pr checks/echo_pr.py
+echo:bundles-changed scripts/catalog.py bundles-changed
+echo:dictionary-changed scripts/catalog.py dictionary-changed
+git:pre-commit checks/catalog_check.py

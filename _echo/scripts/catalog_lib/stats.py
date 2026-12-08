@@ -1,10 +1,10 @@
 import json
 from collections import Counter
 
-from .errors import EchoError
-from .gitinfo import head_sha
-from .history import now
-from .project import ALL
+from echo_lib.errors import EchoError
+from echo_lib.gitinfo import head_sha
+from echo_lib.history import now
+from echo_lib.project import ALL
 
 
 def log_hit(project, areas: list[str], tags: list[str], served: list, missing: list) -> None:

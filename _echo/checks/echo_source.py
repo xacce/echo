@@ -15,8 +15,7 @@ proj = Project(root)
 problems = versions.source_problems(root)
 
 COPIES = [("echo.py", "_echo/echo.py"), ("VERSION", "_echo/VERSION"), ("echo_lib", "_echo/echo_lib"),
-          ("bundles", "_echo/bundles"), ("skills/echo", ".claude/skills/echo"),
-          ("skills/echo-hints", ".claude/skills/echo-hints")]
+          ("bundles", "_echo/bundles")]
 COPIES += [(f"migrations/{v}", f"_echo/migrations/{v}") for v in versions.released(root / "migrations")]
 
 
@@ -42,7 +41,8 @@ if stale:
     problems.append(f"the installed copy is stale ({', '.join(stale)}): run `python echo.py install .`")
 
 cat, rec = bundles.catalog(root / "bundles"), bundles.load_record(proj)
-old = [n for n in rec if n in cat and (rec[n]["version"] != cat[n].version or rec[n]["items"] != bundles.desired(cat[n]))]
+old = [n for n in rec if n in cat and (rec[n]["version"] != cat[n].version
+                                       or rec[n]["items"] != bundles.desired(cat[n], rec[n].get("areas")))]
 if old:
     problems.append(f"installed bundles differ from the source ({', '.join(old)}): "
                     "run `python _echo/echo.py bundle upgrade`")

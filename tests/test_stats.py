@@ -1,10 +1,10 @@
 import json
 import unittest
 
-from echo_lib.base import prompt
+from catalog_lib.base import prompt
 from echo_lib.errors import EchoError
 from echo_lib.project import Project
-from echo_lib.stats import stats
+from catalog_lib.stats import stats
 from tests.helpers import make_repo, write_md
 
 

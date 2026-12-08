@@ -1,16 +1,46 @@
 {
+ "catalog": {
+  "generated": [
+   "index.md",
+   "base.json"
+  ],
+  "includes": [],
+  "items": {
+   "file:checks/catalog_check.py": "ab255451ebe438c5",
+   "file:claude-skills/echo-hints/SKILL.md": "a99fe6d55941f99a",
+   "file:claude-skills/echo/SKILL.md": "828d3dd08df18adf",
+   "file:scripts/catalog.py": "6b58cebd6438aaa4",
+   "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
+   "file:scripts/catalog_lib/base.py": "6ef6590a55bb377d",
+   "file:scripts/catalog_lib/changes.py": "f6da18e32cadb099",
+   "file:scripts/catalog_lib/index.py": "01d003a2a02a7393",
+   "file:scripts/catalog_lib/knowledge.py": "0cc0b50da9b910b7",
+   "file:scripts/catalog_lib/migrate.py": "e4088b187d4e38c5",
+   "file:scripts/catalog_lib/records.py": "ad6e6af26d59047e",
+   "file:scripts/catalog_lib/skills.py": "d6aa1b70463e31a1",
+   "file:scripts/catalog_lib/stats.py": "7c3a095000008b55",
+   "file:scripts/catalog_lib/validate.py": "a44420562bced541",
+   "link:Before any task, read `_echo/index.md` and follow it.": "present",
+   "trigger:echo:bundles-changed scripts/catalog.py bundles-changed": "bound",
+   "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
+   "trigger:git:pre-commit checks/catalog_check.py": "bound"
+  },
+  "version": "1"
+ },
  "core": {
   "includes": [],
   "items": {
-   "file:checks/core_validation.py": "9bac8de23923a16f",
+   "file:checks/core_validation.py": "ffbf0df51ae0c99e",
    "tag:code": "Task writes or changes code.",
    "tag:feature": "Task implements a concrete feature or ticket.",
    "trigger:git:pre-commit checks/core_validation.py": "bound"
   },
-  "version": "2"
+  "version": "3"
  },
  "mattpocock-skills": {
-  "includes": [],
+  "includes": [
+   "catalog"
+  ],
   "items": {
    "file:skills/ask-matt/PHASE-BOUNDARIES.md": "a8aa20158609ef39",
    "file:skills/ask-matt/SKILL.md": "7ad2ba121e1778e1",
@@ -91,11 +121,12 @@
    "file:skills/writing-for-agents/SKILL.md": "551adca942227b44",
    "file:skills/writing-for-agents/agents/openai.yaml": "eacb24b2a618cfb8"
   },
-  "version": "2"
+  "version": "3"
  },
  "pr": {
   "includes": [
-   "core"
+   "core",
+   "catalog"
   ],
   "items": {
    "file:checks/pr_push_guard.py": "4f3c61edfbde560c",
@@ -107,6 +138,6 @@
    "tag:pr": "Task opens a pull request.",
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"
   },
-  "version": "1"
+  "version": "2"
  }
 }

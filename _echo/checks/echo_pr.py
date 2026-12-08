@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-SHIPPED = ("echo.py", "echo_lib/", "bundles/", "skills/")
+SHIPPED = ("echo.py", "echo_lib/", "bundles/")
 UNRELEASED = "migrations/unreleased/"
 base = os.environ["ECHO_PR_BASE"]
 

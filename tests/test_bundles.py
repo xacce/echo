@@ -5,8 +5,8 @@ import unittest
 from pathlib import Path
 
 from echo_lib import bundles, triggers
-from echo_lib.base import prompt
-from echo_lib.changes import set_text
+from catalog_lib.base import prompt
+from catalog_lib.changes import set_text
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
@@ -36,7 +36,7 @@ class CatalogTests(unittest.TestCase):
     def test_shipped_bundles_are_valid(self):
         self.assertEqual(bundles.validate(SOURCE / "bundles"), [])
         cat = bundles.catalog(SOURCE / "bundles")
-        self.assertEqual(bundles.closure(cat, "slots"), ["core", "pr", "slots"])
+        self.assertEqual(bundles.closure(cat, "slots"), ["core", "catalog", "pr", "slots"])
         self.assertEqual(bundles.closure(cat, "unity-limits"), ["file-limits", "unity-limits"])
 
     def test_validate_reports(self):
@@ -49,18 +49,29 @@ class CatalogTests(unittest.TestCase):
         errs = "\n".join(bundles.validate(self.src))
         for part in ("include cycle", "unknown bundle 'nope'", "tag x: description 60 > 50", "bad tag name",
                      "'checks/missing.py' is not delivered", "unknown trigger 'git:nope'", "other/z.txt: must be under",
-                     "must be area '*'", "tag 't' is not declared", "bundles/d: version and description are required"):
+                     "include 'catalog'", "no catalog bundle in the source", "bundles/d: version and description are required"):
             self.assertIn(part, errs)
+
+
+def own_triggers(proj) -> list[str]:
+    """Trigger lines, the catalog's left out."""
+    return [b.line() for b in triggers.load(proj) if "catalog" not in b.script]
+
+
+def with_catalog(src: Path) -> None:
+    shutil.copytree(SOURCE / "bundles" / "catalog", src / "catalog", ignore=shutil.ignore_patterns("__pycache__"))
 
 
 class InstallTests(unittest.TestCase):
     def setUp(self):
-        self.root = make_repo(self)
+        self.root = make_git_dir(self)
+        install(SOURCE, self.root)
         self.proj = Project(self.root)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.src = Path(tmp.name)
-        make_bundle(self.src, "base", tags={"code": "Task writes code."})
+        with_catalog(self.src)
+        make_bundle(self.src, "base", includes=["catalog"], tags={"code": "Task writes code."})
         make_bundle(self.src, "rules", includes=["base"], tags={"perf": "Performance work."},
                     files={"knowledge/rules.md": "*\n\n## code\nKeep it short.\n", "checks/c.py": "print('v1')\n"},
                     triggers=[["git:pre-commit", "checks/c.py", "5"]])
@@ -70,12 +81,12 @@ class InstallTests(unittest.TestCase):
 
     def test_install_with_includes(self):
         out = bundles.install(self.proj, self.src, "rules")
-        self.assertEqual(out, ["installed base 1", "installed rules 1"])
+        self.assertEqual(out, ["installed catalog 1", "installed base 1", "installed rules 1"])
         self.assertEqual(self.proj.tags().active, ["code", "perf"])
         self.assertEqual(prompt(self.proj, [], ["code"]), "# any area\n\n## tag: code\nKeep it short.\n")
-        self.assertEqual([b.line() for b in triggers.load(self.proj)], ["git:pre-commit checks/c.py 5"])
+        self.assertEqual(own_triggers(self.proj), ["git:pre-commit checks/c.py 5"])
         self.assertEqual(triggers.missing_hooks(self.proj), [])
-        self.assertEqual(sorted(self.record()), ["base", "rules"])
+        self.assertEqual(sorted(self.record()), ["base", "catalog", "rules"])
         self.assertIn("- `perf`: Performance work.", (self.root / "_echo/index.md").read_text(encoding="utf-8"))
         self.assertEqual(bundles.install(self.proj, self.src, "rules"), ["rules is already installed"])
 
@@ -88,7 +99,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual((self.root / "_echo/checks/c.py").read_text(encoding="utf-8"), "print('v2')\n")
         self.assertFalse((self.root / "_echo/knowledge/rules.md").exists())
         self.assertEqual(self.proj.tags().description("perf"), "Speed work.")
-        self.assertEqual([b.line() for b in triggers.load(self.proj)], ["git:pre-commit checks/d.py"])
+        self.assertEqual(own_triggers(self.proj), ["git:pre-commit checks/d.py"])
         self.assertEqual(self.record()["rules"]["version"], "2")
         self.assertEqual(bundles.upgrade(self.proj, self.src), ["everything is up to date"])
         make_bundle(self.src, "rules", version="2", includes=["base"], tags={"perf": "Speed work."},
@@ -133,10 +144,10 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.proj.tags().active, ["code", "perf"])
         self.assertFalse((self.root / "_echo/checks/c.py").exists())
         self.assertFalse((self.root / "_echo/knowledge/rules.md").exists())
-        self.assertEqual(triggers.load(self.proj), [])
+        self.assertEqual(own_triggers(self.proj), [])
         bundles.remove(self.proj, "base")
         self.assertEqual(self.proj.tags().active, ["perf"])
-        self.assertEqual(self.record(), {})
+        self.assertEqual(sorted(self.record()), ["catalog"])
 
     def test_skills_go_to_the_catalog(self):
         make_bundle(self.src, "sk", includes=["base"], skills=[["s1", "*", "code"]],
@@ -162,7 +173,7 @@ class InstallTests(unittest.TestCase):
         self.assertIn("tag 't' is not declared", errs)
 
     def test_install_conflicts_with_existing_project_content(self):
-        from echo_lib.changes import tag_add
+        from catalog_lib.changes import tag_add
         tag_add(self.proj, "code", "Our own meaning.")
         with self.assertRaises(bundles.BundleConflict):
             bundles.install(self.proj, self.src, "base")
@@ -174,8 +185,8 @@ class ProjectInstallTests(unittest.TestCase):
     def test_install_with_bundles(self):
         repo = make_git_dir(self)
         out = install(SOURCE, repo, ["slots", "unity-limits"])
-        self.assertEqual(out[:5], ["installed core 2", "installed pr 1", "installed slots 6", "installed file-limits 2",
-                                   "installed unity-limits 2"])
+        self.assertEqual(out[:6], ["installed core 3", "installed catalog 1", "installed pr 2", "installed slots 6",
+                                   "installed file-limits 2", "installed unity-limits 2"])
         for p in ("_echo/bundles/slots/bundle.json", "_echo/scripts/slots.py", "_echo/checks/slot_guard.py",
                   "_echo/checks/core_validation.py", "_echo/checks/max_assembly_lines_unity.py", "_echo/knowledge/slots.md",
                   "_echo/scripts/pr.py", "_echo/knowledge/pull-requests.md", "_echo/knowledge/merging.md",
@@ -183,7 +194,7 @@ class ProjectInstallTests(unittest.TestCase):
             self.assertTrue((repo / p).exists(), p)
         proj = Project(repo)
         self.assertEqual(proj.tags().active, ["code", "feature", "merge", "pr"])
-        self.assertEqual(len(triggers.load(proj)), 6)
+        self.assertEqual(len(triggers.load(proj)), 9)
         self.assertEqual(triggers.run(proj, "git:pre-commit", []), [])
 
 

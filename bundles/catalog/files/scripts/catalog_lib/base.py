@@ -1,8 +1,8 @@
 import json
 
-from .errors import EchoError
+from echo_lib.errors import EchoError
 from .knowledge import knowledge_files, merged, parse_md
-from .project import ALL, write_text
+from echo_lib.project import ALL, write_text
 from .validate import validate_files
 
 

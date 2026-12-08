@@ -1,11 +1,11 @@
 import json
 import unittest
 
-from echo_lib.base import prompt
-from echo_lib.changes import area_add, area_remove, new_file, set_text, tag_add, tag_remove, unset_text
+from catalog_lib.base import prompt
+from catalog_lib.changes import area_add, area_remove, new_file, set_text, tag_add, tag_remove, unset_text
 from echo_lib.errors import EchoError
 from echo_lib.project import Project
-from echo_lib.validate import validate
+from catalog_lib.validate import validate
 from tests.helpers import make_repo, write_md
 
 

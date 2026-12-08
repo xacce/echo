@@ -8,10 +8,10 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from .errors import EchoError, check_name
-from .gitinfo import head_sha_or_none as head_sha
-from .history import append_event
-from .project import ALL, write_text
+from echo_lib.errors import EchoError, check_name
+from echo_lib.gitinfo import head_sha_or_none as head_sha
+from echo_lib.history import append_event
+from echo_lib.project import ALL, write_text
 
 FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(\n|\Z)", re.S)
 

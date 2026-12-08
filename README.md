@@ -143,7 +143,8 @@ python _echo/echo.py skill list
 script path relative to `_echo/`. Triggers are git hooks (`git:pre-commit`, `git:commit-msg`, ...) and echo
 events run by echo scripts: `echo:pre-pr` (before `pr open` pushes; a failure stops it), `echo:post-pr`
 (after the PR is opened), `echo:dictionary-changed` (an area or tag was added, described or removed; args
-`KIND ACTION NAME [--ref=ID]`) and `echo:bundles-changed` (after a bundle install, upgrade or remove).
+`KIND ACTION NAME [--ref=ID]`), `echo:bundles-changed` (after a bundle install, upgrade or remove) and
+`echo:knowledge-changed` (the catalog's `set`; args `AREA TAG PATH REF`, TAG and REF may be empty).
 
 ```
 python _echo/echo.py trigger add git:pre-commit checks/max_file_lines.py 800
@@ -310,6 +311,13 @@ continues the same sessions. A task moved to `dropped` stops its agent. An agent
 min (no command running), or whose one command runs over 4 h, is stopped and its session continued; twice in a
 row: `blocked`. `status --json` is for outside software: alive or not, the runs with their session ids and chat
 files. Events are kept 30 days. Settings: `runner` in `_echo/config.json`; details in `run runner --help`.
+
+### Compress
+
+`compress` (includes `catalog` and `runner`): every `set` of a knowledge text makes two runner tasks. `compress`:
+a cheap model rewrites the text as telegraphic fragments (`prompts/compress.md`) and it is put back with `set`,
+unless it changed meanwhile or got no shorter. `keys`, after it: the model writes the text's search keys into
+`_echo/search/keys.json`. Model: `compress` in `_echo/config.json`: `agent` (claude), `model` (haiku), `effort`.
 
 ## Layout of `_echo/`
 

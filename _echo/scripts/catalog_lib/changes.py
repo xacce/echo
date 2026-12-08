@@ -1,4 +1,5 @@
 """Knowledge texts: `new`, `set`, `unset`; and what the catalog does when an area or tag changes."""
+import sys
 from pathlib import Path
 
 from echo_lib import changes as dictionary
@@ -115,6 +116,9 @@ def set_text(project, area: str, tag: str | None, text: str, ref: str | None = N
     append_event(project, "set", sha, area=area, tag=tag, old=old, new=text, ref=ref, path=_rel(project, kf.path))
     _write([kf])
     build(project)
+    from echo_lib import triggers
+    for e in triggers.run(project, "echo:knowledge-changed", [area, tag or "", _rel(project, kf.path), ref or ""]):
+        print(f"warning: {e}", file=sys.stderr)
 
 
 def unset_text(project, area: str, tag: str, ref: str | None = None, file: str | None = None) -> None:

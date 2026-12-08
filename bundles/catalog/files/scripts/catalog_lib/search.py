@@ -189,6 +189,23 @@ def _agents():
     return agents
 
 
+def key_message(project, area: str, tag: str | None, text: str) -> str:
+    """What the model reads after the keys prompt."""
+    desc = project.areas().description(area) if area != ALL else "any area"
+    tdesc = project.tags().description(tag) if tag else "the area's common text"
+    return f"area: {area} ({desc})\ntag: {tag or 'common'} ({tdesc})\ntext:\n{text}"
+
+
+def section_text(project, area: str, tag: str | None) -> str:
+    return next((x for a, t, x in sections(project) if (a, t) == (area, tag)), "")
+
+
+def save_keys(project, area: str, tag: str | None, text: str, got: list[str]) -> None:
+    keys = load_keys(project)
+    keys[section_id(area, tag)] = {"hash": text_hash(text), "keys": got}
+    write_text(keys_path(project), json.dumps(keys, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+
+
 def make_keys(project, everything: bool = False, backend: str = "claude", model: str = "haiku",
               parallel: int = 8, batch=None) -> dict:
     """Writes keys for stale sections (all with `everything`). `batch(jobs, parallel)` runs the agents (default:
@@ -204,10 +221,8 @@ def make_keys(project, everything: bool = False, backend: str = "claude", model:
         try:
             jobs = []
             for i, (a, t, text) in enumerate(todo):
-                desc = project.areas().description(a) if a != ALL else "any area"
-                tdesc = project.tags().description(t) if t else "the area's common text"
                 jobs.append({"id": str(i), "backend": backend, "model": model, "prompt_file": str(PROMPT),
-                             "message": f"area: {a} ({desc})\ntag: {t or 'common'} ({tdesc})\ntext:\n{text}",
+                             "message": key_message(project, a, t, text),
                              "cwd": str(tmp), "log": str(tmp / f"{i}.log")})
             if batch is None:
                 results, _ = _agents().batch(jobs, parallel, str(project.root))

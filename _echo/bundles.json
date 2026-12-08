@@ -19,13 +19,13 @@
    "file:scripts/catalog.py": "85a28eaf1f56e0c9",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "70413d1d60164592",
-   "file:scripts/catalog_lib/changes.py": "68138c70ba22ebdd",
+   "file:scripts/catalog_lib/changes.py": "796265e91ee7f99a",
    "file:scripts/catalog_lib/index.py": "89635da70e6d8bd4",
    "file:scripts/catalog_lib/knowledge.py": "ed8fb69b442e5635",
    "file:scripts/catalog_lib/limits.py": "c2a1502a47508ad5",
    "file:scripts/catalog_lib/migrate.py": "ea37edcdf1349ae9",
    "file:scripts/catalog_lib/records.py": "ad6e6af26d59047e",
-   "file:scripts/catalog_lib/search.py": "2becbb10f08e6d17",
+   "file:scripts/catalog_lib/search.py": "332e5c40b5534921",
    "file:scripts/catalog_lib/skills.py": "d6aa1b70463e31a1",
    "file:scripts/catalog_lib/stats.py": "0e3ecf49cd8bca78",
    "file:scripts/catalog_lib/validate.py": "21e369f407f82c4b",
@@ -36,7 +36,7 @@
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
    "trigger:git:pre-commit checks/catalog_check.py": "bound"
   },
-  "version": "2"
+  "version": "3"
  },
  "core": {
   "includes": [],

@@ -65,3 +65,8 @@
 {"time": "2026-12-08T20:14:00+00:00", "event": "bundle_upgraded", "sha": "03b9e502605146518fb48f777628a1f7cb430969", "name": "tasks", "old": "2", "new": "3"}
 {"time": "2026-12-08T20:14:00+00:00", "event": "bundle_upgraded", "sha": "03b9e502605146518fb48f777628a1f7cb430969", "name": "runner", "old": "1", "new": "2"}
 {"time": "2026-12-08T20:49:41+00:00", "event": "bundle_upgraded", "sha": "0a6d7662e118c019ea1238c6b5710d4269b6738e", "name": "pr", "old": "2", "new": "3"}
+{"time": "2026-12-08T20:56:27+00:00", "event": "area_added", "sha": "1bd9e77f7e2b1f5005c535a4e304b2ee13984e10", "name": "tasks", "description": "Making, reading or moving tasks in echo.", "ref": "bundle:tasks"}
+{"time": "2026-12-08T20:56:27+00:00", "event": "bundle_installed", "sha": "1bd9e77f7e2b1f5005c535a4e304b2ee13984e10", "name": "tasks", "version": "5"}
+{"time": "2026-12-08T20:56:27+00:00", "event": "bundle_installed", "sha": "1bd9e77f7e2b1f5005c535a4e304b2ee13984e10", "name": "agents", "version": "6"}
+{"time": "2026-12-08T20:56:27+00:00", "event": "bundle_installed", "sha": "1bd9e77f7e2b1f5005c535a4e304b2ee13984e10", "name": "runner", "version": "3"}
+{"time": "2026-12-08T20:56:34+00:00", "event": "tag_marked_removed", "sha": "1bd9e77f7e2b1f5005c535a4e304b2ee13984e10", "name": "tasks", "ref": null}

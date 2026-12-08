@@ -45,6 +45,21 @@ class AreaMappingTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
+    def test_upgrade_moves_knowledge_from_a_tag_to_an_area(self):
+        make_bundle(self.src, "board", version="1", includes=["catalog"], tags={"board": "Task uses the board."},
+                    skills=[["s2", "*", "board"]],
+                    files={"knowledge/board.md": "*\n\n## board\nUse the board.\n",
+                           "skills/s2/SKILL.md": "---\nname: s2\ndescription: Does s2.\n---\n"})
+        bundles.install(self.proj, self.src, "board")
+        make_bundle(self.src, "board", version="2", includes=["catalog"], areas={"board": "The board."},
+                    skills=[["s2", "board", "*"]],
+                    files={"knowledge/board.md": "board\n\nUse the board.\n",
+                           "skills/s2/SKILL.md": "---\nname: s2\ndescription: Does s2.\n---\n"})
+        self.assertEqual(bundles.upgrade(self.proj, self.src, ["board"]), ["upgraded board 1 -> 2"])
+        self.assertNotIn("board", self.proj.tags().active)
+        self.assertEqual(self.proj.areas().active, ["board"])
+        self.assertIn("Use the board.", self.prompt("--area", "board"))
+
     def test_bundle_area_goes_where_the_consumer_says(self):
         out = bundles.install(self.proj, self.src, "kit", areas={"tests": "qa"})
         self.assertIn("installed kit 1", out)

@@ -178,6 +178,44 @@ class AgentsTest(unittest.TestCase):
         self.assertEqual("-", argv[-1])
         self.assertIn("model_reasoning_effort=high", argv)
 
+    def test_sessions_of_codex_and_opencode(self):
+        d = make_git_dir(self, commit=False)
+        p = d / "p.md"
+        p.write_text("PROMPT", encoding="utf-8")
+        argv, stdin = agents.command({"backend": "codex", "model": "gpt", "prompt_file": p, "resume": "abc",
+                                      "message": "MSG"})
+        self.assertEqual(["codex", "exec", "resume", "abc", "-m", "gpt"], argv[:6])
+        self.assertEqual("MSG\n", stdin)
+        sid = agents.new_session("opencode")
+        self.assertTrue(sid.startswith("ses_"))
+        self.assertIsNone(agents.new_session("codex"))
+        argv, _ = agents.command({"backend": "opencode", "model": "x/y", "prompt_file": p, "session": sid,
+                                  "log": str(d / "1.log")})
+        self.assertEqual(["--session", sid], argv[6:8])
+        argv, _ = agents.command({"backend": "opencode", "model": "x/y", "prompt_file": p, "resume": sid,
+                                  "message": "MSG", "log": str(d / "2.log")})
+        self.assertEqual("MSG\n", Path(argv[argv.index("-f") + 1]).read_text(encoding="utf-8"))
+
+        uid = "01a25768-cb8a-71e3-93d4-97e03d98d6e1"
+        log = d / "3.log"
+        log.write_text(f"OpenAI Codex\n--------\nworkdir: x\nsession id: {uid}\n--------\n", encoding="utf-8")
+        job = {"backend": "codex", "log": str(log)}
+        self.assertEqual(uid, agents.session_of(job))
+        home = d / "codex"
+        rollout = home / "sessions" / "2026" / "12" / "08" / f"rollout-2026-12-08T23-46-55-{uid}.jsonl"
+        rollout.parent.mkdir(parents=True)
+        call = {"type": "response_item", "timestamp": "2026-12-08T20:00:00Z",
+                "payload": {"type": "function_call", "call_id": "c1", "name": "shell"}}
+        rollout.write_text(json.dumps(call) + "\n", encoding="utf-8")
+        os.environ["CODEX_HOME"] = str(home)
+        self.addCleanup(os.environ.pop, "CODEX_HOME")
+        self.assertEqual(rollout, agents.chat_file(job))
+        self.assertEqual("2026-12-08T20:00:00Z", agents.running_command(rollout, "codex", uid))
+        done = {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1"}}
+        with open(rollout, "a", encoding="utf-8") as f:
+            f.write(json.dumps(done) + "\n")
+        self.assertIsNone(agents.running_command(rollout, "codex", uid))
+
     def test_missing_cli(self):
         d = make_git_dir(self, commit=False)
         (d / "p.md").write_text("P", encoding="utf-8")

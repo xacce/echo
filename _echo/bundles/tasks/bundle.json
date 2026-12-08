@@ -1,19 +1,19 @@
 {
  "name": "tasks",
- "version": "4",
+ "version": "5",
  "description": "Task system: tasks with dependencies, extensible statuses, findings, log and triggers.",
  "includes": [
   "core",
   "catalog"
  ],
- "tags": {
-  "tasks": "Task makes, reads or moves tasks in echo."
- },
  "skills": [
   [
    "tasks",
-   "*",
-   "tasks"
+   "tasks",
+   "*"
   ]
- ]
+ ],
+ "areas": {
+  "tasks": "Making, reading or moving tasks in echo."
+ }
 }

@@ -104,8 +104,8 @@ slots, git or PRs.
 
 ## First workflow: Matt's skills + human check (bundle `matt-flow`)
 
-- Tag `plan` with grilling, domain-modeling, to-spec and plan-tasks bound. plan-tasks (Matt's to-tickets
-  rewritten) slices the spec into vertical slices with `after` edges and test wishes, shows them to the user, then
+- Area `tasks.plan` (a child of the tasks bundle's area `tasks`) with grilling, domain-modeling, to-spec and
+  plan-tasks bound. plan-tasks (Matt's to-tickets rewritten) slices the spec into vertical slices with `after` edges and test wishes, shows them to the user, then
   `run mattflow plan FILE.json` makes the chain: per slice a `work` task and a `human-check` task depending on it;
   a slice with `after` depends on those slices' human checks; a `chain-end` task depends on every human check.
   All drafts; the user's word releases the chain.

@@ -1,4 +1,11 @@
 {
+ "agents": {
+  "includes": [],
+  "items": {
+   "file:scripts/agents.py": "9085658e6c83dc82"
+  },
+  "version": "6"
+ },
  "catalog": {
   "generated": [
    "index.md",
@@ -141,5 +148,35 @@
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"
   },
   "version": "3"
+ },
+ "runner": {
+  "includes": [
+   "tasks",
+   "agents"
+  ],
+  "items": {
+   "file:scripts/runner.py": "f37ad8fc15d68087",
+   "file:scripts/runner_lib/db.py": "31dc80b34505ea52",
+   "file:scripts/runner_lib/loop.py": "48ae3df8809430cf"
+  },
+  "version": "3"
+ },
+ "tasks": {
+  "includes": [
+   "core",
+   "catalog"
+  ],
+  "items": {
+   "area:tasks": "Making, reading or moving tasks in echo.",
+   "file:knowledge/tasks.md": "b1b5cbeb4453646e",
+   "file:scripts/tasks.d/tasks.json": "f96505cfbff1522f",
+   "file:scripts/tasks.py": "0323c201a906e490",
+   "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
+   "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
+   "file:scripts/tasks_lib/store.py": "b3acad4ba8c7baa5",
+   "file:skills/tasks/SKILL.md": "6040138a5afdc462",
+   "skill:tasks tasks *": "bound"
+  },
+  "version": "5"
  }
 }

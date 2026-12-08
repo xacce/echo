@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import agents
+from studio_lib.client import Beacon
 from tasks_lib.hooks import move
 from tasks_lib.store import POOL, SCOPE_ENV, Store, TaskError
 
@@ -335,12 +336,20 @@ class Runner:
             for p in (Path(log), Path(log).with_suffix(".prompt.md")):
                 p.unlink(missing_ok=True)
 
+    def studio_info(self) -> dict:
+        """What Studio shows about this runner; sent with every beat."""
+        v = self.store.echo / "VERSION"
+        return {"root": str(self.root), "name": self.root.name, "started": self.started, "threads": self.cfg["threads"],
+                "busy": len(self.active), "version": v.read_text(encoding="utf-8").strip() if v.exists() else None}
+
     def run(self, once: bool = False) -> int:
         why = self.db.acquire(self.cfg["threads"])
         if why:
             print(why, file=sys.stderr)
             return 1
+        self.started = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.event("runner-started", threads=self.cfg["threads"])
+        beacon = Beacon(self.studio_info, self.say).start()
         try:
             self.recover()
             while self.db.beat():
@@ -356,6 +365,7 @@ class Runner:
             for a in list(self.active.values()):
                 self.stop(a, "interrupted", "the runner stopped")
             self.db.release()
+            beacon.stop()
             self.event("runner-stopped")
         return 0
 

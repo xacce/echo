@@ -23,6 +23,8 @@ sessions.
 - Stuck: the chat file has not grown for `stuck_minutes` (30) while no command runs, or one command runs over
   `command_hours` (4): the agent is stopped and the session continues; stuck twice in a row -> `blocked`.
 - Log: events in the database and agents' output in _echo/tasks/runs/; older than `log_days` (30) are deleted.
+- Studio (bundle `studio`): the runner beats to the machine's Studio page (http://echo.localhost:4747) and
+  installs or updates Studio when it does not answer; `run studio open`.
 Settings: "runner" in _echo/config.json: agent, model, threads, poll_seconds, stuck_minutes, command_hours,
 log_days, unfinished_limit.
 """

@@ -154,14 +154,28 @@
  "runner": {
   "includes": [
    "tasks",
-   "agents"
+   "agents",
+   "studio"
   ],
   "items": {
-   "file:scripts/runner.py": "f37ad8fc15d68087",
+   "file:scripts/runner.py": "dbcb3dd6cdc0e85e",
    "file:scripts/runner_lib/db.py": "31dc80b34505ea52",
-   "file:scripts/runner_lib/loop.py": "48ae3df8809430cf"
+   "file:scripts/runner_lib/loop.py": "63bcc8c52b4917c6"
   },
-  "version": "3"
+  "version": "4"
+ },
+ "studio": {
+  "includes": [],
+  "items": {
+   "file:scripts/studio.py": "1842d7f779f9999a",
+   "file:scripts/studio_lib/__init__.py": "e3b0c44298fc1c14",
+   "file:scripts/studio_lib/autostart.py": "6c5209fdfc33a060",
+   "file:scripts/studio_lib/client.py": "fb25ccd8069b5fb6",
+   "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
+   "file:scripts/studio_lib/server.py": "1582fe83711d50f2",
+   "file:scripts/studio_lib/static/index.html": "e188ec26719a0013"
+  },
+  "version": "1"
  },
  "tasks": {
   "includes": [

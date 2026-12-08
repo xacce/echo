@@ -72,3 +72,5 @@
 {"time": "2026-12-08T20:56:34+00:00", "event": "tag_marked_removed", "sha": "1bd9e77f7e2b1f5005c535a4e304b2ee13984e10", "name": "tasks", "ref": null}
 {"time": "2026-12-08T21:08:04+00:00", "event": "migrated", "sha": "6db01328fc11538a953102bdf1e4e18f28411e0a", "old": "0.6.1", "new": "0.7.0"}
 {"time": "2026-12-08T21:09:57+00:00", "event": "bundle_upgraded", "sha": "e6dfe641381016e3080d8ef6498b15047efa2e1b", "name": "catalog", "old": "1", "new": "2"}
+{"time": "2026-12-08T21:45:23+00:00", "event": "bundle_installed", "sha": "4d516cd22d60ec423f62a486e75ba86f5c196dc4", "name": "studio", "version": "1"}
+{"time": "2026-12-08T21:45:24+00:00", "event": "bundle_upgraded", "sha": "4d516cd22d60ec423f62a486e75ba86f5c196dc4", "name": "runner", "old": "3", "new": "4"}

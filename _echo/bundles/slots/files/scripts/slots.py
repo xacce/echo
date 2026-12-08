@@ -3,7 +3,9 @@
   init                         create the missing slots (prepared worktrees), detached at the main branch
   status                       list slots, who holds them and the slot scripts
   prepare [--slot N]           run the `echo:slot-created` scripts again on free slots (after adding a script)
-  reserve TASK [--branch B]    take a free slot, start branch B (default task/TASK) from the current main
+  reserve TASK [--branch B] [--base BASE]
+                               take a free slot, start branch B (default task/TASK) from the current main (or
+                               BASE); a branch B that exists on origin is continued
   release [--slot N] [--force] free a slot without a PR; the branch stays
   after-pr                     bound to `echo:post-pr`: a PR opened from a slot frees it
   count [N]                    print the slot count, or set it (kept in _echo/config.json)
@@ -11,7 +13,8 @@
 Slots live next to the repo: <repo>/../<repo-name>.slots/<n>. Their count is `slots` in _echo/config.json (`count N`),
 else a line `echo-slots: N` in the root CLAUDE.md or AGENTS.md (default 3). Who holds a slot is kept in
 <git-common-dir>/echo-slots/<n>.json.
-`pr start` (the `pr` bundle) calls `reserve`; `pr open` from a slot frees it through `after-pr`.
+`pr start` (the `pr` bundle) calls `reserve`; `pr open` from a slot frees it through `after-pr`, unless
+ECHO_PR_KEEP_SLOT=1 (a script that will send the same session back to the slot keeps it).
 
 Slot scripts: the project's own steps, bound with `python _echo/echo.py trigger add <trigger> scripts/<x>.py`.
 They run inside the slot and get ECHO_SLOT, ECHO_SLOT_PATH, ECHO_MAIN_PATH (and ECHO_TASK, ECHO_BRANCH on
@@ -228,11 +231,20 @@ def status(repo: Repo) -> None:
     print_scripts(repo)
 
 
-def reserve(repo: Repo, task: str, branch: str | None) -> None:
+def reserve(repo: Repo, task: str, branch: str | None, base_branch: str | None = None) -> None:
     if not TASK_RE.match(task):
         raise SlotError(f"bad task name {task!r}: letters, digits, . _ - /")
     branch = branch or f"task/{task}"
     base = repo.base()
+    if base_branch:
+        if repo.has_origin():
+            git("fetch", "-q", "origin", base_branch, cwd=repo.main)
+            base = f"origin/{base_branch}"
+        else:
+            base = base_branch
+    remote = repo.has_origin() and git("ls-remote", "--heads", "origin", branch, cwd=repo.main, check=False)
+    if remote:
+        git("fetch", "-q", "origin", branch, cwd=repo.main)
     repo.state.mkdir(parents=True, exist_ok=True)
     skipped = []
     for n in range(1, repo.count() + 1):
@@ -244,7 +256,12 @@ def reserve(repo: Repo, task: str, branch: str | None) -> None:
             path = repo.ensure(n, base)
             if _dirty(path):
                 raise Unprepared(f"slot {n} has uncommitted changes")
-            git("switch", "-q", "-c", branch, base, cwd=path)
+            if remote:
+                git("switch", "-q", "-C", branch, f"origin/{branch}", cwd=path)
+            else:
+                git("switch", "-q", "-c", branch, base, cwd=path)
+            if base_branch:
+                git("config", f"branch.{branch}.echo-base", base_branch, cwd=path)
         except SlotError as e:
             os.close(fd)
             repo.lock(n).unlink()
@@ -261,7 +278,8 @@ def reserve(repo: Repo, task: str, branch: str | None) -> None:
             git("branch", "-q", "-D", branch, cwd=path)
             repo.lock(n).unlink()
             raise SlotError(f"slot {n} not reserved, echo:slot-reserved failed:\n" + "\n".join(errors))
-        print(f"reserved slot {n} for {task}: branch {branch} from {base}")
+        print(f"reserved slot {n} for {task}: branch {branch} "
+              + (f"continued from origin/{branch}" if remote else f"from {base}"))
         print(f"work only in: {path}")
         return
     taken = ", ".join(f"{n}: {repo.holder(n)['task']}" for n in range(1, repo.count() + 1) if repo.holder(n))
@@ -292,6 +310,8 @@ def release(repo: Repo, n: int, force: bool, delete_branch: bool = False) -> Non
 
 def after_pr(repo: Repo) -> None:
     """`echo:post-pr`: a PR opened from a slot frees it and deletes the local branch (it lives on the remote)."""
+    if os.environ.get("ECHO_PR_KEEP_SLOT") == "1":
+        return
     try:
         n = repo.current()
     except SlotError:
@@ -314,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("init")
     sub.add_parser("status")
     s = sub.add_parser("prepare"); s.add_argument("--slot", type=int)
-    s = sub.add_parser("reserve"); s.add_argument("task"); s.add_argument("--branch")
+    s = sub.add_parser("reserve"); s.add_argument("task"); s.add_argument("--branch"); s.add_argument("--base")
     s = sub.add_parser("release"); s.add_argument("--slot", type=int); s.add_argument("--force", action="store_true")
     sub.add_parser("after-pr")
     s = sub.add_parser("count"); s.add_argument("n", nargs="?", type=int)
@@ -328,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "prepare":
             prepare(repo, args.slot)
         elif args.cmd == "reserve":
-            reserve(repo, args.task, args.branch)
+            reserve(repo, args.task, args.branch, args.base)
         elif args.cmd == "after-pr":
             after_pr(repo)
         elif args.cmd == "count":

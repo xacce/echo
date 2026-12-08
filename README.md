@@ -180,9 +180,12 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `rust-limits` | (+file-limits) check: a touched crate has at most 10000 lines in `src/` |
 | `tests` | (+pr) tag `tests`; tests carry speed/load tags, passed runs are not repeated, a PR needs its task's tests passed |
 | `tests-dotnet` | (+tests) .NET tests (NUnit, xUnit, MSTest) from C# sources, run with `dotnet test` |
-| `agents` | `run agents call|batch`: claude, codex or opencode agents by model and effort, alone or in parallel |
+| `agents` | `run agents call|batch`: claude, codex, opencode (or a project script) agents by model and effort, alone or in parallel; session ids and resume for claude |
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
+| `tasks` | (+core, catalog) tag `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
+| `runner` | (+tasks, agents) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
+| `matt-flow` | (+tasks, slots, mattpocock-skills) tag `plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, a PR into the chain's branch and a human check; the chain ends with a PR into main |
 | `mattpocock-skills` | (+catalog) [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
 Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `includes`, `tags`, `areas`,
@@ -199,8 +202,8 @@ Through `python _echo/echo.py run pr`:
 
 | Command | What |
 |---|---|
-| `start TASK [--branch B]` | start `task/TASK` from the current main (with `slots`: reserve a slot) |
-| `open --title T [--body B] [--draft]` | on a task branch: run `echo:pre-pr` checks, push, `gh pr create` with a hidden mark, run `echo:post-pr`; on an open PR only push |
+| `start TASK [--branch B] [--base BASE]` | start `task/TASK` from the current main or BASE (with `slots`: reserve a slot); a branch already on origin is continued |
+| `open --title T [--body B] [--draft] [--base BASE]` | on a task branch: run `echo:pre-pr` checks, push, `gh pr create` into BASE (default: the base given to `start`, else main) with a hidden mark, run `echo:post-pr`; on an open PR only push |
 | `verify NUMBER` | for whoever merges: the PR was opened by `open` (its mark matches its branch) |
 
 A branch is pushed only by `open` (`pr_push_guard.py`, pre-push); the main branch, tags and deletions pass.
@@ -217,7 +220,7 @@ slot frees it (`echo:post-pr`). Through `python _echo/echo.py run slots`:
 |---|---|
 | `init` | create the missing slots |
 | `status` | slots and who holds them |
-| `reserve TASK [--branch B]` | take a free slot, start `task/TASK` from the current main; fails when all are taken |
+| `reserve TASK [--branch B] [--base BASE]` | take a free slot, start `task/TASK` from the current main or BASE (a branch on origin is continued); fails when all are taken; `pr open` with ECHO_PR_KEEP_SLOT=1 keeps the slot |
 | `release [--slot N] [--force]` | free a slot without a PR; the branch stays |
 | `count [N]` | print the slot count, or set it in `_echo/config.json` |
 
@@ -253,6 +256,50 @@ Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints
 `run IDS REPORT` runs them; contract in `run tests --help`). A project can write its own. `tests-dotnet` reads
 the C# sources and runs `dotnet build` + `dotnet test`; the target `.sln`/`.csproj` goes in
 `_echo/tests-dotnet.txt` (default: the one in the repo root).
+
+### Tasks
+
+echo's own task system; tag `tasks` and its skill tell agents how to use it. Through `python _echo/echo.py run tasks`
+(any read with `--json`):
+
+| Command | What |
+|---|---|
+| `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT]` | make a draft task, print its id |
+| `release ID` | the task and every draft it depends on go to `open`, the runner's pool |
+| `show ID` / `list [--status S] [--label L] [--type T] [--text X] [--ready]` | read; `--ready`: open, dependencies done |
+| `move ID STATUS [--reason R]` | change the status; only allowed moves (`statuses` lists them) |
+| `dep ID ON`, `label`, `area`, `field ID KEY VALUE`, `section ID NAME TEXT [--opens-at S]`, `edit` | change a task |
+| `finding ID TEXT`, `log ID`, `export [FILE]`, `import FILE` | findings, history, JSONL |
+
+No epics: a chain of tasks ends with a task that depends on the rest. Statuses `draft`, `open`, `work`, `repeat`,
+`blocked`, `done`, `dropped`;
+other bundles add theirs in `_echo/scripts/tasks.d/<name>.json`. A section with `--opens-at` shows once the task
+reached that status. The database is `_echo/tasks/tasks.db` in the main checkout, not committed; slots use it too.
+With `ECHO_TASK_SCOPE=ID` a caller sees and changes only task ID and the tasks it made (plus reads their
+dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
+(a failure refuses the move), `echo:task-moved`; scripts get `ECHO_TASK_ID` and, for moves, `ECHO_TASK_FROM`,
+`ECHO_TASK_TO`.
+
+### Matt's workflow
+
+`matt-flow` adds tag `plan`: grilling, domain-modeling, to-spec and `plan-tasks` lead from an idea to a spec and
+then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). Released and run by the
+runner: each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then
+commit, tests and a PR into the chain's branch (5 refused PRs: blocked); a `human-check` task reads the work and
+may send it back with notes up to 3 rounds, then merges the PR; the last task brings `chain/<name>` to main with
+a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in `_echo/config.json`:
+`findings_agent`, `findings_model`).
+
+### Runner
+
+One runner per project runs the task graph: `python _echo/echo.py run runner start [--threads 8] [--detach]`,
+`stop`, `status [--json]`, `log [--task ID]`. It takes `open` tasks whose dependencies are done, calls the task
+type's `prepare` script, starts the agent (task fields `agent`, `model`, `effort`, `fallback`), and after the
+session calls `finish` and looks at the status. No timeouts; all its state is in the tasks database, so a restart
+continues the same sessions. A task moved to `dropped` stops its agent. An agent whose chat has not grown for 30
+min (no command running), or whose one command runs over 4 h, is stopped and its session continued; twice in a
+row: `blocked`. `status --json` is for outside software: alive or not, the runs with their session ids and chat
+files. Events are kept 30 days. Settings: `runner` in `_echo/config.json`; details in `run runner --help`.
 
 ## Layout of `_echo/`
 

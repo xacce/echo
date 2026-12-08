@@ -1,0 +1,393 @@
+"""The task store: one SQLite database per repo, `_echo/tasks/tasks.db` in the main checkout (never committed).
+
+A task has an id, a type, a title, a status, labels, areas, fields (key -> JSON value), sections (name -> text,
+optionally opening at a status), dependencies, findings and a log of every change. Statuses and the moves between
+them come from `_echo/scripts/tasks.d/*.json` (one file per bundle or the project's own).
+"""
+import json
+import os
+import sqlite3
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, type TEXT NOT NULL, title TEXT NOT NULL,
+    status TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, origin INTEGER);
+CREATE TABLE IF NOT EXISTS labels (task INTEGER NOT NULL, label TEXT NOT NULL, PRIMARY KEY (task, label));
+CREATE TABLE IF NOT EXISTS areas (task INTEGER NOT NULL, area TEXT NOT NULL, PRIMARY KEY (task, area));
+CREATE TABLE IF NOT EXISTS fields (task INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+    PRIMARY KEY (task, key));
+CREATE TABLE IF NOT EXISTS sections (task INTEGER NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL,
+    opens_at TEXT, pos INTEGER NOT NULL, PRIMARY KEY (task, name));
+CREATE TABLE IF NOT EXISTS deps (task INTEGER NOT NULL, on_task INTEGER NOT NULL, PRIMARY KEY (task, on_task));
+CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, text TEXT NOT NULL,
+    time TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS log (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, time TEXT NOT NULL,
+    event TEXT NOT NULL, data TEXT NOT NULL);
+"""
+START = "draft"  # a new task; outside the runner's pool
+POOL = "open"  # a task the runner may take once its dependencies are done
+SCOPE_ENV = "ECHO_TASK_SCOPE"  # set by whoever runs an agent on one task: the agent then sees only that task
+
+
+class TaskError(Exception):
+    pass
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def main_checkout(cwd: Path) -> Path:
+    r = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=cwd, capture_output=True, text=True,
+                       encoding="utf-8")
+    if r.returncode != 0:
+        raise TaskError("not inside a git repository")
+    return Path(r.stdout.splitlines()[0].split(" ", 1)[1])
+
+
+class Workflow:
+    """Statuses, allowed moves and task type scripts, merged from every `tasks.d/*.json`:
+    {"statuses": [...], "moves": [[from, to]], "types": {"TYPE": "scripts/x.py"}}; `*` as `from` means any status."""
+
+    def __init__(self, files: list[Path]):
+        self.statuses: list[str] = []
+        self.moves: set[tuple[str, str]] = set()
+        self.types: dict[str, str] = {}
+        for f in sorted(files):
+            try:
+                d = json.loads(f.read_text(encoding="utf-8-sig"))
+                for s in d.get("statuses", []):
+                    if s not in self.statuses:
+                        self.statuses.append(s)
+                self.moves |= {(a, b) for a, b in d.get("moves", [])}
+                self.types.update(d.get("types", {}))
+            except (ValueError, TypeError) as e:
+                raise TaskError(f"{f}: {e}")
+        if START not in self.statuses or POOL not in self.statuses:
+            raise TaskError(f"no status {START!r} or {POOL!r}: is the tasks bundle installed "
+                            "(_echo/scripts/tasks.d/tasks.json)?")
+
+    def check(self, old: str, new: str) -> None:
+        if new not in self.statuses:
+            raise TaskError(f"unknown status {new!r}; statuses: {', '.join(self.statuses)}")
+        if old == new:
+            return
+        if (old, new) not in self.moves and ("*", new) not in self.moves:
+            allowed = sorted(b for a, b in self.moves if a in (old, "*") and b != old)
+            raise TaskError(f"cannot move from {old!r} to {new!r}; from {old!r}: {', '.join(allowed) or 'nothing'}")
+
+
+class Store:
+    def __init__(self, main: Path):
+        self.main = main
+        self.echo = main / "_echo"
+        d = self.echo / "tasks"
+        d.mkdir(parents=True, exist_ok=True)
+        ignore = d / ".gitignore"
+        if not ignore.exists():
+            ignore.write_text("*\n", encoding="utf-8")
+        self.db = sqlite3.connect(d / "tasks.db", timeout=30)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript(SCHEMA)
+        self.workflow = Workflow(list((self.echo / "scripts" / "tasks.d").glob("*.json")))
+        scope = os.environ.get(SCOPE_ENV)
+        self.scope = int(scope) if scope else None
+
+    # --- scope: an agent run on one task sees that task, the tasks it made and what they depend on;
+    # it changes only that task and the tasks it made ---
+
+    def own(self) -> set[int] | None:
+        if self.scope is None:
+            return None
+        return {self.scope, *(r[0] for r in self.db.execute("SELECT id FROM tasks WHERE origin=?", (self.scope,)))}
+
+    def visible(self) -> set[int] | None:
+        own = self.own()
+        if own is None:
+            return None
+        seen, todo = set(), list(own)
+        while todo:
+            t = todo.pop()
+            if t not in seen:
+                seen.add(t)
+                todo += [r[0] for r in self.db.execute("SELECT on_task FROM deps WHERE task=?", (t,))]
+        return seen
+
+    def _get(self, tid: int) -> sqlite3.Row:
+        row = self.db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+        vis = self.visible()
+        if row is None or vis is not None and tid not in vis:
+            raise TaskError(f"no task {tid}")
+        return row
+
+    def _writable(self, tid: int) -> sqlite3.Row:
+        row = self._get(tid)
+        if self.scope is not None and tid not in self.own():
+            raise TaskError(f"task {tid}: you work on task {self.scope}; only it and the tasks you made can be changed")
+        return row
+
+    def _log(self, tid: int, event: str, **data) -> None:
+        t = now()
+        self.db.execute("INSERT INTO log (task, time, event, data) VALUES (?,?,?,?)",
+                        (tid, t, event, json.dumps(data, ensure_ascii=False)))
+        self.db.execute("UPDATE tasks SET updated=? WHERE id=?", (t, tid))
+
+    # --- changes ---
+
+    def add(self, title: str, type_: str = "task", labels=(), areas=(), deps=(), fields=None) -> int:
+        for d in deps:
+            self._get(d)
+        t = now()
+        with self.db:
+            tid = self.db.execute("INSERT INTO tasks (type, title, status, created, updated, origin) "
+                                  "VALUES (?,?,?,?,?,?)", (type_, title, START, t, t, self.scope)).lastrowid
+            self.db.executemany("INSERT OR IGNORE INTO labels VALUES (?,?)", [(tid, x) for x in labels])
+            self.db.executemany("INSERT OR IGNORE INTO areas VALUES (?,?)", [(tid, x) for x in areas])
+            self.db.executemany("INSERT OR IGNORE INTO deps VALUES (?,?)", [(tid, d) for d in deps])
+            self.db.executemany("INSERT OR REPLACE INTO fields VALUES (?,?,?)",
+                                [(tid, k, json.dumps(v, ensure_ascii=False)) for k, v in (fields or {}).items()])
+            self._log(tid, "created", type=type_, title=title, labels=list(labels), areas=list(areas),
+                      deps=list(deps), fields=fields or {})
+        return tid
+
+    def edit(self, tid: int, title: str | None = None, type_: str | None = None) -> None:
+        self._writable(tid)
+        with self.db:
+            if title is not None:
+                self.db.execute("UPDATE tasks SET title=? WHERE id=?", (title, tid))
+            if type_ is not None:
+                self.db.execute("UPDATE tasks SET type=? WHERE id=?", (type_, tid))
+            self._log(tid, "edited", title=title, type=type_)
+
+    def check_move(self, tid: int, status: str) -> str:
+        """The current status, after checking that moving to `status` is allowed."""
+        old = self._writable(tid)["status"]
+        self.workflow.check(old, status)
+        return old
+
+    def move(self, tid: int, status: str, reason: str = "") -> str:
+        old = self.check_move(tid, status)
+        with self.db:
+            self.db.execute("UPDATE tasks SET status=? WHERE id=?", (status, tid))
+            self._log(tid, "moved", old=old, new=status, reason=reason)
+        return old
+
+    def claim(self, tid: int) -> bool:
+        """Moves an open task to work unless someone else did first; True when this caller got it."""
+        with self.db:
+            got = self.db.execute("UPDATE tasks SET status='work' WHERE id=? AND status=?", (tid, POOL)).rowcount
+            if got:
+                self._log(tid, "moved", old=POOL, new="work", reason="taken by the runner")
+        return bool(got)
+
+    def release_order(self, tid: int) -> list[int]:
+        """The task and everything it depends on that is still a draft, dependencies first."""
+        self._get(tid)
+        order: list[int] = []
+
+        def visit(t: int) -> None:
+            if t in order:
+                return
+            for (d,) in self.db.execute("SELECT on_task FROM deps WHERE task=? ORDER BY on_task", (t,)):
+                visit(d)
+            order.append(t)
+
+        visit(tid)
+        return [t for t in order if self._get(t)["status"] == START]
+
+    def _set_member(self, table: str, col: str, event: str, tid: int, value, on: bool) -> None:
+        self._writable(tid)
+        with self.db:
+            if on:
+                self.db.execute(f"INSERT OR IGNORE INTO {table} (task, {col}) VALUES (?,?)", (tid, value))
+            else:
+                self.db.execute(f"DELETE FROM {table} WHERE task=? AND {col}=?", (tid, value))
+            self._log(tid, f"{event}_{'added' if on else 'removed'}", value=value)
+
+    def label(self, tid: int, label: str, on: bool) -> None:
+        self._set_member("labels", "label", "label", tid, label, on)
+
+    def area(self, tid: int, area: str, on: bool) -> None:
+        self._set_member("areas", "area", "area", tid, area, on)
+
+    def dep(self, tid: int, on_task: int, on: bool) -> None:
+        self._writable(tid)
+        self._get(on_task)
+        if on and (tid == on_task or tid in self._ancestors(on_task)):
+            raise TaskError(f"task {tid} -> {on_task} makes a dependency cycle")
+        self._set_member("deps", "on_task", "dep", tid, on_task, on)
+
+    def _ancestors(self, tid: int) -> set[int]:
+        seen, todo = set(), [tid]
+        while todo:
+            for (d,) in self.db.execute("SELECT on_task FROM deps WHERE task=?", (todo.pop(),)):
+                if d not in seen:
+                    seen.add(d)
+                    todo.append(d)
+        return seen
+
+    def field(self, tid: int, key: str, value=None, remove: bool = False) -> None:
+        self._writable(tid)
+        with self.db:
+            if remove:
+                self.db.execute("DELETE FROM fields WHERE task=? AND key=?", (tid, key))
+            else:
+                self.db.execute("INSERT OR REPLACE INTO fields VALUES (?,?,?)",
+                                (tid, key, json.dumps(value, ensure_ascii=False)))
+            self._log(tid, "field_removed" if remove else "field_set", key=key, value=None if remove else value)
+
+    def section(self, tid: int, name: str, text: str | None, opens_at: str | None = None,
+                append: bool = False) -> None:
+        self._writable(tid)
+        if opens_at is not None and opens_at not in self.workflow.statuses:
+            raise TaskError(f"unknown status {opens_at!r}")
+        with self.db:
+            if text is None:
+                self.db.execute("DELETE FROM sections WHERE task=? AND name=?", (tid, name))
+                self._log(tid, "section_removed", name=name)
+                return
+            old = self.db.execute("SELECT text, opens_at, pos FROM sections WHERE task=? AND name=?",
+                                  (tid, name)).fetchone()
+            if old is not None and append:
+                text = old["text"].rstrip("\n") + "\n\n" + text
+            pos = old["pos"] if old else (self.db.execute("SELECT COALESCE(MAX(pos), 0) + 1 FROM sections WHERE task=?",
+                                                          (tid,)).fetchone()[0])
+            opens = opens_at if opens_at is not None else (old["opens_at"] if old else None)
+            self.db.execute("INSERT OR REPLACE INTO sections VALUES (?,?,?,?,?)", (tid, name, text, opens, pos))
+            self._log(tid, "section_set", name=name, opens_at=opens, append=append)
+
+    def finding(self, tid: int, text: str) -> int:
+        self._writable(tid)
+        with self.db:
+            fid = self.db.execute("INSERT INTO findings (task, text, time) VALUES (?,?,?)",
+                                  (tid, text, now())).lastrowid
+            self._log(tid, "finding_added", id=fid)
+        return fid
+
+    # --- reading ---
+
+    def reached(self, tid: int) -> set[str]:
+        """Statuses the task has been in, now or before."""
+        out = {START, self._get(tid)["status"]}
+        for (data,) in self.db.execute("SELECT data FROM log WHERE task=? AND event='moved'", (tid,)):
+            out.add(json.loads(data)["new"])
+        return out
+
+    def times(self, tid: int) -> dict[str, float]:
+        """Seconds spent in each status, the current one counted up to now."""
+        row = self._get(tid)
+        moves = [json.loads(d) | {"time": t} for t, d in
+                 self.db.execute("SELECT time, data FROM log WHERE task=? AND event='moved' ORDER BY id", (tid,))]
+        out: dict[str, float] = {}
+        status, since = START, row["created"]
+        for m in moves + [{"new": None, "time": now()}]:
+            spent = (datetime.fromisoformat(m["time"]) - datetime.fromisoformat(since)).total_seconds()
+            out[status] = out.get(status, 0) + spent
+            status, since = m["new"], m["time"]
+        return out
+
+    def get(self, tid: int, all_sections: bool = False) -> dict:
+        row = self._get(tid)
+        all_sections = all_sections and self.scope is None  # a task run sees a section once it opens
+        q = lambda sql: [r[0] for r in self.db.execute(sql, (tid,))]  # noqa: E731
+        reached = self.reached(tid)
+        sections = [{"name": r["name"], "text": r["text"], "opens_at": r["opens_at"]} for r in
+                    self.db.execute("SELECT * FROM sections WHERE task=? ORDER BY pos", (tid,))
+                    if all_sections or r["opens_at"] is None or r["opens_at"] in reached]
+        vis = self.visible()
+        return {
+            "id": tid, "type": row["type"], "title": row["title"], "status": row["status"],
+            "created": row["created"], "updated": row["updated"], "origin": row["origin"],
+            "labels": q("SELECT label FROM labels WHERE task=? ORDER BY label"),
+            "areas": q("SELECT area FROM areas WHERE task=? ORDER BY area"),
+            "deps": q("SELECT on_task FROM deps WHERE task=? ORDER BY on_task"),
+            "dependents": [d for d in q("SELECT task FROM deps WHERE on_task=? ORDER BY task")
+                           if vis is None or d in vis],
+            "fields": {r["key"]: json.loads(r["value"]) for r in
+                       self.db.execute("SELECT key, value FROM fields WHERE task=? ORDER BY key", (tid,))},
+            "sections": sections,
+            "findings": [dict(r) for r in self.db.execute("SELECT id, text, time FROM findings WHERE task=? ORDER BY id",
+                                                          (tid,))],
+            "times": self.times(tid),
+        }
+
+    def ids(self) -> list[int]:
+        vis = self.visible()
+        return [r[0] for r in self.db.execute("SELECT id FROM tasks ORDER BY id") if vis is None or r[0] in vis]
+
+    def ready(self, tid: int) -> bool:
+        """Open, and everything it depends on is done."""
+        if self._get(tid)["status"] != POOL:
+            return False
+        return all(r[0] == "done" for r in self.db.execute(
+            "SELECT t.status FROM deps d JOIN tasks t ON t.id = d.on_task WHERE d.task=?", (tid,)))
+
+    def find(self, statuses=(), labels=(), types=(), areas=(), text: str = "", ready: bool = False,
+             depends_on: int | None = None) -> list[dict]:
+        out = []
+        for tid in self.ids():
+            t = self.get(tid, all_sections=True)
+            if statuses and t["status"] not in statuses or types and t["type"] not in types:
+                continue
+            if any(x not in t["labels"] for x in labels) or any(x not in t["areas"] for x in areas):
+                continue
+            if depends_on is not None and depends_on not in t["deps"]:
+                continue
+            if ready and not self.ready(tid):
+                continue
+            hay = " ".join([t["title"], *(s["text"] for s in t["sections"]), *(f["text"] for f in t["findings"])])
+            if text and text.lower() not in hay.lower():
+                continue
+            out.append(t)
+        return out
+
+    def log(self, tid: int) -> list[dict]:
+        self._get(tid)
+        return [{"time": r["time"], "event": r["event"], **json.loads(r["data"])}
+                for r in self.db.execute("SELECT * FROM log WHERE task=? ORDER BY id", (tid,))]
+
+    # --- export / import: JSONL, one task per line with its full state and log ---
+
+    def export(self) -> list[dict]:
+        out = []
+        for tid in self.ids():
+            t = self.get(tid, all_sections=True)
+            t.pop("times")
+            t.pop("dependents")
+            t["log"] = self.log(tid)
+            out.append(t)
+        return out
+
+    def import_(self, records: list[dict]) -> dict[int, int]:
+        """Adds the records as new tasks; returns old id -> new id. Dependencies are remapped."""
+        if self.scope is not None:
+            raise TaskError("import is not done from inside a task run")
+        ids: dict[int, int] = {}
+        with self.db:
+            for r in records:
+                ids[r["id"]] = self.db.execute(
+                    "INSERT INTO tasks (type, title, status, created, updated) VALUES (?,?,?,?,?)",
+                    (r.get("type", "task"), r["title"], r.get("status", START), r.get("created", now()),
+                     r.get("updated", now()))).lastrowid
+            for r in records:
+                tid = ids[r["id"]]
+                self.db.executemany("INSERT OR IGNORE INTO labels VALUES (?,?)", [(tid, x) for x in r.get("labels", [])])
+                self.db.executemany("INSERT OR IGNORE INTO areas VALUES (?,?)", [(tid, x) for x in r.get("areas", [])])
+                self.db.executemany("INSERT OR IGNORE INTO deps VALUES (?,?)",
+                                    [(tid, ids[d]) for d in r.get("deps", []) if d in ids])
+                self.db.executemany("INSERT OR REPLACE INTO fields VALUES (?,?,?)",
+                                    [(tid, k, json.dumps(v, ensure_ascii=False)) for k, v in r.get("fields", {}).items()])
+                self.db.executemany("INSERT OR REPLACE INTO sections VALUES (?,?,?,?,?)",
+                                    [(tid, s["name"], s["text"], s.get("opens_at"), i)
+                                     for i, s in enumerate(r.get("sections", []), 1)])
+                self.db.executemany("INSERT INTO findings (task, text, time) VALUES (?,?,?)",
+                                    [(tid, f["text"], f.get("time", now())) for f in r.get("findings", [])])
+                for e in r.get("log", []):
+                    e = dict(e)
+                    self.db.execute("INSERT INTO log (task, time, event, data) VALUES (?,?,?,?)",
+                                    (tid, e.pop("time", now()), e.pop("event", "?"), json.dumps(e, ensure_ascii=False)))
+                self._log(tid, "imported", old_id=r["id"])
+        return ids

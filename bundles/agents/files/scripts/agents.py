@@ -4,9 +4,10 @@
                                          [--cwd DIR] [--timeout SEC] [--log FILE]
     python _echo/echo.py run agents batch JOBS.json [--parallel N] [--check-clean DIR]
 
-A job is a dict with the call's fields: backend, model, effort, prompt_file, message, cwd, timeout, log.
+A job is a dict with the call's fields: backend, model, effort, prompt_file, message, cwd, timeout, log; for
+sessions also session (start a new session with this id) or resume (continue that session with the message only).
 `batch` prints a JSON list of {"id", "code", "seconds", "log"}; code 124 = timeout, 127 = CLI not found.
-Timeout: at most MAX_TIMEOUT (600 s), which is also the default; a bigger one is an error, nothing runs.
+Timeout: none by default, the agent runs to the end; a job's `timeout` (seconds) stops it earlier.
 With --check-clean DIR it fails (exit 1) when the agents changed the git working tree of DIR.
 The agent's own output files are the caller's business; this script only runs the CLI and keeps its log.
 
@@ -16,33 +17,46 @@ Backends:
 - opencode: `opencode run --standalone -m M[#E] --auto -f TASK`, TASK = prompt + message in one file (next to the
   log): on Windows opencode is a .cmd shim that cuts a multi-line argument. `--standalone` is required: without it
   the session keeps running in the background service after the client is killed.
+- script: `python M` (M = a .py path), prompt + message on stdin, ECHO_AGENT_SESSION / ECHO_AGENT_RESUME set: a
+  project's own agent wrapper, or a stand-in for tests.
+Sessions (an id given at start, resume, the chat file): claude and script; codex and opencode start a new session
+every time.
 """
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-BACKENDS = ("claude", "codex", "opencode")
+BACKENDS = ("claude", "codex", "opencode", "script")
+SESSION_BACKENDS = ("claude", "script")
 TIMEOUT_CODE, MISSING_CODE = 124, 127
-MAX_TIMEOUT = 600
 IGNORED_CHANGES = ("_echo/hits.jsonl",)  # echo's own usage stats, written by any agent that loads knowledge
 
 
 def command(job: dict) -> tuple[list[str], str | None]:
     """The CLI argv and its stdin text for a job."""
     backend, model, effort = job["backend"], job["model"], job.get("effort")
-    prompt = Path(job["prompt_file"]).read_text(encoding="utf-8")
     message = job.get("message") or ""
-    stdin = prompt + ("\n\n---\n\n" + message if message else "") + "\n"
+    if job.get("resume") and backend in SESSION_BACKENDS:
+        stdin = message + "\n"
+    else:
+        prompt = Path(job["prompt_file"]).read_text(encoding="utf-8")
+        stdin = prompt + ("\n\n---\n\n" + message if message else "") + "\n"
     if backend == "claude":
         argv = ["claude", "-p", "--model", model, "--dangerously-skip-permissions"]
+        if job.get("resume"):
+            argv += ["--resume", job["resume"]]
+        elif job.get("session"):
+            argv += ["--session-id", job["session"]]
         return argv + (["--effort", effort] if effort else []), stdin
     if backend == "codex":
         argv = ["codex", "exec", "-m", model, "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"]
@@ -59,15 +73,56 @@ def command(job: dict) -> tuple[list[str], str | None]:
         m = f"{model}#{effort}" if effort else model
         argv = ["opencode", "run", "--standalone", "-m", m, "--auto", "-f", str(task)]
         return argv + ["Execute the task in the attached file."], None
+    if backend == "script":
+        return [sys.executable, model], stdin
     raise ValueError(f"unknown backend {backend!r}, expected one of {', '.join(BACKENDS)}")
 
 
-def timeout_of(job: dict) -> float:
-    """The job's timeout in seconds: MAX_TIMEOUT when unset, ValueError when above it."""
-    t = job.get("timeout") or MAX_TIMEOUT
-    if t > MAX_TIMEOUT:
-        raise ValueError(f"timeout {t}s of job {job.get('id', '')!r} is above the limit of {MAX_TIMEOUT}s")
-    return t
+def timeout_of(job: dict) -> float | None:
+    """The job's timeout in seconds; None (no limit) when unset."""
+    return job.get("timeout") or None
+
+
+def new_session(backend: str) -> str | None:
+    """A fresh session id for a backend that takes one, else None."""
+    return str(uuid.uuid4()) if backend in SESSION_BACKENDS else None
+
+
+def chat_file(job: dict) -> Path | None:
+    """The file the agent writes its chat to: claude's session transcript; the log for the other backends."""
+    sid = job.get("resume") or job.get("session")
+    if job["backend"] == "claude" and sid:
+        base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+        cwd = str(Path(job.get("cwd") or os.getcwd()).resolve())
+        p = base / re.sub(r"[^A-Za-z0-9]", "-", cwd) / f"{sid}.jsonl"
+        if p.exists():
+            return p
+        found = list(base.glob(f"*/{sid}.jsonl"))
+        return found[0] if found else p
+    return Path(job["log"]) if job.get("log") else None
+
+
+def running_command(chat: Path | None) -> str | None:
+    """When the agent waits for a command it started (a tool call with no result yet in a JSONL transcript): the
+    time the call was made, as in the transcript. None otherwise, or when the chat is not a transcript."""
+    if chat is None or chat.suffix != ".jsonl" or not chat.exists():
+        return None
+    with open(chat, "rb") as f:
+        f.seek(max(0, chat.stat().st_size - 256 * 1024))
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    pending: dict[str, str] = {}
+    for raw in lines:
+        try:
+            e = json.loads(raw)
+            content = e.get("message", {}).get("content")
+        except (ValueError, AttributeError):
+            continue
+        for part in content if isinstance(content, list) else []:
+            if isinstance(part, dict) and part.get("type") == "tool_use":
+                pending[part.get("id")] = e.get("timestamp", "")
+            elif isinstance(part, dict) and part.get("type") == "tool_result":
+                pending.pop(part.get("tool_use_id"), None)
+    return min(pending.values()) if pending else None
 
 
 def _kill_tree(p: subprocess.Popen) -> None:
@@ -80,33 +135,55 @@ def _kill_tree(p: subprocess.Popen) -> None:
             pass
 
 
+def kill(p: subprocess.Popen) -> None:
+    """Stops the agent and every process it started."""
+    _kill_tree(p)
+    p.wait()
+
+
+def start(job: dict, out) -> subprocess.Popen | None:
+    """Starts the job's agent writing to the open file `out`; None when its CLI is not found (said in `out`).
+    `env` in the job adds environment variables."""
+    argv, stdin = command(job)
+    exe = shutil.which(argv[0])
+    if exe is None:
+        out.write(f"{argv[0]}: command not found\n")
+        out.flush()
+        return None
+    env = {**os.environ, "ECHO_AGENT_SESSION": job.get("session") or "",
+           "ECHO_AGENT_RESUME": job.get("resume") or "", **job.get("env", {})}
+    p = subprocess.Popen([exe, *argv[1:]], cwd=job.get("cwd") or None, stdout=out, stderr=subprocess.STDOUT,
+                         stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,
+                         text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt")
+    if stdin is not None:
+        try:
+            p.stdin.write(stdin)
+            p.stdin.close()
+        except OSError:
+            pass
+    return p
+
+
 def call(job: dict) -> dict:
     """Run one job to the end or its timeout. Returns {"id", "code", "seconds", "log"}."""
     timeout = timeout_of(job)
-    argv, stdin = command(job)
-    exe = shutil.which(argv[0])
     log = Path(job["log"]) if job.get("log") else Path(os.devnull)
     if job.get("log"):
         log.parent.mkdir(parents=True, exist_ok=True)
     res = {"id": job.get("id", ""), "log": str(log), "seconds": 0.0}
-    if exe is None:
-        with open(log, "w", encoding="utf-8") as out:
-            out.write(f"{argv[0]}: command not found\n")
-        return {**res, "code": MISSING_CODE}
-    start = time.monotonic()
+    began = time.monotonic()
     with open(log, "w", encoding="utf-8", errors="replace") as out:
-        p = subprocess.Popen([exe, *argv[1:]], cwd=job.get("cwd") or None, stdout=out, stderr=subprocess.STDOUT,
-                             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                             text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt")
+        p = start(job, out)
+        if p is None:
+            return {**res, "code": MISSING_CODE}
         try:
-            p.communicate(stdin, timeout=timeout)
+            p.wait(timeout=timeout)
             code = p.returncode
         except subprocess.TimeoutExpired:
-            _kill_tree(p)
-            p.wait()
+            kill(p)
             out.write(f"\n[agents] killed after {timeout}s\n")
             code = TIMEOUT_CODE
-    return {**res, "code": code, "seconds": round(time.monotonic() - start, 1)}
+    return {**res, "code": code, "seconds": round(time.monotonic() - began, 1)}
 
 
 def worktree_changes(repo: str) -> set[str]:

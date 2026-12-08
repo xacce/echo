@@ -22,7 +22,8 @@ GIT_HOOKS = (
     "reference-transaction", "push-to-checkout", "pre-auto-gc", "fsmonitor-watchman", "post-index-change",
 )
 STDIN_HOOKS = ("pre-push", "post-rewrite", "reference-transaction")
-ECHO_EVENTS = ("pre-pr", "post-pr", "slot-created", "slot-reserved", "slot-released",  # run by bundle scripts
+ECHO_EVENTS = ("pre-pr", "post-pr", "slot-created", "slot-reserved", "slot-released", "task-created", "task-changed",
+               "finding-added", "task-pre-move", "task-moved",  # run by bundle scripts
                "dictionary-changed", "bundles-changed")  # run by the core; never by git
 STUB_MARK = "# echo: trigger stub"
 

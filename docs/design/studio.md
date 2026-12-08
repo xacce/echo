@@ -21,7 +21,7 @@ a runner that started once is in Studio.
 ## Non-goals
 
 - Studio starting runners by itself (after a reboot, after a crash). The user starts them from the page.
-- Reading agents' chats, editing tasks, the task graph from the page. Later.
+- Reading agents' chats, editing tasks from the page. Later.
 - Logins, tokens, remote access.
 
 ## Decisions
@@ -77,7 +77,10 @@ first_seen, forgotten)`. Forget sets `forgotten`; a new beat from that root clea
 | `GET /api/health` | `{version, pid}` |
 | `POST /api/beat` | a runner's beat |
 | `GET /api/runners` | every runner not forgotten, with `alive` and `missing` |
-| `GET /api/runners/details?root=` | status, last events, tasks by status (the project's CLI) |
+| `GET /api/runners/details?root=` | the runner's status and last events (the project's CLI) |
+| `GET /api/tasks?root=` | every task in full and the statuses in order (`tasks list --json`, `tasks statuses --json`) |
+| `GET /api/tasks/log?root=&id=` | one task's log |
+| `GET /studio.js`, `/studio.css` | the page's script and style |
 | `POST /api/runners/start` / `stop` / `forget` | `{root}` |
 | `POST /api/exit` | Studio exits (an update) |
 
@@ -87,3 +90,9 @@ first_seen, forgotten)`. Forget sets `forgotten`; a new beat from that root clea
 2. The runner beats and starts Studio when it does not answer; version check and update.
 3. Autostart on Windows, Linux, macOS (`run studio install|uninstall`, called by the runner).
 4. The project's page: details through the CLI; start, stop, forget.
+5. Tasks (task 2): a project's page has tabs Overview, Tasks, Graph. Tasks: a table with filters (text over id,
+   title, type, labels, areas; statuses as toggles; type, label, area; ready to run). Graph: the dependencies
+   left to right, a column per longest chain, order in a column by barycenters, dashed edge = waits for a task not
+   done; same filters; zoom. A task's card (from both): status, labels, areas, depends on / needed by, sections,
+   fields, findings, time per status, the log on demand. Running tasks pulse. Read only. `?root=&tab=&task=` in
+   the address opens a project, a tab, a task.

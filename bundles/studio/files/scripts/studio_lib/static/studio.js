@@ -1,0 +1,464 @@
+// echo studio: the runners of this machine; a project's overview, tasks and task graph. Read only, except
+// start / stop / forget a runner.
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const url = new URLSearchParams(location.search);
+
+const S = {
+  runners: [], selected: url.get("root") || localStorage.getItem("runner"), tab: url.get("tab") || "overview",
+  task: Number(url.get("task")) || null, busy: false, output: "",
+  detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null,
+  f: {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false},
+};
+
+const COLORS = {draft: "#a8a29e", open: "#3b82f6", work: "#f59e0b", repeat: "#a855f7", blocked: "#ef4444",
+                done: "#22c55e", dropped: "#57534e"};
+function color(status) {
+  if (COLORS[status]) return COLORS[status];
+  let h = 0;
+  for (const c of String(status)) h = (h * 31 + c.charCodeAt(0)) % 360;
+  return `hsl(${h} 55% 52%)`;
+}
+const pill = (s) => `<span class="status" style="--c:${color(s)}"><i></i>${esc(s)}</span>`;
+
+function ago(iso) {
+  if (!iso) return "never";
+  return dur(Math.max(0, (Date.now() - Date.parse(iso)) / 1000)) + " ago";
+}
+function dur(sec) {
+  if (sec < 60) return Math.round(sec) + "s";
+  if (sec < 3600) return Math.round(sec / 60) + "m";
+  if (sec < 86400) { const m = Math.round(sec / 60); return Math.floor(m / 60) + "h" + String(m % 60).padStart(2, "0") + "m"; }
+  return Math.round(sec / 86400) + "d";
+}
+const runnerState = (r) => r.missing ? ["gone", "folder gone"] : r.alive ? ["on", "running"] : ["", "not running"];
+
+async function api(path, body) {
+  const r = await fetch(path, body ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {});
+  return r.json();
+}
+const q = (path) => api(path + (path.includes("?") ? "&" : "?") + "root=" + encodeURIComponent(S.selected));
+
+function saveUrl() {
+  const u = new URLSearchParams();
+  if (S.selected) u.set("root", S.selected);
+  if (S.selected && S.tab !== "overview") u.set("tab", S.tab);
+  if (S.task) u.set("task", S.task);
+  history.replaceState(null, "", u.toString() ? "?" + u : location.pathname);
+}
+
+// --- runners ---
+
+async function loadList() {
+  if (document.hidden && S.runners.length) return;
+  try { S.runners = await api("/api/runners"); } catch { $("summary").textContent = "Studio does not answer"; return; }
+  $("summary").textContent = `${S.runners.filter((r) => r.alive).length} running · ${S.runners.length} known`;
+  $("list").innerHTML = S.runners.length ? S.runners.map((r) => {
+    const [cls, word] = runnerState(r);
+    const extra = r.alive ? `${r.busy ?? 0}/${r.threads ?? "?"} busy` : `seen ${ago(r.last_beat)}`;
+    return `<div class="runner ${r.root === S.selected ? "sel" : ""}" data-root="${esc(r.root)}">
+      <span class="dot ${cls}"></span><span class="name">${esc(r.name || r.root)}</span>
+      <span class="sub dim">${esc(word)} · ${esc(extra)}</span><span class="sub dim mono">${esc(r.root)}</span></div>`;
+  }).join("") : `<div class="empty dim">No runner has started on this machine yet.<br>Start one in a project:
+      <span class="mono">python _echo/echo.py run runner start</span></div>`;
+  for (const el of document.querySelectorAll(".runner")) el.onclick = () => select(el.dataset.root);
+  if (S.selected && !S.runners.some((r) => r.root === S.selected)) return select(null);
+  renderHead();
+}
+
+function select(root) {
+  if (root === S.selected && $("head")) return;
+  Object.assign(S, {selected: root, output: "", detail: null, data: null, dataKey: "", task: null, log: null, scale: null});
+  S.f = {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false};
+  root ? localStorage.setItem("runner", root) : localStorage.removeItem("runner");
+  closeTask();
+  for (const el of document.querySelectorAll(".runner")) el.classList.toggle("sel", el.dataset.root === root);
+  renderShell();
+  loadDetail(); loadTasks();
+}
+
+async function act(action) {
+  if (action === "forget" && !confirm("Forget this runner? It comes back when it starts again.")) return;
+  S.busy = true; renderHead();
+  try { const r = await api("/api/runners/" + action, {root: S.selected}); S.output = r.output || r.error || ""; }
+  finally { S.busy = false; }
+  if (action === "forget") { await loadList(); return select(null); }
+  setTimeout(() => { loadList(); loadDetail(); }, 1500);
+  renderHead();
+}
+
+// --- the project ---
+
+function renderShell() {
+  const r = S.runners.find((x) => x.root === S.selected);
+  saveUrl();
+  if (!r) { $("detail").innerHTML = `<div class="empty dim">Pick a runner.</div>`; return; }
+  $("detail").innerHTML = `<section class="part" id="head"></section>
+    <nav class="tabs">${["overview", "tasks", "graph"].map((t) =>
+      `<button data-tab="${t}" class="${S.tab === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</nav>
+    <div id="body"></div>`;
+  for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => setTab(b.dataset.tab);
+  renderHead();
+  renderBody(true);
+}
+
+function setTab(tab) {
+  S.tab = tab;
+  for (const b of document.querySelectorAll(".tabs button")) b.classList.toggle("on", b.dataset.tab === tab);
+  saveUrl();
+  renderBody(true);
+}
+
+function renderHead() {
+  const r = S.runners.find((x) => x.root === S.selected), el = $("head");
+  if (!r || !el) return;
+  const [cls, word] = runnerState(r);
+  el.innerHTML = `<h2><span class="dot ${cls}"></span>${esc(r.name || r.root)}</h2>
+    <div class="dim mono">${esc(r.root)}</div>
+    <div class="dim">${esc(word)}${r.alive ? ` · pid ${esc(r.pid)}${r.started ? ` · started ${esc(ago(r.started))}` : ""}` : ` · last seen ${esc(ago(r.last_beat))}`}
+      · echo ${esc(r.version || "?")} · known since ${esc(ago(r.first_seen))}</div>
+    <div class="actions">
+      <button class="primary" ${S.busy || r.alive || r.missing ? "disabled" : ""} data-act="start">Start</button>
+      <button ${S.busy || !r.alive ? "disabled" : ""} data-act="stop">Stop</button>
+      <button ${S.busy ? "disabled" : ""} data-act="forget">Forget</button></div>
+    <div class="out dim mono">${esc(S.output)}</div>`;
+  for (const b of el.querySelectorAll("[data-act]")) b.onclick = () => act(b.dataset.act);
+}
+
+async function loadDetail() {
+  if (!S.selected || document.hidden && S.detail) return;
+  const root = S.selected;
+  let d = {};
+  try { d = await q("/api/runners/details"); } catch {}
+  if (root !== S.selected) return;
+  S.detail = d;
+  const runs = (d.status || {}).runs || [], before = [...S.running.keys()].join();
+  S.running = new Map(runs.map((x) => [x.task, x]));
+  if (S.tab === "overview") renderBody(false);
+  else if (S.data && before !== [...S.running.keys()].join()) renderBody(false);
+}
+
+async function loadTasks() {
+  if (!S.selected || document.hidden && S.data) return;
+  const root = S.selected;
+  let d;
+  try { d = await q("/api/tasks"); } catch { return; }
+  if (root !== S.selected) return;
+  const key = JSON.stringify(d);
+  if (key === S.dataKey) return;
+  S.data = d; S.dataKey = key;
+  renderBody(S.tab !== "overview" && !$("filters"));
+  if (S.task) renderTask();
+}
+
+const allTasks = () => (S.data && Array.isArray(S.data.tasks) ? S.data.tasks : []);
+const byId = () => new Map(allTasks().map((t) => [t.id, t]));
+function statusOrder() {
+  const st = S.data && S.data.statuses && Array.isArray(S.data.statuses.statuses) ? S.data.statuses.statuses : [];
+  const seen = new Set(st);
+  return [...st, ...[...new Set(allTasks().map((t) => t.status))].filter((s) => !seen.has(s))];
+}
+
+function errors() {
+  const out = [];
+  for (const [k, v] of [["status", S.detail && S.detail.status], ["events", S.detail && S.detail.events],
+                        ["tasks", S.data && S.data.tasks]]) if (v && v.error) out.push(`${k}: ${v.error}`);
+  if ((S.detail && S.detail.missing) || (S.data && S.data.missing)) out.push("The project folder is gone.");
+  return out.length ? `<section class="part err">${esc(out.join("\n"))}</section>` : "";
+}
+
+function renderBody(full) {
+  const body = $("body");
+  if (!body) return;
+  if (S.tab === "overview") return renderOverview(body);
+  if (full || !$("filters")) {
+    body.innerHTML = `${errors()}<div class="filters" id="filters"></div><div id="view"></div>`;
+    renderFilters();
+  } else {
+    renderStatusChips();
+  }
+  S.tab === "tasks" ? renderTable() : renderGraph();
+}
+
+function renderOverview(body) {
+  const d = S.detail || {}, st = d.status || {}, events = Array.isArray(d.events) ? d.events : [], runs = st.runs || [];
+  const counts = {};
+  for (const t of allTasks()) counts[t.status] = (counts[t.status] || 0) + 1;
+  body.innerHTML = `${errors()}
+    <section class="part"><h3>In work</h3>${runs.length ? `<table><tr><th>Task</th><th>Agent</th><th>For</th><th>Last activity</th></tr>
+      ${runs.map((x) => `<tr class="t" data-task="${x.task}"><td class="links"><a>#${esc(x.task)} ${esc(x.title)}</a></td>
+        <td>${esc(x.backend)} ${esc(x.model || "")}</td><td>${dur(x.seconds)}</td><td>${esc(ago(x.last_activity))}</td></tr>`).join("")}</table>`
+      : `<span class="dim">${S.detail ? "Nothing runs." : "Loading…"}</span>`}</section>
+    <section class="part"><h3>Tasks</h3>${allTasks().length ? `<div class="chips">${statusOrder().filter((s) => counts[s]).map((s) =>
+      `<button class="chip" data-status="${esc(s)}">${pill(s)} <b>${counts[s]}</b></button>`).join("")}</div>`
+      : `<span class="dim">${S.data ? "No tasks." : "Loading…"}</span>`}</section>
+    <section class="part"><h3>Last events</h3>${events.length ? `<table>${events.slice().reverse().map((e) => {
+      const rest = Object.entries(e).filter(([k, v]) => !["time", "task", "run", "event"].includes(k) && v !== null && v !== "")
+        .map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(" ");
+      return `<tr><td class="dim" style="white-space:nowrap">${esc(ago(e.time))}</td><td>${esc(e.event)}${e.task ? ` <a class="links" data-task="${e.task}">#${esc(e.task)}</a>` : ""}</td>
+        <td class="dim mono">${esc(rest)}</td></tr>`;
+    }).join("")}</table>` : `<span class="dim">No events.</span>`}</section>`;
+  for (const el of body.querySelectorAll("[data-task]")) el.onclick = () => openTask(Number(el.dataset.task));
+  for (const el of body.querySelectorAll("[data-status]")) el.onclick = () => {
+    S.f.statuses = new Set([el.dataset.status]); setTab("tasks");
+  };
+}
+
+// --- filters ---
+
+function values(key) {
+  const out = new Set();
+  for (const t of allTasks()) for (const v of [].concat(t[key] ?? [])) out.add(v);
+  return [...out].sort();
+}
+
+function renderFilters() {
+  const el = $("filters");
+  const sel = (key, list, label) => `<label>${label} <select data-f="${key}"><option value="">any</option>${list.map((v) =>
+    `<option ${S.f[key] === v ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label>`;
+  el.innerHTML = `<input type="search" data-f="text" placeholder="Search: #id, title, label…" value="${esc(S.f.text)}">
+    ${sel("type", values("type"), "Type")}${sel("label", values("labels"), "Label")}${sel("area", values("areas"), "Area")}
+    <label><input type="checkbox" data-f="ready" ${S.f.ready ? "checked" : ""}> ready to run</label>
+    <button data-reset>Reset</button>
+    <div class="chips" id="status-chips"></div>`;
+  el.querySelector("[data-f=text]").oninput = (e) => { S.f.text = e.target.value; refilter(); };
+  for (const s of el.querySelectorAll("select")) s.onchange = (e) => { S.f[e.target.dataset.f] = e.target.value; refilter(); };
+  el.querySelector("[data-f=ready]").onchange = (e) => { S.f.ready = e.target.checked; refilter(); };
+  el.querySelector("[data-reset]").onclick = () => {
+    S.f = {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false};
+    renderFilters(); refilter();
+  };
+  renderStatusChips();
+}
+
+function renderStatusChips() {
+  const el = $("status-chips");
+  if (!el) return;
+  const counts = {};
+  for (const t of allTasks()) counts[t.status] = (counts[t.status] || 0) + 1;
+  el.innerHTML = statusOrder().filter((s) => counts[s]).map((s) =>
+    `<button class="chip ${S.f.statuses.has(s) ? "on" : ""}" data-status="${esc(s)}">${pill(s)} <b>${counts[s]}</b></button>`).join("");
+  for (const b of el.querySelectorAll("button")) b.onclick = () => {
+    const s = b.dataset.status;
+    S.f.statuses.has(s) ? S.f.statuses.delete(s) : S.f.statuses.add(s);
+    renderStatusChips(); refilter();
+  };
+}
+
+function refilter() { S.tab === "tasks" ? renderTable() : renderGraph(); }
+
+function isReady(t, ids) {
+  return t.status === "open" && t.deps.every((d) => (ids.get(d) || {}).status === "done");
+}
+
+function filtered() {
+  const ids = byId(), f = S.f, words = f.text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return allTasks().filter((t) => {
+    if (f.statuses.size && !f.statuses.has(t.status)) return false;
+    if (f.type && t.type !== f.type) return false;
+    if (f.label && !t.labels.includes(f.label)) return false;
+    if (f.area && !t.areas.includes(f.area)) return false;
+    if (f.ready && !isReady(t, ids)) return false;
+    const hay = `#${t.id} ${t.title} ${t.type} ${t.labels.join(" ")} ${t.areas.join(" ")}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+}
+
+// --- table ---
+
+function renderTable() {
+  const view = $("view");
+  if (!view) return;
+  if (!S.data) { view.innerHTML = `<div class="empty dim">Loading…</div>`; return; }
+  const list = filtered(), total = allTasks().length;
+  if (!total) { view.innerHTML = `<div class="empty dim">No tasks in this project.</div>`; return; }
+  view.innerHTML = `<div class="count dim">${list.length} of ${total}</div>
+    <table class="tasks"><tr><th>#</th><th>Status</th><th>Title</th><th>Type</th><th>Depends on</th><th>Updated</th></tr>
+    ${list.map((t) => {
+      const run = S.running.get(t.id);
+      return `<tr class="t" data-task="${t.id}"><td>${t.id}</td>
+        <td class="${run ? "running" : ""}">${pill(t.status)}</td>
+        <td>${esc(t.title)}${t.labels.map((l) => `<span class="tag">${esc(l)}</span>`).join("")}
+          ${run ? `<div class="dim" style="font-size:12px">${esc(run.backend)} ${esc(run.model || "")} · ${dur(run.seconds)}</div>` : ""}</td>
+        <td class="dim">${esc(t.type)}</td><td class="dim">${t.deps.map((d) => "#" + d).join(" ")}</td>
+        <td class="dim" style="white-space:nowrap">${esc(ago(t.updated))}</td></tr>`;
+    }).join("")}</table>`;
+  for (const tr of view.querySelectorAll("tr.t")) tr.onclick = () => openTask(Number(tr.dataset.task));
+}
+
+// --- graph: layers by the longest chain of dependencies, left to right; order in a layer by barycenters ---
+
+const NODE_W = 210, NODE_H = 46, GAP_X = 70, GAP_Y = 18, PAD = 16;
+
+function layout(tasks) {
+  const ids = new Set(tasks.map((t) => t.id)), by = new Map(tasks.map((t) => [t.id, t]));
+  const deps = (t) => t.deps.filter((d) => ids.has(d));
+  const layer = new Map(), visiting = new Set();
+  const depth = (t) => {
+    if (layer.has(t.id)) return layer.get(t.id);
+    if (visiting.has(t.id)) return 0;  // a cycle: should not happen
+    visiting.add(t.id);
+    const l = Math.max(-1, ...deps(t).map((d) => depth(by.get(d)))) + 1;
+    visiting.delete(t.id);
+    layer.set(t.id, l);
+    return l;
+  };
+  tasks.forEach(depth);
+  const layers = [];
+  for (const t of tasks) (layers[layer.get(t.id)] ||= []).push(t.id);
+  const pos = new Map();
+  const index = () => layers.forEach((ids) => ids.forEach((id, i) => pos.set(id, i)));
+  index();
+  const after = new Map(tasks.map((t) => [t.id, []]));
+  for (const t of tasks) for (const d of deps(t)) after.get(d).push(t.id);
+  const center = (list, fallback) => list.length ? list.reduce((a, x) => a + pos.get(x), 0) / list.length : fallback;
+  for (let pass = 0; pass < 4; pass++) {
+    const order = pass % 2 ? [...layers.keys()].reverse() : [...layers.keys()];
+    for (const l of order) {
+      const ids = layers[l];
+      if (!ids) continue;
+      const near = (id) => (pass % 2 ? after.get(id) : deps(by.get(id)));
+      const key = new Map(ids.map((id) => [id, center(near(id), pos.get(id))]));
+      ids.sort((a, b) => key.get(a) - key.get(b) || a - b);
+      ids.forEach((id, i) => pos.set(id, i));
+    }
+  }
+  const at = new Map();
+  layers.forEach((ids, l) => (ids || []).forEach((id, i) =>
+    at.set(id, {x: PAD + l * (NODE_W + GAP_X), y: PAD + i * (NODE_H + GAP_Y)})));
+  const rows = Math.max(1, ...layers.map((ids) => (ids || []).length));
+  return {at, deps, width: PAD * 2 + layers.length * (NODE_W + GAP_X) - GAP_X, height: PAD * 2 + rows * (NODE_H + GAP_Y) - GAP_Y};
+}
+
+function renderGraph() {
+  const view = $("view");
+  if (!view) return;
+  if (!S.data) { view.innerHTML = `<div class="empty dim">Loading…</div>`; return; }
+  const tasks = filtered(), all = byId();
+  if (!tasks.length) { view.innerHTML = `<div class="empty dim">${allTasks().length ? "No task matches the filters." : "No tasks in this project."}</div>`; return; }
+  const old = view.querySelector(".graph"), scroll = old ? [old.scrollLeft, old.scrollTop] : [0, 0];
+  const {at, deps, width, height} = layout(tasks);
+  if (S.scale === null) S.scale = Math.min(1, Math.max(0.5, (view.clientWidth - 24) / width));  // fit the width once
+  const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+  const edges = [];
+  for (const t of tasks) for (const d of deps(t)) {
+    const a = at.get(d), b = at.get(t.id), x1 = a.x + NODE_W, y1 = a.y + NODE_H / 2, x2 = b.x, y2 = b.y + NODE_H / 2, m = (x1 + x2) / 2;
+    const wait = (all.get(d) || {}).status !== "done";
+    edges.push(`<path class="edge ${wait ? "wait" : ""}" marker-end="url(#arrow)" d="M${x1},${y1} C${m},${y1} ${m},${y2} ${x2 - 2},${y2}"/>`);
+  }
+  const nodes = tasks.map((t) => {
+    const p = at.get(t.id), run = S.running.get(t.id);
+    return `<g class="node ${run ? "running" : ""}" data-task="${t.id}" transform="translate(${p.x},${p.y})">
+      <title>#${t.id} ${esc(t.title)}\n${esc(t.status)} · ${esc(t.type)}</title>
+      <rect class="box" width="${NODE_W}" height="${NODE_H}" rx="6"/>
+      <rect width="5" height="${NODE_H}" rx="2" fill="${color(t.status)}"/>
+      <text x="13" y="19">#${t.id} ${esc(cut(t.title, 25))}</text>
+      <text class="meta" x="13" y="36">${esc(t.status)} · ${esc(cut(t.type, 14))}${run ? " · " + esc(run.backend) + " " + dur(run.seconds) : ""}</text></g>`;
+  }).join("");
+  const s = S.scale;
+  const shown = new Set(tasks.map((t) => t.status));
+  view.innerHTML = `<div class="graph-bar">
+      <button data-z="-">−</button><span class="dim" style="min-width:44px;text-align:center">${Math.round(s * 100)}%</span>
+      <button data-z="+">+</button><button data-z="1">100%</button>
+      <span class="dim">${tasks.length} tasks · dashed: waits for a task not done</span>
+      <span class="legend">${statusOrder().filter((x) => shown.has(x)).map(pill).join("")}</span></div>
+    <div class="graph"><svg width="${width * s}" height="${height * s}" viewBox="0 0 ${width} ${height}">
+      <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="var(--off)"/></marker></defs>
+      ${edges.join("")}${nodes}</svg></div>`;
+  const g = view.querySelector(".graph");
+  [g.scrollLeft, g.scrollTop] = scroll;
+  for (const n of view.querySelectorAll(".node")) n.onclick = () => openTask(Number(n.dataset.task));
+  for (const b of view.querySelectorAll("[data-z]")) b.onclick = () => {
+    const z = b.dataset.z;
+    S.scale = z === "1" ? 1 : Math.min(2, Math.max(0.3, S.scale * (z === "+" ? 1.25 : 0.8)));
+    renderGraph();
+  };
+}
+
+// --- a task's card ---
+
+function openTask(id) {
+  S.task = id; S.log = null;
+  saveUrl();
+  renderTask();
+}
+
+function closeTask() {
+  S.task = null;
+  $("drawer").hidden = true;
+  saveUrl();
+}
+
+async function loadLog() {
+  const id = S.task;
+  S.log = "loading";
+  renderTask();
+  let log;
+  try { log = await q("/api/tasks/log?id=" + id); } catch { log = {error: "Studio does not answer"}; }
+  if (S.task !== id) return;
+  S.log = log;
+  renderTask();
+}
+
+function renderTask() {
+  const d = $("drawer"), all = byId(), t = all.get(S.task);
+  if (!S.task) { d.hidden = true; return; }
+  const top = d.hidden ? 0 : d.scrollTop;
+  d.hidden = false;
+  if (!t) {
+    d.innerHTML = `<div class="top"><h2>#${S.task}<button class="close" data-close>×</button></h2></div>
+      <section class="part dim">${S.data ? "No such task in this project." : "Loading…"}</section>`;
+    d.querySelector("[data-close]").onclick = closeTask;
+    return;
+  }
+  const run = S.running.get(t.id);
+  const link = (id) => { const x = all.get(id); return `<div><a data-task="${id}">#${id} ${esc(x ? x.title : "")}</a> ${x ? pill(x.status) : ""}</div>`; };
+  const fmt = (v) => (typeof v === "string" ? v : JSON.stringify(v, null, 1));
+  const times = Object.entries(t.times || {}).filter(([, v]) => v >= 1);
+  const most = Math.max(1, ...times.map(([, v]) => v));
+  let log = "";
+  if (S.log === null) log = `<button data-log>Show the log</button>`;
+  else if (S.log === "loading") log = `<span class="dim">Loading…</span>`;
+  else if (S.log.error) log = `<div class="err">${esc(S.log.error)}</div>`;
+  else log = `<table>${S.log.map((e) => {
+    const rest = Object.entries(e).filter(([k]) => !["time", "event"].includes(k)).map(([k, v]) => `${k}=${fmt(v)}`).join(" ");
+    return `<tr><td class="dim" style="white-space:nowrap">${esc(ago(e.time))}</td><td>${esc(e.event)}</td><td class="dim mono">${esc(rest)}</td></tr>`;
+  }).join("")}</table>`;
+  d.innerHTML = `<div class="top"><h2><span>#${t.id} ${esc(t.title)}</span><button class="close" data-close title="Close (Esc)">×</button></h2>
+      <div class="meta">${pill(t.status)}<span class="tag">${esc(t.type)}</span>
+        ${t.labels.map((l) => `<span class="tag">label ${esc(l)}</span>`).join("")}${t.areas.map((a) => `<span class="tag">area ${esc(a)}</span>`).join("")}
+        <span class="dim" style="font-size:12px">created ${esc(ago(t.created))} · updated ${esc(ago(t.updated))}</span></div></div>
+    ${run ? `<section class="part running"><h3>Running now</h3>${esc(run.backend)} ${esc(run.model || "")} · ${dur(run.seconds)}
+      · last activity ${esc(ago(run.last_activity))}<div class="dim mono">session ${esc(run.session || "-")}</div></section>` : ""}
+    ${t.deps.length || t.dependents.length ? `<section class="part links">
+      ${t.deps.length ? `<h3>Depends on</h3>${t.deps.map(link).join("")}` : ""}
+      ${t.dependents.length ? `<h3 style="margin-top:10px">Needed by</h3>${t.dependents.map(link).join("")}` : ""}</section>` : ""}
+    ${t.sections.length ? `<section class="part">${t.sections.map((s) => `<h3>${esc(s.name)}${s.opens_at ? ` <span class="tag">opens at ${esc(s.opens_at)}</span>` : ""}</h3>
+      <div class="text">${esc(s.text)}</div>`).join("")}</section>` : ""}
+    ${Object.keys(t.fields).length ? `<section class="part"><h3>Fields</h3><table class="kv">${Object.entries(t.fields).map(([k, v]) =>
+      `<tr><td>${esc(k)}</td><td class="mono" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(fmt(v))}</td></tr>`).join("")}</table></section>` : ""}
+    ${t.findings.length ? `<section class="part"><h3>Findings</h3>${t.findings.map((f) =>
+      `<div class="text">${esc(f.text)}<div class="dim" style="font-size:11px">${esc(ago(f.time))}</div></div>`).join("")}</section>` : ""}
+    ${times.length ? `<section class="part"><h3>Time per status</h3><table class="kv">${times.map(([s, v]) =>
+      `<tr><td>${pill(s)}</td><td style="width:100%"><div class="bar" style="--c:${color(s)};width:${(v / most) * 100}%"></div></td>
+        <td class="dim" style="white-space:nowrap">${dur(v)}</td></tr>`).join("")}</table></section>` : ""}
+    <section class="part"><h3>Log</h3>${log}</section>`;
+  d.querySelector("[data-close]").onclick = closeTask;
+  for (const a of d.querySelectorAll("[data-task]")) a.onclick = () => openTask(Number(a.dataset.task));
+  const b = d.querySelector("[data-log]");
+  if (b) b.onclick = loadLog;
+  d.scrollTop = top;
+}
+
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.task) closeTask(); });
+
+loadList().then(() => {
+  if (S.selected && S.runners.some((r) => r.root === S.selected)) {
+    renderShell(); loadDetail(); loadTasks();
+    if (S.task) renderTask();
+  }
+});
+setInterval(loadList, 3000);
+setInterval(loadDetail, 5000);
+setInterval(loadTasks, 8000);

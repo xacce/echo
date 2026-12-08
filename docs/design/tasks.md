@@ -1,110 +1,90 @@
-# Tasks and epics: echo's own task tracker and the slot runner
+# Tasks, the runner and workflows
 
-Status: draft from the user's notes of 2026-12-07; nothing is implemented. Open questions at the end.
-Background: [../research/long-tasks.md](../research/long-tasks.md), [../research/task-management.md](../research/task-management.md).
+Status: design in progress (grilling with the user, 2026-12-07..08); nothing is implemented. Open questions at
+the end. Background: [../research/long-tasks.md](../research/long-tasks.md),
+[../research/task-management.md](../research/task-management.md).
 
-## Idea
+## Bundles
 
-echo gets its own task tracker. It is the main backend: agents talk only to it, through echo commands.
-External trackers (GitHub, Jira, ...) come later as sync and import/export; there can be several at once.
-echo controls the whole pipeline: from a task to a merged epic, every step logged.
+Three kinds of bundles, each knows only what is below it:
 
-Two bundles:
+| Bundle | Knows | Does not know |
+|---|---|---|
+| `tasks` | tasks, dependencies, fields, sections, statuses, findings, hooks, the `tasks` area | who runs tasks and how |
+| runner | tasks: their fields (agent, fallback), dependencies, statuses | workflows, slots, git, PRs, skills |
+| a workflow (first: Matt's skills + human check) | its own statuses, hooks, prompts, branches and PRs; its dialog produces tasks | the runner |
 
-- `tasks`: the tracker. Tasks, epics, labels, dependencies, sections, findings, statuses, time, log, search,
-  import/export. No agents, no slots.
-- slot runner (name not final: `tasks-slots`): runs an epic's tasks in slots with agents. Depends on
-  `tasks`, `slots`, `agents`, `tests`.
+echo's own task tracker is the main backend: agents work only with it. External trackers (GitHub, Jira, ...)
+come later as sync and import/export.
 
-## Tasks and epics
+Flow: a dialog through a workflow's skills produces tasks through the `tasks` API; the user tells the runner to
+run a task; the runner runs it; the workflow's hook scripts move it through the workflow's statuses.
 
-- A task is the unit of work: one agent, one slot, one branch, one PR.
-- An epic is a task that holds tasks. A task may have no epic.
-- Id: a number.
-- Labels: free, can be added. One label from a fixed set is mandatory: the task's kind (`feature`, later
-  `bugfix`, ...). Kinds map to echo tags, so `prompt` gives the agent its knowledge; areas can be attached
-  too.
-- Dependencies: a task depends on other tasks. Parallel tasks are joined by a task that depends on all of
-  them (a merge task).
-- Sections, with fixed names:
-  - description: what to do; shown to the agent from the start;
-  - test wishes: what the test should check; the task's second stage, given after hand-in (below);
-  - findings: written by agents while working; live on the epic.
-- Agent: backend + model + effort that runs the task, plus a fallback list (another backend when the first
-  is out of limits or fails). Uses the `agents` bundle's backends.
-- Statuses with timestamps; time is counted per status.
-- Search and filters by label, epic, status, anything. Every command has `--json`.
+## `tasks`
 
-Vocabulary rule: what the task's agent sees never says "critic", "reviewer", "review stage", "acceptance
-test" and the like. Words: "test wishes", "hand in", "findings", "human check". Only the human check agent's
-own prompt may ask it to be critical.
+- **Task**: id (a number), title, labels, areas, fields, sections, status, findings, log. A task may depend on
+  other tasks.
+- **Epic**: a task that depends on its tasks. To make an epic, make its tasks with dependencies between them and
+  a task that depends on them. No separate parent/child relation.
+- **Fields**: free key-value data. A task carries which agent should preferably run it and the fallback agents
+  (another backend when the first is out of limits or fails).
+- **Sections**: free, name -> text. A section can open at a status: shown by `show` from that status on (this is
+  how a workflow gives test wishes after hand-in).
+- **Statuses**: extensible. `tasks` ships `open`, `active`, `blocked` (with a reason), `done`, `dropped`;
+  bundles add their own statuses, workflows move tasks through them. Every change is timed.
+- **Findings**: written by agents with a command, kept with the task that wrote them.
+- **Hooks**, on echo triggers: `echo:task-created`, `echo:task-changed`, `echo:finding-added`,
+  `echo:task-pre-move` (a failing script refuses the move; its text goes to the agent), `echo:task-moved`.
+  Scripts get the task id and the old and new status.
+- **Commands**: `python _echo/echo.py run tasks add | show | list | edit | move | dep | label | finding | log |
+  export | import`, all with `--json`; `list` filters by labels, status, dependencies, text.
+- **Area** `tasks` in the catalog: how to work with the task system, its commands and hooks. "Create a task" ->
+  the agent takes this area and uses the API.
+- **Storage**: one SQLite database for the repo, `_echo/tasks/tasks.db` in the main checkout, not committed.
+  Commands run from a slot find it themselves. Export to JSONL for backup and moving.
+- Everything is logged so a task's path can be replayed.
 
-Framing rule: the test wishes are a stage of the task, not a guard. Nothing in prompts, sections or knowledge
-presents them as hidden, secret or a check on the agent. An agent that knows it will be checked starts
-fitting the work to the check instead of thinking about the task.
+## Runner
 
-## A task's run
+- Runs tasks. Given a task, it first runs the tasks it depends on: in dependency order, in parallel when they do
+  not depend on each other.
+- Starts the task's preferred agent, falls back to the next one when the agent is out of limits or fails.
+- Gives the agent the task (what `show` returns at its status). Knowledge and skills from the catalog the agent
+  asks for itself.
+- Follows the task's statuses to know where it is. Agent sessions are long: no timeout by default (the `agents`
+  bundle's 600 s cap is removed, #15).
+- Crash: the agent's process is gone and the task has not moved. The runner restarts it; the task's prompt says
+  the previous run stopped unfinished: look at what was done and continue.
 
-1. The runner picks a ready task (dependencies done), reserves a free slot, starts the task's branch, builds
-   the prompt (description + echo knowledge for its labels/areas + selected findings, below) and starts the
-   agent in the slot. The entry point is always the runner, never an agent supervising an epic.
-2. The agent works on its own until it hands the task in. While working it adds findings with a command.
-3. Hand-in: the agent runs the hand-in command. The task moves to the next status and the agent gets the
-   second stage: the test wishes.
-4. The agent writes the test and runs it (`tests` bundle). The next command checks by script that the
-   task's branch has a new or changed test and that it passed on the current commit. No test or not passed:
-   the task is not accepted.
-5. Human check. On this transition the runner calls a second agent (the project picks its model). Its own
-   prompt asks it to be critical of the implementation: concrete fixes, and any architectural or
-   compatibility problem it must put on the table. What it writes back to the task's agent reads as a
-   person's opinion ("I don't quite like this part, here and here it should go differently"), never as a
-   critic's or reviewer's output; those words never reach the task's agent. If it asks for changes, the task
-   goes back with these comments and the same agent works on it again. At most 3 rounds, then the task goes
-   on.
-6. The agent commits its work at every stage.
-7. PR: the runner tries `pr open` into the epic branch. `echo:pre-pr` refuses while the task is not in the
-   right status; then the project's usual PR blockers (tests, analysis, ...). When the PR is refused, the
-   agent gets what is wrong and fixes it, and the runner tries again, until the PR goes through. Merge into
-   the epic branch closes the task.
+## First workflow: Matt's skills + human check
 
-Crash: the agent's process is gone, the task is still in progress. The next prompt for this task says the
-previous run stopped unfinished: look at what was done (branch, commits, findings) and continue.
+- Dialog (grilling, spec) through Matt's skills, rewritten to create tasks through the `tasks` API.
+- Its statuses and hook scripts:
+  1. The agent works and hands the task in. The task moves on and the agent gets the second stage: the test
+     wishes. It writes the test; a script checks that a new or changed test exists and passed on the current
+     commit.
+  2. **Human check**: a second agent whose own prompt asks it to be critical: concrete fixes, architectural and
+     compatibility problems on the table. What it writes back reads as a person's opinion ("I don't quite like
+     this, here and here it should go differently"). If it asks for changes, the task goes back with these
+     comments to the same session. At most 3 rounds.
+  3. The agent commits at every stage.
+  4. PR into the epic's branch; when refused, the agent gets what is wrong and fixes it; after 5 refused
+     attempts the task is `blocked`.
+- Branches: the epic's branch from main, task branches from it, task PRs into it, the epic into main at the end.
+  Tests do not rerun on code that already passed.
+- Findings of all the epic's tasks: before a task starts, a cheap model (Haiku or opencode, the project chooses)
+  selects and compresses the relevant ones into its prompt; the selection is logged.
 
-## Findings
-
-- Always stored on the epic, with the task that wrote them.
-- When the runner starts a task, a cheap model (Haiku or an opencode model, the project chooses) selects
-  and compresses the findings relevant to it; the result is added to the task's prompt. So findings travel
-  through the epic.
-- The selection is logged (which findings, which result) so the path can be replayed.
-
-## Branches
-
-- The epic has a branch from main. Task branches start from the epic branch; task PRs go into the epic
-  branch. The epic goes into main as one PR at the end.
-- Tests: the `tests` bundle does not rerun tests on code that already passed. A merge task that joins
-  parallel work makes new code, so its tests run; a single task merged into the epic adds nothing new.
-
-## Log and visibility
-
-- Everything is logged: statuses, commands, prompts given, findings, finding selections, agent runs, PRs.
-  An API (commands with `--json`) reads it.
-- No dashboard for now. Options for later: mirror to GitHub (the runner comments on the epic's issue),
-  a relic page, a reports folder (the user does not like it).
+Wording rule: what the working agent sees never says "critic", "reviewer", "review stage", "acceptance test"
+and the like, and the test wishes are never presented as hidden or as a check on the agent. Words: "test
+wishes", "hand in", "findings", "human check".
 
 ## Open questions
 
-1. Storage. Proposal: SQLite in the git common dir (`.git/echo/tasks.db`), shared by the main checkout and
-   every slot, never committed, nothing in the working tree. The team sees tasks only through an external
-   tracker or export. Alternatives: a committed JSONL export; Dolt like Beads.
-2. Who writes the epic, its tasks and their test wishes: the user with a planning agent, approved before
-   the runner starts?
-3. The `pr` bundle is updated for epics: `pr start` from the epic branch, `pr open` into it, a task's
-   status as a pre-PR condition, PRs linked to tasks.
-4. The mandatory kind label: the set of kinds, and how bugfix differs (own script, own stages).
-5. Who merges task PRs into the epic branch: the runner after checks, or the user.
-6. "The same agent" after the human check: resume the same session (keeps its context) or a new session
-   of the same backend/model with the comments and the task's state.
-7. A limit on PR attempts, and what happens when it is reached (task blocked, user asked).
-8. Fallback agents: what counts as "out of limits" for each backend (exit code, output text).
-9. Import/export format: which standard to aim at first (GitHub issues + sub-issues, Jira, Beads JSONL).
+1. How a bundle declares its statuses: names only, or also allowed moves between them.
+2. How the runner knows from a status what to do: start or continue the agent, wait (a hook's agent is working,
+   e.g. human check), or stop (done, blocked, dropped).
+3. Who starts the human check agent: the workflow's hook script (through the `agents` bundle) or the runner.
+4. Visible sessions the user can step into: how the runner starts agents so they can be watched.
+5. Import/export format: which standard first (GitHub issues, Jira, Beads JSONL).
+6. Bugfixes: own workflow, later.

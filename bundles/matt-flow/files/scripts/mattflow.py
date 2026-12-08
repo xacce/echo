@@ -269,20 +269,29 @@ def send_back(tid: int, name: str, text: str) -> None:
     tasks("move", str(tid), "repeat")
 
 
+def settled(task: dict, name: str) -> None:
+    """Removes a hand-in note whose step passes now, so no one later reads it as still to do."""
+    if any(s["name"] == name for s in task["sections"]):
+        tasks("section", str(task["id"]), name, "--remove")
+
+
 def hand_in(task: dict, cwd: Path, keep_slot: bool) -> None:
     """Commit, tests, PR: what fails goes back to the agent; 5 refused PRs block the task."""
     tid = task["id"]
     left = dirty(cwd)
     if left:
-        send_back(tid, "commit", "There are uncommitted changes; commit them, then move the task to done again:\n"
+        send_back(tid, "commit", "There are uncommitted changes. Commit your work; files that are build output or "
+                  "caches (bytecode, build dirs) go to .gitignore instead. Then move the task to done again:\n"
                   + "\n".join(left[:20]))
         return
+    settled(task, "commit")
     if (root() / "_echo" / "scripts" / "tests.py").exists():
         r = echo("tests", "check", "--task", cwd=cwd, check=False)
         if r.returncode != 0:
             send_back(tid, "tests", "The tests are not passing yet; fix them, then move the task to done again:\n"
                       + (r.stdout + r.stderr).strip()[-3000:])
             return
+    settled(task, "tests")
     body = section(task, "result") or task["title"]
     r = echo("pr", "open", "--title", f"#{tid} {task['title']}", "--body", body, cwd=cwd,
              env=KEEP if keep_slot else {}, check=False)
@@ -295,6 +304,7 @@ def hand_in(task: dict, cwd: Path, keep_slot: bool) -> None:
         send_back(tid, "pr", "The PR could not be opened; fix this, then move the task to done again:\n"
                   + (r.stdout + r.stderr).strip()[-3000:])
         return
+    settled(task, "pr")
     url = next((w for w in r.stdout.split() if w.startswith("http")), "")
     if url:
         tasks("field", str(tid), "pr", json.dumps(url))
@@ -350,17 +360,27 @@ def gh() -> list[str]:
 
 
 def accept(work: dict) -> None:
-    """The work is taken: its PR is merged into the chain's branch and its slot freed."""
+    """The work is taken: its slot freed and its PR merged into the chain's branch. The slot goes first: gh
+    deletes the local branch after the merge and fails while a slot still has it checked out."""
+    slot = work["fields"].get("slot")
+    if slot and Path(slot).exists():
+        echo("slots", "release", "--force", cwd=Path(slot), check=False)
     url = work["fields"].get("pr")
     if url:
         r = subprocess.run([*gh(), "pr", "merge", url, "--squash", "--delete-branch"], cwd=root(),
                            capture_output=True, text=True, encoding="utf-8")
-        if r.returncode != 0:
+        if r.returncode != 0 and pr_state(url) != "MERGED":
             raise FlowError(f"merging {url}: {(r.stderr or r.stdout).strip()}")
-    slot = work["fields"].get("slot")
-    if slot and Path(slot).exists():
-        echo("slots", "release", "--force", cwd=Path(slot), check=False)
     tasks("field", str(work["id"]), "merged", "true")
+
+
+def pr_state(url: str) -> str:
+    r = subprocess.run([*gh(), "pr", "view", url, "--json", "state"], cwd=root(), capture_output=True, text=True,
+                       encoding="utf-8")
+    try:
+        return json.loads(r.stdout)["state"] if r.returncode == 0 else ""
+    except (ValueError, KeyError):
+        return ""
 
 
 def finish_check(data: dict) -> None:

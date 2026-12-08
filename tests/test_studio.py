@@ -1,0 +1,190 @@
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from echo_lib.install import install
+from tests.helpers import git
+
+SOURCE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SOURCE / "bundles" / "studio" / "files" / "scripts"))
+
+from studio_lib import server  # noqa: E402
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def request(port, method, path, body=None, host=None, origin=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    headers = {"Host": host or f"echo.localhost:{port}", "Content-Type": "application/json"}
+    if origin:
+        headers["Origin"] = origin
+    c.request(method, path, body=None if body is None else json.dumps(body), headers=headers)
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r.status, json.loads(data) if r.getheader("Content-Type", "").startswith("application/json") else data
+
+
+class StudioServerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.port = free_port()
+        t = threading.Thread(target=server.serve, args=(self.port, self.home), daemon=True)
+        t.start()
+        self.addCleanup(lambda: (request(self.port, "POST", "/api/exit", {}), t.join(5)))
+        end = time.time() + 10
+        while time.time() < end:
+            try:
+                request(self.port, "GET", "/api/health")
+                return
+            except OSError:
+                time.sleep(0.05)
+        self.fail("the server does not answer")
+
+    def test_beats_list_and_forget(self):
+        root = str(self.home / "proj")
+        self.assertEqual(request(self.port, "POST", "/api/beat", {"root": root, "name": "proj", "pid": 7,
+                                                                  "threads": 8, "busy": 2})[0], 200)
+        [r] = request(self.port, "GET", "/api/runners")[1]
+        self.assertEqual((r["root"], r["name"], r["busy"], r["alive"], r["missing"]), (root, "proj", 2, True, True))
+        request(self.port, "POST", "/api/beat", {"root": root, "stopped": True})
+        self.assertFalse(request(self.port, "GET", "/api/runners")[1][0]["alive"])
+        self.assertEqual(request(self.port, "POST", "/api/runners/forget", {"root": root})[1], {"ok": True})
+        self.assertEqual(request(self.port, "GET", "/api/runners")[1], [])
+        request(self.port, "POST", "/api/beat", {"root": root})  # a runner that starts again is back
+        self.assertEqual(len(request(self.port, "GET", "/api/runners")[1]), 1)
+        self.assertEqual(request(self.port, "POST", "/api/runners/start", {"root": root})[0], 409)  # folder gone
+
+    def test_page(self):
+        status, page = request(self.port, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"echo studio", page)
+
+    def test_only_this_machine(self):
+        self.assertEqual(request(self.port, "GET", "/api/runners", host="evil.example")[0], 403)
+        self.assertEqual(request(self.port, "GET", "/api/runners", host=f"localhost:{self.port}")[0], 200)
+        beat = {"root": "x"}
+        self.assertEqual(request(self.port, "POST", "/api/beat", beat, origin="https://evil.example")[0], 403)
+        self.assertEqual(request(self.port, "POST", "/api/beat", beat, origin=f"http://echo.localhost:{self.port}")[0], 200)
+
+    def test_second_server_on_the_port_fails(self):
+        self.assertEqual(server.serve(self.port, self.home), 1)
+
+
+class StudioWithRunnerTests(unittest.TestCase):
+    """A project with the runner: the runner installs Studio, beats to it; the page starts and stops it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        install(SOURCE, self.repo, ["runner"])
+        (self.repo / "_echo/config.json").write_text(json.dumps({"runner": {"poll_seconds": 0.2}}), encoding="utf-8")
+        self.port = free_port()
+        self.studio_env = {"ECHO_STUDIO": "1", "ECHO_STUDIO_PORT": str(self.port),
+                           "ECHO_STUDIO_HOME": str(self.tmp / "studio"), "ECHO_STUDIO_AUTOSTART": "0"}
+        self.addCleanup(lambda: self.echo("runner", "stop", check=False))
+        self.addCleanup(self.exit_studio)
+
+    def env(self) -> dict:
+        e = {**os.environ, **self.studio_env}
+        for k in ("ECHO_ROOT", "ECHO_TASK_SCOPE"):
+            e.pop(k, None)
+        return e
+
+    def echo(self, *args, check=True):
+        r = subprocess.run([sys.executable, "_echo/echo.py", "run", *args], cwd=self.repo, capture_output=True,
+                           text=True, encoding="utf-8", env=self.env(), timeout=120)
+        if check and r.returncode != 0:
+            self.fail(f"{args}: {r.stdout}{r.stderr}")
+        return r
+
+    def api(self, method, path, body=None):
+        return request(self.port, method, path, body)[1]
+
+    def exit_studio(self):
+        try:
+            self.api("POST", "/api/exit", {})
+        except OSError:
+            pass
+
+    def wait(self, cond, what, seconds=60):
+        end = time.time() + seconds
+        while time.time() < end:
+            try:
+                if cond():
+                    return
+            except OSError:
+                pass
+            time.sleep(0.2)
+        self.fail(f"timed out waiting for {what}")
+
+    def mine(self) -> dict | None:
+        return next((r for r in self.api("GET", "/api/runners") if Path(r["root"]).samefile(self.repo)), None)
+
+    def version(self) -> int:
+        return int(json.loads((self.repo / "_echo/bundles.json").read_text(encoding="utf-8"))["studio"]["version"])
+
+    def test_runner_installs_studio_and_the_page_drives_it(self):
+        p = subprocess.Popen([sys.executable, "_echo/echo.py", "run", "runner", "start"], cwd=self.repo,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env())
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        self.wait(lambda: (self.mine() or {}).get("alive"), "the runner in Studio")
+        self.assertEqual(self.api("GET", "/api/health")["version"], self.version())
+        self.assertTrue((self.tmp / "studio" / "app" / "studio.py").exists())
+        r = self.mine()
+        self.assertEqual((r["name"], r["threads"], r["busy"]), ("repo", 8, 0))
+        d = self.api("GET", "/api/runners/details?root=" + r["root"])
+        self.assertTrue(d["status"]["alive"])
+        self.assertEqual((d["tasks"], d["events"][0]["event"]), ([], "runner-started"))
+
+        self.assertTrue(self.api("POST", "/api/runners/stop", {"root": r["root"]})["ok"])
+        p.wait(30)
+        self.wait(lambda: not self.mine()["alive"], "the runner gone from Studio")
+
+        self.assertTrue(self.api("POST", "/api/runners/start", {"root": r["root"]})["ok"])
+        self.wait(lambda: self.mine()["alive"], "the runner started from the page")
+        self.wait(lambda: json.loads(self.echo("runner", "status", "--json").stdout)["alive"], "the runner alive")
+
+    def test_install_updates_an_older_studio(self):
+        self.assertIn(f"Studio {self.version()} started", self.echo("studio", "install").stdout)
+        self.assertIn("runs at", self.echo("studio", "install").stdout)  # as new: nothing to do
+        old_pid = self.api("GET", "/api/health")["pid"]
+        b = json.loads((self.repo / "_echo/bundles.json").read_text(encoding="utf-8"))
+        b["studio"]["version"] = str(self.version() + 1)
+        (self.repo / "_echo/bundles.json").write_text(json.dumps(b), encoding="utf-8")
+        self.assertIn(f"Studio {self.version()} updated", self.echo("studio", "start").stdout)
+        h = self.api("GET", "/api/health")
+        self.assertEqual(h["version"], self.version())
+        self.assertNotEqual(h["pid"], old_pid)
+        self.assertIn(f"Studio {self.version()} runs", self.echo("studio", "status").stdout)
+
+
+class StudioOffTests(unittest.TestCase):
+    def test_disabled_runner_leaves_studio_alone(self):
+        from studio_lib import client
+        with mock.patch.dict(os.environ, {"ECHO_STUDIO": "0"}):
+            self.assertIsNone(client.ensure())
+            self.assertFalse(client.Beacon(dict).start().thread.is_alive())
+
+
+if __name__ == "__main__":
+    unittest.main()

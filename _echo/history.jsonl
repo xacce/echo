@@ -74,3 +74,5 @@
 {"time": "2026-12-08T21:09:57+00:00", "event": "bundle_upgraded", "sha": "e6dfe641381016e3080d8ef6498b15047efa2e1b", "name": "catalog", "old": "1", "new": "2"}
 {"time": "2026-12-08T21:27:59+00:00", "event": "bundle_upgraded", "sha": "4d516cd22d60ec423f62a486e75ba86f5c196dc4", "name": "catalog", "old": "2", "new": "3"}
 {"time": "2026-12-08T21:40:33+00:00", "event": "bundle_upgraded", "sha": "a61de1dbe11475f69286da4da4b4eab6a3260e0e", "name": "agents", "old": "6", "new": "7"}
+{"time": "2026-12-08T21:45:23+00:00", "event": "bundle_installed", "sha": "4d516cd22d60ec423f62a486e75ba86f5c196dc4", "name": "studio", "version": "1"}
+{"time": "2026-12-08T21:45:24+00:00", "event": "bundle_upgraded", "sha": "4d516cd22d60ec423f62a486e75ba86f5c196dc4", "name": "runner", "old": "3", "new": "4"}

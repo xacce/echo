@@ -1,0 +1,254 @@
+"""Studio's server: runners' beats in, the page and its API out. Standard library only, one process."""
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from . import paths
+
+DEAD_AFTER = 30  # seconds without a beat: the runner is gone
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runners (root TEXT PRIMARY KEY, name TEXT, host TEXT, pid INTEGER, started TEXT,
+    last_beat TEXT, stopped INTEGER NOT NULL DEFAULT 0, threads INTEGER, busy INTEGER, version TEXT, python TEXT,
+    path TEXT, first_seen TEXT NOT NULL, forgotten INTEGER NOT NULL DEFAULT 0);
+"""
+BEAT_FIELDS = ("name", "host", "pid", "started", "threads", "busy", "version", "python", "path")
+STATIC = Path(__file__).resolve().parent / "static"
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def ago(iso: str | None) -> float:
+    if not iso:
+        return float("inf")
+    return (datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds()
+
+
+class DB:
+    def __init__(self, file: Path):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        self.file = file
+        self.lock = threading.Lock()
+        with self.connect() as c:
+            c.executescript(SCHEMA)
+
+    def connect(self) -> sqlite3.Connection:
+        c = sqlite3.connect(self.file, timeout=10)
+        c.row_factory = sqlite3.Row
+        return c
+
+    def beat(self, data: dict) -> None:
+        root = str(data["root"])
+        cols = {k: data.get(k) for k in BEAT_FIELDS}
+        with self.lock, self.connect() as c:
+            c.execute("INSERT OR IGNORE INTO runners (root, first_seen) VALUES (?, ?)", (root, now()))
+            sets = ", ".join(f"{k}=?" for k in cols)
+            c.execute(f"UPDATE runners SET {sets}, last_beat=?, stopped=?, forgotten=0 WHERE root=?",
+                      (*cols.values(), now(), int(bool(data.get("stopped"))), root))
+
+    def runners(self) -> list[dict]:
+        with self.connect() as c:
+            rows = [dict(r) for r in c.execute("SELECT * FROM runners WHERE forgotten=0 ORDER BY name, root")]
+        for r in rows:
+            del r["path"]  # for starting the runner only
+            r["alive"] = not r["stopped"] and ago(r["last_beat"]) < DEAD_AFTER
+            r["missing"] = not (Path(r["root"]) / "_echo" / "echo.py").exists()
+        return rows
+
+    def get(self, root: str) -> dict | None:
+        with self.connect() as c:
+            r = c.execute("SELECT * FROM runners WHERE root=?", (root,)).fetchone()
+        return dict(r) if r else None
+
+    def forget(self, root: str) -> bool:
+        with self.lock, self.connect() as c:
+            return bool(c.execute("UPDATE runners SET forgotten=1 WHERE root=?", (root,)).rowcount)
+
+
+def project_cli(r: dict, *args: str, timeout: float = 20) -> subprocess.CompletedProcess:
+    """`python _echo/echo.py run ...` in the runner's project, with the python and PATH of its last beat."""
+    env = {**os.environ}
+    for k in ("ECHO_ROOT", "ECHO_TASK_SCOPE", "ECHO_TASK"):
+        env.pop(k, None)
+    if r.get("path"):
+        env["PATH"] = r["path"]
+    python = r.get("python") if r.get("python") and Path(r["python"]).exists() else sys.executable
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    return subprocess.run([python, "_echo/echo.py", "run", *args], cwd=r["root"], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", env=env, timeout=timeout, creationflags=flags,
+                          stdin=subprocess.DEVNULL)
+
+
+def cli_json(r: dict, *args: str):
+    try:
+        p = project_cli(r, *args, "--json")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"error": str(e)}
+    if p.returncode != 0:
+        return {"error": (p.stderr or p.stdout).strip()}
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return {"error": p.stdout.strip()[:500]}
+
+
+def details(r: dict) -> dict:
+    if not (Path(r["root"]) / "_echo" / "echo.py").exists():
+        return {"missing": True}
+    return {"status": cli_json(r, "runner", "status"), "events": cli_json(r, "runner", "log", "--tail", "30"),
+            "tasks": cli_json(r, "tasks", "list")}
+
+
+def host_ok(host: str | None) -> bool:
+    if not host:
+        return False
+    name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
+    return name.lower() in paths.HOSTS
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "echo-studio"
+    db: DB
+    stop: threading.Event
+
+    def log_message(self, *args) -> None:  # quiet: no console under autostart
+        pass
+
+    def reply(self, code: int, body, kind: str = "application/json") -> None:
+        data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def guard(self, post: bool) -> bool:
+        """Only this machine's browser and runners: a known Host (DNS rebinding); a POST without an Origin
+        (runners) or from Studio's own page (another site's page cannot press start)."""
+        if not host_ok(self.headers.get("Host")):
+            self.reply(403, {"error": "unknown host"})
+            return False
+        origin = self.headers.get("Origin")
+        if post and origin and not host_ok(urlsplit(origin).netloc):
+            self.reply(403, {"error": "foreign origin"})
+            return False
+        return True
+
+    def do_GET(self) -> None:
+        if not self.guard(False):
+            return
+        u = urlsplit(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if u.path in ("/", "/index.html"):
+            return self.reply(200, (STATIC / "index.html").read_bytes(), "text/html; charset=utf-8")
+        if u.path == "/api/health":
+            return self.reply(200, {"version": paths.version(), "pid": os.getpid()})
+        if u.path == "/api/runners":
+            return self.reply(200, self.db.runners())
+        if u.path == "/api/runners/details":
+            r = self.db.get(q.get("root", ""))
+            return self.reply(200, details(r)) if r else self.reply(404, {"error": "unknown runner"})
+        self.reply(404, {"error": "not found"})
+
+    def do_POST(self) -> None:
+        if not self.guard(True):
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            data = json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            return self.reply(400, {"error": "a JSON body is expected"})
+        path = urlsplit(self.path).path
+        if path == "/api/beat":
+            if not data.get("root"):
+                return self.reply(400, {"error": "root is required"})
+            self.db.beat(data)
+            return self.reply(200, {"ok": True})
+        if path == "/api/exit":
+            self.reply(200, {"ok": True})
+            self.stop.set()
+            return
+        if path in ("/api/runners/start", "/api/runners/stop", "/api/runners/forget"):
+            r = self.db.get(str(data.get("root", "")))
+            if not r:
+                return self.reply(404, {"error": "unknown runner"})
+            action = path.rsplit("/", 1)[1]
+            if action == "forget":
+                return self.reply(200, {"ok": self.db.forget(r["root"])})
+            if not (Path(r["root"]) / "_echo" / "echo.py").exists():
+                return self.reply(409, {"error": "the project folder is gone"})
+            args = ("runner", "start", "--detach") if action == "start" else ("runner", "stop")
+            try:
+                p = project_cli(r, *args)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return self.reply(500, {"error": str(e)})
+            return self.reply(200 if p.returncode == 0 else 500,
+                              {"ok": p.returncode == 0, "output": (p.stdout + p.stderr).strip()})
+        self.reply(404, {"error": "not found"})
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    # Windows: SO_REUSEADDR lets a second server bind the same port; there it must fail instead
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def serve(port: int | None = None, home: Path | None = None) -> int:
+    """Serves until /api/exit. The main port must bind (else another Studio runs: exit 1). Port 80, for
+    http://echo.localhost without a port, only with the default port; taken (also by a Studio being replaced):
+    tried again every 10 s."""
+    stop = threading.Event()
+    handler = type("H", (Handler,), {"db": DB((home or paths.home()) / "studio.db"), "stop": stop})
+    try:
+        servers = [Server(("127.0.0.1", port or paths.port()), handler)]
+    except OSError as e:
+        print(f"studio: port {port or paths.port()} is taken ({e})", file=sys.stderr)
+        return 1
+    lock = threading.Lock()
+
+    def run(s: Server) -> None:
+        with lock:
+            servers.append(s) if s not in servers else None
+        s.serve_forever()
+
+    def port80() -> None:
+        while not stop.is_set():
+            try:
+                s = Server(("127.0.0.1", 80), handler)
+            except OSError:
+                stop.wait(10)
+                continue
+            if stop.is_set():
+                s.server_close()
+                return
+            threading.Thread(target=run, args=(s,), daemon=True).start()
+            return
+
+    threading.Thread(target=run, args=(servers[0],), daemon=True).start()
+    if (port or paths.port()) == paths.PORT:
+        threading.Thread(target=port80, daemon=True).start()
+    try:
+        while not stop.wait(1):  # a timeout keeps Ctrl+C working on Windows
+            pass
+    except KeyboardInterrupt:
+        stop.set()
+    with lock:
+        for s in servers:
+            s.shutdown()
+            s.server_close()
+    return 0

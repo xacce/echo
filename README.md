@@ -195,7 +195,8 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
 | `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
-| `runner` | (+tasks, agents) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
+| `runner` | (+tasks, agents, studio) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
+| `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; start and stop them from it. Runners install and update it; autostart at logon, no admin rights |
 | `matt-flow` | (+tasks, slots, mattpocock-skills, catalog) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, a PR into the chain's branch and a human check; the chain ends with a PR into main |
 | `mattpocock-skills` | (+catalog) [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
@@ -311,6 +312,16 @@ continues the same sessions. A task moved to `dropped` stops its agent. An agent
 min (no command running), or whose one command runs over 4 h, is stopped and its session continued; twice in a
 row: `blocked`. `status --json` is for outside software: alive or not, the runs with their session ids and chat
 files. Events are kept 30 days. Settings: `runner` in `_echo/config.json`; details in `run runner --help`.
+
+### Studio
+
+One page for every runner on the machine: `python _echo/echo.py run studio open`, or
+http://echo.localhost:4747 (http://echo.localhost too where port 80 is free). Nothing to install by hand: a runner
+that starts makes sure Studio runs and is not older than its project's, and installs it into the user's folder
+with autostart at logon (Windows `HKCU\...\Run`, Linux a systemd user unit or `crontab @reboot`, macOS a
+LaunchAgent). Runners beat to it every 10 s; the page lists them all, running or not, shows a project's runs in
+work, tasks by status and last events, and starts, stops or forgets a runner. It listens on 127.0.0.1 only and
+refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details in `run studio --help`.
 
 ### Compress
 

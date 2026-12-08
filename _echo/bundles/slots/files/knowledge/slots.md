@@ -1,5 +1,7 @@
 *
 
 ## code
-`pr start` reserves a slot: work only in the folder it prints. All slots taken: stop, tell the user. Give a slot back without a PR: `python _echo/echo.py run slots release`.
-Project steps for slots (copy local configs, install dependencies, cleanup): bind a script to `echo:slot-created` (once per slot), `echo:slot-reserved` or `echo:slot-released` with `python _echo/echo.py trigger add`; details in `python _echo/echo.py run slots --help`. After adding a slot-created script: `run slots prepare`.
+pr start: reserves slot; work only in printed folder; all slots taken -> stop, tell user
+slot give back no PR: python _echo/echo.py run slots release
+slot project steps (copy cfg, install deps, cleanup): trigger add via python _echo/echo.py trigger add; bind script to echo:slot-created (once/slot) | echo:slot-reserved | echo:slot-released; details: python _echo/echo.py run slots --help
+after slot-created script add: run slots prepare

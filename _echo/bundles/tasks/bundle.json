@@ -1,6 +1,6 @@
 {
  "name": "tasks",
- "version": "5",
+ "version": "6",
  "description": "Task system: tasks with dependencies, extensible statuses, findings, log and triggers.",
  "includes": [
   "core",
@@ -14,6 +14,6 @@
   ]
  ],
  "areas": {
-  "tasks": "Making, reading or moving tasks in echo."
+  "tasks": "Tasks: make, plan, run, check or cancel them."
  }
 }

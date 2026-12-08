@@ -77,3 +77,9 @@
 {"time": "2026-12-08T21:45:23+00:00", "event": "bundle_installed", "sha": "4d516cd22d60ec423f62a486e75ba86f5c196dc4", "name": "studio", "version": "1"}
 {"time": "2026-12-08T21:45:24+00:00", "event": "bundle_upgraded", "sha": "4d516cd22d60ec423f62a486e75ba86f5c196dc4", "name": "runner", "old": "3", "new": "4"}
 {"time": "2026-12-08T22:07:26+00:00", "event": "bundle_upgraded", "sha": "a6b419c226e80893d00f807324845c97d0a2cea0", "name": "studio", "old": "1", "new": "2"}
+{"time": "2026-12-08T22:03:38+00:00", "event": "bundle_upgraded", "sha": "a6b419c226e80893d00f807324845c97d0a2cea0", "name": "catalog", "old": "4", "new": "5"}
+{"time": "2026-12-08T22:03:38+00:00", "event": "bundle_upgraded", "sha": "a6b419c226e80893d00f807324845c97d0a2cea0", "name": "pr", "old": "3", "new": "4"}
+{"time": "2026-12-08T22:03:38+00:00", "event": "area_described", "sha": "a6b419c226e80893d00f807324845c97d0a2cea0", "name": "tasks", "old": "Making, reading or moving tasks in echo.", "new": "Tasks: make, plan, run, check or cancel them.", "ref": "bundle:tasks"}
+{"time": "2026-12-08T22:03:38+00:00", "event": "bundle_upgraded", "sha": "a6b419c226e80893d00f807324845c97d0a2cea0", "name": "tasks", "old": "5", "new": "6"}
+{"time": "2026-12-08T22:03:38+00:00", "event": "area_added", "sha": "a6b419c226e80893d00f807324845c97d0a2cea0", "name": "tasks.runner", "description": "Running tasks with agents: start, status, logs.", "ref": "bundle:runner"}
+{"time": "2026-12-08T22:03:38+00:00", "event": "bundle_upgraded", "sha": "a6b419c226e80893d00f807324845c97d0a2cea0", "name": "runner", "old": "4", "new": "5"}

@@ -15,7 +15,7 @@
   "items": {
    "file:checks/catalog_check.py": "ab255451ebe438c5",
    "file:claude-skills/echo-hints/SKILL.md": "a8c3b8f68401a680",
-   "file:claude-skills/echo/SKILL.md": "f1c4c0986085c5bc",
+   "file:claude-skills/echo/SKILL.md": "a63e27ce0a41f821",
    "file:scripts/catalog.py": "85a28eaf1f56e0c9",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "70413d1d60164592",
@@ -36,7 +36,7 @@
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
    "trigger:git:pre-commit checks/catalog_check.py": "bound"
   },
-  "version": "4"
+  "version": "5"
  },
  "core": {
   "includes": [],
@@ -141,28 +141,31 @@
   ],
   "items": {
    "file:checks/pr_push_guard.py": "4f3c61edfbde560c",
-   "file:knowledge/branches.md": "197862a650c2d84a",
-   "file:knowledge/merging.md": "35146160e7eeead2",
-   "file:knowledge/pull-requests.md": "22a3a4813d6b4998",
+   "file:knowledge/branches.md": "cccf3eb625d94832",
+   "file:knowledge/merging.md": "8a6c5b08e236cbd8",
+   "file:knowledge/pull-requests.md": "4d627e520072911e",
    "file:scripts/pr.py": "715ab436fb82103d",
    "tag:merge": "Task reviews or merges pull requests.",
    "tag:pr": "Task opens a pull request.",
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"
   },
-  "version": "3"
+  "version": "4"
  },
  "runner": {
   "includes": [
    "tasks",
    "agents",
-   "studio"
+   "studio",
+   "catalog"
   ],
   "items": {
+   "area:tasks.runner": "Running tasks with agents: start, status, logs.",
+   "file:knowledge/runner.md": "6eb793cbb87768cf",
    "file:scripts/runner.py": "dbcb3dd6cdc0e85e",
    "file:scripts/runner_lib/db.py": "31dc80b34505ea52",
    "file:scripts/runner_lib/loop.py": "63bcc8c52b4917c6"
   },
-  "version": "4"
+  "version": "5"
  },
  "studio": {
   "includes": [],
@@ -185,16 +188,16 @@
    "catalog"
   ],
   "items": {
-   "area:tasks": "Making, reading or moving tasks in echo.",
-   "file:knowledge/tasks.md": "b1b5cbeb4453646e",
+   "area:tasks": "Tasks: make, plan, run, check or cancel them.",
+   "file:knowledge/tasks.md": "393a4f463c68fdfc",
    "file:scripts/tasks.d/tasks.json": "f96505cfbff1522f",
-   "file:scripts/tasks.py": "0323c201a906e490",
+   "file:scripts/tasks.py": "47da97a880fbcd55",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
    "file:scripts/tasks_lib/store.py": "b3acad4ba8c7baa5",
    "file:skills/tasks/SKILL.md": "6040138a5afdc462",
    "skill:tasks tasks *": "bound"
   },
-  "version": "5"
+  "version": "6"
  }
 }

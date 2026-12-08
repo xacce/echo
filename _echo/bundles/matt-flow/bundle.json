@@ -1,11 +1,36 @@
 {
  "name": "matt-flow",
- "version": "1",
+ "version": "2",
  "description": "Workflow: plan with Matt's skills into a chain of tasks; work, test wishes, PR, human check.",
- "includes": ["tasks", "slots", "mattpocock-skills"],
- "tags": {
-  "plan": "Task plans a feature into a chain of tasks."
- },
- "skills": [["grilling", "*", "plan"], ["domain-modeling", "*", "plan"], ["to-spec", "*", "plan"],
-            ["plan-tasks", "*", "plan"]]
+ "includes": [
+  "tasks",
+  "slots",
+  "mattpocock-skills",
+  "catalog"
+ ],
+ "skills": [
+  [
+   "grilling",
+   "tasks.plan",
+   "*"
+  ],
+  [
+   "domain-modeling",
+   "tasks.plan",
+   "*"
+  ],
+  [
+   "to-spec",
+   "tasks.plan",
+   "*"
+  ],
+  [
+   "plan-tasks",
+   "tasks.plan",
+   "*"
+  ]
+ ],
+ "areas": {
+  "tasks.plan": "Planning a feature into a chain of tasks."
+ }
 }

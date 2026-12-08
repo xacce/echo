@@ -438,7 +438,9 @@ def _sorted_ops(ops: list[tuple[str, str | None]]) -> list[tuple[str, str | None
     kind = lambda key: KIND_ORDER.index(key.split(":", 1)[0])  # noqa: E731
     removals = sorted((o for o in ops if o[1] is None), key=lambda o: -kind(o[0]))
     adds = sorted((o for o in ops if o[1] is not None), key=lambda o: kind(o[0]))
-    return removals + adds
+    # Areas and tags go last: a tag is kept while knowledge uses it, so the bundle's files must be updated first.
+    words = [o for o in removals if o[0].startswith(("area:", "tag:"))]
+    return [o for o in removals if o not in words] + adds + words
 
 
 def _describe_conflict(name: str, key: str, old, cur, want) -> str:

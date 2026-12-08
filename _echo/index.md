@@ -30,4 +30,4 @@ Do not edit `_echo/` by hand and do not change knowledge without the user's cons
 - `triggers`: Triggers, git hook stubs, check scripts.
 - `bundles`: Bundle sources, install, upgrade, remove.
 - `install`: Installing echo, versions, migrations.
-- `tasks`: Making, reading or moving tasks in echo.
+- `tasks`: Tasks: make, plan, run, check or cancel them.

@@ -1,6 +1,6 @@
 {
  "name": "analysis-gate",
- "version": "4",
+ "version": "5",
  "description": "pr open runs the project's agentic code analyses on the PR's changed files and refuses while a blocking problem sits on a changed line.",
  "includes": ["agentic-code-analysis", "pr"],
  "triggers": [

@@ -56,6 +56,8 @@ to the user and rerun with `--keep` or `--take` as they decide.
 
 ## Rules for knowledge text (`set`)
 
+- After a `set`, installed bundles may act on the text: `python _echo/echo.py search knowledge set` tells what
+  happens next (for example, runner tasks that compress it) and what to tell the user.
 - English only: no cyrillic characters.
 - What `prompt` serves for one area and tag (the area's common text plus the tag's text, from every file of
   the area) is at most 200 non-blank lines of at most 500 characters. More is refused: it needs the user's

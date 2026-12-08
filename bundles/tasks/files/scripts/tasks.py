@@ -12,7 +12,7 @@
   section ID NAME [TEXT] [--opens-at STATUS] [--append] [--remove]   TEXT `-` or absent: read stdin
   finding ID TEXT                   a note found while working, kept on the task
   log ID                            every change of the task
-  statuses                          statuses and allowed moves
+  statuses                          statuses, allowed moves and task types
   export [FILE] | import FILE       JSONL, one task per line
 
 Storage: _echo/tasks/tasks.db in the main checkout (not committed); slots and worktrees find it themselves.
@@ -181,10 +181,11 @@ def run(args, root: Path, store: Store) -> int:
                                                       ensure_ascii=False) for e in entries))
     elif c == "statuses":
         wf = store.workflow
-        data = {"statuses": wf.statuses, "moves": sorted(wf.moves)}
+        data = {"statuses": wf.statuses, "moves": sorted(wf.moves), "types": {"task": None, **wf.types}}
         emit(args, data, "\n".join(
             f"{s}: -> {', '.join(sorted(b for a, b in wf.moves if a in (s, '*') and b != s)) or 'nothing'}"
-            for s in wf.statuses))
+            for s in wf.statuses) + "\ntypes: task (default: one agent session with the task's text)" +
+            "".join(f", {t} ({script})" for t, script in sorted(wf.types.items())))
     elif c == "export":
         text = "".join(json.dumps(t, ensure_ascii=False) + "\n" for t in store.export())
         if args.file:

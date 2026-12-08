@@ -141,6 +141,7 @@ class TaskTests(unittest.TestCase):
         self.out("move", "1", "check")
         self.out("move", "1", "done")
         self.assertIn("check: -> done, dropped", self.out("statuses"))
+        self.assertIn("types: task (default", self.out("statuses"))
 
     def test_worktree_uses_the_main_database(self):
         git(self.repo, "add", "-A")

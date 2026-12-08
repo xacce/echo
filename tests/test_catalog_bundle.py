@@ -297,14 +297,19 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         before = self.snapshot(root)
         history = (root / "_echo/history.jsonl").read_text(encoding="utf-8")
         out = install(SOURCE, root)
-        self.assertIn("installed catalog 4", out)
+        self.assertIn("installed catalog 5", out)
         self.assertEqual(self.snapshot(root), before)
         self.assertTrue((root / "_echo/history.jsonl").read_text(encoding="utf-8").startswith(history))
         rec = bundles.load_record(Project(root))
         self.assertEqual(rec["core"]["version"], "3")  # its old check imported what moved into the catalog
         self.assertIn("link:Before any task, read `_echo/index.md` and follow it.", rec["catalog"]["items"])
-        self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 3"])
-        self.assertEqual(self.snapshot(root), before)
+        self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 4"])
+        after = self.snapshot(root)
+        for f in (SOURCE / "bundles/pr/files/knowledge").iterdir():  # pr's own knowledge is the new version
+            self.assertEqual(after["knowledge"].pop(f.name), f.read_text(encoding="utf-8"))
+            before["knowledge"].pop(f.name, None)
+        after.pop("prompt"), before.pop("prompt")  # it serves pr's new text
+        self.assertEqual(after, before)
         versions.set_migrated(Project(root), versions.installed(Project(root)))  # the agent ran `migrations`
         r = subprocess.run([sys.executable, str(root / "_echo/echo.py"), "trigger", "run", "git:pre-commit"],
                            cwd=root, capture_output=True, text=True)

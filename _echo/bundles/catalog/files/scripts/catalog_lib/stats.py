@@ -18,6 +18,18 @@ def log_hit(project, areas: list[str], tags: list[str], served: list, missing: l
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def log_search(project, query: list[str], found: list) -> None:
+    """A `search`: its words and every section it scored (shown or not)."""
+    try:
+        sha = head_sha(project.root)
+    except EchoError:
+        sha = None
+    record = {"time": now(), "sha": sha, "query": query, "found": found}
+    project.hits_path.parent.mkdir(parents=True, exist_ok=True)
+    with project.hits_path.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
 def _read_hits(project) -> list[dict]:
     if not project.hits_path.exists():
         return []
@@ -29,7 +41,9 @@ def stats(project) -> dict:
     from .base import load
     base = load(project)
     areas, tags = project.areas().active, project.tags().active
-    hits = _read_hits(project)
+    records = _read_hits(project)
+    hits = [h for h in records if "served" in h]
+    searches = [h for h in records if "query" in h]
     served = Counter((a, t) for h in hits for a, t in h["served"])
     missed = Counter((a, t) for h in hits for a, t in h["missing"])
 
@@ -46,7 +60,18 @@ def stats(project) -> dict:
     sections.sort(key=lambda k: (served[k], order(k)))
     missing = [k for k in missed if k[0] in areas and k[1] in tags and not base.get(k[0], {"tags": {}})["tags"].get(k[1])]
     missing.sort(key=lambda k: (-missed[k], order(k)))
+    from .search import stale
+    queries = Counter(" ".join(h["query"]) for h in searches)
+    nothing = Counter(" ".join(h["query"]) for h in searches if not h["found"])
+    found = {(a, t) for h in searches for a, t in h["found"]}
     return {
+        "searches": {
+            "calls": len(searches),
+            "nothing": nothing.most_common(),
+            "top": queries.most_common(10),
+            "never": [{"area": a, "tag": t} for a, t in sections if (a, t) not in found],
+            "stale_keys": len(stale(project)),
+        },
         "calls": len(hits),
         "sections": [{"area": a, "tag": t, "hits": served[(a, t)]} for a, t in sections],
         "missing": [{"area": a, "tag": t, "hits": missed[(a, t)]} for a, t in missing],

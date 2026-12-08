@@ -15,26 +15,28 @@
   "items": {
    "file:checks/catalog_check.py": "ab255451ebe438c5",
    "file:claude-skills/echo-hints/SKILL.md": "31faf2fb90e202c3",
-   "file:claude-skills/echo/SKILL.md": "040539a3e32e36cd",
-   "file:scripts/catalog.py": "e3c4c8b1448e44aa",
+   "file:claude-skills/echo/SKILL.md": "f1c4c0986085c5bc",
+   "file:scripts/catalog.py": "85a28eaf1f56e0c9",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "70413d1d60164592",
    "file:scripts/catalog_lib/changes.py": "68138c70ba22ebdd",
-   "file:scripts/catalog_lib/index.py": "a7bef7122eb69e3f",
+   "file:scripts/catalog_lib/index.py": "89635da70e6d8bd4",
    "file:scripts/catalog_lib/knowledge.py": "ed8fb69b442e5635",
    "file:scripts/catalog_lib/limits.py": "c2a1502a47508ad5",
    "file:scripts/catalog_lib/migrate.py": "ea37edcdf1349ae9",
    "file:scripts/catalog_lib/records.py": "ad6e6af26d59047e",
+   "file:scripts/catalog_lib/search.py": "2becbb10f08e6d17",
    "file:scripts/catalog_lib/skills.py": "d6aa1b70463e31a1",
-   "file:scripts/catalog_lib/stats.py": "7c3a095000008b55",
+   "file:scripts/catalog_lib/stats.py": "0e3ecf49cd8bca78",
    "file:scripts/catalog_lib/validate.py": "21e369f407f82c4b",
    "file:scripts/prompts/compress.md": "a8993b7f6bb020ae",
+   "file:scripts/prompts/keys.md": "92f7fa54b66bd9b3",
    "link:Before any task, read `_echo/index.md` and follow it.": "present",
    "trigger:echo:bundles-changed scripts/catalog.py bundles-changed": "bound",
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
    "trigger:git:pre-commit checks/catalog_check.py": "bound"
   },
-  "version": "1"
+  "version": "2"
  },
  "core": {
   "includes": [],

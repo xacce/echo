@@ -1,6 +1,6 @@
 # Search: the catalog answers a word
 
-Status: design. Part 4 of 4 of multi-descriptions (1: nested areas, done; 2-3: agent config, compressor and
+Status: implemented. Part 4 of 4 of multi-descriptions (1: nested areas, done; 2-3: agent config, compressor and
 catalog hooks, wait for the runner).
 
 ## Why
@@ -86,6 +86,8 @@ words are ASCII letters, digits and `_`.
 - Thresholds are constants in `search.py`, tuned on real queries by the stats (queries with nothing found,
   sections never found).
 - Stale or missing keys: the section is still matched by names and text, just without the key score.
+- A key word that more than half of the sections (of 4 or more) have counts as a text hit, not a key hit: it
+  tells nothing apart (the builder's call).
 
 ### Output
 

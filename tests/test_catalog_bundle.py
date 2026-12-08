@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from echo_lib import bundles, local
+from echo_lib import bundles, local, versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
@@ -297,7 +297,7 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         before = self.snapshot(root)
         history = (root / "_echo/history.jsonl").read_text(encoding="utf-8")
         out = install(SOURCE, root)
-        self.assertIn("installed catalog 1", out)
+        self.assertIn("installed catalog 2", out)
         self.assertEqual(self.snapshot(root), before)
         self.assertTrue((root / "_echo/history.jsonl").read_text(encoding="utf-8").startswith(history))
         rec = bundles.load_record(Project(root))
@@ -305,6 +305,7 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         self.assertIn("link:Before any task, read `_echo/index.md` and follow it.", rec["catalog"]["items"])
         self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 3"])
         self.assertEqual(self.snapshot(root), before)
+        versions.set_migrated(Project(root), versions.installed(Project(root)))  # the agent ran `migrations`
         r = subprocess.run([sys.executable, str(root / "_echo/echo.py"), "trigger", "run", "git:pre-commit"],
                            cwd=root, capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout), (0, ""))  # the core and catalog checks pass

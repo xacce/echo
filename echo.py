@@ -72,7 +72,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 CATALOG_COMMANDS = ("prompt", "validate", "build", "index", "migrate", "new", "set", "unset", "hint", "request",
-                    "stats", "skill")
+                    "stats", "skill", "search", "keys")
 
 
 def _catalog_alias(argv: list[str]) -> tuple[Path | None, list[str]] | None:

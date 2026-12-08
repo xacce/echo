@@ -19,7 +19,10 @@ Project knowledge is stored per tag and area. Load it before you work.
 4. Areas nest by dots (`server`, `server.net`, `server.net.relay`). `prompt` ends an area with its `children:`;
    if the task touches one, run `prompt` again with its full path (`--area server.net`) and go down as deep as
    the task goes. A child's text does not repeat its parent's.
-5. Follow what it prints. Say which tags and areas you used.
+5. Not sure where something is, or `prompt` did not have it: `python _echo/echo.py search WORD [WORD]`, one or
+   two words of the task (`search deploy`, `search money float`); two words narrow it. It prints the matching
+   texts of every area and tag, best first, and lists more as `area / tag`: `prompt` gives those in full.
+6. Follow what it prints. Say which tags and areas you used.
 
 ## During the task
 

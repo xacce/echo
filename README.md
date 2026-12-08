@@ -106,6 +106,16 @@ Limit: what `prompt` serves for one area and tag (the area's common text plus th
 files) is at most 200 non-blank lines, each at most 500 chars. Over it, `set` and bundle installs are refused
 before anything changes: it needs your decision (split the area into children, or the text).
 
+## Search
+
+Catalog bundle. `python _echo/echo.py search deploy` (one or two words) prints the knowledge that matches from
+every area and tag, best first: at most 5 texts in full, more as `area / tag` lines. A text is found by its
+search keys, its area and tag names and its own words; a text whose only match is a word somewhere in it is
+shown only when nothing better matched. The keys are written by a cheap model: `python _echo/echo.py keys`
+(needs the `agents` bundle; default claude haiku, `--backend opencode --model ...` for another) runs it on every
+text that changed since and saves `_echo/search/keys.json`, which you commit. Search runs no model. `stats`
+shows what agents searched for and what found nothing.
+
 ## Index: what agents read first
 
 Catalog bundle. `_echo/index.md` lists every tag and top-level area with its description and says how to call `prompt`.
@@ -341,6 +351,8 @@ install it.
 | Command | What |
 |---|---|
 | `prompt [--area A ..] [--tag T ..] [--no-count]` | print the knowledge for the task |
+| `search WORD [WORD] [--no-count]` | the knowledge matching one or two words, from every area and tag, best first |
+| `keys [--all] [--backend B --model M] [--parallel N]` | write search keys for changed knowledge with a cheap model (`agents` bundle) |
 | `validate [files]`, `build` | check knowledge files, rebuild the base |
 | `index` | rebuild `index.md`, add the links to `CLAUDE.md` / `AGENTS.md` |
 | `migrate` | list what the project must change; exit 1 if anything |
@@ -353,7 +365,7 @@ install it.
 | `hint add [--area A] [--tag T] [--sha SHA] TEXT` | agent: leave a hint |
 | `request area\|tag NAME REASON [--sha SHA]` | agent: ask for a new area/tag |
 | `hint list [--all]`, `hint resolve ID applied\|rejected COMMENT` | review |
-| `stats [--low N]` | hits per section, lowest first; requested sections with no text |
+| `stats [--low N]` | hits per section, lowest first; requested sections with no text; searches, searches that found nothing, sections no search found |
 | `skill add PATH`, `skill remove NAME`, `skill bind\|unbind NAME [--area A] [--tag T]`, `skill list` | catalog skills |
 | `trigger add\|remove TRIGGER SCRIPT [ARG ..]`, `trigger list\|install`, `trigger run TRIGGER [-- ARG ..]` | triggers |
 | `bundle list\|validate`, `bundle install NAME [--area FROM=TO ..]`, `bundle remove NAME`, `bundle upgrade [NAME ..]` (`--keep`/`--take`) | bundles |

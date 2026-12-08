@@ -1,10 +1,13 @@
 """Branches and pull requests. Run through `python _echo/echo.py run pr ...`.
 
-  start TASK [--branch B]          start branch B (default task/TASK) from the current main; with the slots
-                                   bundle installed, reserve a slot for it instead
-  open --title T [--body B] [--draft]
-                                   on a task branch: run the `echo:pre-pr` checks, push, open the PR (gh) with
-                                   the PR mark, run `echo:post-pr`; on an existing PR only push
+  start TASK [--branch B] [--base BASE]
+                                   start branch B (default task/TASK) from the current main (or BASE); with the
+                                   slots bundle installed, reserve a slot for it instead. A branch B that exists on
+                                   origin is continued. BASE is remembered as the branch's PR base.
+  open --title T [--body B] [--draft] [--base BASE]
+                                   on a task branch: run the `echo:pre-pr` checks, push, open the PR (gh) into
+                                   BASE (default: the base given to `start`, else main) with the PR mark, run
+                                   `echo:post-pr`; on an existing PR only push
   verify NUMBER                    the PR was opened by `open` (its mark matches its branch); for whoever merges
 
 Pushes of branches pass the pre-push check only when `open` makes them (it sets ECHO_PR_PUSH=1).
@@ -72,29 +75,54 @@ def run_trigger(top: Path, trigger: str, env: dict) -> list[str]:
     return triggers.run(Project(top), trigger, [])
 
 
-def start(cwd: Path, task: str, branch: str | None) -> int:
+def has_origin(cwd: Path) -> bool:
+    return "origin" in git("remote", cwd=cwd).split()
+
+
+def start(cwd: Path, task: str, branch: str | None, base_branch: str | None = None) -> int:
     if (HERE / "slots.py").exists():
         return subprocess.run([sys.executable, str(HERE / "slots.py"), "reserve", task,
-                               *(["--branch", branch] if branch else [])], cwd=cwd).returncode
+                               *(["--branch", branch] if branch else []),
+                               *(["--base", base_branch] if base_branch else [])], cwd=cwd).returncode
     if not TASK_RE.match(task):
         raise PrError(f"bad task name {task!r}: letters, digits, . _ - /")
     branch = branch or f"task/{task}"
     if git("status", "--porcelain", "--untracked-files=no", cwd=cwd):
         raise PrError("uncommitted changes: commit or stash them first")
     b = base(cwd)
-    git("switch", "-q", "-c", branch, b, cwd=cwd)
-    print(f"branch {branch} from {b}")
+    if base_branch:
+        b = base_branch
+        if has_origin(cwd):
+            git("fetch", "-q", "origin", base_branch, cwd=cwd)
+            b = f"origin/{base_branch}"
+    if has_origin(cwd) and git("ls-remote", "--heads", "origin", branch, cwd=cwd, check=False):
+        git("fetch", "-q", "origin", branch, cwd=cwd)
+        git("switch", "-q", "-C", branch, f"origin/{branch}", cwd=cwd)
+        print(f"branch {branch} continued from origin/{branch}")
+    else:
+        git("switch", "-q", "-c", branch, b, cwd=cwd)
+        print(f"branch {branch} from {b}")
+    if base_branch:
+        git("config", f"branch.{branch}.echo-base", base_branch, cwd=cwd)
     return 0
 
 
-def open_pr(cwd: Path, title: str, body: str, draft: bool) -> int:
+def open_pr(cwd: Path, title: str, body: str, draft: bool, into: str | None = None) -> int:
     top = Path(git("rev-parse", "--show-toplevel", cwd=cwd))
     branch, main = git("branch", "--show-current", cwd=top), main_branch(top)
     if not branch or branch == main:
         raise PrError(f"not on a task branch (on {branch or 'a detached HEAD'}): `pr start <task>` first")
     if git("status", "--porcelain", "--untracked-files=no", cwd=top):
         raise PrError("uncommitted changes: commit them first")
-    b = base(top)
+    into = into or git("config", f"branch.{branch}.echo-base", cwd=top, check=False) or main
+    if into == main:
+        b = base(top)
+    elif has_origin(top):
+        git("fetch", "-q", "origin", into, cwd=top)
+        b = f"origin/{into}"
+    else:
+        b = into
+    main = into
     if git("rev-list", "--count", f"{b}..HEAD", cwd=top) == "0":
         raise PrError(f"no commits on {branch} since {b}")
     env = {"ECHO_PR_BRANCH": branch, "ECHO_PR_BASE": b}
@@ -141,17 +169,17 @@ def verify(cwd: Path, number: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="pr")
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("start"); s.add_argument("task"); s.add_argument("--branch")
+    s = sub.add_parser("start"); s.add_argument("task"); s.add_argument("--branch"); s.add_argument("--base")
     s = sub.add_parser("open"); s.add_argument("--title", required=True); s.add_argument("--body", default="")
-    s.add_argument("--draft", action="store_true")
+    s.add_argument("--draft", action="store_true"); s.add_argument("--base")
     s = sub.add_parser("verify"); s.add_argument("number")
     args = p.parse_args(argv)
     cwd = Path.cwd()
     try:
         if args.cmd == "start":
-            return start(cwd, args.task, args.branch)
+            return start(cwd, args.task, args.branch, args.base)
         if args.cmd == "open":
-            return open_pr(cwd, args.title, args.body, args.draft)
+            return open_pr(cwd, args.title, args.body, args.draft, args.base)
         return verify(cwd, args.number)
     except PrError as e:
         print(f"pr: {e}", file=sys.stderr)

@@ -114,6 +114,22 @@ class SlotTests(unittest.TestCase):
         self.assertIn("reserved slot 1 for t3", r.stdout)
         self.assertEqual(out(slot1, "log", "-1", "--format=%s"), "echo")  # fresh branch from main
 
+    def test_base_branch_keep_slot_and_continue(self):
+        subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "main:refs/heads/chain/x"], check=True,
+                       env={**os.environ, "ECHO_PR_PUSH": "1"})
+        r = self.pr_cmd("start", "t1", "--base", "chain/x")
+        self.assertIn("branch task/t1 from origin/chain/x", r.stdout, r.stderr)
+        slot1 = self.slots / "1"
+        self.commit(slot1, "a.txt")
+        r = self.pr_cmd("open", "--title", "A", cwd=slot1, ECHO_PR_KEEP_SLOT="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])[2:4], ["--base", "chain/x"])
+        self.assertIn("slot 1: reserved: t1 on task/t1", self.slots_cmd("status").stdout)  # kept
+        self.slots_cmd("release", "--force", cwd=slot1)
+        r = self.slots_cmd("reserve", "t1", "--base", "chain/x")
+        self.assertIn("branch task/t1 continued from origin/task/t1", r.stdout, r.stderr)
+        self.assertEqual(out(slot1, "log", "-1", "--format=%s"), "a.txt")
+
     def test_guard_and_release(self):
         self.slots_cmd("reserve", "t1")
         slot1 = self.slots / "1"

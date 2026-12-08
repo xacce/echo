@@ -56,15 +56,17 @@ Tasks form a graph built in advance (a dynamic graph, built by scripts, comes la
   registers `human-check`. Everything a workflow does is types and their scripts.
 - **Type script**, called twice:
   - `prepare`, before the agent: gets the context (the task, the tasks it depends on with their sections, fields
-    and results, the attempt) and returns the agent's input, and optionally the agent and model (default: the
-    task's fields);
+    and results, the attempt, whether the session is continued) and returns the agent's input, and optionally the
+    agent, model and folder (default: the task's fields, the main checkout), or `wait` with a reason (e.g. all
+    slots taken): the task goes back and is asked again later;
   - `finish`, after the session: sees the result and may change any task (move it, add to its sections).
   - A type with no script: the input is the task itself, the agent comes from its fields.
 - **Statuses**: `tasks` ships `draft`, `open`, `work`, `repeat`, `blocked` (with a reason), `done`, `dropped`; bundles
   declare more, with the allowed moves between them. No scripts on status moves; the `echo:task-*` hooks stay
   for anything else.
-- **Result**: the agent writes its result into its own task (the task's text or a section). How to feed it
-  back without sending the whole prompt again: to check.
+- **Result**: the agent writes its result into its own task (section `result`). On `repeat` the runner
+  continues the same session with only the sections set or opened since the last run (checked on claude).
+- A task whose dependency moved itself to `done` waits until that dependency's session and `finish` end.
 
 ## Runner
 
@@ -100,24 +102,25 @@ slots, git or PRs.
 - `ECHO_TASK_SCOPE=<id>` (`ECHO_TASK` is taken by slots): `tasks` commands see only that task, the tasks it made
   and what they depend on, and change only that task and the tasks it made.
 
-## First workflow: Matt's skills + human check
+## First workflow: Matt's skills + human check (bundle `matt-flow`)
 
-- Dialog (grilling, spec) through Matt's skills, rewritten to build the graph through the `tasks` API.
-- A work task: the agent works and hands it in; then the test wishes (the second stage): it writes the test, a
-  script checks that a new or changed test exists and passed on the current commit. The agent commits at every
-  stage.
-- **Human check** is a task of type `human-check` that depends on the work task. Its `prepare` builds the
-  checking agent's prompt from the work task (asks it to be critical: concrete fixes, architectural and
-  compatibility problems on the table). Its `finish`, when changes are asked: writes them into the work task as
-  a person's opinion ("I don't quite like this, here and here it should go differently"), moves the work task
-  to `repeat`, moves itself back to `open` and counts the round in its field. After 3 rounds it closes without
-  a repeat.
-- PR into the chain's branch; when refused, the agent gets what is wrong and fixes it; after 5 refused attempts
-  the task is `blocked`.
-- Branches: the chain's branch from main, task branches from it, task PRs into it, the chain into main at its last task.
-  Tests do not rerun on code that already passed.
-- Findings of all the chain's tasks: before a task starts, a cheap model (Haiku or opencode, the project chooses)
-  selects and compresses the relevant ones into its input; the selection is logged.
+- Tag `plan` with grilling, domain-modeling, to-spec and plan-tasks bound. plan-tasks (Matt's to-tickets
+  rewritten) slices the spec into vertical slices with `after` edges and test wishes, shows them to the user, then
+  `run mattflow plan FILE.json` makes the chain: per slice a `work` task and a `human-check` task depending on it;
+  a slice with `after` depends on those slices' human checks; a `chain-end` task depends on every human check.
+  All drafts; the user's word releases the chain.
+- Branches: `chain/<name>` from main; each work task on `task/<id>` from it, in a slot that stays reserved until
+  the human check accepts the work (so `repeat` continues the same session in the same folder).
+- `work`: prepare reserves the slot (all taken: wait) and gives the task, the folder and the chain's findings a
+  cheap model picked for it (logged in the field `findings_selected`). finish on `done`: the test wishes (a
+  section opening at `done`) go back to the same session; then uncommitted changes, the tests (`tests check
+  --task` with the tests bundle) and `pr open` into the chain's branch; what fails goes back to the session; 5
+  refused PRs: `blocked`.
+- `human-check`: the agent reads the work and writes `opinion`: OK or CHANGES with notes in the first person.
+  CHANGES: the notes go into the work task as section `human check`, the work task repeats, the check reopens;
+  at most 3 rounds. Then the work PR is merged into the chain's branch and the slot freed.
+- `chain-end`: a slot on the chain's branch; the agent makes everything work together; then the PR into main,
+  same retries. Merging it is the user's.
 
 Wording rule: what the working agent sees never says "critic", "reviewer", "review stage", "acceptance test"
 and the like, and the test wishes are never presented as hidden or as a check on the agent. Words: "test

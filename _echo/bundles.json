@@ -109,12 +109,12 @@
    "file:knowledge/branches.md": "197862a650c2d84a",
    "file:knowledge/merging.md": "35146160e7eeead2",
    "file:knowledge/pull-requests.md": "22a3a4813d6b4998",
-   "file:scripts/pr.py": "7a288993ea7873dd",
+   "file:scripts/pr.py": "715ab436fb82103d",
    "tag:merge": "Task reviews or merges pull requests.",
    "tag:pr": "Task opens a pull request.",
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"
   },
-  "version": "1"
+  "version": "2"
  },
  "runner": {
   "includes": [
@@ -122,11 +122,11 @@
    "agents"
   ],
   "items": {
-   "file:scripts/runner.py": "905e032531ebe82b",
+   "file:scripts/runner.py": "f37ad8fc15d68087",
    "file:scripts/runner_lib/db.py": "31dc80b34505ea52",
-   "file:scripts/runner_lib/loop.py": "832903488e83f396"
+   "file:scripts/runner_lib/loop.py": "f076e0cbf5dc9ad6"
   },
-  "version": "1"
+  "version": "2"
  },
  "tasks": {
   "includes": [
@@ -134,8 +134,8 @@
   ],
   "items": {
    "file:knowledge/tasks.md": "7d0bccfa3c81361f",
-   "file:scripts/tasks.d/tasks.json": "4067701779e5ae98",
-   "file:scripts/tasks.py": "96212791ae8d2ec2",
+   "file:scripts/tasks.d/tasks.json": "f96505cfbff1522f",
+   "file:scripts/tasks.py": "0323c201a906e490",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
    "file:scripts/tasks_lib/store.py": "b3acad4ba8c7baa5",
@@ -143,6 +143,6 @@
    "skill:tasks * tasks": "bound",
    "tag:tasks": "Task makes, reads or moves tasks in echo."
   },
-  "version": "2"
+  "version": "3"
  }
 }

@@ -1,0 +1,4 @@
+bump: minor
+New bundle `matt-flow`: tag `plan` (grilling, domain-modeling, to-spec, plan-tasks); `run mattflow plan FILE.json` turns a plan into a chain of draft tasks; the runner works each in its own slot with test wishes after hand-in, a PR into `chain/<name>` and a human check that may send it back (3 rounds) and merges it; the last task opens the PR into main. `pr` 2: `start --base`, `open --base`, a branch already on origin is continued. `slots` 7: `reserve --base`, ECHO_PR_KEEP_SLOT=1 keeps the slot after `pr open`. `runner` 2: `prepare` may ask to wait and choose the folder of a continued session; a task waits while its dependency's session is still running. `tasks` 3: moves work -> repeat and done -> blocked.
+1. If `pr`, `slots`, `tasks` or `runner` is installed: `python _echo/echo.py bundle upgrade`.
+2. Optional: `python _echo/echo.py bundle install matt-flow`.

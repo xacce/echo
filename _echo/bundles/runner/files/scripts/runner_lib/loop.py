@@ -15,7 +15,7 @@ from tasks_lib.store import POOL, SCOPE_ENV, Store, TaskError
 from .db import RunnerDB, ago
 
 DEFAULTS = {"agent": "claude", "model": "opus", "threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
-            "command_hours": 4, "log_days": 30, "unfinished_limit": 3}
+            "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30}
 MESSAGES = {
     "restarted": "Your previous run stopped unfinished (the runner restarted). Look at what was done and continue "
                  "the task.",
@@ -83,6 +83,7 @@ class Runner:
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.active: dict[int, Active] = {}
         self.pending: list[tuple[int, str]] = []  # (task, message): sessions to continue
+        self.waiting: dict[int, tuple[str, float]] = {}  # task -> (why its prepare asked to wait, when)
         self.last_prune = 0.0
 
     def say(self, text: str) -> None:
@@ -116,23 +117,32 @@ class Runner:
 
     # --- starting ---
 
-    def launch(self, tid: int, message: str = "", resume: bool = False) -> None:
+    def launch(self, tid: int, message: str = "", resume: bool = False) -> bool:
+        """Prepares and starts the task's agent; False when `prepare` asked to wait (nothing changed)."""
         task = self.store.get(tid)
         deps = [self.store.get(d) for d in task["deps"]]
         last = self.db.last_run(tid)
         code, out = self.type_script(task, "prepare", {"task": task, "deps": deps, "message": message,
-                                                       "attempt": self.db.count(tid, "ended") + 1})
+                                                       "resume": resume, "attempt": self.db.count(tid, "ended") + 1})
         if code != 0:
             self.block(tid, f"prepare failed: {out[-500:]}")
-            return
+            return True
         chosen = json.loads(out) if out else {}
+        if chosen.get("wait"):
+            if self.waiting.get(tid, ("",))[0] != chosen["wait"]:
+                self.event("waiting", tid, why=chosen["wait"])
+            self.waiting[tid] = (chosen["wait"], time.time())
+            return False
+        self.waiting.pop(tid, None)
         chain = agent_chain(task, chosen, self.cfg)
         if resume and last and last["session"] and last["backend"] in agents.SESSION_BACKENDS:
             chain[0] = {"backend": last["backend"], "model": last["model"], "effort": chain[0]["effort"]}
-            self.start(task, chain, chosen, message, resume_session=last["session"], cwd=last["cwd"])
+            self.start(task, chain, chosen, message, resume_session=last["session"],
+                       cwd=chosen.get("cwd") or last["cwd"])
         else:
             prefix = (message + "\n\n---\n\n") if message else ""
             self.start(task, chain, chosen, "", prompt=prefix + (chosen.get("input") or default_input(task)))
+        return True
 
     def start(self, task: dict, chain: list[dict], chosen: dict, message: str, prompt: str = "",
               resume_session: str | None = None, cwd: str | None = None) -> None:
@@ -146,7 +156,7 @@ class Runner:
         prompt_file.write_text(prompt or message, encoding="utf-8")
         job = {"backend": a["backend"], "model": a["model"], "effort": a["effort"], "prompt_file": str(prompt_file),
                "message": message if resume_session else "", "cwd": cwd, "log": str(log), "session": session,
-               "resume": resume_session, "env": {SCOPE_ENV: str(tid), "ECHO_ROOT": str(self.root)}}
+               "resume": resume_session, "env": {**chosen.get("env", {}), SCOPE_ENV: str(tid), "ECHO_ROOT": str(self.root)}}
         out = open(log, "w", encoding="utf-8", errors="replace")
         proc = agents.start(job, out)
         chat = agents.chat_file(job)
@@ -173,30 +183,53 @@ class Runner:
         full = prompt or ((message + "\n\n---\n\n") if message else "") + (chosen.get("input") or default_input(task))
         self.start(task, rest, chosen, "", prompt=full)
 
+    def resting(self, tid: int) -> bool:
+        """The task's prepare asked to wait a moment ago: do not ask again yet."""
+        w = self.waiting.get(tid)
+        return w is not None and time.time() - w[1] < self.cfg["wait_seconds"]
+
     def take(self) -> None:
         free = self.cfg["threads"] - len(self.active)
-        busy = {a.task for a in self.active.values()}
+        busy = {a.task for a in self.active.values()} | {t for t in self.waiting if self.resting(t)}
+        later = []
         while free > 0 and self.pending:
             tid, msg = self.pending.pop(0)
-            if tid not in busy:
-                self.launch(tid, msg, resume=True)
+            if tid in busy:
+                if self.resting(tid):
+                    later.append((tid, msg))
+                continue
+            if self.launch(tid, msg, resume=True):
                 busy.add(tid)
                 free -= 1
-        if free <= 0:
-            return
+            else:
+                later.append((tid, msg))
+        self.pending += later
         for t in self.store.find(statuses=["repeat"]):
-            if free > 0 and t["id"] not in busy:
-                last = self.db.last_run(t["id"])
-                notes = new_notes(self.store, t, last["started"] if last else None)
-                move(self.store, self.root, t["id"], "work", "runner: repeat")
-                self.launch(t["id"], MESSAGES["repeat"].format(notes=notes or "(see the task)"), resume=True)
+            if free <= 0:
+                return
+            if t["id"] in busy:
+                continue
+            last = self.db.last_run(t["id"])
+            notes = new_notes(self.store, t, last["started"] if last else None)
+            move(self.store, self.root, t["id"], "work", "runner: repeat")
+            if self.launch(t["id"], MESSAGES["repeat"].format(notes=notes or "(see the task)"), resume=True):
                 busy.add(t["id"])
                 free -= 1
+            else:
+                move(self.store, self.root, t["id"], "repeat", "runner: waiting")
         for t in self.store.find(statuses=[POOL], ready=True):
-            if free > 0 and self.store.claim(t["id"]):
-                self.event("took", t["id"], title=t["title"])
-                self.launch(t["id"])
-                free -= 1
+            if free <= 0:
+                return
+            running = {a.task for a in self.active.values()}
+            if any(d in running for d in t["deps"]):
+                continue  # a dependency moved itself to done, but its session and `finish` have not ended yet
+            if t["id"] not in busy and self.store.claim(t["id"]):
+                if t["id"] not in self.waiting:
+                    self.event("took", t["id"], title=t["title"])
+                if self.launch(t["id"]):
+                    free -= 1
+                else:
+                    move(self.store, self.root, t["id"], POOL, "runner: waiting")
 
     # --- watching ---
 

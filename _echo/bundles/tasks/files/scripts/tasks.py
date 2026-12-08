@@ -219,6 +219,8 @@ def change(args, store: Store) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")  # task texts are any language; a Windows console is not
     args = build_parser().parse_args(argv)
     try:
         root = checkout()

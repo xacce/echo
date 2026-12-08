@@ -13,17 +13,17 @@ SOURCE = Path(__file__).resolve().parent.parent
 
 # A stand-in model (backend `script`): answers the compress and keys prompts from what it is given.
 FAKE_MODEL = """import os, sys
+sys.stdin.reconfigure(encoding="utf-8")
 prompt = sys.stdin.read()
-mode = open(os.environ["MODEL_MODE"]).read().strip() if os.path.exists(os.environ["MODEL_MODE"]) else "ok"
+silent = os.path.exists(os.environ["MODEL_SILENT"])
 text = prompt.split("\\n\\n---\\n\\n", 1)[1]
-if mode == "silent":
+if silent:
     print("sorry")
 elif "<<<KEYS" in prompt:
     print("<<<KEYS\\nmoney\\ncents\\nKEYS>>>")
-elif mode == "longer":
-    print("<<<TEXT\\n" + text + " and more\\nTEXT>>>")
 else:
-    print("<<<TEXT\\n" + text.split(".")[0].lower() + "\\nTEXT>>>")
+    out = text.split(".")[0].lower() if text.isascii() else "amounts = int cents; !float"  # it translates
+    print("<<<TEXT\\n" + out + "\\nTEXT>>>")
 """
 
 
@@ -38,61 +38,88 @@ class CompressTests(unittest.TestCase):
         install(SOURCE, self.repo, ["compress"])
         model = self.tmp / "model.py"
         model.write_text(FAKE_MODEL, encoding="utf-8")
-        self.mode = self.tmp / "mode"
+        self.silent = self.tmp / "silent"
         (self.repo / "_echo/config.json").write_text(json.dumps({
             "runner": {"poll_seconds": 0.2}, "compress": {"agent": "script", "model": str(model)}}), encoding="utf-8")
         self.echo("area", "add", "billing", "Billing.")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--no-verify", "-m", "start")  # a hint keeps HEAD
 
-    def echo(self, *args) -> str:
-        env = {**os.environ, "MODEL_MODE": str(self.mode)}
+    def echo(self, *args, ok=True) -> str:
+        env = {**os.environ, "MODEL_SILENT": str(self.silent)}
         for k in ("ECHO_ROOT", "ECHO_TASK_SCOPE"):
             env.pop(k, None)
         r = subprocess.run([sys.executable, "_echo/echo.py", *args], cwd=self.repo, capture_output=True, text=True,
                            encoding="utf-8", env=env, timeout=120)
-        self.assertEqual(r.returncode, 0, f"{args}: {r.stdout}{r.stderr}")
-        return r.stdout
+        self.assertEqual(r.returncode == 0, ok, f"{args}: {r.stdout}{r.stderr}")
+        return r.stdout.strip()
 
     def tasks(self) -> list[dict]:
         return json.loads(self.echo("run", "tasks", "list", "--json"))
 
-    def text(self) -> str:
-        return (self.repo / "_echo/knowledge/billing.md").read_text(encoding="utf-8")
+    def task(self, tid) -> dict:
+        return json.loads(self.echo("run", "tasks", "show", str(tid), "--json"))
 
-    def keys(self) -> dict:
-        p = self.repo / "_echo/search/keys.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-
-    def test_set_text_is_compressed_then_gets_keys(self):
-        self.echo("set", "billing", "Amounts are INT CENTS. Never floats, please.", "--tag", "code")
-        self.assertEqual([(t["type"], t["status"]) for t in self.tasks()], [("compress", "open"), ("keys", "open")])
+    def run_once(self) -> None:
         self.echo("run", "runner", "start", "--once")
-        self.assertEqual([t["status"] for t in self.tasks()], ["done", "done"])
-        self.assertIn("amounts are int cents\n", self.text())
-        self.assertNotIn("floats", self.text())
-        self.assertEqual(self.keys()["billing\tcode"]["keys"], ["money", "cents"])
-        self.assertIn("money", self.echo("search", "money", "--no-count"))
-        self.assertEqual(len(self.tasks()), 2)  # its own `set` makes no new tasks
 
-    def test_a_second_set_before_the_run_makes_no_second_task(self):
-        self.echo("set", "billing", "First. Text.")
-        self.echo("set", "billing", "Second. Text.")
-        self.assertEqual(len(self.tasks()), 2)
-        self.echo("run", "runner", "start", "--once")
-        self.assertIn("second\n", self.text())
+    def knowledge(self) -> str:
+        p = self.repo / "_echo/knowledge/billing.md"
+        return p.read_text(encoding="utf-8") if p.exists() else ""
 
-    def test_no_shorter_text_is_left_as_it_is(self):
-        self.mode.write_text("longer", encoding="utf-8")
-        self.echo("set", "billing", "Amounts are int cents.")
-        self.echo("run", "runner", "start", "--once")
-        self.assertIn("Amounts are int cents.", self.text())
-        self.assertIn("no shorter", self.tasks()[0]["sections"][0]["text"])
+    def test_accepted_hint_is_compressed_set_and_applied(self):
+        hid = self.echo("hint", "add", "--area", "billing", "Короче, суммы в INT CENTS. Не float, пожалуйста.")
+        self.echo("run", "compress", "hint", hid, "--area", "billing", "--tag", "code")
+        self.assertEqual(self.knowledge(), "")  # nothing is set until the runner did it
+        self.run_once()
+        self.assertIn("amounts = int cents; !float\n", self.knowledge())
+        self.assertIn("applied", self.echo("hint", "list", "--all"))
+        keys = json.loads((self.repo / "_echo/search/keys.json").read_text(encoding="utf-8"))
+        self.assertEqual(keys["billing\tcode"]["keys"], ["money", "cents"])  # the set made a keys task
+        self.assertEqual([(t["type"], t["status"]) for t in self.tasks()], [("compress", "done"), ("keys", "done")])
 
-    def test_no_answer_blocks(self):
-        self.mode.write_text("silent", encoding="utf-8")
-        self.echo("set", "billing", "Amounts are int cents.")
-        self.echo("run", "runner", "start", "--once")
-        self.assertEqual([t["status"] for t in self.tasks()], ["blocked", "open"])
-        self.assertIn("Amounts are int cents.", self.text())
+    def test_accepted_hint_joins_the_text_there(self):
+        self.echo("set", "billing", "Old rule here.")
+        self.run_once()  # its keys task
+        hid = self.echo("hint", "add", "--area", "billing", "New rule.")
+        tid = self.echo("run", "compress", "hint", hid, "--area", "billing")
+        self.assertEqual(next(s["text"] for s in self.task(tid)["sections"] if s["name"] == "description"),
+                         "Old rule here.\nNew rule.")
+
+    def test_add_any_text_with_then(self):
+        tid = self.echo("run", "compress", "add", "Some long text. Rest.", "--then",
+                        json.dumps(["set", "billing", "{text}"]))
+        self.run_once()
+        t = self.task(tid)
+        self.assertEqual(t["status"], "done")
+        self.assertEqual(next(s["text"] for s in t["sections"] if s["name"] == "result"), "some long text")
+        self.assertIn("some long text", self.knowledge())
+
+    def test_add_without_then_only_keeps_the_result(self):
+        tid = self.echo("run", "compress", "add", "Just this. Not that.")
+        self.run_once()
+        self.assertEqual(next(s["text"] for s in self.task(tid)["sections"] if s["name"] == "result"), "just this")
+        self.assertEqual(len(self.tasks()), 1)
+
+    def test_failed_then_blocks(self):
+        tid = self.echo("run", "compress", "add", "Text.", "--then", json.dumps(["set", "nowhere", "{text}"]))
+        self.run_once()
+        self.assertEqual(self.task(tid)["status"], "blocked")
+
+    def test_no_answer_blocks_and_hint_stays_open(self):
+        self.silent.write_text("", encoding="utf-8")
+        hid = self.echo("hint", "add", "--area", "billing", "Amounts are int cents.")
+        self.echo("run", "compress", "hint", hid, "--area", "billing")
+        self.run_once()
+        self.assertEqual(self.tasks()[0]["status"], "blocked")
+        self.assertIn(hid, self.echo("hint", "list"))
+        self.assertEqual(self.knowledge(), "")
+
+    def test_hint_refused_for_unknown_area_or_missing_hint(self):
+        hid = self.echo("hint", "add", "--area", "billing", "x")
+        self.echo("run", "compress", "hint", hid, "--area", "nope", ok=False)
+        self.echo("run", "compress", "hint", "nohint", "--area", "billing", ok=False)
+        self.assertEqual(self.tasks(), [])
 
 
 if __name__ == "__main__":

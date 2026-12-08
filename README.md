@@ -325,10 +325,14 @@ refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details 
 
 ### Compress
 
-`compress` (includes `catalog` and `runner`): every `set` of a knowledge text makes two runner tasks. `compress`:
-a cheap model rewrites the text as telegraphic fragments (`prompts/compress.md`) and it is put back with `set`,
-unless it changed meanwhile or got no shorter. `keys`, after it: the model writes the text's search keys into
-`_echo/search/keys.json`. Model: `compress` in `_echo/config.json`: `agent` (claude), `model` (haiku), `effort`.
+`compress` (includes `catalog` and `runner`): a cheap model rewrites a text as telegraphic fragments
+(`prompts/compress.md`) in a runner task; the caller says what to do with the result.
+`python _echo/echo.py run compress add TEXT [--then '["set", "billing", "{text}"]' ...]` runs the echo commands
+with `{text}` = the compressed text (it is also the task's `result`). First user, hint review:
+`run compress hint ID --area A [--tag T] [--text TEXT]` compresses the area's text plus the hint (or TEXT, any
+language), `set`s it and resolves the hint; the skill `echo-hints` uses it. Every `set` also makes a `keys` task
+that writes the text's search keys. Model: `compress` in `_echo/config.json`: `agent` (claude), `model` (haiku),
+`effort`.
 
 ## Layout of `_echo/`
 

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from .errors import EchoError, has_cyrillic
@@ -115,6 +116,23 @@ class Project:
     @property
     def migrate_ignore_path(self) -> Path:
         return self.echo_dir / "migrate-ignore.txt"
+
+    @property
+    def config_path(self) -> Path:
+        return self.echo_dir / "config.json"
+
+    def config(self) -> dict:
+        """`_echo/config.json`: `mode` (`private` = only one developer of the repo uses echo), `slots`."""
+        if not self.config_path.exists():
+            return {}
+        try:
+            return json.loads(self.config_path.read_text(encoding="utf-8-sig"))
+        except ValueError as e:
+            raise EchoError(f"_echo/config.json: {e}")
+
+    @property
+    def private(self) -> bool:
+        return self.config().get("mode") == "private"
 
     def areas(self) -> Dictionary:
         return Dictionary(self.areas_path)

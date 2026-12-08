@@ -7,8 +7,9 @@
   release [--slot N] [--force] free a slot without a PR; the branch stays
   after-pr                     bound to `echo:post-pr`: a PR opened from a slot frees it
 
-Slots live next to the repo: <repo>/../<repo-name>.slots/<n>. Their count is a line `echo-slots: N` in the
-root CLAUDE.md or AGENTS.md (default 3). Who holds a slot is kept in <git-common-dir>/echo-slots/<n>.json.
+Slots live next to the repo: <repo>/../<repo-name>.slots/<n>. Their count is `slots` in _echo/config.json, else a
+line `echo-slots: N` in the root CLAUDE.md or AGENTS.md (default 3). Who holds a slot is kept in
+<git-common-dir>/echo-slots/<n>.json.
 `pr start` (the `pr` bundle) calls `reserve`; `pr open` from a slot frees it through `after-pr`.
 
 Slot scripts: the project's own steps, bound with `python _echo/echo.py trigger add <trigger> scripts/<x>.py`.
@@ -63,6 +64,10 @@ class Repo:
         self.root = self.main.parent / f"{self.main.name}.slots"
 
     def count(self) -> int:
+        from echo_lib.project import Project
+        configured = Project(self.main).config().get("slots")
+        if configured is not None:
+            return int(configured)
         found = set()
         for name in ("CLAUDE.md", "AGENTS.md"):
             p = self.main / name
@@ -118,9 +123,16 @@ class Repo:
             self.ready(n).unlink(missing_ok=True)
             self.root.mkdir(parents=True, exist_ok=True)
             git("worktree", "add", "-q", "--detach", str(p), base, cwd=self.main)
+        self.write_local(n)
         if not self.ready(n).exists():
             self.prepare(n)
         return p
+
+    def write_local(self, n: int) -> None:
+        """Private mode: the slot's CLAUDE.local.md and agent skills (post-checkout also writes them)."""
+        from echo_lib import local
+        from echo_lib.project import Project
+        local.ensure(Project(self.path(n)))
 
     def prepare(self, n: int) -> None:
         self.ready(n).unlink(missing_ok=True)

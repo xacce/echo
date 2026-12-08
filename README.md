@@ -33,6 +33,24 @@ Git hooks are local to each clone: after cloning run `python _echo/echo.py trigg
 Then run `python _echo/echo.py migrate`: it lists what the project must change (nested `CLAUDE.md` /
 `AGENTS.md` move into echo knowledge, missing descriptions, ...). Hand the list to your agent.
 
+### Private mode
+
+You alone use echo in a shared repo; the team works as before:
+
+```
+python echo/echo.py install <path-to-your-repo> --private [--slots N] [--bundle NAME ...]
+```
+
+- `_echo/` is committed as usual (with `_echo/config.json`: `mode: private`, `slots`); `_echo/.gitattributes`
+  marks its files generated, so GitHub folds them in PR diffs.
+- The link to `_echo/index.md` goes to `CLAUDE.local.md`, the skills to `.claude/skills/echo*`; both are in
+  `.gitignore`. `CLAUDE.md` / `AGENTS.md` stay untouched, so the team's agents never see echo; Codex reads only
+  `AGENTS.md` and does not see it either.
+- `migrate` and the core check leave nested `CLAUDE.md` / `AGENTS.md` alone: they are the team's.
+- Each worktree gets its local files from `python _echo/echo.py local`, bound to `git:post-checkout`; slots write
+  them on creation. On a new clone: `python _echo/echo.py local` and `trigger install`.
+- `core.hooksPath` inside the repo: no hooks are installed (they would reach the team).
+
 ## Update echo
 
 ```
@@ -151,8 +169,8 @@ A project binds its own PR rules to `echo:pre-pr`; their output tells the agent 
 
 ### Slots
 
-N prepared git worktrees next to the repo (`<repo>/../<repo-name>.slots/<n>`), N from a line
-`echo-slots: N` in the root `CLAUDE.md` / `AGENTS.md` (default 3). `pr start` reserves a slot, `pr open` from a
+N prepared git worktrees next to the repo (`<repo>/../<repo-name>.slots/<n>`), N from `slots` in
+`_echo/config.json`, else a line `echo-slots: N` in the root `CLAUDE.md` / `AGENTS.md` (default 3). `pr start` reserves a slot, `pr open` from a
 slot frees it (`echo:post-pr`). Through `python _echo/echo.py run slots`:
 
 | Command | What |
@@ -248,7 +266,8 @@ English only: cyrillic is rejected in knowledge and dictionaries. Hints may be i
 | `trigger add\|remove TRIGGER SCRIPT [ARG ..]`, `trigger list\|install`, `trigger run TRIGGER [-- ARG ..]` | triggers |
 | `bundle list\|validate`, `bundle install\|remove NAME`, `bundle upgrade [NAME ..]` (`--keep`/`--take`) | bundles |
 | `run NAME [ARG ..]` | run `_echo/scripts/NAME.py` |
-| `install REPO [--bundle NAME ..]` | install into a repo |
+| `install REPO [--private] [--slots N] [--bundle NAME ..]` | install into a repo |
+| `local` | private mode: write this worktree's `CLAUDE.local.md` and `.claude/skills/echo*` |
 
 Nothing is deleted for real: removed knowledge and every decision stay in `history.jsonl`.
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from echo_lib import base, bundles, changes, history, index, migrate, records, skills, triggers, versions  # noqa: E402
+from echo_lib import base, bundles, changes, history, index, local, migrate, records, skills, triggers, versions  # noqa: E402
 from echo_lib import gitinfo  # noqa: E402
 from echo_lib.errors import EchoError  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
@@ -57,6 +57,11 @@ def _parser() -> argparse.ArgumentParser:
     s = sub.add_parser("request"); s.add_argument("kind", choices=["area", "tag"]); s.add_argument("name"); s.add_argument("reason"); s.add_argument("--sha")
     s = sub.add_parser("stats"); s.add_argument("--low", type=int, help="only sections with at most this many hits")
     s = sub.add_parser("install"); s.add_argument("repo", type=Path); s.add_argument("--bundle", action="append", default=[])
+    s.add_argument("--private", action="store_true", help="only you use echo in this repo: the team's files and "
+                   "agents never see it")
+    s.add_argument("--slots", type=int, help="slot count, kept in _echo/config.json")
+    s = sub.add_parser("local", help="private mode: write this worktree's CLAUDE.local.md link and agent skills")
+    s.add_argument("args", nargs=argparse.REMAINDER, help="ignored (git hook args)")
 
     t = sub.add_parser("trigger").add_subparsers(dest="trigger_cmd", required=True)
     for name in ("add", "remove"):
@@ -214,7 +219,7 @@ def _run_script(proj, args) -> int:
 def run(args) -> int:
     if args.cmd == "install":
         from echo_lib.install import install
-        for line in install(Path(__file__).resolve().parent, args.repo, args.bundle):
+        for line in install(Path(__file__).resolve().parent, args.repo, args.bundle, args.private, args.slots):
             print(line)
         return 0
     proj = Project(args.root or _git_root())
@@ -235,6 +240,10 @@ def run(args) -> int:
         return _bundle(proj, args)
     if args.cmd == "run":
         return _run_script(proj, args)
+    if args.cmd == "local":
+        for f in local.ensure(proj):
+            print(f"wrote {f}")
+        return 0
     if args.cmd == "build":
         base.build(proj)
     elif args.cmd == "index":

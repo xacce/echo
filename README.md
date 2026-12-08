@@ -156,6 +156,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
 | `tasks` | (+core) tag `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
 | `runner` | (+tasks, agents) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
+| `matt-flow` | (+tasks, slots, mattpocock-skills) tag `plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, a PR into the chain's branch and a human check; the chain ends with a PR into main |
 | `mattpocock-skills` | [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
 Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `includes`, `tags`, `areas`,
@@ -168,8 +169,8 @@ Through `python _echo/echo.py run pr`:
 
 | Command | What |
 |---|---|
-| `start TASK [--branch B]` | start `task/TASK` from the current main (with `slots`: reserve a slot) |
-| `open --title T [--body B] [--draft]` | on a task branch: run `echo:pre-pr` checks, push, `gh pr create` with a hidden mark, run `echo:post-pr`; on an open PR only push |
+| `start TASK [--branch B] [--base BASE]` | start `task/TASK` from the current main or BASE (with `slots`: reserve a slot); a branch already on origin is continued |
+| `open --title T [--body B] [--draft] [--base BASE]` | on a task branch: run `echo:pre-pr` checks, push, `gh pr create` into BASE (default: the base given to `start`, else main) with a hidden mark, run `echo:post-pr`; on an open PR only push |
 | `verify NUMBER` | for whoever merges: the PR was opened by `open` (its mark matches its branch) |
 
 A branch is pushed only by `open` (`pr_push_guard.py`, pre-push); the main branch, tags and deletions pass.
@@ -186,7 +187,7 @@ slot frees it (`echo:post-pr`). Through `python _echo/echo.py run slots`:
 |---|---|
 | `init` | create the missing slots |
 | `status` | slots and who holds them |
-| `reserve TASK [--branch B]` | take a free slot, start `task/TASK` from the current main; fails when all are taken |
+| `reserve TASK [--branch B] [--base BASE]` | take a free slot, start `task/TASK` from the current main or BASE (a branch on origin is continued); fails when all are taken; `pr open` with ECHO_PR_KEEP_SLOT=1 keeps the slot |
 | `release [--slot N] [--force]` | free a slot without a PR; the branch stays |
 | `count [N]` | print the slot count, or set it in `_echo/config.json` |
 
@@ -245,6 +246,16 @@ With `ECHO_TASK_SCOPE=ID` a caller sees and changes only task ID and the tasks i
 dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
 (a failure refuses the move), `echo:task-moved`; scripts get `ECHO_TASK_ID` and, for moves, `ECHO_TASK_FROM`,
 `ECHO_TASK_TO`.
+
+### Matt's workflow
+
+`matt-flow` adds tag `plan`: grilling, domain-modeling, to-spec and `plan-tasks` lead from an idea to a spec and
+then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). Released and run by the
+runner: each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then
+commit, tests and a PR into the chain's branch (5 refused PRs: blocked); a `human-check` task reads the work and
+may send it back with notes up to 3 rounds, then merges the PR; the last task brings `chain/<name>` to main with
+a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in `_echo/config.json`:
+`findings_agent`, `findings_model`).
 
 ### Runner
 

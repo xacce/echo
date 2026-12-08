@@ -154,6 +154,10 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=self.repo, capture_output=True,
                                         text=True).stdout, "")
 
+    def test_any_language_on_any_console(self):
+        self.out("add", "Задача ë 🤖", env={"PYTHONIOENCODING": ""})
+        self.assertIn("Задача ë 🤖", self.out("show", "1", env={"PYTHONIOENCODING": ""}))
+
     def test_export_import(self):
         self.out("add", "A", "--label", "x")
         self.out("add", "B", "--dep", "1")

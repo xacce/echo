@@ -14,7 +14,8 @@ sessions.
   "agent:model" or {"agent", "model", "effort"}); `prepare` may override them. A failing agent: the next fallback.
 - Type scripts: `{"types": {"TYPE": "scripts/x.py"}}` in `_echo/scripts/tasks.d/*.json`. Called as
   `python x.py prepare|finish` with JSON on stdin: prepare gets {task, deps, message, attempt} and prints JSON
-  {input?, agent?, model?, effort?, cwd?} (input default: the task itself); a failure blocks the task. finish gets
+  {input?, agent?, model?, effort?, cwd?, env?, wait?} (input default: the task itself; wait: ask again
+  later); a failure blocks the task. finish gets
   {task, run} and may change any task through `run tasks`.
 - `repeat`: the same session continues with the task's new notes; the session ended with the task still in
   `work`: it continues with a reminder, 3 times in a row -> `blocked`.
@@ -80,6 +81,8 @@ def show_status(s: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")  # task texts are any language; a Windows console is not
     argv = sys.argv[1:] if argv is None else argv
     p = argparse.ArgumentParser(prog="runner", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)

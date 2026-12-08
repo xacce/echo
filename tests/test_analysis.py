@@ -190,20 +190,18 @@ class AgentsTest(unittest.TestCase):
         self.assertIn("command not found", (d / "l.log").read_text(encoding="utf-8"))
 
 
-class TimeoutLimitTest(unittest.TestCase):
-    def test_above_limit_runs_nothing(self):
-        with self.assertRaisesRegex(ValueError, "above the limit of 600s"):
-            agents.batch([{"id": "j", "backend": "claude", "model": "m", "prompt_file": "p.md", "timeout": 601}], 1)
-        self.assertEqual(600, agents.timeout_of({}))
-        self.assertEqual(600, agents.timeout_of({"timeout": None}))
+class TimeoutTest(unittest.TestCase):
+    def test_no_timeout_by_default(self):
+        self.assertIsNone(agents.timeout_of({}))
+        self.assertIsNone(agents.timeout_of({"timeout": None}))
+        self.assertEqual(7200, agents.timeout_of({"timeout": 7200}))
 
-    def test_config_above_limit_fails(self):
+    def test_config_takes_any_timeout(self):
         root = make_git_dir(self, commit=False)
         (root / "_echo").mkdir()
         (root / "_echo" / "analysis.json").write_text(json.dumps(
-            {"timeout": 3600, "analyses": [{"profile": "defensive-checks", "paths": ["src"]}]}), encoding="utf-8")
-        with self.assertRaisesRegex(analysis.AnalysisError, "above the limit"):
-            analysis.load_config(root)
+            {"timeout": 36000, "analyses": [{"profile": "defensive-checks", "paths": ["src"]}]}), encoding="utf-8")
+        self.assertEqual(36000, analysis.load_config(root)["timeout"])
 
 
 class GateTest(unittest.TestCase):

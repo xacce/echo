@@ -6,7 +6,7 @@
 
 A job is a dict with the call's fields: backend, model, effort, prompt_file, message, cwd, timeout, log.
 `batch` prints a JSON list of {"id", "code", "seconds", "log"}; code 124 = timeout, 127 = CLI not found.
-Timeout: at most MAX_TIMEOUT (600 s), which is also the default; a bigger one is an error, nothing runs.
+Timeout: none by default, the agent runs to the end; a job's `timeout` (seconds) stops it earlier.
 With --check-clean DIR it fails (exit 1) when the agents changed the git working tree of DIR.
 The agent's own output files are the caller's business; this script only runs the CLI and keeps its log.
 
@@ -31,7 +31,6 @@ from pathlib import Path
 
 BACKENDS = ("claude", "codex", "opencode")
 TIMEOUT_CODE, MISSING_CODE = 124, 127
-MAX_TIMEOUT = 600
 IGNORED_CHANGES = ("_echo/hits.jsonl",)  # echo's own usage stats, written by any agent that loads knowledge
 
 
@@ -62,12 +61,9 @@ def command(job: dict) -> tuple[list[str], str | None]:
     raise ValueError(f"unknown backend {backend!r}, expected one of {', '.join(BACKENDS)}")
 
 
-def timeout_of(job: dict) -> float:
-    """The job's timeout in seconds: MAX_TIMEOUT when unset, ValueError when above it."""
-    t = job.get("timeout") or MAX_TIMEOUT
-    if t > MAX_TIMEOUT:
-        raise ValueError(f"timeout {t}s of job {job.get('id', '')!r} is above the limit of {MAX_TIMEOUT}s")
-    return t
+def timeout_of(job: dict) -> float | None:
+    """The job's timeout in seconds; None (no limit) when unset."""
+    return job.get("timeout") or None
 
 
 def _kill_tree(p: subprocess.Popen) -> None:

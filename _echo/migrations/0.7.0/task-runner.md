@@ -1,0 +1,4 @@
+bump: minor
+New bundle `runner`: `python _echo/echo.py run runner start|stop|status|log` runs the task graph with agents: one runner per project, many tasks at once, no timeouts, the same session continued after a restart, `dropped` stops a running agent, a stuck agent is continued once then blocked, events in the tasks database, `status --json` for outside software. `tasks` 2: new tasks are `draft`; `run tasks release ID` puts a task and the drafts it depends on into the runner's pool (`open`); task types get scripts in `tasks.d/*.json` (`types`). `agents` 5: session ids, resume and the chat file for claude; backend `script`.
+1. If `tasks` or `agents` is installed: `python _echo/echo.py bundle upgrade`. Tasks made before stay as they are.
+2. Optional: `python _echo/echo.py bundle install runner`.

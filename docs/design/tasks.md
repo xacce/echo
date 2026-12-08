@@ -10,7 +10,7 @@ Three kinds of bundles, each knows only what is below it:
 
 | Bundle | Knows | Does not know |
 |---|---|---|
-| `tasks` | tasks, dependencies, fields, sections, statuses, findings, hooks, the `tasks` area | who runs tasks and how |
+| `tasks` | tasks, dependencies, fields, sections, statuses, findings, hooks, the `tasks` tag and skill | who runs tasks and how |
 | runner | tasks: dependencies, statuses, fields (agent, fallback, session); task types and their scripts | workflows, slots, git, PRs, skills |
 | a workflow (first: Matt's skills + human check) | its task types and their scripts, its statuses, prompts, branches and PRs; its dialog builds the graph | the runner |
 
@@ -37,8 +37,11 @@ runner to run it; the runner walks the graph, calling each task's type script ar
   Scripts get the task id and the old and new status.
 - **Commands**: `python _echo/echo.py run tasks add | show | list | edit | move | dep | label | finding | log |
   export | import`, all with `--json`; `list` filters by labels, status, dependencies, text.
-- **Area** `tasks` in the catalog: how to work with the task system, its commands and hooks. "Create a task" ->
-  the agent takes this area and uses the API.
+- **Tag** `tasks` in the catalog with the `tasks` skill bound to it: how to work with the task system.
+  "Create a task" -> the agent takes this tag and uses the API. (Bundles deliver only area-`*` knowledge, so a
+  tag, not an area.)
+- **Statuses file**: `_echo/scripts/tasks.d/<bundle>.json`, `{"statuses": [...], "moves": [[from, to]]}`, `*` as
+  from = any; all files are merged.
 - **Storage**: one SQLite database for the repo, `_echo/tasks/tasks.db` in the main checkout, not committed.
   Commands run from a slot find it themselves. Export to JSONL for backup and moving.
 - Everything is logged so a task's path can be replayed.
@@ -74,7 +77,8 @@ Tasks form a graph built in advance (a dynamic graph, built by scripts, comes la
   unfinished: look at what was done and continue.
 - No timeout by default (the `agents` bundle's 600 s cap is removed, #15).
 - Gives the agent only its input; knowledge and skills from the catalog the agent asks for itself.
-- Runs the agent with `ECHO_TASK=<id>`: then `tasks` commands see only that task and the tasks it depends on.
+- Runs the agent with `ECHO_TASK_SCOPE=<id>` (`ECHO_TASK` is taken by slots): then `tasks` commands see only that
+  task, the tasks it made and what they depend on, and change only that task and the tasks it made.
 
 ## First workflow: Matt's skills + human check
 

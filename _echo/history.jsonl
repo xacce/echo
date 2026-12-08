@@ -44,3 +44,6 @@
 {"time": "2026-12-08T13:30:39+00:00", "event": "migrated", "sha": "e4cc0763e289dd7fba8900d19ce95cd6d42f120a", "old": "0.5.0", "new": "0.6.0"}
 {"time": "2026-12-08T13:57:31+00:00", "event": "resolved", "sha": "176c36cf967a2a373e858b86870827c5ab1725ac", "id": "20261208-132854-add0", "decision": "rejected", "comment": "fixed in the test: setUp resolves the temp dir"}
 {"time": "2026-12-08T13:58:14+00:00", "event": "migrated", "sha": "b08dc39213244c82f07309fcc036b0d7d97777db", "old": "0.6.0", "new": "0.6.1"}
+{"time": "2026-12-08T19:16:43+00:00", "event": "tag_added", "sha": "2600ea09e2d010a7485bf5af574e1016583b1ea6", "name": "tasks", "description": "Task makes, reads or moves tasks in echo.", "ref": "bundle:tasks"}
+{"time": "2026-12-08T19:16:43+00:00", "event": "skill_bind", "sha": "2600ea09e2d010a7485bf5af574e1016583b1ea6", "binding": "tasks * tasks"}
+{"time": "2026-12-08T19:16:43+00:00", "event": "bundle_installed", "sha": "2600ea09e2d010a7485bf5af574e1016583b1ea6", "name": "tasks", "version": "1"}

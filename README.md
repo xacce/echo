@@ -154,6 +154,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `agents` | `run agents call|batch`: claude, codex or opencode agents by model and effort, alone or in parallel |
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
+| `tasks` | (+core) tag `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
 | `mattpocock-skills` | [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
 Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `includes`, `tags`, `areas`,
@@ -220,6 +221,27 @@ Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints
 `run IDS REPORT` runs them; contract in `run tests --help`). A project can write its own. `tests-dotnet` reads
 the C# sources and runs `dotnet build` + `dotnet test`; the target `.sln`/`.csproj` goes in
 `_echo/tests-dotnet.txt` (default: the one in the repo root).
+
+### Tasks
+
+echo's own task system; tag `tasks` and its skill tell agents how to use it. Through `python _echo/echo.py run tasks`
+(any read with `--json`):
+
+| Command | What |
+|---|---|
+| `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT]` | make a task, print its id |
+| `show ID` / `list [--status S] [--label L] [--type T] [--text X] [--ready]` | read; `--ready`: open, dependencies done |
+| `move ID STATUS [--reason R]` | change the status; only allowed moves (`statuses` lists them) |
+| `dep ID ON`, `label`, `area`, `field ID KEY VALUE`, `section ID NAME TEXT [--opens-at S]`, `edit` | change a task |
+| `finding ID TEXT`, `log ID`, `export [FILE]`, `import FILE` | findings, history, JSONL |
+
+An epic is a task that depends on its tasks. Statuses `open`, `work`, `repeat`, `blocked`, `done`, `dropped`;
+other bundles add theirs in `_echo/scripts/tasks.d/<name>.json`. A section with `--opens-at` shows once the task
+reached that status. The database is `_echo/tasks/tasks.db` in the main checkout, not committed; slots use it too.
+With `ECHO_TASK_SCOPE=ID` a caller sees and changes only task ID and the tasks it made (plus reads their
+dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
+(a failure refuses the move), `echo:task-moved`; scripts get `ECHO_TASK_ID` and, for moves, `ECHO_TASK_FROM`,
+`ECHO_TASK_TO`.
 
 ## Layout of `_echo/`
 

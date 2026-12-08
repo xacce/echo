@@ -1,0 +1,42 @@
+---
+name: tasks
+description: Make, read, link and move tasks in echo's task system (run tasks ...).
+---
+
+# Tasks
+
+Every command is `python _echo/echo.py run tasks <command>`; `--help` lists them all. Add `--json` to read
+output as JSON. The database is shared by the main checkout and every slot; never edit it by hand.
+
+## Make tasks
+
+    run tasks add "Title" --type task --label backend --area server --body "What and why; how we know it is done."
+
+It prints the new id. One task = one piece of work an agent can finish in one session and check by itself.
+Say in the body what is done when it is done.
+
+- **Order**: `--dep ID` (or `run tasks dep ID ON`): the task starts only after ID is done. Tasks without a path
+  between them run in parallel, so add only the dependencies that are real.
+- **Epic**: a task that depends on its tasks. Make the tasks first, then the epic with `--dep` on each.
+- **Type**: a plain word (`task` by default). Workflow bundles give some types their own steps; use the type
+  they tell you to.
+- **Fields**: `--field agent=codex --field fallback='["claude"]' --field model=opus` or `run tasks field ID KEY VALUE`.
+  The value is JSON if it parses, else a string. Free form: any key a workflow needs.
+- **Sections**: `run tasks section ID NAME TEXT` (`--append` adds to it). `--opens-at STATUS` keeps a section out
+  of view until the task reaches that status.
+
+## Read
+
+    run tasks list --ready            open tasks whose dependencies are done
+    run tasks list --status work --label backend
+    run tasks show ID                 everything about one task; `log ID` shows every change
+
+## Work on a task
+
+- Moves follow `run tasks statuses`: base ones are open, work, repeat, blocked, done, dropped; bundles add more.
+  `run tasks move ID done --reason "..."`. A refused move says why and where it can go.
+- Found something outside the task (a bug, a risk, an idea)? `run tasks finding ID "text"`. Do not fix it on
+  the side.
+- Write the result into the task: `run tasks section ID result "what was done, where, what is left"`.
+- When you were started on one task (ECHO_TASK_SCOPE is set) you see it, the tasks it depends on and the tasks
+  you made, and you change only your task and the ones you made.

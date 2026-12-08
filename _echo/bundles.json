@@ -108,5 +108,21 @@
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"
   },
   "version": "1"
+ },
+ "tasks": {
+  "includes": [
+   "core"
+  ],
+  "items": {
+   "file:knowledge/tasks.md": "7d0bccfa3c81361f",
+   "file:scripts/tasks.d/tasks.json": "fefb7c1ea4d4953e",
+   "file:scripts/tasks.py": "d26ce7c62f0fc87d",
+   "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
+   "file:scripts/tasks_lib/store.py": "644e44f5fcde014a",
+   "file:skills/tasks/SKILL.md": "35660df546dcc965",
+   "skill:tasks * tasks": "bound",
+   "tag:tasks": "Task makes, reads or moves tasks in echo."
+  },
+  "version": "1"
  }
 }

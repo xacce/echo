@@ -21,6 +21,7 @@
    "file:scripts/catalog_lib/skills.py": "d6aa1b70463e31a1",
    "file:scripts/catalog_lib/stats.py": "7c3a095000008b55",
    "file:scripts/catalog_lib/validate.py": "21e369f407f82c4b",
+   "file:scripts/prompts/compress.md": "a8993b7f6bb020ae",
    "link:Before any task, read `_echo/index.md` and follow it.": "present",
    "trigger:echo:bundles-changed scripts/catalog.py bundles-changed": "bound",
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",

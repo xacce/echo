@@ -1,9 +1,11 @@
-"""`_echo/index.md`: the one file agents read first. CLAUDE.md / AGENTS.md only link to it."""
+"""`_echo/index.md`: the one file agents read first. CLAUDE.md / AGENTS.md only link to it; in private mode
+the link lives in the ignored CLAUDE.local.md, so the team's agents never see echo."""
 from .knowledge import read_md
 from .project import DESC_LIMIT, write_text
 
 LINK = "Before any task, read `_echo/index.md` and follow it."
 AGENT_FILES = ("CLAUDE.md", "AGENTS.md")
+LOCAL_FILE = "CLAUDE.local.md"
 
 HEAD = """# echo: project knowledge
 
@@ -27,8 +29,12 @@ def render(project) -> str:
     return f"{HEAD}\n## Tags\n\n{_list(project.tags())}\n## Areas\n\n{_list(project.areas())}"
 
 
+def link_files(project) -> tuple[str, ...]:
+    return (LOCAL_FILE,) if project.private else AGENT_FILES
+
+
 def ensure_links(project) -> None:
-    for name in AGENT_FILES:
+    for name in link_files(project):
         p = project.root / name
         if not p.exists():
             write_text(p, LINK + "\n")
@@ -50,7 +56,7 @@ def problems(project) -> list[str]:
     errs = []
     if not project.index_path.exists() or read_md(project.index_path) != render(project):
         errs.append(f"_echo/index.md is out of date: {fix}")
-    for name in AGENT_FILES:
+    for name in link_files(project):
         p = project.root / name
         if not p.exists() or LINK not in read_md(p):
             errs.append(f"{name}: no link to _echo/index.md: {fix}")

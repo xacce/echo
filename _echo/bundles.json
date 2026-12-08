@@ -2,12 +2,12 @@
  "core": {
   "includes": [],
   "items": {
-   "file:checks/core_validation.py": "5d62ae6bafe6073c",
+   "file:checks/core_validation.py": "9bac8de23923a16f",
    "tag:code": "Task writes or changes code.",
    "tag:feature": "Task implements a concrete feature or ticket.",
    "trigger:git:pre-commit checks/core_validation.py": "bound"
   },
-  "version": "1"
+  "version": "2"
  },
  "mattpocock-skills": {
   "includes": [],

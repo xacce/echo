@@ -17,7 +17,10 @@ def _ignored(project) -> list[str]:
 
 def nested_agent_files(project) -> list[str]:
     """CLAUDE.md / AGENTS.md below the root. Tracked and untracked files, gitignored ones skipped;
-    git does not list files inside submodules or nested repositories, so those are skipped too."""
+    git does not list files inside submodules or nested repositories, so those are skipped too.
+    In private mode they are the team's files: none is reported."""
+    if project.private:
+        return []
     r = subprocess.run(["git", "-C", str(project.root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                        capture_output=True)
     if r.returncode != 0:

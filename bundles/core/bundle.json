@@ -1,6 +1,6 @@
 {
  "name": "core",
- "version": "1",
+ "version": "2",
  "description": "Base tags and the check that echo's index and links are intact.",
  "tags": {
   "code": "Task writes or changes code.",

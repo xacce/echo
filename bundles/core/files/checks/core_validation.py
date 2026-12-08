@@ -1,5 +1,6 @@
-"""Core check: _echo/index.md matches the base, CLAUDE.md / AGENTS.md link to it, every area and tag has a
-description, no nested CLAUDE.md / AGENTS.md is left. Checks the whole project; never writes."""
+"""Core check: _echo/index.md matches the base, CLAUDE.md / AGENTS.md (private mode: CLAUDE.local.md) link to it,
+every area and tag has a description, no nested CLAUDE.md / AGENTS.md is left (private mode: not checked, they are
+the team's). Checks the whole project; never writes."""
 import os
 import sys
 from pathlib import Path

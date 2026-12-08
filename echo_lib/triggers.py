@@ -150,9 +150,20 @@ def missing_hooks(project) -> list[str]:
     return [h for h in wanted_hooks(project) if not _is_stub(d / h)]
 
 
+def _in_worktree(project, d: Path) -> bool:
+    """core.hooksPath points into the working tree: the hooks there are the team's tracked files."""
+    r = subprocess.run(["git", "-C", str(project.root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                       capture_output=True, text=True)
+    common, d, root = Path(r.stdout.strip()).resolve(), d.resolve(), project.root.resolve()
+    return root in d.parents and common != d and common not in d.parents
+
+
 def install_hooks(project) -> list[str]:
     """Writes stubs for every hook in triggers.txt. An existing foreign hook is kept as `<hook>.local`."""
     d = hooks_dir(project)
+    if project.private and _in_worktree(project, d):
+        raise EchoError(f"core.hooksPath is {d}, inside the repo: stubs there would reach the team; private mode "
+                        "writes no hooks into it (point core.hooksPath outside the repo or unset it)")
     d.mkdir(parents=True, exist_ok=True)
     done = []
     for hook in wanted_hooks(project):

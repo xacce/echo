@@ -7,8 +7,8 @@
   "includes": [],
   "items": {
    "file:checks/catalog_check.py": "ab255451ebe438c5",
-   "file:claude-skills/echo-hints/SKILL.md": "a99fe6d55941f99a",
-   "file:claude-skills/echo/SKILL.md": "828d3dd08df18adf",
+   "file:claude-skills/echo-hints/SKILL.md": "31faf2fb90e202c3",
+   "file:claude-skills/echo/SKILL.md": "040539a3e32e36cd",
    "file:scripts/catalog.py": "e3c4c8b1448e44aa",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "70413d1d60164592",

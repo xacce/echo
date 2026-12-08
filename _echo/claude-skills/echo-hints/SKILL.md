@@ -21,12 +21,15 @@ their answer on that specific record.
      Current text: `python _echo/echo.py prompt --no-count --area <area> --tag <tag>` (`--no-count`: reviews
      must not count in usage stats). `set` replaces the whole text, so
      merge the old text with the new knowledge. Write it as a rule for the next agent, not as history.
-     English only, no cyrillic; the area's common description ≤ 100 chars, the text of one tag ≤ 500 chars.
+     English only, no cyrillic; common text plus one tag's text ≤ 200 non-blank lines, lines ≤ 500 chars;
+     over that, ask the user to split the area into children (`area add <area>.<child>`) or the text.
+     Areas are full dotted paths (`server.net`); a nested area's text does not repeat its parent's.
    - hint that only reports what was changed ("X now returns Y") → rewrite it into the rule it implies, or
      reject it if no rule follows. Never copy a change report into knowledge.
    - hint that is partly wrong → propose only what the code confirms; reject if nothing is left.
    - hint that the code contradicts, or `prompt` already says → reject.
    - area/tag request → `python _echo/echo.py area|tag add <name> "<description>" --ref <id>`, or reject.
+     A nested area (`parent.child`) needs its parent; tags do not nest.
      The description (≤ 50 chars, English) says when an agent should take this area/tag.
    - hint about a tag that holds whatever the area → `set '*' --tag <tag> "<text>"` (tag texts only).
 4. Wait for the user: agree, edit, or reject. Never apply without their answer.

@@ -84,10 +84,12 @@ All commands run from your repo root. Areas and tags are the core's; texts and `
 
 ```
 python _echo/echo.py area add server "Relay server code."     # areas are local to the project
+python _echo/echo.py area add server.net "Server networking."  # areas nest by dots; the parent comes first
 python _echo/echo.py tag add tests "Task writes or fixes tests."  # description <= 50 chars: when it is yours
 python _echo/echo.py bundle install catalog
-python _echo/echo.py set server "Relay server, authoritative state."            # common text, <= 100 chars
-python _echo/echo.py set server --tag tests "Use EditMode tests; no sleeps."     # tag text, <= 500 chars
+python _echo/echo.py set server "Relay server, authoritative state."            # common text of the area
+python _echo/echo.py set server --tag tests "Use EditMode tests; no sleeps."     # text of a tag in the area
+python _echo/echo.py set server --tag tests "No mocks." --file team.md          # another author's file
 python _echo/echo.py set '*' --tag tests "Name tests after the behavior."       # tag text for any area
 python _echo/echo.py prompt --area server --tag tests
 ```
@@ -95,9 +97,18 @@ python _echo/echo.py prompt --area server --tag tests
 Or tell your agent: "add area X and tag Y, describe them so-and-so" — that is your consent, the change is
 live immediately.
 
+Areas nest by dots to any depth (`server`, `server.net`, `server.net.relay`): a child needs its parent, removing
+an area removes its subtree, tags do not nest. `prompt --area server` prints the text of `server` itself and
+lists its children; the agent asks again with the full path of the child it needs. An area may have several
+knowledge files (authors, bundles): `prompt` serves them together, in file-name order.
+
+Limit: what `prompt` serves for one area and tag (the area's common text plus the tag's text, from all its
+files) is at most 200 non-blank lines, each at most 500 chars. Over it, `set` and bundle installs are refused
+before anything changes: it needs your decision (split the area into children, or the text).
+
 ## Index: what agents read first
 
-Catalog bundle. `_echo/index.md` lists every tag and area with its description and says how to call `prompt`.
+Catalog bundle. `_echo/index.md` lists every tag and top-level area with its description and says how to call `prompt`.
 `CLAUDE.md` and `AGENTS.md` only link to it, so they stay small. `area|tag add|remove|describe` rebuild it
 (the core fires `echo:dictionary-changed`, the catalog listens); `index` rebuilds it on demand. Do not edit it
 by hand: the catalog's check fails the commit when it differs from the base.
@@ -148,8 +159,11 @@ python _echo/echo.py bundle remove slots
 ```
 
 `--area FROM=TO` (repeatable, also on `install REPO --bundle NAME`, for the last bundle) puts an area the
-bundle creates under your name; the mapping is kept for upgrades. An area your project already has keeps its
-description; bundle knowledge for an area that already holds the project's text is a conflict.
+bundle creates under your name, its children with it (`tests=qa.tests` puts `tests.unit` at `qa.tests.unit`;
+the parent `qa` must exist); the mapping is kept for upgrades. An area your project already has keeps its
+description; bundle knowledge joins the project's text of the area, and an install or upgrade that would take
+an area and tag over the 200-line limit is refused before anything changes. Removing a bundle whose area has
+children the project added is a conflict.
 
 If the project changed something a bundle delivered, `upgrade`/`remove` change nothing and list the
 conflicts; rerun with `--keep` (keep the project's version) or `--take` (take the bundle's).
@@ -264,10 +278,10 @@ the C# sources and runs `dotnet build` + `dotnet test`; the target `.sln`/`.cspr
 Knowledge file format:
 
 ```
-server                      <- first line: the area, or * for any area
-Relay server.               <- text before any header: common description, <= 100 chars (not for *)
+server.net                  <- first line: the area (full dotted path), or * for any area
+Relay networking.           <- text before any header: the area's common text (not for *)
 ## tests                    <- header: a tag
-Use EditMode tests.         <- text of the tag in this area, <= 500 chars
+Use EditMode tests.         <- text of the tag in this area; common + tag <= 200 lines
 ```
 
 English only: cyrillic is rejected in knowledge and dictionaries. Hints may be in any language.
@@ -285,9 +299,9 @@ install it.
 | `migrate` | list what the project must change; exit 1 if anything |
 | `version` | installed echo version and the version the project migrated to |
 | `migrations [done]` | print the pending echo migrations (exit 1 if any); `done` marks them applied |
-| `new AREA [--tag T ..]` | create `knowledge/AREA.md` |
-| `set AREA [--tag T] TEXT [--ref ID]` | replace a common/tag text; AREA `*` = any area |
-| `unset AREA --tag T [--ref ID]` | remove a tag text |
+| `new AREA [--tag T ..] [--file NAME.md]` | create `knowledge/AREA.md` (or NAME.md) |
+| `set AREA [--tag T] TEXT [--ref ID] [--file NAME.md]` | replace a common/tag text in the area's file (or NAME.md); AREA `*` = any area |
+| `unset AREA --tag T [--ref ID] [--file NAME.md]` | remove a tag text |
 | `area\|tag add NAME DESC`, `area\|tag describe NAME DESC`, `area\|tag remove NAME` | core: dictionaries; with the catalog remove also deletes its knowledge |
 | `hint add [--area A] [--tag T] [--sha SHA] TEXT` | agent: leave a hint |
 | `request area\|tag NAME REASON [--sha SHA]` | agent: ask for a new area/tag |

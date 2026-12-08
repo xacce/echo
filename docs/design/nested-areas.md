@@ -1,6 +1,6 @@
 # Nested areas, many authors per area, 200-line limit
 
-Status: design. Part 1 of 4 (next: agent action config in the `agents` bundle; the compressor agent and catalog
+Status: implemented. Part 1 of 4 (next: agent action config in the `agents` bundle; the compressor agent and catalog
 hooks; search).
 
 ## Why
@@ -109,7 +109,7 @@ number of authors write into one area, and what an agent gets for one area and o
   existing area `a.b` without an active `a` is listed by `migrate` (`add area a "..." or rename`), the catalog
   keeps working.
 - `index.md` changes (root areas only, new wording): the catalog regenerates it on `bundles-changed` after the
-  upgrade. Catalog bundle version 2; echo bump `minor`; migration: `bundle upgrade`.
+  upgrade. Catalog bundle stays version 1 (not released yet, it ships with this release); echo bump `minor`; migration: `bundle upgrade`.
 - Skills `echo` and `echo-hints` updated: walk down by children; requests with full paths; the 200-line limit.
 
 ## Left to the builder

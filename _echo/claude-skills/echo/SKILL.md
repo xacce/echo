@@ -9,14 +9,17 @@ Project knowledge is stored per tag and area. Load it before you work.
 
 ## Before the task
 
-1. Read `_echo/index.md`: the project's tags and areas, each with a short description of when it is yours.
-   A project may have no areas.
+1. Read `_echo/index.md`: the project's tags and top-level areas, each with a short description of when it
+   is yours. A project may have no areas.
 2. Pick every tag that applies and every area the task touches.
 3. Run:
    ```
    python _echo/echo.py prompt [--area <area> ...] [--tag <tag> ...]
    ```
-4. Follow what it prints. Say which tags and areas you used.
+4. Areas nest by dots (`server`, `server.net`, `server.net.relay`). `prompt` ends an area with its `children:`;
+   if the task touches one, run `prompt` again with its full path (`--area server.net`) and go down as deep as
+   the task goes. A child's text does not repeat its parent's.
+5. Follow what it prints. Say which tags and areas you used.
 
 ## During the task
 
@@ -51,7 +54,12 @@ to the user and rerun with `--keep` or `--take` as they decide.
 ## Rules for knowledge text (`set`)
 
 - English only: no cyrillic characters.
-- Common area description: at most 100 characters. Text of one tag in one area: at most 500 characters.
+- What `prompt` serves for one area and tag (the area's common text plus the tag's text, from every file of
+  the area) is at most 200 non-blank lines of at most 500 characters. More is refused: it needs the user's
+  decision (split the area into children, or move text to another tag).
+- An area may have several files (authors); they are served together. `set`/`unset` change the area's own
+  file; `--file NAME.md` writes another one. Files delivered by bundles are not edited.
+- An area name is a full dotted path; a child needs its parent area (`area add server` before `server.net`).
 - Area/tag description (`add`, `describe`): at most 50 characters, says when an agent should take it.
 - `set '*' --tag <tag> "<text>"`: a tag text that applies whatever the task's areas are.
 

@@ -140,6 +140,6 @@
    "tag:pr": "Task opens a pull request.",
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"
   },
-  "version": "2"
+  "version": "3"
  }
 }

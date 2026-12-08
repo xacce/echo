@@ -288,7 +288,7 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         rec = bundles.load_record(Project(root))
         self.assertEqual(rec["core"]["version"], "3")  # its old check imported what moved into the catalog
         self.assertIn("link:Before any task, read `_echo/index.md` and follow it.", rec["catalog"]["items"])
-        self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 2"])
+        self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 3"])
         self.assertEqual(self.snapshot(root), before)
         r = subprocess.run([sys.executable, str(root / "_echo/echo.py"), "trigger", "run", "git:pre-commit"],
                            cwd=root, capture_output=True, text=True)

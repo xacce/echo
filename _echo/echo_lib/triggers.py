@@ -120,15 +120,18 @@ def hooks_dir(project) -> Path:
 
 def _stub(hook: str) -> str:
     python = Path(sys.executable).as_posix()
+    # a post- hook cannot undo what git did; its failure would only fail the command (checkout, worktree add)
+    rc = "0" if hook.startswith("post-") else "$rc"
     if hook in STDIN_HOOKS:
         local = ('  in="$(mktemp)"; cat > "$in"\n'
                  '  "$here/$hook.local" "$@" < "$in" || { rc=$?; rm -f "$in"; exit $rc; }\n')
         cmd = f'"{python}" "$top/_echo/echo.py" --root "$top" trigger run "git:$hook" -- "$@"'
         tail = (f'if [ -n "$in" ]; then {cmd} < "$in"; else {cmd}; fi\n'
-                'rc=$?; [ -n "$in" ] && rm -f "$in"; exit $rc\n')
+                f'rc=$?; [ -n "$in" ] && rm -f "$in"; exit {rc}\n')
     else:
         local = '  "$here/$hook.local" "$@" || exit $?\n'
-        tail = f'exec "{python}" "$top/_echo/echo.py" --root "$top" trigger run "git:$hook" -- "$@"\n'
+        cmd = f'"{python}" "$top/_echo/echo.py" --root "$top" trigger run "git:$hook" -- "$@"'
+        tail = f'exec {cmd}\n' if rc == "$rc" else f'{cmd} || echo "echo: git:$hook failed (ignored)" >&2\nexit 0\n'
     return ("#!/bin/sh\n"
             f"{STUB_MARK}, written by `echo.py trigger install`. Your own hook goes to {hook}.local.\n"
             'hook="$(basename "$0")"; here="$(dirname "$0")"; in=""\n'
@@ -146,24 +149,39 @@ def wanted_hooks(project) -> list[str]:
 
 
 def missing_hooks(project) -> list[str]:
+    if project.private and team_hooks(project):
+        return []
     d = hooks_dir(project)
     return [h for h in wanted_hooks(project) if not _is_stub(d / h)]
 
 
-def _in_worktree(project, d: Path) -> bool:
-    """core.hooksPath points into the working tree: the hooks there are the team's tracked files."""
-    r = subprocess.run(["git", "-C", str(project.root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                       capture_output=True, text=True)
-    common, d, root = Path(r.stdout.strip()).resolve(), d.resolve(), project.root.resolve()
-    return root in d.parents and common != d and common not in d.parents
+def _git(cwd: Path, *args: str) -> str:
+    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise EchoError(f"git {args[0]}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def team_hooks(project) -> bool:
+    """core.hooksPath points at files tracked in a worktree of this repo: stubs there would reach the team."""
+    d = hooks_dir(project).resolve()
+    common = Path(_git(project.root, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()).resolve()
+    if d == common or common in d.parents:
+        return False
+    for line in _git(project.root, "worktree", "list", "--porcelain").splitlines():
+        tree = Path(line[len("worktree "):]).resolve() if line.startswith("worktree ") else None
+        if tree and (d == tree or tree in d.parents):
+            ignored = subprocess.run(["git", "-C", str(tree), "check-ignore", "-q", str(d / "pre-commit")])
+            return ignored.returncode != 0
+    return False
 
 
 def install_hooks(project) -> list[str]:
-    """Writes stubs for every hook in triggers.txt. An existing foreign hook is kept as `<hook>.local`."""
+    """Writes stubs for every hook in triggers.txt. An existing foreign hook is kept as `<hook>.local`.
+    Private mode writes none into the team's hooks (see `team_hooks`)."""
+    if project.private and team_hooks(project):
+        return []
     d = hooks_dir(project)
-    if project.private and _in_worktree(project, d):
-        raise EchoError(f"core.hooksPath is {d}, inside the repo: stubs there would reach the team; private mode "
-                        "writes no hooks into it (point core.hooksPath outside the repo or unset it)")
     d.mkdir(parents=True, exist_ok=True)
     done = []
     for hook in wanted_hooks(project):

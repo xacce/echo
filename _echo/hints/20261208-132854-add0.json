@@ -32,6 +32,11 @@
   "tests/test_private.py"
  ],
  "created": "2026-12-08T13:28:54.815936+00:00",
- "status": "open",
- "resolution": null
+ "status": "rejected",
+ "resolution": {
+  "decision": "rejected",
+  "comment": "fixed in the test: setUp resolves the temp dir",
+  "sha": "176c36cf967a2a373e858b86870827c5ab1725ac",
+  "time": "2026-12-08T13:57:31+00:00"
+ }
 }

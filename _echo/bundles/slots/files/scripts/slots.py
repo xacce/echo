@@ -6,9 +6,10 @@
   reserve TASK [--branch B]    take a free slot, start branch B (default task/TASK) from the current main
   release [--slot N] [--force] free a slot without a PR; the branch stays
   after-pr                     bound to `echo:post-pr`: a PR opened from a slot frees it
+  count [N]                    print the slot count, or set it (kept in _echo/config.json)
 
-Slots live next to the repo: <repo>/../<repo-name>.slots/<n>. Their count is `slots` in _echo/config.json, else a
-line `echo-slots: N` in the root CLAUDE.md or AGENTS.md (default 3). Who holds a slot is kept in
+Slots live next to the repo: <repo>/../<repo-name>.slots/<n>. Their count is `slots` in _echo/config.json (`count N`),
+else a line `echo-slots: N` in the root CLAUDE.md or AGENTS.md (default 3). Who holds a slot is kept in
 <git-common-dir>/echo-slots/<n>.json.
 `pr start` (the `pr` bundle) calls `reserve`; `pr open` from a slot frees it through `after-pr`.
 
@@ -63,11 +64,20 @@ class Repo:
         self.state = self.common / "echo-slots"
         self.root = self.main.parent / f"{self.main.name}.slots"
 
-    def count(self) -> int:
+    def config(self) -> dict:
+        from echo_lib.errors import EchoError
         from echo_lib.project import Project
-        configured = Project(self.main).config().get("slots")
+        try:
+            return Project(self.main).config()
+        except EchoError as e:
+            raise SlotError(str(e))
+
+    def count(self) -> int:
+        configured = self.config().get("slots")
         if configured is not None:
-            return int(configured)
+            if not isinstance(configured, int) or configured < 1:
+                raise SlotError(f"_echo/config.json: slots must be a positive integer, not {configured!r}")
+            return configured
         found = set()
         for name in ("CLAUDE.md", "AGENTS.md"):
             p = self.main / name
@@ -290,6 +300,14 @@ def after_pr(repo: Repo) -> None:
         release(repo, n, force=False, delete_branch=True)
 
 
+def set_count(repo: Repo, n: int) -> None:
+    from echo_lib.project import Project
+    if n < 1:
+        raise SlotError("the slot count must be at least 1")
+    Project(repo.main).save_config({**repo.config(), "slots": n})
+    print(f"slots: {n} (_echo/config.json; commit it)")
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="slots", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -299,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("reserve"); s.add_argument("task"); s.add_argument("--branch")
     s = sub.add_parser("release"); s.add_argument("--slot", type=int); s.add_argument("--force", action="store_true")
     sub.add_parser("after-pr")
+    s = sub.add_parser("count"); s.add_argument("n", nargs="?", type=int)
     args = p.parse_args(argv)
     try:
         repo = Repo(Path.cwd())
@@ -312,6 +331,11 @@ def main(argv: list[str] | None = None) -> int:
             reserve(repo, args.task, args.branch)
         elif args.cmd == "after-pr":
             after_pr(repo)
+        elif args.cmd == "count":
+            if args.n is None:
+                print(repo.count())
+            else:
+                set_count(repo, args.n)
         else:
             release(repo, args.slot or repo.current(), args.force)
     except SlotError as e:

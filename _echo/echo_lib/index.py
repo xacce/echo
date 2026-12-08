@@ -33,17 +33,37 @@ def link_files(project) -> tuple[str, ...]:
     return (LOCAL_FILE,) if project.private else AGENT_FILES
 
 
+def _lines(project, name: str) -> list[str]:
+    # Claude Code skips AGENTS.md once CLAUDE.local.md exists: import it so the developer's agent still reads it
+    agents_only = (project.root / "AGENTS.md").exists() and not (project.root / "CLAUDE.md").exists()
+    return ["@AGENTS.md", LINK] if name == LOCAL_FILE and agents_only else [LINK]
+
+
 def ensure_links(project) -> None:
     for name in link_files(project):
         p = project.root / name
-        if not p.exists():
-            write_text(p, LINK + "\n")
+        raw = p.read_bytes() if p.exists() else b""
+        add = [l for l in _lines(project, name) if l.encode("utf-8") not in raw]
+        if not add:
             continue
-        raw = p.read_bytes()
-        if LINK.encode("utf-8") in raw:
+        sep = b"" if not raw else b"\n" if raw.endswith(b"\n") else b"\n\n"
+        p.write_bytes(raw + sep + "".join(f"{l}\n" for l in add).encode("utf-8"))
+
+
+def remove_links(project) -> list[str]:
+    """Drops the link echo added to CLAUDE.md / AGENTS.md; a file left empty is deleted. Returns the files."""
+    done = []
+    for name in AGENT_FILES:
+        p = project.root / name
+        if not p.exists() or LINK not in (text := p.read_text(encoding="utf-8-sig")):
             continue
-        sep = b"\n" if raw.endswith(b"\n") else b"\n\n"
-        p.write_bytes(raw + sep + LINK.encode("utf-8") + b"\n")
+        rest = "\n".join(l for l in text.splitlines() if l.strip() != LINK).strip()
+        if rest:
+            write_text(p, rest + "\n")
+        else:
+            p.unlink()
+        done.append(name)
+    return done
 
 
 def write(project) -> None:
@@ -56,7 +76,7 @@ def problems(project) -> list[str]:
     errs = []
     if not project.index_path.exists() or read_md(project.index_path) != render(project):
         errs.append(f"_echo/index.md is out of date: {fix}")
-    for name in link_files(project):
+    for name in () if project.private else AGENT_FILES:  # CLAUDE.local.md is not committed: no check on it
         p = project.root / name
         if not p.exists() or LINK not in read_md(p):
             errs.append(f"{name}: no link to _echo/index.md: {fix}")

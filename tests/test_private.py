@@ -5,8 +5,8 @@ import unittest
 from pathlib import Path
 
 from echo_lib import index
-from echo_lib.errors import EchoError
 from echo_lib.install import install
+from echo_lib.project import Project
 from tests.helpers import git, make_git_dir
 
 SOURCE = Path(__file__).resolve().parent.parent
@@ -33,7 +33,7 @@ class PrivateModeTests(unittest.TestCase):
         git(self.repo, "commit", "-q", "-m", "team")
 
     def install_and_commit(self, bundles=("core",)):
-        install(SOURCE, self.repo, list(bundles), private=True, slots=2)
+        install(SOURCE, self.repo, list(bundles), private=True)
         git(self.repo, "add", "-A")
         r = subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "echo"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # the core check passes with the team's nested CLAUDE.md
@@ -49,7 +49,9 @@ class PrivateModeTests(unittest.TestCase):
         self.assertTrue((self.repo / ".claude/skills/echo/SKILL.md").exists())
         self.assertTrue((self.repo / ".claude/skills/echo-hints/SKILL.md").exists())
         self.assertEqual(json.loads((self.repo / "_echo/config.json").read_text(encoding="utf-8")),
-                         {"mode": "private", "slots": 2})
+                         {"mode": "private"})
+        self.assertFalse((self.repo / ".gitignore").exists())  # ignored through .git/info/exclude
+        self.assertIn("/CLAUDE.local.md", (self.repo / ".git/info/exclude").read_text(encoding="utf-8"))
         self.assertIn("* linguist-generated=true", (self.repo / "_echo/.gitattributes").read_text(encoding="utf-8"))
         self.assertEqual(status(self.repo), "")
         tracked = subprocess.run(["git", "-C", str(self.repo), "ls-files"], capture_output=True, text=True).stdout
@@ -86,21 +88,72 @@ class PrivateModeTests(unittest.TestCase):
         self.assertIn("wrote CLAUDE.local.md", r.stdout)
         self.assertEqual(echo(wt, "local").stdout, "")  # nothing missing
 
+        git(wt, "checkout", "-q", "HEAD~1")  # a commit without echo: the local files stay ignored
+        self.assertEqual(status(wt), "")
+        (wt / "CLAUDE.local.md").unlink()
+        self.assertEqual(index.problems(Project(self.repo)), [])  # no check on the uncommitted CLAUDE.local.md
+
+    def test_failing_post_checkout_does_not_fail_checkout(self):
+        self.install_and_commit()
+        (self.repo / "_echo/scripts").mkdir(exist_ok=True)
+        (self.repo / "_echo/scripts/fail.py").write_text("import sys\nsys.exit('boom')\n", encoding="utf-8")
+        self.assertEqual(echo(self.repo, "trigger", "add", "git:post-checkout", "scripts/fail.py").returncode, 0)
+        r = subprocess.run(["git", "-C", str(self.repo), "checkout", "-q", "-b", "x"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("failed (ignored)", r.stderr)
+
+    def test_shared_install_turns_private(self):
+        (self.repo / "CLAUDE.md").write_text("team rules\n", encoding="utf-8")
+        install(SOURCE, self.repo, ["core"])
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--no-verify", "-m", "shared echo")
+        self.assertIn(index.LINK, (self.repo / "CLAUDE.md").read_text(encoding="utf-8"))
+        out = install(SOURCE, self.repo, private=True)
+        self.assertIn("removed the echo link from CLAUDE.md", out)
+        self.assertIn("untracked .claude/skills/echo", out)
+        self.install_and_commit()
+        self.assert_team_files_untouched(self.repo)
+        tracked = subprocess.run(["git", "-C", str(self.repo), "ls-files"], capture_output=True, text=True).stdout
+        self.assertNotIn(".claude/skills/", tracked)
+        self.assertTrue((self.repo / ".claude/skills/echo/SKILL.md").exists())
+        self.assertEqual(status(self.repo), "")
+
+    def test_agents_only_repo_keeps_agents_md_for_claude(self):
+        (self.repo / "CLAUDE.md").unlink()
+        install(SOURCE, self.repo, private=True)
+        self.assertEqual((self.repo / "CLAUDE.local.md").read_text(encoding="utf-8").splitlines(),
+                         ["@AGENTS.md", index.LINK])
+
     def test_slot_count_from_config(self):
         self.install_and_commit(["slots"])
+        self.assertEqual(echo(self.repo, "run", "slots", "count", "2").returncode, 0)
+        self.assertEqual(json.loads((self.repo / "_echo/config.json").read_text(encoding="utf-8"))["slots"], 2)
         r = echo(self.repo, "run", "slots", "status")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("slot 2", r.stdout)
         self.assertNotIn("slot 3", r.stdout)
 
-    def test_hooks_path_inside_repo_gets_no_stubs(self):
+    def test_team_hooks_path_gets_no_stubs(self):
         hooks = self.repo / ".githooks"
         hooks.mkdir()
         (hooks / "README").write_text("team hooks\n", encoding="utf-8")
         git(self.repo, "config", "core.hooksPath", ".githooks")
-        with self.assertRaises(EchoError) as e:
-            install(SOURCE, self.repo, ["core"], private=True)
-        self.assertIn("inside the repo", str(e.exception))
+        out = install(SOURCE, self.repo, ["core"], private=True)
+        self.assertTrue(any("holds the team's hooks" in l for l in out), out)
+        self.assertIn("git:post-checkout echo.py local", (self.repo / "_echo/triggers.txt").read_text(encoding="utf-8"))
+        self.assertTrue((self.repo / "_echo/bundles.json").exists())  # the install went on
+        self.assertEqual(sorted(p.name for p in hooks.iterdir()), ["README"])
+
+    def test_absolute_team_hooks_path_from_worktree_gets_no_stubs(self):
+        self.install_and_commit()
+        wt = self.repo.parent / f"{self.repo.name}-wt"
+        git(self.repo, "worktree", "add", "-q", str(wt))
+        self.addCleanup(git, self.repo, "worktree", "remove", "--force", str(wt))
+        hooks = self.repo / ".githooks"
+        hooks.mkdir()
+        (hooks / "README").write_text("team hooks\n", encoding="utf-8")
+        git(self.repo, "config", "core.hooksPath", hooks.as_posix())
+        self.assertEqual(echo(wt, "trigger", "install").returncode, 0)
         self.assertEqual(sorted(p.name for p in hooks.iterdir()), ["README"])
 
 

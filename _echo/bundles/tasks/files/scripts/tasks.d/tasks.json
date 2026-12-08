@@ -1,0 +1,11 @@
+{
+ "statuses": ["open", "work", "repeat", "blocked", "done", "dropped"],
+ "moves": [
+  ["open", "work"], ["open", "blocked"],
+  ["work", "open"], ["work", "done"], ["work", "blocked"],
+  ["repeat", "work"], ["repeat", "blocked"],
+  ["done", "repeat"], ["done", "open"],
+  ["blocked", "open"], ["blocked", "repeat"],
+  ["*", "dropped"], ["dropped", "open"]
+ ]
+}

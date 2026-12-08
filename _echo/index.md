@@ -19,6 +19,7 @@ Do not edit `_echo/` by hand and do not change knowledge without the user's cons
 - `migration`: Task writes an echo migration file.
 - `release`: Task merges PRs and releases echo.
 - `design`: Task shapes a plan, design or spec; no code.
+- `tasks`: Task makes, reads or moves tasks in echo.
 
 ## Areas
 

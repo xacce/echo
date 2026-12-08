@@ -2,6 +2,7 @@
 from pathlib import Path
 
 from echo_lib import changes as dictionary
+from echo_lib.bundles import load_record
 from echo_lib.errors import EchoError
 from echo_lib.gitinfo import head_sha_or_none as head_sha
 from echo_lib.history import append_event
@@ -52,11 +53,35 @@ def _write(changed: list[KnowledgeFile]) -> None:
         write_text(kf.path, render_md(kf))
 
 
-def new_file(project, area: str, tags: list[str]) -> Path:
+def _target(project, area: str, file: str | None) -> Path:
+    """The project's file that `new`/`set`/`unset` write: `file` (a name under knowledge/) or the area's own.
+    A file a bundle delivered belongs to the bundle: the project writes its own file next to it."""
+    path = _primary_path(project, area) if file is None else project.knowledge_dir / file
+    if project.knowledge_dir.resolve() not in path.resolve().parents or path.suffix != ".md":
+        raise EchoError(f"--file must be a .md file under _echo/knowledge/, got {file!r}")
+    rel = path.resolve().relative_to(project.echo_dir.resolve()).as_posix()
+    owner = next((n for n, r in load_record(project).items() if f"file:{rel}" in r.get("items", {})), None)
+    if owner:
+        raise EchoError(f"_echo/{rel} is delivered by bundle {owner}; write the project's text to another file "
+                        "(--file NAME.md)")
+    return path
+
+
+def _load_target(project, files: list[KnowledgeFile], area: str, path: Path) -> KnowledgeFile:
+    kf = next((f for f in files if f.path.resolve() == path.resolve()), None)
+    if kf is None:
+        kf = KnowledgeFile(path=path, area=area)
+        files.append(kf)
+    elif kf.area != area:
+        raise EchoError(f"{_rel(project, path)} belongs to area {kf.area!r}, not {area!r}")
+    return kf
+
+
+def new_file(project, area: str, tags: list[str], file: str | None = None) -> Path:
     _require(project, area, None)
     for t in tags:
         _require(project, area, t)
-    path = _primary_path(project, area)
+    path = _target(project, area, file)
     if path.exists():
         raise EchoError(f"{_rel(project, path)} already exists")
     sha = head_sha(project.root)
@@ -67,63 +92,43 @@ def new_file(project, area: str, tags: list[str]) -> Path:
     return path
 
 
-def set_text(project, area: str, tag: str | None, text: str, ref: str | None = None) -> None:
+def set_text(project, area: str, tag: str | None, text: str, ref: str | None = None,
+             file: str | None = None) -> None:
+    """Replaces the common text (tag None) or a tag's text in one file of the area; other files keep theirs."""
     _require(project, area, tag)
     sha = head_sha(project.root)
     text = text.strip()
     if any(HEADER_RE.match(line) for line in text.split("\n")):
         raise EchoError("text must not contain header lines (# ...)")
     files = [parse_md(p) for p in knowledge_files(project)]
-    primary_path = _primary_path(project, area)
-    old = _old_text([kf for kf in files if area != ALL or kf.path == primary_path], area, tag)
-    primary = next((kf for kf in files if kf.path == primary_path), None)
-    if primary is not None and primary.area != area:
-        raise EchoError(f"{_rel(project, primary_path)} belongs to area {primary.area!r}, not {area!r}")
-    if primary is None:
-        primary = KnowledgeFile(path=primary_path, area=area)
-        files.append(primary)
-    changed = []
-    for kf in files:
-        # area * gathers texts from many files (bundles deliver their own); the project's text is _all.md only
-        if kf.area != area or area == ALL and kf is not primary:
-            continue
-        if tag is None:
-            if kf.common:
-                kf.common = ""
-                changed.append(kf)
-        else:
-            idx = next((i for i, s in enumerate(kf.sections) if s.tag == tag), None)
-            if kf is primary:
-                if idx is None:
-                    kf.sections.append(Section(tag, 0, text))
-                else:
-                    kf.sections[idx].text = text
-            elif idx is not None:
-                del kf.sections[idx]
-                changed.append(kf)
+    kf = _load_target(project, files, area, _target(project, area, file))
+    old = _old_text([kf], area, tag)
     if tag is None:
-        primary.common = text
-    if primary not in changed:
-        changed.append(primary)
-    _commit_files(project, files, changed)
-    append_event(project, "set", sha, area=area, tag=tag, old=old, new=text, ref=ref)
-    _write(changed)
+        kf.common = text
+    else:
+        s = next((s for s in kf.sections if s.tag == tag), None)
+        if s is None:
+            kf.sections.append(Section(tag, 0, text))
+        else:
+            s.text = text
+    _commit_files(project, files, [kf])
+    append_event(project, "set", sha, area=area, tag=tag, old=old, new=text, ref=ref, path=_rel(project, kf.path))
+    _write([kf])
     build(project)
 
 
-def unset_text(project, area: str, tag: str, ref: str | None = None) -> None:
+def unset_text(project, area: str, tag: str, ref: str | None = None, file: str | None = None) -> None:
     _require(project, area, tag)
     sha = head_sha(project.root)
+    path = _target(project, area, file)
     files = [parse_md(p) for p in knowledge_files(project)]
-    changed = [kf for kf in files if kf.area == area and any(s.tag == tag for s in kf.sections)
-               and (area != ALL or kf.path == _primary_path(project, ALL))]
-    if not changed:
-        raise EchoError(f"area {area!r} has no tag {tag!r}")
-    old = _old_text(changed, area, tag)
-    for kf in changed:
-        kf.sections = [s for s in kf.sections if s.tag != tag]
-    append_event(project, "unset", sha, area=area, tag=tag, old=old, ref=ref)
-    _write(changed)
+    kf = next((f for f in files if f.path.resolve() == path.resolve() and f.area == area), None)
+    if kf is None or not any(s.tag == tag for s in kf.sections):
+        raise EchoError(f"{_rel(project, path)} has no tag {tag!r} in area {area!r}")
+    old = _old_text([kf], area, tag)
+    kf.sections = [s for s in kf.sections if s.tag != tag]
+    append_event(project, "unset", sha, area=area, tag=tag, old=old, ref=ref, path=_rel(project, kf.path))
+    _write([kf])
     build(project)
 
 

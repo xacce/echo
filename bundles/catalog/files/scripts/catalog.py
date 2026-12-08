@@ -27,9 +27,9 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("migrate", help="list what the project must change for echo; exit 1 if anything")
     s = sub.add_parser("prompt"); s.add_argument("--area", action="append", default=[]); s.add_argument("--tag", action="append", default=[])
     s.add_argument("--no-count", action="store_true", help="do not count this call in stats (reviews, checks)")
-    s = sub.add_parser("new"); s.add_argument("area"); s.add_argument("--tag", action="append", default=[])
-    s = sub.add_parser("set"); s.add_argument("area"); s.add_argument("text"); s.add_argument("--tag"); s.add_argument("--ref")
-    s = sub.add_parser("unset"); s.add_argument("area"); s.add_argument("--tag", required=True); s.add_argument("--ref")
+    s = sub.add_parser("new"); s.add_argument("area"); s.add_argument("--tag", action="append", default=[]); s.add_argument("--file")
+    s = sub.add_parser("set"); s.add_argument("area"); s.add_argument("text"); s.add_argument("--tag"); s.add_argument("--ref"); s.add_argument("--file")
+    s = sub.add_parser("unset"); s.add_argument("area"); s.add_argument("--tag", required=True); s.add_argument("--ref"); s.add_argument("--file")
 
     h = sub.add_parser("hint").add_subparsers(dest="hint_cmd", required=True)
     s = h.add_parser("add"); s.add_argument("--area", action="append", default=[]); s.add_argument("--tag", action="append", default=[])
@@ -120,12 +120,12 @@ def run(proj, args) -> int:
             print(f"echo: git hooks not installed ({', '.join(missing)}): run `python _echo/echo.py trigger install`",
                   file=sys.stderr)
     elif args.cmd == "new":
-        print(changes.new_file(proj, args.area, args.tag))
+        print(changes.new_file(proj, args.area, args.tag, args.file))
     elif args.cmd == "set":
-        changes.set_text(proj, args.area, args.tag, args.text, ref=args.ref)
+        changes.set_text(proj, args.area, args.tag, args.text, ref=args.ref, file=args.file)
         print(f"set {args.area}" + (f"/{args.tag}" if args.tag else ""))
     elif args.cmd == "unset":
-        changes.unset_text(proj, args.area, args.tag, ref=args.ref)
+        changes.unset_text(proj, args.area, args.tag, ref=args.ref, file=args.file)
     elif args.cmd == "skill":
         _skill(proj, args)
     elif args.cmd == "hint":

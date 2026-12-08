@@ -91,6 +91,14 @@ def tag_remove(project, name: str, ref: str | None = None, events: bool = True) 
     _dict_remove(project, "tag", name, ref, events)
 
 
+def orphans(project) -> list[str]:
+    """Areas whose parent is not active (made before areas nested). They work; `migrate` asks to fix them."""
+    areas = project.areas()
+    return [f"area {a!r} has no parent area {parent(a)!r}: add it (`python _echo/echo.py area add {parent(a)} "
+            f"\"...\"`) or move the area's knowledge to a name without dots"
+            for a in areas.active if parent(a) and not areas.is_active(parent(a))]
+
+
 def problems(project) -> list[str]:
     """Every area and tag has a description within the limit."""
     errs = []

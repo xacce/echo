@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 from echo_lib import changes as dictionary, local, versions
 from echo_lib.errors import EchoError
 
-from . import index, skills
+from . import index, limits, skills
 
 
 def _ignored(project) -> list[str]:
@@ -52,7 +52,7 @@ def catalog_problems(project) -> list[str]:
 def report(project) -> list[str]:
     """Everything to do, with instructions. Empty = nothing to migrate."""
     out = [f"- {e}" for e in dictionary.problems(project) + versions.problems(project) + index.problems(project)
-           + skills.validate(project)]
+           + skills.validate(project) + dictionary.orphans(project)]
     nested = nested_agent_files(project)
     if nested:
         out.append(f"- Nested {' / '.join(local.AGENT_FILES)} must move into echo knowledge, then be deleted entirely:")
@@ -60,6 +60,7 @@ def report(project) -> list[str]:
         folders = sorted({PurePosixPath(f).parts[0] for f in nested})
         out.append("  For each file: pick an area (candidates by folder: " + ", ".join(folders) + ") and tags;")
         out.append("  ask the user before `area add` / `tag add` / `set`; then delete the file.")
-        out.append("  Knowledge is English only: area text <= 100 chars, one tag text in one area <= 500 chars.")
+        out.append(f"  Knowledge is English only; areas nest by dots (server.net); what one area and one tag serve "
+                   f"(common text + tag text) <= {limits.LINES} lines of <= {limits.WIDTH} chars.")
         out.append("  To keep a file, add a glob for it to _echo/migrate-ignore.txt.")
     return out

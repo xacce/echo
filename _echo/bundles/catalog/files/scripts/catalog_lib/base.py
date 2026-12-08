@@ -49,6 +49,7 @@ def prompt(project, areas: list[str], tags: list[str], count: bool = True) -> st
         if a == ALL or a not in base:
             raise EchoError(f"unknown area {a!r}")
     blocks, served, missing = [], [], []
+    tree = project.areas()
     general = [(t, base[ALL]["tags"][t]) for t in tags if base[ALL]["tags"].get(t)]
     if general:
         blocks.append("# any area\n" + "".join(f"\n## tag: {t}\n{text}\n" for t, text in general))
@@ -65,6 +66,9 @@ def prompt(project, areas: list[str], tags: list[str], count: bool = True) -> st
                 served.append([a, t])
             elif not base[ALL]["tags"].get(t):
                 missing.append([a, t])
+        children = tree.children(a)
+        if children:  # the agent goes down by calling prompt again with a child
+            out += "\nchildren:\n" + "".join(f"- `{c}`: {tree.description(c)}\n" for c in children)
         blocks.append(out)
     if count:
         log_hit(project, areas, tags, served, missing)

@@ -191,11 +191,11 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
                            text=True, encoding="utf-8")
         self.assertEqual(r.returncode, 0, r.stderr)
         data = {rel: (root / rel).read_text(encoding="utf-8") for rel in
-                ("_echo/index.md", "_echo/areas.txt", "_echo/tags.txt", "_echo/skills.txt", "_echo/hits.jsonl")}
+                ("_echo/areas.txt", "_echo/tags.txt", "_echo/skills.txt", "_echo/hits.jsonl")}  # index.md: the check
         data["knowledge"] = {p.name: p.read_text(encoding="utf-8") for p in (root / "_echo/knowledge").iterdir()}
         data["hints"] = sorted(p.name for p in (root / "_echo/hints").iterdir())
         data["skills"] = sorted(p.name for p in (root / "_echo/skills").iterdir())
-        data["prompt"] = r.stdout
+        data["prompt"] = [l for l in r.stdout.splitlines() if l.strip()]  # authors are now split by a blank line
         return data
 
     def check_update(self, private: bool) -> Path:

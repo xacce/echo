@@ -81,6 +81,7 @@ def merged(files: list[KnowledgeFile]) -> dict:
             if s.text:
                 parts.append(s.text)
     return {
-        area: {"common": "\n".join(v["common"]), "tags": {t: "\n".join(p) for t, p in v["tags"].items()}}
+        # several files (authors) of one area: their texts in file-name order, a blank line between
+        area: {"common": "\n\n".join(v["common"]), "tags": {t: "\n\n".join(p) for t, p in v["tags"].items()}}
         for area, v in areas.items()
     }

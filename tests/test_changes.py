@@ -22,20 +22,21 @@ class ChangeTests(unittest.TestCase):
     def snapshot(self):
         return {p.name: p.read_text(encoding="utf-8") for p in self.proj.knowledge_dir.rglob("*.md")}
 
-    def test_set_replaces_across_files_and_logs_old(self):
+    def test_set_replaces_in_its_file_only_and_logs_old(self):
         write_md(self.root, "a.md", "server\n## tests\nA\n")
-        write_md(self.root, "b.md", "server\n## tests\nB\n")
+        write_md(self.root, "server.md", "server\n## tests\nB\n")
         set_text(self.proj, "server", "tests", "C", ref="r1")
-        self.assertEqual(prompt(self.proj, ["server"], ["tests"]), "# area: server\n\n## tag: tests\nC\n")
+        self.assertEqual(prompt(self.proj, ["server"], ["tests"]), "# area: server\n\n## tag: tests\nA\n\nC\n")
         ev = self.events()[-1]
-        self.assertEqual((ev["event"], ev["old"], ev["new"], ev["ref"]), ("set", "A\nB", "C", "r1"))
+        self.assertEqual((ev["event"], ev["old"], ev["new"], ev["ref"], ev["path"]),
+                         ("set", "B", "C", "r1", "_echo/knowledge/server.md"))
         self.assertEqual(len(ev["sha"]), 40)
 
     def test_set_any_area_keeps_other_files(self):
         bundle = write_md(self.root, "bundle.md", "*\n\n## tests\n" + "B" * 400 + "\n")
         set_text(self.proj, "*", "tests", "P" * 400)
         self.assertIn("B" * 400, bundle.read_text(encoding="utf-8"))  # texts of * from other files stay
-        self.assertEqual(prompt(self.proj, [], ["tests"]), f"# any area\n\n## tag: tests\n{'P' * 400}\n{'B' * 400}\n")
+        self.assertEqual(prompt(self.proj, [], ["tests"]), f"# any area\n\n## tag: tests\n{'P' * 400}\n\n{'B' * 400}\n")
         self.assertEqual(self.events()[-1]["old"], "")
         unset_text(self.proj, "*", "tests")
         self.assertIn("B" * 400, bundle.read_text(encoding="utf-8"))
@@ -44,11 +45,11 @@ class ChangeTests(unittest.TestCase):
     def test_set_over_limit_changes_nothing(self):
         write_md(self.root, "a.md", "server\n## tests\nA\n")
         before, hist = self.snapshot(), len(self.events())
-        for bad in ["t" * 501, "кириллица"]:
+        for bad in ["t" * 501, "t\n" * 201, "кириллица"]:
             with self.assertRaises(EchoError):
                 set_text(self.proj, "server", "tests", bad)
         with self.assertRaises(EchoError):
-            set_text(self.proj, "server", None, "c" * 101)
+            set_text(self.proj, "server", None, "c\n" * 201)
         with self.assertRaises(EchoError):
             set_text(self.proj, "server", "nope", "x")
         self.assertEqual(self.snapshot(), before)
@@ -81,7 +82,7 @@ class ChangeTests(unittest.TestCase):
         self.assertIn("X", self.proj.base_path.read_text(encoding="utf-8"))
 
     def test_unset(self):
-        write_md(self.root, "a.md", "server\n## tests\nA\n## dots\nD\n")
+        write_md(self.root, "server.md", "server\n## tests\nA\n## dots\nD\n")
         unset_text(self.proj, "server", "tests", ref="r2")
         self.assertEqual(prompt(self.proj, ["server"], ["tests", "dots"]), "# area: server\n\n## tag: dots\nD\n")
         ev = self.events()[-1]

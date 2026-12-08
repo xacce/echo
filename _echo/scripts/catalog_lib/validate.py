@@ -1,19 +1,20 @@
 from pathlib import Path
 
 from echo_lib.errors import EchoError, has_cyrillic
+from . import limits
 from .knowledge import KnowledgeFile, knowledge_files, merged, parse_md
 from echo_lib.project import ALL
 
-COMMON_LIMIT = 100
-TAG_LIMIT = 500
+
+def _shown(project, path: Path) -> str:
+    try:
+        return path.resolve().relative_to(project.root.resolve()).as_posix()
+    except ValueError:
+        return str(path)
 
 
 def _where(project, path: Path, line: int) -> str:
-    try:
-        shown = path.resolve().relative_to(project.root.resolve()).as_posix()
-    except ValueError:
-        shown = str(path)
-    return f"{shown}:{line}"
+    return f"{_shown(project, path)}:{line}"
 
 
 def check_file(project, kf: KnowledgeFile, areas, tags) -> list[str]:
@@ -33,19 +34,7 @@ def check_file(project, kf: KnowledgeFile, areas, tags) -> list[str]:
     for n, line in enumerate(kf.lines, 1):
         if has_cyrillic(line):
             errs.append(f"{_where(project, kf.path, n)}: cyrillic is not allowed")
-    return errs
-
-
-def check_limits(merged_areas: dict, only: set[str] | None = None) -> list[str]:
-    errs = []
-    for area, v in merged_areas.items():
-        if area == ALL or only is not None and area not in only:
-            continue
-        if len(v["common"]) > COMMON_LIMIT:
-            errs.append(f"common description of area {area}: {len(v['common'])} > {COMMON_LIMIT}")
-        for tag, text in v["tags"].items():
-            if len(text) > TAG_LIMIT:
-                errs.append(f"tag {tag} in area {area}: {len(text)} > {TAG_LIMIT}")
+    errs += limits.line_problems(_shown(project, kf.path), kf.lines)
     return errs
 
 
@@ -58,10 +47,7 @@ def validate_files(project, files: list[KnowledgeFile], checked: list[KnowledgeF
     errs = []
     for kf in checked:
         errs += check_file(project, kf, areas, tags)
-        if kf.area == ALL:  # area * gathers texts from many files (bundles, the project): each is limited alone
-            errs += [f"{_where(project, kf.path, s.line)}: tag {s.tag}: {len(s.text)} > {TAG_LIMIT}"
-                     for s in kf.sections if len(s.text) > TAG_LIMIT]
-    errs += check_limits(merged(files), {kf.area for kf in checked})
+    errs += limits.problems(merged(files), {kf.area for kf in checked})
     return errs
 
 

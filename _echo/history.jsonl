@@ -83,3 +83,4 @@
 {"time": "2026-12-08T22:03:38+00:00", "event": "bundle_upgraded", "sha": "a6b419c226e80893d00f807324845c97d0a2cea0", "name": "tasks", "old": "5", "new": "6"}
 {"time": "2026-12-08T22:03:38+00:00", "event": "area_added", "sha": "a6b419c226e80893d00f807324845c97d0a2cea0", "name": "tasks.runner", "description": "Running tasks with agents: start, status, logs.", "ref": "bundle:runner"}
 {"time": "2026-12-08T22:03:38+00:00", "event": "bundle_upgraded", "sha": "a6b419c226e80893d00f807324845c97d0a2cea0", "name": "runner", "old": "4", "new": "5"}
+{"time": "2026-12-08T22:58:59+00:00", "event": "migrated", "sha": "4d298beea1ad09d6eea202a21a33dd3dcea600ec", "old": "0.7.0", "new": "0.8.0"}

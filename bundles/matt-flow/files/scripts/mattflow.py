@@ -212,14 +212,20 @@ def select_findings(task: dict, findings: list[str]) -> str:
         return ""
     import agents
     cfg = config()
-    prompt = ("Below are notes other agents left while working on the same feature, then a task. Keep only the "
-              "notes that matter for this task, each shortened to one line. Print just those lines; print "
-              "nothing when none matters.\n\n# Notes\n" + "\n".join(f"- {f}" for f in findings) +
-              f"\n\n# Task\n{task['title']}\n{section(task, 'description')}\n")
+    prompt = ("You filter notes. You do not do any task. Below, in <notes>, are notes agents left while working on "
+              "a feature; in <task> is the next task someone else will do. Reply with only the notes that matter "
+              "for that task, each shortened to one line starting with \"- \". Nothing else: no greeting, no "
+              "advice, no code. Reply with an empty message when none matters.\n\n<notes>\n" +
+              "\n".join(f"- {f}" for f in findings) +
+              f"\n</notes>\n\n<task>\n{task['title']}\n{section(task, 'description')}\n</task>\n")
     d = Path(tempfile.mkdtemp(prefix="mattflow-"))
     (d / "prompt.md").write_text(prompt, encoding="utf-8")
+    # No tools and an empty folder: in the project the model reads its CLAUDE.md, takes the task for its own and
+    # does it.
+    work = d / "empty"
+    work.mkdir()
     job = {"backend": cfg.get("findings_agent", "claude"), "model": cfg.get("findings_model", "haiku"),
-           "prompt_file": str(d / "prompt.md"), "log": str(d / "out.log"), "cwd": str(root())}
+           "prompt_file": str(d / "prompt.md"), "log": str(d / "out.log"), "cwd": str(work), "tools": False}
     if agents.call(job)["code"] != 0:
         return ""
     text = Path(job["log"]).read_text(encoding="utf-8", errors="replace").strip()

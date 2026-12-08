@@ -88,8 +88,10 @@ tasks("move", tid, "done")
 """
 
 # Cheap-model stand-in for choosing findings: keeps the first one.
-PICK = """import sys
-print(sys.stdin.read().split("- ")[1].splitlines()[0])
+PICK = """import os, sys
+if os.listdir("."):  # the picker runs in an empty folder, away from the project
+    sys.exit(1)
+print(sys.stdin.read().split("<notes>\\n")[1].split("- ")[1].splitlines()[0])
 """
 
 

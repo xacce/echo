@@ -177,6 +177,12 @@ class AgentsTest(unittest.TestCase):
         argv, _ = agents.command({"backend": "codex", "model": "gpt", "effort": "high", "prompt_file": p})
         self.assertEqual("-", argv[-1])
         self.assertIn("model_reasoning_effort=high", argv)
+        argv, _ = agents.command({"backend": "claude", "model": "haiku", "prompt_file": p, "tools": False})
+        self.assertEqual(["--tools", ""], argv[4:6])
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        argv, _ = agents.command({"backend": "codex", "model": "gpt", "prompt_file": p, "tools": False})
+        self.assertIn("read-only", argv)
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
 
     def test_sessions_of_codex_and_opencode(self):
         d = make_git_dir(self, commit=False)

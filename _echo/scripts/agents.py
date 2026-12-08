@@ -5,7 +5,9 @@
     python _echo/echo.py run agents batch JOBS.json [--parallel N] [--check-clean DIR]
 
 A job is a dict with the call's fields: backend, model, effort, prompt_file, message, cwd, timeout, log; for
-sessions also session (start a new session with this id) or resume (continue that session with the message only).
+sessions also session (start a new session with this id) or resume (continue that session with the message only);
+`"tools": false` for a plain answer with no tools (claude: none; codex: read-only sandbox; opencode and script: as
+usual, so give them an empty cwd).
 `batch` prints a JSON list of {"id", "code", "seconds", "log"}; code 124 = timeout, 127 = CLI not found.
 Timeout: none by default, the agent runs to the end; a job's `timeout` (seconds) stops it earlier.
 With --check-clean DIR it fails (exit 1) when the agents changed the git working tree of DIR.
@@ -57,8 +59,9 @@ def command(job: dict) -> tuple[list[str], str | None]:
     else:
         prompt = Path(job["prompt_file"]).read_text(encoding="utf-8")
         stdin = prompt + ("\n\n---\n\n" + message if message else "") + "\n"
+    plain = job.get("tools") is False
     if backend == "claude":
-        argv = ["claude", "-p", "--model", model, "--dangerously-skip-permissions"]
+        argv = ["claude", "-p", "--model", model] + (["--tools", ""] if plain else ["--dangerously-skip-permissions"])
         if job.get("resume"):
             argv += ["--resume", job["resume"]]
         elif job.get("session"):
@@ -66,7 +69,8 @@ def command(job: dict) -> tuple[list[str], str | None]:
         return argv + (["--effort", effort] if effort else []), stdin
     if backend == "codex":
         argv = ["codex", "exec"] + (["resume", job["resume"]] if job.get("resume") else [])
-        argv += ["-m", model, "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"]
+        argv += ["-m", model, "--skip-git-repo-check"]
+        argv += ["--sandbox", "read-only"] if plain else ["--dangerously-bypass-approvals-and-sandbox"]
         return argv + (["-c", f"model_reasoning_effort={effort}"] if effort else []) + ["-"], stdin
     if backend == "opencode":
         # The message goes into the attached file, not argv: on Windows opencode is a .cmd shim and cmd.exe

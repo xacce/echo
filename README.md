@@ -151,10 +151,11 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `rust-limits` | (+file-limits) check: a touched crate has at most 10000 lines in `src/` |
 | `tests` | (+pr) tag `tests`; tests carry speed/load tags, passed runs are not repeated, a PR needs its task's tests passed |
 | `tests-dotnet` | (+tests) .NET tests (NUnit, xUnit, MSTest) from C# sources, run with `dotnet test` |
-| `agents` | `run agents call|batch`: claude, codex or opencode agents by model and effort, alone or in parallel |
+| `agents` | `run agents call|batch`: claude, codex, opencode (or a project script) agents by model and effort, alone or in parallel; session ids and resume for claude |
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
 | `tasks` | (+core) tag `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
+| `runner` | (+tasks, agents) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
 | `mattpocock-skills` | [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
 Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `includes`, `tags`, `areas`,
@@ -229,19 +230,32 @@ echo's own task system; tag `tasks` and its skill tell agents how to use it. Thr
 
 | Command | What |
 |---|---|
-| `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT]` | make a task, print its id |
+| `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT]` | make a draft task, print its id |
+| `release ID` | the task and every draft it depends on go to `open`, the runner's pool |
 | `show ID` / `list [--status S] [--label L] [--type T] [--text X] [--ready]` | read; `--ready`: open, dependencies done |
 | `move ID STATUS [--reason R]` | change the status; only allowed moves (`statuses` lists them) |
 | `dep ID ON`, `label`, `area`, `field ID KEY VALUE`, `section ID NAME TEXT [--opens-at S]`, `edit` | change a task |
 | `finding ID TEXT`, `log ID`, `export [FILE]`, `import FILE` | findings, history, JSONL |
 
-An epic is a task that depends on its tasks. Statuses `open`, `work`, `repeat`, `blocked`, `done`, `dropped`;
+No epics: a chain of tasks ends with a task that depends on the rest. Statuses `draft`, `open`, `work`, `repeat`,
+`blocked`, `done`, `dropped`;
 other bundles add theirs in `_echo/scripts/tasks.d/<name>.json`. A section with `--opens-at` shows once the task
 reached that status. The database is `_echo/tasks/tasks.db` in the main checkout, not committed; slots use it too.
 With `ECHO_TASK_SCOPE=ID` a caller sees and changes only task ID and the tasks it made (plus reads their
 dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
 (a failure refuses the move), `echo:task-moved`; scripts get `ECHO_TASK_ID` and, for moves, `ECHO_TASK_FROM`,
 `ECHO_TASK_TO`.
+
+### Runner
+
+One runner per project runs the task graph: `python _echo/echo.py run runner start [--threads 8] [--detach]`,
+`stop`, `status [--json]`, `log [--task ID]`. It takes `open` tasks whose dependencies are done, calls the task
+type's `prepare` script, starts the agent (task fields `agent`, `model`, `effort`, `fallback`), and after the
+session calls `finish` and looks at the status. No timeouts; all its state is in the tasks database, so a restart
+continues the same sessions. A task moved to `dropped` stops its agent. An agent whose chat has not grown for 30
+min (no command running), or whose one command runs over 4 h, is stopped and its session continued; twice in a
+row: `blocked`. `status --json` is for outside software: alive or not, the runs with their session ids and chat
+files. Events are kept 30 days. Settings: `runner` in `_echo/config.json`; details in `run runner --help`.
 
 ## Layout of `_echo/`
 

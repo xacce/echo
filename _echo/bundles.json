@@ -1,4 +1,11 @@
 {
+ "agents": {
+  "includes": [],
+  "items": {
+   "file:scripts/agents.py": "ae7622d706ca344d"
+  },
+  "version": "5"
+ },
  "core": {
   "includes": [],
   "items": {
@@ -109,20 +116,33 @@
   },
   "version": "1"
  },
+ "runner": {
+  "includes": [
+   "tasks",
+   "agents"
+  ],
+  "items": {
+   "file:scripts/runner.py": "905e032531ebe82b",
+   "file:scripts/runner_lib/db.py": "31dc80b34505ea52",
+   "file:scripts/runner_lib/loop.py": "832903488e83f396"
+  },
+  "version": "1"
+ },
  "tasks": {
   "includes": [
    "core"
   ],
   "items": {
    "file:knowledge/tasks.md": "7d0bccfa3c81361f",
-   "file:scripts/tasks.d/tasks.json": "fefb7c1ea4d4953e",
-   "file:scripts/tasks.py": "d26ce7c62f0fc87d",
+   "file:scripts/tasks.d/tasks.json": "4067701779e5ae98",
+   "file:scripts/tasks.py": "96212791ae8d2ec2",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
-   "file:scripts/tasks_lib/store.py": "644e44f5fcde014a",
-   "file:skills/tasks/SKILL.md": "35660df546dcc965",
+   "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
+   "file:scripts/tasks_lib/store.py": "b3acad4ba8c7baa5",
+   "file:skills/tasks/SKILL.md": "6040138a5afdc462",
    "skill:tasks * tasks": "bound",
    "tag:tasks": "Task makes, reads or moves tasks in echo."
   },
-  "version": "1"
+  "version": "2"
  }
 }

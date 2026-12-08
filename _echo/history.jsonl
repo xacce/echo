@@ -47,3 +47,6 @@
 {"time": "2026-12-08T19:16:43+00:00", "event": "tag_added", "sha": "2600ea09e2d010a7485bf5af574e1016583b1ea6", "name": "tasks", "description": "Task makes, reads or moves tasks in echo.", "ref": "bundle:tasks"}
 {"time": "2026-12-08T19:16:43+00:00", "event": "skill_bind", "sha": "2600ea09e2d010a7485bf5af574e1016583b1ea6", "binding": "tasks * tasks"}
 {"time": "2026-12-08T19:16:43+00:00", "event": "bundle_installed", "sha": "2600ea09e2d010a7485bf5af574e1016583b1ea6", "name": "tasks", "version": "1"}
+{"time": "2026-12-08T19:54:07+00:00", "event": "bundle_upgraded", "sha": "ba187d2ff6722d99864351ecc41ce73e0b39dc10", "name": "tasks", "old": "1", "new": "2"}
+{"time": "2026-12-08T19:54:07+00:00", "event": "bundle_installed", "sha": "ba187d2ff6722d99864351ecc41ce73e0b39dc10", "name": "agents", "version": "5"}
+{"time": "2026-12-08T19:54:07+00:00", "event": "bundle_installed", "sha": "ba187d2ff6722d99864351ecc41ce73e0b39dc10", "name": "runner", "version": "1"}

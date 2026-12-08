@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY, task INTEGER NOT NU
 CREATE TABLE IF NOT EXISTS log (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, time TEXT NOT NULL,
     event TEXT NOT NULL, data TEXT NOT NULL);
 """
-START = "open"
+START = "draft"  # a new task; outside the runner's pool
+POOL = "open"  # a task the runner may take once its dependencies are done
 SCOPE_ENV = "ECHO_TASK_SCOPE"  # set by whoever runs an agent on one task: the agent then sees only that task
 
 
@@ -47,12 +48,13 @@ def main_checkout(cwd: Path) -> Path:
 
 
 class Workflow:
-    """Statuses and allowed moves, merged from every `tasks.d/*.json`: {"statuses": [...], "moves": [[from, to]]};
-    `*` as `from` means any status."""
+    """Statuses, allowed moves and task type scripts, merged from every `tasks.d/*.json`:
+    {"statuses": [...], "moves": [[from, to]], "types": {"TYPE": "scripts/x.py"}}; `*` as `from` means any status."""
 
     def __init__(self, files: list[Path]):
         self.statuses: list[str] = []
         self.moves: set[tuple[str, str]] = set()
+        self.types: dict[str, str] = {}
         for f in sorted(files):
             try:
                 d = json.loads(f.read_text(encoding="utf-8-sig"))
@@ -60,10 +62,12 @@ class Workflow:
                     if s not in self.statuses:
                         self.statuses.append(s)
                 self.moves |= {(a, b) for a, b in d.get("moves", [])}
+                self.types.update(d.get("types", {}))
             except (ValueError, TypeError) as e:
                 raise TaskError(f"{f}: {e}")
-        if START not in self.statuses:
-            raise TaskError(f"no status {START!r}: is the tasks bundle installed (_echo/scripts/tasks.d/tasks.json)?")
+        if START not in self.statuses or POOL not in self.statuses:
+            raise TaskError(f"no status {START!r} or {POOL!r}: is the tasks bundle installed "
+                            "(_echo/scripts/tasks.d/tasks.json)?")
 
     def check(self, old: str, new: str) -> None:
         if new not in self.statuses:
@@ -170,6 +174,29 @@ class Store:
             self.db.execute("UPDATE tasks SET status=? WHERE id=?", (status, tid))
             self._log(tid, "moved", old=old, new=status, reason=reason)
         return old
+
+    def claim(self, tid: int) -> bool:
+        """Moves an open task to work unless someone else did first; True when this caller got it."""
+        with self.db:
+            got = self.db.execute("UPDATE tasks SET status='work' WHERE id=? AND status=?", (tid, POOL)).rowcount
+            if got:
+                self._log(tid, "moved", old=POOL, new="work", reason="taken by the runner")
+        return bool(got)
+
+    def release_order(self, tid: int) -> list[int]:
+        """The task and everything it depends on that is still a draft, dependencies first."""
+        self._get(tid)
+        order: list[int] = []
+
+        def visit(t: int) -> None:
+            if t in order:
+                return
+            for (d,) in self.db.execute("SELECT on_task FROM deps WHERE task=? ORDER BY on_task", (t,)):
+                visit(d)
+            order.append(t)
+
+        visit(tid)
+        return [t for t in order if self._get(t)["status"] == START]
 
     def _set_member(self, table: str, col: str, event: str, tid: int, value, on: bool) -> None:
         self._writable(tid)
@@ -293,7 +320,7 @@ class Store:
 
     def ready(self, tid: int) -> bool:
         """Open, and everything it depends on is done."""
-        if self._get(tid)["status"] != START:
+        if self._get(tid)["status"] != POOL:
             return False
         return all(r[0] == "done" for r in self.db.execute(
             "SELECT t.status FROM deps d JOIN tasks t ON t.id = d.on_task WHERE d.task=?", (tid,)))

@@ -1,0 +1,3 @@
+bump: minor
+New: private mode, for a repo where only you use echo: `install REPO --private [--slots N]`. `_echo/` is committed as usual; the link to `_echo/index.md` goes to the ignored `CLAUDE.local.md` instead of `CLAUDE.md` / `AGENTS.md`, the skills to the ignored `.claude/skills/echo*` (source: `_echo/claude-skills/`), and `migrate` / the core check leave nested `CLAUDE.md` / `AGENTS.md` alone. `echo.py local` writes a worktree's local files (bound to `git:post-checkout`; slots write them too). Slot count: `slots` in `_echo/config.json`, else the `echo-slots:` line. Bundles `core` 2, `slots` 5.
+1. If `core` or `slots` is installed: `python _echo/echo.py bundle upgrade`.

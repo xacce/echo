@@ -1,0 +1,37 @@
+{
+ "id": "20261208-132854-add0",
+ "kind": "hint",
+ "areas": [],
+ "tags": [
+  "code"
+ ],
+ "text": "tests/test_slots.py test_slot_scripts fails on Windows when TEMP is an 8.3 short path (A131E~1.VEL): ECHO_MAIN_PATH/ECHO_SLOT_PATH come long, the test expects the raw tempdir path. Pre-existing on main.",
+ "name": null,
+ "sha": "de4e98c47dde5350d9f541e515b3566b857e4c6c",
+ "uncommitted": [
+  ".agents/skills/graph/SKILL.md",
+  ".agents/skills/relic/SKILL.md",
+  ".claude/skills/graph/SKILL.md",
+  ".claude/skills/relic/SKILL.md",
+  ".frostmourne/default-skills.json",
+  ".opencode/skills/graph/SKILL.md",
+  ".opencode/skills/relic/SKILL.md",
+  "README.md",
+  "bundles/core/bundle.json",
+  "bundles/core/files/checks/core_validation.py",
+  "bundles/slots/bundle.json",
+  "bundles/slots/files/scripts/slots.py",
+  "echo.py",
+  "echo_lib/index.py",
+  "echo_lib/install.py",
+  "echo_lib/local.py",
+  "echo_lib/migrate.py",
+  "echo_lib/project.py",
+  "echo_lib/triggers.py",
+  "migrations/unreleased/task-private-mode.md",
+  "tests/test_private.py"
+ ],
+ "created": "2026-12-08T13:28:54.815936+00:00",
+ "status": "open",
+ "resolution": null
+}

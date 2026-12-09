@@ -109,6 +109,27 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(request(self.port, "GET", "/api/tasks/log" + q + "&id=x")[0], 400)
         self.assertEqual(request(self.port, "GET", "/api/tasks?root=nowhere")[0], 404)
 
+    @tags("slow")
+    def test_backlog_items_reach_the_page(self):
+        repo = self.home / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        install(SOURCE, repo, ["tasks"])
+
+        def tasks(*args):
+            subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", *args], cwd=repo, check=True,
+                           capture_output=True)
+        tasks("backlog", "Idle runner", "--body", "It waits for nothing.")
+        tasks("add", "Old one", "--label", "backlog")  # made before the backlog existed
+        root = str(repo)
+        request(self.port, "POST", "/api/beat", {"root": root, "name": "repo", "python": sys.executable})
+        d = request(self.port, "GET", "/api/tasks?root=" + quote(root))[1]
+        self.assertEqual([(t["id"], t["labels"]) for t in d["tasks"]], [(1, ["backlog"]), (2, ["backlog"])])
+        self.assertEqual(d["tasks"][0]["sections"][0]["text"], "It waits for nothing.")
+        js = request(self.port, "GET", "/studio.js")[1]
+        text = js.decode("utf-8") if isinstance(js, bytes) else js
+        self.assertIn('"backlog"', text)  # the page's own tab for them
+
     @tags("fast")
     def test_only_this_machine(self):
         self.assertEqual(request(self.port, "GET", "/api/runners", host="evil.example")[0], 403)

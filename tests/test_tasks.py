@@ -174,6 +174,14 @@ class TaskTests(unittest.TestCase):
         self.out("move", "2", "dropped", "--reason", "not worth it")
         self.assertEqual(self.out("list", "--backlog"), "no tasks")
 
+    @tags("medium")
+    def test_a_task_labelled_backlog_before_is_an_item(self):
+        self.out("add", "Runner waits", "--label", "backlog")
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog")], [1])
+        self.assertIn("not runnable as it is", self.run_tasks("release", "1", check=False).stderr)
+        self.out("label", "1", "backlog", "--remove")  # taken out of the backlog: a task again
+        self.assertEqual(self.js("release", "1"), [1])
+
     @tags("slow")
     def test_backlog_is_written_from_a_task_run_in_a_static_chain(self):
         self.out("add", "API")

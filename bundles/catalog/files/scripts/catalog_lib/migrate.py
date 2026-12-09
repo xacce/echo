@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 from echo_lib import changes as dictionary, local, versions
 from echo_lib.errors import EchoError
 
-from . import index, limits, skills
+from . import index, layout, limits, skills
 
 
 def _ignored(project) -> list[str]:
@@ -40,8 +40,8 @@ def nested_agent_files(project) -> list[str]:
 
 
 def catalog_problems(project) -> list[str]:
-    """The catalog check: index, links, skills, no nested agent files."""
-    errs = index.problems(project) + skills.validate(project)
+    """The catalog check: links, the layout of `_echo/`, skills, no nested agent files."""
+    errs = index.problems(project) + layout.problems(project) + skills.validate(project)
     nested = nested_agent_files(project)
     if nested:
         errs.append(f"nested {'/'.join(local.AGENT_FILES)} ({len(nested)}): {', '.join(nested)}; "
@@ -52,6 +52,7 @@ def catalog_problems(project) -> list[str]:
 def report(project) -> list[str]:
     """Everything to do, with instructions. Empty = nothing to migrate."""
     out = [f"- {e}" for e in dictionary.problems(project) + versions.problems(project) + index.problems(project)
+           + layout.problems(project)
            + skills.validate(project) + dictionary.orphans(project)]
     nested = nested_agent_files(project)
     if nested:

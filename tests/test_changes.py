@@ -3,6 +3,7 @@ import unittest
 
 from catalog_lib.base import prompt
 from catalog_lib.changes import area_add, area_remove, new_file, set_text, tag_add, tag_remove, unset_text
+from echo_lib import history
 from echo_lib.errors import EchoError
 from echo_lib.project import Project
 from catalog_lib.validate import validate
@@ -15,9 +16,7 @@ class ChangeTests(unittest.TestCase):
         self.proj = Project(self.root)
 
     def events(self):
-        if not self.proj.history_path.exists():
-            return []
-        return [json.loads(l) for l in self.proj.history_path.read_text(encoding="utf-8").splitlines()]
+        return history.events(self.proj)
 
     def snapshot(self):
         return {p.name: p.read_text(encoding="utf-8") for p in self.proj.knowledge_dir.rglob("*.md")}
@@ -29,7 +28,8 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual(prompt(self.proj, ["server"], ["tests"]), "# area: server\n\n## tag: tests\nA\n\nC\n")
         ev = self.events()[-1]
         self.assertEqual((ev["event"], ev["old"], ev["new"], ev["ref"], ev["path"]),
-                         ("set", "B", "C", "r1", "_echo/knowledge/server.md"))
+                         ("set", "B", "C", "r1", "_echo/knowledge/server/tests.md"))
+        self.assertFalse((self.proj.knowledge_dir / "server.md").exists())  # the section left the area's old file
         self.assertEqual(len(ev["sha"]), 40)
 
     def test_set_any_area_keeps_other_files(self):
@@ -60,7 +60,7 @@ class ChangeTests(unittest.TestCase):
         before, hist = self.snapshot(), len(self.events())
         for tag in (None, "tests"):
             with self.assertRaises(EchoError):
-                set_text(self.proj, "server", tag, "x")
+                set_text(self.proj, "server", tag, "x", file="server.md")
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(len(self.events()), hist)
 
@@ -121,10 +121,15 @@ class ChangeTests(unittest.TestCase):
             area_add(self.proj, "editor", "x")
 
     def test_new_file_exists_fails(self):
-        p = new_file(self.proj, "server", ["tests"])
+        [p] = new_file(self.proj, "server", ["tests"])
+        self.assertEqual(p, self.proj.knowledge_dir / "server" / "tests.md")
         self.assertEqual(p.read_text(encoding="utf-8"), "server\n\n## tests\n")
         with self.assertRaises(EchoError):
-            new_file(self.proj, "server", [])
+            new_file(self.proj, "server", ["tests"])
+        [c] = new_file(self.proj, "server", [])
+        self.assertEqual(c, self.proj.knowledge_dir / "server" / "_common.md")
+        [f] = new_file(self.proj, "server", ["tests", "dots"], file="all.md")
+        self.assertEqual(f.read_text(encoding="utf-8"), "server\n\n## tests\n\n## dots\n")
         with self.assertRaises(EchoError):
             new_file(self.proj, "client", ["nope"])
 

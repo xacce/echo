@@ -7,7 +7,7 @@ The core keeps the project's areas and tags (each with a description) and its ru
 checks and tools come as **bundles**.
 
 The **catalog** bundle replaces `CLAUDE.md` as the agents' knowledge: an agent picks its task's tags and areas
-from `_echo/index.md` and gets back only the matching knowledge. While working it leaves **hints** and
+from the index (`python _echo/echo.py index`) and gets back only the matching knowledge. While working it leaves **hints** and
 **requests** for new areas/tags; the user reviews them with an agent and only then do they become knowledge.
 Every change is journaled and bound to a commit. The catalog is optional: without it agents work from
 `CLAUDE.md` / `AGENTS.md` as usual.
@@ -24,7 +24,8 @@ python echo/echo.py install <path-to-your-repo> [--bundle NAME ...]
 This copies `_echo/` into your repo: the tool (`echo.py`, `echo_lib/`, bundle sources in `bundles/`), the
 project's data and the `core` bundle. `--bundle catalog` (or `bundle install catalog` later) adds:
 
-- `_echo/index.md` and one line in `CLAUDE.md` and `AGENTS.md` that links to it (files are created if missing);
+- one line in `CLAUDE.md` and `AGENTS.md` that tells agents to run `python _echo/echo.py index` (files are created
+  if missing);
 - `.claude/skills/echo/` and `.claude/skills/echo-hints/` — skills for Claude Code agents;
 - `_echo/base.json` (the built base) in your `.gitignore`.
 
@@ -49,7 +50,7 @@ python echo/echo.py install <path-to-your-repo> --private [--bundle NAME ...]
 
 - `_echo/` is committed as usual (with `_echo/config.json`: `mode: private`); `_echo/.gitattributes` marks its
   files generated, so GitHub folds them in PR diffs.
-- With the catalog, the link to `_echo/index.md` goes to `CLAUDE.local.md` (with `@AGENTS.md` first in an `AGENTS.md`-only repo:
+- With the catalog, the link to the index goes to `CLAUDE.local.md` (with `@AGENTS.md` first in an `AGENTS.md`-only repo:
   Claude Code skips `AGENTS.md` once `CLAUDE.local.md` exists), the skills to `.claude/skills/echo*`. Both are
   ignored in `.git/info/exclude`, per clone, on every branch; the team's `.gitignore` is not touched.
   `CLAUDE.md` / `AGENTS.md` carry no link, so neither the team's agents nor Codex see echo.
@@ -113,20 +114,19 @@ every area and tag, best first: at most 5 texts in full, more as `area / tag` li
 search keys, its area and tag names and its own words; a text whose only match is a word somewhere in it is
 shown only when nothing better matched. The keys are written by a cheap model: `python _echo/echo.py keys`
 (needs the `agents` bundle; default claude haiku, `--backend opencode --model ...` for another) runs it on every
-text that changed since and saves `_echo/search/keys.json`, which you commit. Search runs no model. `stats`
+text that changed since and saves `_echo/search/AREA/TAG.json` (one file per text), which you commit. Search runs no model. `stats`
 shows what agents searched for and what found nothing.
 
 ## Index: what agents read first
 
-Catalog bundle. `_echo/index.md` lists every tag and top-level area with its description and says how to call `prompt`.
-`CLAUDE.md` and `AGENTS.md` only link to it, so they stay small. `area|tag add|remove|describe` rebuild it
-(the core fires `echo:dictionary-changed`, the catalog listens); `index` rebuilds it on demand. Do not edit it
-by hand: the catalog's check fails the commit when it differs from the base.
+Catalog bundle. `python _echo/echo.py index` prints every tag and top-level area with its description and says how
+to call `prompt`. It is made from the dictionaries each time, no file is kept: branches that add areas or tags never
+conflict over it. `CLAUDE.md` and `AGENTS.md` only tell agents to run it, so they stay small.
 
 ## Skills
 
 Catalog bundle. A skill is a folder `_echo/skills/<name>/` with `SKILL.md` (frontmatter `name`, `description`) and any files
-it needs; no size limit. `_echo/skills.txt` binds it to an area and a tag (`NAME AREA TAG`, `*` = any). `prompt`
+it needs; no size limit. `skill bind` binds it to an area and a tag (`*` = any), a file per binding in `_echo/bindings/`. `prompt`
 lists the skills bound to the task's areas and tags, each as its `SKILL.md` path and description; the agent
 reads the ones it needs.
 
@@ -182,7 +182,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | Bundle | What |
 |---|---|
 | `core` | tags `code`, `feature`; check: areas and tags described, echo migrations applied |
-| `catalog` | knowledge by area and tag in place of `CLAUDE.md`: `index.md`, `prompt`, hints, stats, catalog skills, skills `echo` / `echo-hints`; check: index, links, knowledge, no nested CLAUDE.md / AGENTS.md |
+| `catalog` | knowledge by area and tag in place of `CLAUDE.md`: index, `prompt`, hints, stats, catalog skills, skills `echo` / `echo-hints`; check: links, layout of `_echo/`, knowledge, no nested CLAUDE.md / AGENTS.md |
 | `pr` | (+core, catalog) tags `pr`, `merge`; tasks run on a branch and end with a PR opened by `run pr open` |
 | `slots` | (+pr) tasks work in reserved worktree slots; a PR frees the slot |
 | `file-limits` | check: a staged source file has at most 800 lines |
@@ -351,15 +351,15 @@ that writes the text's search keys. Model: `compress` in `_echo/config.json`: `a
 
 | Path | What |
 |---|---|
-| `areas.txt`, `tags.txt` | `name description` per line; `!name` = removed |
-| `index.md` | catalog: generated list of tags and areas for agents |
-| `knowledge/*.md` | catalog: knowledge files (below); `_all.md` holds area `*` |
+| `areas/NAME.json`, `tags/NAME.json` | one file per area or tag: `{"description": ...}`, `{"removed": true}` |
+| `knowledge/AREA/TAG.md` | catalog: one file per text (below); `_common.md` = the area's common text, `_all/` = area `*`; other `.md` files (`--file`, bundles) too |
 | `base.json` | catalog: built from knowledge, rebuilt automatically, not committed |
 | `hints/*.json` | catalog: hints and requests from agents |
-| `history.jsonl` | journal of every change, request and decision |
-| `hits.jsonl` | catalog: usage log of `prompt` (for `stats`) |
+| `history/` | journal of every change, request and decision, one file per event |
+| `hits/BRANCH.jsonl` | catalog: usage log of `prompt` and `search` (for `stats`), one file per branch |
+| `search/AREA/TAG.json` | catalog: search keys of a text |
 | `triggers.txt` | trigger bindings |
-| `skills/`, `skills.txt` | catalog: skills; their bindings to areas and tags |
+| `skills/`, `bindings/` | catalog: skills; their bindings to areas and tags, one file per binding |
 | `claude-skills/` | skills bundles place in `.claude/skills/` |
 | `checks/`, `scripts/` | check scripts and tools (`run NAME` runs `scripts/NAME.py`) |
 | `bundles/`, `bundles.json` | bundle sources; what installed bundles delivered, area mappings |
@@ -390,12 +390,13 @@ install it.
 | `search WORD [WORD] [--no-count]` | the knowledge matching one or two words, from every area and tag, best first |
 | `keys [--all] [--backend B --model M] [--parallel N]` | write search keys for changed knowledge with a cheap model (`agents` bundle) |
 | `validate [files]`, `build` | check knowledge files, rebuild the base |
-| `index` | rebuild `index.md`, add the links to `CLAUDE.md` / `AGENTS.md` |
+| `index` | print the index of tags and areas, add the links to `CLAUDE.md` / `AGENTS.md` |
+| `layout` | move the old shared files of `_echo/` into files of their own; after a merge, resolve the conflicts they give |
 | `migrate` | list what the project must change; exit 1 if anything |
 | `version` | installed echo version and the version the project migrated to |
 | `migrations [done]` | print the pending echo migrations (exit 1 if any); `done` marks them applied |
-| `new AREA [--tag T ..] [--file NAME.md]` | create `knowledge/AREA.md` (or NAME.md) |
-| `set AREA [--tag T] TEXT [--ref ID] [--file NAME.md]` | replace a common/tag text in the area's file (or NAME.md); AREA `*` = any area |
+| `new AREA [--tag T ..] [--file NAME.md]` | create `knowledge/AREA/TAG.md` per tag (or NAME.md with them all) |
+| `set AREA [--tag T] TEXT [--ref ID] [--file NAME.md]` | replace a common/tag text in its own file (or NAME.md); AREA `*` = any area |
 | `unset AREA --tag T [--ref ID] [--file NAME.md]` | remove a tag text |
 | `area\|tag add NAME DESC`, `area\|tag describe NAME DESC`, `area\|tag remove NAME` | core: dictionaries; with the catalog remove also deletes its knowledge |
 | `hint add [--area A] [--tag T] [--sha SHA] TEXT` | agent: leave a hint |
@@ -409,13 +410,13 @@ install it.
 | `install REPO [--private] [--bundle NAME ..] [--area FROM=TO ..]` | install into a repo |
 | `local` | private mode: write this worktree's `CLAUDE.local.md` and the bundles' `.claude/skills/` |
 
-Nothing is deleted for real: removed knowledge and every decision stay in `history.jsonl`.
+Nothing is deleted for real: removed knowledge and every decision stay in `history/`.
 
 ## Workflow
 
 With the catalog:
 
-1. Agent starts a task → reads `_echo/index.md` (linked from `CLAUDE.md` / `AGENTS.md`) → `prompt` with the
+1. Agent starts a task → runs `python _echo/echo.py index` (linked from `CLAUDE.md` / `AGENTS.md`) → `prompt` with the
    task's tags and areas.
 2. During the task it learns a rule or trap → `hint add`; misses an area/tag → `request`.
    A hint stores HEAD and the list of uncommitted files, so the reviewer can find the work behind it.
@@ -428,7 +429,7 @@ Agents change knowledge only with your direct consent; this is enforced by the s
 
 ## Developing echo
 
-Echo is installed into this repo itself (`_echo/`, bundles `core`, `catalog`, `pr` and more); agents read `_echo/index.md`
+Echo is installed into this repo itself (`_echo/`, bundles `core`, `catalog`, `pr` and more); agents run `python _echo/echo.py index`
 like in any project. Its own rules:
 
 - `checks/echo_source.py` (pre-commit): `VERSION` and `migrations/` are valid; the copy in `_echo/` matches the

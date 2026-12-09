@@ -1,0 +1,11 @@
+{
+ "time": "2026-12-04T20:36:36+00:00",
+ "event": "set",
+ "sha": "eb9115092325c71edb850be3b705835fc2a93e5a",
+ "area": "triggers",
+ "tag": "code",
+ "old": "",
+ "new": "A check is a Python script run from the repo root: exit 0 = OK, its output = the error. git:<hook> triggers run from hook stubs (respect core.hooksPath; exit 0 when the checkout has no _echo/echo.py). echo:pre-pr / echo:post-pr run from bundles/pr/files/scripts/pr.py.",
+ "ref": null,
+ "line": 19
+}

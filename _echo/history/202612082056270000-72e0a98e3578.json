@@ -1,0 +1,9 @@
+{
+ "time": "2026-12-08T20:56:27+00:00",
+ "event": "area_added",
+ "sha": "1bd9e77f7e2b1f5005c535a4e304b2ee13984e10",
+ "name": "tasks",
+ "description": "Making, reading or moving tasks in echo.",
+ "ref": "bundle:tasks",
+ "line": 68
+}

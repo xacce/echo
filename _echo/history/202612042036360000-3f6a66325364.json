@@ -1,0 +1,11 @@
+{
+ "time": "2026-12-04T20:36:36+00:00",
+ "event": "set",
+ "sha": "eb9115092325c71edb850be3b705835fc2a93e5a",
+ "area": "install",
+ "tag": "code",
+ "old": "",
+ "new": "echo is installed into this repo: _echo/ holds a copy of echo.py, echo_lib/, bundles/, VERSION, released migrations. After changing them: `python echo.py install .`; the pre-commit check fails while the copy is stale. Projects update with `install` then apply `python _echo/echo.py migrations`.",
+ "ref": null,
+ "line": 23
+}

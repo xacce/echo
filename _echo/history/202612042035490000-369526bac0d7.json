@@ -1,0 +1,9 @@
+{
+ "time": "2026-12-04T20:35:49+00:00",
+ "event": "area_added",
+ "sha": "eb9115092325c71edb850be3b705835fc2a93e5a",
+ "name": "bundles",
+ "description": "Bundle sources, install, upgrade, remove.",
+ "ref": null,
+ "line": 9
+}

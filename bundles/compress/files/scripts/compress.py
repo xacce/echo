@@ -83,8 +83,7 @@ def accept_hint(hid: str, area: str, tag: str | None, text: str | None) -> str:
     if not proj.areas().is_active(area) and area != "*" or tag and not proj.tags().is_active(tag):
         raise Failed(f"unknown area or tag: {area} / {tag}")
     if text is None:  # `set` replaces the whole text: the hint joins what is there
-        target = changes._target(proj, area, None)
-        old = changes._old_text([parse_md(target)], area, tag) if target.exists() else ""
+        old = changes.own_text(proj, area, tag)
         text = "\n".join(x for x in (old, json.loads(path.read_text(encoding="utf-8"))["text"]) if x)
     setter = ["set", area, "{text}", "--ref", f"hint:{hid}"] + (["--tag", tag] if tag else [])
     return add(text,

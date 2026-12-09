@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib import bundles, triggers
+from catalog_lib import index
 from catalog_lib.base import prompt
 from catalog_lib.changes import set_text
 from echo_lib.errors import EchoError
@@ -81,13 +82,13 @@ class InstallTests(unittest.TestCase):
 
     def test_install_with_includes(self):
         out = bundles.install(self.proj, self.src, "rules")
-        self.assertEqual(out, ["installed catalog 5", "installed base 1", "installed rules 1"])
+        self.assertEqual(out, ["installed catalog 6", "installed base 1", "installed rules 1"])
         self.assertEqual(self.proj.tags().active, ["code", "perf"])
         self.assertEqual(prompt(self.proj, [], ["code"]), "# any area\n\n## tag: code\nKeep it short.\n")
         self.assertEqual(own_triggers(self.proj), ["git:pre-commit checks/c.py 5"])
         self.assertEqual(triggers.missing_hooks(self.proj), [])
         self.assertEqual(sorted(self.record()), ["base", "catalog", "rules"])
-        self.assertIn("- `perf`: Performance work.", (self.root / "_echo/index.md").read_text(encoding="utf-8"))
+        self.assertIn("- `perf`: Performance work.", index.render(self.proj))
         self.assertEqual(bundles.install(self.proj, self.src, "rules"), ["rules is already installed"])
 
     def test_upgrade_applies_untouched_items(self):
@@ -162,7 +163,7 @@ class InstallTests(unittest.TestCase):
             bundles.remove(self.proj, "sk")
         bundles.remove(self.proj, "sk", mode="take")
         self.assertFalse(skill.exists())
-        self.assertEqual((self.root / "_echo/skills.txt").read_text(encoding="utf-8"), "")
+        self.assertFalse(any((self.root / "_echo/bindings").glob("*")))
 
     def test_skill_needs_skill_md(self):
         make_bundle(self.src, "sk", files={"skills/s1/notes.md": "x\n"})
@@ -185,7 +186,7 @@ class ProjectInstallTests(unittest.TestCase):
     def test_install_with_bundles(self):
         repo = make_git_dir(self)
         out = install(SOURCE, repo, ["slots", "unity-limits"])
-        self.assertEqual(out[:6], ["installed core 3", "installed catalog 5", "installed pr 5", "installed slots 9",
+        self.assertEqual(out[:6], ["installed core 3", "installed catalog 6", "installed pr 5", "installed slots 9",
                                    "installed file-limits 2", "installed unity-limits 2"])
         for p in ("_echo/bundles/slots/bundle.json", "_echo/scripts/slots.py", "_echo/checks/slot_guard.py",
                   "_echo/checks/core_validation.py", "_echo/checks/max_assembly_lines_unity.py", "_echo/knowledge/slots.md",

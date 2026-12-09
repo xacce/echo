@@ -1,6 +1,7 @@
 import json
 import unittest
 
+from echo_lib import history
 from echo_lib.errors import EchoError
 from echo_lib.gitinfo import head_sha
 from echo_lib.project import Project
@@ -9,9 +10,7 @@ from tests.helpers import make_repo
 
 
 def events(proj):
-    if not proj.history_path.exists():
-        return []
-    return [json.loads(l) for l in proj.history_path.read_text(encoding="utf-8").splitlines()]
+    return history.events(proj)
 
 
 class RecordTests(unittest.TestCase):
@@ -46,7 +45,7 @@ class RecordTests(unittest.TestCase):
         with self.assertRaises(EchoError):
             add_hint(proj0, ["server"], [], "x")
         self.assertEqual(list(proj0.hints_dir.iterdir()), [])
-        self.assertFalse(proj0.history_path.exists())
+        self.assertEqual(history.events(proj0), [])
 
     def test_hint_explicit_bad_sha(self):
         with self.assertRaises(EchoError):

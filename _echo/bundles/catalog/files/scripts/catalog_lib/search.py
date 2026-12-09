@@ -1,5 +1,5 @@
 """Search the knowledge by one or two words. Every section (an area's common text, or one tag's text in an area)
-has search keys a cheap model wrote (`keys`, `_echo/search/keys.json`); a query matches keys, the area and tag
+has search keys a cheap model wrote (`keys`, `_echo/search/AREA/TAG.json`, one file per section); a query matches keys, the area and tag
 names and the text, scored, weak matches cut. No model runs at query time."""
 import hashlib
 import json
@@ -10,8 +10,9 @@ import tempfile
 from pathlib import Path
 
 from echo_lib.errors import EchoError
-from echo_lib.project import ALL, write_text
+from echo_lib.project import ALL, write_if_changed, write_text
 from . import limits
+from .knowledge import ANY_DIR, COMMON
 
 KEY_FULL, KEY_WORD, NAME, TEXT, TEXT_MAX = 10, 4, 3, 1, 3  # scores, see docs/design/search.md
 STRONG = NAME  # a section needs a key or name hit; text alone only when nothing has one
@@ -24,7 +25,26 @@ PROMPT = Path(__file__).resolve().parent.parent / "prompts" / "keys.md"
 
 
 def keys_path(project) -> Path:
+    """The old file of every section's keys; still read under the section files, `keys` folds it into them."""
     return project.echo_dir / "search" / "keys.json"
+
+
+def keys_dir(project) -> Path:
+    return project.echo_dir / "search"
+
+
+def section_keys_path(project, area: str, tag: str | None) -> Path:
+    """One file per section: branches that change different sections never touch the same keys file."""
+    return keys_dir(project) / (ANY_DIR if area == ALL else area) / f"{tag or COMMON}.json"
+
+
+def _section_files(project) -> dict[str, Path]:
+    out = {}
+    d = keys_dir(project)
+    for p in sorted(d.glob("*/*.json")) if d.is_dir() else []:
+        area = ALL if p.parent.name == ANY_DIR else p.parent.name
+        out[section_id(area, None if p.stem == COMMON else p.stem)] = p
+    return out
 
 
 def stem(w: str) -> str:
@@ -63,7 +83,23 @@ def text_hash(text: str) -> str:
 
 def load_keys(project) -> dict:
     p = keys_path(project)
-    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    keys = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    keys.update({sid: json.loads(f.read_text(encoding="utf-8")) for sid, f in _section_files(project).items()})
+    return keys
+
+
+def save_all(project, keys: dict) -> None:
+    """Writes every section's file, drops the files of sections that are gone and the old single file."""
+    for sid, f in _section_files(project).items():
+        if sid not in keys:
+            f.unlink()
+            if not any(f.parent.iterdir()):
+                f.parent.rmdir()
+    for sid, v in keys.items():
+        area, _, tag = sid.partition("\t")
+        write_if_changed(section_keys_path(project, area, tag or None),
+                         json.dumps(v, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+    keys_path(project).unlink(missing_ok=True)
 
 
 def stale(project, keys: dict | None = None) -> list[tuple[str, str | None, str]]:
@@ -201,9 +237,8 @@ def section_text(project, area: str, tag: str | None) -> str:
 
 
 def save_keys(project, area: str, tag: str | None, text: str, got: list[str]) -> None:
-    keys = load_keys(project)
-    keys[section_id(area, tag)] = {"hash": text_hash(text), "keys": got}
-    write_text(keys_path(project), json.dumps(keys, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+    write_text(section_keys_path(project, area, tag),
+               json.dumps({"hash": text_hash(text), "keys": got}, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
 
 
 def make_keys(project, everything: bool = False, backend: str = "claude", model: str = "haiku",
@@ -239,5 +274,5 @@ def make_keys(project, everything: bool = False, backend: str = "claude", model:
                     failed += 1
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-    write_text(keys_path(project), json.dumps(keys, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+    save_all(project, keys)
     return {"made": made, "failed": failed, "stale": len(stale(project, keys))}

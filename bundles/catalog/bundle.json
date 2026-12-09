@@ -1,10 +1,9 @@
 {
  "name": "catalog",
- "version": "5",
- "description": "Knowledge by area and tag in place of CLAUDE.md: index.md, prompt, hints, stats, catalog skills.",
- "link": "Before any task, read `_echo/index.md` and follow it.",
+ "version": "6",
+ "description": "Knowledge by area and tag in place of CLAUDE.md: index, prompt, hints, stats, catalog skills.",
+ "link": "Before any task, run `python _echo/echo.py index` and follow what it prints.",
  "generated": [
-  "index.md",
   "base.json"
  ],
  "triggers": [

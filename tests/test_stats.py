@@ -4,7 +4,7 @@ import unittest
 from catalog_lib.base import prompt
 from echo_lib.errors import EchoError
 from echo_lib.project import Project
-from catalog_lib.stats import stats
+from catalog_lib.stats import hit_lines, stats
 from tests.helpers import make_repo, write_md
 
 
@@ -16,7 +16,7 @@ class StatsTests(unittest.TestCase):
         write_md(self.root, "client.md", "client\n## tests\nC\n")
 
     def hits(self):
-        return [json.loads(l) for l in self.proj.hits_path.read_text(encoding="utf-8").splitlines()]
+        return [json.loads(l) for l in hit_lines(self.proj)]
 
     def test_prompt_logs_served_and_missing(self):
         prompt(self.proj, ["server", "client"], ["tests", "perf"])
@@ -27,12 +27,12 @@ class StatsTests(unittest.TestCase):
 
     def test_prompt_without_count_logs_nothing(self):
         prompt(self.proj, ["server"], ["tests"], count=False)
-        self.assertFalse(self.proj.hits_path.exists())
+        self.assertEqual(hit_lines(self.proj), [])
 
     def test_failed_prompt_logs_nothing(self):
         with self.assertRaises(EchoError):
             prompt(self.proj, ["nope"], [])
-        self.assertFalse(self.proj.hits_path.exists())
+        self.assertEqual(hit_lines(self.proj), [])
 
     def test_stats_counts_sorted_ascending(self):
         prompt(self.proj, ["server"], ["tests"])

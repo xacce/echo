@@ -10,25 +10,34 @@ class ProjectTests(unittest.TestCase):
     def setUp(self):
         self.root = make_repo(self)
         self.p = Project(self.root).areas_path
+        self.d = Project(self.root).areas_dir
 
     def test_dictionary_add_remove_roundtrip(self):
-        d = Dictionary(self.p)
+        self.p.write_text("zeta Old one\n!gone\n", encoding="utf-8")
+        d = Dictionary(self.d, self.p)
         d.add("server")
         d.add("tests")
         d.mark_removed("tests")
         d.save()
-        d2 = Dictionary(self.p)
-        self.assertEqual(d2.active, ["server"])
-        self.assertEqual(d2.removed, ["tests"])
-        self.assertEqual(self.p.read_text(encoding="utf-8").splitlines(), ["server", "!tests"])
+        self.assertFalse(self.p.exists())  # the old file is folded into one file per name
+        d2 = Dictionary(self.d, self.p)
+        self.assertEqual(d2.active, ["server", "zeta"])
+        self.assertEqual(d2.removed, ["gone", "tests"])
+        self.assertEqual(d2.description("zeta"), "Old one")
+        self.assertEqual((self.d / "tests.json").read_text(encoding="utf-8"), '{"removed": true}\n')
         d2.add("tests")
         self.assertTrue(d2.is_active("tests"))
-        self.assertEqual(d2.removed, [])
+        self.assertEqual(d2.removed, ["gone"])
 
     def test_dictionary_cyrillic_line_fails(self):
         self.p.write_text("server\nтест\n", encoding="utf-8")
         with self.assertRaisesRegex(EchoError, r"areas\.txt:2"):
-            Dictionary(self.p)
+            Dictionary(self.d, self.p)
+        self.p.unlink()
+        self.d.mkdir(exist_ok=True)
+        (self.d / "x.json").write_text('{"description": "тест"}', encoding="utf-8")
+        with self.assertRaisesRegex(EchoError, r"x\.json"):
+            Dictionary(self.d, self.p)
 
     def test_check_name(self):
         check_name("NetCore.Server", "area")

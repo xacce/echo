@@ -1,1 +1,1 @@
-Before any task, read `_echo/index.md` and follow it.
+Before any task, run `python _echo/echo.py index` and follow what it prints.

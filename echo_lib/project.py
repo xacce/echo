@@ -17,32 +17,68 @@ def write_text(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
-class Dictionary:
-    """areas.txt / tags.txt: `name description` is active, `!name` is removed."""
+def entry_file(directory: Path, name: str, suffix: str = ".json") -> Path:
+    return directory / f"{name}{suffix}"
 
-    def __init__(self, path: Path):
-        self.path = path
-        self.active: list[str] = []
-        self.removed: list[str] = []
+
+class Dictionary:
+    """Areas or tags. One file per name (`_echo/areas/NAME.json`: `{"description": ...}` is active,
+    `{"removed": true}` is removed), so branches that add or change different names never touch the same file
+    and merge without conflicts. Sorted by name. The old single file (`areas.txt`: `name description` per
+    line, `!name` = removed) is still read under the files; `save` moves it into them."""
+
+    def __init__(self, directory: Path, legacy: Path | None = None):
+        self.dir = directory
+        self.legacy = legacy
         self.descriptions: dict[str, str] = {}
-        if not path.exists():
-            return
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
-        for n, line in enumerate(lines, 1):
+        self.gone: set[str] = set()
+        if legacy is not None and legacy.exists():
+            self._read_legacy(legacy)
+        if directory.is_dir():
+            for p in sorted(directory.glob("*.json")):
+                self._read_entry(p)
+        self._order()
+
+    def _read_legacy(self, path: Path) -> None:
+        for n, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
             line = line.strip()
             if not line:
                 continue
             if has_cyrillic(line):
                 raise EchoError(f"{path}:{n}: cyrillic is not allowed")
             if line.startswith("!"):
-                self.removed.append(line[1:].split()[0])
+                name = line[1:].split()[0]
+                self.descriptions.pop(name, None)
+                self.gone.add(name)
             else:
                 name, *desc = line.split(None, 1)
-                self.active.append(name)
+                self.gone.discard(name)
                 self.descriptions[name] = desc[0].strip() if desc else ""
 
+    def _read_entry(self, path: Path) -> None:
+        name = path.name[:-len(".json")]
+        raw = path.read_text(encoding="utf-8-sig")
+        if has_cyrillic(raw):
+            raise EchoError(f"{path}: cyrillic is not allowed")
+        try:
+            rec = json.loads(raw)
+        except ValueError as e:
+            raise EchoError(f"{path}: {e}")
+        if not isinstance(rec, dict):
+            raise EchoError(f"{path}: expected an object")
+        if rec.get("removed"):
+            self.descriptions.pop(name, None)
+            self.gone.add(name)
+        else:
+            self.gone.discard(name)
+            self.descriptions[name] = str(rec.get("description", ""))
+
+    def _order(self) -> None:
+        self.active: list[str] = sorted(self.descriptions)
+        self.removed: list[str] = sorted(self.gone)
+
     def is_active(self, name: str) -> bool:
-        return name in self.active
+        return name in self.descriptions
 
     def children(self, name: str) -> list[str]:
         """Active direct children of area `name`."""
@@ -61,22 +97,29 @@ class Dictionary:
         return self.descriptions.get(name, "")
 
     def add(self, name: str, description: str = "") -> None:
-        if name in self.removed:
-            self.removed.remove(name)
-        if name not in self.active:
-            self.active.append(name)
+        self.gone.discard(name)
         self.descriptions[name] = description
+        self._order()
 
     def mark_removed(self, name: str) -> None:
-        if name in self.active:
-            self.active.remove(name)
         self.descriptions.pop(name, None)
-        if name not in self.removed:
-            self.removed.append(name)
+        self.gone.add(name)
+        self._order()
 
     def save(self) -> None:
-        active = "".join(f"{a} {self.descriptions[a]}\n" if self.descriptions.get(a) else f"{a}\n" for a in self.active)
-        write_text(self.path, active + "".join(f"!{r}\n" for r in self.removed))
+        """Writes the files whose content changed; the old single file is folded in and deleted."""
+        for name in [*self.descriptions, *self.gone]:
+            rec = {"removed": True} if name in self.gone else {"description": self.descriptions[name]}
+            write_if_changed(entry_file(self.dir, name), json.dumps(rec, ensure_ascii=False) + "\n")
+        if self.legacy is not None and self.legacy.exists():
+            self.legacy.unlink()
+
+
+def write_if_changed(path: Path, text: str) -> bool:
+    if path.exists() and path.read_text(encoding="utf-8") == text:
+        return False
+    write_text(path, text)
+    return True
 
 
 class Project:
@@ -88,7 +131,16 @@ class Project:
         return self.root / "_echo"
 
     @property
+    def areas_dir(self) -> Path:
+        return self.echo_dir / "areas"
+
+    @property
+    def tags_dir(self) -> Path:
+        return self.echo_dir / "tags"
+
+    @property
     def areas_path(self) -> Path:
+        """The old single file of areas; read under `areas/`, folded into it on the next change."""
         return self.echo_dir / "areas.txt"
 
     @property
@@ -104,12 +156,34 @@ class Project:
         return self.echo_dir / "hints"
 
     @property
+    def history_dir(self) -> Path:
+        """The journal: one file per event, so branches never append to the same file."""
+        return self.echo_dir / "history"
+
+    @property
     def history_path(self) -> Path:
+        """The old journal, one event per line; `layout` splits it into `history/`."""
         return self.echo_dir / "history.jsonl"
 
     @property
+    def hits_dir(self) -> Path:
+        """Usage log of `prompt` and `search`: one file per branch (`hits/BRANCH.jsonl`)."""
+        return self.echo_dir / "hits"
+
+    @property
     def hits_path(self) -> Path:
+        """The old usage log of every branch in one file; still read, `layout` moves it into `hits/`."""
         return self.echo_dir / "hits.jsonl"
+
+    @property
+    def bindings_dir(self) -> Path:
+        """Catalog skill bindings, one file per binding."""
+        return self.echo_dir / "bindings"
+
+    @property
+    def skills_path(self) -> Path:
+        """The old skill bindings, `NAME AREA TAG` per line; still read, folded into `bindings/` on a change."""
+        return self.echo_dir / "skills.txt"
 
     @property
     def base_path(self) -> Path:
@@ -160,7 +234,36 @@ class Project:
         return self.config().get("mode") == "private"
 
     def areas(self) -> Dictionary:
-        return Dictionary(self.areas_path)
+        return Dictionary(self.areas_dir, self.areas_path)
 
     def tags(self) -> Dictionary:
-        return Dictionary(self.tags_path)
+        return Dictionary(self.tags_dir, self.tags_path)
+
+
+def _binding_file(project, line: str) -> Path:
+    # `*` (any area or tag) cannot be in a Windows file name; `_any` cannot be a name (names start alnum)
+    return project.bindings_dir / ("~".join("_any" if p == ALL else p for p in line.split()) + ".txt")
+
+
+def skill_lines(project) -> list[str]:
+    """Catalog skill bindings, `NAME AREA TAG` each: one file per binding in `bindings/` (branches binding
+    different skills never touch the same file), under them the old `skills.txt`. Sorted."""
+    lines = []
+    if project.skills_path.exists():
+        lines += [" ".join(l.split()) for l in project.skills_path.read_text(encoding="utf-8-sig").splitlines()
+                  if l.strip() and not l.strip().startswith("#")]
+    if project.bindings_dir.is_dir():
+        lines += [" ".join(p.read_text(encoding="utf-8-sig").split()) for p in project.bindings_dir.glob("*.txt")]
+    return sorted(dict.fromkeys(l for l in lines if l))
+
+
+def save_skill_lines(project, lines: list[str]) -> None:
+    want = {_binding_file(project, l): l + "\n" for l in dict.fromkeys(" ".join(l.split()) for l in lines)}
+    if project.bindings_dir.is_dir():
+        for p in project.bindings_dir.glob("*.txt"):
+            if p not in want:
+                p.unlink()
+    for p, text in want.items():
+        write_if_changed(p, text)
+    if project.skills_path.exists():
+        project.skills_path.unlink()

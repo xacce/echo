@@ -62,7 +62,7 @@ TESTS_AGENT = HERE / "mattflow_tests.py"
 BUDGET, BUDGET_PICK = 300, 180  # seconds: a tests run over it is killed
 OVER = 3  # `tests run` exit code: over the budget
 SHORT_TTL = "5m"  # one-prompt tasks: the cache is not read again an hour later
-IGNORED = ("_echo/hits.jsonl",)
+IGNORED = ("_echo/hits.jsonl", "_echo/hits/")  # echo's usage stats: the old file, the branches' files
 KEEP = {"ECHO_PR_KEEP_SLOT": "1"}  # the work's slot stays until its human check accepts it
 
 
@@ -224,7 +224,7 @@ def slot_for(task_name: str, branch: str, base: str) -> Path | str:
 
 def dirty(cwd: Path) -> list[str]:
     lines = git("status", "--porcelain", "--untracked-files=all", cwd=cwd).splitlines()
-    return [l for l in lines if l[3:].strip('"') not in IGNORED]
+    return [l for l in lines if not l[3:].strip('"').startswith(IGNORED)]
 
 
 # --- findings ---

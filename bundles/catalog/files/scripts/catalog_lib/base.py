@@ -18,9 +18,10 @@ def build(project) -> None:
 
 def _sources_mtime(project) -> int:
     paths = [project.areas_path, project.tags_path]
-    if project.knowledge_dir.exists():
-        paths.append(project.knowledge_dir)
-        paths += [p for p in project.knowledge_dir.rglob("*")]
+    for d in (project.areas_dir, project.tags_dir, project.knowledge_dir):
+        if d.exists():
+            paths.append(d)
+            paths += [p for p in d.rglob("*")]
     return max((p.stat().st_mtime_ns for p in paths if p.exists()), default=0)
 
 

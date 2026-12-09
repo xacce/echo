@@ -89,7 +89,7 @@ if t["type"] == "work":
     else:
         commit("task" + tid + ".txt", "changed after the notes")
     tasks("section", tid, "result", "made " + t["title"])
-elif t["type"] == "human-check":
+elif t["type"] == "owner-check":
     first = t["fields"].get("rounds", 0) == 0 and "Login API" in t["title"]
     tasks("section", tid, "opinion", "CHANGES\\nI'd rather name the handler login." if first else "OK")
 tasks("move", tid, "done")

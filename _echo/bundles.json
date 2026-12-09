@@ -58,17 +58,17 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "2ff8de43f6fcf772",
-   "file:scripts/mattflow.py": "c7f773317a377fed",
+   "file:knowledge/matt-flow.md": "8c765acd179eafad",
+   "file:scripts/mattflow.py": "d651c06292ea77b7",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
-   "file:scripts/tasks.d/matt-flow.json": "586a24fc6b178bb8",
-   "file:skills/plan-tasks/SKILL.md": "078d6398e0255491",
+   "file:scripts/tasks.d/matt-flow.json": "38e6b3418111f921",
+   "file:skills/plan-tasks/SKILL.md": "23ec8bdf8249a758",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "mattpocock-skills": {
   "includes": [

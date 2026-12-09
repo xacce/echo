@@ -137,6 +137,17 @@ python _echo/echo.py skill bind review --area server --tag merge
 python _echo/echo.py skill list
 ```
 
+## Branches
+
+Two branches are core settings, `branches` in `_echo/config.json`: `{"branches": {"dev": "dev", "staging": "main"}}`.
+The dev branch is where development goes: `pr start`, slots, `tests --task` and matt-flow chains start from it, and
+PRs go into it. The staging branch is the publishing one: what lands in it is a release. Both default to the repo's
+main branch, so a project that sets nothing works as before. A branch must exist on origin (a missing one is
+reported with the `git push` that creates it), and `branches` takes only `dev` and `staging`. For now only the dev
+branch is used; staging is read and validated but nothing moves work from dev to staging yet (that is the release
+step, built next), so with dev apart from main a release still publishes main as it was. Plain pushes (the
+pre-push check) are allowed to main and the dev branch, not to a staging branch other than main.
+
 ## Triggers and checks
 
 `_echo/triggers.txt` binds scripts to triggers, one per line: `TRIGGER SCRIPT [ARG ...]` (shell-quoted), the
@@ -198,7 +209,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
 | `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
 | `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's tasks with filters and its task graph; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
-| `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, its tests run as a task (red: back to the agent), a PR into the chain's branch and a human check; slow tests on the whole chain; the chain ends with a PR into main |
+| `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, its tests run as a task (red: back to the agent), a PR into the chain's branch and a human check; slow tests on the whole chain; the chain starts from the dev branch and ends with a PR into it |
 | `problems` | (+catalog) area `problems`: `run problems add|list|close`: red flags any script records (a session resumed past its cache TTL); Studio shows the open ones in red |
 | `mattpocock-skills` | (+catalog) [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
@@ -216,8 +227,8 @@ Through `python _echo/echo.py run pr`:
 
 | Command | What |
 |---|---|
-| `start TASK [--branch B] [--base BASE]` | start `task/TASK` from the current main or BASE (with `slots`: reserve a slot); a branch already on origin is continued |
-| `open --title T [--body B] [--draft] [--base BASE]` | on a task branch: run `echo:pre-pr` checks, push, `gh pr create` into BASE (default: the base given to `start`, else main) with a hidden mark, run `echo:post-pr`; on an open PR only push |
+| `start TASK [--branch B] [--base BASE]` | start `task/TASK` from the current dev branch or BASE (with `slots`: reserve a slot); a branch already on origin is continued |
+| `open --title T [--body B] [--draft] [--base BASE]` | on a task branch: run `echo:pre-pr` checks, push, `gh pr create` into BASE (default: the base given to `start`, else the dev branch) with a hidden mark, run `echo:post-pr`; on an open PR only push |
 | `verify NUMBER` | for whoever merges: the PR was opened by `open` (its mark matches its branch) |
 
 A branch is pushed only by `open` (`pr_push_guard.py`, pre-push); the main branch, tags and deletions pass.
@@ -235,7 +246,7 @@ slot frees it (`echo:post-pr`). Through `python _echo/echo.py run slots`:
 | `init` | create the missing slots |
 | `status` | slots and who holds them |
 | `reserve TASK --detach COMMIT` | borrow a free prepared slot at COMMIT without a branch (the tests' parallel runs) |
-| `reserve TASK [--branch B] [--base BASE]` | take a free slot, start `task/TASK` from the current main or BASE (a branch on origin is continued); fails when all are taken; `pr open` with ECHO_PR_KEEP_SLOT=1 keeps the slot |
+| `reserve TASK [--branch B] [--base BASE]` | take a free slot, start `task/TASK` from the current dev branch or BASE (a branch on origin is continued); fails when all are taken; `pr open` with ECHO_PR_KEEP_SLOT=1 keeps the slot |
 | `release [--slot N] [--force]` | free a slot without a PR; the branch stays |
 | `count [N]` | print the slot count, or set it in `_echo/config.json` |
 
@@ -323,7 +334,7 @@ to the same agent session and the task runs again (99 rounds: blocked), green op
 (5 refused PRs: blocked); a
 `human-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3 rounds (the tests run
 again), then merges the PR; a `tests-slow` task runs the chain's tests and every slow test, its failures go to the
-last task, which brings `chain/<name>` to main with a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in `_echo/config.json`:
+last task, which brings `chain/<name>` to the dev branch with a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in `_echo/config.json`:
 `findings_agent`, `findings_model`).
 
 ### Runner

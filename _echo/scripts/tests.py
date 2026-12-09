@@ -9,7 +9,7 @@
   lint  [--staged]          every test is classified (only tests in staged files with --staged)
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (tests in files the current branch
-changed since it left main: the task's tests), --id ID (only these tests, NAME:ID as `list` prints them). ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs
+changed since it left the dev branch: the task's tests), --id ID (only these tests, NAME:ID as `list` prints them). ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs
 some speed, e.g. very-slow, sets it for the PR check).
 
 Tags are the test framework's categories. Speed, exactly one: fast, medium, slow, very-slow. Each speed is a

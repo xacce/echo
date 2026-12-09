@@ -1,0 +1,6 @@
+{
+ "branches": {
+  "dev": "dev",
+  "staging": "main"
+ }
+}

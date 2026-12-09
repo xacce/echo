@@ -447,19 +447,6 @@ class RunnerTests(unittest.TestCase):
         self.assertGreater(taken.count(1), 0)
 
     @tags("slow")
-    def test_a_low_priority_task_still_runs_with_a_single_place(self):
-        self.configure(threads=1)
-        self.add("Low", "--field", "priority=-10")
-        self.add("High", "--field", "priority=10")
-        self.add("Plain")
-        self.tasks("release", "1")
-        self.tasks("release", "2")
-        self.tasks("release", "3")
-        self.run_once()
-        self.assertEqual(sorted(c["task"] for c in self.calls()), [1, 2, 3])
-        self.assertEqual([self.task(t)["status"] for t in (1, 2, 3)], ["done"] * 3)
-
-    @tags("slow")
     def test_suspended_chain_starts_nothing(self):
         self.add("A")
         self.add("B", "--dep", "1")

@@ -360,27 +360,44 @@ class MattFlowPlanTests(unittest.TestCase):
         (self.repo / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
         made = json.loads(self.run_echo("mattflow", "plan", "plan.json").stdout)
         prio = {t["id"]: t["priority"] for t in json.loads(self.run_echo("tasks", "list", "--json").stdout)}
-        # a's work, tests and check: its own 5; the slow tests and the chain's end: the plan's 2
-        self.assertEqual(prio, {1: 5, 2: 5, 3: 5, made["slow"]: 2, made["end"]: 2})
+        self.assertEqual(prio, {1: 5, 2: 5, 3: 5, made["slow"]: 5, made["end"]: 5})  # the chain's last two: the highest
+
+    def priorities(self, plan: dict) -> dict:
+        """title -> the priority field the plan gives it (None: no field), without making any task."""
+        code, err, calls = self.plan_calls(plan)
+        self.assertEqual(code, 0, err)
+        out = {}
+        for c in calls:
+            if c[0] == "add":
+                fields = [c[i + 1] for i, x in enumerate(c) if x == "--field"]
+                out[c[1]] = next((int(f.split("=")[1]) for f in fields if f.startswith("priority=")), None)
+        return out
 
     @tags("medium")
-    def test_plan_priority_of_a_task_falls_back_to_the_plans_and_is_checked_first(self):
-        code, err, calls = self.plan_calls({"name": "p", "priority": 2, "tasks": [
+    def test_plan_priority_of_a_task_falls_back_to_the_plans(self):
+        got = self.priorities({"name": "p", "priority": 2, "tasks": [
             {"key": "a", "title": "A", "priority": 5}, {"key": "b", "title": "B", "after": ["a"]},
             {"key": "c", "title": "C", "priority": 0, "after": ["a"]}]})
-        self.assertEqual(code, 0, err)
-        by_title = {}  # title -> the --field values of its work, tests and check tasks
-        for c in calls:
-            if c[0] == "add" and c[1] in ("A", "B", "C", "Tests: A", "Tests: B", "Tests: C", "Human check: A",
-                                          "Human check: B", "Human check: C", "Slow tests: p", "Finish: p"):
-                by_title[c[1]] = [c[i + 1] for i, x in enumerate(c) if x == "--field"]
-        has = lambda title, field: field in by_title[title]  # noqa: E731
-        for title in ("A", "Tests: A", "Human check: A"):
-            self.assertTrue(has(title, "priority=5"), title)
-        for title in ("B", "Tests: B", "Human check: B", "Slow tests: p", "Finish: p"):
-            self.assertTrue(has(title, "priority=2"), title)
-        for title in ("C", "Tests: C", "Human check: C"):  # its own 0 beats the plan's 2: nothing is written
-            self.assertFalse(any(f.startswith("priority=") for f in by_title[title]), title)
+        self.assertEqual({t: got[t] for t in ("A", "Tests: A", "Human check: A")}, dict.fromkeys(
+            ("A", "Tests: A", "Human check: A"), 5))
+        self.assertEqual({got[t] for t in ("B", "Tests: B", "Human check: B")}, {2})
+        self.assertEqual({got[t] for t in ("C", "Tests: C", "Human check: C")}, {None})  # its own 0 beats the plan's 2
+        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (5, 5))  # the highest of the plan and its tasks
+
+    @tags("medium")
+    def test_the_chains_last_tasks_get_the_highest_priority_even_with_only_per_task_ones(self):
+        got = self.priorities({"name": "p", "tasks": [
+            {"key": "a", "title": "A", "priority": 5}, {"key": "b", "title": "B", "priority": 3, "after": ["a"]}]})
+        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (5, 5))
+        got = self.priorities({"name": "p", "tasks": [{"key": "a", "title": "A", "priority": -4}]})
+        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (-4, -4))
+        got = self.priorities({"name": "p", "priority": 2, "tasks": [{"key": "a", "title": "A", "priority": 1}]})
+        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (2, 2))  # the plan's own is the highest here
+        got = self.priorities({"name": "p", "tasks": [{"key": "a", "title": "A"}]})
+        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (None, None))  # no priority anywhere: none written
+
+    @tags("medium")
+    def test_plan_priority_is_checked_before_any_task_is_made(self):
         for bad in ("high", 11, True):
             code, err, calls = self.plan_calls({"name": "q", "tasks": [{"key": "a", "title": "A", "priority": bad}]})
             self.assertEqual(code, 1)

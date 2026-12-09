@@ -76,9 +76,10 @@ class DB:
 
 
 def project_cli(r: dict, *args: str, timeout: float = 20) -> subprocess.CompletedProcess:
-    """`python _echo/echo.py run ...` in the runner's project, with the python and PATH of its last beat."""
+    """`python _echo/echo.py run ...` in the runner's project, with the python and PATH of its last beat.
+    Without the variables of whatever run started Studio: a pipeline's test selection hides no test here."""
     env = {**os.environ}
-    for k in ("ECHO_ROOT", "ECHO_TASK_SCOPE", "ECHO_TASK"):
+    for k in ("ECHO_ROOT", "ECHO_TASK_SCOPE", "ECHO_TASK", "ECHO_TESTS_NOT", "ECHO_PR_BASE"):
         env.pop(k, None)
     if r.get("path"):
         env["PATH"] = r["path"]

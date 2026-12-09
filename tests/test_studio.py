@@ -44,27 +44,9 @@ class StudioServerTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
-        bound = threading.Event()
-
-        class Server(server.Server):
-            def server_activate(self):
-                super().server_activate()
-                bound.set()
-        patch = mock.patch.object(server, "Server", Server)
-        patch.start()
-        self.addCleanup(patch.stop)
-        # A port free a moment ago can fail to bind (Windows, exclusive use): another one then, never talking
-        # to whatever answers on the taken port (the last test's server, on its way out)
-        for _ in range(5):
-            self.port = free_port()
-            t = threading.Thread(target=server.serve, args=(self.port, self.home), daemon=True)
-            t.start()
-            while t.is_alive() and not bound.wait(0.05):
-                pass
-            if bound.is_set():
-                break
-        else:
-            self.fail("the server does not bind")
+        self.port = free_port()
+        t = threading.Thread(target=server.serve, args=(self.port, self.home), daemon=True)
+        t.start()
         self.addCleanup(lambda: (request(self.port, "POST", "/api/exit", {}), t.join(5)))
         end = time.time() + 10
         while time.time() < end:
@@ -142,7 +124,8 @@ class StudioServerTests(unittest.TestCase):
                                             "load": None, "multiplier": m}) + "\n"
                                 for s, m in ((4.0, 2.0), (3.0, 1.0), (9.0, 1.0))), encoding="utf-8")
         request(self.port, "POST", "/api/beat", {"root": str(repo), "name": "repo", "python": sys.executable})
-        d = request(self.port, "GET", "/api/tests?root=" + quote(str(repo)))[1]
+        with mock.patch.dict(os.environ, {"ECHO_TESTS_NOT": "very-slow"}):  # started by a pipeline: t2 still shows
+            d = request(self.port, "GET", "/api/tests?root=" + quote(str(repo)))[1]
         t1, t2 = d["tests"]
         self.assertEqual({k: t1[k] for k in ("id", "speed", "median", "measured", "runs", "tags")},
                          {"id": "fake:t1", "speed": "medium", "median": 3.0, "measured": 3, "runs": 3,

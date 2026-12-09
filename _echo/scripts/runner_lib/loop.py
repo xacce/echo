@@ -120,9 +120,11 @@ def need_chains(store: Store) -> None:
 
 
 def pick_ready(ready: list[dict], rng: random.Random) -> dict:
-    """One of the ready tasks, at random, weighted by priority: a higher one is taken more often, no one starves."""
-    weights = [tasks_store.priority_weight(tasks_store.priority_of(t["fields"])) for t in ready]
-    return rng.choices(ready, weights=weights)[0]
+    """One of the ready tasks, at random, weighted by priority: a higher one is taken more often, no one starves.
+    Among tasks of one priority the first of `ready` (the lowest id) goes, as before priorities existed."""
+    prio = [tasks_store.priority_of(t["fields"]) for t in ready]
+    chosen = rng.choices(range(len(ready)), weights=[tasks_store.priority_weight(p) for p in prio])[0]
+    return ready[prio.index(prio[chosen])]
 
 
 class Runner:

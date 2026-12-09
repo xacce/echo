@@ -303,7 +303,7 @@ reserved (`run slots status`: held by a suspended chain); `list`, `show`, `chain
 The field `priority` (an integer, 0 by default; `field ID priority N`, `release ID --priority N` for the whole chain,
 `priority` per task or per plan in `mattflow plan`) makes a task more likely to be taken: among the ready tasks the
 runner picks at random, each point multiplying the chance by 1.5 (within +-10), so a low-priority task still gets its
-turn. `list` shows `pN`, Studio a tag.
+turn (equal priorities: lowest id first, as before). `list` shows `pN`, Studio a tag.
 With `ECHO_TASK_SCOPE=ID` a caller sees and changes only task ID and the tasks it made (plus reads their
 dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
 (a failure refuses the move), `echo:task-moved`; scripts get `ECHO_TASK_ID` and, for moves, `ECHO_TASK_FROM`,

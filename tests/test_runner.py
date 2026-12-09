@@ -371,9 +371,9 @@ class RunnerTests(unittest.TestCase):
 import random, sys
 sys.path.insert(0, '_echo/scripts')
 from runner_lib.loop import pick_ready
-fields = [{}, {'priority': 4}, {'priority': -4}, {'priority': 1000}, {'priority': 'high'}]
+fields = [{}, {'priority': 4}, {'priority': -4}, {'priority': 1000}]
 ready = [{'id': i, 'fields': f} for i, f in enumerate(fields)]
-rng, count = random.Random(7), dict.fromkeys(range(5), 0)
+rng, count = random.Random(7), dict.fromkeys(range(4), 0)
 for _ in range(20000):
     count[pick_ready(ready, rng)['id']] += 1
 print(count)
@@ -385,7 +385,22 @@ print(count)
         self.assertGreater(count[1], 3 * count[0])  # 1.5 ** 4 = 5 times the default's weight
         self.assertGreater(count[0], 3 * count[2])  # and the default 5 times a -4
         self.assertAlmostEqual(count[3] / count[1], 1.5 ** 6, delta=1.5 ** 6 / 4)  # 1000 counts as 10
-        self.assertAlmostEqual(count[4] / count[0], 1, delta=0.2)  # not an integer: the default
+        self.assertGreater(count[1], count[0] + count[2])  # a higher priority is taken first in most picks
+
+    @tags("medium")
+    def test_equal_priorities_go_lowest_id_first(self):
+        code = '''
+import random, sys
+sys.path.insert(0, '_echo/scripts')
+from runner_lib.loop import pick_ready
+rng = random.Random(3)
+for fields in ({}, {'priority': 3}, {'priority': 'high'}):  # no priority, the same one, not an integer: all equal
+    ready = [{'id': i, 'fields': fields} for i in (4, 7, 9)]
+    print([pick_ready(ready, rng)['id'] for _ in range(200)].count(4), end=' ')
+'''
+        r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), ["200", "200", "200"])
 
     @tags("slow")
     def test_a_low_priority_task_still_runs_with_a_single_place(self):

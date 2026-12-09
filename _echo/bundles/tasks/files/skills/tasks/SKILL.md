@@ -31,7 +31,7 @@ finish in one session and check by itself. Say in the body what is done when it 
 - **Priority**: the field `priority`, an integer, 0 by default (`run tasks field ID priority N`, `--field priority=N`
   on `add`, `release ID --priority N` for every unfinished task of the chain). Among the ready tasks the runner picks
   at random, weighted: each point multiplies the chance by 1.5 (within +-10), so a higher priority is taken more
-  often and a lower one still gets its turn. Not a strict order: for that, use dependencies. `list` shows `pN`.
+  often and a lower one still gets its turn; of equal priority the lowest id goes first. Not a strict order: for that, use dependencies. `list` shows `pN`.
 - **Type**: a plain word (`task` by default). Workflow bundles give some types their own steps; use the type
   they tell you to.
 - **Fields**: `--field agent=codex --field fallback='["claude"]' --field model=opus` or `run tasks field ID KEY VALUE`.

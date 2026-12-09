@@ -47,8 +47,8 @@ runner to run it; the runner walks the graph, calling each task's type script ar
 - **Priority**: the field `priority`, an integer, 0 by default, checked on every write (`add --field`, `field`,
   `release ID --priority N` on every unfinished task of the chain, `priority` per task or per plan in `mattflow plan`).
   When a place is free, the runner picks among the ready tasks at random with the weight 1.5 ** priority (priority
-  clamped to +-10): a higher priority wins more often, a lower one still gets taken, nothing starves, and ties
-  between equal priorities are random too (no id order). It is a chance, not an order: a strict order is
+  clamped to +-10): a higher priority wins more often, a lower one still gets taken, nothing starves, and among
+  tasks of one priority the lowest id goes first, so without priorities nothing changes. It is a chance, not an order: a strict order is
   dependencies. `list` prints `pN`, Studio a tag; the runner needs tasks 9 (it says so and stops otherwise).
 - **Fields**: free key-value data. A task carries which agent should preferably run it and the fallback agents
   (another backend when the first is out of limits or fails).

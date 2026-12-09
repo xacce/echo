@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from tests.helpers import git, make_git_dir, tags
+from tests.helpers import git, make_git_dir
 
 BUNDLES = Path(__file__).resolve().parent.parent / "bundles"
 FILE_LINES = BUNDLES / "file-limits/files/checks/max_file_lines.py"
@@ -32,7 +32,6 @@ class ChecksTests(unittest.TestCase):
         rc, out = self.run_check(script, *args)
         return rc, out.split("\n\n")[0]
 
-    @tags("fast")
     def test_guidance_once_under_the_violations(self):
         self.put("a.cs", 11)
         self.put("b.cs", 11)
@@ -55,7 +54,6 @@ class ChecksTests(unittest.TestCase):
             self.assertEqual(out.count("area of responsibility"), 1, script.name)
             self.assertNotIn("split the", out, script.name)
 
-    @tags("medium")
     def test_file_lines_staged_and_all(self):
         self.put("old.cs", 20)
         git(self.root, "commit", "-q", "-m", "old")
@@ -69,7 +67,6 @@ class ChecksTests(unittest.TestCase):
                                                       "old.cs: 20 lines, limit 10"]))
         self.assertEqual(self.check(FILE_LINES, "10", "--ext", ".json")[0], 1)
 
-    @tags("medium")
     def test_unity_assemblies(self):
         self.put("Game/Assets/Core/Core.asmdef", text='{"name": "Game.Core"}')
         self.put("Game/Assets/Core/Core.asmdef.meta", text="fileFormatVersion: 2\nguid: abc123\n")
@@ -95,7 +92,6 @@ class ChecksTests(unittest.TestCase):
         self.put("Game/Assets/Ext/D.cs", 2)
         self.assertEqual(self.check(UNITY, "13"), (1, "assembly Game.Core (Game/Assets/Core): 14 lines of C#, limit 13"))
 
-    @tags("fast")
     def test_csproj(self):
         self.put("src/App/App.csproj", text="<Project/>")
         self.put("src/App/A.cs", 6)
@@ -108,7 +104,6 @@ class ChecksTests(unittest.TestCase):
         self.put("src/App/Lib/L.cs", 4)
         self.assertEqual(self.check(CSPROJ, "5"), (0, ""))
 
-    @tags("medium")
     def test_rust(self):
         self.put("Cargo.toml", text="[workspace]\n")
         self.put("crates/a/Cargo.toml", text="[package]\nname = 'a'\n")

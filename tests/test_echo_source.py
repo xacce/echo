@@ -9,7 +9,7 @@ from echo_lib import bundles, source
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
-from tests.helpers import git, make_git_dir, tags
+from tests.helpers import git, make_git_dir
 
 SOURCE = Path(__file__).resolve().parent.parent
 NL = chr(10)
@@ -51,13 +51,11 @@ class SourceRepoTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
-    @tags("medium")
     def test_is_source_needs_echo_py_bundles_and_the_check(self):
         self.assertTrue(source.is_source(self.root))
         (self.root / "_echo/checks/echo_source.py").unlink()
         self.assertFalse(source.is_source(self.root))
 
-    @tags("medium")
     def test_set_and_hint_add_refuse_without_local(self):
         r = echo(self.root, "set", "*", "--tag", "code", "Always rebase.")
         self.assertEqual(r.returncode, 1)
@@ -68,7 +66,6 @@ class SourceRepoTests(unittest.TestCase):
         self.assertIn("bundles/", r.stderr)
         self.assertEqual(list((self.root / "_echo/hints").glob("*.json")), [])
 
-    @tags("medium")
     def test_local_set_and_hint_are_marked(self):
         r = echo(self.root, "set", "*", "--tag", "code", "--local", "Slots live in C:/Projects.")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -77,14 +74,12 @@ class SourceRepoTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"{source.LOCAL} Slots live elsewhere.", (next((self.root / "_echo/hints").glob("*.json"))).read_text(encoding="utf-8"))
 
-    @tags("medium")
     def test_the_core_bundle_knowledge_reaches_every_consumer(self):
         for tag in ("code", "design", "feature"):
             self.assertIn("An echo failure is a defect of echo for every consumer", self.knowledge(tag=tag))
 
 
 class OutsideSourceTests(unittest.TestCase):
-    @tags("medium")
     def test_set_and_hint_add_work_as_before(self):
         root = make_git_dir(self)
         install(SOURCE, root, ["core"])
@@ -96,7 +91,6 @@ class OutsideSourceTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn(source.LOCAL, (root / "_echo/knowledge/_all/code.md").read_text(encoding="utf-8"))
 
-    @tags("medium")
     def test_a_consumer_has_the_rule_and_not_the_check(self):
         root = make_git_dir(self)
         install(SOURCE, root, ["core"])
@@ -105,7 +99,6 @@ class OutsideSourceTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("An echo failure is a defect of echo for every consumer", r.stdout)
 
-    @tags("fast")
     def test_text_for(self):
         self.assertEqual(source.mark_local(f"{source.LOCAL} a"), f"{source.LOCAL} a")
         self.assertEqual(source.mark_local(" a "), f"{source.LOCAL} a")
@@ -132,11 +125,9 @@ class CommitCheckTests(unittest.TestCase):
     def edit(self, path: Path, old: str, new: str) -> None:
         path.write_text(path.read_text(encoding="utf-8").replace(old, new), encoding="utf-8", newline=NL)
 
-    @tags("medium")
     def test_clean_repo_passes(self):
         self.assertEqual(self.check(), (0, ""))
 
-    @tags("medium")
     def test_added_unmarked_text_is_refused(self):
         self.put("*\n\n## code\nAlways rebase.\n")
         rc, out = self.check()
@@ -144,12 +135,10 @@ class CommitCheckTests(unittest.TestCase):
         self.assertIn("_echo/knowledge/_all/code.md: section code", out)
         self.assertIn("bundles/", out)
 
-    @tags("medium")
     def test_marked_text_passes(self):
         self.put(f"*\n\n## code\n{source.LOCAL} Always rebase.\nAnd more.\n")
         self.assertEqual(self.check(), (0, ""))
 
-    @tags("medium")
     def test_removing_text_and_moving_it_pass(self):
         self.put("*\n\n## code\nAlways rebase.\n")
         git(self.root, "commit", "-q", "--no-verify", "-m", "old")
@@ -159,7 +148,6 @@ class CommitCheckTests(unittest.TestCase):
         self.put("*\n\n## code\nAlways rebase.\n", "_echo/knowledge/_all/moved.md")
         self.assertEqual(self.check(), (0, ""))
 
-    @tags("medium")
     def test_text_a_bundle_delivers_passes(self):
         rel = "knowledge/echo-failure.md"
         self.edit(self.root / "bundles/core/files" / rel, "## design", "## design" + NL + "Extra rule.")
@@ -172,7 +160,6 @@ class CommitCheckTests(unittest.TestCase):
         git(self.root, "add", "-A")
         self.assertEqual(self.check(), (0, ""))
 
-    @tags("medium")
     def test_hand_edited_bundle_text_is_refused(self):
         rel = "_echo/knowledge/echo-failure.md"
         text = (self.root / rel).read_text(encoding="utf-8")

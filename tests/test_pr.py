@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git, tags
+from tests.helpers import git
 from tests.test_slots import FAKE_GH, out
 
 SOURCE = Path(__file__).resolve().parent.parent
@@ -62,7 +62,6 @@ class PrTests(unittest.TestCase):
         git(self.repo, "add", name)
         git(self.repo, "commit", "-q", "-m", name)
 
-    @tags("very-slow")
     def test_start_checks_open(self):
         r = self.echo("run", "pr", "start", "t1")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "branch task/t1 from origin/main"), r.stderr)
@@ -94,7 +93,6 @@ class PrTests(unittest.TestCase):
     def gh_user(self, name: str) -> None:
         (self.repo / "_echo/config.json").write_text(json.dumps({"pr": {"gh_user": name}}), encoding="utf-8")
 
-    @tags("very-slow")
     def test_gh_user_from_the_main_checkout(self):
         self.gh_user("owner")  # not committed: a worktree does not have it
         wt = self.tmp / "wt"
@@ -112,7 +110,6 @@ class PrTests(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], [["auth", "token"], ["pr", "view"], ["pr", "create"]])
         self.assertEqual([c[1] for c in calls[1:]], ["tok-owner", "tok-owner"])
 
-    @tags("very-slow")
     def test_gh_user_not_logged_in_stops_before_the_push(self):
         self.gh_user("owner")
         self.echo("run", "pr", "start", "t1")
@@ -122,7 +119,6 @@ class PrTests(unittest.TestCase):
         self.assertIn("gh: account owner (pr.gh_user in _echo/config.json) is not logged in", r.stderr)
         self.assertNotIn("task/t1", out(self.origin, "ls-remote", "--heads", "."))
 
-    @tags("very-slow")
     def test_gh_failing_to_read_the_pr_is_not_no_pr(self):
         self.echo("run", "pr", "start", "t1")
         self.commit("NOTE.md")
@@ -132,7 +128,6 @@ class PrTests(unittest.TestCase):
         calls = [json.loads(l) for l in self.log.read_text(encoding="utf-8").splitlines()]
         self.assertNotIn(["pr", "create"], [c[:2] for c in calls])
 
-    @tags("very-slow")
     def test_open_refuses_on_main_and_without_commits(self):
         self.assertIn("not on a task branch (on main)", self.echo("run", "pr", "open", "--title", "F").stderr)
         self.echo("run", "pr", "start", "t1")

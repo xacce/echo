@@ -79,12 +79,34 @@ class CompressTests(unittest.TestCase):
         self.assertEqual([(t["type"], t["status"]) for t in self.tasks()], [("compress", "done"), ("keys", "done")])
 
     def test_accepted_hint_joins_the_text_there(self):
-        self.echo("set", "billing", "Old rule here.")
-        self.run_once()  # its keys task
+        self.echo("set", "billing", "Old rule here. More.")
+        self.run_once()  # its compress and keys tasks
         hid = self.echo("hint", "add", "--area", "billing", "New rule.")
         tid = self.echo("run", "compress", "hint", hid, "--area", "billing")
         self.assertEqual(next(s["text"] for s in self.task(tid)["sections"] if s["name"] == "description"),
-                         "Old rule here.\nNew rule.")
+                         "old rule here\nNew rule.")
+
+    def test_set_knowledge_is_compressed_then_keyed(self):
+        self.echo("set", "billing", "Amounts are int cents. Never float.", "--tag", "code")
+        self.assertIn("Amounts are int cents. Never float.", self.knowledge())  # raw until the runner runs
+        self.run_once()
+        self.assertIn("amounts are int cents\n", self.knowledge())
+        self.assertNotIn("Never float", self.knowledge())
+        self.assertEqual([(t["type"], t["status"]) for t in self.tasks()], [("compress", "done"), ("keys", "done")])
+        keys = json.loads((self.repo / "_echo/search/keys.json").read_text(encoding="utf-8"))
+        self.assertEqual(keys["billing\tcode"]["keys"], ["money", "cents"])
+
+    def test_sets_before_the_runner_make_one_compress_task_of_the_last_text(self):
+        self.echo("set", "billing", "First text. X.")
+        self.echo("set", "billing", "Second text. Y.")
+        self.assertEqual([t["type"] for t in self.tasks()], ["compress"])
+        self.run_once()
+        self.assertIn("second text", self.knowledge())
+
+    def test_set_through_then_is_not_compressed_again(self):
+        self.echo("run", "compress", "add", "Some long text. Rest.", "--then", json.dumps(["set", "billing", "{text}"]))
+        self.run_once()
+        self.assertEqual([t["type"] for t in self.tasks()], ["compress", "keys"])
 
     def test_add_any_text_with_then(self):
         tid = self.echo("run", "compress", "add", "Some long text. Rest.", "--then",

@@ -1,5 +1,6 @@
 """Compress: a cheap model rewrites a text as telegraphic fragments (prompts/compress.md) in a runner task; what
-is done with the result is the caller's (`--then`). Knowledge that changed gets its search keys the same way.
+is done with the result is the caller's (`--then`). Knowledge that changed is compressed and set back the same
+way, then gets its search keys.
 
     python _echo/echo.py run compress add TEXT [--then JSON ...]   a `compress` task; prints its id
     python _echo/echo.py run compress hint ID --area A [--tag T] [--text TEXT]
@@ -10,7 +11,9 @@ is done with the result is the caller's (`--then`). Knowledge that changed gets 
 the text is compressed; `{text}` is the compressed text. A failed command blocks the task. The compressed text
 is the task's `result` section.
 Type script of `compress` and `keys` (registered in tasks.d/compress.json): `compress.py prepare|finish`.
-Trigger echo:knowledge-changed (`compress.py changed AREA TAG PATH REF`): a `keys` task for the area and tag.
+Trigger echo:knowledge-changed (`compress.py changed AREA TAG PATH REF`): a `compress` task for the changed text
+(fields area, tag, file; it reads the text when it starts and sets the result back into the same file), or a `keys`
+task when the change comes from a compress task (ECHO_COMPRESSED in the environment) or the text is gone.
 Settings: "compress" in _echo/config.json: agent (claude), model (haiku), effort.
 """
 import argparse
@@ -31,6 +34,7 @@ from echo_lib.project import Project  # noqa: E402
 
 PROMPTS = HERE / "prompts"
 SPLIT = "\n\n---\n\n"
+COMPRESSED = "ECHO_COMPRESSED"  # set while a compress task runs its commands: their `set` is compressed already
 
 
 class Failed(Exception):
@@ -41,8 +45,8 @@ def project() -> Project:
     return Project(Path(os.environ.get("ECHO_ROOT") or HERE.parent.parent))
 
 
-def echo(*args: str) -> str:
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+def echo(*args: str, compressed: bool = False) -> str:
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", **({COMPRESSED: "1"} if compressed else {})}
     for k in ("ECHO_TASK_SCOPE", "ECHO_ROOT"):
         env.pop(k, None)
     r = subprocess.run([sys.executable, str(HERE.parent / "echo.py"), *args], cwd=project().root,
@@ -88,20 +92,36 @@ def accept_hint(hid: str, area: str, tag: str | None, text: str | None) -> str:
                f"accept hint {hid}: {area}" + (f" / {tag}" if tag else ""))
 
 
-def changed(area: str, tag: str) -> None:
+def file_text(rel: str, area: str, tag: str | None) -> str:
+    path = project().root / rel
+    return changes._old_text([parse_md(path)], area, tag) if path.exists() else ""
+
+
+def changed(area: str, tag: str, rel: str) -> None:
     want = {"area": area, "tag": tag or None}
-    waiting = json.loads(tasks("list", "--type", "keys", "--status", "draft", "--status", "open", "--json"))
+    kind = "keys"
+    if not os.environ.get(COMPRESSED) and file_text(rel, area, tag or None):
+        kind, want["file"] = "compress", rel
+    waiting = json.loads(tasks("list", "--type", kind, "--status", "draft", "--status", "open", "--json"))
     if any({k: t["fields"].get(k) for k in want} == want for t in waiting):
         return  # not started yet: it reads the text when it starts
-    tid = tasks("add", f"search keys: {area}" + (f" / {tag}" if tag else ""), "--type", "keys",
-                *[f for k, v in want.items() for f in ("--field", f"{k}={json.dumps(v)}")])
+    title = ("compress knowledge: " if kind == "compress" else "search keys: ") + area + (f" / {tag}" if tag else "")
+    tid = tasks("add", title, "--type", kind, *[f for k, v in want.items() for f in ("--field", f"{k}={json.dumps(v)}")])
     tasks("release", tid)
+
+
+def knowledge_task(task: dict) -> bool:
+    return task["type"] == "compress" and "file" in task["fields"]
 
 
 # --- the runner's type script ---
 
 def prepare(task: dict) -> dict:
-    if task["type"] == "compress":
+    if knowledge_task(task):
+        f = task["fields"]
+        text = file_text(f["file"], f["area"], f["tag"])
+        prompt = (PROMPTS / "compress.md").read_text(encoding="utf-8") + SPLIT + text
+    elif task["type"] == "compress":
         text = next((s["text"] for s in task["sections"] if s["name"] == "description"), "")
         prompt = (PROMPTS / "compress.md").read_text(encoding="utf-8") + SPLIT + text
     else:
@@ -127,8 +147,17 @@ def finish(task: dict, run: dict) -> None:
                 raise Failed("the model gave no <<<TEXT block (see the run log)")
             text = m[-1].strip()
             tasks("section", tid, "result", text)
-            for cmd in task["fields"].get("then") or []:
-                echo(*[a.replace("{text}", text) for a in cmd])
+            then = task["fields"].get("then") or []
+            if knowledge_task(task):
+                f = task["fields"]
+                head = (PROMPTS / "compress.md").read_text(encoding="utf-8") + SPLIT
+                given = Path(run["log"]).with_suffix(".prompt.md").read_text(encoding="utf-8")[len(head):]
+                if file_text(f["file"], f["area"], f["tag"]).strip() == given.strip():  # else a newer task does it
+                    name = Path(f["file"]).relative_to("_echo/knowledge").as_posix()
+                    then = [["set", f["area"], "{text}", "--file", name, "--ref", f"compress:{tid}"]
+                            + (["--tag", f["tag"]] if f["tag"] else [])]
+            for cmd in then:
+                echo(*[a.replace("{text}", text) for a in cmd], compressed=True)
             tasks("move", tid, "done")
             return
         proj, f = project(), task["fields"]
@@ -153,7 +182,7 @@ def main(argv: list[str]) -> int:
             finish(data["task"], data["run"])
         return 0
     if argv[:1] == ["changed"]:
-        changed(argv[1], argv[2])
+        changed(argv[1], argv[2], argv[3])
         return 0
     p = argparse.ArgumentParser(prog="compress", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)

@@ -153,7 +153,7 @@ class TaskTests(unittest.TestCase):
         self.assertIn("suspended: chain #2", self.out("show", "1"))
         self.assertNotIn("suspended", self.out("show", "3"))
         self.assertIn("not from a task run", self.run_tasks("chain", "2", "resume", scope=2, check=False).stderr)
-        self.assertIn("in no chain going", self.run_tasks("chain", "3", "suspend", check=False).stderr)
+        self.assertIn("in no chain going: it was not released", self.run_tasks("chain", "3", "suspend", check=False).stderr)
         self.assertEqual(self.js("chain", "2", "resume"), {"root": 2, "suspended": False, "changed": True})
         self.assertEqual(self.out("chain", "2", "resume"), "chain #2: already running")
         self.assertEqual([t["suspended"] for t in self.js("list")], [[], [], []])
@@ -174,6 +174,21 @@ class TaskTests(unittest.TestCase):
         self.out("move", "3", "work")
         self.out("move", "3", "done")  # a chain that is done is not suspended any more
         self.assertEqual([t["suspended"] for t in self.js("list")], [[], [], []])
+
+    @tags("slow")
+    def test_a_finished_chain_cannot_be_suspended(self):
+        self.out("add", "API")
+        self.out("add", "Login", "--dep", "1")
+        self.out("release", "2")
+        self.out("chain", "2", "suspend")
+        for tid, status in (("1", "work"), ("1", "done"), ("2", "work"), ("2", "done")):
+            self.out("move", tid, status)
+        self.assertEqual(self.js("list")[0]["suspended"], [])
+        for tid in ("1", "2"):  # the root and a task of it
+            for word in ("suspend", "resume"):
+                r = self.run_tasks("chain", tid, word, check=False)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(f"chain #2 is finished (its root is done): nothing to {word}", r.stderr)
 
     @tags("medium")
     def test_a_finished_chain_is_not_held(self):

@@ -173,7 +173,7 @@ class Store:
         roots = self.chain_roots(tid)
         word = "suspend" if on else "resume"
         if not roots:
-            raise TaskError(f"task {tid} is in no chain going: it was not released, or its chain is done")
+            raise TaskError(self._no_chain(tid, word))
         if len(roots) > 1:
             raise TaskError(f"task {tid} is in several chains ({', '.join('#' + str(r) for r in roots)}); "
                             f"name the root of the one to {word}")
@@ -190,6 +190,17 @@ class Store:
                 self.db.execute("DELETE FROM suspended WHERE root=?", (root,))
             self._log(root, "chain_suspended" if on else "chain_resumed")
         return root, True
+
+    def _no_chain(self, tid: int, word: str) -> str:
+        """Why there is no chain to suspend or resume for `tid`."""
+        live = set(self.live_chains())
+        done = [(root, self._get(root)["status"]) for (root,) in self.db.execute("SELECT root FROM chains ORDER BY root")
+                if root not in live and (root == tid or tid in self._ancestors(root))]
+        if done:
+            root, status = done[-1]
+            return (f"chain #{root} is finished (its root is {status}): nothing to {word}. "
+                    f"Task {tid} belongs to no chain going.")
+        return f"task {tid} is in no chain going: it was not released, so nothing to {word}"
 
     def suspended(self) -> dict[int, set[int]]:
         """The chains going that are suspended: root -> every task of the chain (the root and what it depends on)."""

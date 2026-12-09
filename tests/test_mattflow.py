@@ -74,7 +74,7 @@ if t["type"] == "work":
     if not os.environ["ECHO_AGENT_RESUME"]:
         commit("task" + tid + ".txt", "work")
         if t["title"] == "Tested":
-            commit("t.fake", "t1 fast\\nv1 very-slow")
+            commit("t.fake", "t1 fast group=g1\\nv1 very-slow group=g1")
         if t["title"] == "Login API":
             tasks("finding", tid, "the session cache is global")
         if t["title"] == "Login form":
@@ -202,7 +202,8 @@ class MattFlowTests(unittest.TestCase):
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
-# FAKE_SLEEP=id=N,... sleeps that long on them.
+# FAKE_SLEEP=id=N,... sleeps that long on them. A `group=G` word is the test's group; FAKE_GROUP_SECONDS=G=N,... is the
+# wall time of G; every test takes half a second.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
@@ -212,8 +213,10 @@ if sys.argv[1] == "list":
     for f in files:
         for line in Path(f).read_text().splitlines():
             if line.strip():
-                tid, *tags = line.split()
-                items.append({"id": tid, "file": f, "tags": tags})
+                tid, *words = line.split()
+                tags = [w for w in words if not w.startswith("group=")]
+                group = next((w[6:] for w in words if w.startswith("group=")), None)
+                items.append({"id": tid, "file": f, "tags": tags, **({"group": group} if group else {})})
     print(json.dumps(items))
 else:
     ids = Path(sys.argv[2]).read_text().split()
@@ -227,7 +230,15 @@ else:
     if once.exists() and once.read_text().strip() in ids:
         fail.append(once.read_text().strip())
         once.unlink()
-    Path(sys.argv[3]).write_text(json.dumps({i: {"result": "failed" if i in fail else "passed"} for i in ids}))
+    walls = dict(x.split("=") for x in os.environ.get("FAKE_GROUP_SECONDS", "").split(",") if x)
+    group_of = {}
+    for f in files:
+        for line in Path(f).read_text().splitlines():
+            tid, *words = line.split() or [""]
+            group_of[tid] = next((w[6:] for w in words if w.startswith("group=")), None)
+    Path(sys.argv[3]).write_text(json.dumps({i: {
+        "result": "failed" if i in fail else "passed", "seconds": 0.5,
+        **({"group_seconds": float(walls[group_of[i]])} if group_of.get(i) in walls else {})} for i in ids}))
 """
 
 
@@ -254,7 +265,7 @@ class MattFlowTestsTests(MattFlowTests):
 
     def env(self) -> dict:
         return {**super().env(), "FAKE_RUN_LOG": str(self.run_log), "FAKE_FAIL": "s1",
-                "FAKE_FAIL_ONCE": str(self.tmp / "once"), **getattr(self, "extra_env", {})}
+                "FAKE_FAIL_ONCE": str(self.tmp / "once"), "FAKE_GROUP_SECONDS": "g1=3", **getattr(self, "extra_env", {})}
 
     test_chain_from_plan_to_main = None  # covered without the tests bundle
 
@@ -279,6 +290,9 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "t1 v1", "b1", "s1"])
         self.assertEqual(self.task(2)["fields"]["rounds"], 1)
         self.assertNotIn("tests", [s["name"] for s in self.task(1)["sections"]])
+        note = next(s["text"] for s in self.task(1)["sections"] if s["name"] == "group cost")  # a note, no red
+        self.assertIn("A note, not a failure", note)
+        self.assertIn("fake:g1: 3.0s wall, 1.0s in its 2 tests, 2.0s overhead", note)
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
         self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])

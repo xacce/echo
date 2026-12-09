@@ -136,13 +136,18 @@ def cs_files() -> list[str]:
     return sorted({f for f in files if not {"bin", "obj"} & set(f.split("/")[:-1]) and (ROOT / f).exists()})
 
 
+def group_of(test_id: str) -> str:
+    """The fixture class: the id without the method."""
+    return test_id.rsplit(".", 1)[0]
+
+
 def cmd_list() -> int:
     out = []
     for f in cs_files():
         text = (ROOT / f).read_text(encoding="utf-8-sig", errors="replace")
         if "[" not in text:
             continue
-        out += [{"id": tid, "file": f, "group": tid.rsplit(".", 1)[0], "tags": sorted(tags)}
+        out += [{"id": tid, "file": f, "group": group_of(tid), "tags": sorted(tags)}
                 for tid, tags in parse(text)]
     print(json.dumps(out))
     return 0

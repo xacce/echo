@@ -83,6 +83,11 @@ class DotnetAdapterTests(unittest.TestCase):
         ])
 
     @tags("fast")
+    def test_the_group_is_the_fixture_class(self):
+        groups = {dotnet.group_of(tid) for tid, _ in dotnet.parse(NUNIT) + dotnet.parse(XUNIT)}
+        self.assertEqual(groups, {"Calc.Tests.CalcTests", "Calc.Tests.CalcTests+Inner", "Calc.More.XTests"})
+
+    @tags("fast")
     def test_trx_results_merge_cases(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "r.trx"

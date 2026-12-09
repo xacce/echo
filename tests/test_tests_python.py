@@ -111,6 +111,10 @@ class RunTests(unittest.TestCase):
             "pkg.test_sample.Broken.test_never": "failed",
         })
         self.assertIn("setup", r.stdout)  # a failing group's output is shown
+        # a group reports the wall time of its process, which holds its tests' time and its setup
+        for i, v in report.items():
+            self.assertGreaterEqual(v["group_seconds"], v["seconds"], i)
+        self.assertEqual(len({v["group_seconds"] for i, v in report.items() if ".Good." in i}), 1)  # one process
 
 
 if __name__ == "__main__":

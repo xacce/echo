@@ -351,7 +351,7 @@ class TaskTests(unittest.TestCase):
         self.out("move", "1", "done")
         self.assertEqual(self.js("show", self.out("add", "Next", "--dep", "1"))["status"], "draft")
 
-    @tags("medium")
+    @tags("slow")
     def test_triggers(self):
         self.bind("task-created", "task-changed", "finding-added", "task-pre-move", "task-moved")
         self.out("add", "A")

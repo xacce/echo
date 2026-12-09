@@ -11,7 +11,7 @@ from catalog_lib.changes import set_text
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
-from tests.helpers import make_git_dir, make_repo, tags
+from tests.helpers import make_git_dir, make_repo
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -34,14 +34,12 @@ class CatalogTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.src = Path(tmp.name)
 
-    @tags("fast")
     def test_shipped_bundles_are_valid(self):
         self.assertEqual(bundles.validate(SOURCE / "bundles"), [])
         cat = bundles.catalog(SOURCE / "bundles")
         self.assertEqual(bundles.closure(cat, "slots"), ["catalog", "core", "pr", "slots"])
         self.assertEqual(bundles.closure(cat, "unity-limits"), ["file-limits", "unity-limits"])
 
-    @tags("fast")
     def test_validate_reports(self):
         make_bundle(self.src, "a", includes=["b"])
         make_bundle(self.src, "b", includes=["a"])
@@ -82,7 +80,6 @@ class InstallTests(unittest.TestCase):
     def record(self) -> dict:
         return bundles.load_record(self.proj)
 
-    @tags("medium")
     def test_install_with_includes(self):
         out = bundles.install(self.proj, self.src, "rules")
         catalog_version = bundles.catalog(self.src)["catalog"].version  # the shipped catalog, copied by with_catalog
@@ -95,7 +92,6 @@ class InstallTests(unittest.TestCase):
         self.assertIn("- `perf`: Performance work.", index.render(self.proj))
         self.assertEqual(bundles.install(self.proj, self.src, "rules"), ["rules is already installed"])
 
-    @tags("medium")
     def test_upgrade_applies_untouched_items(self):
         bundles.install(self.proj, self.src, "rules")
         make_bundle(self.src, "rules", version="2", includes=["base"], tags={"perf": "Speed work."},
@@ -114,7 +110,6 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(bundles.upgrade(self.proj, self.src), ["updated rules 2 (same version)"])
         self.assertEqual((self.root / "_echo/checks/d.py").read_text(encoding="utf-8"), "print('fixed')\n")
 
-    @tags("slow")
     def test_upgrade_conflict_keep_and_take(self):
         bundles.install(self.proj, self.src, "rules")
         (self.root / "_echo/checks/c.py").write_text("print('mine')\n", encoding="utf-8")
@@ -139,7 +134,6 @@ class InstallTests(unittest.TestCase):
         bundles.upgrade(self.proj, self.src, mode="take")
         self.assertEqual((self.root / "_echo/checks/c.py").read_text(encoding="utf-8"), "print('v3')\n")
 
-    @tags("medium")
     def test_remove(self):
         bundles.install(self.proj, self.src, "rules")
         with self.assertRaises(EchoError):
@@ -157,7 +151,6 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.proj.tags().active, ["perf"])
         self.assertEqual(sorted(self.record()), ["catalog"])
 
-    @tags("medium")
     def test_skills_go_to_the_catalog(self):
         make_bundle(self.src, "sk", includes=["base"], skills=[["s1", "*", "code"]],
                     files={"skills/s1/SKILL.md": "---\nname: s1\ndescription: Does s1.\n---\n",
@@ -173,7 +166,6 @@ class InstallTests(unittest.TestCase):
         self.assertFalse(skill.exists())
         self.assertFalse(any((self.root / "_echo/bindings").glob("*")))
 
-    @tags("medium")
     def test_skill_needs_skill_md(self):
         make_bundle(self.src, "sk", files={"skills/s1/notes.md": "x\n"})
         self.assertIn("bundles/sk: files/skills/s1: no SKILL.md", bundles.validate(self.src))
@@ -182,7 +174,6 @@ class InstallTests(unittest.TestCase):
         self.assertIn("skill 'nope' is not delivered", errs)
         self.assertIn("tag 't' is not declared", errs)
 
-    @tags("medium")
     def test_install_conflicts_with_existing_project_content(self):
         from catalog_lib.changes import tag_add
         tag_add(self.proj, "code", "Our own meaning.")
@@ -193,7 +184,6 @@ class InstallTests(unittest.TestCase):
 
 
 class ProjectInstallTests(unittest.TestCase):
-    @tags("medium")
     def test_install_with_bundles(self):
         repo = make_git_dir(self)
         out = install(SOURCE, repo, ["slots", "unity-limits"])

@@ -92,7 +92,8 @@ def default_input(task: dict) -> str:
     return (f"You work on task #{tid} of echo's task system: `{run} show {tid}` (as of now below).\n"
             f"When it is done: write what was done into the task, `{run} section {tid} result \"...\"`, then "
             f"`{run} move {tid} done`. When you cannot go on: `{run} move {tid} blocked --reason \"...\"`. "
-            f"Found something outside the task: `{run} finding {tid} \"...\"`.\n\n"
+            "Found something outside the task: where it goes is in the tasks knowledge, "
+            "`python _echo/echo.py prompt --area tasks`.\n\n"
             + json.dumps({k: task[k] for k in ("id", "type", "title", "labels", "areas", "deps", "fields", "sections")},
                          ensure_ascii=False, indent=1))
 

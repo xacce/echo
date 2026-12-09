@@ -28,6 +28,12 @@ runner to run it; the runner walks the graph, calling each task's type script ar
   rest.
 - **Draft**: a new task is `draft`, outside the runner's pool. `run tasks release ID` moves the task and
   everything it depends on (transitively) from `draft` to `open`: one command releases a whole chain.
+- **Static and dynamic chains**: the released task heads a chain, it and everything it depends on (from the graph,
+  so a dynamic chain's growth counts). Static (the default): the plan is fixed once released; until the root is
+  done or dropped, `add` with a dependency on the chain or from a task run on it, and `dep` touching it, are
+  refused, and the refusal sends an agent to `finding`. Dynamic (`release ID --dynamic`): such a task starts
+  `open`, so the chain does not wait on a draft nobody releases. `run tasks chain ID [static|dynamic]` reads or
+  switches the mode; a task run cannot switch it.
 - **Fields**: free key-value data. A task carries which agent should preferably run it and the fallback agents
   (another backend when the first is out of limits or fails).
 - **Sections**: free, name -> text. A section can open at a status: shown by `show` from that status on (this is

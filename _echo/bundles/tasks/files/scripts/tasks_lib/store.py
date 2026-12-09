@@ -1,7 +1,8 @@
 """The task store: one SQLite database per repo, `_echo/tasks/tasks.db` in the main checkout (never committed).
 
 A task has an id, a type, a title, a status, labels, areas, fields (key -> JSON value), sections (name -> text,
-optionally opening at a status), dependencies, findings and a log of every change. Statuses and the moves between
+optionally opening at a status), dependencies, findings and a log of every change. A released task is the root of a
+chain: it and everything it depends on; a static chain takes no new tasks or links until its root is done. Statuses and the moves between
 them come from `_echo/scripts/tasks.d/*.json` (one file per bundle or the project's own).
 """
 import json
@@ -25,10 +26,13 @@ CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY, task INTEGER NOT NU
     time TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS log (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, time TEXT NOT NULL,
     event TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS chains (root INTEGER PRIMARY KEY, mode TEXT NOT NULL, released TEXT NOT NULL);
 """
 START = "draft"  # a new task; outside the runner's pool
 POOL = "open"  # a task the runner may take once its dependencies are done
 SCOPE_ENV = "ECHO_TASK_SCOPE"  # set by whoever runs an agent on one task: the agent then sees only that task
+MODES = ("static", "dynamic")  # a chain's plan is fixed once released, or may grow
+FINISHED = ("done", "dropped")  # a chain whose root is here holds nothing any more
 
 
 class TaskError(Exception):
@@ -129,6 +133,53 @@ class Store:
             raise TaskError(f"task {tid}: you work on task {self.scope}; only it and the tasks you made can be changed")
         return row
 
+    # --- chains: a released task and everything it depends on ---
+
+    def chain(self, root: int, mode: str | None = None) -> str:
+        """The mode of the chain released with `root`; sets it when `mode` is given."""
+        self._get(root)
+        row = self.db.execute("SELECT mode FROM chains WHERE root=?", (root,)).fetchone()
+        if row is None:
+            raise TaskError(f"task {root} was not released, so it heads no chain")
+        if mode is None or mode == row["mode"]:
+            return row["mode"]
+        if mode not in MODES:
+            raise TaskError(f"unknown chain mode {mode!r}; modes: {', '.join(MODES)}")
+        if self.scope is not None:
+            raise TaskError(f"chain {root} is {row['mode']}; its mode is the user's call, not changed from a task run")
+        with self.db:
+            self.db.execute("UPDATE chains SET mode=? WHERE root=?", (mode, root))
+            self._log(root, "chain_mode", mode=mode)
+        return mode
+
+    def released(self, root: int, mode: str) -> None:
+        """`root` was released: it heads a chain from now on; a chain released before keeps its mode."""
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO chains VALUES (?,?,?)", (root, mode, now()))
+
+    def joins(self, linked) -> int | None:
+        """A new task or link touching `linked`: refused when one of them is in a static chain still going; else
+        the root of a dynamic chain it joins, if any."""
+        dynamic = None
+        for root, mode in self.db.execute("SELECT c.root, c.mode FROM chains c JOIN tasks t ON t.id = c.root "
+                                          f"WHERE t.status NOT IN ({','.join('?' * len(FINISHED))}) ORDER BY c.root",
+                                          FINISHED).fetchall():
+            held = {root} | self._ancestors(root)
+            for tid in linked:
+                if tid not in held:
+                    continue
+                if mode == "static":
+                    raise TaskError(self._static(tid, root))
+                dynamic = dynamic or root
+        return dynamic
+
+    def _static(self, tid: int, root: int) -> str:
+        text = f"task {tid} is in chain {root}, released as static: its plan is fixed, it takes no new tasks or links."
+        if self.scope is not None:
+            return (text + f" Planning is not your job here. Finish task {self.scope}; anything outside it is a "
+                    f"finding: `python _echo/echo.py run tasks finding {self.scope} \"...\"`.")
+        return text + f" To change the plan anyway: `python _echo/echo.py run tasks chain {root} dynamic`."
+
     def _log(self, tid: int, event: str, **data) -> None:
         t = now()
         self.db.execute("INSERT INTO log (task, time, event, data) VALUES (?,?,?,?)",
@@ -140,6 +191,7 @@ class Store:
     def add(self, title: str, type_: str = "task", labels=(), areas=(), deps=(), fields=None) -> int:
         for d in deps:
             self._get(d)
+        self.joins({*deps, *([self.scope] if self.scope is not None else [])})
         t = now()
         with self.db:
             tid = self.db.execute("INSERT INTO tasks (type, title, status, created, updated, origin) "
@@ -218,6 +270,8 @@ class Store:
         self._get(on_task)
         if on and (tid == on_task or tid in self._ancestors(on_task)):
             raise TaskError(f"task {tid} -> {on_task} makes a dependency cycle")
+        if on:
+            self.joins({tid, on_task})
         self._set_member("deps", "on_task", "dep", tid, on_task, on)
 
     def _ancestors(self, tid: int) -> set[int]:

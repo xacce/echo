@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from tests.helpers import git, make_git_dir
@@ -246,6 +247,41 @@ class TimeoutTest(unittest.TestCase):
         (root / "_echo" / "analysis.json").write_text(json.dumps(
             {"timeout": 36000, "analyses": [{"profile": "defensive-checks", "paths": ["src"]}]}), encoding="utf-8")
         self.assertEqual(36000, analysis.load_config(root)["timeout"])
+
+
+class UsageLimitTest(unittest.TestCase):
+    NOW = datetime(2026, 12, 9, 10, 23, tzinfo=timezone.utc)
+
+    def limit(self, text):
+        return agents.usage_limit(text, 15, self.NOW)
+
+    def test_no_limit(self):
+        self.assertIsNone(self.limit("Error: something broke\n"))
+
+    def test_claude_reset_time(self):
+        # Without a tz database (Windows, no tzdata) the zone in brackets falls back to the machine's own.
+        at = self.limit("You've hit your session limit · resets 2:40pm (Europe/Moscow)\n")
+        self.assertEqual(40, at.minute)
+        self.assertTrue(self.NOW < at < self.NOW + timedelta(days=1))
+        at = self.limit("You've hit your weekly limit · resets Dec 12, 9am (Europe/Moscow)")
+        self.assertEqual(0, at.minute)
+        self.assertTrue(datetime(2026, 12, 11, 12, tzinfo=timezone.utc) < at < datetime(2026, 12, 13, tzinfo=timezone.utc))
+
+    def test_reset_already_passed_today_is_tomorrow(self):
+        at = self.limit("usage limit reached, resets 1:05am")
+        self.assertEqual(5, at.minute)
+        self.assertTrue(self.NOW < at < self.NOW + timedelta(days=1))
+
+    def test_epoch(self):
+        self.assertEqual(datetime.fromtimestamp(1765280000, timezone.utc),
+                         self.limit("Claude AI usage limit reached|1765280000"))
+
+    def test_codex_try_again_in(self):
+        self.assertEqual(self.NOW + timedelta(hours=1, minutes=5),
+                         self.limit("You've hit your usage limit. Upgrade or try again in 1 hour 5 minutes."))
+
+    def test_unknown_reset_pauses(self):
+        self.assertEqual(self.NOW + timedelta(minutes=15), self.limit("429 Too Many Requests: rate limit exceeded"))
 
 
 class GateTest(unittest.TestCase):

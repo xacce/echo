@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, 
     state TEXT NOT NULL, note TEXT, finish TEXT, finish_started TEXT);
 CREATE TABLE IF NOT EXISTS runner_events (id INTEGER PRIMARY KEY, time TEXT NOT NULL, task INTEGER, run INTEGER,
     event TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS limits (backend TEXT PRIMARY KEY, until TEXT NOT NULL, note TEXT);
 """
 DEAD_AFTER = 60  # seconds without a heartbeat: the runner is gone
 BEAT_SECONDS = 5
@@ -92,6 +93,18 @@ class RunnerDB:
     def ask_stop(self) -> bool:
         with self.db:
             return bool(self.db.execute("UPDATE runner SET stop=1 WHERE id=1 AND pid IS NOT NULL").rowcount)
+
+    # --- agents' usage limits ---
+
+    def set_limit(self, backend: str, until: str, note: str = "") -> None:
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO limits (backend, until, note) VALUES (?,?,?)", (backend, until, note))
+
+    def limits(self) -> dict[str, str]:
+        """Backends out of their usage limit: backend -> when it resets (ISO, UTC); past ones are dropped."""
+        with self.db:
+            self.db.execute("DELETE FROM limits WHERE until <= ?", (now(),))
+        return {r["backend"]: r["until"] for r in self.db.execute("SELECT * FROM limits ORDER BY backend")}
 
     # --- runs ---
 

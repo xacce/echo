@@ -17,12 +17,14 @@ from tasks_lib.store import POOL, SCOPE_ENV, Store, TaskError, now
 from .db import RunnerDB, ago
 
 DEFAULTS = {"agent": "claude", "model": "opus", "threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
-            "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30, "finish_minutes": 120}
+            "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30, "finish_minutes": 120,
+            "limit_minutes": 15}
 MESSAGES = {
     "restarted": "Your previous run stopped unfinished (the runner restarted). Look at what was done and continue "
                  "the task.",
     "stuck": "Nothing happened in your session for a long time ({why}). Continue the task.",
     "unfinished": "The task is still in work. Finish it and move it to done, or to blocked with the reason.",
+    "limited": "Your previous run stopped: the agent hit its usage limit, which has reset now. Continue the task.",
     "repeat": "The task has new notes:\n\n{notes}\n\nContinue the task; move it to done again when it is done.",
 }
 
@@ -150,20 +152,31 @@ class Runner:
             return True
         chosen = json.loads(out) if out else {}
         if chosen.get("wait"):
-            if self.waiting.get(tid, ("",))[0] != chosen["wait"]:
-                self.event("waiting", tid, why=chosen["wait"])
-            self.waiting[tid] = (chosen["wait"], time.time())
-            return False
-        self.waiting.pop(tid, None)
+            return self.wait(tid, chosen["wait"])
         chain = agent_chain(task, chosen, self.cfg)
-        if resume and last and last["session"] and last["backend"] in agents.SESSION_BACKENDS:
+        limits = self.db.limits()
+        if resume and last and last["session"] and last["backend"] in agents.SESSION_BACKENDS \
+                and last["backend"] not in limits and (not last["chat"] or Path(last["chat"]).exists()):
+            self.waiting.pop(tid, None)
             chain[0] = {"backend": last["backend"], "model": last["model"], "effort": chain[0]["effort"]}
             self.start(task, chain, chosen, message, resume_session=last["session"],
                        cwd=chosen.get("cwd") or last["cwd"])
-        else:
-            prefix = (message + "\n\n---\n\n") if message else ""
-            self.start(task, chain, chosen, "", prompt=prefix + (chosen.get("input") or default_input(task)))
+            return True
+        # A fresh session: the last one is on a limited backend, or never got as far as writing its chat.
+        free = [a for a in chain if a["backend"] not in limits]
+        if not free:
+            b = last["backend"] if resume and last and last["backend"] in limits else chain[0]["backend"]
+            return self.wait(tid, f"{b}: usage limit until {limits[b]}")
+        self.waiting.pop(tid, None)
+        prefix = (message + "\n\n---\n\n") if message else ""
+        self.start(task, free, chosen, "", prompt=prefix + (chosen.get("input") or default_input(task)))
         return True
+
+    def wait(self, tid: int, why: str) -> bool:
+        if self.waiting.get(tid, ("",))[0] != why:
+            self.event("waiting", tid, why=why)
+        self.waiting[tid] = (why, time.time())
+        return False
 
     def start(self, task: dict, chain: list[dict], chosen: dict, message: str, prompt: str = "",
               resume_session: str | None = None, cwd: str | None = None) -> None:
@@ -316,6 +329,8 @@ class Runner:
         if task["status"] == "dropped":
             self.db.end_run(a.rid, "cancelled", code)
             return
+        if code != 0 and task["status"] == "work" and self.limited(a, task, code):
+            return
         if code != 0 and task["status"] == "work":
             self.db.end_run(a.rid, "failed", code)
             self.event("agent-failed", a.task, a.rid, code=code)
@@ -324,6 +339,27 @@ class Runner:
             return
         self.db.end_run(a.rid, "ended", code)
         self.start_finish(task, a.rid, code)
+
+    def limited(self, a: Active, task: dict, code: int) -> bool:
+        """The agent stopped on its account's usage limit: not the task's fault. The backend rests until the limit
+        resets; the task goes on with a fallback that is not limited, else waits for the reset."""
+        log = Path(a.job["log"])
+        until = agents.usage_limit(log.read_text(encoding="utf-8", errors="replace") if log.exists() else "",
+                                   self.cfg["limit_minutes"])
+        if until is None:
+            return False
+        until = until.isoformat(timespec="seconds")
+        self.db.end_run(a.rid, "limited", code, f"usage limit until {until}")
+        self.db.set_limit(a.job["backend"], until)
+        self.event("limited", a.task, a.rid, backend=a.job["backend"], until=until)
+        limits = self.db.limits()
+        rest = [b for b in a.agents_left if b["backend"] not in limits]
+        if rest:
+            prompt = Path(a.job["prompt_file"]).read_text(encoding="utf-8")
+            self.next_agent(task, rest, {}, prompt if not a.job.get("resume") else "", a.job["message"])
+        else:
+            self.pending.append((a.task, MESSAGES["limited"]))
+        return True
 
     # --- finish: in the background, the loop goes on ---
 
@@ -395,8 +431,8 @@ class Runner:
             self.start_finish(self.store.get(r["task"]), r["id"], r["code"])
         for t in self.store.find(statuses=["work"]):
             last = self.db.last_run(t["id"])
-            if last and last["state"] == "interrupted":
-                self.pending.append((t["id"], MESSAGES["restarted"]))
+            if last and last["state"] in ("interrupted", "limited"):
+                self.pending.append((t["id"], MESSAGES["restarted" if last["state"] == "interrupted" else "limited"]))
                 self.event("recover", t["id"], last["id"])
 
     def prune(self) -> None:
@@ -469,4 +505,5 @@ def status(store: Store) -> dict:
                           "log": str(Path(run["log"]).with_suffix(".finish.log")) if run["log"] else None})
     return {"alive": db.alive(), "pid": r["pid"] if r else None, "host": r["host"] if r else None,
             "started": r["started"] if r else None, "heartbeat": r["heartbeat"] if r else None,
-            "threads": r["threads"] if r else None, "runs": runs, "finishing": finishing}
+            "threads": r["threads"] if r else None, "runs": runs, "finishing": finishing,
+            "limits": db.limits()}

@@ -25,6 +25,10 @@ the runner look gone. All its state is in the tasks database, so a restart conti
   over `finish_minutes` (120) it is stopped. A finish must bear a second run (after a restart).
 - `repeat`: the same session continues with the task's new notes; the session ended with the task still in
   `work`: it continues with a reminder, 3 times in a row -> `blocked`.
+- Usage limit: an agent that stops on its account's limit (claude `hit your session limit · resets 2:40pm`, codex
+  `try again in ...`, a provider's rate limit or quota) does not fail the task: the run ends `limited`, the
+  backend rests until the reset read from the message (else `limit_minutes`, 15), its tasks go to a fallback
+  that is not limited or wait, then continue by themselves. `status` shows the limits.
 - Cancel: a running task moved to `dropped` -> its agent is stopped.
 - Stuck: the chat file has not grown for `stuck_minutes` (30) while no command runs, or one command runs over
   `command_hours` (4): the agent is stopped and the session continues; stuck twice in a row -> `blocked`.
@@ -32,7 +36,7 @@ the runner look gone. All its state is in the tasks database, so a restart conti
 - Studio (bundle `studio`): the runner beats to the machine's Studio page (http://echo.localhost:4747) and
   installs or updates Studio when it does not answer; `run studio open`.
 Settings: "runner" in _echo/config.json: agent, model, threads, poll_seconds, stuck_minutes, command_hours,
-log_days, unfinished_limit, finish_minutes.
+log_days, unfinished_limit, finish_minutes, limit_minutes.
 """
 import argparse
 import json
@@ -76,8 +80,10 @@ def detach(main: Path, argv: list[str]) -> int:
 
 
 def show_status(s: dict) -> str:
+    limits = [f"  {b}: usage limit until {until}, its tasks wait" for b, until in s["limits"].items()]
     if not s["alive"]:
-        return "runner: not running" + (f" (last heartbeat {s['heartbeat']})" if s["heartbeat"] else "")
+        return "\n".join(["runner: not running" + (f" (last heartbeat {s['heartbeat']})" if s["heartbeat"] else "")]
+                         + limits)
     busy = len(s["runs"]) + len(s["finishing"])
     out = [f"runner: running, pid {s['pid']} on {s['host']}, since {s['started']}, {busy}/{s['threads']} busy"]
     for r in s["runs"]:
@@ -87,7 +93,7 @@ def show_status(s: dict) -> str:
     for f in s["finishing"]:
         m = f["seconds"] // 60
         out.append(f"  #{f['task']} {f['title']}: finish, {m // 60}h{m % 60:02d}m, log {f['log'] or '-'}")
-    return "\n".join(out)
+    return "\n".join(out + limits)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -41,7 +41,7 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BACKENDS = ("claude", "codex", "opencode", "script")
@@ -194,6 +194,61 @@ def _opencode_running(session: str) -> str | None:
     if not times:
         return None
     return datetime.fromtimestamp(min(times) / 1000, timezone.utc).isoformat(timespec="seconds")
+
+
+LIMIT_RE = re.compile(r"hit your (?:\w+[ -])?limit|usage limit|limit reached|rate.?limit|too many requests|\b429\b"
+                      r"|quota|insufficient.balance|out of (?:credits|tokens)", re.I)
+MONTHS = {m: i + 1 for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
+                                          "nov", "dec"))}
+
+
+def usage_limit(text: str, pause_minutes: float = 15, now: datetime | None = None) -> datetime | None:
+    """When an agent's output ends with its account's usage limit: the time the limit resets (UTC), read from the
+    message, else `pause_minutes` from now. None when the output says nothing about a limit. Messages: claude
+    `You've hit your session limit · resets 2:40pm (Europe/Moscow)`, `... resets Dec 12, 2pm (...)`,
+    `Claude AI usage limit reached|<epoch>`; codex `... try again in 1 hour 5 minutes` / `try again at 3:05 PM`;
+    opencode: its provider's rate limit or quota error."""
+    tail = text[-4000:]
+    hit = None
+    for hit in LIMIT_RE.finditer(tail):
+        pass
+    if hit is None:
+        return None
+    after = tail[hit.start():]
+    now = now or datetime.now(timezone.utc)
+    m = re.search(r"\|(\d{10})\b", after)
+    if m:
+        return datetime.fromtimestamp(int(m.group(1)), timezone.utc)
+    m = re.search(r"in ((?:\d+\s*(?:days?|d|hours?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,and]*)+)", after, re.I)
+    if m:
+        secs = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+        n = sum(int(v) * secs[u[0].lower()] for v, u in re.findall(r"(\d+)\s*([a-z]+)", m.group(1), re.I))
+        return now + timedelta(seconds=n)
+    m = re.search(r"(?:resets?|again) (?:at |on )?(?:([a-z]{3})[a-z]* (\d{1,2}),? (?:at )?)?(\d{1,2})(?::(\d{2}))?"
+                  r"\s*([ap]\.?m\.?)?(?:\s*\(([^)]+)\))?", after, re.I)
+    if m:
+        mon, day, hour, minute, ampm, zone = m.groups()
+        hour, minute = int(hour), int(minute or 0)
+        if ampm:
+            hour = hour % 12 + (12 if ampm[0].lower() == "p" else 0)
+        tz = None
+        if zone:
+            try:
+                from zoneinfo import ZoneInfo
+                tz = ZoneInfo(zone.strip())
+            except Exception:
+                tz = None  # no tz database here (Windows without tzdata): the machine's own zone
+        local = now.astimezone(tz) if tz else now.astimezone()
+        if hour < 24 and minute < 60:
+            at = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if mon and mon.lower() in MONTHS:
+                at = at.replace(month=MONTHS[mon.lower()], day=int(day))
+                if at <= local:
+                    at = at.replace(year=at.year + 1)
+            elif at <= local:
+                at += timedelta(days=1)
+            return at.astimezone(timezone.utc)
+    return now + timedelta(minutes=pause_minutes)
 
 
 def find_exe(name: str) -> str | None:

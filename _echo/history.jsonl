@@ -92,3 +92,5 @@
 {"time": "2026-12-09T10:52:33+00:00", "event": "bundle_upgraded", "sha": "09a58b4609cb66f21e2ab3cd2c83d40343c4b05c", "name": "pr", "old": "4", "new": "5"}
 {"time": "2026-12-09T10:52:33+00:00", "event": "bundle_upgraded", "sha": "09a58b4609cb66f21e2ab3cd2c83d40343c4b05c", "name": "runner", "old": "6", "new": "7"}
 {"time": "2026-12-09T10:55:41+00:00", "event": "migrated", "sha": "565dfe7075c5690400b57bb3e361f0f19345aed6", "old": "0.9.2", "new": "0.10.0"}
+{"time": "2026-12-09T11:49:26+00:00", "event": "bundle_upgraded", "sha": "d3d7d4ea0d5f6aab4b33f2c944f5e628c0d8d780", "name": "agents", "old": "7", "new": "8"}
+{"time": "2026-12-09T11:49:26+00:00", "event": "bundle_upgraded", "sha": "d3d7d4ea0d5f6aab4b33f2c944f5e628c0d8d780", "name": "runner", "old": "7", "new": "8"}

@@ -27,6 +27,10 @@ with open(os.environ["AGENT_LOG"], "a", encoding="utf-8") as f:
                         "resume": os.environ["ECHO_AGENT_RESUME"], "prompt": prompt}) + "\\n")
 if mode == "fail":
     sys.exit(3)
+if mode == "limit" and not os.path.exists(os.environ["AGENT_LOG"] + ".limited"):
+    open(os.environ["AGENT_LOG"] + ".limited", "w").close()
+    print("Claude AI usage limit reached|" + str(int(time.time()) + 3))
+    sys.exit(1)
 if mode == "silent":
     time.sleep(600)
 if mode == "lazy":
@@ -165,6 +169,36 @@ class RunnerTests(unittest.TestCase):
         self.tasks("release", "1")
         self.run_once()
         self.assertEqual(self.task(1)["status"], "blocked")
+
+    def test_usage_limit_waits_for_the_reset(self):
+        self.add("A", "--field", "mode=limit")
+        self.tasks("release", "1")
+        began = time.time()
+        self.run_once()
+        self.assertEqual(self.task(1)["status"], "done")
+        self.assertGreaterEqual(time.time() - began, 2)  # nothing started on the backend before its reset
+        self.assertEqual(len(self.calls()), 2)
+        self.assertIn("limited", self.events(1))
+        self.assertNotIn("blocked", self.events(1))
+        first, second = self.calls()
+        self.assertEqual(first["session"], second["resume"])
+        self.assertIn("usage limit, which has reset now", second["prompt"])
+        self.assertEqual([r[0] for r in sqlite3.connect(self.repo / "_echo/tasks/tasks.db").execute(
+            "SELECT state FROM runs ORDER BY id")], ["limited", "ended"])
+
+    def test_usage_limit_shows_in_status(self):
+        self.configure(limit_minutes=1)
+        self.add("A", "--field", f"model={self.tmp / 'limit.py'}")
+        (self.tmp / "limit.py").write_text("print(\"You've hit your session limit\")\nraise SystemExit(1)\n",
+                                           encoding="utf-8")
+        self.tasks("release", "1")
+        self.runner_bg()
+        self.wait(lambda: "limited" in self.events(1), "the limit")
+        st = json.loads(self.echo("runner", "status", "--json").stdout)
+        self.assertEqual(list(st["limits"]), ["script"])
+        self.assertIn("script: usage limit until", self.echo("runner", "status").stdout)
+        self.assertEqual(self.task(1)["status"], "work")
+        self.echo("runner", "stop")
 
     def test_unfinished_three_times_blocks(self):
         self.add("A", "--field", "mode=lazy")

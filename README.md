@@ -254,14 +254,14 @@ Through `python _echo/echo.py run tests`:
 
 | Command | What |
 |---|---|
-| `list [SELECT]` | tests, tags, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs |
+| `list [SELECT]` | tests, tags, group, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs |
 | `run [SELECT] [--force] [--budget S]` | run the selected tests not yet passed on this code; exclusive ones alone, one by one, last; over the budget (seconds) the run is killed, exit code 3 |
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
 | `lint [--staged]` | every test is classified |
 
 SELECT: `--tag T` (has all), `--not T` (has none), `--task` (tests in files the branch changed since main),
 `--id ID` (only these). A run that would take over 30s on a clean tree borrows free prepared slots at the same
-commit (`slots reserve --detach`), splits the tests between them by their last times and gives them back after
+commit (`slots reserve --detach`), splits whole groups between them by their last times and gives them back after
 (`tests.parallel`, default 4, 0: off). Groups (the tests a framework prepares together: a unittest class, an NUnit
 fixture) are never split: the adapter's `list` reports each test's `group`, and without it each test is its own
 group. After a run each group's cost is printed, its wall time against the sum of its tests' times (1.0x: no

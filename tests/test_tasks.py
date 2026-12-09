@@ -162,6 +162,44 @@ class TaskTests(unittest.TestCase):
         self.assertEqual([e["event"] for e in self.js("log", "2")][-2:], ["chain_suspended", "chain_resumed"])
 
     @tags("slow")
+    def test_priority_is_an_integer_field_with_default_zero(self):
+        self.out("add", "Plain")
+        self.out("add", "High", "--field", "priority=5")
+        self.assertEqual([t["priority"] for t in self.js("list")], [0, 5])
+        self.out("field", "1", "priority", "-3")
+        self.assertEqual(self.js("show", "1")["priority"], -3)
+        self.assertEqual(self.js("show", "1")["fields"]["priority"], -3)
+        self.assertIn("p-3", self.out("list").splitlines()[0])
+        self.assertIn("p5", self.out("list").splitlines()[1])
+        self.out("field", "1", "priority", "--remove")
+        self.assertEqual(self.js("show", "1")["priority"], 0)
+        self.assertNotIn(" p", self.out("list").splitlines()[0])
+        for bad in ("high", "1.5", "true", "[1]", "null"):
+            r = self.run_tasks("field", "1", "priority", bad, check=False)
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertIn("priority must be an integer", r.stderr)
+        self.assertIn("priority must be an integer",
+                      self.run_tasks("add", "Bad", "--field", "priority=often", check=False).stderr)
+        self.assertEqual(len(self.js("list")), 2)  # the refused add made nothing
+
+    @tags("slow")
+    def test_release_priority_sets_it_on_the_unfinished_chain(self):
+        self.out("add", "API", "--field", "priority=9")
+        self.out("add", "Login", "--dep", "1")
+        self.out("add", "Docs")
+        self.assertIn("released", self.out("release", "2", "--priority", "2"))
+        self.assertEqual([t["priority"] for t in self.js("list")], [2, 2, 0])  # API's own is overwritten, Docs is no part
+        self.out("add", "Old")
+        self.out("release", "4")
+        self.out("move", "4", "work")
+        self.out("move", "4", "done")
+        self.out("add", "Next", "--dep", "4")  # the chain of Old is finished: it takes the task
+        self.out("release", "5", "--priority", "7")
+        self.assertEqual([t["priority"] for t in self.js("list")], [2, 2, 0, 0, 7])  # a done task is left alone
+        self.assertNotEqual(self.run_tasks("release", "5", "--priority", "x", check=False).returncode, 0)
+        self.assertEqual(self.js("show", "5")["priority"], 7)
+
+    @tags("slow")
     def test_suspend_names_one_chain(self):
         self.out("add", "API")
         self.out("add", "Login", "--dep", "1")

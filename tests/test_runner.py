@@ -365,6 +365,41 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("needs a newer tasks bundle", r.stderr)
 
+    @tags("medium")
+    def test_a_higher_priority_is_picked_more_often_and_none_is_left_out(self):
+        code = '''
+import random, sys
+sys.path.insert(0, '_echo/scripts')
+from runner_lib.loop import pick_ready
+fields = [{}, {'priority': 4}, {'priority': -4}, {'priority': 1000}, {'priority': 'high'}]
+ready = [{'id': i, 'fields': f} for i, f in enumerate(fields)]
+rng, count = random.Random(7), dict.fromkeys(range(5), 0)
+for _ in range(20000):
+    count[pick_ready(ready, rng)['id']] += 1
+print(count)
+'''
+        r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        count = eval(r.stdout)  # {id: how often}
+        self.assertTrue(all(n > 0 for n in count.values()), count)  # nothing starves, -4 included
+        self.assertGreater(count[1], 3 * count[0])  # 1.5 ** 4 = 5 times the default's weight
+        self.assertGreater(count[0], 3 * count[2])  # and the default 5 times a -4
+        self.assertAlmostEqual(count[3] / count[1], 1.5 ** 6, delta=1.5 ** 6 / 4)  # 1000 counts as 10
+        self.assertAlmostEqual(count[4] / count[0], 1, delta=0.2)  # not an integer: the default
+
+    @tags("slow")
+    def test_a_low_priority_task_still_runs_with_a_single_place(self):
+        self.configure(threads=1)
+        self.add("Low", "--field", "priority=-10")
+        self.add("High", "--field", "priority=10")
+        self.add("Plain")
+        self.tasks("release", "1")
+        self.tasks("release", "2")
+        self.tasks("release", "3")
+        self.run_once()
+        self.assertEqual(sorted(c["task"] for c in self.calls()), [1, 2, 3])
+        self.assertEqual([self.task(t)["status"] for t in (1, 2, 3)], ["done"] * 3)
+
     @tags("slow")
     def test_suspended_chain_starts_nothing(self):
         self.add("A")

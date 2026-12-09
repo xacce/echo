@@ -58,17 +58,17 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "2ff8de43f6fcf772",
-   "file:scripts/mattflow.py": "c7f773317a377fed",
+   "file:knowledge/matt-flow.md": "2d57eda832ac79c6",
+   "file:scripts/mattflow.py": "672557145bc6c43b",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
    "file:scripts/tasks.d/matt-flow.json": "586a24fc6b178bb8",
-   "file:skills/plan-tasks/SKILL.md": "078d6398e0255491",
+   "file:skills/plan-tasks/SKILL.md": "d097838d0ecb71bd",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "mattpocock-skills": {
   "includes": [
@@ -195,12 +195,12 @@
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "eb4ff30df046f1a8",
+   "file:knowledge/runner.md": "85f6c7f84572ea06",
    "file:scripts/runner.py": "463b60c28b485a93",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "ee2d0799d0729402"
+   "file:scripts/runner_lib/loop.py": "989a9b46a9bd1624"
   },
-  "version": "11"
+  "version": "12"
  },
  "slots": {
   "includes": [
@@ -226,10 +226,10 @@
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
    "file:scripts/studio_lib/server.py": "72d19f36ba791fad",
    "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
-   "file:scripts/studio_lib/static/studio.css": "f79bf479955485c2",
-   "file:scripts/studio_lib/static/studio.js": "acada6bdb2fac2fc"
+   "file:scripts/studio_lib/static/studio.css": "33d9975bfa935227",
+   "file:scripts/studio_lib/static/studio.js": "10b323068d10b9cc"
   },
-  "version": "5"
+  "version": "6"
  },
  "tasks": {
   "includes": [
@@ -238,16 +238,16 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "fec20715ba9bdcde",
+   "file:knowledge/tasks.md": "7ecda23e2fc828af",
    "file:scripts/tasks.d/tasks.json": "f96505cfbff1522f",
-   "file:scripts/tasks.py": "82678d22916afcaf",
+   "file:scripts/tasks.py": "e2b1de74ee2dd74a",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "db4be3e5802432fc",
-   "file:skills/tasks/SKILL.md": "506d144402ff58bc",
+   "file:scripts/tasks_lib/store.py": "1163efbcfabafafb",
+   "file:skills/tasks/SKILL.md": "9b2920c6fc9eedac",
    "skill:tasks tasks *": "bound"
   },
-  "version": "8"
+  "version": "9"
  },
  "tests": {
   "includes": [

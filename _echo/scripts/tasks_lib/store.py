@@ -36,6 +36,24 @@ POOL = "open"  # a task the runner may take once its dependencies are done
 SCOPE_ENV = "ECHO_TASK_SCOPE"  # set by whoever runs an agent on one task: the agent then sees only that task
 MODES = ("static", "dynamic")  # a chain's plan is fixed once released, or may grow
 FINISHED = ("done", "dropped")  # a chain whose root is here holds nothing any more
+PRIORITY_STEP = 1.5  # one point of priority multiplies the chance to be taken by this
+PRIORITY_CLAMP = 10  # points beyond this count as this many: the weight stays a plain float, nothing starves
+
+
+def priority_of(fields: dict) -> int:
+    """The task's priority: the field `priority` (an integer), 0 when absent or not an integer."""
+    p = fields.get("priority", 0)
+    return p if isinstance(p, int) and not isinstance(p, bool) else 0
+
+
+def priority_weight(priority: int) -> float:
+    """How likely a task is taken among the ready ones: PRIORITY_STEP ** priority, within +-PRIORITY_CLAMP."""
+    return PRIORITY_STEP ** max(-PRIORITY_CLAMP, min(PRIORITY_CLAMP, priority))
+
+
+def check_field(key: str, value) -> None:
+    if key == "priority" and (not isinstance(value, int) or isinstance(value, bool)):
+        raise TaskError(f"priority must be an integer, got {json.dumps(value, ensure_ascii=False)}")
 
 
 class TaskError(Exception):
@@ -282,6 +300,8 @@ class Store:
     def add(self, title: str, type_: str = "task", labels=(), areas=(), deps=(), fields=None) -> int:
         for d in deps:
             self._get(d)
+        for k, v in (fields or {}).items():
+            check_field(k, v)
         roots = self._joining({*deps, *([self.scope] if self.scope is not None else [])})
         t = now()
         with self.db:
@@ -397,6 +417,8 @@ class Store:
 
     def field(self, tid: int, key: str, value=None, remove: bool = False) -> None:
         self._writable(tid)
+        if not remove:
+            check_field(key, value)
         with self.db:
             if remove:
                 self.db.execute("DELETE FROM fields WHERE task=? AND key=?", (tid, key))
@@ -466,8 +488,11 @@ class Store:
                     self.db.execute("SELECT * FROM sections WHERE task=? ORDER BY pos", (tid,))
                     if all_sections or r["opens_at"] is None or r["opens_at"] in reached]
         vis = self.visible()
+        fields = {r["key"]: json.loads(r["value"]) for r in
+                  self.db.execute("SELECT key, value FROM fields WHERE task=? ORDER BY key", (tid,))}
         return {
             "id": tid, "type": row["type"], "title": row["title"], "status": row["status"],
+            "priority": priority_of(fields),
             "created": row["created"], "updated": row["updated"], "origin": row["origin"],
             "labels": q("SELECT label FROM labels WHERE task=? ORDER BY label"),
             "areas": q("SELECT area FROM areas WHERE task=? ORDER BY area"),
@@ -476,8 +501,7 @@ class Store:
             "deps": q("SELECT on_task FROM deps WHERE task=? ORDER BY on_task"),
             "dependents": [d for d in q("SELECT task FROM deps WHERE on_task=? ORDER BY task")
                            if vis is None or d in vis],
-            "fields": {r["key"]: json.loads(r["value"]) for r in
-                       self.db.execute("SELECT key, value FROM fields WHERE task=? ORDER BY key", (tid,))},
+            "fields": fields,
             "sections": sections,
             "findings": [dict(r) for r in self.db.execute("SELECT id, text, time FROM findings WHERE task=? ORDER BY id",
                                                           (tid,))],

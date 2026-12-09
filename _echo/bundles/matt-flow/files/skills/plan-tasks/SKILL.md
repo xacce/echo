@@ -44,6 +44,8 @@ Every task is exactly one unit.
 - **test_wishes**: which behaviours the tests should pin down, the edge cases first. The agent gets them after it
   hands the work in, and then writes the tests.
 - Optional **agent**, **model**, **effort**, **fallback** when the task needs a particular one.
+- Optional **priority** (an integer, 0 by default; the runner takes a higher one more often, not strictly first), on
+  a task, or on the plan for every task without its own. Only when the user asks for it.
 
 ## 4. Show the user
 

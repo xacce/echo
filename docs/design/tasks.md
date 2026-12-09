@@ -44,6 +44,12 @@ runner to run it; the runner walks the graph, calling each task's type script ar
   the chains, Studio shows a `suspended` tag (read only: resuming is a CLI command), and `run slots status`, which
   asks `run tasks chains --suspended`, shows a slot reserved for TASK `<id>` or `t<id>` as held by a suspended chain (its
   branch and worktree live in the slot, so the slot stays reserved).
+- **Priority**: the field `priority`, an integer, 0 by default, checked on every write (`add --field`, `field`,
+  `release ID --priority N` on every unfinished task of the chain, `priority` per task or per plan in `mattflow plan`).
+  When a place is free, the runner picks among the ready tasks at random with the weight 1.5 ** priority (priority
+  clamped to +-10): a higher priority wins more often, a lower one still gets taken, nothing starves, and ties
+  between equal priorities are random too (no id order). It is a chance, not an order: a strict order is
+  dependencies. `list` prints `pN`, Studio a tag; the runner needs tasks 9 (it says so and stops otherwise).
 - **Fields**: free key-value data. A task carries which agent should preferably run it and the fallback agents
   (another backend when the first is out of limits or fails).
 - **Sections**: free, name -> text. A section can open at a status: shown by `show` from that status on (this is

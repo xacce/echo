@@ -8,10 +8,14 @@ back to the agent's session.
                                                           project's (when those did not fit the budget)
 
 Plan file: {"name": "login", "title": "Login", "tasks": [{"key": "api", "title": "...", "body": "what to build,
-how we know it is done", "test_wishes": "...", "after": ["other key"], "agent": "...", "model": "..."}]}.
+how we know it is done", "test_wishes": "...", "after": ["other key"], "agent": "...", "model": "...",
+"priority": 3}], "priority": 1}.
 Every task becomes a `work` task, a `tests` task after it and a `human-check` task after that (both with the field
 `work`); a task with `after` depends on the human checks of those tasks; a `tests-slow` task depends on every human
 check and the last `chain-end` task on it. Branch: chain/<name>.
+Priority (an integer, default 0; the runner takes a higher one more often among ready tasks): "priority" of the plan
+is for every task without its own, and for the tests-slow and chain-end tasks; a task's own is for its work, tests
+and human-check tasks.
 
 Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepare|finish` with JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -115,6 +119,13 @@ def section(task: dict, name: str) -> str:
 
 # --- plan ---
 
+def priority_of(item: dict, what: str, default: int = 0) -> int:
+    p = item.get("priority", default)
+    if not isinstance(p, int) or isinstance(p, bool):
+        raise FlowError(f"{what}: priority must be an integer, got {json.dumps(p)}")
+    return p
+
+
 def plan(path: Path) -> dict:
     p = json.loads(path.read_text(encoding="utf-8-sig"))
     items = p.get("tasks") or []
@@ -125,6 +136,9 @@ def plan(path: Path) -> dict:
         for k in t.get("after", []):
             if k not in keys:
                 raise FlowError(f"task {t['key']!r}: unknown `after` key {k!r}")
+    default = priority_of(p, "plan")
+    for t in items:
+        priority_of(t, f"task {t['key']!r}")  # refused before anything is made
     order, seen = [], set()
 
     def visit(k, path=()):
@@ -145,7 +159,9 @@ def plan(path: Path) -> dict:
     made: dict[str, dict] = {}
     for k in order:
         t = next(x for x in items if x["key"] == k)
-        args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}",
+        prio = priority_of(t, f"task {k!r}", default)
+        extra = ["--field", f"priority={prio}"] if prio else []
+        args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra,
                 "--body", t.get("body") or t["title"]]
         for d in t.get("after", []):
             args += ["--dep", str(made[d]["check"])]
@@ -158,19 +174,21 @@ def plan(path: Path) -> dict:
         if t.get("test_wishes"):
             tasks("section", str(w), "test wishes", t["test_wishes"], "--opens-at", "done")
         ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", "--label", label, "--field", f"chain={chain}",
-                   "--field", f"work={w}", "--dep", str(w))["id"]
+                   "--field", f"work={w}", *extra, "--dep", str(w))["id"]
         tasks("field", str(w), "tests", str(ts))
         h = tasks("add", f"Human check: {t['title']}", "--type", "human-check", "--label", label,
                   "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
-                  "--dep", str(ts))["id"]
+                  *extra, "--dep", str(ts))["id"]
         made[k] = {"work": w, "tests": ts, "check": h}
+    extra = ["--field", f"priority={default}"] if default else []
     slow_args = ["add", f"Slow tests: {p.get('title') or name}", "--type", "tests-slow", "--label", label,
-                 "--field", f"chain={chain}"]
+                 "--field", f"chain={chain}", *extra]
     for m in made.values():
         slow_args += ["--dep", str(m["check"])]
     slow = tasks(*slow_args)["id"]
     end = tasks("add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
-                "--field", f"chain={chain}", "--body", f"Bring {chain} to main.", "--dep", str(slow))["id"]
+                "--field", f"chain={chain}", *extra, "--body", f"Bring {chain} to main.",
+                "--dep", str(slow))["id"]
     return {"chain": chain, "slow": slow, "end": end, "tasks": made,
             "release": f"python _echo/echo.py run tasks release {end}"}
 

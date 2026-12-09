@@ -28,6 +28,10 @@ finish in one session and check by itself. Say in the body what is done when it 
   stay as they are; `list` and `show` mark the chain's tasks `suspended`. `run tasks chain ID resume` goes on where
   it stopped; `run tasks chains` lists the chains going. A chain that should not start at all: `release ID --suspended`.
   A task added to a dynamic chain is held too. Never move open tasks back to draft for this. Only on the user's word.
+- **Priority**: the field `priority`, an integer, 0 by default (`run tasks field ID priority N`, `--field priority=N`
+  on `add`, `release ID --priority N` for every unfinished task of the chain). Among the ready tasks the runner picks
+  at random, weighted: each point multiplies the chance by 1.5 (within +-10), so a higher priority is taken more
+  often and a lower one still gets its turn. Not a strict order: for that, use dependencies. `list` shows `pN`.
 - **Type**: a plain word (`task` by default). Workflow bundles give some types their own steps; use the type
   they tell you to.
 - **Fields**: `--field agent=codex --field fallback='["claude"]' --field model=opus` or `run tasks field ID KEY VALUE`.

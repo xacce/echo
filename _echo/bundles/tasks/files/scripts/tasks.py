@@ -1,8 +1,9 @@
 """Tasks: echo's task system. Run through `python _echo/echo.py run tasks ...`; add --json to any read for JSON.
 
   add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT]   make a draft, print its id
-  release ID [--dynamic] [--suspended]   the task and every draft it depends on: draft -> open (the runner's pool);
-                                    --suspended: the chain starts out suspended, nothing runs before `chain ID resume`
+  release ID [--dynamic] [--suspended] [--priority N]   the task and every draft it depends on: draft -> open (the runner's pool);
+                                    --suspended: the chain starts out suspended, nothing runs before `chain ID resume`;
+                                    --priority N: field `priority` of every unfinished task of the chain
   chain ID [static|dynamic]         the mode of the chain released with ID; sets it (not from a task run)
   chain ID suspend | resume         ID: the chain's root or any task in it; put the whole chain out / continue it
   chains [--suspended]              the chains going: root, mode, suspended or not, their tasks
@@ -18,6 +19,10 @@
   log ID                            every change of the task
   statuses                          statuses, allowed moves and task types
   export [FILE] | import FILE       JSONL, one task per line
+
+Priority: the field `priority` (an integer, default 0; `field ID priority N`, or `--field priority=N` on `add`). The
+runner picks among the ready tasks at random, weighted: each point multiplies the chance by 1.5 (within +-10), so a
+higher priority is taken more often and a lower one still gets its turn. `list` prints it when not 0; `show` as a field.
 
 Storage: _echo/tasks/tasks.db in the main checkout (not committed); slots and worktrees find it themselves.
 Statuses and moves: _echo/scripts/tasks.d/*.json, {"statuses": [...], "moves": [[from, to], ...]}, `*` = any;
@@ -109,8 +114,9 @@ def show(t: dict) -> str:
 def line(t: dict) -> str:
     deps = f"  <- {' '.join('#' + str(d) for d in t['deps'])}" if t["deps"] else ""
     labels = f"  {{{', '.join(t['labels'])}}}" if t["labels"] else ""
+    prio = f"  p{t['priority']}" if t["priority"] else ""
     held = f"  [suspended {' '.join('#' + str(r) for r in t['suspended'])}]" if t["suspended"] else ""
-    return f"#{t['id']:<4} {t['status']:<8} {t['type']:<12} {t['title']}{labels}{deps}{held}"
+    return f"#{t['id']:<4} {t['status']:<8} {t['type']:<12} {t['title']}{labels}{prio}{deps}{held}"
 
 
 def emit(args, data, text: str) -> None:
@@ -142,6 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = cmd("move", "id"); s.add_argument("status"); s.add_argument("--reason", default="")
     s = cmd("release", "id"); s.add_argument("--dynamic", action="store_true", help="the chain may grow")
     s.add_argument("--suspended", action="store_true", help="the chain starts out suspended")
+    s.add_argument("--priority", type=int, help="set this priority on every unfinished task of the chain")
     s = cmd("chain", "id"); s.add_argument("mode", nargs="?")
     s = cmd("chains"); s.add_argument("--suspended", action="store_true", help="only the suspended ones")
     s = cmd("dep", "id", "on"); s.add_argument("--remove", action="store_true")
@@ -194,6 +201,10 @@ def run(args, root: Path, store: Store) -> int:
             raise TaskError(f"#{args.id} is {store.get(args.id)['status']}: its chain is finished, nothing to release "
                             "or suspend")
         mode = "dynamic" if args.dynamic else "static"
+        if args.priority is not None:  # before the moves: the runner must not take a task at its old priority
+            for tid in sorted(store.members(args.id) | set(ids)):
+                if store.get(tid)["status"] not in FINISHED:
+                    store.field(tid, "priority", args.priority)
         if args.suspended:  # before the moves: the runner must not see them open and the chain not yet held
             store.released(args.id, mode, suspended=True)
         for tid in ids:

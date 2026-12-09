@@ -72,7 +72,8 @@ class TestsBundleTests(unittest.TestCase):
         git(self.repo, "remote", "set-head", "origin", "main")
 
     def echo(self, *args: str, **env) -> subprocess.CompletedProcess:
-        e = {**os.environ, "ECHO_GH": str(self.tmp / "fake_gh.py"), "FAKE_GH_LOG": str(self.tmp / "gh.log"),
+        outer = {k: v for k, v in os.environ.items() if not k.startswith("ECHO_")}  # e.g. the runner's ECHO_PR_BASE
+        e = {**outer, "ECHO_GH": str(self.tmp / "fake_gh.py"), "FAKE_GH_LOG": str(self.tmp / "gh.log"),
              "FAKE_RUN_LOG": str(self.runs), **env}
         return subprocess.run([sys.executable, str(self.repo / "_echo/echo.py"), *args], cwd=self.repo,
                               capture_output=True, text=True, env=e)

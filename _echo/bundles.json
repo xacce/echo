@@ -59,7 +59,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "ac2fd509aca18a0b",
-   "file:scripts/mattflow.py": "87da5489d044f158",
+   "file:scripts/mattflow.py": "0c2fc725465939d0",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
    "file:scripts/tasks.d/matt-flow.json": "586a24fc6b178bb8",
    "file:skills/plan-tasks/SKILL.md": "34f2ec33f8ca2334",
@@ -198,7 +198,7 @@
    "file:knowledge/runner.md": "63a398fc7fee732b",
    "file:scripts/runner.py": "78db45b77ddf2b76",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "69003bb24e581bda"
+   "file:scripts/runner_lib/loop.py": "e404733753647f6a"
   },
   "version": "11"
  },
@@ -227,7 +227,7 @@
    "file:scripts/studio_lib/server.py": "72d19f36ba791fad",
    "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
    "file:scripts/studio_lib/static/studio.css": "32b1a04a7ee3ec4d",
-   "file:scripts/studio_lib/static/studio.js": "c4446a223a6eef6f"
+   "file:scripts/studio_lib/static/studio.js": "9c8aa7f4ba2683b6"
   },
   "version": "5"
  },
@@ -238,13 +238,13 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "d6b9311dc670dfaf",
-   "file:scripts/tasks.d/tasks.json": "f96505cfbff1522f",
-   "file:scripts/tasks.py": "e29811048e81086b",
+   "file:knowledge/tasks.md": "b29379ec7086f54b",
+   "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
+   "file:scripts/tasks.py": "01f30ffe3e9b2948",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
-   "file:scripts/tasks_lib/hooks.py": "56b558fa5debf6c8",
-   "file:scripts/tasks_lib/store.py": "5ff5cdcdecad8c20",
-   "file:skills/tasks/SKILL.md": "e7efdbc811aa668e",
+   "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
+   "file:scripts/tasks_lib/store.py": "80e7f72b3762d826",
+   "file:skills/tasks/SKILL.md": "5ba10c8b836ac529",
    "skill:tasks tasks *": "bound"
   },
   "version": "8"

@@ -32,15 +32,17 @@ finish in one session and check by itself. Say in the body what is done when it 
 
 ## The backlog
 
-Work you find outside your task, and a person's "put it in the backlog", go here: not a new task, not a chain.
+What goes into the backlog, and what is a finding, is the rule in the tasks knowledge
+(`python _echo/echo.py prompt --area tasks`).
 
     run tasks backlog "Title" --body "What and why, where you saw it."
 
 A backlog item is a task marked `backlog`: no chain, no dependencies, no test wishes, no model; it lies there
-until someone sorts it out (`run tasks list --backlog`, newest first). It is never released or opened. Sorting it
-out is planning: a chain made from backlog items closes each of them,
-`run tasks backlog close ID --by CHAIN` (the id of the chain's last task); an item not worth planning is
-dropped, `run tasks move ID dropped --reason "..."`. Writing to the backlog works inside a static chain too.
+until someone sorts it out (`run tasks list --backlog`, newest first). The runner never takes it, `release` and
+`move ID open` refuse it. Sorting it out is planning: a chain made from backlog items closes each of them,
+`run tasks backlog close ID --by CHAIN` (the id of the chain's last task; `backlog reopen ID` undoes it); an item
+not worth planning is dropped, `run tasks move ID dropped --reason "..."`. Writing to the backlog works inside a
+static chain too.
 
 ## Read
 
@@ -53,8 +55,8 @@ dropped, `run tasks move ID dropped --reason "..."`. Writing to the backlog work
 - Moves follow `run tasks statuses`: base ones are draft, open, work, repeat, blocked, done, dropped; bundles
   add more. `dropped` stops a task, also one an agent is running.
   `run tasks move ID done --reason "..."`. A refused move says why and where it can go.
-- Found work outside the task (a bug, a risk, an idea)? Write it into the backlog. Do not fix it on the side.
-  A note for the others working on the same feature: `run tasks finding ID "text"`.
+- Found something outside the task? The tasks knowledge says where it goes (the backlog or a finding). Do not fix
+  it on the side.
 - Write the result into the task: `run tasks section ID result "what was done, where, what is left"`.
 - When you were started on one task (ECHO_TASK_SCOPE is set) you see it, the tasks it depends on and the tasks
   you made, and you change only your task and the ones you made. In a static chain you make no tasks: what you

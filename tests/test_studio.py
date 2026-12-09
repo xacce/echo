@@ -121,14 +121,13 @@ class StudioServerTests(unittest.TestCase):
                            capture_output=True)
         tasks("backlog", "Idle runner", "--body", "It waits for nothing.")
         tasks("add", "Old one", "--label", "backlog")  # made before the backlog existed
+        tasks("add", "Plain")
         root = str(repo)
         request(self.port, "POST", "/api/beat", {"root": root, "name": "repo", "python": sys.executable})
         d = request(self.port, "GET", "/api/tasks?root=" + quote(root))[1]
-        self.assertEqual([(t["id"], t["labels"]) for t in d["tasks"]], [(1, ["backlog"]), (2, ["backlog"])])
+        self.assertEqual([(t["id"], t["backlog"]) for t in d["tasks"]], [(1, True), (2, True), (3, False)])
         self.assertEqual(d["tasks"][0]["sections"][0]["text"], "It waits for nothing.")
-        js = request(self.port, "GET", "/studio.js")[1]
-        text = js.decode("utf-8") if isinstance(js, bytes) else js
-        self.assertIn('"backlog"', text)  # the page's own tab for them
+        self.assertIn("closed", d["statuses"]["statuses"])
 
     @tags("fast")
     def test_only_this_machine(self):

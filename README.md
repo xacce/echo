@@ -286,18 +286,20 @@ echo's own task system; tag `tasks` and its skill tell agents how to use it. Thr
 | Command | What |
 |---|---|
 | `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]` | make a draft task, print its id |
-| `backlog TITLE [--body TEXT]` / `backlog close ID --by CHAIN` / `list --backlog` | write into the backlog; close an item into the chain made from it; the items still lying there, newest first |
+| `backlog TITLE [--body TEXT]` / `backlog close ID --by CHAIN` / `backlog reopen ID` / `list --backlog` | write into the backlog; close an item into the chain made from it (status `closed`); undo that; the items still lying there, newest first |
+| `backlog adopt` | tasks labelled `backlog` before the backlog existed become items |
 | `release ID` | the task and every draft it depends on go to `open`, the runner's pool |
 | `show ID` / `list [--status S] [--label L] [--type T] [--text X] [--ready]` | read; `--ready`: open, dependencies done |
 | `move ID STATUS [--reason R]` | change the status; only allowed moves (`statuses` lists them) |
 | `dep ID ON`, `label`, `area`, `field ID KEY VALUE`, `section ID NAME TEXT [--opens-at S]`, `edit` | change a task |
 | `finding ID TEXT`, `log ID`, `export [FILE]`, `import FILE` | findings, history, JSONL |
 
-A backlog item is a task labelled `backlog`: no chain, no dependencies, no test wishes, no model. It is what an agent
-writes when it finds work outside its task (not a new task, not a chain) and what "put it in the backlog" means. It is
-never released or opened (`release` and `move ID open` refuse it); it lies there until someone sorts it out: plan-tasks
-takes backlog items as its spec and closes each with `backlog close ID --by CHAIN` (done, `closed_by` = the chain),
-or an item is dropped with a reason.
+A backlog item is a task labelled `backlog` (by `backlog`, `add --backlog`, `add --label backlog` or `label`: one rule):
+no chain, no dependencies and nothing depending on it, no test wishes, no model. The runner never takes it and
+`release` and `move ID open` refuse it; it lies there until someone sorts it out. plan-tasks takes backlog items as its
+spec and closes each with `backlog close ID --by CHAIN` (status `closed`, field `closed_by`; the chain is a task that is
+not an item and not dropped), or an item is dropped with a reason. What goes into the backlog and what is a finding is
+in the tasks knowledge.
 
 No epics: a chain of tasks ends with a task that depends on the rest. Statuses `draft`, `open`, `work`, `repeat`,
 `blocked`, `done`, `dropped`;

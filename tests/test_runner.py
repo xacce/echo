@@ -164,6 +164,19 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.events(1), ["took", "started", "ended"])
         self.assertFalse(json.loads(self.echo("runner", "status", "--json").stdout)["alive"])
 
+    @tags("medium")
+    def test_the_runner_leaves_a_backlog_item_alone(self):
+        self.add("Old backlog item", "--label", "backlog")
+        self.add("Real")
+        c = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")  # made open before the backlog existed
+        c.execute("UPDATE tasks SET status='open' WHERE id=1")
+        c.commit()
+        c.close()
+        self.tasks("release", "2")
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [2])
+        self.assertEqual(self.task(1)["status"], "open")
+
     @tags("slow")
     def test_fallback_agent(self):
         self.add("A", "--field", f"model={self.tmp / 'fail.py'}", "--field", f'fallback=["script:{self.agent.as_posix()}"]')

@@ -12,7 +12,7 @@ const S = {
 };
 
 const COLORS = {draft: "#a8a29e", open: "#3b82f6", work: "#f59e0b", repeat: "#a855f7", blocked: "#ef4444",
-                done: "#22c55e", dropped: "#57534e"};
+                done: "#22c55e", dropped: "#57534e", closed: "#14b8a6"};
 function color(status) {
   if (COLORS[status]) return COLORS[status];
   let h = 0;
@@ -103,7 +103,7 @@ function renderShell() {
 }
 
 function renderCounts() {
-  const open = backlog().filter((t) => !["done", "dropped"].includes(t.status)).length;
+  const open = backlog().filter((t) => !GONE.includes(t.status)).length;
   const el = document.querySelector("[data-count=backlog]");
   if (el) el.textContent = open ? ` ${open}` : "";
 }
@@ -158,7 +158,8 @@ async function loadTasks() {
 }
 
 const everyTask = () => (S.data && Array.isArray(S.data.tasks) ? S.data.tasks : []);
-const isBacklog = (t) => t.labels.includes("backlog");
+const GONE = ["closed", "done", "dropped"];  // a backlog item in one of these no longer lies there
+const isBacklog = (t) => t.backlog === true;
 const allTasks = () => everyTask().filter((t) => !isBacklog(t));  // the backlog has its own tab
 const backlog = () => everyTask().filter(isBacklog).sort((a, b) => b.id - a.id);
 const byId = () => new Map(everyTask().map((t) => [t.id, t]));
@@ -226,13 +227,14 @@ function renderOverview(body) {
 // --- backlog: items nobody has sorted out yet, newest first; closed ones below, with the chain they went into ---
 
 function renderBacklog(body) {
-  const items = backlog(), open = items.filter((t) => !["done", "dropped"].includes(t.status)), gone = items.filter((t) => !open.includes(t));
+  const items = backlog(), open = items.filter((t) => !GONE.includes(t.status)), gone = items.filter((t) => !open.includes(t));
+  const all = byId();
   const row = (t) => {
     const text = (t.sections.find((x) => x.name === "description") || {}).text || "";
     const by = (t.fields || {}).closed_by;
     return `<tr class="t" data-task="${t.id}"><td>${t.id}</td>
       <td>${esc(t.title)}${text ? `<div class="dim" style="font-size:12px;white-space:pre-wrap">${esc(text.length > 300 ? text.slice(0, 300) + "…" : text)}</div>` : ""}</td>
-      <td class="dim" style="white-space:nowrap">${by ? `<a class="links" data-task="${esc(by)}">chain #${esc(by)}</a>` : t.status === "dropped" ? "dropped" : esc(ago(t.created))}</td></tr>`;
+      <td class="dim" style="white-space:nowrap">${by ? `<a class="links" data-task="${esc(by)}">chain #${esc(by)}</a>${(all.get(by) || {}).status === "dropped" ? " (dropped)" : ""}` : t.status === "dropped" ? "dropped" : esc(ago(t.created))}</td></tr>`;
   };
   const table = (list) => `<table class="tasks"><tr><th>#</th><th>Item</th><th>${list === open ? "Added" : "Closed"}</th></tr>${list.map(row).join("")}</table>`;
   body.innerHTML = `${errors()}

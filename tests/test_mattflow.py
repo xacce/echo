@@ -293,6 +293,7 @@ class MattFlowTestsTests(MattFlowTests):
         note = next(s["text"] for s in self.task(1)["sections"] if s["name"] == "group cost")  # a note, no red
         self.assertIn("A note, not a failure", note)
         self.assertIn("fake:g1: 3.0s wall, 1.0s in its 2 tests, 2.0s overhead", note)
+        self.assertNotIn("fake:b1", note)  # only the groups of the work's own tests
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
         self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])

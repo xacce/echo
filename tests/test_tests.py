@@ -87,6 +87,18 @@ class GroupTests(unittest.TestCase):
         parts = script.split(tests, 2, lambda g: 10.0 * len(g))  # the group (40) against the four others (10 each)
         self.assertEqual(sorted(len(p) for p in parts), [4, 4])
 
+    def test_without_groups_each_test_is_split_on_its_own_time(self):
+        tests = [make(f"l{i}") for i in range(6)]
+        cost = {t.id: c for t, c in zip(tests, (9.0, 1.0, 1.0, 1.0, 1.0, 1.0))}
+        parts = script.split(tests, 2, lambda g: sum(cost[t.id] for t in g))
+        self.assertEqual([[t.id for t in p] for p in parts], [["fake:l0"], [f"fake:l{i}" for i in range(1, 6)]])
+
+    def test_an_exclusive_test_of_a_group_still_runs_alone(self):
+        alone = script.Test("fake:x", "fake", "f.fake", frozenset({"fast", "exclusive"}), "G")
+        tests = [make("a", "G"), alone, make("b", "G")]
+        got = [[t.id for t in group] for _, group in script.batches(tests)]
+        self.assertEqual(got, [["fake:a", "fake:b"], ["fake:x"]])
+
     def test_the_cost_of_a_group_is_its_wall_time_against_its_tests(self):
         tests = [make("a", "G"), make("b", "G"), make("c", "H"), make("d")]
         results = {"fake:a": {"result": "passed", "seconds": 1.0, "group_seconds": 5.0},
@@ -258,7 +270,7 @@ class TestsBundleTests(unittest.TestCase):
         listed = self.run_tests("list").stdout
         self.assertIn("fake:t1  [fast]  group G  never, 0 runs", listed)
         self.assertIn("fake:t4  [fast]  never, 0 runs", listed)  # no group: its own
-        self.assertEqual(self.run_tests("groups").returncode, 0)
+        self.assertEqual(self.run_tests("groups").returncode, 0)  # no numbers yet: no error
         r = self.run_tests("run", FAKE_GROUP_SECONDS="G=4,H=0.5", FAKE_SECONDS="t1=0.5,t2=0.5,t3=0.1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead", r.stdout)
@@ -266,6 +278,10 @@ class TestsBundleTests(unittest.TestCase):
         shown = self.run_tests("groups", "--id", "fake:t2", "--id", "fake:t3").stdout.splitlines()
         self.assertEqual(shown, ["fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead",
                                  "fake:H: 0.5s wall, 0.1s in its 1 test, 0.4s overhead"])
+        only = self.run_tests("groups", "--id", "fake:t3").stdout  # only the groups of the selected tests
+        self.assertNotIn("fake:G", only)
+        none = self.run_tests("groups", "--id", "fake:t4")  # its adapter gave no group time: nothing, no error
+        self.assertEqual((none.returncode, none.stdout), (0, ""))
         self.run_tests("run", "--force", "--id", "fake:t1", FAKE_GROUP_SECONDS="G=1", FAKE_SECONDS="t1=0.3")
         self.assertIn("fake:G: 1.0s wall, 0.3s in its 1 test", self.run_tests("groups", "--id", "fake:t1").stdout)
 

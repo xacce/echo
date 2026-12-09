@@ -383,7 +383,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.status()["finishing"], [])
         self.assertIn("ended", self.events(1))
 
-    @tags("medium")
+    @tags("slow")
     def test_finish_cut_by_a_dead_runner_runs_again(self):
         self.slow_type()
         self.add("A", "--type", "slow")

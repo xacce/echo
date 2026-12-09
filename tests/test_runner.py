@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -81,14 +82,22 @@ if step == "finish":
 
 
 class RunnerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):  # the install is the same for every test: made once, copied into each test's folder
+        cls.template = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls.template.cleanup)
+        repo = Path(cls.template.name).resolve() / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        install(SOURCE, repo, ["runner"])
+        cls.installed = repo
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
         self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q", "-b", "main")
-        install(SOURCE, self.repo, ["runner"])
+        shutil.copytree(self.installed, self.repo)
         self.agent = self.tmp / "agent.py"
         self.agent.write_text(FAKE_AGENT, encoding="utf-8")
         (self.tmp / "fail.py").write_text(FAKE_AGENT, encoding="utf-8")

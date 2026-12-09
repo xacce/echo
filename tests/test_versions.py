@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from echo_lib import versions
+from echo_lib import history, versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
@@ -94,7 +94,7 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(self.cli("migrations", "done").stdout.strip(), "migrated to 1.1.1")
         self.assertEqual(versions.pending(self.proj), [])
         self.assertEqual(versions.problems(self.proj), [])
-        self.assertIn('"event": "migrated"', self.proj.history_path.read_text(encoding="utf-8"))
+        self.assertIn("migrated", [e["event"] for e in history.events(self.proj)])
         self.assertEqual(self.cli("version").stdout.strip(), "echo 1.1.1, migrated to 1.1.1")
 
     def test_install_older_than_versioning_starts_at_zero(self):

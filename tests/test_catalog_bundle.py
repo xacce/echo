@@ -10,7 +10,7 @@ from pathlib import Path
 from echo_lib import bundles, local, versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
-from echo_lib.project import Project
+from echo_lib.project import Project, skill_lines
 from tests.helpers import git, make_git_dir
 from tests.test_bundles import make_bundle, with_catalog
 
@@ -66,9 +66,9 @@ class AreaMappingTests(unittest.TestCase):
         self.assertEqual(self.proj.areas().active, ["qa"])
         self.assertEqual(self.proj.areas().description("qa"), "Test code.")
         self.assertEqual((self.root / "_echo/knowledge/kit.md").read_text(encoding="utf-8").splitlines()[0], "qa")
-        self.assertEqual((self.root / "_echo/skills.txt").read_text(encoding="utf-8"), "s1 qa code\n")
+        self.assertEqual(skill_lines(self.proj), ["s1 qa code"])
         self.assertIn("## tag: code\nName tests after the behavior.", self.prompt("--area", "qa", "--tag", "code"))
-        self.assertIn("- `qa`: Test code.", (self.root / "_echo/index.md").read_text(encoding="utf-8"))
+        self.assertIn("- `qa`: Test code.", echo(self.root, "index").stdout)
         self.assertEqual(bundles.load_record(self.proj)["kit"]["areas"], {"tests": "qa"})
         self.assertEqual(echo(self.root, "validate").returncode, 0)
 
@@ -112,12 +112,12 @@ class AreaMappingTests(unittest.TestCase):
 
     def test_text_over_the_limit_is_refused_before_anything_changes(self):
         self.own_qa_text("\n".join(f"Rule {i}." for i in range(199)))
-        areas, record = (self.root / "_echo/areas.txt").read_text(encoding="utf-8"), bundles.load_record(self.proj)
+        areas, record = self.proj.areas().active, bundles.load_record(self.proj)
         with self.assertRaises(EchoError) as cm:
             bundles.install(self.proj, self.src, "kit", areas={"tests": "qa"})
         self.assertIn("needs the user's decision", str(cm.exception))
         self.assertFalse((self.root / "_echo/knowledge/kit.md").exists())
-        self.assertEqual((self.root / "_echo/areas.txt").read_text(encoding="utf-8"), areas)
+        self.assertEqual(self.proj.areas().active, areas)
         self.assertEqual(bundles.load_record(self.proj), record)
 
     def test_bad_mappings(self):
@@ -159,7 +159,7 @@ class NestedBundleTests(unittest.TestCase):
         self.assertEqual(self.proj.areas().active, ["qa", "qa.tests", "qa.tests.unit"])
         self.assertEqual((self.root / "_echo/knowledge/kit-unit.md").read_text(encoding="utf-8").splitlines()[0],
                          "qa.tests.unit")
-        self.assertEqual((self.root / "_echo/skills.txt").read_text(encoding="utf-8"), "s1 qa.tests.unit code\n")
+        self.assertEqual(skill_lines(self.proj), ["s1 qa.tests.unit code"])
         self.assertIn("- `qa.tests.unit`: Unit tests.", echo(self.root, "prompt", "--area", "qa.tests").stdout)
         self.assertEqual(echo(self.root, "validate").returncode, 0)
         bundles.remove(self.proj, "kit")
@@ -232,7 +232,7 @@ class CatalogBundleTests(unittest.TestCase):
         self.assertFalse((self.root / "AGENTS.md").exists())  # echo made it for the link only
         for p in (".claude", "_echo/index.md", "_echo/base.json", "_echo/scripts", "_echo/claude-skills"):
             self.assertFalse((self.root / p).exists(), p)
-        self.assertTrue((self.root / "_echo/knowledge/server.md").exists())  # the project's knowledge stays
+        self.assertTrue((self.root / "_echo/knowledge/server/_common.md").exists())  # the project's knowledge stays
         self.assertEqual(self.proj.areas().active, ["server"])
 
     def test_pr_needs_the_catalog(self):
@@ -279,14 +279,15 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         git(root, "commit", "-q", "--no-verify", "-m", "old echo")
         return root
 
-    def snapshot(self, root: Path) -> dict:
+    def snapshot(self, root: Path, legacy: bool = True) -> dict:
         r = subprocess.run([sys.executable, str(root / "_echo/echo.py"), "prompt", "--no-count", "--area", "server",
                             "--tag", "tests", "--tag", "code", "--tag", "pr"], cwd=root, capture_output=True,
                            text=True, encoding="utf-8")
         self.assertEqual(r.returncode, 0, r.stderr)
         data = {rel: (root / rel).read_text(encoding="utf-8") for rel in
-                ("_echo/areas.txt", "_echo/tags.txt", "_echo/skills.txt", "_echo/hits.jsonl")}  # index.md: the check
-        data["knowledge"] = {p.name: p.read_text(encoding="utf-8") for p in (root / "_echo/knowledge").iterdir()}
+                ("_echo/areas.txt", "_echo/tags.txt", "_echo/skills.txt", "_echo/hits.jsonl") if legacy}
+        if legacy:  # the old files until `layout` moves them
+            data["knowledge"] = {p.name: p.read_text(encoding="utf-8") for p in (root / "_echo/knowledge").iterdir()}
         data["hints"] = sorted(p.name for p in (root / "_echo/hints").iterdir())
         data["skills"] = sorted(p.name for p in (root / "_echo/skills").iterdir())
         data["prompt"] = [l for l in r.stdout.splitlines() if l.strip()]  # authors are now split by a blank line
@@ -297,19 +298,31 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         before = self.snapshot(root)
         history = (root / "_echo/history.jsonl").read_text(encoding="utf-8")
         out = install(SOURCE, root)
-        self.assertIn("installed catalog 5", out)
+        self.assertIn("installed catalog 6", out)
         self.assertEqual(self.snapshot(root), before)
         self.assertTrue((root / "_echo/history.jsonl").read_text(encoding="utf-8").startswith(history))
         rec = bundles.load_record(Project(root))
         self.assertEqual(rec["core"]["version"], "3")  # its old check imported what moved into the catalog
-        self.assertIn("link:Before any task, read `_echo/index.md` and follow it.", rec["catalog"]["items"])
+        self.assertIn("link:Before any task, run `python _echo/echo.py index` and follow what it prints.",
+                      rec["catalog"]["items"])
         self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 5"])
         after = self.snapshot(root)
         for f in (SOURCE / "bundles/pr/files/knowledge").iterdir():  # pr's own knowledge is the new version
             self.assertEqual(after["knowledge"].pop(f.name), f.read_text(encoding="utf-8"))
             before["knowledge"].pop(f.name, None)
-        after.pop("prompt"), before.pop("prompt")  # it serves pr's new text
+        served = after.pop("prompt")  # it serves pr's new text
+        before.pop("prompt")
         self.assertEqual(after, before)
+        r = subprocess.run([sys.executable, str(root / "_echo/echo.py"), "layout"], cwd=root, capture_output=True,
+                           text=True, encoding="utf-8")  # the migration's step: one file per record
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for rel in ("_echo/areas.txt", "_echo/tags.txt", "_echo/skills.txt", "_echo/hits.jsonl",
+                    "_echo/history.jsonl", "_echo/index.md"):
+            self.assertFalse((root / rel).exists(), rel)
+        moved = self.snapshot(root, legacy=False)
+        self.assertEqual(moved["prompt"], served)
+        self.assertEqual((moved["hints"], moved["skills"]), (before["hints"], before["skills"]))
+        self.assertTrue(Project(root).history_dir.is_dir())
         versions.set_migrated(Project(root), versions.installed(Project(root)))  # the agent ran `migrations`
         r = subprocess.run([sys.executable, str(root / "_echo/echo.py"), "trigger", "run", "git:pre-commit"],
                            cwd=root, capture_output=True, text=True)

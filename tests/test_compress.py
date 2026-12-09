@@ -64,8 +64,8 @@ class CompressTests(unittest.TestCase):
         self.echo("run", "runner", "start", "--once")
 
     def knowledge(self) -> str:
-        p = self.repo / "_echo/knowledge/billing.md"
-        return p.read_text(encoding="utf-8") if p.exists() else ""
+        d = self.repo / "_echo/knowledge/billing"
+        return "".join(p.read_text(encoding="utf-8") for p in sorted(d.glob("*.md"))) if d.is_dir() else ""
 
     def test_accepted_hint_is_compressed_set_and_applied(self):
         hid = self.echo("hint", "add", "--area", "billing", "Короче, суммы в INT CENTS. Не float, пожалуйста.")
@@ -74,8 +74,8 @@ class CompressTests(unittest.TestCase):
         self.run_once()
         self.assertIn("amounts = int cents; !float\n", self.knowledge())
         self.assertIn("applied", self.echo("hint", "list", "--all"))
-        keys = json.loads((self.repo / "_echo/search/keys.json").read_text(encoding="utf-8"))
-        self.assertEqual(keys["billing\tcode"]["keys"], ["money", "cents"])  # the set made a keys task
+        keys = json.loads((self.repo / "_echo/search/billing/code.json").read_text(encoding="utf-8"))
+        self.assertEqual(keys["keys"], ["money", "cents"])  # the set made a keys task
         self.assertEqual([(t["type"], t["status"]) for t in self.tasks()], [("compress", "done"), ("keys", "done")])
 
     def test_accepted_hint_joins_the_text_there(self):
@@ -93,8 +93,8 @@ class CompressTests(unittest.TestCase):
         self.assertIn("amounts are int cents\n", self.knowledge())
         self.assertNotIn("Never float", self.knowledge())
         self.assertEqual([(t["type"], t["status"]) for t in self.tasks()], [("compress", "done"), ("keys", "done")])
-        keys = json.loads((self.repo / "_echo/search/keys.json").read_text(encoding="utf-8"))
-        self.assertEqual(keys["billing\tcode"]["keys"], ["money", "cents"])
+        keys = json.loads((self.repo / "_echo/search/billing/code.json").read_text(encoding="utf-8"))
+        self.assertEqual(keys["keys"], ["money", "cents"])
 
     def test_sets_before_the_runner_make_one_compress_task_of_the_last_text(self):
         self.echo("set", "billing", "First text. X.")

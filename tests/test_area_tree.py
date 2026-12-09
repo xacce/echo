@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from echo_lib import changes
+from echo_lib import changes, history
 from echo_lib.errors import EchoError
 from echo_lib.project import Project, parent
 from tests.helpers import make_repo
@@ -39,9 +39,8 @@ class AreaTreeTests(unittest.TestCase):
         self.add("a", "a.b", "a.b.c", "a2")
         changes.area_remove(self.proj, "a", events=False)
         self.assertEqual(self.proj.areas().active, ["a2"])
-        self.assertEqual((self.root / "_echo/areas.txt").read_text(encoding="utf-8").splitlines()[1:],
-                         ["!a.b.c", "!a.b", "!a"])
-        events = [json.loads(l) for l in self.proj.history_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(self.proj.areas().removed, ["a", "a.b", "a.b.c"])
+        events = history.events(self.proj)
         self.assertEqual([e["name"] for e in events if e["event"] == "area_marked_removed"], ["a.b.c", "a.b", "a"])
 
     def test_orphans_are_roots(self):

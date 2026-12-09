@@ -1,0 +1,8 @@
+{
+ "time": "2026-12-08T22:58:59+00:00",
+ "event": "migrated",
+ "sha": "4d298beea1ad09d6eea202a21a33dd3dcea600ec",
+ "old": "0.7.0",
+ "new": "0.8.0",
+ "line": 86
+}

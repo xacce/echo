@@ -1,5 +1,5 @@
 {
  "name": "agents",
- "version": "8",
+ "version": "9",
  "description": "One script to run claude, codex or opencode agents by model and effort, alone or as a parallel batch."
 }

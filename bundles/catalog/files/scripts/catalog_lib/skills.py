@@ -1,7 +1,7 @@
 """Skills in the catalog: `_echo/skills/<name>/SKILL.md` (plus its own files), no size limit.
 
-`_echo/skills.txt` binds a skill to an area and a tag, one per line: `NAME AREA TAG`; `*` means any. `prompt`
-lists the skills whose binding matches the task's areas and tags; the agent reads the ones it needs.
+`_echo/bindings/` binds a skill to an area and a tag, one file per binding holding `NAME AREA TAG`; `*` means
+any. `prompt` lists the skills whose binding matches the task's areas and tags; the agent reads the ones it needs.
 """
 import re
 import shutil
@@ -11,7 +11,7 @@ from pathlib import Path
 from echo_lib.errors import EchoError, check_name
 from echo_lib.gitinfo import head_sha_or_none as head_sha
 from echo_lib.history import append_event
-from echo_lib.project import ALL, write_text
+from echo_lib.project import ALL, save_skill_lines, skill_lines, write_text
 
 FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(\n|\Z)", re.S)
 
@@ -31,10 +31,6 @@ class Binding:
 
 def skills_dir(project) -> Path:
     return project.echo_dir / "skills"
-
-
-def bindings_path(project) -> Path:
-    return project.echo_dir / "skills.txt"
 
 
 def skill_file(project, name: str) -> Path:
@@ -68,22 +64,17 @@ def parse_line(line: str) -> Binding:
 
 
 def load(project) -> list[Binding]:
-    p = bindings_path(project)
-    if not p.exists():
-        return []
     out = []
-    for n, raw in enumerate(p.read_text(encoding="utf-8-sig").splitlines(), 1):
-        line = raw.strip()
-        if line and not line.startswith("#"):
-            try:
-                out.append(parse_line(line))
-            except EchoError as e:
-                raise EchoError(f"_echo/skills.txt:{n}: {e}")
+    for line in skill_lines(project):
+        try:
+            out.append(parse_line(line))
+        except EchoError as e:
+            raise EchoError(f"skill binding {line!r}: {e}")
     return out
 
 
 def save(project, bindings: list[Binding]) -> None:
-    write_text(bindings_path(project), "".join(b.line() + "\n" for b in bindings))
+    save_skill_lines(project, [b.line() for b in bindings])
 
 
 def check(project, bd: Binding) -> list[str]:

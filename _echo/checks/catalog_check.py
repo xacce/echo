@@ -1,5 +1,5 @@
-"""Catalog check: _echo/index.md matches the base, CLAUDE.md / AGENTS.md link to it (private mode: the ignored
-CLAUDE.local.md, not checked), catalog skills are valid, no nested CLAUDE.md / AGENTS.md is left (private mode:
+"""Catalog check: CLAUDE.md / AGENTS.md link to the index (private mode: the ignored CLAUDE.local.md, not checked),
+no old shared file is left in `_echo/` (`layout` moves them), catalog skills are valid, no nested CLAUDE.md / AGENTS.md is left (private mode:
 not checked, they are the team's). Checks the whole project; never writes."""
 import os
 import sys

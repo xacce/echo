@@ -47,7 +47,7 @@ from pathlib import Path
 BACKENDS = ("claude", "codex", "opencode", "script")
 SESSION_BACKENDS = BACKENDS
 TIMEOUT_CODE, MISSING_CODE = 124, 127
-IGNORED_CHANGES = ("_echo/hits.jsonl",)  # echo's own usage stats, written by any agent that loads knowledge
+IGNORED_CHANGES = ("_echo/hits.jsonl", "_echo/hits/")  # echo's own usage stats, written by any agent that loads knowledge
 
 
 def command(job: dict) -> tuple[list[str], str | None]:
@@ -328,7 +328,7 @@ def worktree_changes(repo: str) -> set[str]:
     r = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=repo, capture_output=True,
                        text=True, encoding="utf-8")
     lines = {l for l in r.stdout.splitlines() if l.strip()}
-    return {l for l in lines if l[3:].strip('"') not in IGNORED_CHANGES}
+    return {l for l in lines if not l[3:].strip('"').startswith(IGNORED_CHANGES)}
 
 
 def batch(jobs: list[dict], parallel: int, check_clean: str | None = None) -> tuple[list[dict], list[str]]:

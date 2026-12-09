@@ -35,13 +35,13 @@ def install(source: Path, repo: Path, bundle_names: list[str] = (), private: boo
             shutil.copytree(source / d, target / d, ignore=shutil.ignore_patterns("__pycache__"))
 
     (target / ".gitignore").write_text("__pycache__/\n", encoding="utf-8", newline="\n")
-    # hits.jsonl is append-only; union merge keeps both sides' lines instead of conflicting
-    # private: GitHub folds _echo files in PR diffs, so the team's reviewers do not read them
-    attrs = "hits.jsonl merge=union\n" + ("* linguist-generated=true\n" if private else "")
-    (target / ".gitattributes").write_text(attrs, encoding="utf-8", newline="\n")
-    for f in (proj.areas_path, proj.tags_path, proj.history_path):
-        if not f.exists():
-            f.write_text("", encoding="utf-8")
+    # private: GitHub folds _echo files in PR diffs, so the team's reviewers do not read them. Nothing else
+    # needs an attribute: every file branches write is their own (see `layout`), git merges them as they are.
+    attrs = target / ".gitattributes"
+    if private:
+        attrs.write_text("* linguist-generated=true\n", encoding="utf-8", newline="\n")
+    else:
+        attrs.unlink(missing_ok=True)
 
     gitignore = repo / ".gitignore"
     lines = gitignore.read_text(encoding="utf-8").splitlines() if gitignore.exists() else []

@@ -119,7 +119,8 @@ class KeysTests(unittest.TestCase):
     def test_makes_keys_for_stale_sections_only(self):
         ok = self.batch(lambda j: (0, "chat\n<<<KEYS\nMoney\n- cents\nthree word key\nmoney\nKEYS>>>\n"))
         self.assertEqual(search.make_keys(self.proj, batch=ok), {"made": 2, "failed": 0, "stale": 0})
-        data = json.loads(search.keys_path(self.proj).read_text(encoding="utf-8"))
+        data = search.load_keys(self.proj)
+        self.assertTrue((self.proj.echo_dir / "search" / "billing" / "code.json").exists())
         self.assertEqual(data["billing\tcode"]["keys"], ["money", "cents"])
         self.assertEqual(search.make_keys(self.proj, batch=ok)["made"], 0)
         changes.set_text(self.proj, "billing", "code", "int cents only")
@@ -135,7 +136,8 @@ class KeysTests(unittest.TestCase):
         search.make_keys(self.proj, batch=ok)
         changes.unset_text(self.proj, "billing", "code")
         search.make_keys(self.proj, batch=ok)
-        self.assertEqual(list(json.loads(search.keys_path(self.proj).read_text(encoding="utf-8"))), ["billing\t"])
+        self.assertEqual(list(search.load_keys(self.proj)), ["billing\t"])
+        self.assertFalse((self.proj.echo_dir / "search" / "billing" / "code.json").exists())
 
 
 if __name__ == "__main__":

@@ -1,0 +1,11 @@
+{
+ "time": "2026-12-08T18:33:56+00:00",
+ "event": "set",
+ "sha": "5089f650794f9d503c302fded675f737e5cb400c",
+ "area": "*",
+ "tag": "code",
+ "old": "Tests: `python -m unittest`; add tests in tests/ with the change. Standard library only. Code, knowledge, docs: English.",
+ "new": "Tests: `python -m tests` (parallel; names narrow it); add tests in tests/ with the change. Standard library only. Code, knowledge, docs: English.\nBefore changing files: `python _echo/echo.py run pr start <task>`. It starts your branch from the current main. Never commit to main.",
+ "ref": null,
+ "line": 47
+}

@@ -1,0 +1,11 @@
+{
+ "time": "2026-12-08T18:35:56+00:00",
+ "event": "set",
+ "sha": "5089f650794f9d503c302fded675f737e5cb400c",
+ "area": "knowledge",
+ "tag": null,
+ "old": "echo_lib: project, knowledge, base, changes, index, records, stats, validate.",
+ "new": "Core echo_lib: project, changes (dictionaries). Catalog: bundles/catalog/files/scripts/catalog_lib.",
+ "ref": null,
+ "line": 52
+}

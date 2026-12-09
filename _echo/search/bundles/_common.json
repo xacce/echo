@@ -1,0 +1,22 @@
+{
+ "hash": "8f8aad8195099984e852d1098fc9cc0767c9b3a22efbb9227e6205b975394f65",
+ "keys": [
+  "bundle",
+  "bundles",
+  "bundle.json",
+  "install bundle",
+  "upgrade bundle",
+  "remove bundle",
+  "bundle sources",
+  "install",
+  "upgrade",
+  "uninstall",
+  "remove",
+  "checks",
+  "scripts",
+  "knowledge",
+  "claude-skills",
+  "skills",
+  "bundle layout"
+ ]
+}

@@ -1,6 +1,6 @@
 {
  "name": "tests-dotnet",
- "version": "1",
+ "version": "2",
  "description": "Tests plus: .NET tests (NUnit, xUnit, MSTest) found in C# sources and run with dotnet test.",
  "includes": ["tests"]
 }

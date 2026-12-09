@@ -24,8 +24,10 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   failures go into the work task (`tests` / `other tests`), the work repeats in its session, this task reopens and
   runs again when the work is done; 99 rounds: blocked. The work's own tests over the budget: red (make them
   faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
-  (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
-  back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR.
+  (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the
+  groups of the work's own tests and their costs (wall time against the sum of their tests' times) go into the
+  work task as the section `group cost`, a note and not red; the PR into the chain's branch (`pr open`, the slot
+  kept; refused: back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR.
 - human-check: an agent reads the work and writes its opinion (OK or CHANGES and the notes). CHANGES: the notes
   go into the work task as `human check` in a person's words, the work task repeats, the tests and the check
   reopen; at most 3 rounds. Then the work task's PR is merged into the chain's branch and its slot freed. Cache
@@ -347,6 +349,14 @@ def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None
     return r.returncode, (r.stdout + r.stderr).strip()[-3000:]
 
 
+GROUP_LINE = re.compile(r"^group (.+): ([\d.]+)s wall, ([\d.]+)s tests, ([\d.]+x|-)$", re.M)
+
+
+def group_costs(out: str) -> list[str]:
+    """The lines `run tests run` printed for the groups it ran, as they are."""
+    return [m.group(0).strip() for m in GROUP_LINE.finditer(out)]
+
+
 def open_pr(task: dict, cwd: Path, keep_slot: bool) -> str | None:
     """The PR of the folder's branch: None when it is open (its url in the task's fields), else why not."""
     tid = task["id"]
@@ -452,6 +462,13 @@ def run_tests(tid: int) -> None:
         if rc:
             red(task, work, "tests", "The tests of your task fail (they ran after you handed in). " + FIX + out)
             return
+        costs = group_costs(out)
+        if costs:
+            # a note, not red: the work's own groups' numbers, for the next look at this task
+            tasks("section", str(work["id"]), "group cost",
+                  "Your tests' groups: their wall time against the sum of their tests' times (1.0x: no "
+                  "preparation of its own). Put a new test into the group whose preparation it uses; tests clean "
+                  "up after themselves:\n" + "\n".join(costs))
         settled(work, "tests")
         picked = work["fields"].get("tests_pick") or []
         if picked:

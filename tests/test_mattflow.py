@@ -279,6 +279,9 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "t1 v1", "b1", "s1"])
         self.assertEqual(self.task(2)["fields"]["rounds"], 1)
         self.assertNotIn("tests", [s["name"] for s in self.task(1)["sections"]])
+        costs = [s["text"] for s in self.task(1)["sections"] if s["name"] == "group cost"]
+        self.assertEqual(len(costs), 1)
+        self.assertIn("group t1: ", costs[0])  # the work's own group, a note and not red
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
         self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])

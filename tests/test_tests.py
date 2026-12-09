@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import subprocess
@@ -12,21 +13,30 @@ from tests.helpers import git, tags
 from tests.test_slots import FAKE_GH, out
 
 SOURCE = Path(__file__).resolve().parent.parent
+SCRIPT = SOURCE / "bundles/tests/files/scripts/tests.py"
+spec = importlib.util.spec_from_file_location("tests_script", SCRIPT)
+tests_script = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tests_script)
 
 # Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_DROP leaves one out of the report,
-# FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on them. The run log gets the ids
-# of each call and the folder it ran in.
+# FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on them. FAKE_GROUPS=id=group,...
+# makes each test's group and reports every group's wall time plus FAKE_OVERHEAD. The run log gets the ids of each
+# call and the folder it ran in.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
                        capture_output=True, text=True).stdout.split()
+groups = dict(x.split("=") for x in os.environ.get("FAKE_GROUPS", "").split(",") if x)
 if sys.argv[1] == "list":
     items = []
     for f in files:
         for line in Path(f).read_text().splitlines():
             if line.strip():
                 tid, *tags = line.split()
-                items.append({"id": tid, "file": f, "tags": tags})
+                item = {"id": tid, "file": f, "tags": tags}
+                if tid in groups:
+                    item["group"] = groups[tid]
+                items.append(item)
     print(json.dumps(items))
 else:
     ids = Path(sys.argv[2]).read_text().split()
@@ -42,8 +52,42 @@ else:
     fail, seconds = os.environ.get("FAKE_FAIL", "").split(","), pairs("FAKE_SECONDS")
     report = {i: {"result": "failed" if i in fail else "passed", "seconds": float(seconds.get(i, 0.1))}
               for i in ids if i != os.environ.get("FAKE_DROP")}
+    overhead = float(os.environ.get("FAKE_OVERHEAD") or 0)
+    walls = {}
+    for i, r in report.items():
+        if i in groups:
+            walls[groups[i]] = walls.get(groups[i], 0.0) + r["seconds"]
+    if walls:
+        report["_groups"] = {g: round(sec + overhead, 3) for g, sec in walls.items()}
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
+
+
+def unit(id: str, group: str, tags: tuple = ("fast",)) -> "tests_script.Test":
+    return tests_script.Test(f"fake:{id}", "fake", "f.fake", frozenset(tags), group)
+
+
+@tags("fast")
+class SplitGroupsTests(unittest.TestCase):
+    """A parallel run's parts get whole groups, weighted by their cost."""
+
+    def test_whole_groups_in_one_part(self):
+        tests = [unit("a", "g1"), unit("b", "g2"), unit("c", "g1"), unit("d", "g2")]
+        parts = tests_script.split(tests, 2, lambda t: 1.0)
+        where = {t.id: i for i, part in enumerate(parts) for t in part}
+        self.assertEqual((where["fake:a"], where["fake:c"]), (where["fake:b"], where["fake:d"]))
+        self.assertNotEqual(where["fake:a"], where["fake:b"])
+        self.assertEqual([t.id for t in parts[0]], ["fake:a", "fake:c"])  # the tests' order inside a part
+
+    def test_a_heavy_group_is_not_split_to_balance(self):
+        tests = [unit("a", "heavy"), unit("b", "heavy"), unit("c", "light")]
+        parts = tests_script.split(tests, 2, lambda t: 100.0 if t.group == "heavy" else 1.0)
+        self.assertEqual([[t.id for t in part] for part in parts],
+                         [["fake:a", "fake:b"], ["fake:c"]])
+
+    def test_each_test_without_a_group_is_its_own_group(self):
+        self.assertEqual([len(u) for u in tests_script.group_units([unit("a", "fake:a"), unit("b", "fake:b")])],
+                         [1, 1])
 
 
 class TestsBundleTests(unittest.TestCase):
@@ -195,6 +239,27 @@ class TestsBundleTests(unittest.TestCase):
         status = self.echo("run", "slots", "status").stdout
         self.assertNotIn("tests-", status)  # the borrowed slot is free again
         self.assertIn("busy", status)
+
+    @tags("slow")
+    def test_groups_are_never_split_and_their_cost_is_printed(self):
+        install(SOURCE, self.repo, ["slots"])
+        (self.repo / "_echo/config.json").write_text(json.dumps({"slots": 3}), encoding="utf-8")
+        self.commit("more.fake", "t1 very-slow\nt2 very-slow\nt3 very-slow\nt4 very-slow\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "groups")
+        self.assertEqual(self.echo("run", "slots", "init").returncode, 0)
+        r = self.run_tests("run", FAKE_GROUPS="t1=g1,t2=g1,t3=g2,t4=g2", FAKE_OVERHEAD="0.3")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("running in parallel: this folder and", r.stdout)
+        calls = self.ran()
+        for members in ({"t1", "t2"}, {"t3", "t4"}):
+            parts = [i for i, line in enumerate(calls) if members & set(line.split())]
+            self.assertEqual(len(parts), 1, calls)  # the whole group ran in one call, in one folder
+        # a group with two 0.1s tests and 0.3s of preparation: 0.5s wall against 0.2s of tests
+        self.assertIn("group g1: 0.5s wall, 0.2s tests, 2.5x", r.stdout)
+        self.assertIn("group g2: 0.5s wall, 0.2s tests, 2.5x", r.stdout)
+        listed = self.run_tests("list", FAKE_GROUPS="t1=g1,t2=g1,t3=g2,t4=g2").stdout
+        self.assertIn("fake:t1  [very-slow]  passed, 1 run  group g1", listed)
 
     @tags("slow")
     def test_unclassified_tests_block_commit_and_run(self):

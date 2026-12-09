@@ -262,8 +262,11 @@ Through `python _echo/echo.py run tests`:
 SELECT: `--tag T` (has all), `--not T` (has none), `--task` (tests in files the branch changed since main),
 `--id ID` (only these). A run that would take over 30s on a clean tree borrows free prepared slots at the same
 commit (`slots reserve --detach`), splits the tests between them by their last times and gives them back after
-(`tests.parallel`, default 4, 0: off).
-`echo:pre-pr` runs `check --task`: `pr open` refuses while the task's tests have not passed. A project adds its
+(`tests.parallel`, default 4, 0: off). Groups (the tests a framework prepares together: a unittest class, an NUnit
+fixture) are never split: the adapter's `list` reports each test's `group`, and without it each test is its own
+group. After a run each group's cost is printed, its wall time against the sum of its tests' times (1.0x: no
+preparation of its own); `list` shows the group. `echo:pre-pr` runs `check --task`: `pr open` refuses while the
+task's tests have not passed. A project adds its
 own rules the same way, e.g. `trigger add echo:pre-pr scripts/tests.py check --tag fast`.
 
 A test passed on this code when its latest run on a commit that differs from HEAD only in ignored files passed.
@@ -271,12 +274,13 @@ Ignored files: `_echo/tests-ignore.txt`, one glob per line; default `*.md` and `
 uncommitted changes are not recorded. Runs are kept in `<git-common-dir>/echo-tests/runs.jsonl`: local to the
 clone, shared by its worktrees and slots.
 
-Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file and tags,
+Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and group,
 `run IDS REPORT` runs them; contract in `run tests --help`). A project can write its own. `tests-dotnet` reads
 the C# sources and runs `dotnet build` + `dotnet test`; the target `.sln`/`.csproj` goes in
-`_echo/tests-dotnet.txt` (default: the one in the repo root). `tests-python` reads the Python sources (tags: a
-decorator named `tags`, `@tags("fast")`) and runs each test class in its own process, several at once; where to
-look and how goes in `_echo/tests-python.json` (`dirs`, `jobs`, `isolate`: `test` for a process per test).
+`_echo/tests-dotnet.txt` (default: the one in the repo root); a test's group is its fixture class. `tests-python`
+reads the Python sources (tags: a decorator named `tags`, `@tags("fast")`) and runs each test class in its own
+process, several at once; where to look and how goes in `_echo/tests-python.json` (`dirs`, `jobs`, `isolate`: `test`
+for a process per test); a test's group is its class.
 
 ### Tasks
 
@@ -309,7 +313,9 @@ runner: each `work` task in its own slot on `task/<id>` from `chain/<name>`; aft
 uncommitted changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each
 work task runs the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow
 (5 minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
-then on; `mattflow.budget`, `budget_pick`); red goes back to the same agent session and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch (5 refused PRs: blocked); a
+then on; `mattflow.budget`, `budget_pick`); red goes back to the same agent session and the task runs again
+(99 rounds: blocked); green puts the costs of the work's own test groups into the work task as the section
+`group cost` (a note, not red) and opens a PR into the chain's branch (5 refused PRs: blocked); a
 `human-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3 rounds (the tests run
 again), then merges the PR; a `tests-slow` task runs the chain's tests and every slow test, its failures go to the
 last task, which brings `chain/<name>` to main with a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in `_echo/config.json`:

@@ -6,9 +6,11 @@ speed: exactly one of fast|medium|slow|very-slow = per-test time limit 1.5s|5s|1
 load: optional; cpu-|gpu-|disk- low|mid|high (none = low)
 perf: proves performance
 exclusive: runs alone
+group: tests prepared together (a unittest class, an NUnit/xUnit fixture) are one group; a parallel run never splits one; a new test goes into the group whose preparation it uses; tests clean up after themselves
+group cost: printed after a run, wall time against the sum of its tests' times (1.0x = no preparation of its own); expensive -> move tests apart or make the preparation cheaper
 run: python _echo/echo.py run tests run [--tag T] [--not T] [--task] [--id ID] [--budget S]; same-code passed tests !rerun
 budget: run over S seconds -> killed, exit 3; long runs borrow free slots in parallel by themselves
-run list: python _echo/echo.py run tests list; shows tags/state/runs
+run list: python _echo/echo.py run tests list; shows tags/group/state/runs
 help: run tests --help
 
 ## code

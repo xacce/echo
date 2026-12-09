@@ -22,15 +22,22 @@ skipped by the framework). Ignored files: `_echo/tests-ignore.txt`, one glob per
 without the file: *.md and _echo/*. Runs on a working tree with other uncommitted changes are not recorded.
 Runs are kept in <git-common-dir>/echo-tests/runs.jsonl: local to the clone, shared by its worktrees.
 
+Groups: tests the framework runs with one preparation (a unittest class, an NUnit/xUnit fixture). The adapter's
+list may report a test's "group"; without it each test is its own group. A parallel run hands whole groups to
+parts, never part of a group. After a run each group's cost is printed: its wall time against the sum of its
+tests' times (1.0x: no preparation beyond the tests).
+
 Parallel: on a clean working tree, a run that would take over 30s (by the tests' last times, else their limits)
-borrows free prepared slots (bundle slots, `slots reserve --detach`) at the same commit, splits the tests between
+borrows free prepared slots (bundle slots, `slots reserve --detach`) at the same commit, splits the groups between
 them and this folder and gives the slots back after. "tests": {"parallel": N} caps the slots (default 4, 0: off).
 A killed run (budget) kills the adapters' whole process trees.
 
 Adapters run the tests of one language or runner: `_echo/scripts/test-adapters/NAME.py`, from the repo root:
-  NAME.py list              stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...]}, ...]
+  NAME.py list              stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": GROUP}, ...]
+                            (group optional: the tests the framework prepares together)
   NAME.py run IDS REPORT    IDS: a file, one ID per line. Writes REPORT: JSON {ID: {"result": "passed" | "failed"
-                            | "skipped", "seconds": N}}. A test missing from the report did not run (an error).
+                            | "skipped", "seconds": N}, "_groups": {GROUP: SECONDS}} (_groups optional: each
+                            group's wall time). A test missing from the report did not run (an error).
 Test ids are NAME:ID.
 """
 import argparse
@@ -85,10 +92,15 @@ class Test:
     adapter: str
     file: str
     tags: frozenset[str]
+    group: str
 
     @property
     def local_id(self) -> str:
         return self.id.split(":", 1)[1]
+
+    @property
+    def group_key(self) -> tuple[str, str]:
+        return self.adapter, self.group
 
     def problems(self) -> list[str]:
         out = []
@@ -140,7 +152,8 @@ def discover() -> list[Test]:
             raise TestsError(f"adapter {a.stem}: list failed: {(r.stderr or r.stdout).strip()}")
         try:
             items = json.loads(r.stdout)
-            tests += [Test(f"{a.stem}:{t['id']}", a.stem, t["file"], frozenset(t.get("tags", []))) for t in items]
+            tests += [Test(f"{a.stem}:{t['id']}", a.stem, t["file"], frozenset(t.get("tags", [])),
+                           str(t.get("group") or t["id"])) for t in items]
         except (ValueError, KeyError, TypeError) as e:
             raise TestsError(f"adapter {a.stem}: bad list output: {e}")
     return tests
@@ -248,6 +261,8 @@ class Run:
         self.deadline = None if budget is None else time.monotonic() + budget
         self.limits = limits
         self.over = threading.Event()
+        self.group_seconds: dict[tuple[str, str], float] = {}  # adapter, group: the wall time the adapter reported
+        self.lock = threading.Lock()
 
     def left(self) -> float | None:
         return None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
@@ -268,7 +283,17 @@ class Run:
                     self.over.set()
                     kill_tree(p)
                 try:
-                    got = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
+                    data = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
+                    if not isinstance(data, dict):
+                        data = {}
+                    groups = data.pop("_groups", {})
+                    if isinstance(groups, dict):
+                        with self.lock:
+                            for name, seconds in groups.items():
+                                if isinstance(name, str) and isinstance(seconds, (int, float)):
+                                    key = (adapter, name)
+                                    self.group_seconds[key] = self.group_seconds.get(key, 0.0) + float(seconds)
+                    got = data
                 except ValueError:
                     got = {}
         out = {}
@@ -303,14 +328,27 @@ def estimate(t: Test, runs: "Runs", limits: dict[str, float]) -> float:
     return limits.get(t.speed) or LIMITS["very-slow"]
 
 
+def group_units(tests: list[Test]) -> list[list[Test]]:
+    """The tests by group, in the order their first test appears: each group one unit, never split."""
+    units: dict[tuple[str, str], list[Test]] = {}
+    order: list[tuple[str, str]] = []
+    for t in tests:
+        if t.group_key not in units:
+            units[t.group_key] = []
+            order.append(t.group_key)
+        units[t.group_key].append(t)
+    return [units[k] for k in order]
+
+
 def split(tests: list[Test], n: int, cost) -> list[list[Test]]:
-    """n parts of about the same time (the longest test first, into the part that has the least), in their order."""
-    parts = [[] for _ in range(n)]
+    """n parts of about the same time (the most expensive group first, into the part that has the least), in their
+    order; whole groups stay in one part."""
+    parts: list[list[Test]] = [[] for _ in range(n)]
     load = [0.0] * n
-    for t in sorted(tests, key=cost, reverse=True):
+    for unit in sorted(group_units(tests), key=lambda u: sum(map(cost, u)), reverse=True):
         i = load.index(min(load))
-        parts[i].append(t)
-        load[i] += cost(t)
+        parts[i] += unit
+        load[i] += sum(map(cost, unit))
     order = {t.id: i for i, t in enumerate(tests)}
     return [sorted(p, key=lambda t: order[t.id]) for p in parts if p]
 
@@ -343,7 +381,7 @@ def execute(todo: list[Test], runs: "Runs", run: Run, clean: bool) -> dict[str, 
     alone = [t for t in todo if "exclusive" in t.tags]
     cost = lambda t: estimate(t, runs, run.limits)  # noqa: E731
     want = int(settings().get("parallel", PARALLEL)) if clean and sum(map(cost, shared)) > PARALLEL_FROM else 0
-    extra = borrow(min(want, len(shared) - 1))
+    extra = borrow(min(want, len(group_units(shared)) - 1))
     results: dict[str, dict] = {}
     try:
         if extra:
@@ -370,9 +408,29 @@ def cmd_list(tests: list[Test], runs: Runs) -> int:
         n = len(runs.by_test.get(t.id, []))
         problems = t.problems()
         mark = f"  UNCLASSIFIED: {'; '.join(problems)}" if problems else ""
-        print(f"{t.id}  [{' '.join(sorted(t.tags))}]  {runs.state(t.id)}, {n} run{'s' * (n != 1)}{mark}")
+        print(f"{t.id}  [{' '.join(sorted(t.tags))}]  {runs.state(t.id)}, {n} run{'s' * (n != 1)}"
+              f"  group {t.group}{mark}")
     print(f"{len(tests)} test{'s' * (len(tests) != 1)}")
     return 0
+
+
+def print_group_costs(todo: list[Test], results: dict[str, dict], run: Run) -> None:
+    """Each group's wall time against the sum of its tests' times, as the run left it."""
+    groups: dict[tuple[str, str], list[Test]] = {}
+    for t in todo:
+        if t.id in results:
+            groups.setdefault(t.group_key, []).append(t)
+    lines = []
+    for (adapter, name), tests in groups.items():
+        spent = sum(x for x in (results[t.id].get("seconds") for t in tests) if isinstance(x, (int, float)))
+        wall = run.group_seconds.get((adapter, name), spent)
+        lines.append((wall, name, spent))
+    if not lines:
+        return
+    print("group costs (wall time, the sum of its tests' times, the ratio; 1.0x: no preparation of its own):")
+    for wall, name, spent in sorted(lines, reverse=True):
+        ratio = f"{wall / spent:.1f}x" if spent else "-"
+        print(f"group {name}: {wall:.1f}s wall, {spent:.1f}s tests, {ratio}")
 
 
 def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = None) -> int:
@@ -403,6 +461,7 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
               "commit and run again to prove these tests")
     else:
         runs.append({tid: r for tid, r in results.items() if r["result"] != TIMEOUT})
+    print_group_costs(todo, results, run)
     return 3 if run.over.is_set() else 1 if bad else 0
 
 

@@ -3,9 +3,11 @@
 list: reads the C# sources (tracked and untracked, not ignored; bin/ obj/ skipped), no build. A test is a method
 with [Test], [TestCase], [TestCaseSource], [UnityTest], [Fact], [Theory] or [TestMethod]. Its tags: [Category("x")]
 (NUnit), [Trait("Category", "x")] (xUnit), [TestCategory("x")] (MSTest), on the method and on its class.
-Id: Namespace.Class.Method, nested classes as Outer+Inner.
+Id: Namespace.Class.Method, nested classes as Outer+Inner. Group: the fixture class (Namespace.Class, nested as
+Outer+Inner), the tests dotnet test prepares together.
 
-run: `dotnet build TARGET`, then `dotnet test TARGET --no-build` filtered to the ids, results read from TRX.
+run: `dotnet build TARGET`, then `dotnet test TARGET --no-build` filtered to the ids, results read from TRX;
+"_groups" adds each group's span (its first test's start to its last test's end, when the TRX has them).
 TARGET: the first line of `_echo/tests-dotnet.txt` (a .sln or .csproj path); without it dotnet picks the one in
 the repo root.
 """
@@ -15,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -141,7 +144,8 @@ def cmd_list() -> int:
         text = (ROOT / f).read_text(encoding="utf-8-sig", errors="replace")
         if "[" not in text:
             continue
-        out += [{"id": tid, "file": f, "tags": sorted(tags)} for tid, tags in parse(text)]
+        out += [{"id": tid, "file": f, "group": group_of(tid), "tags": sorted(tags)}
+                for tid, tags in parse(text)]
     print(json.dumps(out))
     return 0
 
@@ -173,7 +177,23 @@ def seconds(d: str) -> float:
     return int(h) * 3600 + int(m) * 60 + float(s)
 
 
-def read_trx(path: Path, wanted: set[str], into: dict[str, dict]) -> None:
+def group_of(tid: str) -> str:
+    """The fixture class of a test id: the tests it prepares together are one group."""
+    return tid.rsplit(".", 1)[0]
+
+
+def moment(text: str | None) -> datetime | None:
+    """A TRX timestamp ("2024-01-01T10:00:00.1234567+00:00") as a naive datetime; None when absent."""
+    m = re.match(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?", text or "")
+    if not m:
+        return None
+    try:
+        return datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}.{(m.group(3) or '0')[:6].ljust(6, '0')}")
+    except ValueError:
+        return None
+
+
+def read_trx(path: Path, wanted: set[str], into: dict[str, dict], spans: dict[str, list] | None = None) -> None:
     root = ET.parse(path).getroot()
     names = {}
     for ut in root.iter(f"{TRX}UnitTest"):
@@ -193,11 +213,17 @@ def read_trx(path: Path, wanted: set[str], into: dict[str, dict]) -> None:
             res = max(res, prev["result"], key=rank.get)
             sec += prev["seconds"]
         into[tid] = {"result": res, "seconds": round(sec, 3)}
+        if spans is not None:
+            began, ended = moment(r.get("startTime")), moment(r.get("endTime"))
+            if began and ended:
+                low, high = spans.get(group_of(tid), (began, ended))
+                spans[group_of(tid)] = [min(low, began), max(high, ended)]
 
 
 def cmd_run(ids_file: str, report: str) -> int:
     ids = [l.strip() for l in Path(ids_file).read_text(encoding="utf-8").splitlines() if l.strip()]
     results: dict[str, dict] = {}
+    spans: dict[str, list] = {}
     if subprocess.run(["dotnet", "build", *target()], cwd=ROOT).returncode == 0:
         with tempfile.TemporaryDirectory() as d:
             for i, flt in enumerate(filters(ids)):
@@ -205,8 +231,11 @@ def cmd_run(ids_file: str, report: str) -> int:
                 subprocess.run(["dotnet", "test", *target(), "--no-build", "--results-directory", str(out),
                                 "--logger", "trx", "--filter", flt], cwd=ROOT)
                 for trx in sorted(out.rglob("*.trx")):
-                    read_trx(trx, set(ids), results)
-    Path(report).write_text(json.dumps(results), encoding="utf-8")
+                    read_trx(trx, set(ids), results, spans)
+    out = dict(results)
+    if spans:
+        out["_groups"] = {g: round((high - low).total_seconds(), 3) for g, (low, high) in spans.items()}
+    Path(report).write_text(json.dumps(out), encoding="utf-8")
     return 0
 
 

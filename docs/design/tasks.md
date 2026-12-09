@@ -34,6 +34,13 @@ runner to run it; the runner walks the graph, calling each task's type script ar
   refused, and the refusal sends an agent to `finding`. Dynamic (`release ID --dynamic`): such a task starts
   `open`, so the chain does not wait on a draft nobody releases. `run tasks chain ID [static|dynamic]` reads or
   switches the mode; a task run cannot switch it.
+- **Suspended chains**: `run tasks chain ID suspend|resume` (ID: the root or any task of the chain) puts a whole
+  chain out and back. The runner starts no task, no `repeat` and no reminder of its tasks; a session running
+  finishes its current step and its `finish`, then waits. Nothing changes in statuses (no task goes back to draft).
+  A task in several chains is held while any of them is suspended. The suspension is a row per chain root; a chain
+  whose root is done or dropped is no longer suspended. `list` and `show` mark the tasks, `run runner status` lists
+  the chains, Studio shows a `suspended` tag, and `run slots status` shows a slot as held by a suspended chain (its
+  branch and worktree live in the slot, so the slot stays reserved).
 - **Fields**: free key-value data. A task carries which agent should preferably run it and the fallback agents
   (another backend when the first is out of limits or fails).
 - **Sections**: free, name -> text. A section can open at a status: shown by `show` from that status on (this is

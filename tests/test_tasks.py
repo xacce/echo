@@ -138,6 +138,43 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("show", self.out("add", "Sub", scope=1))["status"], "open")
         self.out("dep", "3", "1")
 
+    @tags("slow")
+    def test_suspend_and_resume_a_chain(self):
+        self.out("add", "API")
+        self.out("add", "Login", "--dep", "1")
+        self.out("add", "Docs")
+        self.out("release", "2")
+        self.assertEqual(self.out("chain", "1", "suspend"), "chain #2: suspended")  # any task of the chain names it
+        self.assertEqual(self.out("chain", "2", "suspend"), "chain #2: already suspended")
+        self.assertEqual(self.out("chain", "2"), "chain #2: static, suspended")
+        self.assertEqual([t["suspended"] for t in self.js("list")], [[2], [2], []])
+        self.assertEqual([t["status"] for t in self.js("list")], ["open", "open", "draft"])  # statuses stay
+        self.assertIn("[suspended #2]", self.out("list"))
+        self.assertIn("suspended: chain #2", self.out("show", "1"))
+        self.assertNotIn("suspended", self.out("show", "3"))
+        self.assertIn("not from a task run", self.run_tasks("chain", "2", "resume", scope=2, check=False).stderr)
+        self.assertIn("in no chain going", self.run_tasks("chain", "3", "suspend", check=False).stderr)
+        self.assertEqual(self.js("chain", "2", "resume"), {"root": 2, "suspended": False, "changed": True})
+        self.assertEqual(self.out("chain", "2", "resume"), "chain #2: already running")
+        self.assertEqual([t["suspended"] for t in self.js("list")], [[], [], []])
+        self.assertEqual([e["event"] for e in self.js("log", "2")][-2:], ["chain_suspended", "chain_resumed"])
+
+    @tags("slow")
+    def test_suspend_names_one_chain(self):
+        self.out("add", "API")
+        self.out("add", "Login", "--dep", "1")
+        self.out("add", "Admin", "--dep", "1")
+        self.out("release", "2", "--dynamic")
+        self.out("release", "3", "--dynamic")
+        r = self.run_tasks("chain", "1", "suspend", check=False)  # task 1 is in both
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("several chains (#2, #3)", r.stderr)
+        self.out("chain", "3", "suspend")
+        self.assertEqual({t["id"]: t["suspended"] for t in self.js("list")}, {1: [3], 2: [], 3: [3]})
+        self.out("move", "3", "work")
+        self.out("move", "3", "done")  # a chain that is done is not suspended any more
+        self.assertEqual([t["suspended"] for t in self.js("list")], [[], [], []])
+
     @tags("medium")
     def test_a_finished_chain_is_not_held(self):
         self.out("add", "API")

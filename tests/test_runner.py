@@ -357,6 +357,64 @@ class RunnerTests(unittest.TestCase):
         self.assertGreater(calls.index(3), calls.index(4))
 
     @tags("slow")
+    def test_suspended_chain_starts_nothing(self):
+        self.add("A")
+        self.add("B", "--dep", "1")
+        self.add("C")
+        self.tasks("release", "2")
+        self.tasks("release", "3")
+        self.tasks("chain", "1", "suspend")
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [3])
+        self.assertEqual([self.task(t)["status"] for t in (1, 2, 3)], ["open", "open", "done"])
+        st = self.status()
+        self.assertEqual(st["suspended"], {"2": [1, 2]})
+        self.assertIn("chain #2 suspended", self.echo("runner", "status").stdout)
+        self.tasks("chain", "2", "resume")
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [3, 1, 2])
+        self.assertEqual([self.task(t)["status"] for t in (1, 2, 3)], ["done"] * 3)
+
+    @tags("slow")
+    def test_running_task_finishes_its_step_then_the_chain_waits(self):
+        self.slow_type()
+        self.add("A", "--type", "slow")
+        self.add("B", "--dep", "1")
+        self.tasks("release", "2")
+        p = self.bg()
+        self.wait(lambda: self.holding(), "the finish of A to start")
+        self.tasks("chain", "2", "suspend")
+        self.gate.touch()
+        self.wait(lambda: self.task(1)["fields"].get("finished") == 1 and not self.status()["finishing"],
+                  "A's finish to end")
+        time.sleep(2)  # B would be taken within a poll or two
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(2)["status"], "open")
+        self.tasks("chain", "2", "resume")
+        self.wait(lambda: self.task(2)["status"] == "done", "B to run after the resume")
+        self.echo("runner", "stop")
+        p.wait(timeout=60)
+
+    @tags("slow")
+    def test_reminder_of_a_suspended_chain_waits_for_the_resume_even_after_a_restart(self):
+        self.slow_type()
+        self.add("A", "--type", "slow", "--field", "mode=lazy")  # its agent ends without moving the task
+        self.tasks("release", "1")
+        p = self.bg("--once")
+        self.wait(lambda: self.holding(), "the finish to start")
+        self.tasks("chain", "1", "suspend")
+        self.gate.touch()
+        p.wait(timeout=60)  # --once does not wait for a session that waits for the resume
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.task(1)["status"], "work")
+        self.bg("--once").wait(timeout=60)  # a new runner: still suspended, nothing starts
+        self.assertEqual(len(self.calls()), 1)
+        self.tasks("chain", "1", "resume")
+        self.bg("--once").wait(timeout=60)
+        self.assertEqual(len(self.calls()), 3)  # reminded twice more, then three in a row
+        self.assertEqual(self.task(1)["status"], "blocked")
+
+    @tags("slow")
     def test_long_prepare_keeps_the_heartbeat(self):
         self.slow_type()
         self.add("A", "--type", "slow", "--field", "hold=prepare")

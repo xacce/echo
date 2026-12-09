@@ -3,6 +3,7 @@
   add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT]   make a draft, print its id
   release ID [--dynamic]            the task and every draft it depends on: draft -> open (the runner's pool)
   chain ID [static|dynamic]         the mode of the chain released with ID; sets it (not from a task run)
+  chain ID suspend | resume         ID: the chain's root or any task in it; put the whole chain out / continue it
   show ID [--all]                   the task: fields, sections, findings, time per status
   list [--status S] [--label L] [--type T] [--area A] [--dep-of ID] [--text X] [--ready]
   edit ID [--title T] [--type T]
@@ -25,6 +26,9 @@ and changes only those.
 Chains: a released task heads a chain, it and everything it depends on. Until its root is done or dropped, a static
 chain (the default) takes no new task or link: `add` with a dependency on it or from a task run on it, and `dep`
 touching it, are refused. A dynamic chain takes them; a task added to it starts open.
+A suspended chain: the runner starts no task of it and no next step (a task running finishes its current step, then
+waits); statuses stay as they are. `list` and `show` mark its tasks `suspended`. A task in several suspended chains
+waits for all of them to resume; with its id given, suspend and resume refuse when it sits in more than one chain.
 Triggers (bind with `python _echo/echo.py trigger add`); scripts get ECHO_TASK_ID:
   echo:task-created    after `add`
   echo:task-changed    after edit, label, area, dep, field, section; ECHO_TASK_CHANGE names the command
@@ -76,6 +80,8 @@ def fmt_time(seconds: float) -> str:
 
 def show(t: dict) -> str:
     out = [f"#{t['id']} [{t['status']}] {t['title']}", f"type: {t['type']}"]
+    if t["suspended"]:
+        out.append(f"suspended: chain {', '.join('#' + str(r) for r in t['suspended'])} (the runner starts nothing of it)")
     for k in ("labels", "areas"):
         if t[k]:
             out.append(f"{k}: {', '.join(t[k])}")
@@ -97,7 +103,8 @@ def show(t: dict) -> str:
 def line(t: dict) -> str:
     deps = f"  <- {' '.join('#' + str(d) for d in t['deps'])}" if t["deps"] else ""
     labels = f"  {{{', '.join(t['labels'])}}}" if t["labels"] else ""
-    return f"#{t['id']:<4} {t['status']:<8} {t['type']:<12} {t['title']}{labels}{deps}"
+    held = f"  [suspended {' '.join('#' + str(r) for r in t['suspended'])}]" if t["suspended"] else ""
+    return f"#{t['id']:<4} {t['status']:<8} {t['type']:<12} {t['title']}{labels}{deps}{held}"
 
 
 def emit(args, data, text: str) -> None:
@@ -180,8 +187,17 @@ def run(args, root: Path, store: Store) -> int:
         store.released(args.id, "dynamic" if args.dynamic else "static")
         emit(args, ids, f"released: {' '.join('#' + str(t) for t in ids)}" if ids else "nothing to release")
     elif c == "chain":
-        mode = store.chain(args.id, args.mode)
-        emit(args, {"root": args.id, "mode": mode}, f"chain #{args.id}: {mode}")
+        if args.mode in ("suspend", "resume"):
+            root, changed = store.suspend(args.id, args.mode == "suspend")
+            on = args.mode == "suspend"
+            state = "suspended" if on else "resumed"
+            emit(args, {"root": root, "suspended": on, "changed": changed},
+                 f"chain #{root}: {state}" if changed else f"chain #{root}: already {state if on else 'running'}")
+        else:
+            mode = store.chain(args.id, args.mode)
+            held = args.id in store.suspended()
+            emit(args, {"root": args.id, "mode": mode, "suspended": held},
+                 f"chain #{args.id}: {mode}" + (", suspended" if held else ""))
     elif c == "finding":
         fid = store.finding(args.id, args.text)
         warn(fire(root, "echo:finding-added", args.id, ECHO_FINDING_ID=fid))

@@ -23,6 +23,10 @@ finish in one session and check by itself. Say in the body what is done when it 
 - **Static chains**: a released chain is static by default: until its last task is done, no new task or dependency
   touches it, and an agent working on one of its tasks makes no tasks at all. `release ID --dynamic` lets it
   grow (a task added to it starts `open`); `run tasks chain ID dynamic` switches it later, on the user's word.
+- **Suspend a chain**: `run tasks chain ID suspend` (ID: the chain's root or any task in it) puts the whole chain out:
+  the runner starts no task and no next step of it; a task running finishes its current step and waits. Statuses
+  stay as they are; `list` and `show` mark the chain's tasks `suspended`. `run tasks chain ID resume` goes on where
+  it stopped. Never move open tasks back to draft for this. Only on the user's word.
 - **Type**: a plain word (`task` by default). Workflow bundles give some types their own steps; use the type
   they tell you to.
 - **Fields**: `--field agent=codex --field fallback='["claude"]' --field model=opus` or `run tasks field ID KEY VALUE`.

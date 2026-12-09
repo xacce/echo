@@ -259,15 +259,21 @@ class Runner:
         w = self.waiting.get(tid)
         return w is not None and time.time() - w[1] < self.cfg["wait_seconds"]
 
+    def pending_now(self) -> list[tuple[int, str]]:
+        """Sessions waiting to continue, but those of a suspended chain: they wait for the resume, not for the runner."""
+        held = self.store.suspended_tasks()
+        return [p for p in self.pending if p[0] not in held]
+
     def take(self) -> None:
         free = self.cfg["threads"] - len(self.active) - len(self.finishing)  # a `finish` runs tests: it takes a place
         running = self.busy_tasks()
-        busy = running | {t for t in self.waiting if self.resting(t)}
+        held = self.store.suspended_tasks()  # a suspended chain starts no task and no next step
+        busy = running | held | {t for t in self.waiting if self.resting(t)}
         later = []
         while free > 0 and self.pending:
             tid, msg = self.pending.pop(0)
             if tid in busy:
-                if self.resting(tid) or tid in running:
+                if self.resting(tid) or tid in running or tid in held:
                     later.append((tid, msg))
                 continue
             if self.launch(tid, msg, resume=True):
@@ -292,6 +298,8 @@ class Runner:
         for t in self.store.find(statuses=[POOL], ready=True):
             if free <= 0:
                 return
+            if t["id"] in held:
+                continue
             if any(d in running for d in t["deps"]):
                 continue  # a dependency moved itself to done, but its session or `finish` has not ended yet
             if t["id"] not in busy and self.store.claim(t["id"]):
@@ -483,8 +491,9 @@ class Runner:
             self.start_finish(self.store.get(r["task"]), r["id"], r["code"])
         for t in self.store.find(statuses=["work"]):
             last = self.db.last_run(t["id"])
-            if last and last["state"] in ("interrupted", "limited"):
-                self.pending.append((t["id"], MESSAGES["restarted" if last["state"] == "interrupted" else "limited"]))
+            if last and last["state"] in ("interrupted", "limited", "unfinished"):
+                self.pending.append((t["id"], MESSAGES[{"interrupted": "restarted", "limited": "limited",
+                                                        "unfinished": "unfinished"}[last["state"]]]))
                 self.event("recover", t["id"], last["id"])
 
     def prune(self) -> None:
@@ -517,7 +526,7 @@ class Runner:
                 self.watch()
                 self.watch_finishes()
                 self.take()
-                if once and not self.active and not self.pending and not self.finishing:
+                if once and not self.active and not self.finishing and not self.pending_now():
                     break
                 time.sleep(self.cfg["poll_seconds"])
         except KeyboardInterrupt:
@@ -558,4 +567,4 @@ def status(store: Store) -> dict:
     return {"alive": db.alive(), "pid": r["pid"] if r else None, "host": r["host"] if r else None,
             "started": r["started"] if r else None, "heartbeat": r["heartbeat"] if r else None,
             "threads": r["threads"] if r else None, "runs": runs, "finishing": finishing,
-            "limits": db.limits()}
+            "limits": db.limits(), "suspended": {str(root): sorted(held) for root, held in store.suspended().items()}}

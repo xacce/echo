@@ -234,6 +234,21 @@ class SlotTests(unittest.TestCase):
         self.assertIn("warning: echo:slot-released failed (the slot is free)", r.stderr)
         self.assertIn("slot 1: free", self.slots_cmd("status").stdout)
 
+    @tags("very-slow")
+    def test_status_shows_a_slot_held_by_a_suspended_chain(self):
+        install(SOURCE, self.repo, ["tasks"])
+        tasks = lambda *a: self.script("tasks", *a, ECHO_TASK_SCOPE="")  # noqa: E731
+        for title in ("API", "Login"):
+            tasks("add", title, *(["--dep", "1"] if title == "Login" else []))
+        tasks("release", "2")
+        self.assertEqual(self.slots_cmd("reserve", "t1").returncode, 0)
+        self.assertNotIn("suspended", self.slots_cmd("status").stdout)
+        tasks("chain", "2", "suspend")
+        self.assertIn("slot 1: reserved: t1 on task/t1 since", self.slots_cmd("status").stdout)
+        self.assertIn(", held by suspended chain #2", self.slots_cmd("status").stdout)
+        tasks("chain", "2", "resume")
+        self.assertNotIn("suspended", self.slots_cmd("status").stdout)
+
     @tags("slow")
     def test_failed_preparation_keeps_the_slot(self):
         self.bind_slot_script()

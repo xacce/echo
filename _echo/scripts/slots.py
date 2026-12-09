@@ -1,7 +1,8 @@
 """Slots: N prepared git worktrees that tasks reserve. Run through `python _echo/echo.py run slots ...`.
 
   init                         create the missing slots (prepared worktrees), detached at the main branch
-  status                       list slots, who holds them and the slot scripts
+  status                       list slots, who holds them (a task of a suspended chain: "held by suspended chain")
+                               and the slot scripts
   prepare [--slot N]           run the `echo:slot-created` scripts again on free slots (after adding a script)
   reserve TASK [--branch B] [--base BASE]
                                take a free slot, start branch B (default task/TASK) from the current main (or
@@ -42,6 +43,7 @@ sys.path.insert(0, str(HERE.parent))
 DEFAULT_COUNT = 3
 COUNT_RE = re.compile(r"^\s*echo-slots:\s*(\d+)\s*$", re.M)
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+TASK_ID_RE = re.compile(r"^t?(\d+)$")  # a slot held for a task of the task system: "t138" (matt-flow) or "138"
 SLOT_EVENTS = ("echo:slot-created", "echo:slot-reserved", "echo:slot-released")
 
 
@@ -222,11 +224,31 @@ def prepare(repo: Repo, only: int | None) -> None:
         raise SlotError("\n".join(failed))
 
 
+def suspended_chains(repo: Repo) -> dict[int, list[int]]:
+    """Task id -> roots of the suspended chains it is in, when the tasks bundle is installed; else nothing."""
+    if not (HERE / "tasks_lib").is_dir() or not (repo.main / "_echo" / "tasks" / "tasks.db").exists():
+        return {}
+    try:
+        sys.path.insert(0, str(HERE))
+        from tasks_lib.store import Store
+        out: dict[int, list[int]] = {}
+        for root, held in Store(repo.main).suspended().items():
+            for t in held:
+                out.setdefault(t, []).append(root)
+        return out
+    except Exception:  # the task database is not ours to break `status`
+        return {}
+
+
 def status(repo: Repo) -> None:
+    suspended = suspended_chains(repo)
     for n in range(1, repo.count() + 1):
         h = repo.holder(n)
         where = repo.path(n) if repo.path(n).exists() else "(not created)"
         who = f"reserved: {h['task']} on {h['branch']} since {h['time']}" if h else "free"
+        m = TASK_ID_RE.match(h["task"]) if h else None
+        if m and int(m.group(1)) in suspended:
+            who += ", held by suspended chain " + " ".join(f"#{r}" for r in suspended[int(m.group(1))])
         if repo.path(n).exists() and not repo.ready(n).exists():
             who += ", not prepared"
         print(f"slot {n}: {who}  {where}")

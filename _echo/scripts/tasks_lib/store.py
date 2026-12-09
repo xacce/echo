@@ -2,8 +2,8 @@
 
 A task has an id, a type, a title, a status, labels, areas, fields (key -> JSON value), sections (name -> text,
 optionally opening at a status), dependencies, findings and a log of every change. A released task is the root of a
-chain: it and everything it depends on; a static chain takes no new tasks or links until its root is done. Statuses and the moves between
-them come from `_echo/scripts/tasks.d/*.json` (one file per bundle or the project's own).
+chain: it and everything it depends on; a static chain takes no new tasks or links until its root is done. A chain can be
+suspended: the runner starts nothing of it, statuses stay as they are. Statuses and the moves between them come from `_echo/scripts/tasks.d/*.json` (one file per bundle or the project's own).
 """
 import json
 import os
@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY, task INTEGER NOT NU
 CREATE TABLE IF NOT EXISTS log (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, time TEXT NOT NULL,
     event TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chains (root INTEGER PRIMARY KEY, mode TEXT NOT NULL, released TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS suspended (root INTEGER PRIMARY KEY, time TEXT NOT NULL);
 """
 START = "draft"  # a new task; outside the runner's pool
 POOL = "open"  # a task the runner may take once its dependencies are done
@@ -151,6 +152,59 @@ class Store:
             self.db.execute("UPDATE chains SET mode=? WHERE root=?", (mode, root))
             self._log(root, "chain_mode", mode=mode)
         return mode
+
+    def live_chains(self) -> list[int]:
+        """Roots of the chains still going: released, and the root is not done or dropped."""
+        return [r[0] for r in self.db.execute(
+            "SELECT c.root FROM chains c JOIN tasks t ON t.id = c.root "
+            f"WHERE t.status NOT IN ({','.join('?' * len(FINISHED))}) ORDER BY c.root", FINISHED)]
+
+    def chain_roots(self, tid: int) -> list[int]:
+        """The chains going that `tid` belongs to: the one it heads, else every one that holds it."""
+        self._get(tid)
+        live = self.live_chains()
+        if tid in live:
+            return [tid]
+        return [root for root in live if tid in self._ancestors(root)]
+
+    def suspend(self, tid: int, on: bool) -> tuple[int, bool]:
+        """Suspends (or resumes) the chain `tid` heads or belongs to; returns its root and whether anything changed.
+        The runner starts no task and no next step of a suspended chain; nothing else changes."""
+        roots = self.chain_roots(tid)
+        word = "suspend" if on else "resume"
+        if not roots:
+            raise TaskError(f"task {tid} is in no chain going: it was not released, or its chain is done")
+        if len(roots) > 1:
+            raise TaskError(f"task {tid} is in several chains ({', '.join('#' + str(r) for r in roots)}); "
+                            f"name the root of the one to {word}")
+        root = roots[0]
+        if self.scope is not None:
+            raise TaskError(f"chain {root} is suspended or resumed by the user, not from a task run")
+        was = self.db.execute("SELECT 1 FROM suspended WHERE root=?", (root,)).fetchone() is not None
+        if was == on:
+            return root, False
+        with self.db:
+            if on:
+                self.db.execute("INSERT INTO suspended VALUES (?,?)", (root, now()))
+            else:
+                self.db.execute("DELETE FROM suspended WHERE root=?", (root,))
+            self._log(root, "chain_suspended" if on else "chain_resumed")
+        return root, True
+
+    def suspended(self) -> dict[int, set[int]]:
+        """The chains going that are suspended: root -> every task of the chain (the root and what it depends on)."""
+        roots = [r[0] for r in self.db.execute("SELECT root FROM suspended ORDER BY root")]
+        if not roots:
+            return {}
+        live = set(self.live_chains())
+        return {root: {root} | self._ancestors(root) for root in roots if root in live}
+
+    def suspended_tasks(self) -> set[int]:
+        """Tasks of a suspended chain: the runner leaves them alone."""
+        return set().union(*self.suspended().values())
+
+    def suspended_by(self, tid: int) -> list[int]:
+        return [root for root, held in self.suspended().items() if tid in held]
 
     def released(self, root: int, mode: str) -> None:
         """`root` was released: it heads a chain from now on; a chain released before keeps its mode."""
@@ -357,6 +411,7 @@ class Store:
             "created": row["created"], "updated": row["updated"], "origin": row["origin"],
             "labels": q("SELECT label FROM labels WHERE task=? ORDER BY label"),
             "areas": q("SELECT area FROM areas WHERE task=? ORDER BY area"),
+            "suspended": self.suspended_by(tid),
             "deps": q("SELECT on_task FROM deps WHERE task=? ORDER BY on_task"),
             "dependents": [d for d in q("SELECT task FROM deps WHERE on_task=? ORDER BY task")
                            if vis is None or d in vis],
@@ -411,6 +466,7 @@ class Store:
             t = self.get(tid, all_sections=True)
             t.pop("times")
             t.pop("dependents")
+            t.pop("suspended")
             t["log"] = self.log(tid)
             out.append(t)
         return out

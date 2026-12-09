@@ -195,12 +195,12 @@
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "63a398fc7fee732b",
-   "file:scripts/runner.py": "78db45b77ddf2b76",
+   "file:knowledge/runner.md": "fdb92f997e6256d1",
+   "file:scripts/runner.py": "463b60c28b485a93",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "9c79c80e9123251f"
+   "file:scripts/runner_lib/loop.py": "009cf687a85efb4f"
   },
-  "version": "10"
+  "version": "11"
  },
  "slots": {
   "includes": [
@@ -209,11 +209,11 @@
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
    "file:knowledge/slots.md": "c389133a56af1ecf",
-   "file:scripts/slots.py": "48aea989f417c4bc",
+   "file:scripts/slots.py": "b3187363a81be9bc",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "studio": {
   "includes": [],
@@ -226,10 +226,10 @@
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
    "file:scripts/studio_lib/server.py": "72d19f36ba791fad",
    "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
-   "file:scripts/studio_lib/static/studio.css": "32b1a04a7ee3ec4d",
-   "file:scripts/studio_lib/static/studio.js": "ec65423f33b7f00a"
+   "file:scripts/studio_lib/static/studio.css": "f26f101c9fb41882",
+   "file:scripts/studio_lib/static/studio.js": "44fb10e4b352d72e"
   },
-  "version": "4"
+  "version": "5"
  },
  "tasks": {
   "includes": [
@@ -238,16 +238,16 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "393a4f463c68fdfc",
+   "file:knowledge/tasks.md": "c535aa5a7eeec894",
    "file:scripts/tasks.d/tasks.json": "f96505cfbff1522f",
-   "file:scripts/tasks.py": "2459f0a9dd4464f8",
+   "file:scripts/tasks.py": "5f00c5e4ef32ee0b",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "49995f21931d44eb",
-   "file:skills/tasks/SKILL.md": "ad5abac1b0874c89",
+   "file:scripts/tasks_lib/store.py": "5d4e13293909effb",
+   "file:skills/tasks/SKILL.md": "8f73ac50a7a756e1",
    "skill:tasks tasks *": "bound"
   },
-  "version": "7"
+  "version": "8"
  },
  "tests": {
   "includes": [

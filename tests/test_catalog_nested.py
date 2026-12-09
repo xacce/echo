@@ -7,7 +7,7 @@ from catalog_lib.migrate import report
 from catalog_lib.validate import validate
 from echo_lib.errors import EchoError
 from echo_lib.project import Project
-from tests.helpers import make_repo, write_md
+from tests.helpers import make_repo, tags, write_md
 
 
 def lines(n: int, word: str = "x") -> str:
@@ -19,12 +19,14 @@ class LimitTests(unittest.TestCase):
         self.root = make_repo(self, areas=["server"], tags=["code", "tests"])
         self.proj = Project(self.root)
 
+    @tags("fast")
     def test_200_served_lines(self):
         changes.set_text(self.proj, "server", "code", lines(200))
         with self.assertRaises(EchoError) as e:
             changes.set_text(self.proj, "server", "tests", lines(201))
         self.assertIn("needs the user's decision", str(e.exception))
 
+    @tags("fast")
     def test_common_and_tag_share_the_budget(self):
         changes.set_text(self.proj, "server", None, lines(150))
         changes.set_text(self.proj, "server", "code", lines(50))
@@ -33,12 +35,14 @@ class LimitTests(unittest.TestCase):
         self.assertIn("server", str(e.exception))
         self.assertIn("tests", str(e.exception))
 
+    @tags("fast")
     def test_blank_lines_do_not_count_long_lines_do(self):
         changes.set_text(self.proj, "server", "code", "\n\n".join(lines(200).split("\n")))
         with self.assertRaises(EchoError):
             changes.set_text(self.proj, "server", "tests", "y" * (limits.WIDTH + 1))
         changes.set_text(self.proj, "server", "tests", "y" * limits.WIDTH)
 
+    @tags("fast")
     def test_hand_edit_over_the_limit_fails_validate(self):
         write_md(self.root, "a.md", "server\n## code\n" + lines(120) + "\n")
         write_md(self.root, "b.md", "server\n## code\n" + lines(120) + "\n")
@@ -52,6 +56,7 @@ class AuthorTests(unittest.TestCase):
         self.root = make_repo(self, areas=["server"], tags=["code"])
         self.proj = Project(self.root)
 
+    @tags("fast")
     def test_files_of_one_area_are_served_together(self):
         changes.set_text(self.proj, "server", "code", "Project rule.")
         changes.set_text(self.proj, "server", "code", "Team rule.", file="team.md")
@@ -63,6 +68,7 @@ class AuthorTests(unittest.TestCase):
         self.assertEqual(prompt(self.proj, ["server"], ["code"], count=False),
                          "# area: server\n\n## tag: code\nNew rule.\n")
 
+    @tags("fast")
     def test_set_leaves_bundle_files_alone(self):
         bundle = write_md(self.root, "tests.md", "server\n## code\nBundle rule.\n")
         (self.root / "_echo/bundles.json").write_text(
@@ -76,6 +82,7 @@ class AuthorTests(unittest.TestCase):
         with self.assertRaises(EchoError):
             changes.unset_text(self.proj, "server", "code", file="tests.md")
 
+    @tags("fast")
     def test_file_of_another_area_is_refused(self):
         changes.set_text(self.proj, "server", "code", "Rule.")
         (self.root / "_echo/areas.txt").write_text("server S.\nclient C.\n", encoding="utf-8")
@@ -91,12 +98,14 @@ class WalkDownTests(unittest.TestCase):
                            ("server.net.relay", "Relay.")):
             changes.area_add(self.proj, name, desc)
 
+    @tags("fast")
     def test_index_lists_roots(self):
         text = index.render(self.proj)
         self.assertIn("- `server`: Server.\n", text)
         self.assertNotIn("server.net", text)
         self.assertIn("children", text)
 
+    @tags("fast")
     def test_prompt_lists_children(self):
         changes.set_text(self.proj, "server", "code", "Server rule.")
         self.assertEqual(prompt(self.proj, ["server"], ["code"], count=False),
@@ -104,12 +113,14 @@ class WalkDownTests(unittest.TestCase):
                          "- `server.db`: Database.\n- `server.net`: Net.\n")  # by name: no file holds an order
         self.assertEqual(prompt(self.proj, ["server.net.relay"], ["code"], count=False), "# area: server.net.relay\n")
 
+    @tags("medium")
     def test_remove_drops_the_knowledge_of_the_subtree(self):
         changes.set_text(self.proj, "server.net.relay", "code", "Relay rule.")
         changes.area_remove(self.proj, "server")
         self.assertEqual(list((self.root / "_echo/knowledge").rglob("*")), [])
         self.assertEqual(self.proj.areas().active, [])
 
+    @tags("fast")
     def test_remove_drops_the_knowledge_of_every_level(self):
         changes.set_text(self.proj, "server", "code", "Server rule.")
         changes.set_text(self.proj, "server.net", "code", "Net rule.")
@@ -121,6 +132,7 @@ class WalkDownTests(unittest.TestCase):
         changes.area_remove(self.proj, "server")
         self.assertEqual(list(knowledge.rglob("*")), [])
 
+    @tags("fast")
     def test_orphan_is_a_root_and_migrate_lists_it(self):
         (self.root / "_echo/areas.txt").write_text("legacy.part Old area.\n", encoding="utf-8")
 

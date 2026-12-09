@@ -5,3 +5,7 @@ echo:pre-pr checks/echo_pr.py
 echo:bundles-changed scripts/catalog.py bundles-changed
 echo:dictionary-changed scripts/catalog.py dictionary-changed
 git:pre-commit checks/catalog_check.py
+echo:pre-pr scripts/tests.py check --task
+git:pre-commit scripts/tests.py lint --staged
+echo:post-pr scripts/slots.py after-pr
+git:pre-commit checks/slot_guard.py

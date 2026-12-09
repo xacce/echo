@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git
+from tests.helpers import git, tags
 from tests.test_slots import FAKE_GH, out
 
 SOURCE = Path(__file__).resolve().parent.parent
@@ -92,6 +92,7 @@ class TestsBundleTests(unittest.TestCase):
     def ran(self) -> list[str]:
         return self.runs.read_text().splitlines() if self.runs.exists() else []
 
+    @tags("very-slow")
     def test_runs_once_per_code_exclusive_alone(self):
         self.commit("more.fake", "t1 fast\nt2 slow exclusive\nt3 fast exclusive cpu-high\n")
         r = self.run_tests("run")
@@ -113,6 +114,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(self.ran()[-1], "b1 t1")
         self.assertIn("fake:t1  [fast]  passed, 2 runs", self.run_tests("list").stdout)
 
+    @tags("very-slow")
     def test_failed_and_missing_are_not_proven(self):
         self.commit("more.fake", "t1 fast\nt2 fast\n")
         r = self.run_tests("run", FAKE_FAIL="t1", FAKE_DROP="t2")
@@ -127,6 +129,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(self.ran()[-1], "t1 t2")  # b1 passed already
         self.assertEqual(self.run_tests("check").returncode, 0)
 
+    @tags("very-slow")
     def test_uncommitted_changes_are_not_recorded(self):
         self.write("wip.txt", "x\n")
         r = self.run_tests("run")
@@ -137,6 +140,7 @@ class TestsBundleTests(unittest.TestCase):
         self.run_tests("run")
         self.assertIn("fake:b1  [fast]  passed, 1 run", self.run_tests("list").stdout)
 
+    @tags("very-slow")
     def test_selection_by_tags(self):
         self.commit("more.fake", "t1 slow cpu-high\nt2 very-slow gpu-mid perf\n")
         listed = lambda *a: [l.split()[0] for l in self.run_tests("list", *a).stdout.splitlines()[:-1]]  # noqa: E731
@@ -144,6 +148,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(listed("--tag", "perf"), ["fake:t2"])
         self.assertEqual(listed("--not", "fast", "--not", "perf"), ["fake:t1"])
 
+    @tags("slow")
     def test_a_test_over_its_speed_limit_fails(self):
         self.commit("more.fake", "t1 fast\nt2 medium\n")
         r = self.run_tests("run", FAKE_SECONDS="t1=2,t2=2")
@@ -152,6 +157,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertNotIn("fake:t2", r.stdout)
         self.assertIn("fake:t1: too-slow", self.run_tests("check").stdout)
 
+    @tags("slow")
     def test_over_budget_the_run_is_killed(self):
         self.commit("more.fake", "t1 fast\n")
         start = time.monotonic()
@@ -162,6 +168,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertIn("timeout: fake:t1", r.stdout)
         self.assertIn("fake:t1  [fast]  never, 0 runs", self.run_tests("list").stdout)  # a timeout is not a run
 
+    @tags("slow")
     def test_selection_by_id(self):
         self.commit("more.fake", "t1 fast\nt2 fast\n")
         self.assertEqual(self.run_tests("run", "--id", "fake:t2").returncode, 0)
@@ -170,6 +177,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("no such tests: fake:nope", r.stderr)
 
+    @tags("slow")
     def test_a_long_run_borrows_free_slots(self):
         install(SOURCE, self.repo, ["slots"])
         (self.repo / "_echo/config.json").write_text(json.dumps({"slots": 2}), encoding="utf-8")
@@ -188,6 +196,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertNotIn("tests-", status)  # the borrowed slot is free again
         self.assertIn("busy", status)
 
+    @tags("slow")
     def test_unclassified_tests_block_commit_and_run(self):
         r = self.commit("bad.fake", "t1 cpu-high cpu-low\n")
         self.assertNotEqual(r.returncode, 0)
@@ -199,6 +208,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(self.ran(), [])
         self.assertEqual(self.commit("bad.fake", "t1 fast cpu-high\n").returncode, 0)
 
+    @tags("slow")
     def test_pr_needs_the_task_tests(self):
         self.assertEqual(self.echo("run", "pr", "start", "t1").returncode, 0)
         self.commit("task.fake", "n1 fast\n")

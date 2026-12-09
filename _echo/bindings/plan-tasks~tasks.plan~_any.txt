@@ -1,0 +1,1 @@
+plan-tasks tasks.plan *

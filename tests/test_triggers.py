@@ -7,7 +7,7 @@ from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
 from echo_lib.triggers import Binding
-from tests.helpers import git, make_git_dir, make_repo
+from tests.helpers import git, make_git_dir, make_repo, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -26,6 +26,7 @@ class TriggerTests(unittest.TestCase):
         self.root = make_repo(self)
         self.proj = Project(self.root)
 
+    @tags("fast")
     def test_add_list_remove(self):
         s = write_check(self.root, "a.py", "pass")
         self.assertTrue(triggers.add(self.proj, Binding("git:pre-commit", s, ("800", "two words"))))
@@ -36,6 +37,7 @@ class TriggerTests(unittest.TestCase):
         self.assertTrue(triggers.remove(self.proj, Binding("git:pre-commit", s, ("800", "two words"))))
         self.assertEqual(triggers.load(self.proj), [])
 
+    @tags("fast")
     def test_bad_bindings(self):
         s = write_check(self.root, "a.py", "pass")
         for trigger, script in (("pre-commit", s), ("git:pre-coffee", s), ("svn:pre-commit", s),
@@ -43,6 +45,7 @@ class TriggerTests(unittest.TestCase):
             with self.assertRaises(EchoError, msg=(trigger, script)):
                 triggers.add(self.proj, Binding(trigger, script))
 
+    @tags("fast")
     def test_run_collects_every_failure(self):
         ok = write_check(self.root, "ok.py", ECHO_ARGS.format(rc=0))
         bad = write_check(self.root, "bad.py", ECHO_ARGS.format(rc=1))
@@ -68,6 +71,7 @@ class HookTests(unittest.TestCase):
         git(self.root, "add", name)
         return subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", name], capture_output=True, text=True)
 
+    @tags("very-slow")
     def test_hook_blocks_commit_and_keeps_own_hook(self):
         hooks = triggers.hooks_dir(self.proj)
         hooks.mkdir(parents=True, exist_ok=True)

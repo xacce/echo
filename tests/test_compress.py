@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git
+from tests.helpers import git, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -67,6 +67,7 @@ class CompressTests(unittest.TestCase):
         d = self.repo / "_echo/knowledge/billing"
         return "".join(p.read_text(encoding="utf-8") for p in sorted(d.glob("*.md"))) if d.is_dir() else ""
 
+    @tags("very-slow")
     def test_accepted_hint_is_compressed_set_and_applied(self):
         hid = self.echo("hint", "add", "--area", "billing", "Короче, суммы в INT CENTS. Не float, пожалуйста.")
         self.echo("run", "compress", "hint", hid, "--area", "billing", "--tag", "code")
@@ -78,6 +79,7 @@ class CompressTests(unittest.TestCase):
         self.assertEqual(keys["keys"], ["money", "cents"])  # the set made a keys task
         self.assertEqual([(t["type"], t["status"]) for t in self.tasks()], [("compress", "done"), ("keys", "done")])
 
+    @tags("very-slow")
     def test_accepted_hint_joins_the_text_there(self):
         self.echo("set", "billing", "Old rule here. More.")
         self.run_once()  # its compress and keys tasks
@@ -86,6 +88,7 @@ class CompressTests(unittest.TestCase):
         self.assertEqual(next(s["text"] for s in self.task(tid)["sections"] if s["name"] == "description"),
                          "old rule here\nNew rule.")
 
+    @tags("very-slow")
     def test_set_knowledge_is_compressed_then_keyed(self):
         self.echo("set", "billing", "Amounts are int cents. Never float.", "--tag", "code")
         self.assertIn("Amounts are int cents. Never float.", self.knowledge())  # raw until the runner runs
@@ -96,6 +99,7 @@ class CompressTests(unittest.TestCase):
         keys = json.loads((self.repo / "_echo/search/billing/code.json").read_text(encoding="utf-8"))
         self.assertEqual(keys["keys"], ["money", "cents"])
 
+    @tags("very-slow")
     def test_sets_before_the_runner_make_one_compress_task_of_the_last_text(self):
         self.echo("set", "billing", "First text. X.")
         self.echo("set", "billing", "Second text. Y.")
@@ -103,11 +107,13 @@ class CompressTests(unittest.TestCase):
         self.run_once()
         self.assertIn("second text", self.knowledge())
 
+    @tags("very-slow")
     def test_set_through_then_is_not_compressed_again(self):
         self.echo("run", "compress", "add", "Some long text. Rest.", "--then", json.dumps(["set", "billing", "{text}"]))
         self.run_once()
         self.assertEqual([t["type"] for t in self.tasks()], ["compress", "keys"])
 
+    @tags("slow")
     def test_add_any_text_with_then(self):
         tid = self.echo("run", "compress", "add", "Some long text. Rest.", "--then",
                         json.dumps(["set", "billing", "{text}"]))
@@ -117,17 +123,20 @@ class CompressTests(unittest.TestCase):
         self.assertEqual(next(s["text"] for s in t["sections"] if s["name"] == "result"), "some long text")
         self.assertIn("some long text", self.knowledge())
 
+    @tags("slow")
     def test_add_without_then_only_keeps_the_result(self):
         tid = self.echo("run", "compress", "add", "Just this. Not that.")
         self.run_once()
         self.assertEqual(next(s["text"] for s in self.task(tid)["sections"] if s["name"] == "result"), "just this")
         self.assertEqual(len(self.tasks()), 1)
 
+    @tags("slow")
     def test_failed_then_blocks(self):
         tid = self.echo("run", "compress", "add", "Text.", "--then", json.dumps(["set", "nowhere", "{text}"]))
         self.run_once()
         self.assertEqual(self.task(tid)["status"], "blocked")
 
+    @tags("slow")
     def test_no_answer_blocks_and_hint_stays_open(self):
         self.silent.write_text("", encoding="utf-8")
         hid = self.echo("hint", "add", "--area", "billing", "Amounts are int cents.")
@@ -137,6 +146,7 @@ class CompressTests(unittest.TestCase):
         self.assertIn(hid, self.echo("hint", "list"))
         self.assertEqual(self.knowledge(), "")
 
+    @tags("slow")
     def test_hint_refused_for_unknown_area_or_missing_hint(self):
         hid = self.echo("hint", "add", "--area", "billing", "x")
         self.echo("run", "compress", "hint", hid, "--area", "nope", ok=False)

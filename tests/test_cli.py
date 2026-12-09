@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from tests.helpers import install_catalog, make_repo
+from tests.helpers import install_catalog, make_repo, tags
 
 ECHO = Path(__file__).resolve().parent.parent / "echo.py"
 
@@ -20,6 +20,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
         return r
 
+    @tags("medium")
     def test_cli_flow(self):
         self.run_echo("area", "add", "server", "Some description.")
         self.run_echo("tag", "add", "tests", "Some description.")
@@ -27,6 +28,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.run_echo("prompt", "--area", "server", "--tag", "tests").stdout,
                          "# area: server\n\n## tag: tests\nUse EditMode.\n")
 
+    @tags("slow")
     def test_cli_stats(self):
         self.run_echo("area", "add", "server", "Some description.")
         for t in ("tests", "dots", "perf"):
@@ -43,11 +45,13 @@ class CliTests(unittest.TestCase):
                          "sections (hits ascending):\n  0  server/dots  never\n"
                          "requested, no text:\n  1  server/perf\n")
 
+    @tags("medium")
     def test_cli_error_exit_code(self):
         r = self.run_echo("prompt", "--area", "nope", check=False)
         self.assertEqual(r.returncode, 1)
         self.assertTrue(r.stderr)
 
+    @tags("medium")
     def test_cli_validate_reports(self):
         self.run_echo("area", "add", "server", "Some description.")
         (self.root / "_echo/knowledge/a.md").write_text("server\nпривет\n", encoding="utf-8")
@@ -55,6 +59,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("a.md:2", r.stdout)
 
+    @tags("medium")
     def test_cli_hint_roundtrip(self):
         self.run_echo("area", "add", "server", "Some description.")
         self.run_echo("hint", "add", "--area", "server", "текст хинта")
@@ -67,6 +72,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(len(self.run_echo("hint", "list").stdout.strip().splitlines()), 1)
         self.assertEqual(len(self.run_echo("hint", "list", "--all").stdout.strip().splitlines()), 2)
 
+    @tags("slow")
     def test_cli_reports_changes_and_truncation(self):
         self.run_echo("area", "add", "server", "Some description.")
         self.run_echo("tag", "add", "tests", "Some description.")
@@ -80,6 +86,7 @@ class CliTests(unittest.TestCase):
         hid = short.split()[0]
         self.assertEqual(self.run_echo("hint", "resolve", hid, "applied", "ok").stdout, f"{hid} applied\n")
 
+    @tags("slow")
     def test_cli_unset_new_remove(self):
         self.run_echo("area", "add", "server", "Some description.")
         self.run_echo("tag", "add", "tests", "Some description.")

@@ -4,6 +4,11 @@ import unittest
 from pathlib import Path
 
 
+def tags(*names):
+    """Test categories for echo's tests bundle (speed: fast, medium, slow, very-slow); read from the source."""
+    return lambda obj: obj
+
+
 def git(root, *args):
     subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True)
 

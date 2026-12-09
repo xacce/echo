@@ -13,7 +13,7 @@ from unittest import mock
 from urllib.parse import quote
 
 from echo_lib.install import install
-from tests.helpers import git
+from tests.helpers import git, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SOURCE / "bundles" / "studio" / "files" / "scripts"))
@@ -57,6 +57,7 @@ class StudioServerTests(unittest.TestCase):
                 time.sleep(0.05)
         self.fail("the server does not answer")
 
+    @tags("medium")
     def test_beats_list_and_forget(self):
         root = str(self.home / "proj")
         self.assertEqual(request(self.port, "POST", "/api/beat", {"root": root, "name": "proj", "pid": 7,
@@ -71,6 +72,7 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(len(request(self.port, "GET", "/api/runners")[1]), 1)
         self.assertEqual(request(self.port, "POST", "/api/runners/start", {"root": root})[0], 409)  # folder gone
 
+    @tags("fast")
     def test_page(self):
         status, page = request(self.port, "GET", "/")
         self.assertEqual(status, 200)
@@ -80,6 +82,7 @@ class StudioServerTests(unittest.TestCase):
         for name in ("/server.py", "/../server.py", "/static/index.html"):
             self.assertEqual(request(self.port, "GET", name)[0], 404)
 
+    @tags("slow")
     def test_tasks_of_a_project(self):
         repo = self.home / "repo"
         repo.mkdir()
@@ -106,6 +109,7 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(request(self.port, "GET", "/api/tasks/log" + q + "&id=x")[0], 400)
         self.assertEqual(request(self.port, "GET", "/api/tasks?root=nowhere")[0], 404)
 
+    @tags("fast")
     def test_only_this_machine(self):
         self.assertEqual(request(self.port, "GET", "/api/runners", host="evil.example")[0], 403)
         self.assertEqual(request(self.port, "GET", "/api/runners", host=f"localhost:{self.port}")[0], 200)
@@ -113,6 +117,7 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(request(self.port, "POST", "/api/beat", beat, origin="https://evil.example")[0], 403)
         self.assertEqual(request(self.port, "POST", "/api/beat", beat, origin=f"http://echo.localhost:{self.port}")[0], 200)
 
+    @tags("fast")
     def test_second_server_on_the_port_fails(self):
         self.assertEqual(server.serve(self.port, self.home), 1)
 
@@ -174,6 +179,7 @@ class StudioWithRunnerTests(unittest.TestCase):
     def version(self) -> int:
         return int(json.loads((self.repo / "_echo/bundles.json").read_text(encoding="utf-8"))["studio"]["version"])
 
+    @tags("very-slow")
     def test_runner_installs_studio_and_the_page_drives_it(self):
         p = subprocess.Popen([sys.executable, "_echo/echo.py", "run", "runner", "start"], cwd=self.repo,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env())
@@ -200,6 +206,7 @@ class StudioWithRunnerTests(unittest.TestCase):
         self.wait(lambda: self.mine()["alive"], "the runner started from the page")
         self.wait(lambda: json.loads(self.echo("runner", "status", "--json").stdout)["alive"], "the runner alive")
 
+    @tags("slow")
     def test_install_updates_an_older_studio(self):
         self.assertIn(f"Studio {self.version()} started", self.echo("studio", "install").stdout)
         self.assertIn("runs at", self.echo("studio", "install").stdout)  # as new: nothing to do
@@ -215,6 +222,7 @@ class StudioWithRunnerTests(unittest.TestCase):
 
 
 class StudioOffTests(unittest.TestCase):
+    @tags("fast")
     def test_disabled_runner_leaves_studio_alone(self):
         from studio_lib import client
         with mock.patch.dict(os.environ, {"ECHO_STUDIO": "0"}):

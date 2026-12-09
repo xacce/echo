@@ -9,7 +9,7 @@ from echo_lib import history, versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
-from tests.helpers import make_git_dir
+from tests.helpers import make_git_dir, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -26,11 +26,13 @@ class SourceTests(unittest.TestCase):
         self.root = Path(tmp.name)
         write(self.root / "VERSION", "1.2.3\n")
 
+    @tags("fast")
     def test_bumped(self):
         self.assertEqual([versions.bumped("1.2.3", b) for b in versions.BUMPS], ["1.2.4", "1.3.0", "2.0.0"])
         with self.assertRaises(EchoError):
             versions.parse("1.2")
 
+    @tags("fast")
     def test_source_problems(self):
         write(self.root / "migrations/unreleased/a.md", "bump: huge\nDo it.\n")
         write(self.root / "migrations/unreleased/b.md", "bump: patch\n\n")
@@ -41,6 +43,7 @@ class SourceTests(unittest.TestCase):
                      "migrations/9.0.0: above VERSION 1.2.3", "migrations/junk: folder name"):
             self.assertIn(part, errs)
 
+    @tags("fast")
     def test_release(self):
         with self.assertRaisesRegex(EchoError, "nothing to release"):
             versions.release(self.root)
@@ -74,6 +77,7 @@ class ProjectTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.repo / "_echo/echo.py"), *args], cwd=self.repo,
                               capture_output=True, text=True)
 
+    @tags("medium")
     def test_fresh_install_has_nothing_pending(self):
         self.release("1.1.0", {"a.md": "bump: minor\nOld step.\n"})
         install(self.src, self.repo)
@@ -81,6 +85,7 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(versions.pending(self.proj), [])
         self.assertEqual(self.cli("migrations").stdout.strip(), "no pending migrations")
 
+    @tags("slow")
     def test_update_shows_pending_until_done(self):
         install(self.src, self.repo)
         self.release("1.1.0", {"a.md": "bump: minor\nRename the tag.\n"})
@@ -97,6 +102,7 @@ class ProjectTests(unittest.TestCase):
         self.assertIn("migrated", [e["event"] for e in history.events(self.proj)])
         self.assertEqual(self.cli("version").stdout.strip(), "echo 1.1.1, migrated to 1.1.1")
 
+    @tags("slow")
     def test_install_older_than_versioning_starts_at_zero(self):
         install(self.src, self.repo)
         for f in ("VERSION", "migrated"):

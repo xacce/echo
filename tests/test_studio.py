@@ -44,9 +44,27 @@ class StudioServerTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
-        self.port = free_port()
-        t = threading.Thread(target=server.serve, args=(self.port, self.home), daemon=True)
-        t.start()
+        bound = threading.Event()
+
+        class Server(server.Server):
+            def server_activate(self):
+                super().server_activate()
+                bound.set()
+        patch = mock.patch.object(server, "Server", Server)
+        patch.start()
+        self.addCleanup(patch.stop)
+        # A port free a moment ago can fail to bind (Windows, exclusive use): another one then, never talking
+        # to whatever answers on the taken port (the last test's server, on its way out)
+        for _ in range(5):
+            self.port = free_port()
+            t = threading.Thread(target=server.serve, args=(self.port, self.home), daemon=True)
+            t.start()
+            while t.is_alive() and not bound.wait(0.05):
+                pass
+            if bound.is_set():
+                break
+        else:
+            self.fail("the server does not bind")
         self.addCleanup(lambda: (request(self.port, "POST", "/api/exit", {}), t.join(5)))
         end = time.time() + 10
         while time.time() < end:

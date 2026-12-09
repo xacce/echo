@@ -1,0 +1,11 @@
+{
+ "time": "2026-12-04T20:36:36+00:00",
+ "event": "set",
+ "sha": "eb9115092325c71edb850be3b705835fc2a93e5a",
+ "area": "bundles",
+ "tag": null,
+ "old": "",
+ "new": "bundles/<name>/bundle.json and files/{checks,scripts,knowledge}/.",
+ "ref": null,
+ "line": 20
+}

@@ -68,6 +68,21 @@ def render_md(kf: KnowledgeFile) -> str:
     return out
 
 
+COMMON = "_common"  # names start with a letter or digit: no tag is called so
+ANY_DIR = "_all"
+
+
+def section_path(project, area: str, tag: str | None) -> Path:
+    """The project's own file of one section: `knowledge/AREA/TAG.md`, `knowledge/AREA/_common.md`; area `*` is
+    `_all/`. One file per section: branches that change different sections never touch the same file."""
+    return project.knowledge_dir / (ANY_DIR if area == "*" else area) / f"{tag or COMMON}.md"
+
+
+def legacy_path(project, area: str) -> Path:
+    """Where `set` wrote every section of an area before one file per section; `layout` splits it."""
+    return project.knowledge_dir / ("_all.md" if area == "*" else f"{area}.md")
+
+
 def knowledge_files(project) -> list[Path]:
     if not project.knowledge_dir.exists():
         return []

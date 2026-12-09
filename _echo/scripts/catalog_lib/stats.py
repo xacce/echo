@@ -1,5 +1,8 @@
 import json
+import re
+import subprocess
 from collections import Counter
+from pathlib import Path
 
 from echo_lib.errors import EchoError
 from echo_lib.gitinfo import head_sha
@@ -7,15 +10,32 @@ from echo_lib.history import now
 from echo_lib.project import ALL
 
 
+def hits_file(project) -> Path:
+    """`hits/BRANCH.jsonl`: every branch appends to its own file, so no two branches change one file and their
+    logs merge as they are. Detached HEAD (and no git) writes `hits/detached.jsonl`."""
+    try:
+        r = subprocess.run(["git", "-C", str(project.root), "symbolic-ref", "--short", "-q", "HEAD"],
+                           capture_output=True, text=True)
+        branch = r.stdout.strip() if r.returncode == 0 else ""
+    except FileNotFoundError:
+        branch = ""
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", branch).strip(".") or "detached"
+    return project.hits_dir / f"{name}.jsonl"
+
+
+def _append(project, record: dict) -> None:
+    p = hits_file(project)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
 def log_hit(project, areas: list[str], tags: list[str], served: list, missing: list) -> None:
     try:
         sha = head_sha(project.root)
     except EchoError:
         sha = None
-    record = {"time": now(), "sha": sha, "areas": areas, "tags": tags, "served": served, "missing": missing}
-    project.hits_path.parent.mkdir(parents=True, exist_ok=True)
-    with project.hits_path.open("a", encoding="utf-8", newline="\n") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    _append(project, {"time": now(), "sha": sha, "areas": areas, "tags": tags, "served": served, "missing": missing})
 
 
 def log_search(project, query: list[str], found: list) -> None:
@@ -24,16 +44,17 @@ def log_search(project, query: list[str], found: list) -> None:
         sha = head_sha(project.root)
     except EchoError:
         sha = None
-    record = {"time": now(), "sha": sha, "query": query, "found": found}
-    project.hits_path.parent.mkdir(parents=True, exist_ok=True)
-    with project.hits_path.open("a", encoding="utf-8", newline="\n") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    _append(project, {"time": now(), "sha": sha, "query": query, "found": found})
+
+
+def hit_lines(project) -> list[str]:
+    """Every logged line: the old single `hits.jsonl` and each branch's file."""
+    paths = [project.hits_path] + (sorted(project.hits_dir.glob("*.jsonl")) if project.hits_dir.is_dir() else [])
+    return [l for p in paths if p.exists() for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
 
 
 def _read_hits(project) -> list[dict]:
-    if not project.hits_path.exists():
-        return []
-    return [json.loads(l) for l in project.hits_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    return [json.loads(l) for l in hit_lines(project)]
 
 
 def stats(project) -> dict:

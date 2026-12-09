@@ -80,7 +80,7 @@ class AuthorTests(unittest.TestCase):
         changes.set_text(self.proj, "server", "code", "Rule.")
         (self.root / "_echo/areas.txt").write_text("server S.\nclient C.\n", encoding="utf-8")
         with self.assertRaises(EchoError):
-            changes.set_text(self.proj, "client", "code", "Rule.", file="server.md")
+            changes.set_text(self.proj, "client", "code", "Rule.", file="server/code.md")
 
 
 class WalkDownTests(unittest.TestCase):
@@ -92,7 +92,7 @@ class WalkDownTests(unittest.TestCase):
             changes.area_add(self.proj, name, desc)
 
     def test_index_lists_roots(self):
-        text = (self.root / "_echo/index.md").read_text(encoding="utf-8")
+        text = index.render(self.proj)
         self.assertIn("- `server`: Server.\n", text)
         self.assertNotIn("server.net", text)
         self.assertIn("children", text)
@@ -101,13 +101,13 @@ class WalkDownTests(unittest.TestCase):
         changes.set_text(self.proj, "server", "code", "Server rule.")
         self.assertEqual(prompt(self.proj, ["server"], ["code"], count=False),
                          "# area: server\n\n## tag: code\nServer rule.\n\nchildren:\n"
-                         "- `server.net`: Net.\n- `server.db`: Database.\n")
+                         "- `server.db`: Database.\n- `server.net`: Net.\n")  # by name: no file holds an order
         self.assertEqual(prompt(self.proj, ["server.net.relay"], ["code"], count=False), "# area: server.net.relay\n")
 
     def test_remove_drops_the_knowledge_of_the_subtree(self):
         changes.set_text(self.proj, "server.net.relay", "code", "Relay rule.")
         changes.area_remove(self.proj, "server")
-        self.assertEqual(list((self.root / "_echo/knowledge").glob("*.md")), [])
+        self.assertEqual(list((self.root / "_echo/knowledge").rglob("*")), [])
         self.assertEqual(self.proj.areas().active, [])
 
     def test_remove_drops_the_knowledge_of_every_level(self):
@@ -115,15 +115,16 @@ class WalkDownTests(unittest.TestCase):
         changes.set_text(self.proj, "server.net", "code", "Net rule.")
         changes.set_text(self.proj, "server.db", "code", "Db rule.")
         changes.area_remove(self.proj, "server.net")
-        self.assertEqual(sorted(p.name for p in (self.root / "_echo/knowledge").glob("*.md")),
-                         ["server.db.md", "server.md"])
+        knowledge = self.root / "_echo/knowledge"
+        self.assertEqual(sorted(p.relative_to(knowledge).as_posix() for p in knowledge.rglob("*.md")),
+                         ["server.db/code.md", "server/code.md"])
         changes.area_remove(self.proj, "server")
-        self.assertEqual(list((self.root / "_echo/knowledge").glob("*.md")), [])
+        self.assertEqual(list(knowledge.rglob("*")), [])
 
     def test_orphan_is_a_root_and_migrate_lists_it(self):
         (self.root / "_echo/areas.txt").write_text("legacy.part Old area.\n", encoding="utf-8")
-        index.write(self.proj)
-        self.assertIn("- `legacy.part`: Old area.\n", (self.root / "_echo/index.md").read_text(encoding="utf-8"))
+
+        self.assertIn("- `legacy.part`: Old area.\n", index.render(self.proj))
         self.assertTrue(any("legacy.part" in p and "'legacy'" in p for p in report(self.proj)))
 
 

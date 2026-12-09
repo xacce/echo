@@ -164,7 +164,15 @@ function errors() {
   for (const [k, v] of [["status", S.detail && S.detail.status], ["events", S.detail && S.detail.events],
                         ["tasks", S.data && S.data.tasks]]) if (v && v.error) out.push(`${k}: ${v.error}`);
   if ((S.detail && S.detail.missing) || (S.data && S.data.missing)) out.push("The project folder is gone.");
-  return out.length ? `<section class="part err">${esc(out.join("\n"))}</section>` : "";
+  return problems() + (out.length ? `<section class="part err">${esc(out.join("\n"))}</section>` : "");
+}
+
+function problems() {
+  const list = S.detail && Array.isArray(S.detail.problems) ? S.detail.problems : [];
+  if (!list.length) return "";
+  return `<section class="part problems"><h3>Problems (${list.length})</h3>${list.map((p) =>
+    `<div><span class="dim">${esc(ago(p.time))} · ${esc(p.source)}</span>${p.task ? ` <a class="links" data-task="${p.task}">#${esc(p.task)}</a>` : ""}
+      ${esc(p.text)}</div>`).join("")}<div class="dim mono">python _echo/echo.py run problems close ID | --all</div></section>`;
 }
 
 function renderBody(full) {

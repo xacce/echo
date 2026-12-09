@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import agents
+import problems
 from studio_lib.client import Beacon
 from tasks_lib.hooks import move
 from tasks_lib.store import POOL, SCOPE_ENV, Store, TaskError, now
@@ -18,13 +19,15 @@ from .db import RunnerDB, ago
 
 DEFAULTS = {"agent": "claude", "model": "opus", "threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
             "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30, "finish_minutes": 120,
-            "limit_minutes": 15}
+            "limit_minutes": 15, "ttl": "1h", "network_retries": 3}
+TTL_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"  # claude's prompt cache: 5m or 1h
 MESSAGES = {
     "restarted": "Your previous run stopped unfinished (the runner restarted). Look at what was done and continue "
                  "the task.",
     "stuck": "Nothing happened in your session for a long time ({why}). Continue the task.",
     "unfinished": "The task is still in work. Finish it and move it to done, or to blocked with the reason.",
     "limited": "Your previous run stopped: the agent hit its usage limit, which has reset now. Continue the task.",
+    "network": "Your previous run stopped on a network error. Look at what was done and continue the task.",
     "repeat": "The task has new notes:\n\n{notes}\n\nContinue the task; move it to done again when it is done.",
 }
 
@@ -68,6 +71,21 @@ def agent_chain(task: dict, chosen: dict, cfg: dict) -> list[dict]:
     return out
 
 
+def ttl_of(task: dict, chosen: dict, cfg: dict) -> str:
+    """The session's prompt-cache TTL: `prepare`'s `ttl`, else the task's field, else the runner's setting."""
+    return str(chosen.get("ttl") or task["fields"].get("ttl") or cfg["ttl"])
+
+
+def seconds(ttl: str) -> float:
+    """"5m" / "1h" / "90s" / a number of seconds."""
+    ttl = ttl.strip().lower()
+    unit = {"s": 1, "m": 60, "h": 3600}.get(ttl[-1:])
+    try:
+        return float(ttl[:-1]) * unit if unit else float(ttl)
+    except ValueError:
+        return 3600.0
+
+
 def default_input(task: dict) -> str:
     tid = task["id"]
     run = "python _echo/echo.py run tasks"
@@ -101,6 +119,7 @@ class Runner:
         self.finishing: dict[int, Finishing] = {}  # run -> its `finish`
         self.pending: list[tuple[int, str]] = []  # (task, message): sessions to continue
         self.waiting: dict[int, tuple[str, float]] = {}  # task -> (why its prepare asked to wait, when)
+        self.retries: dict[int, int] = {}  # task -> network errors in a row
         self.last_prune = 0.0
 
     def say(self, text: str) -> None:
@@ -158,6 +177,7 @@ class Runner:
         if resume and last and last["session"] and last["backend"] in agents.SESSION_BACKENDS \
                 and last["backend"] not in limits and (not last["chat"] or Path(last["chat"]).exists()):
             self.waiting.pop(tid, None)
+            self.check_ttl(task, chosen, last)
             chain[0] = {"backend": last["backend"], "model": last["model"], "effort": chain[0]["effort"]}
             self.start(task, chain, chosen, message, resume_session=last["session"],
                        cwd=chosen.get("cwd") or last["cwd"])
@@ -171,6 +191,21 @@ class Runner:
         prefix = (message + "\n\n---\n\n") if message else ""
         self.start(task, free, chosen, "", prompt=prefix + (chosen.get("input") or default_input(task)))
         return True
+
+    def check_ttl(self, task: dict, chosen: dict, last: dict) -> None:
+        """A session resumed after its prompt cache expired pays its whole context again: a red flag."""
+        if last["backend"] == "script":
+            return
+        ttl = ttl_of(task, chosen, self.cfg)
+        files = [Path(p) for p in (last["chat"], last["log"]) if p and Path(p).exists()]
+        if not files:
+            return
+        gap = time.time() - max(p.stat().st_mtime for p in files)
+        if gap > seconds(ttl):
+            text = (f"task #{task['id']} ({task['type']}) resumed {gap / 60:.0f} min after its session went quiet, "
+                    f"past its cache TTL {ttl}: the whole context is paid again")
+            problems.add(text, source="runner", task=task["id"], root=self.root)
+            self.event("ttl-missed", task["id"], gap_min=round(gap / 60), ttl=ttl)
 
     def wait(self, tid: int, why: str) -> bool:
         if self.waiting.get(tid, ("",))[0] != why:
@@ -191,6 +226,8 @@ class Runner:
         job = {"backend": a["backend"], "model": a["model"], "effort": a["effort"], "prompt_file": str(prompt_file),
                "message": message if resume_session else "", "cwd": cwd, "log": str(log), "session": session,
                "resume": resume_session, "env": {**chosen.get("env", {}), SCOPE_ENV: str(tid), "ECHO_ROOT": str(self.root)}}
+        if a["backend"] == "claude":
+            job["env"].setdefault(TTL_ENV, ttl_of(task, chosen, self.cfg))
         out = open(log, "w", encoding="utf-8", errors="replace")
         proc = agents.start(job, out)
         chat = agents.chat_file(job)
@@ -329,7 +366,7 @@ class Runner:
         if task["status"] == "dropped":
             self.db.end_run(a.rid, "cancelled", code)
             return
-        if code != 0 and task["status"] == "work" and self.limited(a, task, code):
+        if code != 0 and task["status"] == "work" and (self.limited(a, task, code) or self.retried(a, code)):
             return
         if code != 0 and task["status"] == "work":
             self.db.end_run(a.rid, "failed", code)
@@ -337,6 +374,7 @@ class Runner:
             prompt = Path(a.job["prompt_file"]).read_text(encoding="utf-8")
             self.next_agent(task, a.agents_left, {}, prompt if not a.job.get("resume") else "", a.job["message"])
             return
+        self.retries.pop(a.task, None)
         self.db.end_run(a.rid, "ended", code)
         self.start_finish(task, a.rid, code)
 
@@ -359,6 +397,20 @@ class Runner:
             self.next_agent(task, rest, {}, prompt if not a.job.get("resume") else "", a.job["message"])
         else:
             self.pending.append((a.task, MESSAGES["limited"]))
+        return True
+
+    def retried(self, a: Active, code: int) -> bool:
+        """The agent stopped on a network error: not the task's fault. The same agent goes on with it (its session,
+        when it got as far as one), up to `network_retries` times until a run ends well, then the fallbacks."""
+        log = Path(a.job["log"])
+        n = self.retries.get(a.task, 0)
+        text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+        if n >= self.cfg["network_retries"] or not agents.network_error(text):
+            return False
+        self.retries[a.task] = n + 1
+        self.db.end_run(a.rid, "interrupted", code, "network error")
+        self.event("retry", a.task, a.rid, backend=a.job["backend"], attempt=n + 1)
+        self.pending.append((a.task, MESSAGES["network"]))
         return True
 
     # --- finish: in the background, the loop goes on ---

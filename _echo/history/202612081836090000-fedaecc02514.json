@@ -1,0 +1,11 @@
+{
+ "time": "2026-12-08T18:36:09+00:00",
+ "event": "set",
+ "sha": "5089f650794f9d503c302fded675f737e5cb400c",
+ "area": "knowledge",
+ "tag": "code",
+ "old": "Areas and tags change through echo_lib/changes.py: it journals and fires echo:dictionary-changed; the catalog (catalog_lib/changes.py) rebuilds the index and drops knowledge on it. Knowledge changes go through catalog_lib/changes.py. Limits: description 50, common text 100, tag text 500 chars; no cyrillic. Area `*` = any area: tag texts only, file _all.md. The core works without the catalog: echo_lib reaches catalog_lib only through events.",
+ "new": "Areas and tags change through echo_lib/changes.py: it journals and fires echo:dictionary-changed; the catalog (catalog_lib/changes.py) rebuilds the index and drops knowledge on it. Knowledge changes go through catalog_lib/changes.py. Limits: description 50, common text 100, tag text 500 chars; no cyrillic. Area `*` = any area: tag texts only, file _all.md. The core works without the catalog: echo_lib reaches catalog_lib by events (and bundle validate, to parse).",
+ "ref": null,
+ "line": 57
+}

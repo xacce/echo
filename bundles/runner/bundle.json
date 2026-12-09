@@ -1,12 +1,13 @@
 {
  "name": "runner",
- "version": "8",
+ "version": "10",
  "description": "Runs the tasks of the task system with agents: one runner per project, long sessions.",
  "includes": [
   "tasks",
   "agents",
   "studio",
-  "catalog"
+  "catalog",
+  "problems"
  ],
  "areas": {
   "tasks.runner": "Running tasks with agents: start, status, logs."

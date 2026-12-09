@@ -9,7 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]  # _echo/ for echo_lib, scripts/ for catalog_lib
 
-from catalog_lib import base, changes, index, migrate, records, skills  # noqa: E402
+from catalog_lib import base, changes, index, layout, migrate, records, skills  # noqa: E402
 from catalog_lib.validate import validate  # noqa: E402
 from echo_lib import local, triggers  # noqa: E402
 from echo_lib.errors import EchoError  # noqa: E402
@@ -22,8 +22,10 @@ def _parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("validate"); s.add_argument("files", nargs="*", type=Path)
     sub.add_parser("build")
-    sub.add_parser("index", help="rebuild _echo/index.md and link it from CLAUDE.md / AGENTS.md "
+    sub.add_parser("index", help="print the index of areas, tags and skills; link it from CLAUDE.md / AGENTS.md "
                    "(private mode: CLAUDE.local.md)")
+    sub.add_parser("layout", help="move the old shared files of _echo/ into files of their own; after a merge, "
+                   "resolve the conflicts they give")
     sub.add_parser("migrate", help="list what the project must change for echo; exit 1 if anything")
     s = sub.add_parser("prompt"); s.add_argument("--area", action="append", default=[]); s.add_argument("--tag", action="append", default=[])
     s.add_argument("--no-count", action="store_true", help="do not count this call in stats (reviews, checks)")
@@ -127,8 +129,16 @@ def run(proj, args) -> int:
     if args.cmd == "build":
         base.build(proj)
     elif args.cmd == "index":
-        index.write(proj)
         local.ensure_links(proj)
+        sys.stdout.write(index.render(proj))
+    elif args.cmd == "layout":
+        done, conflicts = layout.run(proj)
+        base.build(proj)
+        print("moved: " + (", ".join(done) or "nothing"))
+        if conflicts:
+            print("both sides changed these sections; fix the conflict markers, then `git add` them:\n"
+                  + "".join(f"- {c}\n" for c in conflicts), end="")
+            return 1
     elif args.cmd == "prompt":
         sys.stdout.write(base.prompt(proj, args.area, args.tag, count=not args.no_count))
         try:
@@ -139,7 +149,8 @@ def run(proj, args) -> int:
             print(f"echo: git hooks not installed ({', '.join(missing)}): run `python _echo/echo.py trigger install`",
                   file=sys.stderr)
     elif args.cmd == "new":
-        print(changes.new_file(proj, args.area, args.tag, args.file))
+        for path in changes.new_file(proj, args.area, args.tag, args.file):
+            print(path)
     elif args.cmd == "set":
         changes.set_text(proj, args.area, args.tag, args.text, ref=args.ref, file=args.file)
         print(f"set {args.area}" + (f"/{args.tag}" if args.tag else ""))
@@ -175,7 +186,6 @@ def run(proj, args) -> int:
         changes.on_dictionary(proj, args.kind, args.action, args.name, args.ref)
     elif args.cmd == "bundles-changed":
         base.build(proj)
-        index.write(proj)
     return 0
 
 

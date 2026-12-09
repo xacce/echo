@@ -1,0 +1,9 @@
+{
+ "time": "2026-12-07T20:07:29+00:00",
+ "event": "tag_added",
+ "sha": "b7e11b249fc613bc080d0830ff861d23cf3d84a8",
+ "name": "design",
+ "description": "Task shapes a plan, design or spec; no code.",
+ "ref": null,
+ "line": 34
+}

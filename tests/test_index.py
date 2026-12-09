@@ -18,9 +18,10 @@ class DescriptionTests(unittest.TestCase):
         tag_add(self.proj, "code", "Task writes   or changes code.")
         self.assertEqual(self.proj.tags().description("code"), "Task writes or changes code.")
         describe(self.proj, "tag", "code", "Writes code.")
-        self.assertEqual((self.root / "_echo/tags.txt").read_text(encoding="utf-8"), "code Writes code.\n")
+        self.assertEqual((self.root / "_echo/tags/code.json").read_text(encoding="utf-8"),
+                         '{"description": "Writes code."}\n')
         tag_remove(self.proj, "code")
-        self.assertEqual((self.root / "_echo/tags.txt").read_text(encoding="utf-8"), "!code\n")
+        self.assertEqual((self.root / "_echo/tags/code.json").read_text(encoding="utf-8"), '{"removed": true}\n')
 
     def test_description_rules(self):
         for bad in ("", "   ", "x" * 51, "описание"):
@@ -41,11 +42,12 @@ class IndexTests(unittest.TestCase):
         self.root = make_repo(self)
         self.proj = Project(self.root)
 
-    def test_dictionary_changes_write_index_and_links(self):
+    def test_index_is_printed_and_linked(self):
         install_catalog(self.root)
         tag_add(self.proj, "code", "Task writes code.")
         area_add(self.proj, "server", "Relay server.")
-        text = (self.root / "_echo/index.md").read_text(encoding="utf-8")
+        self.assertFalse((self.root / "_echo/index.md").exists())  # printed, never a file to conflict over
+        text = index.render(self.proj)
         self.assertIn("## Tags\n\n- `code`: Task writes code.\n", text)
         self.assertIn("## Areas\n\n- `server`: Relay server.\n", text)
         for name in local.AGENT_FILES:
@@ -60,19 +62,16 @@ class IndexTests(unittest.TestCase):
 
     def test_problems(self):
         tag_add(self.proj, "code", "Task writes code.")
-        (self.root / "_echo/index.md").write_text("edited by hand\n", encoding="utf-8")
         (self.root / "AGENTS.md").write_text("no link\n", encoding="utf-8")
-        with (self.root / "_echo/tags.txt").open("a", encoding="utf-8") as f:
-            f.write("perf\n")
+        (self.root / "_echo/tags/perf.json").write_text("{}\n", encoding="utf-8")
         (self.root / "CLAUDE.md").write_text(index.LINK + "\n", encoding="utf-8")
         errs = index.problems(self.proj)
-        self.assertEqual(len(errs), 2, errs)
-        self.assertIn("_echo/index.md is out of date", errs[0])
-        self.assertIn("AGENTS.md: no link", errs[1])
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("AGENTS.md: no link", errs[0])
         self.assertEqual(dictionary.problems(self.proj), ["tag 'perf' has no description: "
                                                           "run `python _echo/echo.py tag describe perf \"...\"`"])
-        index.write(self.proj)
-        self.assertEqual(len(index.problems(self.proj)), 1)
+        local.ensure_links(self.proj, [index.LINK])
+        self.assertEqual(index.problems(self.proj), [])
 
 
 class AnyAreaTests(unittest.TestCase):
@@ -82,7 +81,8 @@ class AnyAreaTests(unittest.TestCase):
 
     def test_tag_text_without_area(self):
         set_text(self.proj, "*", "code", "Work in a slot.")
-        self.assertEqual((self.root / "_echo/knowledge/_all.md").read_text(encoding="utf-8"), "*\n\n## code\nWork in a slot.\n")
+        self.assertEqual((self.root / "_echo/knowledge/_all/code.md").read_text(encoding="utf-8"),
+                         "*\n\n## code\nWork in a slot.\n")
         self.assertEqual(base.prompt(self.proj, [], ["code"]), "# any area\n\n## tag: code\nWork in a slot.\n")
         set_text(self.proj, "server", "tests", "Use EditMode.")
         self.assertEqual(base.prompt(self.proj, ["server"], ["code", "tests"]),

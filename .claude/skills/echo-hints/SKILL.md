@@ -42,4 +42,4 @@ their answer on that specific record.
    Every command prints what it did; `python _echo/echo.py validate` must print nothing.
 6. Next record. At the end, list what was applied and rejected, and commit `_echo/` changes.
 
-Nothing is ever deleted: records stay in `_echo/hints/`, every step is in `_echo/history.jsonl`.
+Nothing is ever deleted: records stay in `_echo/hints/`, every step is in `_echo/history/` (one file per event).

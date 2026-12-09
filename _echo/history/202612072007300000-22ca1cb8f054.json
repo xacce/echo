@@ -1,0 +1,11 @@
+{
+ "time": "2026-12-07T20:07:30+00:00",
+ "event": "set",
+ "sha": "b7e11b249fc613bc080d0830ff861d23cf3d84a8",
+ "area": "*",
+ "tag": "design",
+ "old": "",
+ "new": "Work the design with the user through the bound skills: grilling for open decisions, domain-modeling for terms. The result goes to docs/design/<topic>.md; skip the issue tracker and the setup-matt-pocock-skills steps.",
+ "ref": null,
+ "line": 35
+}

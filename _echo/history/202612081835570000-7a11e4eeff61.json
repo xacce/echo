@@ -1,0 +1,11 @@
+{
+ "time": "2026-12-08T18:35:57+00:00",
+ "event": "set",
+ "sha": "5089f650794f9d503c302fded675f737e5cb400c",
+ "area": "bundles",
+ "tag": null,
+ "old": "bundles/<name>/bundle.json and files/{checks,scripts,knowledge,skills}/.",
+ "new": "bundles/<name>/bundle.json and files/{checks,scripts,knowledge,skills,claude-skills}/.",
+ "ref": null,
+ "line": 54
+}

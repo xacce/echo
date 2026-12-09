@@ -186,6 +186,10 @@ class StudioWithRunnerTests(unittest.TestCase):
         d = self.api("GET", "/api/runners/details?root=" + quote(r["root"]))
         self.assertTrue(d["status"]["alive"])
         self.assertEqual(d["events"][0]["event"], "runner-started")
+        self.assertEqual(d["problems"], [])
+        self.echo("problems", "add", "a red flag")
+        d = self.api("GET", "/api/runners/details?root=" + quote(r["root"]))
+        self.assertEqual([x["text"] for x in d["problems"]], ["a red flag"])
         self.assertEqual(self.api("GET", "/api/tasks?root=" + quote(r["root"]))["tasks"], [])
 
         self.assertTrue(self.api("POST", "/api/runners/stop", {"root": r["root"]})["ok"])

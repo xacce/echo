@@ -1,25 +1,42 @@
-"""Matt's workflow: a plan becomes a chain of tasks; each task is worked, gets its test wishes, goes to a PR into
-the chain's branch and through a human check; the chain's last task brings the branch to main.
+"""Matt's workflow: a plan becomes a chain of tasks; each task is worked, gets its test wishes, its tests run, goes
+to a PR into the chain's branch and through a human check; the slow tests run on the whole chain; the chain's last
+task brings the branch to main. Agents never run tests: they build and lint; the tests run here and what fails goes
+back to the agent's session.
 
     python _echo/echo.py run mattflow plan FILE.json      make the chain's draft tasks; prints their ids as JSON
+    python _echo/echo.py run mattflow pick TASK ID ...    the tests a work task's agent chose to run instead of the
+                                                          project's (when those did not fit the budget)
 
 Plan file: {"name": "login", "title": "Login", "tasks": [{"key": "api", "title": "...", "body": "what to build,
 how we know it is done", "test_wishes": "...", "after": ["other key"], "agent": "...", "model": "..."}]}.
-Every task becomes a `work` task and a `human-check` task that depends on it; a task with `after` depends on the
-human checks of those tasks; a last `chain-end` task depends on every human check. Branch: chain/<name>.
+Every task becomes a `work` task, a `tests` task after it and a `human-check` task after that (both with the field
+`work`); a task with `after` depends on the human checks of those tasks; a `tests-slow` task depends on every human
+check and the last `chain-end` task on it. Branch: chain/<name>.
 
 Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepare|finish` with JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
   the task, the folder and the findings of the chain that matter for it (chosen by a cheap model). finish, when
   the task is done: first the test wishes (a section opening at `done`) go back to the same session; then
-  uncommitted changes, the tests (`run tests check --task`, when the tests bundle is installed) and the PR into
-  the chain's branch (`pr open`, the slot kept); what fails goes back to the session; 5 refused PRs: blocked.
+  uncommitted changes go back to it.
+- tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the tests of the
+  work's files (`run tests run --task`, every speed), within the budget (5 min); then the project's tests but slow
+  and very-slow, within the budget too. Every test also has the time limit of its speed tag (bundle tests). Red: the
+  failures go into the work task (`tests` / `other tests`), the work repeats in its session, this task reopens and
+  runs again when the work is done; 99 rounds: blocked. The work's own tests over the budget: red (make them
+  faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
+  (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
+  back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR.
 - human-check: an agent reads the work and writes its opinion (OK or CHANGES and the notes). CHANGES: the notes
-  go into the work task as `human check` in a person's words, the work task repeats, the check reopens; at most
-  3 rounds. Then the work task's PR is merged into the chain's branch and its slot freed.
-- chain-end: in a slot on the chain's branch the agent makes sure everything works together; then the PR of the
-  chain's branch into main.
-Settings: "mattflow" in _echo/config.json: findings_agent (claude), findings_model (haiku).
+  go into the work task as `human check` in a person's words, the work task repeats, the tests and the check
+  reopen; at most 3 rounds. Then the work task's PR is merged into the chain's branch and its slot freed. Cache
+  TTL 5m (one prompt).
+- tests-slow: no model; in a slot on the chain's branch: the chain's tests (but very-slow) and every slow test.
+  Failures go to the chain-end task as the section `slow tests`; done either way.
+- chain-end: in the same slot the agent makes sure everything works together and fixes what `slow tests` says;
+  then the chain's tests run again if it changed anything (red: back to it) and the PR of the chain's branch into
+  main. very-slow tests never run here.
+Settings: "mattflow" in _echo/config.json: findings_agent (claude), findings_model (haiku), budget (300 seconds),
+budget_pick (180 seconds).
 """
 import json
 import os
@@ -39,7 +56,13 @@ from gh_account import gh  # noqa: E402
 ECHO =HERE.parent / "echo.py"
 MAX_ROUNDS = 3
 MAX_PR = 5
-IGNORED = ("_echo/hits.jsonl",)
+MAX_TEST_ROUNDS = 99
+NEVER = "very-slow"  # tests of this speed run here only as a work task's own tests
+TESTS_AGENT = HERE / "mattflow_tests.py"
+BUDGET, BUDGET_PICK = 300, 180  # seconds: a tests run over it is killed
+OVER = 3  # `tests run` exit code: over the budget
+SHORT_TTL = "5m"  # one-prompt tasks: the cache is not read again an hour later
+IGNORED = ("_echo/hits.jsonl", "_echo/hits/")  # echo's usage stats: the old file, the branches' files
 KEEP = {"ECHO_PR_KEEP_SLOT": "1"}  # the work's slot stays until its human check accepts it
 
 
@@ -134,15 +157,21 @@ def plan(path: Path) -> dict:
         w = tasks(*args)["id"]
         if t.get("test_wishes"):
             tasks("section", str(w), "test wishes", t["test_wishes"], "--opens-at", "done")
+        ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", "--label", label, "--field", f"chain={chain}",
+                   "--field", f"work={w}", "--dep", str(w))["id"]
+        tasks("field", str(w), "tests", str(ts))
         h = tasks("add", f"Human check: {t['title']}", "--type", "human-check", "--label", label,
-                  "--field", f"chain={chain}", "--dep", str(w))["id"]
-        made[k] = {"work": w, "check": h}
-    end_args = ["add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
-                "--field", f"chain={chain}", "--body", f"Bring {chain} to main."]
+                  "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
+                  "--dep", str(ts))["id"]
+        made[k] = {"work": w, "tests": ts, "check": h}
+    slow_args = ["add", f"Slow tests: {p.get('title') or name}", "--type", "tests-slow", "--label", label,
+                 "--field", f"chain={chain}"]
     for m in made.values():
-        end_args += ["--dep", str(m["check"])]
-    end = tasks(*end_args)["id"]
-    return {"chain": chain, "end": end, "tasks": made,
+        slow_args += ["--dep", str(m["check"])]
+    slow = tasks(*slow_args)["id"]
+    end = tasks("add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
+                "--field", f"chain={chain}", "--body", f"Bring {chain} to main.", "--dep", str(slow))["id"]
+    return {"chain": chain, "slow": slow, "end": end, "tasks": made,
             "release": f"python _echo/echo.py run tasks release {end}"}
 
 
@@ -195,7 +224,7 @@ def slot_for(task_name: str, branch: str, base: str) -> Path | str:
 
 def dirty(cwd: Path) -> list[str]:
     lines = git("status", "--porcelain", "--untracked-files=all", cwd=cwd).splitlines()
-    return [l for l in lines if l[3:].strip('"') not in IGNORED]
+    return [l for l in lines if not l[3:].strip('"').startswith(IGNORED)]
 
 
 # --- findings ---
@@ -228,7 +257,8 @@ def select_findings(task: dict, findings: list[str]) -> str:
     work = d / "empty"
     work.mkdir()
     job = {"backend": cfg.get("findings_agent", "claude"), "model": cfg.get("findings_model", "haiku"),
-           "prompt_file": str(d / "prompt.md"), "log": str(d / "out.log"), "cwd": str(work), "tools": False}
+           "prompt_file": str(d / "prompt.md"), "log": str(d / "out.log"), "cwd": str(work), "tools": False,
+           "env": {"CLAUDE_CODE_PROMPT_CACHE_TTL": SHORT_TTL}}
     if agents.call(job)["code"] != 0:
         return ""
     text = Path(job["log"]).read_text(encoding="utf-8", errors="replace").strip()
@@ -244,6 +274,11 @@ def work_input(task: dict, cwd: Path, branch: str, base: str, notes: str) -> str
     text = (f"You work on task #{tid}: {task['title']}.\n"
             f"Work only in the folder {cwd} (branch {branch}, started from {base}). Commit as you go.\n"
             "Do not open the PR or give the folder back yourself: both are done for you after you hand in.\n"
+            "Do not run the tests: they run for you after you hand in (slow suites take long and stall your "
+            "session); what fails comes back to you here. Write and change tests as the task needs; before you hand "
+            "in, build the project" + (" and run `python _echo/echo.py run tests lint` (every test needs its speed "
+                                       "tag: fast, medium, slow or very-slow, a time limit of 1.5s, 5s, 15s, 150s; "
+                                       "your task's tests together get 5 minutes)" if has_tests() else "") + ".\n"
             f"When the work is done and committed: write what was done into the task, "
             f"`{run} section {tid} result \"...\"`, then `{run} move {tid} done`. When you cannot go on: "
             f"`{run} move {tid} blocked --reason \"...\"`. Found something outside the task: "
@@ -284,40 +319,58 @@ def settled(task: dict, name: str) -> None:
         tasks("section", str(task["id"]), name, "--remove")
 
 
-def hand_in(task: dict, cwd: Path, keep_slot: bool) -> None:
-    """Commit, tests, PR: what fails goes back to the agent; 5 refused PRs block the task."""
-    tid = task["id"]
+def uncommitted(task: dict, cwd: Path) -> bool:
+    """Uncommitted changes go back to the agent; True when there are none."""
     left = dirty(cwd)
     if left:
-        send_back(tid, "commit", "There are uncommitted changes. Commit your work; files that are build output or "
-                  "caches (bytecode, build dirs) go to .gitignore instead. Then move the task to done again:\n"
+        send_back(task["id"], "commit", "There are uncommitted changes. Commit your work; files that are build output "
+                  "or caches (bytecode, build dirs) go to .gitignore instead. Then move the task to done again:\n"
                   + "\n".join(left[:20]))
-        return
+        return False
     settled(task, "commit")
-    if (root() / "_echo" / "scripts" / "tests.py").exists():
-        r = echo("tests", "check", "--task", cwd=cwd, check=False)
-        if r.returncode != 0:
-            send_back(tid, "tests", "The tests are not passing yet; fix them, then move the task to done again:\n"
-                      + (r.stdout + r.stderr).strip()[-3000:])
-            return
-    settled(task, "tests")
+    return True
+
+
+def has_tests() -> bool:
+    return (root() / "_echo" / "scripts" / "tests.py").exists()
+
+
+def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None = None,
+          never: bool = True) -> tuple[int, str]:
+    """`run tests run SELECT` in the folder (never very-slow unless never=False): (its exit code: 0 passed, OVER over
+    the budget; the output's tail). base: what --task compares with (default: main)."""
+    if not has_tests():
+        return 0, ""
+    env = {**({"ECHO_TESTS_NOT": NEVER} if never else {}), **({"ECHO_PR_BASE": base} if base else {})}
+    args = (*select, *(("--budget", f"{budget:g}") if budget else ()))
+    r = echo("tests", "run", *args, cwd=cwd, env=env, check=False)
+    return r.returncode, (r.stdout + r.stderr).strip()[-3000:]
+
+
+def open_pr(task: dict, cwd: Path, keep_slot: bool) -> str | None:
+    """The PR of the folder's branch: None when it is open (its url in the task's fields), else why not."""
+    tid = task["id"]
     body = section(task, "result") or task["title"]
-    r = echo("pr", "open", "--title", f"#{tid} {task['title']}", "--body", body, cwd=cwd,
-             env=KEEP if keep_slot else {}, check=False)
+    env = {"ECHO_TESTS_NOT": NEVER, **(KEEP if keep_slot else {})}  # the pre-pr check skips what never runs here
+    r = echo("pr", "open", "--title", f"#{tid} {task['title']}", "--body", body, cwd=cwd, env=env, check=False)
     if r.returncode != 0:
-        attempts = task["fields"].get("pr_attempts", 0) + 1
-        tasks("field", str(tid), "pr_attempts", str(attempts))
-        if attempts >= MAX_PR:
-            tasks("move", str(tid), "blocked", "--reason", f"the PR was refused {attempts} times")
-            return
-        send_back(tid, "pr", "The PR could not be opened; fix this, then move the task to done again:\n"
-                  + (r.stdout + r.stderr).strip()[-3000:])
-        return
+        return (r.stdout + r.stderr).strip()[-3000:]
     settled(task, "pr")
     url = next((w for w in r.stdout.split() if w.startswith("http")), "")
     if url:
         tasks("field", str(tid), "pr", json.dumps(url))
     tasks("field", str(tid), "stage", "pr")
+    return None
+
+
+def refused(task: dict, why: str) -> bool:
+    """A refused PR goes back to the task's agent; True when it was refused MAX_PR times (the caller blocks)."""
+    attempts = task["fields"].get("pr_attempts", 0) + 1
+    tasks("field", str(task["id"]), "pr_attempts", str(attempts))
+    if attempts >= MAX_PR:
+        return True
+    send_back(task["id"], "pr", "The PR could not be opened; fix this, then move the task to done again:\n" + why)
+    return False
 
 
 def finish_work(data: dict) -> None:
@@ -326,11 +379,154 @@ def finish_work(data: dict) -> None:
         return
     wishes = any(s["name"] == "test wishes" for s in task["sections"])
     if wishes and task["fields"].get("stage") is None:
-        tasks("field", str(task["id"]), "stage", "tests")
+        tasks("field", str(task["id"]), "stage", "wishes")
         tasks("move", str(task["id"]), "repeat")  # the test wishes opened at `done` go to the same session
         return
     cwd = Path(task["fields"]["slot"])
-    hand_in(task, cwd, keep_slot=True)
+    if not uncommitted(task, cwd) or task["fields"].get("tests"):
+        return  # its tests task runs the tests and opens the PR
+    # a chain planned before the tests tasks: the tests and the PR here
+    rc, out = suite(cwd, "--task", base=chain_base(cwd, task["fields"]["chain"]))
+    if rc:
+        send_back(task["id"], "tests", "The tests fail; fix them, then move the task to done again:\n" + out)
+        return
+    settled(task, "tests")
+    why = open_pr(task, cwd, keep_slot=True)
+    if why and refused(task, why):
+        tasks("move", str(task["id"]), "blocked", "--reason", f"the PR was refused {MAX_PR} times")
+
+
+def work_of(task: dict) -> dict | None:
+    """The work task a tests or human-check task belongs to: its field `work` (older chains: its dependency)."""
+    if task["fields"].get("work"):
+        return tasks("show", str(task["fields"]["work"]))
+    return next((w for w in (tasks("show", str(d)) for d in task["deps"]) if w["type"] == "work"), None)
+
+
+# --- types: tests and tests-slow (mattflow_tests.py runs them as the agent, no model) ---
+
+def prepare_tests(data: dict) -> dict:
+    work = work_of(data["task"])
+    if work is None or not work["fields"].get("slot"):
+        raise FlowError("the tests task has no work task with a slot")
+    return {"agent": "script", "model": str(TESTS_AGENT), "cwd": work["fields"]["slot"], "input": "tests"}
+
+
+def chain_base(cwd: Path, chain: str) -> str:
+    if has_origin(cwd):
+        git("fetch", "-q", "origin", chain, cwd=cwd)
+        return f"origin/{chain}"
+    return chain
+
+
+def red(task: dict, work: dict, name: str, text: str) -> None:
+    """Failures go back to the work's session; this task waits for the work and runs again."""
+    rounds = task["fields"].get("rounds", 0) + 1
+    tasks("field", str(task["id"]), "rounds", str(rounds))
+    if rounds >= MAX_TEST_ROUNDS:
+        tasks("section", str(task["id"]), "result", text)
+        tasks("move", str(task["id"]), "blocked", "--reason", f"the tests failed {rounds} times")
+        return
+    send_back(work["id"], name, text)  # the work first: this task must not be ready again before it repeats
+    tasks("move", str(task["id"]), "open")
+
+
+FIX = ("For each failure find out whether the code or the test is wrong and fix that cause (never loosen or skip a "
+       "test); too-slow: the test is over the time limit of its speed tag, make it faster. Commit, then move the "
+       "task to done again; the tests run again then:\n")
+
+
+def run_tests(tid: int) -> None:
+    task = tasks("show", str(tid))
+    work = work_of(task)
+    cwd = Path(work["fields"]["slot"])
+    if has_tests():
+        cfg = config()
+        budget, budget_pick = float(cfg.get("budget", BUDGET)), float(cfg.get("budget_pick", BUDGET_PICK))
+        rc, out = suite(cwd, "--task", base=chain_base(cwd, work["fields"]["chain"]), budget=budget, never=False)
+        if rc == OVER:
+            red(task, work, "tests", f"The tests of your task took over {budget:g}s together and were killed. Make "
+                "them faster (each test also stays within the limit of its speed tag), commit, then move the task "
+                "to done again:\n" + out)
+            return
+        if rc:
+            red(task, work, "tests", "The tests of your task fail (they ran after you handed in). " + FIX + out)
+            return
+        settled(work, "tests")
+        picked = work["fields"].get("tests_pick") or []
+        if picked:
+            rc, out = suite(cwd, *(a for i in picked for a in ("--id", i)), budget=budget_pick)
+        else:
+            rc, out = suite(cwd, "--not", "slow", "--not", "very-slow", budget=budget)
+        if rc == OVER:
+            red(task, work, "pick tests", (
+                f"The tests you chose took over {budget_pick:g}s and were killed: choose fewer"
+                if picked else f"The project's tests (but slow and very-slow) took over {budget:g}s and were killed; "
+                "that is not your fault. Choose the tests that matter for your change") +
+                f" (`python _echo/echo.py run tests list` shows them; do not run them) and give them: "
+                f"`python _echo/echo.py run mattflow pick {work['id']} ID ID ...`; they must run within "
+                f"{budget_pick:g}s. Then move the task to done again. What ran before the kill:\n" + out)
+            return
+        if rc:
+            red(task, work, "other tests", "Your task's tests pass, but other tests of the project fail now: your "
+                "change broke them. " + FIX + out)
+            return
+        settled(work, "other tests")
+        settled(work, "pick tests")
+    why = open_pr(work, cwd, keep_slot=True)
+    if why:
+        if refused(work, why):
+            tasks("move", str(tid), "blocked", "--reason", f"the PR of #{work['id']} was refused {MAX_PR} times")
+        else:
+            tasks("move", str(tid), "open")
+        return
+    url = tasks("show", str(work["id"]))["fields"].get("pr")
+    tasks("section", str(tid), "result", "Tests passed" + (f"; PR {url}" if url else "; PR opened"))
+    tasks("move", str(tid), "done")
+
+
+def prepare_slow(data: dict) -> dict:
+    task = data["task"]
+    chain = task["fields"].get("chain")
+    if not chain:
+        return {}
+    ensure_chain(chain)
+    cwd = slot_for(f"slow{task['id']}", chain, "main")  # the chain-end task works in this folder after it
+    if isinstance(cwd, str):
+        return {"wait": cwd}
+    tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
+    return {"agent": "script", "model": str(TESTS_AGENT), "cwd": str(cwd), "input": "tests-slow"}
+
+
+def run_slow(tid: int) -> None:
+    """The chain's tests and every slow test; failures go to the chain-end task. Done either way."""
+    task = tasks("show", str(tid))
+    chain = task["fields"]["chain"]
+    cwd = Path(task["fields"]["slot"])
+    if has_origin(cwd):
+        git("pull", "-q", "--ff-only", "origin", chain, cwd=cwd, check=False)
+    failed = []
+    for what, select in (("the chain's tests", ("--task",)), ("the slow tests", ("--tag", "slow"))):
+        rc, out = suite(cwd, *select)
+        if rc:
+            failed.append(f"{what} (`python _echo/echo.py run tests run {' '.join(select)}`):\n{out}")
+    end = next((t for t in tasks("list", "--label", f"chain:{chain.split('/', 1)[1]}")
+                if t["type"] == "chain-end" and tid in t["deps"]), None)
+    if failed and end:
+        tasks("section", str(end["id"]), "slow tests", "\n\n".join(failed))
+    tasks("section", str(tid), "result", "Failed: see the chain-end task" if failed else "Passed")
+    tasks("move", str(tid), "done")
+
+
+def run_as_agent() -> int:
+    """mattflow_tests.py: the task in ECHO_TASK_SCOPE, by its type."""
+    tid = int(os.environ["ECHO_TASK_SCOPE"])
+    kind = tasks("show", str(tid))["type"]
+    try:
+        (run_tests if kind == "tests" else run_slow)(tid)
+    except FlowError as e:
+        tasks("move", str(tid), "blocked", "--reason", str(e)[-500:])
+    return 0
 
 
 # --- type: human-check ---
@@ -355,12 +551,12 @@ def check_input(task: dict, work: dict) -> str:
 
 
 def prepare_check(data: dict) -> dict:
-    task, deps = data["task"], data["deps"]
-    work = next((d for d in deps if d["type"] == "work"), None)
+    task = data["task"]
+    work = work_of(task)
     if work is None:
         return {}
     slot = work["fields"].get("slot")
-    return {"input": check_input(task, work), **({"cwd": slot} if slot else {})}
+    return {"input": check_input(task, work), "ttl": SHORT_TTL, **({"cwd": slot} if slot else {})}
 
 
 def accept(work: dict) -> None:
@@ -399,7 +595,7 @@ def finish_check(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
     if task["status"] != "done":
         return
-    work = next((tasks("show", str(d)) for d in task["deps"] if tasks("show", str(d))["type"] == "work"), None)
+    work = work_of(task)
     if work is None:
         return
     rounds = task["fields"].get("rounds", 0) + 1
@@ -409,6 +605,10 @@ def finish_check(data: dict) -> None:
     if first.strip().upper().startswith("CHANGES") and rounds < MAX_ROUNDS and work["status"] == "done":
         tasks("section", str(work["id"]), "human check", notes.strip() or first)
         tasks("move", str(work["id"]), "repeat")
+        for d in task["deps"]:  # the tests run again on the changed work, before the next check
+            t = tasks("show", str(d))
+            if t["type"] == "tests" and t["status"] == "done":
+                tasks("move", str(d), "open")
         tasks("move", str(task["id"]), "open")
         return
     try:
@@ -425,7 +625,7 @@ def prepare_end(data: dict) -> dict:
     if not chain:
         return {}
     ensure_chain(chain)
-    cwd = slot_for(f"end{task['id']}", chain, "main")
+    cwd = slot_for(f"end{task['id']}", chain, "main")  # the folder the slow tests ran in
     if isinstance(cwd, str):
         return {"wait": cwd}
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
@@ -433,10 +633,16 @@ def prepare_end(data: dict) -> dict:
         return {"cwd": str(cwd), "env": KEEP}
     tid, run = task["id"], "python _echo/echo.py run tasks"
     text = (f"Every task of this feature is merged into {chain}. Work only in the folder {cwd} (branch {chain}).\n"
-            "Make sure everything works together: build, run the project's checks and tests, fix what is broken "
-            f"and commit; the PR into main is opened for you after you hand in. Then write what you found and "
+            "Make sure everything works together: build the project, run its checks and "
+            "`python _echo/echo.py run tests lint`, fix what is broken and commit. Do not run the tests: the "
+            "chain's tests and the slow ones already ran (failures, if any, are in `slow tests` below: fix their "
+            "cause, never loosen or skip a test); after you hand in they run again on what you changed and what "
+            "fails comes back to you. The PR into main is opened for you after that. Then write what you found and "
             f"did, `{run} section {tid} result \"...\"`, and "
             f"`{run} move {tid} done`. When you cannot go on: `{run} move {tid} blocked --reason \"...\"`.\n")
+    for s in task["sections"]:
+        if s["name"] != "description":
+            text += f"\n## {s['name']}\n{s['text'].rstrip()}\n"
     return {"cwd": str(cwd), "env": KEEP, "input": text}
 
 
@@ -445,14 +651,47 @@ def finish_end(data: dict) -> None:
     slot = task["fields"].get("slot")
     if task["status"] != "done" or not slot:
         return
-    hand_in(task, Path(slot), keep_slot=True)
-    if tasks("show", str(task["id"]))["fields"].get("stage") == "pr" and Path(slot).exists():
-        echo("slots", "release", "--force", cwd=Path(slot), check=False)
+    cwd = Path(slot)
+    if not uncommitted(task, cwd):
+        return
+    rc, out = suite(cwd, "--task")  # passed ones are not run again: only what the agent changed, or still fails
+    if rc:
+        rounds = task["fields"].get("test_rounds", 0) + 1
+        tasks("field", str(task["id"]), "test_rounds", str(rounds))
+        if rounds >= MAX_TEST_ROUNDS:
+            tasks("move", str(task["id"]), "blocked", "--reason", f"the tests failed {rounds} times")
+        else:
+            send_back(task["id"], "tests", "The chain's tests fail. For each failure find out whether the code or "
+                      "the test is wrong and fix that cause (never loosen or skip a test), commit, then move the task "
+                      "to done again:\n" + out)
+        return
+    settled(task, "tests")
+    why = open_pr(task, cwd, keep_slot=True)
+    if why:
+        if refused(task, why):
+            tasks("move", str(task["id"]), "blocked", "--reason", f"the PR was refused {MAX_PR} times")
+        return
+    if cwd.exists():
+        echo("slots", "release", "--force", cwd=cwd, check=False)
 
 
 STEPS = {("work", "prepare"): prepare_work, ("work", "finish"): finish_work,
+         ("tests", "prepare"): prepare_tests,
          ("human-check", "prepare"): prepare_check, ("human-check", "finish"): finish_check,
+         ("tests-slow", "prepare"): prepare_slow,
          ("chain-end", "prepare"): prepare_end, ("chain-end", "finish"): finish_end}
+
+
+def pick(tid: str, ids: list[str]) -> None:
+    """The tests the work task's agent chose: checked against `tests list`, kept in its field tests_pick."""
+    task = tasks("show", tid)
+    if task["type"] != "work":
+        raise FlowError(f"#{tid} is not a work task")
+    r = echo("tests", "list", *(a for i in ids for a in ("--id", i)), check=False)
+    if r.returncode != 0:
+        raise FlowError((r.stdout + r.stderr).strip())
+    tasks("field", tid, "tests_pick", json.dumps(ids))
+    print(f"#{tid}: {len(ids)} test(s) chosen; they run after you hand in")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -460,6 +699,9 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
     try:
+        if argv[:1] == ["pick"] and len(argv) >= 3:
+            pick(argv[1], argv[2:])
+            return 0
         if argv[:1] == ["plan"] and len(argv) == 2:
             print(json.dumps(plan(Path(argv[1])), indent=1))
             return 0

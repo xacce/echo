@@ -48,7 +48,7 @@ class MigrateTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         (self.root / "server/CLAUDE.md").unlink()
         (self.root / "AGENTS.md").write_text("mine\n", encoding="utf-8")
-        self.assertEqual(migrate.catalog_problems(self.proj), ["AGENTS.md: no link to _echo/index.md: run `python _echo/echo.py index`"])
+        self.assertEqual(migrate.catalog_problems(self.proj), ["AGENTS.md: no link to the echo index: run `python _echo/echo.py index`"])
         r = subprocess.run([sys.executable, str(ECHO), "--root", str(self.root), "index"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         r = subprocess.run([sys.executable, str(ECHO), "--root", str(self.root), "migrate"], capture_output=True, text=True)

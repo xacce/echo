@@ -1,6 +1,6 @@
 ---
 name: echo
-description: Use at the start of any task in a repo that has `_echo/` — pick the task's tags and areas from `_echo/index.md` and load the matching knowledge with `python _echo/echo.py prompt`. Also use during work to leave a hint or request a new area/tag.
+description: Use at the start of any task in a repo that has `_echo/` — pick the task's tags and areas from `python _echo/echo.py index` and load the matching knowledge with `python _echo/echo.py prompt`. Also use during work to leave a hint or request a new area/tag.
 ---
 
 # echo
@@ -9,7 +9,7 @@ Project knowledge is stored per tag and area. Load it before you work.
 
 ## Before the task
 
-1. Read `_echo/index.md`: the project's tags and top-level areas, each with a short description of when it
+1. Run `python _echo/echo.py index`: the project's tags and top-level areas, each with a short description of when it
    is yours. A project may have no areas.
 2. Pick every tag that applies and every area the task touches.
 3. Run:
@@ -36,7 +36,10 @@ Project knowledge is stored per tag and area. Load it before you work.
   `python _echo/echo.py request area|tag <name> "<why>"`.
 - Every hint and request is bound to the current commit (HEAD) plus the list of uncommitted files at that
   moment — that is where the work behind it lives. Use `--sha <sha>` to bind another commit instead.
-- Commit `_echo/hints/`, `_echo/history.jsonl` and `_echo/hits.jsonl` together with your task's changes.
+- Commit `_echo/hints/`, `_echo/history/` and `_echo/hits/` together with your task's changes. Every record is a
+  file of its own: branches and worktrees merge into main without conflicts.
+- A merge stops on old `_echo/` files (`areas.txt`, `history.jsonl`, `hits.jsonl`, `knowledge/AREA.md`, ...): run
+  `python _echo/echo.py layout`, then commit the merge.
 - A commit fails with `FAIL checks/...`: a project check rejected it. Fix what it says; do not bypass hooks.
 
 ## Never without the user's direct consent
@@ -62,13 +65,13 @@ to the user and rerun with `--keep` or `--take` as they decide.
 - What `prompt` serves for one area and tag (the area's common text plus the tag's text, from every file of
   the area) is at most 200 non-blank lines of at most 500 characters. More is refused: it needs the user's
   decision (split the area into children, or move text to another tag).
-- An area may have several files (authors); they are served together. `set`/`unset` change the area's own
-  file; `--file NAME.md` writes another one. Files delivered by bundles are not edited.
+- An area may have several files (authors); they are served together. `set`/`unset` change the section's own
+  file (`_echo/knowledge/AREA/TAG.md`); `--file NAME.md` writes another one. Files delivered by bundles are not edited.
 - An area name is a full dotted path; a child needs its parent area (`area add server` before `server.net`).
 - Area/tag description (`add`, `describe`): at most 50 characters, says when an agent should take it.
 - `set '*' --tag <tag> "<text>"`: a tag text that applies whatever the task's areas are.
 
 ## Usage stats (when the user asks)
 
-Every `prompt` call is logged to `_echo/hits.jsonl`. `python _echo/echo.py stats [--low N]` shows hits per
+Every `prompt` call is logged to `_echo/hits/BRANCH.jsonl` (one file per branch; `stats` reads them all). `python _echo/echo.py stats [--low N]` shows hits per
 section, lowest first (`never` = no hits), and requested area/tag pairs that have no text.

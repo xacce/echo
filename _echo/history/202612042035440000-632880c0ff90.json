@@ -1,0 +1,9 @@
+{
+ "time": "2026-12-04T20:35:44+00:00",
+ "event": "tag_added",
+ "sha": "eb9115092325c71edb850be3b705835fc2a93e5a",
+ "name": "feature",
+ "description": "Task implements a concrete feature or ticket.",
+ "ref": "bundle:core",
+ "line": 2
+}

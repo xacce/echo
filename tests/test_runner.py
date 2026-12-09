@@ -31,6 +31,13 @@ if mode == "limit" and not os.path.exists(os.environ["AGENT_LOG"] + ".limited"):
     open(os.environ["AGENT_LOG"] + ".limited", "w").close()
     print("Claude AI usage limit reached|" + str(int(time.time()) + 3))
     sys.exit(1)
+if mode in ("net", "net-always"):
+    tries = os.environ["AGENT_LOG"] + ".net"
+    n = int(open(tries).read()) if os.path.exists(tries) else 0
+    if mode == "net-always" or n == 0:
+        open(tries, "w").write(str(n + 1))
+        print("Error: read ECONNRESET")
+        sys.exit(1)
 if mode == "silent":
     time.sleep(600)
 if mode == "lazy":
@@ -185,6 +192,23 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("usage limit, which has reset now", second["prompt"])
         self.assertEqual([r[0] for r in sqlite3.connect(self.repo / "_echo/tasks/tasks.db").execute(
             "SELECT state FROM runs ORDER BY id")], ["limited", "ended"])
+
+    def test_network_error_retries_the_same_agent(self):
+        self.add("A", "--field", "mode=net", "--field", f'fallback=["script:{(self.tmp / 'fail.py').as_posix()}"]')
+        self.tasks("release", "1")
+        self.run_once()
+        self.assertEqual(self.task(1)["status"], "done")
+        self.assertEqual([c["mode"] for c in self.calls()], ["net", "net"])
+        self.assertIn("retry", self.events(1))
+        self.assertNotIn("fallback", self.events(1))
+
+    def test_network_error_retries_then_falls_back(self):
+        self.add("A", "--field", "mode=net-always", "--field", f"fallback=[\"script:{self.agent.as_posix()}\"]")
+        self.tasks("release", "1")
+        self.run_once()
+        self.assertEqual(len(self.calls()), 5)  # the first run, 3 retries, then the fallback (also net-always)
+        self.assertEqual(self.task(1)["status"], "blocked")
+        self.assertIn("fallback", self.events(1))
 
     def test_usage_limit_shows_in_status(self):
         self.configure(limit_minutes=1)
@@ -380,6 +404,45 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         t = self.task(1)
         self.assertEqual(t["status"], "blocked")
+
+    def test_resume_past_the_cache_ttl_is_a_problem(self):
+        self.add("A", "--field", "ttl=1m")
+        chat = self.tmp / "chat.jsonl"
+        chat.write_text("{}\n", encoding="utf-8")
+        os.utime(chat, (time.time() - 120, time.time() - 120))
+        scripts = self.repo / "_echo/scripts"
+        code = f"""import sys
+sys.path[:0] = [{str(scripts)!r}, {str(scripts.parent)!r}]
+from pathlib import Path
+from tasks_lib.store import Store
+from runner_lib.loop import Runner, ttl_of, seconds
+root = Path({str(self.repo)!r})
+r = Runner(root, Store(root), {{}})
+t = r.store.get(1)
+assert (ttl_of(t, {{}}, r.cfg), ttl_of(t, {{"ttl": "5m"}}, r.cfg), seconds("1h"), seconds("90s")) == ("1m", "5m", 3600, 90)
+last = {{"backend": "claude", "chat": {str(chat)!r}, "log": None}}
+r.check_ttl(t, {{"ttl": "1h"}}, last)  # within its TTL
+r.check_ttl(t, {{}}, last)  # 2 min after, TTL 1 min
+r.check_ttl(t, {{}}, {{**last, "backend": "script"}})  # no cache: no problem
+"""
+        p = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, env=self.env())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        got = json.loads(self.echo("problems", "list", "--json").stdout)
+        self.assertEqual([(x["source"], x["task"]) for x in got], [("runner", 1)])
+        self.assertIn("past its cache TTL 1m", got[0]["text"])
+        self.assertIn("ttl-missed", self.events(1))
+
+    def test_problems_add_list_close(self):
+        self.echo("problems", "add", "first", "--source", "me")
+        self.echo("problems", "add", "second", "--task", "3")
+        got = json.loads(self.echo("problems", "list", "--json").stdout)
+        self.assertEqual([(x["text"], x["source"], x["task"]) for x in got], [("second", "cli", 3), ("first", "me", None)])
+        self.echo("problems", "close", str(got[1]["id"]))
+        self.assertEqual([x["text"] for x in json.loads(self.echo("problems", "list", "--json").stdout)], ["second"])
+        self.assertEqual(len(json.loads(self.echo("problems", "list", "--all", "--json").stdout)), 2)
+        self.echo("problems", "close", "--all")
+        self.assertEqual(json.loads(self.echo("problems", "list", "--json").stdout), [])
+        self.assertEqual((self.repo / "_echo/problems/.gitignore").read_text(encoding="utf-8"), "*\n")
 
 
 if __name__ == "__main__":

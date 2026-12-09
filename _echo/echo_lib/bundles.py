@@ -23,7 +23,7 @@ from . import changes, local, triggers
 from .errors import EchoError, check_name, has_cyrillic
 from .gitinfo import head_sha_or_none as head_sha
 from .history import append_event
-from .project import ALL, parent, write_text
+from .project import ALL, parent, save_skill_lines, skill_lines, write_text
 
 DEST_DIRS = ("checks", "scripts", "knowledge", "skills", "claude-skills")
 KIND_ORDER = ("area", "tag", "file", "skill", "link", "trigger")
@@ -291,16 +291,8 @@ def _binding(line: str) -> triggers.Binding:
     return triggers.Binding(parts[0], parts[1], tuple(parts[2:]))
 
 
-def _skills_path(project) -> Path:
-    return project.echo_dir / "skills.txt"
-
-
 def _skill_lines(project) -> list[str]:
-    p = _skills_path(project)
-    if not p.exists():
-        return []
-    return [" ".join(l.split()) for l in p.read_text(encoding="utf-8-sig").splitlines()
-            if l.strip() and not l.strip().startswith("#")]
+    return skill_lines(project)
 
 
 def current(project, key: str) -> str | None:
@@ -415,7 +407,7 @@ def _apply(project, b: Bundle | None, key: str, want: str | None, notes: list[st
     elif kind == "skill":
         lines = _skill_lines(project)
         lines = lines + [rest] if want else [l for l in lines if l != rest]
-        write_text(_skills_path(project), "".join(f"{l}\n" for l in dict.fromkeys(lines)))
+        save_skill_lines(project, lines)
     elif kind == "link":
         if want:
             local.ensure_links(project, [rest])

@@ -28,8 +28,10 @@ def make_repo(case: unittest.TestCase, areas=(), tags=(), commit=True) -> Path:
     echo = root / "_echo"
     (echo / "knowledge").mkdir(parents=True)
     (echo / "hints").mkdir()
-    (echo / "areas.txt").write_text("".join(a + "\n" for a in areas), encoding="utf-8")
-    (echo / "tags.txt").write_text("".join(t + "\n" for t in tags), encoding="utf-8")
+    for kind, names in (("areas", areas), ("tags", tags)):
+        (echo / kind).mkdir()
+        for n in names:
+            (echo / kind / f"{n}.json").write_text('{"description": ""}\n', encoding="utf-8")
     return root
 
 

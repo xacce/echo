@@ -252,8 +252,9 @@ of passed and too-slow runs in `runs.jsonl`); of an even count the lower middle 
 test. A test without one is new, runs with the very-slow limit and that run gives its speed; until then it selects
 as very-slow, except as one of the task's own tests (`--task`), so `--not very-slow` runs it only there. A speed tag
 in a source is ignored, `list` marks it and `lint` refuses it, so agents cannot move a test to a slower speed. A
-passed test over its speed's limit fails as `too-slow` (one such run can be noise: run again; if it stays, make it
-faster); when the median with this run puts it in a slower speed it passes instead, moves there, and on a recorded
+passed test fails as `too-slow` only over the limit of the next slower speed (one speed of headroom, as the tags had;
+very-slow and new tests: 150s; one such run can be noise: run again; if it stays, make it faster); every run counts
+in the median, and when the median with this run puts it in a slower speed it passes instead, moves there, and on a recorded
 run echo makes a draft task "make test ID faster" naming the commit (bundle tasks; one while it is open, under a
 lock); `check` lists the tests that moved on the branch. Speeds come from `runs.jsonl`, so they are local to the
 clone: two machines can disagree, and a fresh clone starts with every test new (very-slow for selection). `--tag fast`, `--not very-slow` and every pipeline step that selects by speed

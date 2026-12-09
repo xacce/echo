@@ -434,9 +434,9 @@ def red(task: dict, work: dict, name: str, text: str) -> None:
 
 
 FIX = ("For each failure find out whether the code or the test is wrong and fix that cause (never loosen or skip a "
-       "test); too-slow: the test is over the time limit of its measured speed; one such run can be noise (moving "
-       "the task to done runs it again), a test that stays over is made (or the code it runs) faster; never tag a "
-       "speed. Commit, then move the task to done again; the tests run again then:\n")
+       "test); too-slow: the test is over the time limit of the speed after its measured one; one such run can be "
+       "noise (moving the task to done runs it again), a test that stays over is made (or the code it runs) faster; "
+       "never tag a speed. Commit, then move the task to done again; the tests run again then:\n")
 
 
 def run_tests(tid: int) -> None:

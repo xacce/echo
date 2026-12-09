@@ -21,11 +21,12 @@ in runs.jsonl; of an even count the lower middle one, so one outlier never moves
 is new: it runs with the very-slow limit and that run gives its speed; until then it selects as very-slow, but as
 one of the task's own tests (--task) it has no speed, so `--not very-slow` runs it only there. The runs, so the
 speeds, are local to the clone: another clone measures its own, a fresh one starts with every test new. A speed tag
-in a source is ignored; `lint` refuses it and `list` marks it. A passed test over its speed's limit fails
-(too-slow; one such run can be noise: run it again), unless the median with this run puts it in a slower speed:
-then it passes and moves there, and on a recorded run echo makes a draft task "make test ID faster" with the commit
-(bundle tasks; one while it is not finished, under a lock next to runs.jsonl). `check` lists the tests that moved
-in runs of the branch's commits.
+in a source is ignored; `lint` refuses it and `list` marks it. A passed test fails (too-slow; one such run can be
+noise: run it again) only over the limit of the next slower speed: one speed of headroom, as the speed tags had, so
+a run under load near its limit is no red (very-slow and new tests: 150s); every run counts in the median. When the
+median with this run puts it in a slower speed it passes and moves there, and on a recorded run echo makes a draft
+task "make test ID faster" with the commit (bundle tasks; one while it is not finished, under a lock next to
+runs.jsonl). `check` lists the tests that moved in runs of the branch's commits.
 The limit grows with the machine's load by others while the test ran, when its adapter reports that load
 (scripts/machine_load.py: CPU and disk busy share u, from psutil counters read when the test starts and ends,
 its own CPU time left out): too-slow only over limit x min(cap, 1 / (1 - u)), cap 5 ("tests": {"load_cap": N},
@@ -160,6 +161,12 @@ class Test:
     def limit(self, limits: dict[str, float]) -> float:
         """The limit of its speed; a new test's: very-slow."""
         return limits.get(self.speed.name or "very-slow") or LIMITS["very-slow"]
+
+    def allowed(self, limits: dict[str, float]) -> float:
+        """Over this a passed run is too-slow: the limit of the next slower speed (one speed of headroom: a measured
+        speed sits close to its median, so load noise must not make it red); very-slow and new: very-slow's."""
+        name = SPEED[min(SPEED.index(self.speed.name) + 1, len(SPEED) - 1)] if self.speed.name else "very-slow"
+        return limits.get(name) or LIMITS[name]
 
     def effective_tags(self, own: bool = False) -> frozenset[str]:
         """Its tags, load levels low by default and its speed; a new test counts as very-slow (its limit) unless it
@@ -389,13 +396,13 @@ class Run:
         return out
 
     def judge(self, t: Test, r: dict) -> dict:
-        """A passed test over limit x the load's multiplier is too-slow; over the bare limit only: under_load.
+        """A passed test over its allowed limit x the load's multiplier is too-slow; over the bare one only: under_load.
         Without a load, bare: no-psutil (the adapter reported null: tried, could not) or no-load (reported none)."""
         load = r["load"] if isinstance(r.get("load"), dict) else None
         m = machine_load.multiplier(load, self.cap)
         bare = {} if load else {"bare": "no-psutil" if "load" in r else "no-load"}
         r = {**r, "load": load, "multiplier": m, **bare}
-        limit, seconds = t.limit(self.limits), r.get("seconds")
+        limit, seconds = t.allowed(self.limits), r.get("seconds")
         if r["result"] == "passed" and isinstance(seconds, (int, float)) and seconds > limit:
             r["limit"] = limit
             if seconds > limit * m:
@@ -619,9 +626,9 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     for tid, r in bad.items():
         print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}")
     if any(r["result"] == TOO_SLOW for r in bad.values()):
-        print("too-slow: over the limit of the test's measured speed. One run over it can be noise (the speed did not "
-              "move): run it again. When it stays over, make the test (or the code it runs) faster; its speed is "
-              "measured from its runs, never set by a tag")
+        print("too-slow: over the limit of the speed after the test's measured one. One run over it can be noise (the "
+              "speed did not move): run it again. When it stays over, make the test (or the code it runs) faster; "
+              "its speed is measured from its runs, never set by a tag")
     print(f"{len(results) - len(bad)} passed or skipped, {len(bad)} failed or not run")
     for line in unscaled(todo, results):
         print(line)

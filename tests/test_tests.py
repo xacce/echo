@@ -181,9 +181,9 @@ class TestsBundleTests(unittest.TestCase):
         self.commit("more.fake", "t1\nt2\n")
         self.assertEqual(self.run_tests("run", FAKE_SECONDS="t2=3").returncode, 0)  # measured: t1 fast, t2 medium
         self.commit("code.txt")
-        r = self.run_tests("run", FAKE_SECONDS="t1=2,t2=2")
+        r = self.run_tests("run", FAKE_SECONDS="t1=6,t2=2")  # fast t1 over medium's 5s; the median keeps it fast
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("too-slow: fake:t1 (2.0s > 1.5s)", r.stdout)  # the median of 0.1s, 2s keeps it fast
+        self.assertIn("too-slow: fake:t1 (6.0s > 5s)", r.stdout)
         self.assertIn("make the test (or the code it runs) faster", r.stdout)
         self.assertNotIn("fake:t2", r.stdout)
         self.assertIn("fake:t1: too-slow", self.run_tests("check").stdout)
@@ -192,18 +192,19 @@ class TestsBundleTests(unittest.TestCase):
         self.commit("more.fake", "t1\nt2\n")
         self.assertEqual(self.run_tests("run").returncode, 0)  # measured: fast
         self.commit("code.txt")
-        r = self.run_tests("run", FAKE_SECONDS="t1=2.8,t2=3.2", FAKE_LOAD="t1=0.5,t2=0.5")
+        r = self.run_tests("run", FAKE_SECONDS="t1=9.5,t2=10.5", FAKE_LOAD="t1=0.5,t2=0.5")  # too-slow over 5s
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("passed only under load: fake:t1 (2.8s <= 1.5s x2 = 3.0s; load cpu 50%, disk 0%)", r.stdout)
-        self.assertIn("too-slow: fake:t2 (3.2s > 1.5s x2 = 3.0s; load cpu 50%, disk 0%)", r.stdout)
+        self.assertIn("passed only under load: fake:t1 (9.5s <= 5s x2 = 10.0s; load cpu 50%, disk 0%)", r.stdout)
+        self.assertIn("too-slow: fake:t2 (10.5s > 5s x2 = 10.0s; load cpu 50%, disk 0%)", r.stdout)
         runs = [json.loads(l) for l in (self.repo / ".git/echo-tests/runs.jsonl").read_text().splitlines()]
-        t1 = next(x for x in runs if x["test"] == "fake:t1" and x["seconds"] == 2.8)
+        t1 = next(x for x in runs if x["test"] == "fake:t1" and x["seconds"] == 9.5)
         self.assertEqual((t1["result"], t1["load"], t1["multiplier"]),
                          ("passed", {"cpu": 0.5, "own": 0.5, "disk": 0.0}, 2.0))
 
         (self.repo / "_echo/config.json").write_text(json.dumps({"tests": {"load_cap": 1}}), encoding="utf-8")
-        r = self.run_tests("run", "--force", "--id", "fake:t1", FAKE_SECONDS="t1=2.8", FAKE_LOAD="t1=0.5")
-        self.assertIn("too-slow: fake:t1 (2.8s > 1.5s)", r.stdout)  # load_cap 1: no scaling
+        self.commit("more.fake", "t1\nt2\nt3\n")  # new: the very-slow limit
+        r = self.run_tests("run", "--id", "fake:t3", FAKE_SECONDS="t3=160", FAKE_LOAD="t3=0.5")
+        self.assertIn("too-slow: fake:t3 (160.0s > 150s)", r.stdout)  # load_cap 1: no scaling
 
         r = self.run_tests("run", "--force", "--id", "fake:t1", FAKE_NO_LOAD="1")
         self.assertIn("limits unscaled for 1 test(s): adapter fake reports no load per test", r.stdout)
@@ -274,9 +275,8 @@ class TestsBundleTests(unittest.TestCase):
         git(self.repo, "commit", "-q", "-m", "tasks")
         self.assertEqual(self.run_tests("run").returncode, 0)  # fast: 0.1s
         self.commit("a.txt")
-        r = self.run_tests("run", FAKE_SECONDS="t1=2")  # the median of 0.1s, 2s: still fast
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("too-slow: fake:t1", r.stdout)
+        r = self.run_tests("run", FAKE_SECONDS="t1=2")  # within medium's 5s: no red; the median of 0.1s, 2s: fast
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("slower:", r.stdout)  # one slow outlier does not move it
         self.assertIn("fake:t1  fast (0.10s, median of 2)", self.run_tests("list").stdout)  # the lower middle
         self.commit("b.txt")

@@ -117,8 +117,7 @@ class StudioServerTests(unittest.TestCase):
         adapters.mkdir()
         (adapters / "fake.py").write_text('print(\'[{"id": "t1", "file": "a.fake", "tags": ["fast", "perf"]}, '
                                           '{"id": "t2", "file": "a.fake", "tags": []}]\')\n', encoding="utf-8")
-        git(repo, "add", "-A")
-        git(repo, "commit", "-q", "--no-verify", "-m", "echo")
+        git(repo, "commit", "-q", "--allow-empty", "--no-verify", "-m", "echo")  # a HEAD; adding _echo is slow
         runs = repo / ".git/echo-tests/runs.jsonl"
         runs.parent.mkdir(exist_ok=True)
         runs.write_text("".join(json.dumps({"test": "fake:t1", "commit": "x", "result": "passed", "seconds": s,

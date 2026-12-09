@@ -247,11 +247,14 @@ Knowledge: tag `code` says to work only in the slot's folder.
 Every test is classified by tags, which are the test framework's own categories (C#: `[Category("fast")]`).
 Speed, exactly one: `fast`, `medium`, `slow`, `very-slow`; each is a limit on one test's time (1.5s, 5s, 15s,
 150s; `tests.limits` in `_echo/config.json`), and a test over its limit fails as `too-slow`. The limit grows with the
-machine's load while the test ran: too-slow only over limit x min(5, 1 / (1 - u)), u the busier of CPU and disk
-(their busy share from psutil counters read when the test, or its adapter call, starts and ends; no polling).
-`tests.load_cap` changes the 5 (1: off). The output names a test that passed only under load; `runs.jsonl` keeps
-each run's load and multiplier. The bundle installs `psutil` at install and upgrade (pip, user site); when pip
-fails, limits are unscaled and a record goes to `problems`. Load tags, at most one level per resource: `cpu-`, `gpu-`, `disk-`
+load other work put on the machine while the test ran: too-slow only over limit x min(5, 1 / (1 - u)), u the busier
+of CPU and disk (their busy share from psutil counters read in the test's process when it starts and ends, its own
+CPU time left out; no polling; on Windows and macOS disk time counts IOs in flight, so it reads high).
+`tests.load_cap` changes the 5 (1: off). Only adapters that report a load per test get scaled limits (tests-python
+does; tests-dotnet does not yet). The output names a test that passed only under load and the tests run with bare
+limits, and why; `runs.jsonl` keeps each run's load and multiplier. A test too slow on a quiet machine fails there;
+one that always runs under load is not caught yet. The bundle installs `psutil` at install and upgrade (pip, user
+site); when pip fails or psutil is missing at a run, limits are unscaled and a record goes to `problems`. Load tags, at most one level per resource: `cpu-`, `gpu-`, `disk-`
 `low|mid|high`; none means low. `perf`: the test proves performance. `exclusive`: the test runs alone.
 A commit with an unclassified test fails (pre-commit).
 

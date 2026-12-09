@@ -16,10 +16,12 @@ some speed, e.g. very-slow, sets it for the PR check).
 Tags are the test framework's categories. Speed, exactly one: fast, medium, slow, very-slow. Each speed is a
 limit on one test's time: fast 1.5s, medium 5s, slow 15s, very-slow 150s ("tests": {"limits": {...}} in
 _echo/config.json changes them); a test over its limit fails (too-slow) even when it passed. The limit grows with
-the machine's load while the test ran (scripts/machine_load.py: CPU and disk busy share u, from psutil counters
-read when the test or its adapter call starts and ends): too-slow only over limit x min(cap, 1 / (1 - u)), cap 5
-("tests": {"load_cap": N}, 1: off). The output names a test that passed only thanks to that; on a quiet machine
-the multiplier is 1, so a test really over its limit fails there. Load tags, at most one level per
+the machine's load by others while the test ran, when its adapter reports that load (scripts/machine_load.py: CPU
+and disk busy share u, from psutil counters read when the test starts and ends, its own CPU time left out):
+too-slow only over limit x min(cap, 1 / (1 - u)), cap 5 ("tests": {"load_cap": N}, 1: off). The output names a
+test that passed only thanks to that, and the tests whose limits were not scaled (psutil missing, or an adapter
+that reports no load, e.g. dotnet). On a quiet machine the multiplier is 1, so a test really over its limit fails
+there; a test that is too slow but always runs under load is not caught (runs.jsonl keeps the data). Load tags, at most one level per
 resource: cpu-, gpu-, disk- low|mid|high; none means low. perf: the test proves performance. exclusive: the test
 runs alone. Other categories are allowed and ignored.
 
@@ -38,8 +40,8 @@ Adapters run the tests of one language or runner: `_echo/scripts/test-adapters/N
   NAME.py list              stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...]}, ...]
   NAME.py run IDS REPORT    IDS: a file, one ID per line. Writes REPORT: JSON {ID: {"result": "passed" | "failed"
                             | "skipped", "seconds": N}}. A test missing from the report did not run (an error).
-                            Optional per test: "load": machine_load.between() over the test itself; else the
-                            load over the whole call counts.
+                            Optional per test: "load": machine_load.between() over the test itself, in its
+                            process; without it the test's limit is not scaled.
 Test ids are NAME:ID.
 """
 import argparse
@@ -75,6 +77,8 @@ LEVELS = ("low", "mid", "high")
 DEFAULT_IGNORE = ("*.md", "_echo/*")
 OK = ("passed", "skipped")
 PIP_FAILED = "tests: pip could not install psutil"
+NO_PSUTIL = "tests: psutil is missing"
+DEPS = "python _echo/echo.py run tests deps"
 
 
 class TestsError(Exception):
@@ -270,21 +274,19 @@ class Run:
 
     def call(self, folder: Path, adapter: str, tests: list[Test]) -> dict[str, dict]:
         """The adapter of `folder` on the tests; over the budget: killed, the tests it did not report time out."""
-        got, load = {}, None
+        got = {}
         if not self.over.is_set():
             with tempfile.TemporaryDirectory() as d:
                 ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
                 ids.write_text("".join(t.local_id + "\n" for t in tests), encoding="utf-8")
                 script = folder / ADAPTERS.relative_to(ROOT) / f"{adapter}.py"
                 extra = {} if os.name == "nt" else {"start_new_session": True}
-                start = machine_load.snapshot()
                 p = subprocess.Popen([sys.executable, str(script), "run", str(ids), str(report)], cwd=folder, **extra)
                 try:
                     p.wait(timeout=self.left())
                 except subprocess.TimeoutExpired:
                     self.over.set()
                     kill_tree(p)
-                load = machine_load.between(start, machine_load.snapshot())
                 try:
                     got = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
                 except ValueError:
@@ -295,7 +297,7 @@ class Run:
             if not (isinstance(r, dict) and r.get("result") in ("passed", "failed", "skipped")):
                 out[t.id] = {"result": TIMEOUT if self.over.is_set() else "missing"}
                 continue
-            out[t.id] = self.judge(t, r, r["load"] if isinstance(r.get("load"), dict) else load)
+            out[t.id] = self.judge(t, r, r["load"] if isinstance(r.get("load"), dict) else None)
         return out
 
     def judge(self, t: Test, r: dict, load: dict | None) -> dict:
@@ -424,7 +426,7 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
         return 0
     changed = dirty(runs.globs)
     cfg = settings()
-    run = Run(budget, {**LIMITS, **(cfg.get("limits") or {})}, float(cfg.get("load_cap", machine_load.CAP)))
+    run = Run(budget, {**LIMITS, **(cfg.get("limits") or {})}, load_cap(cfg))
     results = execute(todo, runs, run, clean=not changed)
     bad = {tid: r for tid, r in results.items() if r["result"] not in OK}
     for tid, r in results.items():
@@ -433,6 +435,8 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     for tid, r in bad.items():
         print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}")
     print(f"{len(results) - len(bad)} passed or skipped, {len(bad)} failed or not run")
+    for line in unscaled(todo, results):
+        print(line)
     if run.over.is_set():
         print(f"over budget: the run took longer than {budget:g}s and was killed")
         slowest = sorted(((r["seconds"], tid) for tid, r in results.items()
@@ -445,6 +449,46 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     else:
         runs.append({tid: r for tid, r in results.items() if r["result"] != TIMEOUT})
     return 3 if run.over.is_set() else 1 if bad else 0
+
+
+def load_cap(cfg: dict) -> float:
+    """"tests": {"load_cap": N}, a number >= 1; else the default, said once."""
+    value = cfg.get("load_cap", machine_load.CAP)
+    try:
+        cap = float(value)
+    except (TypeError, ValueError):
+        cap = 0.0
+    if cap < 1:
+        print(f"tests.load_cap in _echo/config.json must be a number >= 1 (1: off), got {value!r}; using "
+              f"{machine_load.CAP:g}")
+        return machine_load.CAP
+    return cap
+
+
+def unscaled(tests: list[Test], results: dict[str, dict]) -> list[str]:
+    """One line on the tests that ran with bare limits: psutil missing (also a record in `problems`), or adapters
+    that report no load."""
+    bare = [t for t in tests if t.id in results and "seconds" in results[t.id] and results[t.id].get("load") is None]
+    if not bare:
+        return []
+    if machine_load.psutil is None:
+        text = (f"{NO_PSUTIL} for {sys.executable}; speed limits are not scaled by the machine's load (`{DEPS}` "
+                "installs it)")
+        record(NO_PSUTIL, text)
+        return [f"limits unscaled for {len(bare)} test(s): {text[len('tests: '):]}"]
+    names = sorted({t.adapter for t in bare})
+    return [f"limits unscaled for {len(bare)} test(s): adapter {', '.join(names)} reports no load per test"]
+
+
+def record(prefix: str, text: str) -> bool:
+    """A record in `problems`, once while one with the same prefix is open; False without the problems bundle."""
+    try:
+        import problems
+    except ImportError:
+        return False
+    if not any(p["text"].startswith(prefix) for p in problems.items()):
+        problems.add(text, source="tests")
+    return True
 
 
 def cmd_check(tests: list[Test], runs: Runs, argv: list[str]) -> int:
@@ -492,13 +536,9 @@ def cmd_deps() -> int:
         return 0
     text = (f"{PIP_FAILED} ({why}); speed limits are not scaled by the machine's load until it is installed: "
             f"`{shlex.join(cmd)}`")
-    try:
-        import problems
-    except ImportError:
+    if not record(PIP_FAILED, text):
         print(text, file=sys.stderr)
         return 1
-    if not any(p["text"].startswith(PIP_FAILED) for p in problems.items()):
-        problems.add(text, source="tests")
     return 0
 
 

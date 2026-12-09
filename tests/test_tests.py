@@ -16,7 +16,7 @@ SOURCE = Path(__file__).resolve().parent.parent
 
 # Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_DROP leaves one out of the report,
 # FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on them, FAKE_LOAD=id=U,...
-# reports that CPU load over them (else an idle machine). The run log gets the ids of each call and the folder it ran
+# reports that CPU load over them (else an idle machine; FAKE_NO_LOAD: no load at all). The run log gets the ids of each call and the folder it ran
 # in.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
@@ -43,7 +43,7 @@ else:
             time.sleep(float(sec))
     fail, seconds, load = os.environ.get("FAKE_FAIL", "").split(","), pairs("FAKE_SECONDS"), pairs("FAKE_LOAD")
     report = {i: {"result": "failed" if i in fail else "passed", "seconds": float(seconds.get(i, 0.1)),
-                  "load": {"cpu": float(load.get(i, 0)), "disk": 0.0}}
+                  **({} if os.environ.get("FAKE_NO_LOAD") else {"load": {"cpu": float(load.get(i, 0)), "disk": 0.0}})}
               for i in ids if i != os.environ.get("FAKE_DROP")}
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
@@ -189,6 +189,9 @@ class TestsBundleTests(unittest.TestCase):
         (self.repo / "_echo/config.json").write_text(json.dumps({"tests": {"load_cap": 1}}), encoding="utf-8")
         r = self.run_tests("run", "--force", "--id", "fake:t1", FAKE_SECONDS="t1=2.8", FAKE_LOAD="t1=0.5")
         self.assertIn("too-slow: fake:t1 (2.8s > 1.5s)", r.stdout)  # load_cap 1: no scaling
+
+        r = self.run_tests("run", "--force", "--id", "fake:t1", FAKE_NO_LOAD="1")
+        self.assertIn("limits unscaled for 1 test(s): adapter fake reports no load per test", r.stdout)
 
     @tags("slow")
     def test_over_budget_the_run_is_killed(self):

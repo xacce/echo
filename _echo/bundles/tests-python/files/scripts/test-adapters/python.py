@@ -8,10 +8,11 @@ on its class. Id: the unittest name, module.Class.method; the group (tests shari
 
 run: each group in its own `python` process (several at once: "jobs", default the CPU count up to 16), or each
 test ("isolate": "test"). Seconds per test: from setUp to tearDown; setUpClass is the group's. Load per test: the
-machine's CPU and disk load over the same span (scripts/machine_load.py of bundle tests), by which the runner
-scales the speed limit. The output of a group with failures is printed.
+machine's CPU and disk load by others than the test over the same span (scripts/machine_load.py of bundle tests),
+by which the runner scales the speed limit. The output of a group with failures is printed.
 """
 import ast
+import importlib.util
 import json
 import os
 import subprocess
@@ -24,11 +25,21 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / "_echo" / "tests-python.json"
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-try:
-    import machine_load
-except ImportError:  # bundle tests without it: the runner measures the load over the whole call
-    machine_load = None
+
+
+def load_machine_load():
+    """scripts/machine_load.py by its path: scripts/ on sys.path would shadow the project's modules in its tests."""
+    path = Path(__file__).resolve().parents[1] / "machine_load.py"
+    try:
+        spec = importlib.util.spec_from_file_location("echo_machine_load", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except (OSError, ImportError):  # without it the runner keeps the bare limits
+        return None
+
+
+machine_load = load_machine_load()
 
 
 def config() -> dict:
@@ -117,8 +128,8 @@ class Timed(unittest.TextTestResult):
         self.report, self.started, self.loads = {}, {}, {}
 
     def startTest(self, test):
+        self.loads[test.id()] = machine_load.snapshot() if machine_load else None  # before the clock: not its time
         self.started[test.id()] = time.perf_counter()
-        self.loads[test.id()] = machine_load.snapshot() if machine_load else None
         super().startTest(test)
 
     def done(self, test, result):

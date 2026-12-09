@@ -1,10 +1,15 @@
-"""How loaded the machine is over an interval, and how much a test's speed limit grows for it.
+"""How loaded the machine is while a test runs, by others than the test, and how much its speed limit grows for it.
 
-No polling: `snapshot()` reads psutil's counters (CPU times, disk busy time) when a test or a group starts and
-ends, and `between(a, b)` turns two snapshots into the busy share of the interval, 0..1, per resource:
-  cpu   share of all cores not idle (Windows, Linux, macOS: cpu_times; Linux iowait counts as idle)
+No polling: `snapshot()` reads psutil's counters (CPU times, disk busy time, this process's CPU time) when a test
+starts and ends, in the test's own process; `between(a, b)` turns two snapshots into the busy share of the
+interval, 0..1, per resource:
+  cpu   share of all cores busy with other work than this process and its waited children (the test's own work
+        is not load that excuses it: a CPU-bound test on 2 cores alone is 0, not 0.5). Windows, Linux, macOS:
+        cpu_times; Linux iowait counts as idle
   disk  share of the wall time the disks were busy: busy_time where psutil has it (Linux), else read_time +
-        write_time (Windows, macOS), which overlap on several disks, so capped at 1
+        write_time (Windows, macOS), which is the time IOs were in flight: several at once make it exceed the
+        wall time (capped at 1), so it reads high. The test's own IO is not subtracted (psutil has no per-process
+        disk time): a test doing heavy IO excuses itself a little
 `multiplier(load, cap)`: a test given 1 - u of a machine loaded u takes about 1 / (1 - u) as long; the limit
 grows by that for the busier resource, 1 on an idle machine, up to `cap`. Without psutil there is no
 snapshot, the load is None and the multiplier 1: limits work as without this module.
@@ -17,10 +22,22 @@ except ImportError:  # the tests bundle installs it (tests.py deps); limits are 
     psutil = None
 
 CAP = 5.0  # the most a limit grows under load
+_process = None
+
+
+def _own_seconds() -> float | None:
+    """CPU seconds of this process and its waited children."""
+    global _process
+    try:
+        _process = _process or psutil.Process()
+        t = _process.cpu_times()
+    except (OSError, RuntimeError, AttributeError):
+        return None
+    return t.user + t.system + getattr(t, "children_user", 0.0) + getattr(t, "children_system", 0.0)
 
 
 def snapshot():
-    """(seconds, cpu times, disk counters) now, or None without psutil."""
+    """(seconds, cpu times, disk counters, own cpu seconds) now, or None without psutil."""
     if psutil is None:
         return None
     try:
@@ -28,7 +45,7 @@ def snapshot():
     except (OSError, RuntimeError, AttributeError):
         disk = None
     try:
-        return time.monotonic(), psutil.cpu_times(), disk
+        return time.monotonic(), psutil.cpu_times(), disk, _own_seconds()
     except (OSError, RuntimeError):
         return None
 
@@ -56,8 +73,10 @@ def between(a, b) -> dict | None:
     wall = b[0] - a[0]
     busy0, total0 = _cpu_split(a[1])
     busy1, total1 = _cpu_split(b[1])
-    total = total1 - total0
-    cpu = (busy1 - busy0) / total if total > 0 else 0.0
+    total, busy = total1 - total0, busy1 - busy0
+    if a[3] is not None and b[3] is not None:
+        busy -= b[3] - a[3]
+    cpu = busy / total if total > 0 else 0.0
     d0, d1 = _disk_ms(a[2]), _disk_ms(b[2])
     disk = (d1 - d0) / (wall * 1000) if d0 is not None and d1 is not None and wall > 0 else 0.0
     return {"cpu": round(min(1.0, max(0.0, cpu)), 3), "disk": round(min(1.0, max(0.0, disk)), 3)}

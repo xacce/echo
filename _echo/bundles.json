@@ -254,9 +254,9 @@
    "pr"
   ],
   "items": {
-   "file:knowledge/tests.md": "d0a82dc8e3d32e81",
-   "file:scripts/machine_load.py": "5ce614ba8a40db4a",
-   "file:scripts/tests.py": "88b7ce1629abcdae",
+   "file:knowledge/tests.md": "2e571fac5c495255",
+   "file:scripts/machine_load.py": "59fa27b66b62e3f0",
+   "file:scripts/tests.py": "977d64822e34fd54",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
@@ -270,7 +270,7 @@
   ],
   "items": {
    "file:knowledge/tests-python.md": "0a7d1c43ef0e9030",
-   "file:scripts/test-adapters/python.py": "ef273a2eba8c68d6"
+   "file:scripts/test-adapters/python.py": "ac1b91d275fe6239"
   },
   "version": "2"
  }

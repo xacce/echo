@@ -216,7 +216,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.task(1)["status"], "blocked")
         self.assertIn("fallback", self.events(1))
 
-    @tags("medium")
+    @tags("slow")
     def test_usage_limit_shows_in_status(self):
         self.configure(limit_minutes=1)
         self.add("A", "--field", f"model={self.tmp / 'limit.py'}")

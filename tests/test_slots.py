@@ -143,8 +143,8 @@ class SlotTests(unittest.TestCase):
 
     @tags("very-slow")
     def test_reserve_starts_from_the_dev_branch(self):
-        git(self.repo, "push", "-q", "origin", "main:refs/heads/develop")
         (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop", "staging": "no-such-staging"}}', encoding="utf-8")
+        git(self.repo, "push", "-q", "origin", "main:refs/heads/develop")  # the guard knows develop is shared now
         r = self.pr_cmd("start", "t1")
         self.assertIn("reserved slot 1 for t1: branch task/t1 from origin/develop", r.stdout, r.stderr)
         self.assertEqual(self.slots_cmd("release", "--force", "--slot", "1").returncode, 0)

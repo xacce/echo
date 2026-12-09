@@ -133,9 +133,9 @@ class PrTests(unittest.TestCase):
         self.assertNotIn(["pr", "create"], [c[:2] for c in calls])
 
     def make_dev(self) -> None:
-        git(self.repo, "push", "-q", "origin", "main:refs/heads/develop")
         (self.repo / "_echo/config.json").write_text(json.dumps({"branches": {"dev": "develop", "staging": "no-such-staging"}}),
                                                       encoding="utf-8")
+        git(self.repo, "push", "-q", "origin", "main:refs/heads/develop")  # the guard knows develop is shared now
 
     @tags("very-slow")
     def test_start_and_open_use_the_dev_branch(self):

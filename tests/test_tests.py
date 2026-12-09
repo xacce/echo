@@ -17,7 +17,8 @@ SOURCE = Path(__file__).resolve().parent.parent
 # Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_DROP leaves one out of the report,
 # FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on them, FAKE_LOAD=id=U,...
 # reports that CPU load by others over them, the test using the rest of the cores (else an idle machine;
-# FAKE_NO_LOAD: no load at all). The run log gets the ids of each call and the folder it ran in.
+# FAKE_NO_LOAD: no load at all). The run log gets the ids of each call and the folder it ran in: a file per call
+# (calls in parallel folders appending to one file clobber each other on Windows), read back in time order.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
@@ -32,11 +33,10 @@ if sys.argv[1] == "list":
     print(json.dumps(items))
 else:
     ids = Path(sys.argv[2]).read_text().split()
-    with open(os.environ["FAKE_RUN_LOG"], "a") as f:
-        f.write(" ".join(ids) + "\\n")
+    log = lambda k, line: Path(f"{os.environ[k]}.{time.time_ns():020d}.{os.getpid()}").write_text(line)
+    log("FAKE_RUN_LOG", " ".join(ids))
     if os.environ.get("FAKE_WHERE_LOG"):
-        with open(os.environ["FAKE_WHERE_LOG"], "a") as f:
-            f.write(os.getcwd() + "\\n")
+        log("FAKE_WHERE_LOG", os.getcwd())
     pairs = lambda k: dict(x.split("=") for x in os.environ.get(k, "").split(",") if x)
     for i, sec in pairs("FAKE_SLEEP").items():
         if i in ids:
@@ -48,6 +48,11 @@ else:
               for i in ids if i != os.environ.get("FAKE_DROP")}
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
+
+
+def logged(path: Path) -> list[str]:
+    """The lines the fake adapter logged to `path`, a file per call, in time order."""
+    return [f.read_text() for f in sorted(path.parent.glob(path.name + ".*"))]
 
 
 def configure(repo: Path) -> None:
@@ -109,7 +114,7 @@ class TestsBundleTests(unittest.TestCase):
                               text=True)
 
     def ran(self) -> list[str]:
-        return self.runs.read_text().splitlines() if self.runs.exists() else []
+        return logged(self.runs)
 
     @tags("very-slow")
     def test_runs_once_per_code_exclusive_alone(self):
@@ -229,7 +234,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("running in parallel: this folder and 1 slot(s)", r.stdout)
         self.assertEqual(sorted(" ".join(self.ran()).split()), sorted(["b1"] + [f"t{i}" for i in range(6)]))
-        self.assertEqual(len({Path(l).resolve() for l in where.read_text().splitlines()}), 2)
+        self.assertEqual(len({Path(l).resolve() for l in logged(where)}), 2)
         status = self.echo("run", "slots", "status").stdout
         self.assertNotIn("tests-", status)  # the borrowed slot is free again
         self.assertIn("busy", status)

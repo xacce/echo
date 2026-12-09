@@ -108,7 +108,7 @@ class ChecksTests(unittest.TestCase):
         self.put("src/App/Lib/L.cs", 4)
         self.assertEqual(self.check(CSPROJ, "5"), (0, ""))
 
-    @tags("fast")
+    @tags("medium")
     def test_rust(self):
         self.put("Cargo.toml", text="[workspace]\n")
         self.put("crates/a/Cargo.toml", text="[package]\nname = 'a'\n")

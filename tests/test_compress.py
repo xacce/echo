@@ -146,7 +146,7 @@ class CompressTests(unittest.TestCase):
         self.assertIn(hid, self.echo("hint", "list"))
         self.assertEqual(self.knowledge(), "")
 
-    @tags("medium")
+    @tags("slow")
     def test_hint_refused_for_unknown_area_or_missing_hint(self):
         hid = self.echo("hint", "add", "--area", "billing", "x")
         self.echo("run", "compress", "hint", hid, "--area", "nope", ok=False)

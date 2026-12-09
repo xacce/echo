@@ -14,8 +14,9 @@ from tests.test_slots import FAKE_GH, out
 SOURCE = Path(__file__).resolve().parent.parent
 
 # Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_DROP leaves one out of the report,
-# FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on them. The run log gets the ids
-# of each call and the folder it ran in.
+# FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on them, FAKE_LOAD=id=U,...
+# reports that CPU load over them (else an idle machine). The run log gets the ids of each call and the folder it ran
+# in.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
@@ -39,8 +40,9 @@ else:
     for i, sec in pairs("FAKE_SLEEP").items():
         if i in ids:
             time.sleep(float(sec))
-    fail, seconds = os.environ.get("FAKE_FAIL", "").split(","), pairs("FAKE_SECONDS")
-    report = {i: {"result": "failed" if i in fail else "passed", "seconds": float(seconds.get(i, 0.1))}
+    fail, seconds, load = os.environ.get("FAKE_FAIL", "").split(","), pairs("FAKE_SECONDS"), pairs("FAKE_LOAD")
+    report = {i: {"result": "failed" if i in fail else "passed", "seconds": float(seconds.get(i, 0.1)),
+                  "load": {"cpu": float(load.get(i, 0)), "disk": 0.0}}
               for i in ids if i != os.environ.get("FAKE_DROP")}
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
@@ -156,6 +158,21 @@ class TestsBundleTests(unittest.TestCase):
         self.assertIn("too-slow: fake:t1 (2.0s > 1.5s)", r.stdout)
         self.assertNotIn("fake:t2", r.stdout)
         self.assertIn("fake:t1: too-slow", self.run_tests("check").stdout)
+
+    @tags("slow")
+    def test_the_limit_grows_with_the_load(self):
+        self.commit("more.fake", "t1 fast\nt2 fast\n")
+        r = self.run_tests("run", FAKE_SECONDS="t1=2.8,t2=3.2", FAKE_LOAD="t1=0.5,t2=0.5")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("passed only under load: fake:t1 (2.8s <= 1.5s x2 = 3.0s; load cpu 50%, disk 0%)", r.stdout)
+        self.assertIn("too-slow: fake:t2 (3.2s > 1.5s x2 = 3.0s; load cpu 50%, disk 0%)", r.stdout)
+        runs = [json.loads(l) for l in (self.repo / ".git/echo-tests/runs.jsonl").read_text().splitlines()]
+        t1 = next(x for x in runs if x["test"] == "fake:t1")
+        self.assertEqual((t1["result"], t1["load"], t1["multiplier"]), ("passed", {"cpu": 0.5, "disk": 0.0}, 2.0))
+
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tests": {"load_cap": 1}}), encoding="utf-8")
+        r = self.run_tests("run", "--force", "--id", "fake:t1", FAKE_SECONDS="t1=2.8", FAKE_LOAD="t1=0.5")
+        self.assertIn("too-slow: fake:t1 (2.8s > 1.5s)", r.stdout)  # load_cap 1: no scaling
 
     @tags("slow")
     def test_over_budget_the_run_is_killed(self):

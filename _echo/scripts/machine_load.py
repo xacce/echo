@@ -1,0 +1,71 @@
+"""How loaded the machine is over an interval, and how much a test's speed limit grows for it.
+
+No polling: `snapshot()` reads psutil's counters (CPU times, disk busy time) when a test or a group starts and
+ends, and `between(a, b)` turns two snapshots into the busy share of the interval, 0..1, per resource:
+  cpu   share of all cores not idle (Windows, Linux, macOS: cpu_times; Linux iowait counts as idle)
+  disk  share of the wall time the disks were busy: busy_time where psutil has it (Linux), else read_time +
+        write_time (Windows, macOS), which overlap on several disks, so capped at 1
+`multiplier(load, cap)`: a test given 1 - u of a machine loaded u takes about 1 / (1 - u) as long; the limit
+grows by that for the busier resource, 1 on an idle machine, up to `cap`. Without psutil there is no
+snapshot, the load is None and the multiplier 1: limits work as without this module.
+"""
+import time
+
+try:
+    import psutil
+except ImportError:  # the tests bundle installs it (tests.py deps); limits are then unscaled
+    psutil = None
+
+CAP = 5.0  # the most a limit grows under load
+
+
+def snapshot():
+    """(seconds, cpu times, disk counters) now, or None without psutil."""
+    if psutil is None:
+        return None
+    try:
+        disk = psutil.disk_io_counters()
+    except (OSError, RuntimeError, AttributeError):
+        disk = None
+    try:
+        return time.monotonic(), psutil.cpu_times(), disk
+    except (OSError, RuntimeError):
+        return None
+
+
+def _cpu_split(t) -> tuple[float, float]:
+    """(busy, total) seconds; guest time is already in user/nice (as psutil.cpu_percent counts it)."""
+    f = t._asdict()
+    total = sum(f.values()) - f.get("guest", 0.0) - f.get("guest_nice", 0.0)
+    idle = f.get("idle", 0.0) + f.get("iowait", 0.0)
+    return total - idle, total
+
+
+def _disk_ms(d) -> float | None:
+    if d is None:
+        return None
+    if hasattr(d, "busy_time"):
+        return float(d.busy_time)
+    return float(getattr(d, "read_time", 0) + getattr(d, "write_time", 0))
+
+
+def between(a, b) -> dict | None:
+    """{"cpu": share, "disk": share} over the interval from snapshot a to b; None when either is missing."""
+    if a is None or b is None:
+        return None
+    wall = b[0] - a[0]
+    busy0, total0 = _cpu_split(a[1])
+    busy1, total1 = _cpu_split(b[1])
+    total = total1 - total0
+    cpu = (busy1 - busy0) / total if total > 0 else 0.0
+    d0, d1 = _disk_ms(a[2]), _disk_ms(b[2])
+    disk = (d1 - d0) / (wall * 1000) if d0 is not None and d1 is not None and wall > 0 else 0.0
+    return {"cpu": round(min(1.0, max(0.0, cpu)), 3), "disk": round(min(1.0, max(0.0, disk)), 3)}
+
+
+def multiplier(load: dict | None, cap: float = CAP) -> float:
+    """1 / (1 - u) for the busier resource u, between 1 and cap; 1 without a load."""
+    if not load or cap <= 1:
+        return 1.0
+    u = max(float(load.get("cpu") or 0), float(load.get("disk") or 0))
+    return round(cap if u >= 1 - 1 / cap else max(1.0, 1 / (1 - u)), 2)

@@ -7,8 +7,9 @@ arguments of a decorator named `tags` (`@tags("fast")`, `@helpers.tags("fast", "
 on its class. Id: the unittest name, module.Class.method; the group (tests sharing setUpClass): module.Class.
 
 run: each group in its own `python` process (several at once: "jobs", default the CPU count up to 16), or each
-test ("isolate": "test"). Seconds per test: from setUp to tearDown; setUpClass is the group's. The output of a
-group with failures is printed.
+test ("isolate": "test"). Seconds per test: from setUp to tearDown; setUpClass is the group's. Load per test: the
+machine's CPU and disk load over the same span (scripts/machine_load.py of bundle tests), by which the runner
+scales the speed limit. The output of a group with failures is printed.
 """
 import ast
 import json
@@ -23,6 +24,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / "_echo" / "tests-python.json"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    import machine_load
+except ImportError:  # bundle tests without it: the runner measures the load over the whole call
+    machine_load = None
 
 
 def config() -> dict:
@@ -108,10 +114,11 @@ class Timed(unittest.TextTestResult):
 
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
-        self.report, self.started = {}, {}
+        self.report, self.started, self.loads = {}, {}, {}
 
     def startTest(self, test):
         self.started[test.id()] = time.perf_counter()
+        self.loads[test.id()] = machine_load.snapshot() if machine_load else None
         super().startTest(test)
 
     def done(self, test, result):
@@ -119,6 +126,9 @@ class Timed(unittest.TextTestResult):
         seconds = round(time.perf_counter() - start, 3) if start else 0
         if self.report.get(test.id(), {}).get("result") != "failed":
             self.report[test.id()] = {"result": result, "seconds": seconds}
+            load = machine_load.between(self.loads.get(test.id()), machine_load.snapshot()) if machine_load else None
+            if load is not None:
+                self.report[test.id()]["load"] = load
 
     def addSuccess(self, test):
         super().addSuccess(test)

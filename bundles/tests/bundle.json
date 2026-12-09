@@ -1,13 +1,14 @@
 {
  "name": "tests",
- "version": "4",
- "description": "Tests carry speed and load tags; passed runs are kept per commit and not repeated; a PR needs its task's tests passed.",
+ "version": "5",
+ "description": "Tests carry speed and load tags; limits scale with the machine's load; passed runs are kept per commit and not repeated; a PR needs its task's tests passed.",
  "includes": ["pr"],
  "tags": {
   "tests": "Task writes, runs or fixes tests."
  },
  "triggers": [
   ["git:pre-commit", "scripts/tests.py", "lint", "--staged"],
-  ["echo:pre-pr", "scripts/tests.py", "check", "--task"]
+  ["echo:pre-pr", "scripts/tests.py", "check", "--task"],
+  ["echo:bundles-changed", "scripts/tests.py", "deps"]
  ]
 }

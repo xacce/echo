@@ -25,6 +25,9 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(tests_script.measure([rec(1), rec(20)], LIMITS).text(), "slow (10.50s, median of 2)")
         self.assertEqual(tests_script.measure([rec(999)], LIMITS).name, "very-slow")  # over every limit
 
+    def test_one_slow_outlier_does_not_move_a_test(self):
+        self.assertEqual(tests_script.measure([rec(0.1)] * 4 + [rec(100, "too-slow")], LIMITS).name, "fast")
+
     def test_times_are_adjusted_by_the_load(self):
         self.assertEqual(tests_script.measure([rec(2.8, multiplier=2.0)], LIMITS).name, "fast")
         self.assertEqual(tests_script.measure([rec(2.8, multiplier=1.0)], LIMITS).name, "medium")

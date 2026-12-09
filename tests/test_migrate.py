@@ -6,7 +6,7 @@ from pathlib import Path
 from catalog_lib import migrate
 from catalog_lib.changes import tag_add
 from echo_lib.project import Project
-from tests.helpers import git, install_catalog, make_repo, tags
+from tests.helpers import git, install_catalog, make_repo
 
 ECHO = Path(__file__).resolve().parent.parent / "echo.py"
 
@@ -21,7 +21,6 @@ class MigrateTests(unittest.TestCase):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
 
-    @tags("fast")
     def test_nested_agent_files(self):
         self.put("CLAUDE.md")
         self.put("server/CLAUDE.md")
@@ -36,7 +35,6 @@ class MigrateTests(unittest.TestCase):
         (sub / "CLAUDE.md").write_text("x\n", encoding="utf-8")
         self.assertEqual(migrate.nested_agent_files(self.proj), ["client/ui/AGENTS.md", "server/CLAUDE.md"])
 
-    @tags("slow")
     def test_report_and_catalog_problems(self):
         install_catalog(self.root)
         tag_add(self.proj, "code", "Task writes code.")

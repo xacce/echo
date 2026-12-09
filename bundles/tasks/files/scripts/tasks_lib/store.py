@@ -3,7 +3,9 @@
 A task has an id, a type, a title, a status, labels, areas, fields (key -> JSON value), sections (name -> text,
 optionally opening at a status), dependencies, findings and a log of every change. A released task is the root of a
 chain: it and everything it depends on; a static chain takes no new tasks or links until its root is done. Statuses and the moves between
-them come from `_echo/scripts/tasks.d/*.json` (one file per bundle or the project's own).
+them come from `_echo/scripts/tasks.d/*.json` (one file per bundle or the project's own). A backlog item is a task
+labelled `backlog`: it takes no dependencies, is never released, opened or taken by the runner, and is closed into
+a chain (status `closed`, field `closed_by`) or dropped.
 """
 import json
 import os
@@ -33,6 +35,10 @@ POOL = "open"  # a task the runner may take once its dependencies are done
 SCOPE_ENV = "ECHO_TASK_SCOPE"  # set by whoever runs an agent on one task: the agent then sees only that task
 MODES = ("static", "dynamic")  # a chain's plan is fixed once released, or may grow
 FINISHED = ("done", "dropped")  # a chain whose root is here holds nothing any more
+BACKLOG = "backlog"  # the label of a backlog item: a draft with no chain, no dependencies; it lies there until sorted out
+CLOSED = "closed"  # a backlog item that went into a chain: only `backlog close` moves a task here
+CLOSED_BY = "closed_by"  # the field of a closed backlog item: the id of the chain it went into
+GONE = (CLOSED, *FINISHED)  # a backlog item here is no longer lying there
 
 
 class TaskError(Exception):
@@ -176,8 +182,8 @@ class Store:
     def _static(self, tid: int, root: int) -> str:
         text = f"task {tid} is in chain {root}, released as static: its plan is fixed, it takes no new tasks or links."
         if self.scope is not None:
-            return (text + f" Planning is not your job here. Finish task {self.scope}; anything outside it is a "
-                    f"finding: `python _echo/echo.py run tasks finding {self.scope} \"...\"`.")
+            return (text + f" Planning is not your job here. Finish task {self.scope}; work outside it goes to "
+                    f"the backlog: `python _echo/echo.py run tasks backlog \"title\" --body \"...\"`.")
         return text + f" To change the plan anyway: `python _echo/echo.py run tasks chain {root} dynamic`."
 
     def _log(self, tid: int, event: str, **data) -> None:
@@ -188,10 +194,17 @@ class Store:
 
     # --- changes ---
 
-    def add(self, title: str, type_: str = "task", labels=(), areas=(), deps=(), fields=None) -> int:
-        for d in deps:
-            self._get(d)
-        self.joins({*deps, *([self.scope] if self.scope is not None else [])})
+    def add(self, title: str, type_: str = "task", labels=(), areas=(), deps=(), fields=None,
+            backlog: bool = False) -> int:
+        labels = list(labels)
+        if backlog or BACKLOG in labels:  # a backlog item however it was asked for: no links, no chain is touched
+            if deps:
+                raise TaskError("a backlog item takes no dependencies: it is sorted into a chain later")
+            labels += [BACKLOG] * (BACKLOG not in labels)
+        else:
+            for d in deps:
+                self._get(d)
+            self.joins({*deps, *([self.scope] if self.scope is not None else [])})
         t = now()
         with self.db:
             tid = self.db.execute("INSERT INTO tasks (type, title, status, created, updated, origin) "
@@ -214,23 +227,42 @@ class Store:
                 self.db.execute("UPDATE tasks SET type=? WHERE id=?", (type_, tid))
             self._log(tid, "edited", title=title, type=type_)
 
+    def is_backlog(self, tid: int) -> bool:
+        return self.db.execute("SELECT 1 FROM labels WHERE task=? AND label=?", (tid, BACKLOG)).fetchone() is not None
+
     def check_move(self, tid: int, status: str) -> str:
         """The current status, after checking that moving to `status` is allowed."""
         old = self._writable(tid)["status"]
+        if status == POOL and old != POOL and self.is_backlog(tid):
+            raise TaskError(f"task {tid} is a backlog item: it is not runnable as it is. Plan it into a chain "
+                            f"(plan-tasks), or take it out of the backlog: `label {tid} {BACKLOG} --remove`")
+        if status == CLOSED and old != CLOSED:  # whoever asks: the same rule as `backlog close`
+            by = self._closed_by(tid)
+            if not self.is_backlog(tid) or by is None:
+                raise TaskError(f"task {tid}: only a backlog item goes to {CLOSED!r}, with "
+                                "`backlog close ID --by CHAIN`")
+            self._check_chain(by)
         self.workflow.check(old, status)
         return old
+
+    def _closed_by(self, tid: int) -> int | None:
+        row = self.db.execute("SELECT value FROM fields WHERE task=? AND key=?", (tid, CLOSED_BY)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def move(self, tid: int, status: str, reason: str = "") -> str:
         old = self.check_move(tid, status)
         with self.db:
             self.db.execute("UPDATE tasks SET status=? WHERE id=?", (status, tid))
+            if old == CLOSED and status != CLOSED:  # reopened: the link to the chain goes
+                self.db.execute("DELETE FROM fields WHERE task=? AND key=?", (tid, CLOSED_BY))
             self._log(tid, "moved", old=old, new=status, reason=reason)
         return old
 
     def claim(self, tid: int) -> bool:
         """Moves an open task to work unless someone else did first; True when this caller got it."""
         with self.db:
-            got = self.db.execute("UPDATE tasks SET status='work' WHERE id=? AND status=?", (tid, POOL)).rowcount
+            got = self.db.execute("UPDATE tasks SET status='work' WHERE id=? AND status=? AND NOT EXISTS "
+                                  "(SELECT 1 FROM labels WHERE task=? AND label=?)", (tid, POOL, tid, BACKLOG)).rowcount
             if got:
                 self._log(tid, "moved", old=POOL, new="work", reason="taken by the runner")
         return bool(got)
@@ -248,6 +280,10 @@ class Store:
             order.append(t)
 
         visit(tid)
+        for t in order:
+            if self.is_backlog(t):
+                raise TaskError(f"task {t} is a backlog item: it is not runnable as it is. Plan it into a chain "
+                                "(plan-tasks), then release the chain")
         return [t for t in order if self._get(t)["status"] == START]
 
     def _set_member(self, table: str, col: str, event: str, tid: int, value, on: bool) -> None:
@@ -260,6 +296,14 @@ class Store:
             self._log(tid, f"{event}_{'added' if on else 'removed'}", value=value)
 
     def label(self, tid: int, label: str, on: bool) -> None:
+        if on and label == BACKLOG and not self.is_backlog(tid):
+            row = self._get(tid)
+            if row["status"] != START or self.db.execute("SELECT 1 FROM deps WHERE task=? OR on_task=?",
+                                                         (tid, tid)).fetchone():
+                raise TaskError(f"task {tid} cannot go to the backlog: only a draft with no dependencies and "
+                                "nothing depending on it can (a backlog item is not part of a chain)")
+        if not on and label == BACKLOG and self._get(tid)["status"] == CLOSED:
+            raise TaskError(f"task {tid} is a closed backlog item: `backlog reopen {tid}` first, then take the label off")
         self._set_member("labels", "label", "label", tid, label, on)
 
     def area(self, tid: int, area: str, on: bool) -> None:
@@ -271,6 +315,9 @@ class Store:
         if on and (tid == on_task or tid in self._ancestors(on_task)):
             raise TaskError(f"task {tid} -> {on_task} makes a dependency cycle")
         if on:
+            for t in (tid, on_task):
+                if self.is_backlog(t):
+                    raise TaskError(f"task {t} is a backlog item: it takes no dependencies")
             self.joins({tid, on_task})
         self._set_member("deps", "on_task", "dep", tid, on_task, on)
 
@@ -321,6 +368,36 @@ class Store:
             self._log(tid, "finding_added", id=fid)
         return fid
 
+    def check_close(self, tid: int, chain: int) -> None:
+        """Refuses unless backlog item `tid`, still lying there, may be closed into task `chain`."""
+        self._writable(tid)
+        if not self.is_backlog(tid):
+            raise TaskError(f"task {tid} is not a backlog item")
+        status = self._get(tid)["status"]
+        if status != START:
+            raise TaskError(f"backlog item {tid} is {status}, not lying there any more")
+        self._check_chain(chain)
+
+    def _check_chain(self, chain) -> None:
+        """What a backlog item may be closed into: a task, not an item, not dropped."""
+        end = self._get(chain)
+        if self.is_backlog(chain):
+            raise TaskError(f"task {chain} is a backlog item, not a chain")
+        if end["status"] == "dropped":
+            raise TaskError(f"chain {chain} is dropped")
+
+    def check_reopen(self, tid: int) -> None:
+        self._writable(tid)
+        if not self.is_backlog(tid) or self._get(tid)["status"] != CLOSED:
+            raise TaskError(f"task {tid} is not a closed backlog item")
+
+    def status_of(self, tid: int) -> str | None:
+        """The status of a task this caller sees, else None."""
+        try:
+            return self._get(tid)["status"]
+        except TaskError:
+            return None
+
     # --- reading ---
 
     def reached(self, tid: int) -> set[str]:
@@ -354,6 +431,7 @@ class Store:
         vis = self.visible()
         return {
             "id": tid, "type": row["type"], "title": row["title"], "status": row["status"],
+            "backlog": self.is_backlog(tid),
             "created": row["created"], "updated": row["updated"], "origin": row["origin"],
             "labels": q("SELECT label FROM labels WHERE task=? ORDER BY label"),
             "areas": q("SELECT area FROM areas WHERE task=? ORDER BY area"),
@@ -374,7 +452,7 @@ class Store:
 
     def ready(self, tid: int) -> bool:
         """Open, and everything it depends on is done."""
-        if self._get(tid)["status"] != POOL:
+        if self._get(tid)["status"] != POOL or self.is_backlog(tid):
             return False
         return all(r[0] == "done" for r in self.db.execute(
             "SELECT t.status FROM deps d JOIN tasks t ON t.id = d.on_task WHERE d.task=?", (tid,)))

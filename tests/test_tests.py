@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -85,9 +87,50 @@ class SplitGroupsTests(unittest.TestCase):
         self.assertEqual([[t.id for t in part] for part in parts],
                          [["fake:a", "fake:b"], ["fake:c"]])
 
+    def test_parts_are_balanced_by_whole_group_time(self):
+        # 10 | 6 + 5: the cheaper groups share a part instead of leaving the expensive one alone with a light one
+        tests = [unit("a", "g10"), unit("b", "g6"), unit("c", "g5")]
+        costs = {"fake:a": 10.0, "fake:b": 6.0, "fake:c": 5.0}
+        parts = tests_script.split(tests, 2, lambda t: costs[t.id])
+        self.assertEqual([[t.id for t in part] for part in parts],
+                         [["fake:a"], ["fake:b", "fake:c"]])
+        self.assertEqual(sum(costs[t.id] for t in parts[0]), 10.0)
+        self.assertEqual(sum(costs[t.id] for t in parts[1]), 11.0)
+
     def test_each_test_without_a_group_is_its_own_group(self):
         self.assertEqual([len(u) for u in tests_script.group_units([unit("a", "fake:a"), unit("b", "fake:b")])],
                          [1, 1])
+
+
+@tags("fast")
+class GroupCostTests(unittest.TestCase):
+    """The cost line: wall time against the sum of the group's tests' times."""
+
+    def costs(self, run) -> list[str]:
+        tests = [unit("a", "g1"), unit("b", "g1")]
+        results = {"fake:a": {"result": "passed", "seconds": 0.2},
+                   "fake:b": {"result": "passed", "seconds": 0.3}}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tests_script.print_group_costs(tests, results, run)
+        return out.getvalue().splitlines()
+
+    def test_the_wall_time_against_the_tests_time_is_printed(self):
+        run = tests_script.Run(None, tests_script.LIMITS)
+        run.group_seconds[("fake", "g1")] = 1.0
+        self.assertIn("group g1: 1.0s wall, 0.5s tests, 2.0x", self.costs(run))
+
+    def test_no_reported_wall_time_means_no_numbers(self):
+        run = tests_script.Run(None, tests_script.LIMITS)  # the adapter reported no `_groups`
+        self.assertEqual(self.costs(run), [])
+
+    def test_no_test_times_has_no_ratio(self):
+        run = tests_script.Run(None, tests_script.LIMITS)
+        run.group_seconds[("fake", "g1")] = 0.4
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tests_script.print_group_costs([unit("a", "g1")], {"fake:a": {"result": "skipped"}}, run)
+        self.assertIn("group g1: 0.4s wall, 0.0s tests, -", out.getvalue().splitlines())
 
 
 class TestsBundleTests(unittest.TestCase):

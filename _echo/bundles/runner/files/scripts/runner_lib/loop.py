@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import agents
+import problems
 from studio_lib.client import Beacon
 from tasks_lib.hooks import move
 from tasks_lib.store import POOL, SCOPE_ENV, Store, TaskError, now
@@ -18,7 +19,8 @@ from .db import RunnerDB, ago
 
 DEFAULTS = {"agent": "claude", "model": "opus", "threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
             "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30, "finish_minutes": 120,
-            "limit_minutes": 15, "network_retries": 3}
+            "limit_minutes": 15, "ttl": "1h", "network_retries": 3}
+TTL_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"  # claude's prompt cache: 5m or 1h
 MESSAGES = {
     "restarted": "Your previous run stopped unfinished (the runner restarted). Look at what was done and continue "
                  "the task.",
@@ -67,6 +69,21 @@ def agent_chain(task: dict, chosen: dict, cfg: dict) -> list[dict]:
         out.append({"backend": fb.get("agent"), "model": fb.get("model") or first["model"],
                     "effort": fb.get("effort")})
     return out
+
+
+def ttl_of(task: dict, chosen: dict, cfg: dict) -> str:
+    """The session's prompt-cache TTL: `prepare`'s `ttl`, else the task's field, else the runner's setting."""
+    return str(chosen.get("ttl") or task["fields"].get("ttl") or cfg["ttl"])
+
+
+def seconds(ttl: str) -> float:
+    """"5m" / "1h" / "90s" / a number of seconds."""
+    ttl = ttl.strip().lower()
+    unit = {"s": 1, "m": 60, "h": 3600}.get(ttl[-1:])
+    try:
+        return float(ttl[:-1]) * unit if unit else float(ttl)
+    except ValueError:
+        return 3600.0
 
 
 def default_input(task: dict) -> str:
@@ -160,6 +177,7 @@ class Runner:
         if resume and last and last["session"] and last["backend"] in agents.SESSION_BACKENDS \
                 and last["backend"] not in limits and (not last["chat"] or Path(last["chat"]).exists()):
             self.waiting.pop(tid, None)
+            self.check_ttl(task, chosen, last)
             chain[0] = {"backend": last["backend"], "model": last["model"], "effort": chain[0]["effort"]}
             self.start(task, chain, chosen, message, resume_session=last["session"],
                        cwd=chosen.get("cwd") or last["cwd"])
@@ -173,6 +191,21 @@ class Runner:
         prefix = (message + "\n\n---\n\n") if message else ""
         self.start(task, free, chosen, "", prompt=prefix + (chosen.get("input") or default_input(task)))
         return True
+
+    def check_ttl(self, task: dict, chosen: dict, last: dict) -> None:
+        """A session resumed after its prompt cache expired pays its whole context again: a red flag."""
+        if last["backend"] == "script":
+            return
+        ttl = ttl_of(task, chosen, self.cfg)
+        files = [Path(p) for p in (last["chat"], last["log"]) if p and Path(p).exists()]
+        if not files:
+            return
+        gap = time.time() - max(p.stat().st_mtime for p in files)
+        if gap > seconds(ttl):
+            text = (f"task #{task['id']} ({task['type']}) resumed {gap / 60:.0f} min after its session went quiet, "
+                    f"past its cache TTL {ttl}: the whole context is paid again")
+            problems.add(text, source="runner", task=task["id"], root=self.root)
+            self.event("ttl-missed", task["id"], gap_min=round(gap / 60), ttl=ttl)
 
     def wait(self, tid: int, why: str) -> bool:
         if self.waiting.get(tid, ("",))[0] != why:
@@ -193,6 +226,8 @@ class Runner:
         job = {"backend": a["backend"], "model": a["model"], "effort": a["effort"], "prompt_file": str(prompt_file),
                "message": message if resume_session else "", "cwd": cwd, "log": str(log), "session": session,
                "resume": resume_session, "env": {**chosen.get("env", {}), SCOPE_ENV: str(tid), "ECHO_ROOT": str(self.root)}}
+        if a["backend"] == "claude":
+            job["env"].setdefault(TTL_ENV, ttl_of(task, chosen, self.cfg))
         out = open(log, "w", encoding="utf-8", errors="replace")
         proc = agents.start(job, out)
         chat = agents.chat_file(job)

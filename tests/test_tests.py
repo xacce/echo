@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -12,8 +13,10 @@ from tests.test_slots import FAKE_GH, out
 
 SOURCE = Path(__file__).resolve().parent.parent
 
-# Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_DROP leaves one out of the report.
-FAKE_ADAPTER = """import json, os, subprocess, sys
+# Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_DROP leaves one out of the report,
+# FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on them. The run log gets the ids
+# of each call and the folder it ran in.
+FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
                        capture_output=True, text=True).stdout.split()
@@ -29,8 +32,15 @@ else:
     ids = Path(sys.argv[2]).read_text().split()
     with open(os.environ["FAKE_RUN_LOG"], "a") as f:
         f.write(" ".join(ids) + "\\n")
-    fail = os.environ.get("FAKE_FAIL", "").split(",")
-    report = {i: {"result": "failed" if i in fail else "passed", "seconds": 0.1}
+    if os.environ.get("FAKE_WHERE_LOG"):
+        with open(os.environ["FAKE_WHERE_LOG"], "a") as f:
+            f.write(os.getcwd() + "\\n")
+    pairs = lambda k: dict(x.split("=") for x in os.environ.get(k, "").split(",") if x)
+    for i, sec in pairs("FAKE_SLEEP").items():
+        if i in ids:
+            time.sleep(float(sec))
+    fail, seconds = os.environ.get("FAKE_FAIL", "").split(","), pairs("FAKE_SECONDS")
+    report = {i: {"result": "failed" if i in fail else "passed", "seconds": float(seconds.get(i, 0.1))}
               for i in ids if i != os.environ.get("FAKE_DROP")}
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
@@ -133,6 +143,50 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(listed("--tag", "cpu-low"), ["fake:b1", "fake:t2"])
         self.assertEqual(listed("--tag", "perf"), ["fake:t2"])
         self.assertEqual(listed("--not", "fast", "--not", "perf"), ["fake:t1"])
+
+    def test_a_test_over_its_speed_limit_fails(self):
+        self.commit("more.fake", "t1 fast\nt2 medium\n")
+        r = self.run_tests("run", FAKE_SECONDS="t1=2,t2=2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("too-slow: fake:t1 (2.0s > 1.5s)", r.stdout)
+        self.assertNotIn("fake:t2", r.stdout)
+        self.assertIn("fake:t1: too-slow", self.run_tests("check").stdout)
+
+    def test_over_budget_the_run_is_killed(self):
+        self.commit("more.fake", "t1 fast\n")
+        start = time.monotonic()
+        r = self.run_tests("run", "--budget", "2", FAKE_SLEEP="t1=60")
+        self.assertLess(time.monotonic() - start, 40)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("over budget: the run took longer than 2s and was killed", r.stdout)
+        self.assertIn("timeout: fake:t1", r.stdout)
+        self.assertIn("fake:t1  [fast]  never, 0 runs", self.run_tests("list").stdout)  # a timeout is not a run
+
+    def test_selection_by_id(self):
+        self.commit("more.fake", "t1 fast\nt2 fast\n")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t2").returncode, 0)
+        self.assertEqual(self.ran(), ["t2"])
+        r = self.run_tests("run", "--id", "fake:nope")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no such tests: fake:nope", r.stderr)
+
+    def test_a_long_run_borrows_free_slots(self):
+        install(SOURCE, self.repo, ["slots"])
+        (self.repo / "_echo/config.json").write_text(json.dumps({"slots": 2}), encoding="utf-8")
+        self.commit("more.fake", "".join(f"t{i} very-slow\n" for i in range(6)))
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "slots")
+        self.assertEqual(self.echo("run", "slots", "init").returncode, 0)
+        self.assertEqual(self.echo("run", "slots", "reserve", "busy").returncode, 0)  # one slot is taken
+        where = self.tmp / "where.log"
+        r = self.run_tests("run", FAKE_WHERE_LOG=str(where))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("running in parallel: this folder and 1 slot(s)", r.stdout)
+        self.assertEqual(sorted(" ".join(self.ran()).split()), sorted(["b1"] + [f"t{i}" for i in range(6)]))
+        self.assertEqual(len({Path(l).resolve() for l in where.read_text().splitlines()}), 2)
+        status = self.echo("run", "slots", "status").stdout
+        self.assertNotIn("tests-", status)  # the borrowed slot is free again
+        self.assertIn("busy", status)
 
     def test_unclassified_tests_block_commit_and_run(self):
         r = self.commit("bad.fake", "t1 cpu-high cpu-low\n")

@@ -12,5 +12,6 @@ nothing runs: tasks still draft -> `run tasks release ID`; runner off -> `status
 usage limit: agent stops on its account limit -> run `limited`, not blocked; backend rests till reset from message (else `limit_minutes` 15); tasks -> unlimited fallback or wait, then go on by themselves; `status` shows limits
 network error (ECONNRESET, timeout, 5xx at log end): run `interrupted`, event `retry`, same agent resumes; `network_retries` (3) in a row, then fallback/blocked
 stuck agent: told continue; stuck again -> task blocked; session ends w/ task in `work` -> reminded; 3x in row -> blocked
-task agent fields: agent, model, effort, fallback; defaults: `_echo/config.json` "runner" (`run runner --help`)
+cache TTL: task field `ttl` (5m|1h) or prepare's `ttl`, else `runner.ttl` 1h; resumed past TTL -> problem (`run problems list`)
+task agent fields: agent, model, effort, fallback, ttl; defaults: `_echo/config.json` "runner" (`run runner --help`)
 all runners on machine: `run studio open` (http://echo.localhost:4747)

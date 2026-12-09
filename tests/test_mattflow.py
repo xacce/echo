@@ -165,6 +165,7 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual((made["chain"], made["slow"], made["end"]), ("chain/login", 7, 8))
         self.assertEqual([self.task(t)["deps"] for t in (2, 3, 4, 7, 8)], [[1], [2], [3], [3, 6], [7]])
         self.assertEqual(self.task(3)["fields"]["ttl"], "5m")
+        self.assertEqual([self.task(t)["type"] for t in (3, 6)], ["owner-check", "owner-check"])
         self.run_echo("tasks", "release", "8")
         log = self.run_echo("runner", "start", "--once")
 
@@ -178,6 +179,7 @@ class MattFlowTests(unittest.TestCase):
         w1 = [c for c in calls if c["task"] == 1]
         self.assertIn("An empty password.", w1[1]["prompt"])
         self.assertIn("I'd rather name the handler login.", w1[2]["prompt"])
+        self.assertIn("owner notes", [x["name"] for x in self.task(1)["sections"]])  # CHANGES went there
         self.assertEqual(len({c["cwd"] for c in w1}), 1)  # the same slot all along
         self.assertIn("the session cache is global", calls[5]["prompt"])
         self.assertIn(".gitignore", calls[6]["prompt"])  # the uncommitted file went back to the agent

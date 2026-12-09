@@ -256,7 +256,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.task(1)["status"], "blocked")
         self.assertEqual(self.events(1).count("stuck"), 2)
 
-    @tags("slow")
+    @tags("medium")
     def test_cancel_stops_the_agent(self):
         self.add("A", "--field", "mode=silent")
         self.tasks("release", "1")
@@ -560,7 +560,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.status()["finishing"], [])
         self.assertIn("ended", self.events(1))
 
-    @tags("slow")
+    @tags("medium")
     def test_finish_cut_by_a_dead_runner_runs_again(self):
         self.slow_type()
         self.add("A", "--type", "slow")
@@ -627,7 +627,7 @@ r.check_ttl(t, {{}}, {{**last, "backend": "script"}})  # no cache: no problem
         self.assertIn("past its cache TTL 1m", got[0]["text"])
         self.assertIn("ttl-missed", self.events(1))
 
-    @tags("slow")
+    @tags("medium")
     def test_problems_add_list_close(self):
         self.echo("problems", "add", "first", "--source", "me")
         self.echo("problems", "add", "second", "--task", "3")

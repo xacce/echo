@@ -160,6 +160,16 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(request(self.port, "POST", "/api/beat", beat, origin="https://evil.example")[0], 403)
         self.assertEqual(request(self.port, "POST", "/api/beat", beat, origin=f"http://echo.localhost:{self.port}")[0], 200)
 
+    def test_a_refused_post_gets_its_403_when_the_body_comes_late(self):
+        body = b'{"root": "x"}'
+        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as c:
+            c.sendall(f"POST /api/beat HTTP/1.1\r\nHost: echo.localhost:{self.port}\r\nOrigin: https://evil.example\r\n"
+                      f"Content-Length: {len(body)}\r\n\r\n".encode())
+            time.sleep(0.2)  # a busy client: http.client sends the body apart from the headers
+            c.sendall(body)
+            time.sleep(0.2)  # an answer sent before the body was read: Windows resets and drops it
+            self.assertIn(b" 403 ", c.recv(65536).split(b"\r\n")[0])
+
     def test_second_server_on_the_port_fails(self):
         self.assertEqual(server.serve(self.port, self.home), 1)
 

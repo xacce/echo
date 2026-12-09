@@ -190,11 +190,16 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     def do_POST(self) -> None:
+        try:  # read before any answer: a body left unread makes Windows reset the connection before the 403 arrives
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        except ValueError:
+            raw = None
         if not self.guard(True):
             return
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            data = json.loads(self.rfile.read(n) or b"{}")
+            if raw is None:
+                raise ValueError
+            data = json.loads(raw or b"{}")
         except ValueError:
             return self.reply(400, {"error": "a JSON body is expected"})
         path = urlsplit(self.path).path

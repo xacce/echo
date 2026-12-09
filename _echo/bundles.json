@@ -238,13 +238,13 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "b29379ec7086f54b",
+   "file:knowledge/tasks.md": "e8796b4bd4c45160",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
    "file:scripts/tasks.py": "01f30ffe3e9b2948",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "80e7f72b3762d826",
-   "file:skills/tasks/SKILL.md": "5ba10c8b836ac529",
+   "file:scripts/tasks_lib/store.py": "c4b78355d9bd5531",
+   "file:skills/tasks/SKILL.md": "f187e8724774b8c2",
    "skill:tasks tasks *": "bound"
   },
   "version": "8"

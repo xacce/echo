@@ -236,8 +236,12 @@ class Store:
         if status == POOL and old != POOL and self.is_backlog(tid):
             raise TaskError(f"task {tid} is a backlog item: it is not runnable as it is. Plan it into a chain "
                             f"(plan-tasks), or take it out of the backlog: `label {tid} {BACKLOG} --remove`")
-        if status == CLOSED and old != CLOSED and not (self.is_backlog(tid) and self._closed_by(tid) is not None):
-            raise TaskError(f"task {tid}: only a backlog item goes to {CLOSED!r}, with `backlog close ID --by CHAIN`")
+        if status == CLOSED and old != CLOSED:  # whoever asks: the same rule as `backlog close`
+            by = self._closed_by(tid)
+            if not self.is_backlog(tid) or by is None:
+                raise TaskError(f"task {tid}: only a backlog item goes to {CLOSED!r}, with "
+                                "`backlog close ID --by CHAIN`")
+            self._check_chain(by)
         self.workflow.check(old, status)
         return old
 
@@ -298,6 +302,8 @@ class Store:
                                                          (tid, tid)).fetchone():
                 raise TaskError(f"task {tid} cannot go to the backlog: only a draft with no dependencies and "
                                 "nothing depending on it can (a backlog item is not part of a chain)")
+        if not on and label == BACKLOG and self._get(tid)["status"] == CLOSED:
+            raise TaskError(f"task {tid} is a closed backlog item: `backlog reopen {tid}` first, then take the label off")
         self._set_member("labels", "label", "label", tid, label, on)
 
     def area(self, tid: int, area: str, on: bool) -> None:
@@ -370,6 +376,10 @@ class Store:
         status = self._get(tid)["status"]
         if status != START:
             raise TaskError(f"backlog item {tid} is {status}, not lying there any more")
+        self._check_chain(chain)
+
+    def _check_chain(self, chain) -> None:
+        """What a backlog item may be closed into: a task, not an item, not dropped."""
         end = self._get(chain)
         if self.is_backlog(chain):
             raise TaskError(f"task {chain} is a backlog item, not a chain")

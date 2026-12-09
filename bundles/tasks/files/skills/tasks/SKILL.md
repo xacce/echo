@@ -40,7 +40,7 @@ What goes into the backlog, and what is a finding, is the rule in the tasks know
 A backlog item is a task marked `backlog`: no chain, no dependencies, no test wishes, no model; it lies there
 until someone sorts it out (`run tasks list --backlog`, newest first). The runner never takes it, `release` and
 `move ID open` refuse it. Sorting it out is planning: a chain made from backlog items closes each of them,
-`run tasks backlog close ID --by CHAIN` (the id of the chain's last task; `backlog reopen ID` undoes it); an item
+`run tasks backlog close ID --by CHAIN` (the id of the chain's last task; `backlog reopen ID` undoes it, and is what an item needs when its chain is dropped); an item
 not worth planning is dropped, `run tasks move ID dropped --reason "..."`. Writing to the backlog works inside a
 static chain too.
 
@@ -52,7 +52,7 @@ static chain too.
 
 ## Work on a task
 
-- Moves follow `run tasks statuses`: base ones are draft, open, work, repeat, blocked, done, dropped; bundles
+- Moves follow `run tasks statuses`: base ones are draft, open, work, repeat, blocked, done, dropped, closed (a backlog item in a chain); bundles
   add more. `dropped` stops a task, also one an agent is running.
   `run tasks move ID done --reason "..."`. A refused move says why and where it can go.
 - Found something outside the task? The tasks knowledge says where it goes (the backlog or a finding). Do not fix

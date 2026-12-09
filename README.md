@@ -298,11 +298,11 @@ A backlog item is a task labelled `backlog` (by `backlog`, `add --backlog`, `add
 no chain, no dependencies and nothing depending on it, no test wishes, no model. The runner never takes it and
 `release` and `move ID open` refuse it; it lies there until someone sorts it out. plan-tasks takes backlog items as its
 spec and closes each with `backlog close ID --by CHAIN` (status `closed`, field `closed_by`; the chain is a task that is
-not an item and not dropped), or an item is dropped with a reason. What goes into the backlog and what is a finding is
+not an item and not dropped), or an item is dropped with a reason. A chain dropped later leaves its items closed: `backlog reopen ID` (`list --backlog --status closed` shows `(dropped)`). `import FILE` writes what the export holds; an old labelled task with dependencies comes in as it was and `backlog adopt` fixes it. What goes into the backlog and what is a finding is
 in the tasks knowledge.
 
 No epics: a chain of tasks ends with a task that depends on the rest. Statuses `draft`, `open`, `work`, `repeat`,
-`blocked`, `done`, `dropped`;
+`blocked`, `done`, `dropped`, `closed` (a backlog item that went into a chain);
 other bundles add theirs in `_echo/scripts/tasks.d/<name>.json`. A section with `--opens-at` shows once the task
 reached that status. The database is `_echo/tasks/tasks.db` in the main checkout, not committed; slots use it too.
 With `ECHO_TASK_SCOPE=ID` a caller sees and changes only task ID and the tasks it made (plus reads their

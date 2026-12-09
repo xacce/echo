@@ -210,6 +210,30 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("release", "3"), [3])
 
     @tags("slow")
+    def test_closed_holds_only_for_a_proper_item_in_a_proper_chain(self):
+        self.out("backlog", "Item")
+        self.out("backlog", "Other item")
+        self.out("add", "Chain")
+        self.out("add", "Dropped chain")
+        self.out("move", "4", "dropped")
+        self.out("add", "Plain")
+        self.out("field", "5", "closed_by", "3")
+        self.assertIn("only a backlog item", self.run_tasks("move", "5", "closed", check=False).stderr)
+        for chain, why in (("2", "not a chain"), ("4", "is dropped"), ("99", "no task 99")):  # forged by hand
+            self.out("field", "1", "closed_by", chain)
+            self.assertIn(why, self.run_tasks("move", "1", "closed", check=False).stderr)
+            self.assertEqual(self.js("show", "1")["status"], "draft")
+        self.out("field", "1", "closed_by", "3")
+        self.out("move", "1", "closed")  # a proper chain: the same as `backlog close`
+
+        r = self.run_tasks("label", "1", "backlog", "--remove", check=False)
+        self.assertIn("backlog reopen 1", r.stderr)
+        self.assertEqual(self.js("show", "1")["labels"], ["backlog"])
+        self.out("backlog", "reopen", "1")
+        self.out("label", "1", "backlog", "--remove")
+        self.assertEqual(self.js("show", "1")["labels"], [])
+
+    @tags("slow")
     def test_a_dynamic_chain_leaves_no_half_made_item(self):
         self.out("add", "API")
         self.out("release", "1", "--dynamic")

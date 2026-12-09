@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import subprocess
 import sys
 import types
@@ -72,6 +73,84 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(m({"cpu": 1.0, "disk": 1.0}), 5.0)
         self.assertEqual(m({"cpu": 0.95, "disk": 0.0}, cap=10), 10.0)
         self.assertEqual(m({"cpu": 0.5, "disk": 0.0}, cap=1), 1.0)  # off
+
+
+@tags("fast")
+class JudgeTests(unittest.TestCase):
+    """The runner's verdict on one passed test of speed fast (1.5s) under a load."""
+
+    def judge(self, seconds: float, load: dict | None) -> dict:
+        run = tests_script.Run(None, dict(tests_script.LIMITS))
+        test = tests_script.Test("fake:t1", "fake", "a.fake", frozenset({"fast"}))
+        return run.judge(test, {"result": "passed", "seconds": seconds}, load)
+
+    def test_idle_machine_limits_as_before(self):
+        r = self.judge(2.0, {"cpu": 0.0, "disk": 0.0})
+        self.assertEqual((r["result"], r["multiplier"], r["limit"]), ("too-slow", 1.0, 1.5))
+        self.assertEqual(tests_script.why_slow(r), " (2.0s > 1.5s)")
+        self.assertEqual(self.judge(1.4, {"cpu": 0.0, "disk": 0.0})["result"], "passed")
+
+    def test_no_psutil_limits_as_before(self):
+        r = self.judge(2.0, None)
+        self.assertEqual((r["result"], r["load"], r["multiplier"]), ("too-slow", None, 1.0))
+
+    def test_cpu_load_passes_under_the_grown_limit_and_is_noted(self):
+        r = self.judge(2.8, {"cpu": 0.5, "disk": 0.0})
+        self.assertEqual((r["result"], r["multiplier"], r.get("under_load")), ("passed", 2.0, True))
+        self.assertEqual(tests_script.why_slow(r), " (2.8s <= 1.5s x2 = 3.0s; load cpu 50%, disk 0%)")
+        r = self.judge(3.2, {"cpu": 0.5, "disk": 0.0})
+        self.assertEqual(r["result"], "too-slow")
+        self.assertNotIn("under_load", r)
+
+    def test_busy_disk_is_load_too(self):
+        r = self.judge(2.8, {"cpu": 0.0, "disk": 0.5})
+        self.assertEqual((r["result"], r["multiplier"], r.get("under_load")), ("passed", 2.0, True))
+        self.assertEqual(self.judge(3.2, {"cpu": 0.0, "disk": 0.5})["result"], "too-slow")
+
+    def test_a_test_within_the_bare_limit_is_not_noted(self):
+        r = self.judge(1.0, {"cpu": 0.9, "disk": 0.0})
+        self.assertEqual(r["result"], "passed")
+        self.assertNotIn("under_load", r)
+
+
+class FakePsutil:
+    """Counts the counter reads; anything else psutil offers (cpu_percent, a sampling thread) is not there."""
+
+    def __init__(self):
+        self.reads = 0
+
+    def cpu_times(self):
+        self.reads += 1
+        return WinCpu(self.reads, 0, 100, 0, 0)
+
+    def disk_io_counters(self):
+        return WinDisk(0, 0, 0, 0, 0, 0)
+
+
+@tags("fast")
+class CounterReadsTests(unittest.TestCase):
+    """Counters are read when a test starts and ends, nothing in between (no polling)."""
+
+    def test_two_reads_per_test_in_the_python_adapter(self):
+        adapter = importlib.util.spec_from_file_location(
+            "python_adapter_reads", SCRIPTS.parents[2] / "tests-python/files/scripts/test-adapters/python.py")
+        python = importlib.util.module_from_spec(adapter)
+        adapter.loader.exec_module(python)
+
+        class Case(unittest.TestCase):
+            def test_a(self): pass
+
+            def test_b(self): pass
+
+            def test_c(self): self.fail("no")
+
+        fake = FakePsutil()
+        with mock.patch.object(machine_load, "psutil", fake), mock.patch.object(python, "machine_load", machine_load):
+            suite = unittest.TestLoader().loadTestsFromTestCase(Case)
+            result = unittest.TextTestRunner(stream=io.StringIO(), resultclass=python.Timed).run(suite)
+        self.assertEqual(fake.reads, 6)
+        self.assertEqual(len(result.report), 3)
+        self.assertTrue(all(set(r["load"]) == {"cpu", "disk"} for r in result.report.values()), result.report)
 
 
 @tags("fast")

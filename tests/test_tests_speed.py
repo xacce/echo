@@ -1,4 +1,10 @@
+import subprocess
+import sys
+import tempfile
+import threading
+import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 from tests.test_machine_load import tests_script
@@ -87,6 +93,61 @@ class SettleTests(unittest.TestCase):
         moved, r = self.settle([rec(0.1)], {**rec(9, "failed"), "multiplier": 1.0})
         self.assertEqual((moved, r["result"]), ([], "failed"))
         self.assertNotIn("speed", r)
+
+
+class LockTests(unittest.TestCase):
+    """The lock that keeps runs in several slots from making the same draft twice."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "echo-tests" / "faster.lock"
+
+    def test_a_held_lock_makes_the_other_wait_then_give_up(self):
+        with tests_script.locked(self.path):
+            start = time.monotonic()
+            with self.assertRaisesRegex(tests_script.TestsError, "held by another run"):
+                with tests_script.locked(self.path, wait=0.3):
+                    pass
+            self.assertGreaterEqual(time.monotonic() - start, 0.3)
+        with tests_script.locked(self.path, wait=0.3):  # given back
+            pass
+
+    def test_holders_take_turns(self):
+        counter = self.path.parent / "counter"
+        self.path.parent.mkdir(parents=True)
+        counter.write_text("0")
+
+        def add():
+            for _ in range(10):
+                with tests_script.locked(self.path, wait=10):
+                    n = int(counter.read_text())
+                    time.sleep(0.005)
+                    counter.write_text(str(n + 1))
+        workers = [threading.Thread(target=add) for _ in range(2)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        self.assertEqual(counter.read_text(), "20")  # no lost update: never two inside
+
+    def test_a_killed_holder_leaves_nothing_to_take_over(self):
+        holder = subprocess.Popen([sys.executable, "-c", (
+            "import importlib.util, sys, time; from pathlib import Path\n"
+            f"spec = importlib.util.spec_from_file_location('t', {str(tests_script.__file__)!r})\n"
+            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+            f"held = m.locked(Path({str(self.path)!r})); held.__enter__()\n"  # kept: a dropped one unlocks
+            "print('held', flush=True); time.sleep(60)\n")], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        with self.assertRaises(tests_script.TestsError):
+            with tests_script.locked(self.path, wait=0.2):
+                pass
+        holder.kill()
+        holder.wait()
+        with tests_script.locked(self.path, wait=5):  # the OS freed it; the file itself stays
+            self.assertTrue(self.path.exists())
 
 
 if __name__ == "__main__":

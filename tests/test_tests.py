@@ -314,6 +314,19 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(listed(ECHO_TESTS_NOT="very-slow"), [])  # every other run skips it (b1: still new)
         self.assertEqual(listed("--not", "slow", "--not", "very-slow"), [])
 
+    def test_unmeasured_tests_a_selection_hides_are_said_and_measured_on_demand(self):
+        self.commit("more.fake", "t1\n")  # a fresh clone: no runs, every test new
+        r = self.run_tests("check", "--not", "very-slow")
+        self.assertIn("2 unmeasured test(s) not selected (very-slow until their first run, e.g. fake:b1): "
+                      "`python _echo/echo.py run tests run --unmeasured` measures them", r.stdout)  # never silent
+        self.assertIn("unmeasured test(s) not selected", self.run_tests("run", "--not", "very-slow").stdout)
+        r = self.run_tests("run", "--unmeasured", "--not", "very-slow")  # a speed selection does not hide them
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran()[-1], "b1 t1")
+        r = self.run_tests("check", "--not", "very-slow")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("unmeasured", r.stdout)
+
     def test_check_lists_the_tests_that_moved_on_the_branch(self):
         self.assertEqual(self.echo("run", "pr", "start", "t1").returncode, 0)
         self.commit("task.fake", "n1\n")

@@ -121,6 +121,10 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(test.allowed(tests_script.LIMITS), 150.0)  # no speed after very-slow
         self.assertEqual(tests_script.Test("fake:t2", "fake", "a.fake", frozenset()).allowed(tests_script.LIMITS),
                          150.0)  # new
+        allowed = {name: tests_script.Test("fake:t3", "fake", "a.fake", frozenset(),
+                                           tests_script.Speed(name, 1, 1)).allowed(tests_script.LIMITS)
+                   for name in ("fast", "medium", "slow")}
+        self.assertEqual(allowed, {"fast": 5.0, "medium": 15.0, "slow": 60.0})  # slow: 4 x 15s, not very-slow's 150s
 
     def test_no_psutil_limits_as_before(self):
         r = self.judge(6.0, None)

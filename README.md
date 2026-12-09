@@ -244,33 +244,35 @@ Knowledge: tag `code` says to work only in the slot's folder.
 
 ### Tests
 
-Every test is classified by tags, which are the test framework's own categories (C#: `[Category("exclusive")]`).
-A test's speed is measured, never tagged: `fast`, `medium`, `slow`, `very-slow`, each a limit on one test's time
+Every test is classified by tags, which are the test framework's own categories (C#: `[Category("exclusive")]`). A
+test's speed is measured, never tagged: `fast`, `medium`, `slow`, `very-slow`, each a limit on one test's time
 (1.5s, 5s, 15s, 150s; `tests.limits` in `_echo/config.json`). The speed is the first whose limit holds the median of
-the test's last 5 load-adjusted times (seconds / the load's multiplier, 1 for older runs and adapters without a load,
-of passed and too-slow runs in `runs.jsonl`); of an even count the lower middle one, so one outlier never moves a
-test. A test without one is new, runs with the very-slow limit and that run gives its speed; until then it selects
-as very-slow, except as one of the task's own tests (`--task`), so `--not very-slow` runs it only there. A speed tag
-in a source is ignored, `list` marks it and `lint` refuses it, so agents cannot move a test to a slower speed. A
-passed test fails as `too-slow` only over the limit of the next slower speed (one speed of headroom, as the tags had;
-very-slow and new tests: 150s; one such run can be noise: run again; if it stays, make it faster); every run counts
-in the median, and when the median with this run puts it in a slower speed it passes instead, moves there, and on a recorded
-run echo makes a draft task "make test ID faster" naming the commit (bundle tasks; one while it is open, under a
-lock); `check` lists the tests that moved on the branch. Speeds come from `runs.jsonl`, so they are local to the
-clone: two machines can disagree, and a fresh clone starts with every test new (very-slow for selection). `--tag fast`, `--not very-slow` and every pipeline step that selects by speed
-use the measured speed. The limit grows with the
-load other work put on the machine while the test ran: too-slow only over limit x min(5, 1 / (1 - u)), u the busier
-of CPU and disk (their busy share from psutil counters read in the test's process when it starts and ends, its own
-CPU time left out; no polling; on Windows and macOS disk time counts IOs in flight, so it reads high). A parallel
-run that keeps every core busy (jobs = cores) gets the cap by design, since the cores' counters cannot see how many
-more wait.
-`tests.load_cap` changes the 5 (1: off). Only adapters that report a load per test get scaled limits (tests-python
-does; tests-dotnet does not yet). The output names a test that passed only under load and the tests run with bare
-limits, and why; `runs.jsonl` keeps each run's load and multiplier. A test too slow on a quiet machine fails there;
-one that always runs under load is not caught yet. The bundle installs `psutil` at install and upgrade (pip, user
-site); when pip fails or psutil is missing at a run, limits are unscaled and a record goes to `problems`. Load tags, at most one level per resource: `cpu-`, `gpu-`, `disk-`
-`low|mid|high`; none means low. `perf`: the test proves performance. `exclusive`: the test runs alone.
-A commit with an unclassified test (two levels of one load) or a speed tag fails (pre-commit).
+the test's last 5 load-adjusted times (seconds / the load's multiplier, 1 for older runs and adapters without a
+load, of passed and too-slow runs in `runs.jsonl`); of an even count the lower middle one, so one outlier never
+moves a test. A test without one is new, runs with the very-slow limit and that run gives its speed; until then it
+selects as very-slow, except as one of the task's own tests (`--task`), so `--not very-slow` runs it only there; a
+selection that leaves unmeasured tests out says how many, and `run tests run --unmeasured` measures them all once. A
+speed tag in a source is ignored, `list` marks it and `lint` refuses it, so agents cannot move a test to a slower
+speed. A passed test fails as `too-slow` only over the limit of the next slower speed, at most 4x its own (slow:
+60s; headroom, as the tags had; very-slow and new tests: 150s; one such run can be noise: run again; if it stays,
+make it faster); every run counts in the median, and when the median with this run puts it in a slower speed it
+passes instead, moves there, and on a recorded run echo makes a draft task "make test ID faster" naming the commit
+(bundle tasks; one while it is open, under an OS lock; when it cannot be made, the output says to add it by hand);
+`check` lists the tests that moved on the branch. Speeds come from `runs.jsonl`, so they are local to the clone: two
+machines can disagree, and a fresh clone starts with every test new (very-slow for selection; `run --unmeasured`).
+`--tag fast`, `--not very-slow` and every pipeline step that selects by speed use the measured speed. The limit
+grows with the load other work put on the machine while the test ran: too-slow only over limit x min(5, 1 / (1 -
+u)), u the busier of CPU and disk (their busy share from psutil counters read in the test's process when it starts
+and ends, its own CPU time left out; no polling; on Windows and macOS disk time counts IOs in flight, so it reads
+high). A parallel run that keeps every core busy (jobs = cores) gets the cap by design, since the cores' counters
+cannot see how many more wait. `tests.load_cap` changes the 5 (1: off). Only adapters that report a load per test
+get scaled limits (tests-python does; tests-dotnet does not yet). The output names a test that passed only under
+load and the tests run with bare limits, and why; `runs.jsonl` keeps each run's load and multiplier. A test too slow
+on a quiet machine fails there; one that always runs under load is not caught yet. The bundle installs `psutil` at
+install and upgrade (pip, user site); when pip fails or psutil is missing at a run, limits are unscaled and a record
+goes to `problems`. Load tags, at most one level per resource: `cpu-`, `gpu-`, `disk-` `low|mid|high`; none means
+low. `perf`: the test proves performance. `exclusive`: the test runs alone. A commit with an unclassified test (two
+levels of one load) or a speed tag fails (pre-commit).
 
 Through `python _echo/echo.py run tests`:
 
@@ -326,16 +328,17 @@ dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding
 ### Matt's workflow
 
 `matt-flow` adds tag `plan`: grilling, domain-modeling, to-spec and `plan-tasks` lead from an idea to a spec and
-then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). Released and run by the
-runner: each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then
-uncommitted changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each
-work task runs the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow (measured)
-(5 minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
-then on; `mattflow.budget`, `budget_pick`); red goes back to the same agent session and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch (5 refused PRs: blocked); a
-`human-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3 rounds (the tests run
-again), then merges the PR; a `tests-slow` task runs the chain's tests and every slow test, its failures go to the
-last task, which brings `chain/<name>` to main with a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in `_echo/config.json`:
-`findings_agent`, `findings_model`).
+then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). Released and run by the runner:
+each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then uncommitted
+changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each work task runs
+the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow (measured) (5
+minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
+then on; `mattflow.budget`, `budget_pick`); red goes back to the same agent session and the task runs again (99
+rounds: blocked), green opens a PR into the chain's branch (5 refused PRs: blocked); a `human-check` task (cache TTL
+5m) reads the work and may send it back with notes up to 3 rounds (the tests run again), then merges the PR; a
+`tests-slow` task runs the chain's tests and every slow test, its failures go to the last task, which brings
+`chain/<name>` to main with a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in
+`_echo/config.json`: `findings_agent`, `findings_model`).
 
 ### Runner
 

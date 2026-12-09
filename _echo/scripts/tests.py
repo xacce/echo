@@ -10,8 +10,11 @@
                             when pip fails, a record in `problems` and limits work unscaled
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (tests in files the current branch
-changed since it left main: the task's tests), --id ID (only these tests, NAME:ID as `list` prints them). ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs
-some speed, e.g. very-slow, sets it for the PR check). A speed selects by the measured speed below.
+changed since it left main: the task's tests), --id ID (only these tests, NAME:ID as `list` prints them).
+ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs some speed, e.g. very-slow, sets it for the PR
+check). A speed selects by the measured speed below. --unmeasured: only the tests without a measured run, each with
+the very-slow limit (a fresh clone measures them once); a selection that leaves unmeasured tests out (they count as
+very-slow) says how many.
 
 Tags are the test framework's categories. Speed is measured, never tagged: fast, medium, slow, very-slow, each a
 limit on one test's time: fast 1.5s, medium 5s, slow 15s, very-slow 150s ("tests": {"limits": {...}} in
@@ -19,23 +22,24 @@ _echo/config.json changes them). A test's speed is the first whose limit holds t
 load-adjusted times (seconds / the load's multiplier, 1 for runs without one, of runs that passed or were too-slow)
 in runs.jsonl; of an even count the lower middle one, so one outlier never moves a test. A test without such a run
 is new: it runs with the very-slow limit and that run gives its speed; until then it selects as very-slow, but as
-one of the task's own tests (--task) it has no speed, so `--not very-slow` runs it only there. The runs, so the
-speeds, are local to the clone: another clone measures its own, a fresh one starts with every test new. A speed tag
-in a source is ignored; `lint` refuses it and `list` marks it. A passed test fails (too-slow; one such run can be
-noise: run it again) only over the limit of the next slower speed: one speed of headroom, as the speed tags had, so
-a run under load near its limit is no red (very-slow and new tests: 150s); every run counts in the median. When the
-median with this run puts it in a slower speed it passes and moves there, and on a recorded run echo makes a draft
-task "make test ID faster" with the commit (bundle tasks; one while it is not finished, under a lock next to
-runs.jsonl). `check` lists the tests that moved in runs of the branch's commits.
-The limit grows with the machine's load by others while the test ran, when its adapter reports that load
-(scripts/machine_load.py: CPU and disk busy share u, from psutil counters read when the test starts and ends,
-its own CPU time left out): too-slow only over limit x min(cap, 1 / (1 - u)), cap 5 ("tests": {"load_cap": N},
-1: off); a run keeping every core busy gets the cap. The output names a
-test that passed only thanks to that, and the tests whose limits were not scaled (psutil missing, or an adapter
-that reports no load, e.g. dotnet). On a quiet machine the multiplier is 1, so a test really over its limit fails
-there; a test that is too slow but always runs under load is not caught (runs.jsonl keeps the data). Load tags, at most one level per
-resource: cpu-, gpu-, disk- low|mid|high; none means low. perf: the test proves performance. exclusive: the test
-runs alone. Other categories are allowed and ignored.
+one of the task's own tests (--task) or with --unmeasured it has no speed, so `--not very-slow` runs it only there.
+The runs, so the speeds, are local to the clone: another clone measures its own, a fresh one starts with every test
+new (`run --unmeasured` measures them). A speed tag in a source is ignored; `lint` refuses it and `list` marks it. A
+passed test fails (too-slow; one such run can be noise: run it again) only over the limit of the next slower speed,
+at most 4 x its own (slow: 60s): headroom, as the speed tags had, so a run under load near its limit is no red
+(very-slow and new tests: 150s); every run counts in the median. When the median with this run puts it in a slower
+speed it passes and moves there, and on a recorded run echo makes a draft task "make test ID faster" with the commit
+(bundle tasks; one while it is not finished, under an OS lock on faster.lock next to runs.jsonl; when it cannot be
+made the output says to add it by hand). `check` lists the tests that moved in runs of the branch's commits. The
+limit grows with the machine's load by others while the test ran, when its adapter reports that load
+(scripts/machine_load.py: CPU and disk busy share u, from psutil counters read when the test starts and ends, its
+own CPU time left out): too-slow only over limit x min(cap, 1 / (1 - u)), cap 5 ("tests": {"load_cap": N}, 1: off);
+a run keeping every core busy gets the cap. The output names a test that passed only thanks to that, and the tests
+whose limits were not scaled (psutil missing, or an adapter that reports no load, e.g. dotnet). On a quiet machine
+the multiplier is 1, so a test really over its limit fails there; a test that is too slow but always runs under load
+is not caught (runs.jsonl keeps the data). Load tags, at most one level per resource: cpu-, gpu-, disk-
+low|mid|high; none means low. perf: the test proves performance. exclusive: the test runs alone. Other categories
+are allowed and ignored.
 
 A test passed on HEAD when its latest run on a commit that differs from HEAD only in ignored files passed (or was
 skipped by the framework). Ignored files: `_echo/tests-ignore.txt`, one glob per line (`*` also matches `/`);
@@ -88,6 +92,7 @@ LIMITS = {"fast": 1.5, "medium": 5.0, "slow": 15.0, "very-slow": 150.0}
 PARALLEL = 4
 PARALLEL_FROM = 30.0  # seconds a run would take before it borrows slots
 TOO_SLOW, TIMEOUT = "too-slow", "timeout"
+HEADROOM = 4  # a run is too-slow over the next speed's limit, at most this times its own
 LOADS = ("cpu", "gpu", "disk")
 LEVELS = ("low", "mid", "high")
 DEFAULT_IGNORE = ("*.md", "_echo/*")
@@ -163,10 +168,12 @@ class Test:
         return limits.get(self.speed.name or "very-slow") or LIMITS["very-slow"]
 
     def allowed(self, limits: dict[str, float]) -> float:
-        """Over this a passed run is too-slow: the limit of the next slower speed (one speed of headroom: a measured
-        speed sits close to its median, so load noise must not make it red); very-slow and new: very-slow's."""
-        name = SPEED[min(SPEED.index(self.speed.name) + 1, len(SPEED) - 1)] if self.speed.name else "very-slow"
-        return limits.get(name) or LIMITS[name]
+        """Over this a passed run is too-slow: the limit of the next slower speed, at most HEADROOM x its own (a
+        measured speed sits close to its median, so load noise must not make it red); very-slow and new: its own."""
+        if not self.speed.name or self.speed.name == SPEED[-1]:
+            return self.limit(limits)
+        name = SPEED[SPEED.index(self.speed.name) + 1]
+        return min(limits.get(name) or LIMITS[name], HEADROOM * self.limit(limits))
 
     def effective_tags(self, own: bool = False) -> frozenset[str]:
         """Its tags, load levels low by default and its speed; a new test counts as very-slow (its limit) unless it
@@ -326,18 +333,32 @@ class Runs:
                 f.write(json.dumps(rec) + "\n")
 
 
-def select(tests: list[Test], tags: list[str], nots: list[str], task: bool, ids: list[str] = ()) -> list[Test]:
+def select(tests: list[Test], tags: list[str], nots: list[str], task: bool, ids: list[str] = (),
+           new_free: bool = False) -> list[Test]:
+    """new_free: an unmeasured test has no speed (as the task's own tests), so no speed selection hides it."""
     files = task_files() if task else None
     unknown = set(ids) - {t.id for t in tests}
     if unknown:
         raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`run tests list` shows the ids)")
     out = []
     for t in tests:
-        eff = t.effective_tags(own=files is not None and t.file in files)
+        eff = t.effective_tags(own=new_free or (files is not None and t.file in files))
         if all(x in eff for x in tags) and not any(x in eff for x in nots) and (files is None or t.file in files) \
                 and (not ids or t.id in ids):
             out.append(t)
     return out
+
+
+def hidden_new(tests: list[Test], chosen: list[Test], tags: list[str], nots: list[str], task: bool,
+               ids: list[str]) -> str:
+    """The line for unmeasured tests the selection left out only for counting as very-slow; empty when none."""
+    picked = {t.id for t in chosen}
+    new = [t for t in select([t for t in tests if t.speed.name is None], tags, nots, task, ids, new_free=True)
+           if t.id not in picked]
+    if not new:
+        return ""
+    return (f"{len(new)} unmeasured test(s) not selected (very-slow until their first run, e.g. {new[0].id}): "
+            "`python _echo/echo.py run tests run --unmeasured` measures them")
 
 
 def unclassified(tests: list[Test]) -> list[str]:
@@ -540,32 +561,35 @@ def settle(tests: list[Test], runs: Runs, limits: dict[str, float], results: dic
 
 
 @contextlib.contextmanager
-def locked(path: Path, wait: float = 60.0, stale: float = 300.0):
-    """A lock file shared by the clone's worktrees and slots (runs in parallel folders); one older than `stale`
-    seconds is left over from a killed run and taken over."""
+def locked(path: Path, wait: float = 60.0):
+    """An OS lock on a file shared by the clone's worktrees and slots (runs in parallel folders): the OS frees it
+    when its holder ends, so a killed run leaves nothing to take over."""
     path.parent.mkdir(parents=True, exist_ok=True)
     end = time.monotonic() + wait
-    while True:
-        try:
-            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            break
-        except FileExistsError:
+    with open(path, "a+b") as f:
+        while True:
             try:
-                if time.time() - path.stat().st_mtime > stale:
-                    path.unlink()
-                    continue
+                lock_file(f, True)
+                break
             except OSError:
-                continue
-            if time.monotonic() > end:
-                raise TestsError(f"{path} is held by another run")
-            time.sleep(0.2)
-    try:
-        yield
-    finally:
+                if time.monotonic() > end:
+                    raise TestsError(f"{path} is held by another run")
+                time.sleep(0.2)
         try:
-            path.unlink()
-        except OSError:
-            pass
+            yield
+        finally:
+            lock_file(f, False)
+
+
+def lock_file(f, on: bool) -> None:
+    """Lock (raises OSError when held) or unlock the file's first byte, without waiting."""
+    if os.name == "nt":
+        import msvcrt
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK if on else msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(f, (fcntl.LOCK_EX | fcntl.LOCK_NB) if on else fcntl.LOCK_UN)
 
 
 def faster_task(t: Test, before: Speed, after: Speed, commit: str, lock: Path) -> str:
@@ -622,6 +646,9 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     for t, before, after in moved:
         made = ("; no draft task: this run is not recorded (uncommitted changes), the draft comes with the recorded run"
                 if changed else "; " + faster_task(t, before, after, runs.head, runs.path.parent / "faster.lock"))
+        if made.startswith("; no task made"):  # the move is recorded: no later run sees it again
+            made += (f"; the move is recorded, so add the task yourself: `python _echo/echo.py run tasks add "
+                     f"\"{FASTER.format(t.id)}\" --label tests`")
         print(f"slower: {t.id} moved from {before.name} to {after.text()}{made}")
     for tid, r in bad.items():
         print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}")
@@ -761,6 +788,7 @@ def main(argv: list[str] | None = None) -> int:
         s.add_argument("--id", dest="ids", action="append", default=[])
         if name == "list":
             s.add_argument("--json", action="store_true")
+        s.add_argument("--unmeasured", action="store_true")
         if name == "run":
             s.add_argument("--force", action="store_true")
             s.add_argument("--budget", type=float)
@@ -778,7 +806,14 @@ def main(argv: list[str] | None = None) -> int:
                   "tests-dotnet) or write your own")
         nots = args.nots + [t for t in os.environ.get("ECHO_TESTS_NOT", "").split(",") if t.strip()]
         runs = Runs(ignore_globs())
-        tests = select(runs.measure(tests, limits_of(settings())), args.tag, nots, args.task, args.ids)
+        tests = runs.measure(tests, limits_of(settings()))
+        if args.unmeasured:  # each once, with the very-slow limit, whatever a speed selection says
+            tests = [t for t in tests if t.speed.name is None]
+        chosen = select(tests, args.tag, nots, args.task, args.ids, new_free=args.unmeasured)
+        hidden = "" if args.unmeasured else hidden_new(tests, chosen, args.tag, nots, args.task, args.ids)
+        if hidden:  # never silent: a fresh clone would otherwise select nothing and pass
+            print(hidden, file=sys.stderr if args.cmd == "list" else sys.stdout)
+        tests = chosen
         if args.cmd == "list":
             return cmd_list(tests, runs, args.json)
         if args.cmd == "run":

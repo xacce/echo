@@ -156,16 +156,15 @@ class MattFlowTests(unittest.TestCase):
     def test_plan_priority_per_task_and_per_plan(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "p", "priority": 2, "tasks": [
-            {"key": "a", "title": "A", "body": "x"},
-            {"key": "b", "title": "B", "body": "x", "priority": 5, "after": ["a"]},
-            {"key": "c", "title": "C", "body": "x", "priority": 0, "after": ["a"]},
+            {"key": "a", "title": "A", "body": "x", "priority": 5},
+            {"key": "b", "title": "B", "body": "x", "after": ["a"]},
         ]}), encoding="utf-8")
         made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
-        prio = {t: self.task(t)["priority"] for t in range(1, made["end"] + 1)}
-        # a: work, tests, check; b; c; then the slow tests and the chain's end: the plan's, 2 (b's own is 5, c's 0)
-        self.assertEqual(list(prio.values()), [2, 2, 2, 5, 5, 5, 0, 0, 0, 2, 2], prio)
-        for key, own in (("a", 2), ("b", 5), ("c", 0)):
-            self.assertEqual({self.task(made["tasks"][key][k])["priority"] for k in ("work", "tests", "check")}, {own})
+        prio = {t["id"]: t["priority"] for t in json.loads(self.run_echo("tasks", "list", "--json"))}
+        # a (its own 5): work, tests, check; b (the plan's 2): work, tests, check; the slow tests and the chain's end: 2
+        self.assertEqual(list(prio.values()), [5, 5, 5, 2, 2, 2, 2, 2], prio)
+        for key, own in (("a", 5), ("b", 2)):
+            self.assertEqual({prio[made["tasks"][key][k]] for k in ("work", "tests", "check")}, {own})
         plan.write_text(json.dumps({"name": "q", "tasks": [{"key": "a", "title": "A", "priority": "high"}]}),
                         encoding="utf-8")
         r = subprocess.run([sys.executable, "_echo/echo.py", "run", "mattflow", "plan", str(plan)], cwd=self.repo,

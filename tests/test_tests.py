@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,33 +49,48 @@ else:
 """
 
 
+def configure(repo: Path) -> None:
+    for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+        git(repo, "config", k, v)
+
+
 class TestsBundleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        """One installed, committed project; each test clones it (installing and committing echo takes seconds)."""
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.template = Path(tmp.name)
+        git(cls.template, "init", "-q", "-b", "main")
+        configure(cls.template)
+        install(SOURCE, cls.template, ["tests"])
+        adapters = cls.template / "_echo/scripts/test-adapters"
+        adapters.mkdir()
+        (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
+        (cls.template / "base.fake").write_text("b1 fast\n", encoding="utf-8")
+        git(cls.template, "add", "-A")
+        git(cls.template, "commit", "-q", "-m", "echo")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.origin = self.tmp / "origin.git"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
         self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q", "-b", "main")
-        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
-            git(self.repo, "config", k, v)
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.template), str(self.origin)], check=True)
+        subprocess.run(["git", "clone", "-q", "-c", "core.autocrlf=false", str(self.origin), str(self.repo)],
+                       check=True)
+        configure(self.repo)
+        for rel in (".git/hooks", ".git/info"):  # not cloned: echo's hook stubs and local excludes
+            shutil.copytree(self.template / rel, self.repo / rel, dirs_exist_ok=True)
+        if (self.template / "_echo/base.json").exists():  # generated, ignored
+            shutil.copy(self.template / "_echo/base.json", self.repo / "_echo/base.json")
         self.runs = self.tmp / "runs.log"
-        install(SOURCE, self.repo, ["tests"])
-        adapters = self.repo / "_echo/scripts/test-adapters"
-        adapters.mkdir()
-        (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
         (self.tmp / "fake_gh.py").write_text(FAKE_GH, encoding="utf-8")
-        self.write("base.fake", "b1 fast\n")
-        git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-q", "-m", "echo")
-        git(self.repo, "remote", "add", "origin", str(self.origin))
-        git(self.repo, "push", "-q", "-u", "origin", "main")
-        git(self.repo, "remote", "set-head", "origin", "main")
 
     def echo(self, *args: str, **env) -> subprocess.CompletedProcess:
-        e = {**os.environ, "ECHO_GH": str(self.tmp / "fake_gh.py"), "FAKE_GH_LOG": str(self.tmp / "gh.log"),
+        outer = {k: v for k, v in os.environ.items() if not k.startswith("ECHO_")}  # e.g. the runner's ECHO_PR_BASE
+        e = {**outer, "ECHO_GH": str(self.tmp / "fake_gh.py"), "FAKE_GH_LOG": str(self.tmp / "gh.log"),
              "FAKE_RUN_LOG": str(self.runs), **env}
         return subprocess.run([sys.executable, str(self.repo / "_echo/echo.py"), *args], cwd=self.repo,
                               capture_output=True, text=True, env=e)

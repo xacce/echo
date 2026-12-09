@@ -140,7 +140,7 @@ class PrivateModeTests(unittest.TestCase):
         self.assertIn("slot 2", r.stdout)
         self.assertNotIn("slot 3", r.stdout)
 
-    @tags("medium")
+    @tags("fast")
     def test_team_hooks_path_gets_no_stubs(self):
         hooks = self.repo / ".githooks"
         hooks.mkdir()

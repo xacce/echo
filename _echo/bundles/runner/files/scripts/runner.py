@@ -41,6 +41,7 @@ sys.path.insert(0, str(HERE))
 
 from runner_lib.db import RunnerDB  # noqa: E402
 from runner_lib.loop import DEFAULTS, Runner, status  # noqa: E402
+from studio_lib.detach import start as start_detached  # noqa: E402
 from tasks_lib.store import Store, TaskError, main_checkout  # noqa: E402
 
 
@@ -62,12 +63,9 @@ def config(main: Path) -> dict:
 
 def detach(main: Path, argv: list[str]) -> int:
     log = main / "_echo" / "tasks" / "runner.out"
-    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    with open(log, "a", encoding="utf-8") as out:
-        p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *argv], cwd=main, stdout=out,
-                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags,
-                             start_new_session=os.name != "nt", env={**os.environ, "ECHO_ROOT": str(main)})
-    print(f"runner started in the background: pid {p.pid}, output in {log}")
+    note = start_detached([sys.executable, str(Path(__file__).resolve()), *argv], cwd=main, log=log,
+                          env={"ECHO_ROOT": str(main)})
+    print(f"runner started in the background, output in {log}" + (f"\n{note}" if note else ""))
     return 0
 
 

@@ -15,9 +15,9 @@ a run journal and a check.
   categories are ignored.
 - Speed is measured, never tagged (owner's decision, task 133: agents moved other tasks' tests to a slower speed
   to get through). A test's speed (fast, medium, slow, very-slow) is the median of its last 5 load-adjusted times
-  in the run journal, by the speed limits; a new test runs once with the very-slow limit. A run is red only over the next slower speed's limit:
-  a median sits close to its limit, and the tags had that headroom (one red run with 51 tests under load). A speed tag in a source is
-  refused by lint and ignored by runs. A median that moves to a slower speed is no red: the test moves and echo
+  in the run journal, by the speed limits; a new test runs once with the very-slow limit. A run is red only over
+  the next slower speed's limit: a median sits close to its limit, and the tags had that headroom (one red run with
+  51 tests under load). A speed tag in a source is refused by lint and ignored by runs. A median that moves to a slower speed is no red: the test moves and echo
   makes a draft task to make it faster.
 - The task is the feature: tests in files the branch changed since it left main belong to the task.
   `echo:pre-pr` runs `check --task`. After merge they are ordinary tests, selected by tags.

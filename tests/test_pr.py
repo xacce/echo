@@ -133,8 +133,8 @@ class PrTests(unittest.TestCase):
         self.assertNotIn(["pr", "create"], [c[:2] for c in calls])
 
     def make_dev(self) -> None:
-        git(self.repo, "push", "-q", "origin", "main:refs/heads/dev")
-        (self.repo / "_echo/config.json").write_text(json.dumps({"branches": {"dev": "dev", "staging": "main"}}),
+        git(self.repo, "push", "-q", "origin", "main:refs/heads/develop")
+        (self.repo / "_echo/config.json").write_text(json.dumps({"branches": {"dev": "develop", "staging": "no-such-staging"}}),
                                                       encoding="utf-8")
 
     @tags("very-slow")
@@ -142,21 +142,21 @@ class PrTests(unittest.TestCase):
         self.make_dev()
         self.commit("on-dev.txt")  # main moves on: a branch from dev must not carry it
         r = self.echo("run", "pr", "start", "t1")
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, "branch task/t1 from origin/dev"), r.stderr)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "branch task/t1 from origin/develop"), r.stderr)
         self.assertFalse((self.repo / "on-dev.txt").exists())
         self.commit("NOTE.md")
         r = self.echo("run", "pr", "open", "--title", "F")
         self.assertEqual(r.returncode, 0, r.stderr)
         create = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual(create[create.index("--base") + 1], "dev")
+        self.assertEqual(create[create.index("--base") + 1], "develop")
 
     @tags("very-slow")
-    def test_dev_and_staging_may_be_pushed_and_are_not_task_branches(self):
+    def test_dev_may_be_pushed_and_are_not_task_branches(self):
         self.make_dev()
-        git(self.repo, "switch", "-q", "-c", "dev", "origin/dev")
-        self.assertIn("not on a task branch (on dev)", self.echo("run", "pr", "open", "--title", "F").stderr)
+        git(self.repo, "switch", "-q", "-c", "develop", "origin/develop")
+        self.assertIn("not on a task branch (on develop)", self.echo("run", "pr", "open", "--title", "F").stderr)
         self.commit("d.txt")
-        r = subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "dev"], capture_output=True, text=True)
+        r = subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "develop"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     @tags("very-slow")

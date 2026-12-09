@@ -104,6 +104,8 @@ print(sys.stdin.read().split("<notes>\\n")[1].split("- ")[1].splitlines()[0])
 
 
 class MattFlowTests(unittest.TestCase):
+    DEV = "main"  # the project's dev branch (`branches.dev`); chains start from it and end in it
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
@@ -120,6 +122,7 @@ class MattFlowTests(unittest.TestCase):
         (self.tmp / "pick.py").write_text(PICK, encoding="utf-8")
         (self.repo / "_echo/config.json").write_text(json.dumps({
             "slots": 3, "pr": {"gh_user": "owner"},
+            **({"branches": {"dev": self.DEV, "staging": "no-such-staging"}} if self.DEV != "main" else {}),
             "runner": {"agent": "script", "model": str(self.tmp / "agent.py"), "poll_seconds": 0.2},
             "mattflow": {"findings_agent": "script", "findings_model": str(self.tmp / "pick.py")}}), encoding="utf-8")
         git(self.repo, "add", "-A")
@@ -127,6 +130,13 @@ class MattFlowTests(unittest.TestCase):
         git(self.repo, "remote", "add", "origin", str(self.origin))
         git(self.repo, "push", "-q", "-u", "origin", "main")
         git(self.repo, "remote", "set-head", "origin", "main")
+        if self.DEV != "main":  # the dev branch is ahead of main: a chain made from main would miss its file
+            git(self.repo, "switch", "-q", "-c", self.DEV)
+            (self.repo / "dev-only.txt").write_text("x\n", encoding="utf-8")
+            git(self.repo, "add", "dev-only.txt")
+            git(self.repo, "commit", "-q", "-m", "dev")
+            git(self.repo, "push", "-q", "origin", self.DEV)
+            git(self.repo, "switch", "-q", "main")
         self.clone = self.tmp / "clone"
         subprocess.run(["git", "clone", "-q", str(self.origin), str(self.clone)], check=True)
         for k, v in (("user.email", "t@t"), ("user.name", "t")):
@@ -151,26 +161,6 @@ class MattFlowTests(unittest.TestCase):
 
     def task(self, tid: int) -> dict:
         return json.loads(self.run_echo("tasks", "show", str(tid), "--json"))
-
-    @tags("very-slow")
-    def test_chain_branch_is_made_from_the_dev_branch(self):
-        git(self.repo, "switch", "-q", "-c", "dev")
-        (self.repo / "dev.txt").write_text("x\n", encoding="utf-8")
-        git(self.repo, "add", "dev.txt")
-        git(self.repo, "commit", "-q", "-m", "dev")
-        subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "dev"], check=True,
-                       env={**os.environ, "ECHO_PR_PUSH": "1"})
-        git(self.repo, "switch", "-q", "main")
-        cfg = json.loads((self.repo / "_echo/config.json").read_text(encoding="utf-8"))
-        (self.repo / "_echo/config.json").write_text(json.dumps({**cfg, "branches": {"dev": "dev"}}), encoding="utf-8")
-        code = "import mattflow; mattflow.ensure_chain('chain/x')"
-        r = subprocess.run([sys.executable, "-c", code], cwd=self.repo / "_echo/scripts", capture_output=True,
-                           text=True, env={**self.env(), "ECHO_ROOT": str(self.repo), "PYTHONPATH": "."}, timeout=120)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        dev = subprocess.run(["git", "-C", str(self.origin), "rev-parse", "dev"], capture_output=True, text=True).stdout
-        chain = subprocess.run(["git", "-C", str(self.origin), "rev-parse", "chain/x"], capture_output=True,
-                               text=True).stdout
-        self.assertEqual(chain, dev)
 
     @tags("very-slow")
     def test_chain_from_plan_to_main(self):
@@ -210,13 +200,14 @@ class MattFlowTests(unittest.TestCase):
 
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
-        self.assertEqual(creates, [("task/1", "chain/login"), ("task/4", "chain/login"), ("chain/login", "main")])
+        self.assertEqual(creates, [("task/1", "chain/login"), ("task/4", "chain/login"), ("chain/login", self.DEV)])
         self.assertEqual(len([a for a in gh if a[:2] == ["pr", "merge"]]), 2)
         tokens = Path(str(self.gh_log) + ".tokens").read_text(encoding="utf-8").splitlines()
         self.assertEqual(set(map(json.loads, tokens)), {"tok-owner"})  # pr view, create, merge: as the project's account
         files = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", "chain/login"],
                                capture_output=True, text=True).stdout.split()
         self.assertTrue({"task1.txt", "test_task1.txt", "task4.txt"} <= set(files))
+        self.assertEqual("dev-only.txt" in files, self.DEV != "main")
         self.assertEqual(self.task(3)["fields"]["rounds"], 2)
         self.assertEqual(self.task(1)["fields"]["merged"], True)
 
@@ -249,6 +240,11 @@ else:
         once.unlink()
     Path(sys.argv[3]).write_text(json.dumps({i: {"result": "failed" if i in fail else "passed"} for i in ids}))
 """
+
+
+class MattFlowDevBranchTests(MattFlowTests):
+    """branches.dev = develop: the chain starts from it and its last PR goes into it; staging is read, unused."""
+    DEV = "develop"
 
 
 class MattFlowTestsTests(MattFlowTests):

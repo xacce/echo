@@ -143,17 +143,17 @@ class SlotTests(unittest.TestCase):
 
     @tags("very-slow")
     def test_reserve_starts_from_the_dev_branch(self):
-        git(self.repo, "push", "-q", "origin", "main:refs/heads/dev")
-        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "dev"}}', encoding="utf-8")
+        git(self.repo, "push", "-q", "origin", "main:refs/heads/develop")
+        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop", "staging": "no-such-staging"}}', encoding="utf-8")
         r = self.pr_cmd("start", "t1")
-        self.assertIn("reserved slot 1 for t1: branch task/t1 from origin/dev", r.stdout, r.stderr)
+        self.assertIn("reserved slot 1 for t1: branch task/t1 from origin/develop", r.stdout, r.stderr)
         self.assertEqual(self.slots_cmd("release", "--force", "--slot", "1").returncode, 0)
         r = self.pr_cmd("start", "t2", "--base", "main")  # an explicit base never reads the dev branch
         self.assertIn("branch task/t2 from origin/main", r.stdout, r.stderr)
 
     @tags("very-slow")
     def test_missing_dev_branch_stops_the_start(self):
-        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "dev"}}', encoding="utf-8")
+        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop", "staging": "no-such-staging"}}', encoding="utf-8")
         r = self.pr_cmd("start", "t1")
         self.assertEqual(r.returncode, 1)
         self.assertIn("dev", r.stderr)

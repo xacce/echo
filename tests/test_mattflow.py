@@ -230,7 +230,8 @@ else:
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
 SECONDS = {"b1": 0.1, "t1": 0.1, "z1": 2.0, "s1": 10.0, "v1": 100.0}  # fast, fast, medium, slow, very-slow
-FAKE_ADAPTER = FAKE_ADAPTER.replace("from pathlib import Path\n", f"from pathlib import Path\nSECONDS = {SECONDS!r}\n", 1)
+FAKE_ADAPTER = FAKE_ADAPTER.replace("from pathlib import Path\n", f"from pathlib import Path\nSECONDS = {SECONDS!r}\n",
+                                    1)
 
 
 def seed_runs(repo: Path, *ids: str) -> None:

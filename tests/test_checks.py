@@ -42,6 +42,9 @@ class ChecksTests(unittest.TestCase):
         self.assertIn("responsibilit", guidance)
         self.assertIn("stop and tell the user", guidance)
         self.assertNotIn("split the file", out)
+
+    @tags("fast")
+    def test_guidance_once_under_the_violations_of_unity_csproj_and_rust(self):
         self.put("Game/Assets/Core/Core.asmdef", text='{"name": "Game.Core"}')
         self.put("Game/Assets/Core/A.cs", 2)
         self.put("Game/Assets/Core/B.cs", 2)

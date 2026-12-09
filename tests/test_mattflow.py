@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git, tags
+from tests.helpers import git, make_git_dir, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -152,27 +152,6 @@ class MattFlowTests(unittest.TestCase):
     def task(self, tid: int) -> dict:
         return json.loads(self.run_echo("tasks", "show", str(tid), "--json"))
 
-    @tags("slow")
-    def test_plan_priority_per_task_and_per_plan(self):
-        plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "p", "priority": 2, "tasks": [
-            {"key": "a", "title": "A", "body": "x", "priority": 5},
-            {"key": "b", "title": "B", "body": "x", "after": ["a"]},
-        ]}), encoding="utf-8")
-        made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
-        prio = {t["id"]: t["priority"] for t in json.loads(self.run_echo("tasks", "list", "--json"))}
-        # a (its own 5): work, tests, check; b (the plan's 2): work, tests, check; the slow tests and the chain's end: 2
-        self.assertEqual(list(prio.values()), [5, 5, 5, 2, 2, 2, 2, 2], prio)
-        for key, own in (("a", 5), ("b", 2)):
-            self.assertEqual({prio[made["tasks"][key][k]] for k in ("work", "tests", "check")}, {own})
-        plan.write_text(json.dumps({"name": "q", "tasks": [{"key": "a", "title": "A", "priority": "high"}]}),
-                        encoding="utf-8")
-        r = subprocess.run([sys.executable, "_echo/echo.py", "run", "mattflow", "plan", str(plan)], cwd=self.repo,
-                           capture_output=True, text=True, encoding="utf-8", env=self.env(), timeout=300)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("priority must be an integer", r.stderr)
-        self.assertEqual(len(json.loads(self.run_echo("tasks", "list", "--json"))), made["end"])  # nothing was made
-
     @tags("very-slow")
     def test_chain_from_plan_to_main(self):
         plan = self.tmp / "plan.json"
@@ -278,7 +257,6 @@ class MattFlowTestsTests(MattFlowTests):
                 "FAKE_FAIL_ONCE": str(self.tmp / "once"), **getattr(self, "extra_env", {})}
 
     test_chain_from_plan_to_main = None  # covered without the tests bundle
-    test_plan_priority_per_task_and_per_plan = None  # the tests bundle changes nothing about it
 
     @tags("very-slow")
     def test_tests_run_as_tasks(self):
@@ -333,6 +311,44 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertNotIn("pick tests", [s["name"] for s in self.task(1)["sections"]])
         # the task's tests; the project's (killed in z1); the picked one; the chain's slow ones
         self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "b1 z1", "b1", "s1"])
+
+
+class MattFlowPlanTests(unittest.TestCase):
+    """`mattflow plan` alone: the tasks it makes, nothing runs (no origin, no runner)."""
+
+    def setUp(self):
+        self.repo = make_git_dir(self)
+        install(SOURCE, self.repo, ["matt-flow"])
+
+    def env(self) -> dict:
+        return {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE")}
+
+    def run_echo(self, *args, check=True) -> subprocess.CompletedProcess:
+        r = subprocess.run([sys.executable, "_echo/echo.py", "run", *args], cwd=self.repo, capture_output=True,
+                           text=True, encoding="utf-8", env=self.env(), timeout=300)
+        if check:
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    @tags("slow")
+    def test_plan_priority_per_task_and_per_plan(self):
+        plan = self.repo / "plan.json"
+        plan.write_text(json.dumps({"name": "p", "priority": 2, "tasks": [
+            {"key": "a", "title": "A", "body": "x", "priority": 5},
+            {"key": "b", "title": "B", "body": "x", "after": ["a"]},
+        ]}), encoding="utf-8")
+        made = json.loads(self.run_echo("mattflow", "plan", str(plan)).stdout)
+        prio = {t["id"]: t["priority"] for t in json.loads(self.run_echo("tasks", "list", "--json").stdout)}
+        # a (its own 5): work, tests, check; b (the plan's 2): work, tests, check; the slow tests and the chain's end: 2
+        self.assertEqual(list(prio.values()), [5, 5, 5, 2, 2, 2, 2, 2], prio)
+        for key, own in (("a", 5), ("b", 2)):
+            self.assertEqual({prio[made["tasks"][key][k]] for k in ("work", "tests", "check")}, {own})
+        plan.write_text(json.dumps({"name": "q", "tasks": [{"key": "a", "title": "A", "priority": "high"}]}),
+                        encoding="utf-8")
+        r = self.run_echo("mattflow", "plan", str(plan), check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("priority must be an integer", r.stderr)
+        self.assertEqual(len(json.loads(self.run_echo("tasks", "list", "--json").stdout)), made["end"])  # nothing was made
 
 
 if __name__ == "__main__":

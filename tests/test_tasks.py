@@ -113,6 +113,34 @@ class TaskTests(unittest.TestCase):
         self.out("field", "4", "k", "v", scope=2)
         self.assertEqual([t["id"] for t in self.js("list", scope=2)], [1, 2, 4])
 
+    def test_static_chain_takes_no_new_tasks(self):
+        self.out("add", "API")
+        self.out("add", "Login", "--dep", "1")
+        self.out("add", "Docs")
+        self.assertEqual(self.js("release", "2"), [1, 2])
+        self.assertEqual(self.out("chain", "2"), "chain #2: static")
+        for args, scope in ((("add", "More", "--dep", "1"), None), (("dep", "3", "1"), None),
+                            (("dep", "2", "3"), None), (("add", "Sub"), 1)):
+            r = self.run_tasks(*args, scope=scope, check=False)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("released as static", r.stderr)
+        self.assertIn('run tasks finding 1 "..."', self.run_tasks("add", "Sub", scope=1, check=False).stderr)
+        self.assertEqual(self.out("add", "Unrelated"), "4")
+        self.out("finding", "1", "the token is stored in plain text", scope=1)
+        self.assertIn("user's call", self.run_tasks("chain", "2", "dynamic", scope=2, check=False).stderr)
+
+        self.out("chain", "2", "dynamic")
+        self.assertEqual(self.js("show", self.out("add", "More", "--dep", "1"))["status"], "open")
+        self.assertEqual(self.js("show", self.out("add", "Sub", scope=1))["status"], "open")
+        self.out("dep", "3", "1")
+
+    def test_a_finished_chain_is_not_held(self):
+        self.out("add", "API")
+        self.out("release", "1")
+        self.out("move", "1", "work")
+        self.out("move", "1", "done")
+        self.assertEqual(self.js("show", self.out("add", "Next", "--dep", "1"))["status"], "draft")
+
     def test_triggers(self):
         self.bind("task-created", "task-changed", "finding-added", "task-pre-move", "task-moved")
         self.out("add", "A")

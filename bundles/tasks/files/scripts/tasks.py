@@ -1,7 +1,8 @@
 """Tasks: echo's task system. Run through `python _echo/echo.py run tasks ...`; add --json to any read for JSON.
 
   add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT]   make a draft, print its id
-  release ID                        the task and every draft it depends on: draft -> open (the runner's pool)
+  release ID [--dynamic]            the task and every draft it depends on: draft -> open (the runner's pool)
+  chain ID [static|dynamic]         the mode of the chain released with ID; sets it (not from a task run)
   show ID [--all]                   the task: fields, sections, findings, time per status
   list [--status S] [--label L] [--type T] [--area A] [--dep-of ID] [--text X] [--ready]
   edit ID [--title T] [--type T]
@@ -21,6 +22,9 @@ also {"types": {"TYPE": "scripts/x.py"}}: a task type's script, for the runner.
 A section with --opens-at shows only once the task has reached that status.
 ECHO_TASK_SCOPE=ID: the caller works on task ID; it sees that task, the tasks it made and their dependencies,
 and changes only those.
+Chains: a released task heads a chain, it and everything it depends on. Until its root is done or dropped, a static
+chain (the default) takes no new task or link: `add` with a dependency on it or from a task run on it, and `dep`
+touching it, are refused. A dynamic chain takes them; a task added to it starts open.
 Triggers (bind with `python _echo/echo.py trigger add`); scripts get ECHO_TASK_ID:
   echo:task-created    after `add`
   echo:task-changed    after edit, label, area, dep, field, section; ECHO_TASK_CHANGE names the command
@@ -123,7 +127,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--text", default=""); s.add_argument("--ready", action="store_true", help="open, deps done")
     s = cmd("edit", "id"); s.add_argument("--title"); s.add_argument("--type")
     s = cmd("move", "id"); s.add_argument("status"); s.add_argument("--reason", default="")
-    cmd("release", "id")
+    s = cmd("release", "id"); s.add_argument("--dynamic", action="store_true", help="the chain may grow")
+    s = cmd("chain", "id"); s.add_argument("mode", nargs="?")
     s = cmd("dep", "id", "on"); s.add_argument("--remove", action="store_true")
     for name in ("label", "area"):
         s = cmd(name, "id"); s.add_argument("value"); s.add_argument("--remove", action="store_true")
@@ -148,10 +153,13 @@ def run(args, root: Path, store: Store) -> int:
             if not sep:
                 raise TaskError(f"--field {kv!r}: expected KEY=VALUE")
             fields[k] = parse_value(v)
+        joined = store.joins({*args.dep, *([store.scope] if store.scope is not None else [])})
         tid = store.add(args.title, args.type, args.label, args.area, args.dep, fields)
         if args.body is not None:
             store.section(tid, "description", read_text(args.body))
         warn(fire(root, "echo:task-created", tid))
+        if joined is not None:
+            move(store, root, tid, POOL, f"joined the dynamic chain {joined}")
         emit(args, {"id": tid}, str(tid))
     elif c == "show":
         t = store.get(args.id, args.all)
@@ -169,7 +177,11 @@ def run(args, root: Path, store: Store) -> int:
         ids = store.release_order(args.id)
         for tid in ids:
             move(store, root, tid, POOL, f"released with #{args.id}")
+        store.released(args.id, "dynamic" if args.dynamic else "static")
         emit(args, ids, f"released: {' '.join('#' + str(t) for t in ids)}" if ids else "nothing to release")
+    elif c == "chain":
+        mode = store.chain(args.id, args.mode)
+        emit(args, {"root": args.id, "mode": mode}, f"chain #{args.id}: {mode}")
     elif c == "finding":
         fid = store.finding(args.id, args.text)
         warn(fire(root, "echo:finding-added", args.id, ECHO_FINDING_ID=fid))

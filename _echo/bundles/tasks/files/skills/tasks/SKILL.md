@@ -20,6 +20,9 @@ finish in one session and check by itself. Say in the body what is done when it 
 - **Chains**: no epics; a bigger piece of work is tasks with dependencies, and its last task depends on the
   rest. `run tasks release ID` moves ID and every draft it depends on to `open`: the runner may take them.
   Release only when the user says the plan is ready.
+- **Static chains**: a released chain is static by default: until its last task is done, no new task or dependency
+  touches it, and an agent working on one of its tasks makes no tasks at all. `release ID --dynamic` lets it
+  grow (a task added to it starts `open`); `run tasks chain ID dynamic` switches it later, on the user's word.
 - **Type**: a plain word (`task` by default). Workflow bundles give some types their own steps; use the type
   they tell you to.
 - **Fields**: `--field agent=codex --field fallback='["claude"]' --field model=opus` or `run tasks field ID KEY VALUE`.
@@ -42,4 +45,5 @@ finish in one session and check by itself. Say in the body what is done when it 
   the side.
 - Write the result into the task: `run tasks section ID result "what was done, where, what is left"`.
 - When you were started on one task (ECHO_TASK_SCOPE is set) you see it, the tasks it depends on and the tasks
-  you made, and you change only your task and the ones you made.
+  you made, and you change only your task and the ones you made. In a static chain you make no tasks: what you
+  found is a finding.

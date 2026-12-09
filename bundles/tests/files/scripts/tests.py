@@ -34,7 +34,7 @@ group is its own. After a run the costliest groups that reported their wall time
 time against the sum of their tests' times; a group that also reports its setup (what its fixtures take once for all
 its tests) is judged by that, else by the difference. Only a group whose tests all passed has a cost. `groups` shows
 the last numbers, one per group, kept in <git-common-dir>/echo-tests/groups.json next to the runs; a rerun of fewer
-tests than before updates only the setup.
+tests than the group has updates only the setup.
 
 Adapters run the tests of one language or runner: `_echo/scripts/test-adapters/NAME.py`, from the repo root:
   NAME.py list              stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": G}, ...]
@@ -102,6 +102,7 @@ class Test:
     file: str
     tags: frozenset[str]
     group: str = ""
+    group_size: int = 1  # the tests the adapter lists in this test's group, selected or not
 
     @property
     def local_id(self) -> str:
@@ -166,6 +167,11 @@ def discover() -> list[Test]:
                            str(t.get("group") or "")) for t in items]
         except (ValueError, KeyError, TypeError) as e:
             raise TestsError(f"adapter {a.stem}: bad list output: {e}")
+    sizes: dict[str, int] = {}
+    for t in tests:
+        sizes[t.group_id] = sizes.get(t.group_id, 0) + 1
+    for t in tests:
+        t.group_size = sizes[t.group_id]
     return tests
 
 
@@ -209,11 +215,7 @@ class Runs:
                 if line.strip():
                     rec = json.loads(line)
                     self.by_test.setdefault(rec["test"], []).append(rec)
-        if self.groups_path.exists():
-            try:
-                self.by_group = json.loads(self.groups_path.read_text(encoding="utf-8"))
-            except ValueError:
-                self.by_group = {}
+        self.by_group = self.read_groups()
 
     def same_code(self, commit: str) -> bool:
         if commit not in self._same:
@@ -241,17 +243,36 @@ class Runs:
                 f.write(json.dumps({"test": tid, "commit": self.head, "result": r["result"],
                                     "seconds": r.get("seconds"), "at": at}) + "\n")
 
-    def keep_groups(self, costs: list[dict]) -> None:
-        """One record per group. A rerun of fewer tests than the record holds updates only its setup."""
+    def read_groups(self) -> dict[str, dict]:
+        try:
+            got = json.loads(self.groups_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return got if isinstance(got, dict) else {}
+
+    def keep_groups(self, costs: list[dict], sizes: dict[str, int] = {}) -> None:
+        """One record per group, merged into what the file holds now (other runs write it too, in other slots) and
+        replaced whole. A run of fewer tests than the group has (sizes) updates only the setup of a record."""
         if not costs:
             return
+        kept = self.read_groups()
         for c in costs:
-            old = self.by_group.get(c["group"])
-            if old and c["count"] < old["count"]:
+            old = kept.get(c["group"])
+            if old and c["count"] < sizes.get(c["group"], c["count"]):
                 c = {**old, "setup": old.get("setup") if c.get("setup") is None else c["setup"]}
-            self.by_group[c["group"]] = c
+            kept[c["group"]] = c
+        self.by_group = kept
         self.groups_path.parent.mkdir(parents=True, exist_ok=True)
-        self.groups_path.write_text(json.dumps(self.by_group, indent=1), encoding="utf-8")
+        tmp = self.groups_path.with_name(f"groups.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(kept, indent=1), encoding="utf-8")
+        for attempt in range(10):  # a reader holding the file open can refuse the replace for a moment (Windows)
+            try:
+                os.replace(tmp, self.groups_path)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.05)
 
 
 def select(tests: list[Test], tags: list[str], nots: list[str], task: bool, ids: list[str] = ()) -> list[Test]:
@@ -545,7 +566,7 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
               "commit and run again to prove these tests")
     else:
         runs.append({tid: r for tid, r in results.items() if r["result"] != TIMEOUT})
-        runs.keep_groups(costs)
+        runs.keep_groups(costs, {t.group_id: t.group_size for t in todo})
     return 3 if run.over.is_set() else 1 if bad else 0
 
 

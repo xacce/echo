@@ -12,6 +12,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from echo_lib.install import install
 from tests.helpers import git, tags
@@ -28,6 +29,7 @@ spec.loader.exec_module(script)
 # log gets the ids of each call and the folder it ran in.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
+from unittest import mock
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
                        capture_output=True, text=True).stdout.split()
 if sys.argv[1] == "list":
@@ -141,19 +143,64 @@ class GroupTests(unittest.TestCase):
         results.pop("fake:d")  # missing from the report
         self.assertEqual(script.group_costs(results, tests, walls), [])
 
-    def test_a_rerun_of_fewer_tests_updates_only_the_setup(self):
+    def runs_in(self, d: str) -> "script.Runs":
+        runs = object.__new__(script.Runs)
+        runs.groups_path, runs.by_group = Path(d) / "echo-tests" / "groups.json", {}
+        return runs
+
+    def test_a_rerun_of_fewer_tests_than_the_group_has_updates_only_the_setup(self):
+        size = {"fake:G": 10}  # the adapter lists ten tests in the group
         with tempfile.TemporaryDirectory() as d:
-            runs = object.__new__(script.Runs)
-            runs.groups_path, runs.by_group = Path(d) / "echo-tests" / "groups.json", {}
+            runs = self.runs_in(d)
             full = {"group": "fake:G", "wall": 20.0, "tests": 10.0, "count": 10, "setup": 8.0}
-            runs.keep_groups([full])
-            runs.keep_groups([{"group": "fake:G", "wall": 3.0, "tests": 0.5, "count": 1, "setup": 2.5}])
+            runs.keep_groups([full], size)
+            runs.keep_groups([{"group": "fake:G", "wall": 3.0, "tests": 0.5, "count": 1, "setup": 2.5}], size)
             self.assertEqual(runs.by_group["fake:G"], {**full, "setup": 2.5})
-            runs.keep_groups([{"group": "fake:G", "wall": 3.0, "tests": 0.5, "count": 1, "setup": None}])
+            runs.keep_groups([{"group": "fake:G", "wall": 3.0, "tests": 0.5, "count": 1, "setup": None}], size)
             self.assertEqual(runs.by_group["fake:G"]["setup"], 2.5)  # a rerun that does not tell it keeps the old
-            runs.keep_groups([{"group": "fake:G", "wall": 21.0, "tests": 11.0, "count": 10, "setup": 9.0}])
+            runs.keep_groups([{"group": "fake:G", "wall": 21.0, "tests": 11.0, "count": 10, "setup": 9.0}], size)
             self.assertEqual(json.loads(runs.groups_path.read_text(encoding="utf-8")),
                              {"fake:G": {"group": "fake:G", "wall": 21.0, "tests": 11.0, "count": 10, "setup": 9.0}})
+
+    def test_a_group_that_lost_tests_gets_its_new_numbers(self):
+        """The record held ten tests; someone deleted four; a run of the whole class is not partial."""
+        with tempfile.TemporaryDirectory() as d:
+            runs = self.runs_in(d)
+            before = {"group": "fake:G", "wall": 20.0, "tests": 10.0, "count": 10, "setup": 8.0}
+            runs.keep_groups([before], {"fake:G": 10})
+            now = {"group": "fake:G", "wall": 12.0, "tests": 6.0, "count": 6, "setup": 5.0}
+            runs.keep_groups([now], {"fake:G": 6})
+            self.assertEqual(runs.by_group["fake:G"], now)
+
+    def test_the_size_of_a_group_is_what_the_adapter_lists(self):
+        listed = [{"id": "a", "file": "f", "group": "G"}, {"id": "b", "file": "f", "group": "G"},
+                  {"id": "c", "file": "f"}]
+        done = types.SimpleNamespace(returncode=0, stdout=json.dumps(listed), stderr="")
+        with mock.patch.object(script, "adapters", return_value=[Path("fake.py")]):
+            with mock.patch.object(script.subprocess, "run", return_value=done):
+                tests = script.discover()
+        self.assertEqual([(t.id, t.group_size) for t in tests], [("fake:a", 2), ("fake:b", 2), ("fake:c", 1)])
+
+    def test_runs_that_overlap_keep_the_costs_of_both(self):
+        """Two runs load the file before either writes (two slots); neither loses the other's groups."""
+        with tempfile.TemporaryDirectory() as d:
+            first, second = self.runs_in(d), self.runs_in(d)
+            first.by_group = second.by_group = {}  # both loaded an empty file
+            first.keep_groups([{"group": "fake:A", "wall": 4.0, "tests": 1.0, "count": 1, "setup": 3.0}])
+            second.keep_groups([{"group": "fake:B", "wall": 6.0, "tests": 1.0, "count": 1, "setup": 5.0}])
+            got = json.loads(first.groups_path.read_text(encoding="utf-8"))
+            self.assertEqual(sorted(got), ["fake:A", "fake:B"])
+            self.assertEqual(sorted(second.by_group), ["fake:A", "fake:B"])
+            self.assertEqual([p.name for p in first.groups_path.parent.iterdir()], ["groups.json"])  # no temp left
+
+    def test_a_torn_or_unreadable_file_is_read_as_empty_and_replaced_whole(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs = self.runs_in(d)
+            runs.groups_path.parent.mkdir(parents=True)
+            runs.groups_path.write_text('{"fake:A": {"wa', encoding="utf-8")
+            self.assertEqual(runs.read_groups(), {})
+            runs.keep_groups([{"group": "fake:B", "wall": 6.0, "tests": 1.0, "count": 1, "setup": 5.0}])
+            self.assertEqual(list(json.loads(runs.groups_path.read_text(encoding="utf-8"))), ["fake:B"])
 
     def test_the_costliest_groups_are_shown_by_the_time_they_take_to_prepare(self):
         costs = [{"group": f"fake:g{i}", "wall": 5.0, "tests": 1.0, "count": 1, "setup": float(i)} for i in range(14)]

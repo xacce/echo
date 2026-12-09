@@ -255,7 +255,7 @@
   ],
   "items": {
    "file:knowledge/tests.md": "ddafbae8df97217d",
-   "file:scripts/tests.py": "108b5e1bc04c79ce",
+   "file:scripts/tests.py": "2b78619508def30c",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"

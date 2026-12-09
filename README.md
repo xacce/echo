@@ -289,13 +289,13 @@ Ignored files: `_echo/tests-ignore.txt`, one glob per line; default `*.md` and `
 uncommitted changes are not recorded. Runs are kept in `<git-common-dir>/echo-tests/runs.jsonl`: local to the
 clone, shared by its worktrees and slots.
 
-Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and
-optional group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in
-`run tests --help`). A project can write its own. `tests-dotnet` reads the C# sources and runs `dotnet build` +
-`dotnet test`; the target `.sln`/`.csproj` goes in `_echo/tests-dotnet.txt` (default: the one in the repo root). `tests-python` reads the Python sources (tags: a
-decorator named `tags`, `@tags("fast")`) and runs each test class in its own process, several at once; where to
-look and how goes in `_echo/tests-python.json` (`dirs`, `jobs`, `isolate`: `test` for a process per test; then no
-test has a group).
+Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and optional
+group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in `run tests --help`). A
+project can write its own. `tests-dotnet` reads the C# sources and runs `dotnet build` + `dotnet test`; the target
+`.sln`/`.csproj` goes in `_echo/tests-dotnet.txt` (default: the one in the repo root). `tests-python` reads the Python
+sources (tags: a decorator named `tags`, `@tags("fast")`) and runs each test class in its own process, several at once;
+where to look and how goes in `_echo/tests-python.json` (`dirs`, `jobs`, `isolate`: `test` for a process per test; then
+no test has a group).
 
 ### Tasks
 

@@ -138,6 +138,143 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("show", self.out("add", "Sub", scope=1))["status"], "open")
         self.out("dep", "3", "1")
 
+    @tags("slow")
+    def test_suspend_and_resume_a_chain(self):
+        self.out("add", "API")
+        self.out("add", "Login", "--dep", "1")
+        self.out("add", "Docs")
+        self.out("release", "2")
+        self.assertEqual(self.out("chain", "1", "suspend"), "chain #2: suspended")  # any task of the chain names it
+        self.assertEqual(self.out("chain", "2", "suspend"), "chain #2: already suspended")
+        self.assertEqual(self.out("chain", "2"), "chain #2: static, suspended")
+        self.assertEqual([t["suspended"] for t in self.js("list")], [[2], [2], []])
+        self.assertEqual([t["status"] for t in self.js("list")], ["open", "open", "draft"])  # statuses stay
+        self.assertIn("[suspended #2]", self.out("list"))
+        self.assertIn("suspended: chain #2", self.out("show", "1"))
+        self.assertNotIn("suspended", self.out("show", "3"))
+        self.assertEqual(self.js("show", "2")["waits_for_suspended"], [2])  # it waits for open task 1, of chain 2
+        self.assertNotIn("waits for", self.out("show", "2"))  # but it is held itself: that says it
+        self.assertIn("not from a task run", self.run_tasks("chain", "2", "resume", scope=2, check=False).stderr)
+        self.assertIn("in no chain going: it was not released", self.run_tasks("chain", "3", "suspend", check=False).stderr)
+        self.assertEqual(self.js("chain", "2", "resume"), {"root": 2, "suspended": False, "changed": True})
+        self.assertEqual(self.out("chain", "2", "resume"), "chain #2: already running")
+        self.assertEqual([t["suspended"] for t in self.js("list")], [[], [], []])
+        self.assertEqual([e["event"] for e in self.js("log", "2")][-2:], ["chain_suspended", "chain_resumed"])
+
+    @tags("slow")
+    def test_suspend_names_one_chain(self):
+        self.out("add", "API")
+        self.out("add", "Login", "--dep", "1")
+        self.out("add", "Admin", "--dep", "1")
+        self.out("release", "2", "--dynamic")
+        self.out("release", "3", "--dynamic")
+        r = self.run_tasks("chain", "1", "suspend", check=False)  # task 1 is in both
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("several chains (#2, #3)", r.stderr)
+        self.out("chain", "3", "suspend")
+        self.assertEqual({t["id"]: t["suspended"] for t in self.js("list")}, {1: [3], 2: [], 3: [3]})
+        self.out("move", "3", "work")
+        self.out("move", "3", "done")  # a chain that is done is not suspended any more
+        self.assertEqual([t["suspended"] for t in self.js("list")], [[], [], []])
+
+    @tags("slow")
+    def test_a_finished_chain_cannot_be_suspended(self):
+        self.out("add", "API")
+        self.out("add", "Login", "--dep", "1")
+        self.out("release", "2")
+        self.out("chain", "2", "suspend")
+        for tid, status in (("1", "work"), ("1", "done"), ("2", "work"), ("2", "done")):
+            self.out("move", tid, status)
+        self.assertEqual(self.js("list")[0]["suspended"], [])
+        for tid in ("1", "2"):  # the root and a task of it
+            for word in ("suspend", "resume"):
+                r = self.run_tasks("chain", tid, word, check=False)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(f"chain #2 is finished (its root is done): nothing to {word}", r.stderr)
+
+    @tags("slow")
+    def test_a_task_that_joins_a_suspended_dynamic_chain_is_held(self):
+        self.out("add", "API")
+        self.out("add", "Login", "--dep", "1")
+        self.out("release", "2", "--dynamic")
+        self.out("chain", "2", "suspend")
+        follow = self.out("add", "Follow-up", "--dep", "2")  # added with a dependency on a member
+        by_run = self.out("add", "From a run", scope=1)  # made by a run of a member
+        later = self.out("add", "After the follow-up", "--dep", follow)  # and what hangs on those
+        self.assertEqual({t["id"]: t["suspended"] for t in self.js("list")},
+                         {1: [2], 2: [2], int(follow): [2], int(by_run): [2], int(later): [2]})
+        self.assertEqual({t["status"] for t in self.js("list") if t["id"] > 2}, {"open"})  # statuses stay
+        self.assertEqual(self.js("chains")[0]["tasks"], [1, 2, int(follow), int(by_run), int(later)])
+        self.out("chain", "2", "resume")
+        self.assertEqual([t["suspended"] for t in self.js("list")], [[]] * 5)
+        other = self.out("add", "Other")  # unrelated: not of the chain
+        self.out("chain", "2", "suspend")
+        self.assertEqual(self.js("show", other)["suspended"], [])
+        self.out("dep", other, follow)  # linked to a member: joins
+        self.assertEqual(self.js("show", other)["suspended"], [2])
+
+    @tags("slow")
+    def test_release_suspended_and_chains_list(self):
+        self.out("add", "API")
+        self.out("add", "Login", "--dep", "1")
+        self.out("add", "Docs")
+        self.out("release", "3")
+        self.assertIn("suspended", self.out("release", "2", "--suspended"))
+        self.assertEqual([t["status"] for t in self.js("list")], ["open", "open", "open"])
+        self.assertEqual([t["suspended"] for t in self.js("list")], [[2], [2], []])
+        self.assertEqual([(c["root"], c["suspended"]) for c in self.js("chains")], [(2, True), (3, False)])
+        self.assertEqual([c["root"] for c in self.js("chains", "--suspended")], [2])
+        self.assertEqual(self.out("chains", "--suspended"), "#2 static, suspended: #1 #2")
+        self.assertIn("user, not from", self.run_tasks("chains", scope=1, check=False).stderr)
+        self.out("chain", "2", "resume")
+        self.assertEqual(self.out("chains", "--suspended"), "no chains")
+        for status in ("work", "done"):
+            self.out("move", "3", status)
+        r = self.run_tasks("release", "3", "--suspended", check=False)  # a finished chain is not suspended
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("its chain is finished", r.stderr)
+        self.out("move", "3", "repeat")  # reopened: no suspension comes back
+        self.assertEqual(self.out("chains", "--suspended"), "no chains")
+
+    @tags("slow")
+    def test_a_task_leaves_a_dynamic_chain_when_its_link_is_removed(self):
+        self.out("add", "API")
+        self.out("add", "Login", "--dep", "1")
+        self.out("release", "2", "--dynamic")
+        self.out("chain", "2", "suspend")
+        held = lambda *ids: [t["id"] for t in self.js("list") if t["suspended"] and t["id"] in ids]  # noqa: E731
+        other = int(self.out("add", "Other"))
+        self.out("dep", str(other), "2")
+        self.assertEqual(held(other), [other])  # linked by mistake: held
+        self.out("dep", str(other), "2", "--remove")
+        self.assertEqual(held(other), [])  # unlinked: free again, the chain stays suspended
+        mistake = int(self.out("add", "Mistake", "--dep", "2"))
+        child = int(self.out("add", "Child", "--dep", str(mistake)))
+        self.assertEqual(held(mistake, child), [mistake, child])
+        self.out("dep", str(mistake), "2", "--remove")
+        self.assertEqual(held(mistake, child), [])  # what joined through it leaves with it
+        by_run = int(self.out("add", "From a run", scope=1))
+        self.out("dep", str(by_run), "2")
+        self.out("dep", str(by_run), "2", "--remove")
+        self.assertEqual(held(by_run), [by_run])  # made in a member's run: stays of the chain
+        self.assertEqual(held(1, 2), [1, 2])
+
+    @tags("slow")
+    def test_a_task_waiting_for_a_suspended_chain_says_so_and_a_reopened_root_is_not_suspended(self):
+        self.out("add", "Shared")
+        self.out("add", "Mine", "--dep", "1")
+        self.out("add", "Theirs", "--dep", "1")
+        self.out("release", "2", "--dynamic")
+        self.out("release", "3", "--dynamic")
+        self.out("chain", "2", "suspend")
+        self.assertEqual(self.js("show", "3")["waits_for_suspended"], [2])  # its dependency 1 is held by chain 2
+        self.assertIn("waits for suspended chain #2", self.out("show", "3"))
+        self.assertEqual(self.js("show", "1")["waits_for_suspended"], [])
+        for status in ("work", "done"):
+            self.out("move", "2", status)
+        self.out("move", "2", "repeat")  # the root is reopened
+        self.assertEqual(self.out("chains", "--suspended"), "no chains")
+
     @tags("medium")
     def test_a_finished_chain_is_not_held(self):
         self.out("add", "API")

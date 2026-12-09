@@ -1,7 +1,9 @@
 """Slots: N prepared git worktrees that tasks reserve. Run through `python _echo/echo.py run slots ...`.
 
   init                         create the missing slots (prepared worktrees), detached at the main branch
-  status                       list slots, who holds them and the slot scripts
+  status                       list slots, who holds them and the slot scripts; a slot reserved for TASK `<id>` or
+                               `t<id>` of a suspended chain (bundle tasks, `run tasks chain ID suspend`) shows "held
+                               by suspended chain": its branch and worktree live there until the chain resumes
   prepare [--slot N]           run the `echo:slot-created` scripts again on free slots (after adding a script)
   reserve TASK [--branch B] [--base BASE]
                                take a free slot, start branch B (default task/TASK) from the current main (or
@@ -42,6 +44,7 @@ sys.path.insert(0, str(HERE.parent))
 DEFAULT_COUNT = 3
 COUNT_RE = re.compile(r"^\s*echo-slots:\s*(\d+)\s*$", re.M)
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+TASK_ID_RE = re.compile(r"^t?(\d+)$")  # a slot reserved for TASK "t138" or "138" is held for task 138 of the task system
 SLOT_EVENTS = ("echo:slot-created", "echo:slot-reserved", "echo:slot-released")
 
 
@@ -222,11 +225,39 @@ def prepare(repo: Repo, only: int | None) -> None:
         raise SlotError("\n".join(failed))
 
 
+def suspended_chains(repo: Repo) -> dict[int, list[int]]:
+    """Task id -> roots of the suspended chains it is in. Asks the tasks bundle (`tasks.py chains --suspended`) when it
+    is installed here; says so when it cannot answer."""
+    script = HERE / "tasks.py"
+    if not script.exists():
+        return {}
+    r = subprocess.run([sys.executable, str(script), "chains", "--suspended", "--json"], cwd=repo.main,
+                       capture_output=True, text=True, encoding="utf-8", env={**os.environ, "ECHO_TASK_SCOPE": ""})
+    try:
+        chains = json.loads(r.stdout) if r.returncode == 0 else None
+    except ValueError:
+        chains = None
+    if chains is None:
+        print("slots: suspended chains unknown (`run tasks chains --suspended` failed; upgrade the tasks bundle?): "
+              + (r.stderr.strip() or r.stdout.strip()), file=sys.stderr)
+        return {}
+    out: dict[int, list[int]] = {}
+    for c in chains:
+        for t in c["tasks"]:
+            out.setdefault(t, []).append(c["root"])
+    return out
+
+
 def status(repo: Repo) -> None:
+    named = any(h and TASK_ID_RE.match(h["task"]) for h in (repo.holder(n) for n in range(1, repo.count() + 1)))
+    suspended = suspended_chains(repo) if named else {}  # no process for slots no task of the task system holds
     for n in range(1, repo.count() + 1):
         h = repo.holder(n)
         where = repo.path(n) if repo.path(n).exists() else "(not created)"
         who = f"reserved: {h['task']} on {h['branch']} since {h['time']}" if h else "free"
+        m = TASK_ID_RE.match(h["task"]) if h else None
+        if m and int(m.group(1)) in suspended:
+            who += ", held by suspended chain " + " ".join(f"#{r}" for r in suspended[int(m.group(1))])
         if repo.path(n).exists() and not repo.ready(n).exists():
             who += ", not prepared"
         print(f"slot {n}: {who}  {where}")

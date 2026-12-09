@@ -296,6 +296,10 @@ No epics: a chain of tasks ends with a task that depends on the rest. Statuses `
 `blocked`, `done`, `dropped`;
 other bundles add theirs in `_echo/scripts/tasks.d/<name>.json`. A section with `--opens-at` shows once the task
 reached that status. The database is `_echo/tasks/tasks.db` in the main checkout, not committed; slots use it too.
+`chain ID suspend|resume` (ID: a chain's root or any task in it) puts a whole released chain out and back: the runner
+starts no task and no next step of it, a task running finishes its current step and waits, statuses stay, slots stay
+reserved (`run slots status`: held by a suspended chain); `list`, `show`, `chains`, `run runner status` and Studio mark it.
+`release ID --suspended` releases a chain that stays out until `chain ID resume`.
 With `ECHO_TASK_SCOPE=ID` a caller sees and changes only task ID and the tasks it made (plus reads their
 dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
 (a failure refuses the move), `echo:task-moved`; scripts get `ECHO_TASK_ID` and, for moves, `ECHO_TASK_FROM`,

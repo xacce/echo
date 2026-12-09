@@ -1,13 +1,15 @@
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 from catalog_lib import index
 from echo_lib.install import install
 from echo_lib.project import Project
-from tests.helpers import git, make_git_dir, tags
+from tests.helpers import git, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 TEAM = {"CLAUDE.md": "team rules\n", "AGENTS.md": "team agents\n", "game/CLAUDE.md": "nested rules\n"}
@@ -24,13 +26,27 @@ def status(root: Path) -> str:
 
 
 class PrivateModeTests(unittest.TestCase):
+    """The team's repository is made once for the class and copied for each test."""
+
+    @classmethod
+    def setUpClass(cls):
+        template = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(template.cleanup)
+        cls.template = Path(template.name)
+        git(cls.template, "init", "-q")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(cls.template, "config", k, v)
+        for name, text in {"README": "x\n", **TEAM}.items():
+            (cls.template / name).parent.mkdir(parents=True, exist_ok=True)
+            (cls.template / name).write_text(text, encoding="utf-8")
+        git(cls.template, "add", "-A")
+        git(cls.template, "commit", "-q", "-m", "team")
+
     def setUp(self):
-        self.repo = make_git_dir(self)
-        for name, text in TEAM.items():
-            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
-            (self.repo / name).write_text(text, encoding="utf-8")
-        git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-q", "-m", "team")
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "repo"
+        shutil.copytree(self.template, self.repo)
 
     def install_and_commit(self, bundles=("core", "catalog")):
         install(SOURCE, self.repo, list(bundles), private=True)

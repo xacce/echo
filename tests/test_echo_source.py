@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import sys
@@ -15,9 +16,14 @@ NL = chr(10)
 CHECK = SOURCE / "_echo/checks/echo_source.py"
 
 
+def env_of(root: Path) -> dict:
+    """ECHO_ROOT of the running echo (the tests run under it) must not leak into the repo under test."""
+    return {**os.environ, "ECHO_ROOT": str(root)}
+
+
 def echo(root: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, str(root / "_echo/echo.py"), "--root", str(root), *args],
-                          capture_output=True, text=True, encoding="utf-8")
+                          capture_output=True, text=True, encoding="utf-8", env=env_of(root))
 
 
 def make_source(case: unittest.TestCase) -> Path:
@@ -25,8 +31,9 @@ def make_source(case: unittest.TestCase) -> Path:
     root = make_git_dir(case)
     for name in ("echo.py", "VERSION"):
         shutil.copy(SOURCE / name, root / name)
-    for name in ("echo_lib", "bundles"):
-        shutil.copytree(SOURCE / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(SOURCE / "echo_lib", root / "echo_lib", ignore=shutil.ignore_patterns("__pycache__"))
+    for name in ("core", "catalog"):  # all that the tests need; the other bundles only slow the install down
+        shutil.copytree(SOURCE / "bundles" / name, root / "bundles" / name, ignore=shutil.ignore_patterns("__pycache__"))
     install(root, root, ["core"])
     (root / "_echo/checks").mkdir(exist_ok=True)
     shutil.copy(CHECK, root / "_echo/checks/echo_source.py")
@@ -113,7 +120,7 @@ class CommitCheckTests(unittest.TestCase):
 
     def check(self) -> tuple[int, str]:
         r = subprocess.run([sys.executable, "_echo/checks/echo_source.py"], cwd=self.root, capture_output=True,
-                           text=True, encoding="utf-8")
+                           text=True, encoding="utf-8", env=env_of(self.root))
         return r.returncode, r.stdout
 
     def put(self, text: str, name: str = "_echo/knowledge/_all/code.md") -> None:
@@ -157,7 +164,8 @@ class CommitCheckTests(unittest.TestCase):
         rel = "knowledge/echo-failure.md"
         self.edit(self.root / "bundles/core/files" / rel, "## design", "## design" + NL + "Extra rule.")
         self.edit(self.root / "bundles/core/bundle.json", '"version": "4"', '"version": "5"')
-        subprocess.run([sys.executable, "echo.py", "install", "."], cwd=self.root, check=True, capture_output=True)
+        subprocess.run([sys.executable, "echo.py", "install", "."], cwd=self.root, check=True, capture_output=True,
+                       env=env_of(self.root))
         r = echo(self.root, "bundle", "upgrade")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Extra rule.", (self.root / "_echo" / rel).read_text(encoding="utf-8"))

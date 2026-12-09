@@ -356,6 +356,15 @@ class RunnerTests(unittest.TestCase):
         calls = [c["task"] for c in self.calls()]
         self.assertGreater(calls.index(3), calls.index(4))
 
+    @tags("medium")
+    def test_the_runner_asks_for_a_tasks_bundle_that_knows_suspended_chains(self):
+        store = self.repo / "_echo/scripts/tasks_lib/store.py"
+        store.write_text(store.read_text(encoding="utf-8").replace("def suspended_tasks", "def old_suspended_tasks"),
+                         encoding="utf-8")
+        r = self.echo("runner", "status", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("needs a newer tasks bundle", r.stderr)
+
     @tags("slow")
     def test_suspended_chain_starts_nothing(self):
         self.add("A")
@@ -412,6 +421,22 @@ class RunnerTests(unittest.TestCase):
         self.tasks("chain", "1", "resume")
         self.bg("--once").wait(timeout=60)
         self.assertEqual(len(self.calls()), 3)  # reminded twice more, then three in a row
+        self.assertEqual(self.task(1)["status"], "blocked")
+
+    @tags("slow")
+    def test_restart_reminds_a_task_whose_session_ended_unfinished(self):
+        self.slow_type()
+        self.add("A", "--type", "slow", "--field", "mode=lazy")  # its agent ends without moving the task
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: self.holding(), "the finish to start")
+        self.echo("runner", "stop")  # the reminder would be made after the loop ended: it is lost with the runner
+        self.gate.touch()
+        p.wait(timeout=60)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.task(1)["status"], "work")
+        self.bg("--once").wait(timeout=60)  # the new runner reminds it, as it would without the restart
+        self.assertEqual(len(self.calls()), 3)  # the three unfinished sessions in a row are counted across it
         self.assertEqual(self.task(1)["status"], "blocked")
 
     @tags("slow")

@@ -6,5 +6,6 @@ new: draft; nothing runs until `run tasks release ID`; release only when user sa
 type: `task` (default) = 1 agent session w/ task text; workflow bundles add types; `run tasks statuses` lists statuses, moves, types
 released: runner runs if project has one (area `tasks.runner`); else by hand
 cancel: `run tasks move ID dropped --reason "..."`; running agent stopped
-suspend chain: `run tasks chain ID suspend` (ID: root or any task of it); runner starts no task/next step, running task finishes its step then waits; statuses stay; `resume` continues; `list`/`show` mark it; slots stay reserved
+suspend chain: `run tasks chain ID suspend` (ID: root or any task of it); runner starts no task/next step, running task finishes its step then waits; statuses stay; `resume` continues; `list`/`show` mark it, `run tasks chains` lists them; slots stay reserved; a task added to a dynamic chain is held too
+release but keep out: `run tasks release ID --suspended`, later `chain ID resume`
 not a draft-reset: suspend instead of moving open tasks back to draft and releasing again

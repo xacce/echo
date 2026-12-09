@@ -109,8 +109,15 @@ def new_notes(store: Store, task: dict, since: str | None) -> str:
     return "\n\n".join(parts)
 
 
+def need_chains(store: Store) -> None:
+    """The runner leaves suspended chains alone, which needs the tasks bundle that knows them (8 and later)."""
+    if not hasattr(store, "suspended_tasks"):
+        raise TaskError("the runner needs a newer tasks bundle (suspended chains): `python _echo/echo.py bundle upgrade`")
+
+
 class Runner:
     def __init__(self, root: Path, store: Store, cfg: dict, out=sys.stdout):
+        need_chains(store)
         self.root, self.store, self.cfg, self.out = root, store, {**DEFAULTS, **cfg}, out
         self.db = RunnerDB(store)
         self.runs_dir = store.echo / "tasks" / "runs"
@@ -546,6 +553,7 @@ class Runner:
 
 
 def status(store: Store) -> dict:
+    need_chains(store)
     db = RunnerDB(store)
     r = db.row()
     runs = []

@@ -9,7 +9,8 @@ log: `run runner log [--task ID]`
 agent output: `_echo/tasks/runs/<run>.log`
 suspended chain (`run tasks chain ID suspend`): runner starts no task, repeat or reminder of it; session running ends its step + finish, then waits; `status` lists; `resume` -> goes on by itself
 stop: `run runner stop`; next start resumes same sessions
-nothing runs: tasks still draft -> `run tasks release ID`; runner off -> `status`; deps undone -> `run tasks list --ready`; blocked -> `run tasks show ID` (reason)
+restart: a `work` task whose session ended unfinished (reminder lost) gets it again, same 3-in-a-row limit
+nothing runs: tasks still draft -> `run tasks release ID`; runner off -> `status`; deps undone -> `run tasks list --ready`; blocked -> `run tasks show ID` (reason); `suspended` / `waits for suspended chain #N` in `show` -> `run tasks chain N resume`
 usage limit: agent stops on its account limit -> run `limited`, not blocked; backend rests till reset from message (else `limit_minutes` 15); tasks -> unlimited fallback or wait, then go on by themselves; `status` shows limits
 network error (ECONNRESET, timeout, 5xx at log end): run `interrupted`, event `retry`, same agent resumes; `network_retries` (3) in a row, then fallback/blocked
 stuck agent: told continue; stuck again -> task blocked; session ends w/ task in `work` -> reminded; 3x in row -> blocked

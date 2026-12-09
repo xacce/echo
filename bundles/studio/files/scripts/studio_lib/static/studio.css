@@ -57,6 +57,7 @@ button.chip.on { border-color: var(--accent); background: color-mix(in srgb, var
 .tag { padding: 0 6px; border-radius: 4px; background: var(--soft); font-size: 11px; color: var(--dim); margin-left: 4px; }
 .tag.held { background: #f59e0b22; color: #b45309; }
 @media (prefers-color-scheme: dark) { .tag.held { color: #fbbf24; } }
+.held-note { margin-top: 8px; }
 .graph .node.held rect.box { stroke: #f59e0b; }
 .status { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; font-size: 12px; }
 .status i { width: 8px; height: 8px; border-radius: 2px; background: var(--c); }

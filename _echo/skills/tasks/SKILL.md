@@ -26,7 +26,8 @@ finish in one session and check by itself. Say in the body what is done when it 
 - **Suspend a chain**: `run tasks chain ID suspend` (ID: the chain's root or any task in it) puts the whole chain out:
   the runner starts no task and no next step of it; a task running finishes its current step and waits. Statuses
   stay as they are; `list` and `show` mark the chain's tasks `suspended`. `run tasks chain ID resume` goes on where
-  it stopped. Never move open tasks back to draft for this. Only on the user's word.
+  it stopped; `run tasks chains` lists the chains going. A chain that should not start at all: `release ID --suspended`.
+  A task added to a dynamic chain is held too. Never move open tasks back to draft for this. Only on the user's word.
 - **Type**: a plain word (`task` by default). Workflow bundles give some types their own steps; use the type
   they tell you to.
 - **Fields**: `--field agent=codex --field fallback='["claude"]' --field model=opus` or `run tasks field ID KEY VALUE`.

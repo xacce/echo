@@ -204,7 +204,7 @@ function renderOverview(body) {
     <section class="part"><h3>Tasks</h3>${allTasks().length ? `<div class="chips">${statusOrder().filter((s) => counts[s]).map((s) =>
       `<button class="chip" data-status="${esc(s)}">${pill(s)} <b>${counts[s]}</b></button>`).join("")}</div>`
       : `<span class="dim">${S.data ? "No tasks." : "Loading…"}</span>`}
-      ${suspendedRoots().map((r) => `<div class="dim" style="margin-top:8px"><span class="tag held">suspended</span> chain <a class="links" data-task="${r}">#${r}</a> (${allTasks().filter((t) => (t.suspended || []).includes(r)).length} tasks): the runner starts nothing of it</div>`).join("")}</section>
+      ${suspendedRoots().map((r) => `<div class="dim held-note"><span class="tag held">suspended</span> chain <a class="links" data-task="${r}">#${r}</a> (${allTasks().filter((t) => (t.suspended || []).includes(r)).length} tasks): the runner starts nothing of it</div>`).join("")}</section>
     <section class="part"><h3>Last events</h3>${events.length ? `<table>${events.slice().reverse().map((e) => {
       const rest = Object.entries(e).filter(([k, v]) => !["time", "task", "run", "event"].includes(k) && v !== null && v !== "")
         .map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(" ");

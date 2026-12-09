@@ -135,7 +135,7 @@ class RunnerTests(unittest.TestCase):
         while time.time() < end:
             if cond():
                 return
-            time.sleep(0.2)
+            time.sleep(0.05)
         self.fail(f"timed out waiting for {what}")
 
     def calls(self) -> list[dict]:

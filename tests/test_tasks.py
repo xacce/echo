@@ -361,7 +361,8 @@ class TaskTests(unittest.TestCase):
         r = self.run_tasks("move", "1", "work", env={"HOOK_REFUSE": "1"}, check=False)
         self.assertIn("move refused", r.stderr)
         self.assertIn("not now", r.stderr)
-        self.assertEqual(self.js("show", "1")["status"], "open")
+        shown = self.js("show", "1")  # one call for the status after the refusal and the finding
+        self.assertEqual(shown["status"], "open")
         self.assertEqual(self.hooks(), [
             {"ECHO_TRIGGER": "echo:task-created", "ECHO_TASK_ID": "1"},
             {"ECHO_TRIGGER": "echo:task-changed", "ECHO_TASK_ID": "1", "ECHO_TASK_CHANGE": "label"},
@@ -369,7 +370,7 @@ class TaskTests(unittest.TestCase):
             {"ECHO_TRIGGER": "echo:task-pre-move", "ECHO_TASK_ID": "1", "ECHO_TASK_FROM": "draft", "ECHO_TASK_TO": "open"},
             {"ECHO_TRIGGER": "echo:task-moved", "ECHO_TASK_ID": "1", "ECHO_TASK_FROM": "draft", "ECHO_TASK_TO": "open"},
         ])
-        self.assertEqual(self.js("show", "1")["findings"][0]["text"], "the cache is never cleared")
+        self.assertEqual(shown["findings"][0]["text"], "the cache is never cleared")
 
     @tags("medium")
     def test_bundle_statuses(self):

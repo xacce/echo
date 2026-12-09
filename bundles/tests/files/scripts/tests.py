@@ -1,6 +1,6 @@
 """Tests: tags, runs, and proof that the code at HEAD passed them. Run through `python _echo/echo.py run tests ...`.
 
-  list  [SELECT]            tests, their tags, state on HEAD and number of runs
+  list  [SELECT]            tests, their tags, group, state on HEAD and number of runs
   run   [SELECT] [--force] [--budget SECONDS]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
                             --budget: the whole run's wall clock; over it the run is killed (exit code 3)

@@ -152,7 +152,7 @@ class PrivateModeTests(unittest.TestCase):
         self.assertIn("slot 2", r.stdout)
         self.assertNotIn("slot 3", r.stdout)
 
-    @tags("fast")
+    @tags("medium")  # a whole private install: 18 git calls, 0.4s of them alone; over 1.5s as soon as the machine is busy
     def test_team_hooks_path_gets_no_stubs(self):
         hooks = self.repo / ".githooks"
         hooks.mkdir()

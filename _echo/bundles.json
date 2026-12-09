@@ -15,7 +15,7 @@
    "file:checks/catalog_check.py": "92313bb9a9d854ea",
    "file:claude-skills/echo-hints/SKILL.md": "db6389e526f20a07",
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
-   "file:scripts/catalog.py": "802800f63c1bd9ad",
+   "file:scripts/catalog.py": "a238f3557fb99404",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "d3b0dfda0ce819cf",
    "file:scripts/catalog_lib/changes.py": "191f513be59448fb",
@@ -36,17 +36,21 @@
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
    "trigger:git:pre-commit checks/catalog_check.py": "bound"
   },
-  "version": "6"
+  "version": "7"
  },
  "core": {
-  "includes": [],
+  "includes": [
+   "catalog"
+  ],
   "items": {
    "file:checks/core_validation.py": "ffbf0df51ae0c99e",
+   "file:knowledge/echo-failure.md": "d019ed6519679d72",
    "tag:code": "Task writes or changes code.",
+   "tag:design": "Task shapes a plan, design or spec; no code.",
    "tag:feature": "Task implements a concrete feature or ticket.",
    "trigger:git:pre-commit checks/core_validation.py": "bound"
   },
-  "version": "3"
+  "version": "4"
  },
  "matt-flow": {
   "includes": [

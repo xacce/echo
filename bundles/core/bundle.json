@@ -1,12 +1,19 @@
 {
  "name": "core",
- "version": "3",
- "description": "Base tags and the check that areas and tags are described and echo's migrations applied.",
+ "version": "4",
+ "description": "Base tags, the rule that an echo failure is echo's defect, and the check that areas and tags are described and echo's migrations applied.",
+ "includes": [
+  "catalog"
+ ],
  "tags": {
   "code": "Task writes or changes code.",
-  "feature": "Task implements a concrete feature or ticket."
+  "feature": "Task implements a concrete feature or ticket.",
+  "design": "Task shapes a plan, design or spec; no code."
  },
  "triggers": [
-  ["git:pre-commit", "checks/core_validation.py"]
+  [
+   "git:pre-commit",
+   "checks/core_validation.py"
+  ]
  ]
 }

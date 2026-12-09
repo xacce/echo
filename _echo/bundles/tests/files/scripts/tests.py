@@ -353,8 +353,8 @@ def hidden_new(tests: list[Test], chosen: list[Test], tags: list[str], nots: lis
                ids: list[str]) -> str:
     """The line for unmeasured tests the selection left out only for counting as very-slow; empty when none."""
     picked = {t.id for t in chosen}
-    new = [t for t in select([t for t in tests if t.speed.name is None], tags, nots, task, ids, new_free=True)
-           if t.id not in picked]
+    new = [t for t in select(tests, tags, nots, task, ids, new_free=True)  # all: --id may name measured ones
+           if t.speed.name is None and t.id not in picked]
     if not new:
         return ""
     return (f"{len(new)} unmeasured test(s) not selected (very-slow until their first run, e.g. {new[0].id}): "

@@ -6,17 +6,18 @@ interval, 0..1, per resource:
   cpu   share of all cores busy with other work than this process and its waited children (the test's own work
         is not load that excuses it: a CPU-bound test on 2 cores alone is 0, not 0.5). Windows, Linux, macOS:
         cpu_times; Linux iowait counts as idle
-  own   share of all cores this process and its waited children used
+  own   share of all cores this process and its waited children used (recorded, not load). Windows reports
+        no children's time: a test's subprocesses count as others there
   disk  share of the wall time the disks were busy: busy_time where psutil has it (Linux), else read_time +
         write_time (Windows, macOS), which is the time IOs were in flight: several at once make it exceed the
         wall time (capped at 1), so it reads high. The test's own IO is not subtracted (psutil has no per-process
         disk time): a test doing heavy IO excuses itself a little
-`multiplier(load, cap)`: the limit grows by 1 / (1 - u) for the busier resource, 1 on an idle machine, up to
-`cap`. CPU slows a test only when the cores are short: while the others' and the test's own use stay under
-SATURATED of all cores (8 jobs on 16 cores, a single-threaded test beside 7 busy cores of 8) the CPU factor is
-1. Past that cpu_times cannot see how many more wait for a core (#42: x4.7), so it is 1 / (1 - cpu): in a parallel
-run that keeps every core busy (jobs = cores) the multiplier is the cap by design, and too-slow there catches only
-tests over limit x cap. Disk has no own share (psutil has no per-process disk time): 1 / (1 - disk). Without
+`multiplier(load, cap)`: the limit grows by 1 / (1 - u) for the busier of others' CPU and disk, 1 on an idle
+machine, up to `cap`. It does not wait for the cores to run short: measured runs here (28 logical cores on 20
+physical) slowed 2-4x at 20-60% CPU by others (shared physical cores, caches, clock), the 90th percentile about
+1 / (1 - u). In a parallel run that keeps every core busy (jobs = cores) the multiplier is the cap by design
+(cpu_times cannot see how many more wait for a core; #42 was x4.7), so too-slow there catches only tests over
+limit x cap. Without
 psutil there is no snapshot, the load is None and the multiplier 1: limits work as without this module.
 """
 import time
@@ -27,7 +28,6 @@ except ImportError:  # the tests bundle installs it (tests.py deps); limits are 
     psutil = None
 
 CAP = 5.0  # the most a limit grows under load
-SATURATED = 0.9  # share of all cores in use from which the test may wait for one
 _process = None
 
 
@@ -91,10 +91,8 @@ def between(a, b) -> dict | None:
 
 
 def multiplier(load: dict | None, cap: float = CAP) -> float:
-    """1 / (1 - u) for the busier resource u, between 1 and cap; CPU only once the cores are short; 1 without a
-    load."""
+    """1 / (1 - u) for the busier of others' CPU and disk u, between 1 and cap; 1 without a load."""
     if not load or cap <= 1:
         return 1.0
-    cpu, own, disk = (float(load.get(k) or 0) for k in ("cpu", "own", "disk"))
-    u = max(cpu if cpu + own >= SATURATED else 0.0, disk)
+    u = max(float(load.get("cpu") or 0), float(load.get("disk") or 0))
     return round(cap if u >= 1 - 1 / cap else max(1.0, 1 / (1 - u)), 2)

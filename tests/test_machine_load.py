@@ -77,25 +77,24 @@ class LoadTests(unittest.TestCase):
     def test_multiplier_is_one_over_the_free_share_up_to_the_cap(self):
         m = machine_load.multiplier
         self.assertEqual(m({"cpu": 0.0, "own": 0.0, "disk": 0.0}), 1.0)
-        self.assertEqual(m({"cpu": 0.5, "own": 0.5, "disk": 0.1}), 2.0)
+        self.assertEqual(m({"cpu": 0.0, "own": 1.0, "disk": 0.0}), 1.0)  # the test's own work is no excuse
+        self.assertEqual(m({"cpu": 0.5, "own": 0.1, "disk": 0.1}), 2.0)
         self.assertEqual(m({"cpu": 0.1, "own": 0.1, "disk": 0.75}), 4.0)  # the busier resource
         self.assertEqual(m({"cpu": 0.8, "own": 0.2, "disk": 0.0}), 5.0)
         self.assertEqual(m({"cpu": 1.0, "own": 0.0, "disk": 1.0}), 5.0)
         self.assertEqual(m({"cpu": 0.95, "own": 0.05, "disk": 0.0}, cap=10), 10.0)
         self.assertEqual(m({"cpu": 0.5, "own": 0.5, "disk": 0.0}, cap=1), 1.0)  # off
 
-    def test_cpu_counts_only_when_the_cores_are_short(self):
-        m = machine_load.multiplier
-        self.assertEqual(m({"cpu": 0.7, "own": 0.1, "disk": 0.0}), 1.0)  # 80% in use: the test got its core
-        self.assertEqual(m({"cpu": 0.8, "own": 0.1, "disk": 0.0}), 5.0)  # 90%: it may wait, 1 / (1 - 0.8)
-        self.assertEqual(m({"cpu": 0.6, "own": 0.0, "disk": 0.0}), 1.0)  # not CPU-bound beside a busy machine
-
     def test_parallel_run(self):
         m = machine_load.multiplier
-        # 8 jobs on 16 cores, single-threaded tests: 7 others, own 1 -> half the cores in use, no slowdown
-        self.assertEqual(m({"cpu": 7 / 16, "own": 1 / 16, "disk": 0.0}), 1.0)
+        # 8 jobs on 16 cores: 7 others -> x1.78; such runs here slowed up to 2-3x well before the cores ran short
+        self.assertEqual(m({"cpu": 7 / 16, "own": 1 / 16, "disk": 0.0}), 1.78)
         # 8 jobs on 8 cores (jobs = cores): every core busy, the excess is invisible -> the cap, by design
         self.assertEqual(m({"cpu": 7 / 8, "own": 1 / 8, "disk": 0.0}), 5.0)
+
+    def test_a_measured_slowdown_below_saturation_is_excused(self):
+        # test_team_hooks_path_gets_no_stubs: 0.8s alone, 2.0s beside 57% of the cores busy (fast: 1.5s)
+        self.assertGreater(1.5 * machine_load.multiplier({"cpu": 0.568, "own": 0.008, "disk": 0.002}), 2.0)
 
 
 @tags("fast")

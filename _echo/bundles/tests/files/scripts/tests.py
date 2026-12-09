@@ -18,8 +18,8 @@ limit on one test's time: fast 1.5s, medium 5s, slow 15s, very-slow 150s ("tests
 _echo/config.json changes them); a test over its limit fails (too-slow) even when it passed. The limit grows with
 the machine's load by others while the test ran, when its adapter reports that load (scripts/machine_load.py: CPU
 and disk busy share u, from psutil counters read when the test starts and ends, its own CPU time left out):
-too-slow only over limit x min(cap, 1 / (1 - u)), cap 5 ("tests": {"load_cap": N}, 1: off); CPU counts only
-once the others and the test use 90% of the cores (a run keeping every core busy gets the cap). The output names a
+too-slow only over limit x min(cap, 1 / (1 - u)), cap 5 ("tests": {"load_cap": N}, 1: off); a run keeping
+every core busy gets the cap. The output names a
 test that passed only thanks to that, and the tests whose limits were not scaled (psutil missing, or an adapter
 that reports no load, e.g. dotnet). On a quiet machine the multiplier is 1, so a test really over its limit fails
 there; a test that is too slow but always runs under load is not caught (runs.jsonl keeps the data). Load tags, at most one level per

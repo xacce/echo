@@ -16,6 +16,8 @@ main { display: grid; grid-template-columns: minmax(260px, 320px) minmax(0, 1fr)
 .empty { padding: 24px; text-align: center; }
 .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 .err { color: var(--bad); white-space: pre-wrap; }
+.problems { border: 1px solid var(--bad); color: var(--bad); }
+.problems > div { margin: 4px 0; white-space: pre-wrap; }
 .out { white-space: pre-wrap; margin-top: 8px; }
 
 /* runners */

@@ -1,0 +1,11 @@
+{
+ "name": "problems",
+ "version": "1",
+ "description": "Problems: red flags any script records (a session resumed past its cache TTL...); Studio shows them in red.",
+ "includes": [
+  "catalog"
+ ],
+ "areas": {
+  "problems": "Red flags of echo's machinery for a person."
+ }
+}

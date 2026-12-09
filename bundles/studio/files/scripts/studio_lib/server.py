@@ -105,7 +105,10 @@ def cli_json(r: dict, *args: str):
 def details(r: dict) -> dict:
     if not (Path(r["root"]) / "_echo" / "echo.py").exists():
         return {"missing": True}
-    return {"status": cli_json(r, "runner", "status"), "events": cli_json(r, "runner", "log", "--tail", "30")}
+    out = {"status": cli_json(r, "runner", "status"), "events": cli_json(r, "runner", "log", "--tail", "30")}
+    if (Path(r["root"]) / "_echo" / "scripts" / "problems.py").exists():
+        out["problems"] = cli_json(r, "problems", "list")
+    return out
 
 
 def tasks(r: dict) -> dict:

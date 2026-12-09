@@ -381,6 +381,45 @@ class RunnerTests(unittest.TestCase):
         t = self.task(1)
         self.assertEqual(t["status"], "blocked")
 
+    def test_resume_past_the_cache_ttl_is_a_problem(self):
+        self.add("A", "--field", "ttl=1m")
+        chat = self.tmp / "chat.jsonl"
+        chat.write_text("{}\n", encoding="utf-8")
+        os.utime(chat, (time.time() - 120, time.time() - 120))
+        scripts = self.repo / "_echo/scripts"
+        code = f"""import sys
+sys.path[:0] = [{str(scripts)!r}, {str(scripts.parent)!r}]
+from pathlib import Path
+from tasks_lib.store import Store
+from runner_lib.loop import Runner, ttl_of, seconds
+root = Path({str(self.repo)!r})
+r = Runner(root, Store(root), {{}})
+t = r.store.get(1)
+assert (ttl_of(t, {{}}, r.cfg), ttl_of(t, {{"ttl": "5m"}}, r.cfg), seconds("1h"), seconds("90s")) == ("1m", "5m", 3600, 90)
+last = {{"backend": "claude", "chat": {str(chat)!r}, "log": None}}
+r.check_ttl(t, {{"ttl": "1h"}}, last)  # within its TTL
+r.check_ttl(t, {{}}, last)  # 2 min after, TTL 1 min
+r.check_ttl(t, {{}}, {{**last, "backend": "script"}})  # no cache: no problem
+"""
+        p = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, env=self.env())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        got = json.loads(self.echo("problems", "list", "--json").stdout)
+        self.assertEqual([(x["source"], x["task"]) for x in got], [("runner", 1)])
+        self.assertIn("past its cache TTL 1m", got[0]["text"])
+        self.assertIn("ttl-missed", self.events(1))
+
+    def test_problems_add_list_close(self):
+        self.echo("problems", "add", "first", "--source", "me")
+        self.echo("problems", "add", "second", "--task", "3")
+        got = json.loads(self.echo("problems", "list", "--json").stdout)
+        self.assertEqual([(x["text"], x["source"], x["task"]) for x in got], [("second", "cli", 3), ("first", "me", None)])
+        self.echo("problems", "close", str(got[1]["id"]))
+        self.assertEqual([x["text"] for x in json.loads(self.echo("problems", "list", "--json").stdout)], ["second"])
+        self.assertEqual(len(json.loads(self.echo("problems", "list", "--all", "--json").stdout)), 2)
+        self.echo("problems", "close", "--all")
+        self.assertEqual(json.loads(self.echo("problems", "list", "--json").stdout), [])
+        self.assertEqual((self.repo / "_echo/problems/.gitignore").read_text(encoding="utf-8"), "*\n")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -152,21 +152,33 @@
   },
   "version": "5"
  },
+ "problems": {
+  "includes": [
+   "catalog"
+  ],
+  "items": {
+   "area:problems": "Red flags of echo's machinery for a person.",
+   "file:knowledge/problems.md": "4b1791d44dcf71d7",
+   "file:scripts/problems.py": "b19e4a5c09b319b7"
+  },
+  "version": "1"
+ },
  "runner": {
   "includes": [
    "tasks",
    "agents",
    "studio",
-   "catalog"
+   "catalog",
+   "problems"
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "aaee840f28b42ffc",
-   "file:scripts/runner.py": "5a3bf4f508919cc0",
+   "file:knowledge/runner.md": "f594ef99f3a3e623",
+   "file:scripts/runner.py": "66c94a16d2e14074",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "acb882b12b45eb07"
+   "file:scripts/runner_lib/loop.py": "f066996e784ce968"
   },
-  "version": "8"
+  "version": "9"
  },
  "studio": {
   "includes": [],
@@ -177,12 +189,12 @@
    "file:scripts/studio_lib/client.py": "f517aaac8c82b5b0",
    "file:scripts/studio_lib/detach.py": "10496b0489d9265c",
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
-   "file:scripts/studio_lib/server.py": "2394d60959b5f80c",
+   "file:scripts/studio_lib/server.py": "72d19f36ba791fad",
    "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
-   "file:scripts/studio_lib/static/studio.css": "ff2fd0f15e9a9905",
-   "file:scripts/studio_lib/static/studio.js": "b6f0a3bf2a08eb0c"
+   "file:scripts/studio_lib/static/studio.css": "32b1a04a7ee3ec4d",
+   "file:scripts/studio_lib/static/studio.js": "ec65423f33b7f00a"
   },
-  "version": "3"
+  "version": "4"
  },
  "tasks": {
   "includes": [

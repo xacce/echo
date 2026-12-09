@@ -42,6 +42,24 @@ class ProjectTests(unittest.TestCase):
             Dictionary(self.d, self.p)
 
     @tags("fast")
+    def test_branches_default_to_the_main_branch(self):
+        p = Project(self.root)
+        self.assertEqual((p.branch("dev", "main"), p.branch("staging", "main")), ("main", "main"))
+        p.save_config({"branches": {"dev": "dev"}})
+        self.assertEqual((p.branch("dev", "main"), p.branch("staging", "main")), ("dev", "main"))
+        p.save_config({"branches": {"dev": "dev", "staging": " release "}})
+        self.assertEqual(p.branch("staging", "main"), "release")
+
+    @tags("fast")
+    def test_bad_branches_setting_fails(self):
+        p = Project(self.root)
+        for bad in ("dev", {"dev": ""}, {"dev": 3}, {"staging": None}):
+            p.save_config({"branches": bad})
+            with self.assertRaisesRegex(EchoError, "branches"):
+                p.branch("dev", "main")
+                p.branch("staging", "main")
+
+    @tags("fast")
     def test_check_name(self):
         check_name("NetCore.Server", "area")
         for bad in ["", "-x", "a b", "тег"]:

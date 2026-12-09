@@ -153,6 +153,26 @@ class MattFlowTests(unittest.TestCase):
         return json.loads(self.run_echo("tasks", "show", str(tid), "--json"))
 
     @tags("very-slow")
+    def test_chain_branch_is_made_from_the_dev_branch(self):
+        git(self.repo, "switch", "-q", "-c", "dev")
+        (self.repo / "dev.txt").write_text("x\n", encoding="utf-8")
+        git(self.repo, "add", "dev.txt")
+        git(self.repo, "commit", "-q", "-m", "dev")
+        subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "dev"], check=True,
+                       env={**os.environ, "ECHO_PR_PUSH": "1"})
+        git(self.repo, "switch", "-q", "main")
+        cfg = json.loads((self.repo / "_echo/config.json").read_text(encoding="utf-8"))
+        (self.repo / "_echo/config.json").write_text(json.dumps({**cfg, "branches": {"dev": "dev"}}), encoding="utf-8")
+        code = "import mattflow; mattflow.ensure_chain('chain/x')"
+        r = subprocess.run([sys.executable, "-c", code], cwd=self.repo / "_echo/scripts", capture_output=True,
+                           text=True, env={**self.env(), "ECHO_ROOT": str(self.repo), "PYTHONPATH": "."}, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        dev = subprocess.run(["git", "-C", str(self.origin), "rev-parse", "dev"], capture_output=True, text=True).stdout
+        chain = subprocess.run(["git", "-C", str(self.origin), "rev-parse", "chain/x"], capture_output=True,
+                               text=True).stdout
+        self.assertEqual(chain, dev)
+
+    @tags("very-slow")
     def test_chain_from_plan_to_main(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "login", "title": "Login", "tasks": [

@@ -1,16 +1,18 @@
 """Branches and pull requests. Run through `python _echo/echo.py run pr ...`.
 
   start TASK [--branch B] [--base BASE]
-                                   start branch B (default task/TASK) from the current main (or BASE); with the
+                                   start branch B (default task/TASK) from the current dev branch (or BASE); with the
                                    slots bundle installed, reserve a slot for it instead. A branch B that exists on
                                    origin is continued. BASE is remembered as the branch's PR base.
   open --title T [--body B] [--draft] [--base BASE]
                                    on a task branch: run the `echo:pre-pr` checks, push, open the PR (gh) into
-                                   BASE (default: the base given to `start`, else main) with the PR mark, run
+                                   BASE (default: the base given to `start`, else the dev branch) with the PR mark, run
                                    `echo:post-pr`; on an existing PR only push
   verify NUMBER                    the PR was opened by `open` (its mark matches its branch); for whoever merges
 
 Pushes of branches pass the pre-push check only when `open` makes them (it sets ECHO_PR_PUSH=1).
+Dev branch: `{"branches": {"dev": "NAME", "staging": "NAME"}}` in _echo/config.json (both default to the main
+branch).
 gh account: `{"pr": {"gh_user": "NAME"}}` in the main checkout's _echo/config.json makes every gh call (and the push)
 act as NAME (GH_TOKEN from `gh auth token -u NAME`) without switching the user's active account; checked before
 anything is pushed.
@@ -57,8 +59,19 @@ def main_branch(cwd: Path) -> str:
     return git("branch", "--show-current", cwd=cwd)
 
 
+def project_branch(cwd: Path, which: str) -> str:
+    """`dev` or `staging` from `branches` in _echo/config.json of the main checkout; the main branch by default."""
+    from echo_lib.errors import EchoError
+    from echo_lib.project import Project
+    try:
+        return Project(gh_account.main_checkout(cwd)).branch(which, main_branch(cwd))
+    except EchoError as e:
+        raise PrError(str(e))
+
+
 def base(cwd: Path, fetch: bool = True) -> str:
-    branch = main_branch(cwd)
+    """What branches start from and PRs go into by default: the dev branch (origin's copy when there is origin)."""
+    branch = project_branch(cwd, "dev")
     if "origin" not in git("remote", cwd=cwd).split():
         return branch
     if fetch:
@@ -91,12 +104,13 @@ def start(cwd: Path, task: str, branch: str | None, base_branch: str | None = No
     branch = branch or f"task/{task}"
     if git("status", "--porcelain", "--untracked-files=no", cwd=cwd):
         raise PrError("uncommitted changes: commit or stash them first")
-    b = base(cwd)
     if base_branch:
         b = base_branch
         if has_origin(cwd):
             git("fetch", "-q", "origin", base_branch, cwd=cwd)
             b = f"origin/{base_branch}"
+    else:
+        b = base(cwd)
     if has_origin(cwd) and git("ls-remote", "--heads", "origin", branch, cwd=cwd, check=False):
         git("fetch", "-q", "origin", branch, cwd=cwd)
         git("switch", "-q", "-C", branch, f"origin/{branch}", cwd=cwd)
@@ -111,20 +125,19 @@ def start(cwd: Path, task: str, branch: str | None, base_branch: str | None = No
 
 def open_pr(cwd: Path, title: str, body: str, draft: bool, into: str | None = None) -> int:
     top = Path(git("rev-parse", "--show-toplevel", cwd=cwd))
-    branch, main = git("branch", "--show-current", cwd=top), main_branch(top)
-    if not branch or branch == main:
+    branch, dev = git("branch", "--show-current", cwd=top), project_branch(top, "dev")
+    if not branch or branch in {dev, project_branch(top, "staging"), main_branch(top)}:
         raise PrError(f"not on a task branch (on {branch or 'a detached HEAD'}): `pr start <task>` first")
     if git("status", "--porcelain", "--untracked-files=no", cwd=top):
         raise PrError("uncommitted changes: commit them first")
-    into = into or git("config", f"branch.{branch}.echo-base", cwd=top, check=False) or main
-    if into == main:
+    into = into or git("config", f"branch.{branch}.echo-base", cwd=top, check=False) or dev
+    if into == dev:
         b = base(top)
     elif has_origin(top):
         git("fetch", "-q", "origin", into, cwd=top)
         b = f"origin/{into}"
     else:
         b = into
-    main = into
     if git("rev-list", "--count", f"{b}..HEAD", cwd=top) == "0":
         raise PrError(f"no commits on {branch} since {b}")
     gh_env = gh_account.env(top)
@@ -144,7 +157,7 @@ def open_pr(cwd: Path, title: str, body: str, draft: bool, into: str | None = No
         print(f"pushed to the open PR {json.loads(view.stdout)['url']}")
         return 0
     body = f"{body.rstrip()}\n\n{mark(branch)}".lstrip()
-    cmd = [*gh(), "pr", "create", "--base", main, "--head", branch, "--title", title, "--body", body]
+    cmd = [*gh(), "pr", "create", "--base", into, "--head", branch, "--title", title, "--body", body]
     r = subprocess.run(cmd + (["--draft"] if draft else []), cwd=top, capture_output=True, text=True, encoding="utf-8",
                        env=gh_env)
     if r.returncode != 0:

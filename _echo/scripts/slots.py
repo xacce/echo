@@ -1,10 +1,10 @@
 """Slots: N prepared git worktrees that tasks reserve. Run through `python _echo/echo.py run slots ...`.
 
-  init                         create the missing slots (prepared worktrees), detached at the main branch
+  init                         create the missing slots (prepared worktrees), detached at the dev branch
   status                       list slots, who holds them and the slot scripts
   prepare [--slot N]           run the `echo:slot-created` scripts again on free slots (after adding a script)
   reserve TASK [--branch B] [--base BASE]
-                               take a free slot, start branch B (default task/TASK) from the current main (or
+                               take a free slot, start branch B (default task/TASK) from the current dev branch (or
                                BASE); a branch B that exists on origin is continued
   reserve TASK --detach COMMIT take a free slot that is made and prepared already, at COMMIT without a branch
                                (borrowed for a while, e.g. to run tests in parallel)
@@ -117,8 +117,17 @@ class Repo:
                 return name
         return git("branch", "--show-current", cwd=self.main)
 
+    def dev_branch(self) -> str:
+        """`branches.dev` in _echo/config.json, else the main branch."""
+        from echo_lib.errors import EchoError
+        from echo_lib.project import Project
+        try:
+            return Project(self.main).branch("dev", self.main_branch())
+        except EchoError as e:
+            raise SlotError(str(e))
+
     def base(self, fetch: bool = True) -> str:
-        branch = self.main_branch()
+        branch = self.dev_branch()
         if not self.has_origin():
             return branch
         if fetch:
@@ -240,13 +249,14 @@ def reserve(repo: Repo, task: str, branch: str | None, base_branch: str | None =
     if detach:
         return borrow(repo, task, detach)
     branch = branch or f"task/{task}"
-    base = repo.base()
     if base_branch:
         if repo.has_origin():
             git("fetch", "-q", "origin", base_branch, cwd=repo.main)
             base = f"origin/{base_branch}"
         else:
             base = base_branch
+    else:
+        base = repo.base()
     remote = repo.has_origin() and git("ls-remote", "--heads", "origin", branch, cwd=repo.main, check=False)
     if remote:
         git("fetch", "-q", "origin", branch, cwd=repo.main)

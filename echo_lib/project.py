@@ -215,7 +215,8 @@ class Project:
 
     def config(self) -> dict:
         """`_echo/config.json`: `mode` (`private` = only one developer of the repo uses echo); bundles keep
-        their settings there too (`slots`)."""
+        their settings there too (`slots`). `branches`: `dev` (chains start from it and are merged into it) and
+        `staging` (what lands there is a release), both default to the repo's main branch."""
         if not self.config_path.exists():
             return {}
         try:
@@ -228,6 +229,17 @@ class Project:
 
     def save_config(self, cfg: dict) -> None:
         write_text(self.config_path, json.dumps(cfg, indent=1) + "\n")
+
+    def branch(self, which: str, main: str) -> str:
+        """The project's `dev` or `staging` branch (`branches` in `_echo/config.json`); `main` (the repo's
+        default branch, found by the caller) when the project does not set it."""
+        branches = self.config().get("branches", {})
+        if not isinstance(branches, dict):
+            raise EchoError("_echo/config.json: branches must be an object")
+        name = branches.get(which, main)
+        if not isinstance(name, str) or not name.strip():
+            raise EchoError(f"_echo/config.json: branches.{which} must be a branch name, not {name!r}")
+        return name.strip()
 
     @property
     def private(self) -> bool:

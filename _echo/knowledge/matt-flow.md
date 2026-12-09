@@ -9,5 +9,5 @@ task: own slot + branch; test wishes; `tests` task runs its tests (any speed, 5 
 project tests over budget: agent picks `run mattflow pick ID ...` (ids from `run tests list`); picked run in 3 min from then on
 agents !run tests: build + `run tests lint`; very-slow runs only as the task's own tests
 slow: `tests-slow` task before last; failures -> section `slow tests` of chain-end task
-last task: fixes slow failures; tests rerun on its changes; chain PR -> main; user merges
+last task: fixes slow failures; tests rerun on its changes; chain PR -> dev branch (`branches.dev` in _echo/config.json, default main); user merges
 needs: runner running (area `tasks.runner`); free slots (`run slots status`); `gh` logged in

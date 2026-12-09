@@ -90,6 +90,44 @@ class PrTests(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "pushed to the open PR https://example.test/pr/1", r.stderr)
         self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), len(calls) + 1)  # only a view
 
+    def gh_user(self, name: str) -> None:
+        (self.repo / "_echo/config.json").write_text(json.dumps({"pr": {"gh_user": name}}), encoding="utf-8")
+
+    def test_gh_user_from_the_main_checkout(self):
+        self.gh_user("owner")  # not committed: a worktree does not have it
+        wt = self.tmp / "wt"
+        git(self.repo, "worktree", "add", "-q", "-b", "task/w", str(wt), "origin/main")
+        (wt / "NOTE.md").write_text("x\n", encoding="utf-8")
+        git(wt, "add", "NOTE.md")
+        git(wt, "commit", "-q", "-m", "note")
+        tokens = self.tmp / "tokens.log"
+        e = {**os.environ, "ECHO_GH": str(self.tmp / "fake_gh.py"), "FAKE_GH_LOG": str(self.log),
+             "POST_LOG": str(self.post), "FAKE_GH_USERS": "me,owner", "FAKE_GH_TOKENS": str(tokens)}
+        r = subprocess.run([sys.executable, str(wt / "_echo/echo.py"), "run", "pr", "open", "--title", "F"], cwd=wt,
+                           capture_output=True, text=True, env=e)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = [json.loads(l) for l in tokens.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([c[0] for c in calls], [["auth", "token"], ["pr", "view"], ["pr", "create"]])
+        self.assertEqual([c[1] for c in calls[1:]], ["tok-owner", "tok-owner"])
+
+    def test_gh_user_not_logged_in_stops_before_the_push(self):
+        self.gh_user("owner")
+        self.echo("run", "pr", "start", "t1")
+        self.commit("NOTE.md")
+        r = self.echo("run", "pr", "open", "--title", "F", FAKE_GH_USERS="me")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("gh: account owner (pr.gh_user in _echo/config.json) is not logged in", r.stderr)
+        self.assertNotIn("task/t1", out(self.origin, "ls-remote", "--heads", "."))
+
+    def test_gh_failing_to_read_the_pr_is_not_no_pr(self):
+        self.echo("run", "pr", "start", "t1")
+        self.commit("NOTE.md")
+        r = self.echo("run", "pr", "open", "--title", "F", FAKE_GH_VIEW_FAIL="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("gh cannot read the PR of task/t1: GraphQL: Could not resolve to a Repository", r.stderr)
+        calls = [json.loads(l) for l in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertNotIn(["pr", "create"], [c[:2] for c in calls])
+
     def test_open_refuses_on_main_and_without_commits(self):
         self.assertIn("not on a task branch (on main)", self.echo("run", "pr", "open", "--title", "F").stderr)
         self.echo("run", "pr", "start", "t1")

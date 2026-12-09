@@ -1,22 +1,28 @@
 """Runner: runs the tasks of echo's task system with agents. Run through `python _echo/echo.py run runner ...`.
 
-  start [--threads N] [--once] [--detach]   run ready tasks, N at a time (default 8), until stopped; --once: until
-                                            nothing is left to run; --detach: in the background
-  stop                                      ask the running runner to stop (its agents stop; next start continues them)
-  status [--json]                           is the runner alive, which tasks run, for how long, their sessions and chats
+  start [--threads N] [--once] [--detach]   run ready tasks until stopped; N (default 8): how many agent sessions and
+                                            `finish` scripts run at once (not threads: each is a process of its own);
+                                            --once: until nothing is left to run; --detach: in the background
+  stop                                      ask the running runner to stop (its agents stop, running `finish` scripts
+                                            are waited for; next start continues them)
+  status [--json]                           is the runner alive, which tasks run, for how long, their sessions and chats,
+                                            which `finish` scripts run
   log [--task ID] [--tail N] [--json]       the runner's events
 
 One runner per project. It takes `open` tasks whose dependencies are done and tasks in `repeat`; moves a task to
-`work`; calls its type's script `prepare`; starts the agent with ECHO_TASK_SCOPE=<id>; after the session calls
-`finish` and looks at the task's status. All its state is in the tasks database, so a restart continues the same
-sessions.
+`work`; calls its type's script `prepare`; starts the agent with ECHO_TASK_SCOPE=<id>; after the session starts
+`finish` in the background and, when it ends, looks at the task's status. A task whose `finish` runs is busy: it is
+not started again, tasks depending on it wait. The heartbeat has a thread of its own: a long `prepare` does not make
+the runner look gone. All its state is in the tasks database, so a restart continues the same sessions and runs a
+`finish` it did not see to the end again.
 - Agent: task fields `agent` (claude, codex, opencode, script), `model`, `effort`, `fallback` (list of "agent",
   "agent:model" or {"agent", "model", "effort"}); `prepare` may override them. A failing agent: the next fallback.
 - Type scripts: `{"types": {"TYPE": "scripts/x.py"}}` in `_echo/scripts/tasks.d/*.json`. Called as
   `python x.py prepare|finish` with JSON on stdin: prepare gets {task, deps, message, attempt} and prints JSON
   {input?, agent?, model?, effort?, cwd?, env?, wait?} (input default: the task itself; wait: ask again
   later); a failure blocks the task. finish gets
-  {task, run} and may change any task through `run tasks`.
+  {task, run} and may change any task through `run tasks`; its output goes to _echo/tasks/runs/<run>.finish.log;
+  over `finish_minutes` (120) it is stopped. A finish must bear a second run (after a restart).
 - `repeat`: the same session continues with the task's new notes; the session ended with the task still in
   `work`: it continues with a reminder, 3 times in a row -> `blocked`.
 - Cancel: a running task moved to `dropped` -> its agent is stopped.
@@ -26,7 +32,7 @@ sessions.
 - Studio (bundle `studio`): the runner beats to the machine's Studio page (http://echo.localhost:4747) and
   installs or updates Studio when it does not answer; `run studio open`.
 Settings: "runner" in _echo/config.json: agent, model, threads, poll_seconds, stuck_minutes, command_hours,
-log_days, unfinished_limit.
+log_days, unfinished_limit, finish_minutes.
 """
 import argparse
 import json
@@ -72,11 +78,15 @@ def detach(main: Path, argv: list[str]) -> int:
 def show_status(s: dict) -> str:
     if not s["alive"]:
         return "runner: not running" + (f" (last heartbeat {s['heartbeat']})" if s["heartbeat"] else "")
-    out = [f"runner: running, pid {s['pid']} on {s['host']}, since {s['started']}, {len(s['runs'])}/{s['threads']} busy"]
+    busy = len(s["runs"]) + len(s["finishing"])
+    out = [f"runner: running, pid {s['pid']} on {s['host']}, since {s['started']}, {busy}/{s['threads']} busy"]
     for r in s["runs"]:
         m = r["seconds"] // 60
         out.append(f"  #{r['task']} {r['title']}: {r['backend']} {r['model'] or ''}, {m // 60}h{m % 60:02d}m, "
                    f"session {r['session'] or '-'}, chat {r['chat'] or '-'}")
+    for f in s["finishing"]:
+        m = f["seconds"] // 60
+        out.append(f"  #{f['task']} {f['title']}: finish, {m // 60}h{m % 60:02d}m, log {f['log'] or '-'}")
     return "\n".join(out)
 
 

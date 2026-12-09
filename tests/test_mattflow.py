@@ -18,6 +18,10 @@ path = os.environ["FAKE_GH_STATE"]
 state = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
 with open(os.environ["FAKE_GH_LOG"], "a", encoding="utf-8") as f:
     f.write(json.dumps(args) + "\\n")
+if args[:2] == ["auth", "token"]:
+    print("tok-" + args[3]); sys.exit(0)
+with open(os.environ["FAKE_GH_LOG"] + ".tokens", "a", encoding="utf-8") as f:
+    f.write(json.dumps(os.environ.get("GH_TOKEN")) + "\\n")
 def g(*a):
     subprocess.run(["git", "-C", os.environ["FAKE_GH_CLONE"], *a], check=True, capture_output=True)
 if args[:2] == ["pr", "view"] and args[2].startswith("https://"):
@@ -111,7 +115,7 @@ class MattFlowTests(unittest.TestCase):
         (self.tmp / "agent.py").write_text(FAKE_AGENT, encoding="utf-8")
         (self.tmp / "pick.py").write_text(PICK, encoding="utf-8")
         (self.repo / "_echo/config.json").write_text(json.dumps({
-            "slots": 3,
+            "slots": 3, "pr": {"gh_user": "owner"},
             "runner": {"agent": "script", "model": str(self.tmp / "agent.py"), "poll_seconds": 0.2},
             "mattflow": {"findings_agent": "script", "findings_model": str(self.tmp / "pick.py")}}), encoding="utf-8")
         git(self.repo, "add", "-A")
@@ -180,6 +184,8 @@ class MattFlowTests(unittest.TestCase):
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
         self.assertEqual(creates, [("task/1", "chain/login"), ("task/3", "chain/login"), ("chain/login", "main")])
         self.assertEqual(len([a for a in gh if a[:2] == ["pr", "merge"]]), 2)
+        tokens = Path(str(self.gh_log) + ".tokens").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(set(map(json.loads, tokens)), {"tok-owner"})  # pr view, create, merge: as the project's account
         files = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", "chain/login"],
                                capture_output=True, text=True).stdout.split()
         self.assertTrue({"task1.txt", "test_task1.txt", "task3.txt"} <= set(files))

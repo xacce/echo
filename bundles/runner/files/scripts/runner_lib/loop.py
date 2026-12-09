@@ -1,4 +1,5 @@
-"""The runner's loop: one process watches every agent it started; all state lives in the tasks database."""
+"""The runner's loop: one process watches every agent and every `finish` it started; all state lives in the tasks
+database."""
 import json
 import os
 import subprocess
@@ -11,12 +12,12 @@ from pathlib import Path
 import agents
 from studio_lib.client import Beacon
 from tasks_lib.hooks import move
-from tasks_lib.store import POOL, SCOPE_ENV, Store, TaskError
+from tasks_lib.store import POOL, SCOPE_ENV, Store, TaskError, now
 
 from .db import RunnerDB, ago
 
 DEFAULTS = {"agent": "claude", "model": "opus", "threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
-            "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30}
+            "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30, "finish_minutes": 120}
 MESSAGES = {
     "restarted": "Your previous run stopped unfinished (the runner restarted). Look at what was done and continue "
                  "the task.",
@@ -34,6 +35,18 @@ class Active:
     out: object
     job: dict
     agents_left: list = field(default_factory=list)  # fallbacks not yet tried
+
+
+@dataclass
+class Finishing:
+    """A task type's `finish`, running in the background after its session ended (tests, a PR: minutes)."""
+    rid: int
+    task: int
+    code: int | None  # the session's exit code
+    proc: subprocess.Popen
+    out: object
+    log: Path
+    began: float = field(default_factory=time.time)
 
 
 def agent_chain(task: dict, chosen: dict, cfg: dict) -> list[dict]:
@@ -83,6 +96,7 @@ class Runner:
         self.runs_dir = store.echo / "tasks" / "runs"
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.active: dict[int, Active] = {}
+        self.finishing: dict[int, Finishing] = {}  # run -> its `finish`
         self.pending: list[tuple[int, str]] = []  # (task, message): sessions to continue
         self.waiting: dict[int, tuple[str, float]] = {}  # task -> (why its prepare asked to wait, when)
         self.last_prune = 0.0
@@ -97,15 +111,21 @@ class Runner:
 
     # --- type scripts ---
 
+    def script_env(self) -> dict:
+        return {**os.environ, "ECHO_ROOT": str(self.root), "PYTHONIOENCODING": "utf-8"}
+
     def type_script(self, task: dict, step: str, payload: dict) -> tuple[int, str]:
         script = self.store.workflow.types.get(task["type"])
         if not script:
             return 0, ""
         path = self.store.echo / script
         r = subprocess.run([sys.executable, str(path), step], input=json.dumps(payload, ensure_ascii=False),
-                           capture_output=True, text=True, encoding="utf-8", cwd=self.root,
-                           env={**os.environ, "ECHO_ROOT": str(self.root), "PYTHONIOENCODING": "utf-8"})
+                           capture_output=True, text=True, encoding="utf-8", cwd=self.root, env=self.script_env())
         return r.returncode, (r.stdout if r.returncode == 0 else r.stdout + r.stderr).strip()
+
+    def busy_tasks(self) -> set[int]:
+        """Tasks with a session or a `finish` running."""
+        return {a.task for a in self.active.values()} | {f.task for f in self.finishing.values()}
 
     def block(self, tid: int, reason: str) -> None:
         try:
@@ -190,13 +210,14 @@ class Runner:
         return w is not None and time.time() - w[1] < self.cfg["wait_seconds"]
 
     def take(self) -> None:
-        free = self.cfg["threads"] - len(self.active)
-        busy = {a.task for a in self.active.values()} | {t for t in self.waiting if self.resting(t)}
+        free = self.cfg["threads"] - len(self.active) - len(self.finishing)  # a `finish` runs tests: it takes a place
+        running = self.busy_tasks()
+        busy = running | {t for t in self.waiting if self.resting(t)}
         later = []
         while free > 0 and self.pending:
             tid, msg = self.pending.pop(0)
             if tid in busy:
-                if self.resting(tid):
+                if self.resting(tid) or tid in running:
                     later.append((tid, msg))
                 continue
             if self.launch(tid, msg, resume=True):
@@ -221,9 +242,8 @@ class Runner:
         for t in self.store.find(statuses=[POOL], ready=True):
             if free <= 0:
                 return
-            running = {a.task for a in self.active.values()}
             if any(d in running for d in t["deps"]):
-                continue  # a dependency moved itself to done, but its session and `finish` have not ended yet
+                continue  # a dependency moved itself to done, but its session or `finish` has not ended yet
             if t["id"] not in busy and self.store.claim(t["id"]):
                 if t["id"] not in self.waiting:
                     self.event("took", t["id"], title=t["title"])
@@ -303,25 +323,76 @@ class Runner:
             self.next_agent(task, a.agents_left, {}, prompt if not a.job.get("resume") else "", a.job["message"])
             return
         self.db.end_run(a.rid, "ended", code)
-        rc, out = self.type_script(task, "finish", {"task": task, "run": self.db.run(a.rid)})
+        self.start_finish(task, a.rid, code)
+
+    # --- finish: in the background, the loop goes on ---
+
+    def start_finish(self, task: dict, rid: int, code: int | None) -> None:
+        script = self.store.workflow.types.get(task["type"])
+        if not script:
+            self.after_finish(task["id"], rid, code, 0, "")
+            return
+        payload = self.runs_dir / f"{rid}.finish.json"
+        payload.write_text(json.dumps({"task": task, "run": self.db.run(rid)}, ensure_ascii=False), encoding="utf-8")
+        log = self.runs_dir / f"{rid}.finish.log"
+        out = open(log, "w", encoding="utf-8", errors="replace")
+        with open(payload, encoding="utf-8") as stdin:
+            proc = subprocess.Popen([sys.executable, str(self.store.echo / script), "finish"], stdin=stdin, stdout=out,
+                                    stderr=subprocess.STDOUT, cwd=self.root, env=self.script_env(),
+                                    start_new_session=os.name != "nt")
+        self.db.update_run(rid, finish="running", finish_started=now())
+        self.finishing[rid] = Finishing(rid, task["id"], code, proc, out, log)
+        self.event("finishing", task["id"], rid)
+
+    def watch_finishes(self) -> None:
+        for f in list(self.finishing.values()):
+            rc, why = f.proc.poll(), ""
+            if rc is None:
+                if time.time() - f.began < self.cfg["finish_minutes"] * 60:
+                    continue
+                agents.kill(f.proc)
+                rc, why = f.proc.returncode or 1, f"the finish ran over {self.cfg['finish_minutes']} min and was stopped"
+            self.end_finish(f, rc, why)
+
+    def end_finish(self, f: Finishing, rc: int, why: str = "") -> None:
+        f.out.close()
+        del self.finishing[f.rid]
+        (self.runs_dir / f"{f.rid}.finish.json").unlink(missing_ok=True)
+        out = f.log.read_text(encoding="utf-8", errors="replace").strip()
+        self.after_finish(f.task, f.rid, f.code, rc, why or out)
+
+    def after_finish(self, tid: int, rid: int, code: int | None, rc: int, out: str) -> None:
+        if self.db.run(rid)["finish"]:
+            self.db.update_run(rid, finish="ok" if rc == 0 else "failed")
         if rc != 0:
-            self.event("finish-failed", a.task, a.rid, error=out[-500:])
-        status = self.store.get(a.task)["status"]
-        self.event("ended", a.task, a.rid, status=status)
+            self.event("finish-failed", tid, rid, error=out[-500:])
+        status = self.store.get(tid)["status"]
+        self.event("ended", tid, rid, status=status)
         if status == "work":
-            self.db.end_run(a.rid, "unfinished", code)
+            self.db.end_run(rid, "unfinished", code)
             n = self.cfg["unfinished_limit"]
-            if self.db.recent(a.task, n) == ["unfinished"] * n:
-                self.block(a.task, f"the session ended {n} times in a row with the task still in work")
+            if self.db.recent(tid, n) == ["unfinished"] * n:
+                self.block(tid, f"the session ended {n} times in a row with the task still in work")
             else:
-                self.pending.append((a.task, MESSAGES["unfinished"]))
+                self.pending.append((tid, MESSAGES["unfinished"]))
+
+    def drain(self) -> None:
+        """Waits for the running `finish` scripts: one stopped halfway through a PR is worse than a late stop."""
+        for f in list(self.finishing.values()):
+            self.say(f"waiting for the finish of #{f.task}")
+            f.proc.wait()
+            self.end_finish(f, f.proc.returncode)
 
     # --- the loop ---
 
     def recover(self) -> None:
-        """Runs left open by a runner that is gone: their tasks continue in the same sessions."""
+        """Runs left open by a runner that is gone: their tasks continue in the same sessions; a `finish` it did not
+        see to the end runs again (a type's finish must bear a second run)."""
         for r in self.db.open_runs():
             self.db.end_run(r["id"], "interrupted", None, "the runner stopped")
+        for r in self.db.finishing():
+            self.event("recover-finish", r["task"], r["id"])
+            self.start_finish(self.store.get(r["task"]), r["id"], r["code"])
         for t in self.store.find(statuses=["work"]):
             last = self.db.last_run(t["id"])
             if last and last["state"] == "interrupted":
@@ -340,7 +411,7 @@ class Runner:
         """What Studio shows about this runner; sent with every beat."""
         v = self.store.echo / "VERSION"
         return {"root": str(self.root), "name": self.root.name, "started": self.started, "threads": self.cfg["threads"],
-                "busy": len(self.active), "version": v.read_text(encoding="utf-8").strip() if v.exists() else None}
+                "busy": len(self.active) + len(self.finishing), "version": v.read_text(encoding="utf-8").strip() if v.exists() else None}
 
     def run(self, once: bool = False) -> int:
         why = self.db.acquire(self.cfg["threads"])
@@ -349,14 +420,16 @@ class Runner:
             return 1
         self.started = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.event("runner-started", threads=self.cfg["threads"])
+        pulse = self.db.pulse().start()
         beacon = Beacon(self.studio_info, self.say).start()
         try:
             self.recover()
-            while self.db.beat():
+            while not self.db.stop_asked():
                 self.prune()
                 self.watch()
+                self.watch_finishes()
                 self.take()
-                if once and not self.active and not self.pending:
+                if once and not self.active and not self.pending and not self.finishing:
                     break
                 time.sleep(self.cfg["poll_seconds"])
         except KeyboardInterrupt:
@@ -364,7 +437,12 @@ class Runner:
         finally:
             for a in list(self.active.values()):
                 self.stop(a, "interrupted", "the runner stopped")
+            try:
+                self.drain()
+            except KeyboardInterrupt:
+                pass  # left running: the next start runs them again
             self.db.release()
+            pulse.stop()
             beacon.stop()
             self.event("runner-stopped")
         return 0
@@ -383,6 +461,12 @@ def status(store: Store) -> dict:
                      "backend": run["backend"], "model": run["model"], "session": run["session"], "chat": run["chat"],
                      "log": run["log"], "cwd": run["cwd"], "started": run["started"],
                      "seconds": round(ago(run["started"])), "last_activity": last})
+    finishing = []
+    for run in db.finishing():
+        t = store.get(run["task"])
+        finishing.append({"run": run["id"], "task": t["id"], "title": t["title"], "status": t["status"],
+                          "started": run["finish_started"], "seconds": round(ago(run["finish_started"])),
+                          "log": str(Path(run["log"]).with_suffix(".finish.log")) if run["log"] else None})
     return {"alive": db.alive(), "pid": r["pid"] if r else None, "host": r["host"] if r else None,
             "started": r["started"] if r else None, "heartbeat": r["heartbeat"] if r else None,
-            "threads": r["threads"] if r else None, "runs": runs}
+            "threads": r["threads"] if r else None, "runs": runs, "finishing": finishing}

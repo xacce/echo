@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,21 @@ elif step == "finish":
         tasks("section", work, "notes", "Rename the handler.")
         tasks("move", work, "repeat")
         tasks("move", str(t["id"]), "open")
+"""
+
+# Type `slow`: its `finish` (or, with the task's field hold=prepare, its `prepare`) logs itself and waits for the
+# gate file, then marks the task.
+SLOW_TYPE = """import json, os, subprocess, sys, time
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+tid = str(data["task"]["id"])
+if step == data["task"]["fields"].get("hold", "finish"):
+    with open(os.environ["FINISH_LOG"], "a", encoding="utf-8") as f:
+        f.write(json.dumps({"task": int(tid), "step": step, "pid": os.getpid()}) + "\\n")
+    while not os.path.exists(os.environ["FINISH_GATE"]):
+        time.sleep(0.1)
+if step == "finish":
+    subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", "field", tid, "finished",
+                    str(data["task"]["fields"].get("finished", 0) + 1)], check=True, capture_output=True)
 """
 
 
@@ -216,6 +232,108 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("Rename the handler.", calls[2]["prompt"])
         self.assertEqual([self.task(t)["status"] for t in (1, 2)], ["done", "done"])
         self.assertEqual(self.task(2)["fields"]["rounds"], 2)
+
+    def slow_type(self) -> None:
+        (self.repo / "_echo/scripts/slow_type.py").write_text(SLOW_TYPE, encoding="utf-8")
+        (self.repo / "_echo/scripts/tasks.d/slow.json").write_text(
+            json.dumps({"types": {"slow": "scripts/slow_type.py"}}), encoding="utf-8")
+        self.finish_log, self.gate = self.tmp / "finish.jsonl", self.tmp / "gate"
+
+    def holding(self) -> list[dict]:
+        if not self.finish_log.exists():
+            return []
+        return [json.loads(x) for x in self.finish_log.read_text(encoding="utf-8").splitlines()]
+
+    def status(self) -> dict:
+        return json.loads(self.echo("runner", "status", "--json").stdout)
+
+    def bg(self, *args) -> subprocess.Popen:
+        e = {**self.env(), "FINISH_LOG": str(self.finish_log), "FINISH_GATE": str(self.gate)}
+        p = subprocess.Popen([sys.executable, "_echo/echo.py", "run", "runner", "start", *args], cwd=self.repo,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=e)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        return p
+
+    def assert_beats(self) -> None:
+        first = self.status()["heartbeat"]
+        self.wait(lambda: self.status()["heartbeat"] != first, "a fresh heartbeat")
+        self.assertTrue(self.status()["alive"])
+
+    def test_finish_runs_in_the_background(self):
+        self.slow_type()
+        self.add("A", "--type", "slow")
+        self.add("B", "--type", "slow")
+        self.add("After A", "--dep", "1")
+        self.tasks("release", "3")
+        self.tasks("release", "2")
+        p = self.bg("--once")
+        self.wait(lambda: len(self.holding()) == 2, "two finishes running at once")
+        self.assertEqual({h["task"] for h in self.holding()}, {1, 2})
+        self.assert_beats()
+        st = self.status()
+        self.assertEqual(sorted(f["task"] for f in st["finishing"]), [1, 2])
+        self.add("Meanwhile")
+        self.tasks("release", "4")
+        self.wait(lambda: self.task(4)["status"] == "done", "a task to run while the finishes wait")
+        self.assertNotIn(3, [c["task"] for c in self.calls()])  # its dependency's finish still runs
+        self.assertIsNone(p.poll())  # --once waits for the finishes
+        self.gate.touch()
+        p.wait(timeout=60)
+        self.assertEqual([self.task(t)["status"] for t in (1, 2, 3, 4)], ["done"] * 4)
+        self.assertEqual([self.task(t)["fields"]["finished"] for t in (1, 2)], [1, 1])
+        self.assertEqual(self.status()["finishing"], [])
+        calls = [c["task"] for c in self.calls()]
+        self.assertGreater(calls.index(3), calls.index(4))
+
+    def test_long_prepare_keeps_the_heartbeat(self):
+        self.slow_type()
+        self.add("A", "--type", "slow", "--field", "hold=prepare")
+        self.tasks("release", "1")
+        p = self.bg("--once")
+        self.wait(lambda: self.holding(), "the prepare to hold")
+        self.assert_beats()
+        self.assertIn("already running", self.echo("runner", "start", check=False).stderr)
+        self.gate.touch()
+        p.wait(timeout=60)
+        self.assertEqual(self.task(1)["status"], "done")
+
+    def test_stop_waits_for_the_finish(self):
+        self.slow_type()
+        self.add("A", "--type", "slow")
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: self.holding(), "the finish to start")
+        self.echo("runner", "stop")
+        self.gate.touch()
+        p.wait(timeout=60)
+        self.assertEqual(self.task(1)["fields"]["finished"], 1)
+        self.assertEqual(self.status()["finishing"], [])
+        self.assertIn("ended", self.events(1))
+
+    def test_finish_cut_by_a_dead_runner_runs_again(self):
+        self.slow_type()
+        self.add("A", "--type", "slow")
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: self.holding(), "the finish to start")
+        orphan = self.holding()[0]["pid"]
+        for pid in (self.status()["pid"], orphan):  # the runner (echo.py runs it as a child) and its finish
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)] if os.name == "nt" else ["kill", "-9", str(pid)],
+                           capture_output=True)
+        p.wait()
+        db = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")
+        with db:  # a minute has passed: the dead runner's place is free
+            db.execute("UPDATE runner SET heartbeat='2000-01-01T00:00:00+00:00'")
+        db.close()
+        self.gate.touch()
+        e = {**self.env(), "FINISH_LOG": str(self.finish_log), "FINISH_GATE": str(self.gate)}
+        r = subprocess.run([sys.executable, "_echo/echo.py", "run", "runner", "start", "--once"], cwd=self.repo,
+                           capture_output=True, text=True, encoding="utf-8", env=e, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("recover-finish", self.events(1))
+        self.assertEqual(self.task(1)["fields"]["finished"], 1)
+        self.assertEqual(len(self.calls()), 1)  # the session is not run again
+        self.assertEqual(self.status()["finishing"], [])
 
     def test_prepare_failure_blocks(self):
         (self.repo / "_echo/scripts/bad_type.py").write_text("import sys\nprint('no input')\nsys.exit(1)\n",

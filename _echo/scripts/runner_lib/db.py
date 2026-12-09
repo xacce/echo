@@ -2,6 +2,8 @@
 import json
 import os
 import socket
+import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 
 from tasks_lib.store import Store, now
@@ -11,11 +13,12 @@ CREATE TABLE IF NOT EXISTS runner (id INTEGER PRIMARY KEY CHECK (id = 1), pid IN
     heartbeat TEXT, threads INTEGER, stop INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, backend TEXT, model TEXT,
     session TEXT, chat TEXT, log TEXT, cwd TEXT, pid INTEGER, started TEXT NOT NULL, ended TEXT, code INTEGER,
-    state TEXT NOT NULL, note TEXT);
+    state TEXT NOT NULL, note TEXT, finish TEXT, finish_started TEXT);
 CREATE TABLE IF NOT EXISTS runner_events (id INTEGER PRIMARY KEY, time TEXT NOT NULL, task INTEGER, run INTEGER,
     event TEXT NOT NULL, data TEXT NOT NULL);
 """
 DEAD_AFTER = 60  # seconds without a heartbeat: the runner is gone
+BEAT_SECONDS = 5
 
 
 def ago(iso: str | None) -> float:
@@ -29,6 +32,11 @@ class RunnerDB:
         self.store = store
         self.db = store.db
         self.db.executescript(SCHEMA)
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(runs)")}
+        with self.db:
+            for col in ("finish", "finish_started"):
+                if col not in have:  # a database made before finish ran in the background
+                    self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
 
     def event(self, event: str, task: int | None = None, run: int | None = None, **data) -> None:
         with self.db:
@@ -68,8 +76,14 @@ class RunnerDB:
         """Heartbeat; False when a stop was asked."""
         with self.db:
             self.db.execute("UPDATE runner SET heartbeat=? WHERE id=1", (now(),))
+        return not self.stop_asked()
+
+    def stop_asked(self) -> bool:
         r = self.row()
-        return not r["stop"]
+        return r is None or bool(r["stop"])
+
+    def pulse(self) -> "Pulse":
+        return Pulse(self.db.execute("PRAGMA database_list").fetchone()["file"])
 
     def release(self) -> None:
         with self.db:
@@ -103,6 +117,10 @@ class RunnerDB:
     def open_runs(self) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM runs WHERE ended IS NULL ORDER BY id")]
 
+    def finishing(self) -> list[dict]:
+        """Runs whose session ended and whose type's `finish` has not."""
+        return [dict(r) for r in self.db.execute("SELECT * FROM runs WHERE finish='running' ORDER BY id")]
+
     def last_run(self, task: int) -> dict | None:
         r = self.db.execute("SELECT * FROM runs WHERE task=? ORDER BY id DESC LIMIT 1", (task,)).fetchone()
         return dict(r) if r else None
@@ -124,3 +142,35 @@ class RunnerDB:
                     if r[0]]
             self.db.execute("DELETE FROM runs WHERE ended IS NOT NULL AND ended < ?", (cut,))
         return logs
+
+
+class Pulse:
+    """The heartbeat in a thread of its own, on a connection of its own: the loop may wait on a `prepare`, and the
+    runner must not look gone meanwhile (a second runner would take its place)."""
+
+    def __init__(self, path: str, every: float = BEAT_SECONDS):
+        self.path, self.every = path, every
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+
+    def start(self) -> "Pulse":
+        self.thread.start()
+        return self
+
+    def loop(self) -> None:
+        db = sqlite3.connect(self.path, timeout=30)
+        try:
+            while True:
+                try:
+                    with db:
+                        db.execute("UPDATE runner SET heartbeat=? WHERE id=1 AND pid=?", (now(), os.getpid()))
+                except sqlite3.Error:
+                    pass  # a busy database: the next beat
+                if self.stopping.wait(self.every):
+                    return
+        finally:
+            db.close()
+
+    def stop(self) -> None:
+        self.stopping.set()
+        self.thread.join()

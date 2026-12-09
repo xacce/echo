@@ -138,7 +138,9 @@ class TestsBundleTests(unittest.TestCase):
         git(self.repo, "remote", "set-head", "origin", "main")
 
     def echo(self, *args: str, **env) -> subprocess.CompletedProcess:
-        e = {**os.environ, "ECHO_GH": str(self.tmp / "fake_gh.py"), "FAKE_GH_LOG": str(self.tmp / "gh.log"),
+        # what a run of echo's own tests (matt-flow's) sets for its project must not steer this temporary project
+        outer = {k: v for k, v in os.environ.items() if k not in ("ECHO_PR_BASE", "ECHO_TESTS_NOT")}
+        e = {**outer, "ECHO_GH": str(self.tmp / "fake_gh.py"), "FAKE_GH_LOG": str(self.tmp / "gh.log"),
              "FAKE_RUN_LOG": str(self.runs), **env}
         return subprocess.run([sys.executable, str(self.repo / "_echo/echo.py"), *args], cwd=self.repo,
                               capture_output=True, text=True, env=e)

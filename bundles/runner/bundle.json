@@ -1,6 +1,6 @@
 {
  "name": "runner",
- "version": "9",
+ "version": "10",
  "description": "Runs the tasks of the task system with agents: one runner per project, long sessions.",
  "includes": [
   "tasks",

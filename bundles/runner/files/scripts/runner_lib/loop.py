@@ -19,7 +19,7 @@ from .db import RunnerDB, ago
 
 DEFAULTS = {"agent": "claude", "model": "opus", "threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
             "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30, "finish_minutes": 120,
-            "limit_minutes": 15, "ttl": "1h"}
+            "limit_minutes": 15, "ttl": "1h", "network_retries": 3}
 TTL_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"  # claude's prompt cache: 5m or 1h
 MESSAGES = {
     "restarted": "Your previous run stopped unfinished (the runner restarted). Look at what was done and continue "
@@ -27,6 +27,7 @@ MESSAGES = {
     "stuck": "Nothing happened in your session for a long time ({why}). Continue the task.",
     "unfinished": "The task is still in work. Finish it and move it to done, or to blocked with the reason.",
     "limited": "Your previous run stopped: the agent hit its usage limit, which has reset now. Continue the task.",
+    "network": "Your previous run stopped on a network error. Look at what was done and continue the task.",
     "repeat": "The task has new notes:\n\n{notes}\n\nContinue the task; move it to done again when it is done.",
 }
 
@@ -118,6 +119,7 @@ class Runner:
         self.finishing: dict[int, Finishing] = {}  # run -> its `finish`
         self.pending: list[tuple[int, str]] = []  # (task, message): sessions to continue
         self.waiting: dict[int, tuple[str, float]] = {}  # task -> (why its prepare asked to wait, when)
+        self.retries: dict[int, int] = {}  # task -> network errors in a row
         self.last_prune = 0.0
 
     def say(self, text: str) -> None:
@@ -364,7 +366,7 @@ class Runner:
         if task["status"] == "dropped":
             self.db.end_run(a.rid, "cancelled", code)
             return
-        if code != 0 and task["status"] == "work" and self.limited(a, task, code):
+        if code != 0 and task["status"] == "work" and (self.limited(a, task, code) or self.retried(a, code)):
             return
         if code != 0 and task["status"] == "work":
             self.db.end_run(a.rid, "failed", code)
@@ -372,6 +374,7 @@ class Runner:
             prompt = Path(a.job["prompt_file"]).read_text(encoding="utf-8")
             self.next_agent(task, a.agents_left, {}, prompt if not a.job.get("resume") else "", a.job["message"])
             return
+        self.retries.pop(a.task, None)
         self.db.end_run(a.rid, "ended", code)
         self.start_finish(task, a.rid, code)
 
@@ -394,6 +397,20 @@ class Runner:
             self.next_agent(task, rest, {}, prompt if not a.job.get("resume") else "", a.job["message"])
         else:
             self.pending.append((a.task, MESSAGES["limited"]))
+        return True
+
+    def retried(self, a: Active, code: int) -> bool:
+        """The agent stopped on a network error: not the task's fault. The same agent goes on with it (its session,
+        when it got as far as one), up to `network_retries` times until a run ends well, then the fallbacks."""
+        log = Path(a.job["log"])
+        n = self.retries.get(a.task, 0)
+        text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+        if n >= self.cfg["network_retries"] or not agents.network_error(text):
+            return False
+        self.retries[a.task] = n + 1
+        self.db.end_run(a.rid, "interrupted", code, "network error")
+        self.event("retry", a.task, a.rid, backend=a.job["backend"], attempt=n + 1)
+        self.pending.append((a.task, MESSAGES["network"]))
         return True
 
     # --- finish: in the background, the loop goes on ---

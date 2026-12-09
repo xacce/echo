@@ -2,9 +2,9 @@
  "agents": {
   "includes": [],
   "items": {
-   "file:scripts/agents.py": "7ba4ba76029e645f"
+   "file:scripts/agents.py": "667e873eb37c68fa"
   },
-  "version": "8"
+  "version": "9"
  },
  "catalog": {
   "generated": [
@@ -173,12 +173,12 @@
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "f594ef99f3a3e623",
-   "file:scripts/runner.py": "66c94a16d2e14074",
+   "file:knowledge/runner.md": "63a398fc7fee732b",
+   "file:scripts/runner.py": "78db45b77ddf2b76",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "f066996e784ce968"
+   "file:scripts/runner_lib/loop.py": "9c79c80e9123251f"
   },
-  "version": "9"
+  "version": "10"
  },
  "studio": {
   "includes": [],

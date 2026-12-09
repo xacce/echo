@@ -31,6 +31,13 @@ if mode == "limit" and not os.path.exists(os.environ["AGENT_LOG"] + ".limited"):
     open(os.environ["AGENT_LOG"] + ".limited", "w").close()
     print("Claude AI usage limit reached|" + str(int(time.time()) + 3))
     sys.exit(1)
+if mode in ("net", "net-always"):
+    tries = os.environ["AGENT_LOG"] + ".net"
+    n = int(open(tries).read()) if os.path.exists(tries) else 0
+    if mode == "net-always" or n == 0:
+        open(tries, "w").write(str(n + 1))
+        print("Error: read ECONNRESET")
+        sys.exit(1)
 if mode == "silent":
     time.sleep(600)
 if mode == "lazy":
@@ -185,6 +192,23 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("usage limit, which has reset now", second["prompt"])
         self.assertEqual([r[0] for r in sqlite3.connect(self.repo / "_echo/tasks/tasks.db").execute(
             "SELECT state FROM runs ORDER BY id")], ["limited", "ended"])
+
+    def test_network_error_retries_the_same_agent(self):
+        self.add("A", "--field", "mode=net", "--field", f'fallback=["script:{(self.tmp / 'fail.py').as_posix()}"]')
+        self.tasks("release", "1")
+        self.run_once()
+        self.assertEqual(self.task(1)["status"], "done")
+        self.assertEqual([c["mode"] for c in self.calls()], ["net", "net"])
+        self.assertIn("retry", self.events(1))
+        self.assertNotIn("fallback", self.events(1))
+
+    def test_network_error_retries_then_falls_back(self):
+        self.add("A", "--field", "mode=net-always", "--field", f"fallback=[\"script:{self.agent.as_posix()}\"]")
+        self.tasks("release", "1")
+        self.run_once()
+        self.assertEqual(len(self.calls()), 5)  # the first run, 3 retries, then the fallback (also net-always)
+        self.assertEqual(self.task(1)["status"], "blocked")
+        self.assertIn("fallback", self.events(1))
 
     def test_usage_limit_shows_in_status(self):
         self.configure(limit_minutes=1)

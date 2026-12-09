@@ -365,42 +365,85 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("needs a newer tasks bundle", r.stderr)
 
-    @tags("medium")
-    def test_a_higher_priority_is_picked_more_often_and_none_is_left_out(self):
-        code = '''
-import random, sys
-sys.path.insert(0, '_echo/scripts')
-from runner_lib.loop import pick_ready
-fields = [{}, {'priority': 4}, {'priority': -4}, {'priority': 1000}]
-ready = [{'id': i, 'fields': f} for i, f in enumerate(fields)]
-rng, count = random.Random(7), dict.fromkeys(range(4), 0)
-for _ in range(20000):
-    count[pick_ready(ready, rng)['id']] += 1
-print(count)
-'''
+    def pick_counts(self, setup: str, draws: int) -> dict:
+        """`pick_ready` called `draws` times on the ready tasks that `setup` (Python, makes `ready`) builds, with a
+        seeded generator (the same counts every run); {id: how often it was picked}."""
+        code = "\n".join([
+            "import json, random, sys",
+            "sys.path.insert(0, '_echo/scripts')",
+            "from runner_lib.loop import pick_ready",
+            setup,
+            "rng, count = random.Random(7), {}",
+            f"for _ in range({draws}):",
+            "    t = pick_ready(ready, rng)['id']",
+            "    count[t] = count.get(t, 0) + 1",
+            "print(json.dumps(count))"])
         r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        count = eval(r.stdout)  # {id: how often}
-        self.assertTrue(all(n > 0 for n in count.values()), count)  # nothing starves, -4 included
+        return {int(k): v for k, v in json.loads(r.stdout).items()}
+
+    @tags("medium")
+    def test_a_higher_priority_is_picked_more_often_and_none_is_left_out(self):
+        count = self.pick_counts("ready = [{'id': i, 'fields': {'priority': p}} for i, p in enumerate((0, 4, -4, 10))]",
+                                 20000)
+        self.assertTrue(all(count.get(i, 0) > 0 for i in range(4)), count)  # nothing starves, -4 included
         self.assertGreater(count[1], 3 * count[0])  # 1.5 ** 4 = 5 times the default's weight
         self.assertGreater(count[0], 3 * count[2])  # and the default 5 times a -4
-        self.assertAlmostEqual(count[3] / count[1], 1.5 ** 6, delta=1.5 ** 6 / 4)  # 1000 counts as 10
-        self.assertGreater(count[1], count[0] + count[2])  # a higher priority is taken first in most picks
+        self.assertAlmostEqual(count[3] / count[1], 1.5 ** 6, delta=1.5 ** 6 / 4)
+        self.assertGreater(count[3], count[0] + count[1] + count[2])  # the highest is taken first in most picks
+
+    @tags("medium")
+    def test_a_priority_does_not_fade_in_a_long_queue(self):
+        # one p3 task among 30 p0 tasks: the level weighs 1.5 ** 3 against 1, whatever the number of tasks in it
+        count = self.pick_counts("ready = [{'id': i, 'fields': {'priority': 3 if i == 0 else 0}} for i in range(31)]",
+                                 4000)
+        self.assertAlmostEqual(count[0] / 4000, 3.375 / 4.375, delta=0.04)  # 77%, not 3.375 / 33.375 = 10%
+        self.assertEqual(max(i for i in count), 1)  # of the p0 level the lowest id goes: 1; no other
 
     @tags("medium")
     def test_equal_priorities_go_lowest_id_first(self):
-        code = '''
-import random, sys
-sys.path.insert(0, '_echo/scripts')
-from runner_lib.loop import pick_ready
-rng = random.Random(3)
-for fields in ({}, {'priority': 3}, {'priority': 'high'}):  # no priority, the same one, not an integer: all equal
-    ready = [{'id': i, 'fields': fields} for i in (4, 7, 9)]
-    print([pick_ready(ready, rng)['id'] for _ in range(200)].count(4), end=' ')
-'''
-        r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, timeout=60)
+        for fields in ("{}", "{'priority': 3}", "{'priority': 'high'}", "{'priority': 11}"):  # all equal to each other
+            count = self.pick_counts(f"ready = [{{'id': i, 'fields': {fields}}} for i in (4, 7, 9)]", 200)
+            self.assertEqual(count, {4: 200}, fields)
+
+    @tags("slow")
+    def test_the_runner_takes_its_places_by_the_pick(self):
+        # one place, two ready tasks (p0, p5), a held p10 task and a p10 task whose dependency is not done
+        self.add("Plain")
+        self.add("High", "--field", "priority=5")
+        self.add("Held", "--field", "priority=10")
+        self.add("Dep")
+        self.add("Waits", "--field", "priority=10", "--dep", "4")
+        for tid in "1235":
+            self.tasks("release", tid)
+        self.tasks("move", "4", "work")  # taken by someone: Waits has to wait for it
+        self.tasks("chain", "3", "suspend")
+        code = "\n".join([
+            "import json, os, random, sys",
+            "sys.path.insert(0, '_echo/scripts')",
+            "from pathlib import Path",
+            "from runner_lib.loop import Runner",
+            "from tasks_lib.store import Store, main_checkout",
+            "class Probe(Runner):",
+            "    taken = []",
+            "    def launch(self, tid, message='', resume=False):",
+            "        self.taken.append(tid)",
+            "        return True",
+            "root = Path('.').resolve()",
+            "store = Store(main_checkout(root))",
+            "store.claim = lambda tid: True  # nothing changes: the same tasks are ready at every call",
+            "r = Probe(root, store, {'threads': 1}, out=open(os.devnull, 'w'), rng=random.Random(11))",
+            "for _ in range(600):",
+            "    r.take()",
+            "print(json.dumps(r.taken))"])
+        r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, timeout=120,
+                           env=self.env())
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.split(), ["200", "200", "200"])
+        taken = json.loads(r.stdout)
+        self.assertEqual(len(taken), 600)  # one place, one launch per call
+        self.assertEqual(set(taken), {1, 2})  # not the held task, not the one waiting for its dependency
+        self.assertGreater(taken.count(2), 3 * taken.count(1))  # 1.5 ** 5 = 7.6 times the weight; and 1 is still taken
+        self.assertGreater(taken.count(1), 0)
 
     @tags("slow")
     def test_a_low_priority_task_still_runs_with_a_single_place(self):
@@ -516,7 +559,7 @@ for fields in ({}, {'priority': 3}, {'priority': 'high'}):  # no priority, the s
         self.assertEqual(self.status()["finishing"], [])
         self.assertIn("ended", self.events(1))
 
-    @tags("slow")
+    @tags("medium")
     def test_finish_cut_by_a_dead_runner_runs_again(self):
         self.slow_type()
         self.add("A", "--type", "slow")

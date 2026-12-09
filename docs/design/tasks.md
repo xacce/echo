@@ -44,12 +44,18 @@ runner to run it; the runner walks the graph, calling each task's type script ar
   the chains, Studio shows a `suspended` tag (read only: resuming is a CLI command), and `run slots status`, which
   asks `run tasks chains --suspended`, shows a slot reserved for TASK `<id>` or `t<id>` as held by a suspended chain (its
   branch and worktree live in the slot, so the slot stays reserved).
-- **Priority**: the field `priority`, an integer, 0 by default, checked on every write (`add --field`, `field`,
-  `release ID --priority N` on every unfinished task of the chain, `priority` per task or per plan in `mattflow plan`).
-  When a place is free, the runner picks among the ready tasks at random with the weight 1.5 ** priority (priority
-  clamped to +-10): a higher priority wins more often, a lower one still gets taken, nothing starves, and among
-  tasks of one priority the lowest id goes first, so without priorities nothing changes. It is a chance, not an order: a strict order is
-  dependencies. `list` prints `pN`, Studio a tag; the runner needs tasks 9 (it says so and stops otherwise).
+- **Priority**: the field `priority`, an integer from -10 to 10, 0 by default, refused on every write otherwise
+  (`add --field`, `field`, `release ID --priority N`, `priority` per task or per plan in `mattflow plan`; one rule,
+  `priority_problem` in the store). `release --priority N` sets it on every unfinished task of the chain in one
+  transaction, replacing a priority set before; 0 removes the field. A `priority` field that is no priority (an old
+  value, or imported: import skips the check) counts as 0 and `list`/`show` say so. When a place is free the runner
+  first continues sessions and takes `repeat` tasks (finishing started work is cheap and priority does not choose
+  among them), then draws a priority level among the ready open tasks with the weight 1.5 ** priority per level, not
+  per task (so one urgent task does not fade in a long queue: {p3: 1 task, p0: 30 tasks} gives the p3 task 77% of the
+  picks), and takes the lowest id of the level. A higher level wins more often, a lower one still gets taken, nothing
+  starves (the weakest level has 1/57 of the strongest), and without priorities nothing changes. It is a chance, not an
+  order: a strict order is dependencies. `list` prints `pN`, Studio a tag; the runner needs tasks 9 (it says so and
+  stops otherwise).
 - **Fields**: free key-value data. A task carries which agent should preferably run it and the fallback agents
   (another backend when the first is out of limits or fails).
 - **Sections**: free, name -> text. A section can open at a status: shown by `show` from that status on (this is

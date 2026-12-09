@@ -13,7 +13,7 @@ how we know it is done", "test_wishes": "...", "after": ["other key"], "agent": 
 Every task becomes a `work` task, a `tests` task after it and a `human-check` task after that (both with the field
 `work`); a task with `after` depends on the human checks of those tasks; a `tests-slow` task depends on every human
 check and the last `chain-end` task on it. Branch: chain/<name>.
-Priority (an integer, default 0; the runner takes a higher one more often among ready tasks): "priority" of the plan
+Priority (an integer from -10 to 10, default 0; the runner takes a higher one more often): "priority" of the plan
 is for every task without its own, and for the tests-slow and chain-end tasks; a task's own is for its work, tests
 and human-check tasks.
 
@@ -56,6 +56,7 @@ sys.path.insert(0, str(HERE))
 
 import gh_account  # noqa: E402  (bundle pr, through slots)
 from gh_account import gh  # noqa: E402
+from tasks_lib.store import priority_problem  # noqa: E402  (bundle tasks)
 
 ECHO =HERE.parent / "echo.py"
 MAX_ROUNDS = 3
@@ -121,8 +122,8 @@ def section(task: dict, name: str) -> str:
 
 def priority_of(item: dict, what: str, default: int = 0) -> int:
     p = item.get("priority", default)
-    if not isinstance(p, int) or isinstance(p, bool):
-        raise FlowError(f"{what}: priority must be an integer, got {json.dumps(p)}")
+    if priority_problem(p):
+        raise FlowError(f"{what}: {priority_problem(p)}")
     return p
 
 

@@ -120,19 +120,20 @@ def need_chains(store: Store) -> None:
 
 
 def pick_ready(ready: list[dict], rng: random.Random) -> dict:
-    """One of the ready tasks, at random, weighted by priority: a higher one is taken more often, no one starves.
-    Among tasks of one priority the first of `ready` (the lowest id) goes, as before priorities existed."""
-    prio = [tasks_store.priority_of(t["fields"]) for t in ready]
-    chosen = rng.choices(range(len(ready)), weights=[tasks_store.priority_weight(p) for p in prio])[0]
-    return ready[prio.index(prio[chosen])]
+    """The ready task for a free place. A priority level is drawn at random, each weighing 1.5 ** priority however
+    many tasks it holds (so a lone urgent task does not fade in a long queue); of the level the first of `ready`
+    (the lowest id) goes, as before priorities existed. A higher level is taken more often, none starves."""
+    levels = sorted({tasks_store.priority_of(t["fields"]) for t in ready})
+    level = rng.choices(levels, weights=[tasks_store.priority_weight(p) for p in levels])[0]
+    return next(t for t in ready if tasks_store.priority_of(t["fields"]) == level)
 
 
 class Runner:
-    def __init__(self, root: Path, store: Store, cfg: dict, out=sys.stdout):
+    def __init__(self, root: Path, store: Store, cfg: dict, out=sys.stdout, rng: random.Random | None = None):
         need_chains(store)
         self.root, self.store, self.cfg, self.out = root, store, {**DEFAULTS, **cfg}, out
         self.db = RunnerDB(store)
-        self.rng = random.Random()  # which ready task a free place goes to
+        self.rng = rng or random.Random()  # which ready task a free place goes to (tests give a seeded one)
         self.runs_dir = store.echo / "tasks" / "runs"
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.active: dict[int, Active] = {}

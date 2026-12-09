@@ -343,11 +343,12 @@ class MattFlowPlanTests(unittest.TestCase):
         self.assertEqual(list(prio.values()), [5, 5, 5, 2, 2, 2, 2, 2], prio)
         for key, own in (("a", 5), ("b", 2)):
             self.assertEqual({prio[made["tasks"][key][k]] for k in ("work", "tests", "check")}, {own})
-        plan.write_text(json.dumps({"name": "q", "tasks": [{"key": "a", "title": "A", "priority": "high"}]}),
-                        encoding="utf-8")
-        r = self.run_echo("mattflow", "plan", str(plan), check=False)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("priority must be an integer", r.stderr)
+        for bad in ("high", 11):
+            plan.write_text(json.dumps({"name": "q", "tasks": [{"key": "a", "title": "A", "priority": bad}]}),
+                            encoding="utf-8")
+            r = self.run_echo("mattflow", "plan", str(plan), check=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("priority must be an integer from -10 to 10", r.stderr)
         self.assertEqual(len(json.loads(self.run_echo("tasks", "list", "--json").stdout)), made["end"])  # nothing was made
 
 

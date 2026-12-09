@@ -36,24 +36,33 @@ POOL = "open"  # a task the runner may take once its dependencies are done
 SCOPE_ENV = "ECHO_TASK_SCOPE"  # set by whoever runs an agent on one task: the agent then sees only that task
 MODES = ("static", "dynamic")  # a chain's plan is fixed once released, or may grow
 FINISHED = ("done", "dropped")  # a chain whose root is here holds nothing any more
-PRIORITY_STEP = 1.5  # one point of priority multiplies the chance to be taken by this
-PRIORITY_CLAMP = 10  # points beyond this count as this many: the weight stays a plain float, nothing starves
+PRIORITY_STEP = 1.5  # one point of priority multiplies the chance of its level by this
+PRIORITY_LIMIT = 10  # a priority is an integer within +-this, so the weakest level still has 1/57 of the strongest
+
+
+def priority_problem(value) -> str | None:
+    """Why `value` is no priority (an integer within +-PRIORITY_LIMIT); None when it is one."""
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) <= PRIORITY_LIMIT:
+        return None
+    return (f"priority must be an integer from -{PRIORITY_LIMIT} to {PRIORITY_LIMIT}, "
+            f"got {json.dumps(value, ensure_ascii=False)}")
 
 
 def priority_of(fields: dict) -> int:
-    """The task's priority: the field `priority` (an integer), 0 when absent or not an integer."""
+    """The task's priority: the field `priority`, 0 when absent or not a priority (an old or imported value)."""
     p = fields.get("priority", 0)
-    return p if isinstance(p, int) and not isinstance(p, bool) else 0
+    return 0 if priority_problem(p) else p
 
 
 def priority_weight(priority: int) -> float:
-    """How likely a task is taken among the ready ones: PRIORITY_STEP ** priority, within +-PRIORITY_CLAMP."""
-    return PRIORITY_STEP ** max(-PRIORITY_CLAMP, min(PRIORITY_CLAMP, priority))
+    """The chance of a priority level among the ready tasks: PRIORITY_STEP ** priority."""
+    return PRIORITY_STEP ** priority
 
 
 def check_field(key: str, value) -> None:
-    if key == "priority" and (not isinstance(value, int) or isinstance(value, bool)):
-        raise TaskError(f"priority must be an integer, got {json.dumps(value, ensure_ascii=False)}")
+    problem = priority_problem(value) if key == "priority" else None
+    if problem:
+        raise TaskError(problem)
 
 
 class TaskError(Exception):
@@ -420,12 +429,24 @@ class Store:
         if not remove:
             check_field(key, value)
         with self.db:
-            if remove:
-                self.db.execute("DELETE FROM fields WHERE task=? AND key=?", (tid, key))
-            else:
-                self.db.execute("INSERT OR REPLACE INTO fields VALUES (?,?,?)",
-                                (tid, key, json.dumps(value, ensure_ascii=False)))
-            self._log(tid, "field_removed" if remove else "field_set", key=key, value=None if remove else value)
+            self._set_field(tid, key, value, remove)
+
+    def _set_field(self, tid: int, key: str, value, remove: bool) -> None:
+        if remove:
+            self.db.execute("DELETE FROM fields WHERE task=? AND key=?", (tid, key))
+        else:
+            self.db.execute("INSERT OR REPLACE INTO fields VALUES (?,?,?)",
+                            (tid, key, json.dumps(value, ensure_ascii=False)))
+        self._log(tid, "field_removed" if remove else "field_set", key=key, value=None if remove else value)
+
+    def set_priority(self, tids: list[int], value: int) -> None:
+        """The same priority on every task of `tids`, all or none; 0 removes the field (the default)."""
+        check_field("priority", value)
+        for tid in tids:
+            self._writable(tid)
+        with self.db:
+            for tid in tids:
+                self._set_field(tid, "priority", value, remove=value == 0)
 
     def section(self, tid: int, name: str, text: str | None, opens_at: str | None = None,
                 append: bool = False) -> None:

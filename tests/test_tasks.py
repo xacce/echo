@@ -174,13 +174,33 @@ class TaskTests(unittest.TestCase):
         self.out("field", "1", "priority", "--remove")
         self.assertEqual(self.js("show", "1")["priority"], 0)
         self.assertNotIn(" p", self.out("list").splitlines()[0])
-        for bad in ("high", "1.5", "true", "[1]", "null"):
+        for bad in ("high", "1.5", "true", "[1]", "null", "11", "-11", "1000"):
             r = self.run_tasks("field", "1", "priority", bad, check=False)
             self.assertEqual(r.returncode, 1, bad)
             self.assertIn("priority must be an integer", r.stderr)
+        self.assertIn("from -10 to 10", self.run_tasks("field", "1", "priority", "11", check=False).stderr)
+        self.out("field", "1", "priority", "10")
+        self.out("field", "1", "priority", "-10")
         self.assertIn("priority must be an integer",
                       self.run_tasks("add", "Bad", "--field", "priority=often", check=False).stderr)
         self.assertEqual(len(self.js("list")), 2)  # the refused add made nothing
+
+    @tags("slow")
+    def test_a_priority_field_that_is_no_priority_counts_as_zero_and_is_flagged(self):
+        # an old or imported value is not checked on the way in: it stays, counts as 0 and `list` and `show` say so
+        old = self.repo / "old.jsonl"
+        old.write_text("\n".join(json.dumps(r) for r in (
+            {"id": 1, "title": "Urgent", "fields": {"priority": "high"}},
+            {"id": 2, "title": "Wild", "fields": {"priority": 99}},
+            {"id": 3, "title": "Fine", "fields": {"priority": 2}})), encoding="utf-8")
+        self.out("import", str(old))
+        self.assertEqual([t["priority"] for t in self.js("list")], [0, 0, 2])
+        lines = self.out("list").splitlines()
+        self.assertIn('[priority "high" ignored: counts as 0]', lines[0])
+        self.assertIn("[priority 99 ignored: counts as 0]", lines[1])
+        self.assertNotIn("ignored", lines[2])
+        self.assertIn("priority ignored: priority must be an integer", self.out("show", "1"))
+        self.assertNotIn("ignored", self.out("show", "3"))
 
     @tags("slow")
     def test_release_priority_sets_it_on_the_unfinished_chain(self):
@@ -198,6 +218,16 @@ class TaskTests(unittest.TestCase):
         self.assertEqual([t["priority"] for t in self.js("list")], [2, 2, 0, 0, 7])  # a done task is left alone
         self.assertNotEqual(self.run_tasks("release", "5", "--priority", "x", check=False).returncode, 0)
         self.assertEqual(self.js("show", "5")["priority"], 7)
+        # all or none: a value that is no priority changes nothing, and nothing is released
+        self.out("add", "Draft A")
+        self.out("add", "Draft B", "--dep", "6", "--field", "priority=1")
+        self.assertIn("from -10 to 10", self.run_tasks("release", "7", "--priority", "11", check=False).stderr)
+        self.assertEqual([self.js("show", t)["status"] for t in ("6", "7")], ["draft", "draft"])
+        self.assertEqual([self.js("show", t)["priority"] for t in ("6", "7")], [0, 1])
+        # 0 is the default: it removes the field instead of writing it
+        self.out("release", "7", "--priority", "0")
+        self.assertEqual([self.js("show", t)["priority"] for t in ("6", "7")], [0, 0])
+        self.assertNotIn("priority", self.js("show", "7")["fields"])
 
     @tags("slow")
     def test_suspend_names_one_chain(self):

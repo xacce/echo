@@ -58,11 +58,11 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "2d57eda832ac79c6",
-   "file:scripts/mattflow.py": "672557145bc6c43b",
+   "file:knowledge/matt-flow.md": "dec34988bf4731f2",
+   "file:scripts/mattflow.py": "39f8645902be5612",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
    "file:scripts/tasks.d/matt-flow.json": "586a24fc6b178bb8",
-   "file:skills/plan-tasks/SKILL.md": "d097838d0ecb71bd",
+   "file:skills/plan-tasks/SKILL.md": "10e79b33d4591035",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
@@ -195,10 +195,10 @@
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "01350a41988e7b54",
+   "file:knowledge/runner.md": "ce58296386b6f204",
    "file:scripts/runner.py": "463b60c28b485a93",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "933b7dc4e22e0ec8"
+   "file:scripts/runner_lib/loop.py": "db7ac8f1f1391439"
   },
   "version": "12"
  },
@@ -238,13 +238,13 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "0be716abf7af2373",
+   "file:knowledge/tasks.md": "d4f80854f81ce895",
    "file:scripts/tasks.d/tasks.json": "f96505cfbff1522f",
-   "file:scripts/tasks.py": "e2b1de74ee2dd74a",
+   "file:scripts/tasks.py": "2462991a2d77043d",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "1163efbcfabafafb",
-   "file:skills/tasks/SKILL.md": "acb1d465740cfd50",
+   "file:scripts/tasks_lib/store.py": "cc1518d87cf9260f",
+   "file:skills/tasks/SKILL.md": "06aa286769b9daa6",
    "skill:tasks tasks *": "bound"
   },
   "version": "9"

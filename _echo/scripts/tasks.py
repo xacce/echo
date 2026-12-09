@@ -3,7 +3,8 @@
   add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT]   make a draft, print its id
   release ID [--dynamic] [--suspended] [--priority N]   the task and every draft it depends on: draft -> open (the runner's pool);
                                     --suspended: the chain starts out suspended, nothing runs before `chain ID resume`;
-                                    --priority N: field `priority` of every unfinished task of the chain
+                                    --priority N: the priority of every unfinished task of the chain, all or none; it
+                                    replaces a priority set on a task before; 0 removes the field
   chain ID [static|dynamic]         the mode of the chain released with ID; sets it (not from a task run)
   chain ID suspend | resume         ID: the chain's root or any task in it; put the whole chain out / continue it
   chains [--suspended]              the chains going: root, mode, suspended or not, their tasks
@@ -20,9 +21,13 @@
   statuses                          statuses, allowed moves and task types
   export [FILE] | import FILE       JSONL, one task per line
 
-Priority: the field `priority` (an integer, default 0; `field ID priority N`, or `--field priority=N` on `add`). The
-runner picks among the ready tasks at random, weighted: each point multiplies the chance by 1.5 (within +-10), so a
-higher priority is taken more often and a lower one still gets its turn. `list` prints it when not 0; `show` as a field.
+Priority: the field `priority`, an integer from -10 to 10, default 0 (`field ID priority N`, `--field priority=N` on
+`add`; any other value is refused). Among the open tasks that are ready the runner draws a priority level at random,
+each level weighing 1.5 ** priority however many tasks it holds, then takes the lowest id of the level: a higher
+priority is taken more often, a lower one still gets its turn, equal priorities go by id. Sessions to continue and
+`repeat` tasks are not chosen by priority: they go first. `list` prints `pN` when not 0; `show --json` has `priority`
+(0 when unset) besides the field. A `priority` field that is no priority (an old or imported value) counts as 0 and
+`list` and `show` say so.
 
 Storage: _echo/tasks/tasks.db in the main checkout (not committed); slots and worktrees find it themselves.
 Statuses and moves: _echo/scripts/tasks.d/*.json, {"statuses": [...], "moves": [[from, to], ...]}, `*` = any;
@@ -59,7 +64,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 from tasks_lib.hooks import fire, move, warn  # noqa: E402
-from tasks_lib.store import FINISHED, POOL, Store, TaskError, main_checkout  # noqa: E402
+from tasks_lib.store import FINISHED, POOL, Store, TaskError, main_checkout, priority_problem  # noqa: E402
 
 
 def checkout() -> Path:
@@ -102,6 +107,8 @@ def show(t: dict) -> str:
         out.append(f"needed by: {', '.join('#' + str(d) for d in t['dependents'])}")
     for k, v in t["fields"].items():
         out.append(f"{k}: {v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}")
+    if "priority" in t["fields"] and priority_problem(t["fields"]["priority"]):
+        out.append("priority ignored: " + priority_problem(t["fields"]["priority"]) + "; it counts as 0")
     out.append("time: " + ", ".join(f"{s} {fmt_time(v)}" for s, v in t["times"].items()))
     for s in t["sections"]:
         opens = f" (opens at {s['opens_at']})" if s["opens_at"] else ""
@@ -115,6 +122,8 @@ def line(t: dict) -> str:
     deps = f"  <- {' '.join('#' + str(d) for d in t['deps'])}" if t["deps"] else ""
     labels = f"  {{{', '.join(t['labels'])}}}" if t["labels"] else ""
     prio = f"  p{t['priority']}" if t["priority"] else ""
+    if "priority" in t["fields"] and priority_problem(t["fields"]["priority"]):
+        prio = f"  [priority {json.dumps(t['fields']['priority'], ensure_ascii=False)} ignored: counts as 0]"
     held = f"  [suspended {' '.join('#' + str(r) for r in t['suspended'])}]" if t["suspended"] else ""
     return f"#{t['id']:<4} {t['status']:<8} {t['type']:<12} {t['title']}{labels}{prio}{deps}{held}"
 
@@ -202,9 +211,8 @@ def run(args, root: Path, store: Store) -> int:
                             "or suspend")
         mode = "dynamic" if args.dynamic else "static"
         if args.priority is not None:  # before the moves: the runner must not take a task at its old priority
-            for tid in sorted(store.members(args.id) | set(ids)):
-                if store.get(tid)["status"] not in FINISHED:
-                    store.field(tid, "priority", args.priority)
+            store.set_priority([tid for tid in sorted(store.members(args.id) | set(ids))
+                                if store.get(tid)["status"] not in FINISHED], args.priority)
         if args.suspended:  # before the moves: the runner must not see them open and the chain not yet held
             store.released(args.id, mode, suspended=True)
         for tid in ids:

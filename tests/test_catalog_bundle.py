@@ -318,26 +318,31 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         history = (root / "_echo/history.jsonl").read_text(encoding="utf-8")
         out = install(SOURCE, root)
         self.assertIn("installed catalog 7", out)
-        self.assertEqual(self.snapshot(root), before)
-        self.assertTrue((root / "_echo/history.jsonl").read_text(encoding="utf-8").startswith(history))
-        rec = bundles.load_record(Project(root))
-        self.assertEqual(rec["core"]["version"], "3")  # its old check imported what moved into the catalog
-        self.assertIn("link:Before any task, run `python _echo/echo.py index` and follow what it prints.",
-                      rec["catalog"]["items"])
-        self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:2],
-                         ["upgraded core 3 -> 4", "upgraded pr 1 -> 5"])
-        after = self.snapshot(root)
-        # core 4 brings the tag `design`: the first tag written folds the old tags.txt into tags/
+        # install upgrades core 3 -> 4: it brings the tag `design` (the first tag written folds the old tags.txt
+        # into tags/) and its rule as knowledge of its own, served with the code tag; nothing else changes
+        core_rule = (SOURCE / "bundles/core/files/knowledge/echo-failure.md").read_text(encoding="utf-8")
+        installed = self.snapshot(root)
+        self.assertEqual(installed["knowledge"].pop("echo-failure.md"), core_rule)
         self.assertFalse((root / "_echo/tags.txt").exists())
         old_tags = {l.split()[0] for l in before.pop("_echo/tags.txt").splitlines() if l.strip() and l[0] != "!"}
         self.assertEqual(set(Project(root).tags().active), old_tags | {"design"})
-        core_rule = (SOURCE / "bundles/core/files/knowledge/echo-failure.md").read_text(encoding="utf-8")
-        self.assertEqual(after["knowledge"].pop("echo-failure.md"), core_rule)  # core's own knowledge
+        served_before = before.pop("prompt")
+        served = installed.pop("prompt")
+        self.assertTrue(set(served_before) < set(served), served)
+        self.assertIn("An echo failure is a defect of echo for every consumer", "\n".join(served))
+        self.assertEqual(installed, before)
+        self.assertTrue((root / "_echo/history.jsonl").read_text(encoding="utf-8").startswith(history))
+        rec = bundles.load_record(Project(root))
+        self.assertEqual(rec["core"]["version"], "4")  # its old check imported what moved into the catalog
+        self.assertIn("link:Before any task, run `python _echo/echo.py index` and follow what it prints.",
+                      rec["catalog"]["items"])
+        self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 5"])
+        after = self.snapshot(root)
+        self.assertEqual(after["knowledge"].pop("echo-failure.md"), core_rule)
         for f in (SOURCE / "bundles/pr/files/knowledge").iterdir():  # pr's own knowledge is the new version
             self.assertEqual(after["knowledge"].pop(f.name), f.read_text(encoding="utf-8"))
             before["knowledge"].pop(f.name, None)
         served = after.pop("prompt")  # it serves pr's new text
-        before.pop("prompt")
         self.assertEqual(after, before)
         r = subprocess.run([sys.executable, str(root / "_echo/echo.py"), "layout"], cwd=root, capture_output=True,
                            text=True, encoding="utf-8")  # the migration's step: one file per record

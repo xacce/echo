@@ -49,7 +49,17 @@ def git(*args: str, cwd: Path, check: bool = True) -> str:
     return r.stdout.strip()
 
 
+def require_core() -> None:
+    """The bundles read the dev and staging branches through echo's core; an older core lacks that."""
+    from echo_lib import gitinfo
+    from echo_lib.project import Project
+    if not (hasattr(Project, "branch") and hasattr(gitinfo, "main_branch") and hasattr(gitinfo, "fetch_branch")):
+        raise PrError("echo's core is older than this bundle: `python echo.py install <project>` first, then "
+                      "`python _echo/echo.py bundle upgrade`")
+
+
 def main_branch(cwd: Path) -> str:
+    require_core()
     from echo_lib import gitinfo
     return gitinfo.main_branch(gh_account.main_checkout(cwd))
 
@@ -57,11 +67,9 @@ def main_branch(cwd: Path) -> str:
 def project_branch(cwd: Path, which: str) -> str:
     """`dev` or `staging` of the project (`branches` in _echo/config.json of the main checkout; default: the main
     branch). The one place the bundles read them from."""
+    require_core()
     from echo_lib.errors import EchoError
     from echo_lib.project import Project
-    if not hasattr(Project, "branch"):
-        raise PrError("echo's core is older than this bundle: `python echo.py install <project>` first, then "
-                      "`python _echo/echo.py bundle upgrade`")
     try:
         return Project(gh_account.main_checkout(cwd)).branch(which)
     except EchoError as e:

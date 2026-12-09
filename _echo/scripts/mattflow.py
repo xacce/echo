@@ -204,7 +204,10 @@ def ensure_chain(chain: str) -> None:
             raise FlowError(str(e))
         git("push", "-q", "origin", f"{start}:refs/heads/{chain}", cwd=main, env={"ECHO_PR_PUSH": "1"})
     elif not git("branch", "--list", chain, cwd=main):
-        git("branch", chain, dev_branch(), cwd=main)
+        dev = dev_branch()
+        if not git("rev-parse", "--verify", "--quiet", f"refs/heads/{dev}", cwd=main, check=False):
+            raise FlowError(f"the dev branch '{dev}' (`branches.dev` in _echo/config.json) does not exist")
+        git("branch", chain, dev, cwd=main)
 
 
 def worktree_of(branch: str) -> Path | None:
@@ -637,7 +640,8 @@ def prepare_end(data: dict) -> dict:
     if not chain:
         return {}
     ensure_chain(chain)
-    cwd = slot_for(f"end{task['id']}", chain, dev_branch())  # the folder the slow tests ran in
+    dev = dev_branch()
+    cwd = slot_for(f"end{task['id']}", chain, dev)  # the folder the slow tests ran in
     if isinstance(cwd, str):
         return {"wait": cwd}
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
@@ -649,7 +653,7 @@ def prepare_end(data: dict) -> dict:
             "`python _echo/echo.py run tests lint`, fix what is broken and commit. Do not run the tests: the "
             "chain's tests and the slow ones already ran (failures, if any, are in `slow tests` below: fix their "
             "cause, never loosen or skip a test); after you hand in they run again on what you changed and what "
-            f"fails comes back to you. The PR into {dev_branch()} is opened for you after that. Then write what you found and "
+            f"fails comes back to you. The PR into {dev} is opened for you after that. Then write what you found and "
             f"did, `{run} section {tid} result \"...\"`, and "
             f"`{run} move {tid} done`. When you cannot go on: `{run} move {tid} blocked --reason \"...\"`.\n")
     for s in task["sections"]:

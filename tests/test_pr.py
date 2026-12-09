@@ -174,12 +174,25 @@ class PrTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     @tags("very-slow")
+    def test_a_core_the_guard_cannot_read_lets_every_push_through(self):
+        gitinfo = self.repo / "_echo/echo_lib/gitinfo.py"  # a half-upgraded project: the core lacks main_branch
+        gitinfo.write_text(gitinfo.read_text(encoding="utf-8").replace("def main_branch(", "def was_main_branch("),
+                           encoding="utf-8")
+        self.commit("m.txt")
+        r = self.push("main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "switch", "-q", "-c", "task/free")
+        self.commit("f.txt")
+        r = self.push("task/free")  # nothing is guarded when the guard cannot tell what main is
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    @tags("very-slow")
     def test_a_missing_dev_branch_says_how_to_create_it(self):
         (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop"}}', encoding="utf-8")
         r = self.echo("run", "pr", "start", "t1")
         self.assertEqual(r.returncode, 1)
         self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) is not on origin: "
-                      "`git push origin main:refs/heads/develop` creates it", r.stderr)
+                      "`git fetch origin && git push origin origin/main:refs/heads/develop` creates it", r.stderr)
 
     @tags("very-slow")
     def test_open_refuses_on_main_and_without_commits(self):

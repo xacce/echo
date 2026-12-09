@@ -38,6 +38,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+
+import pr  # noqa: E402  (bundle pr: slots includes it)
 
 DEFAULT_COUNT = 3
 COUNT_RE = re.compile(r"^\s*echo-slots:\s*(\d+)\s*$", re.M)
@@ -110,27 +113,16 @@ class Repo:
 
     def dev_branch(self) -> str:
         """`branches.dev` in _echo/config.json, else the main branch."""
-        from echo_lib.errors import EchoError
-        from echo_lib.project import Project
-        if not hasattr(Project, "branch"):
-            raise SlotError("echo's core is older than this bundle: `python echo.py install <project>` first, then "
-                            "`python _echo/echo.py bundle upgrade`")
         try:
-            return Project(self.main).branch("dev")
-        except EchoError as e:
+            return pr.project_branch(self.main, "dev")
+        except pr.PrError as e:
             raise SlotError(str(e))
 
     def base(self, fetch: bool = True) -> str:
-        from echo_lib import gitinfo
-        from echo_lib.errors import EchoError
-        branch = self.dev_branch()
-        if not self.has_origin():
-            return branch
-        if not fetch:
-            return f"origin/{branch}"
+        """What a task branch starts from: the dev branch (origin's copy when there is origin)."""
         try:
-            return gitinfo.fetch_branch(self.main, branch)
-        except EchoError as e:
+            return pr.base(self.main, fetch)
+        except pr.PrError as e:
             raise SlotError(str(e))
 
     def worktrees(self) -> set[Path]:

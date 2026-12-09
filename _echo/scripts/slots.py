@@ -249,7 +249,8 @@ def suspended_chains(repo: Repo) -> dict[int, list[int]]:
 
 
 def status(repo: Repo) -> None:
-    suspended = suspended_chains(repo)
+    named = any(h and TASK_ID_RE.match(h["task"]) for h in (repo.holder(n) for n in range(1, repo.count() + 1)))
+    suspended = suspended_chains(repo) if named else {}  # no process for slots no task of the task system holds
     for n in range(1, repo.count() + 1):
         h = repo.holder(n)
         where = repo.path(n) if repo.path(n).exists() else "(not created)"

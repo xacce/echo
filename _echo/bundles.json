@@ -198,7 +198,7 @@
    "file:knowledge/runner.md": "eb4ff30df046f1a8",
    "file:scripts/runner.py": "463b60c28b485a93",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "5df01ae60da95ddb"
+   "file:scripts/runner_lib/loop.py": "ee2d0799d0729402"
   },
   "version": "11"
  },
@@ -208,8 +208,8 @@
   ],
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
-   "file:knowledge/slots.md": "c389133a56af1ecf",
-   "file:scripts/slots.py": "71da17ca87858421",
+   "file:knowledge/slots.md": "d46b05eeccd9bc89",
+   "file:scripts/slots.py": "e3d274b283d0f1bd",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
@@ -240,10 +240,10 @@
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
    "file:knowledge/tasks.md": "fec20715ba9bdcde",
    "file:scripts/tasks.d/tasks.json": "f96505cfbff1522f",
-   "file:scripts/tasks.py": "dd89e2a47ef9952c",
+   "file:scripts/tasks.py": "82678d22916afcaf",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "ac78ed6fdc9f3083",
+   "file:scripts/tasks_lib/store.py": "db4be3e5802432fc",
    "file:skills/tasks/SKILL.md": "506d144402ff58bc",
    "skill:tasks tasks *": "bound"
   },

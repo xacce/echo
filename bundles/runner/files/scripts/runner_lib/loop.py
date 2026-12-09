@@ -279,8 +279,9 @@ class Runner:
         later = []
         while free > 0 and self.pending:
             tid, msg = self.pending.pop(0)
-            if tid in busy:
-                if self.resting(tid) or tid in running or tid in held:
+            stopped = tid in held or tid in self.store.suspended_tasks()  # asked again: a suspend may have come meanwhile
+            if tid in busy or stopped:
+                if stopped or self.resting(tid) or tid in running:
                     later.append((tid, msg))
                 continue
             if self.launch(tid, msg, resume=True):
@@ -292,7 +293,7 @@ class Runner:
         for t in self.store.find(statuses=["repeat"]):
             if free <= 0:
                 return
-            if t["id"] in busy:
+            if t["id"] in busy or t["id"] in self.store.suspended_tasks():
                 continue
             last = self.db.last_run(t["id"])
             notes = new_notes(self.store, t, last["started"] if last else None)
@@ -310,6 +311,9 @@ class Runner:
             if any(d in running for d in t["deps"]):
                 continue  # a dependency moved itself to done, but its session or `finish` has not ended yet
             if t["id"] not in busy and self.store.claim(t["id"]):
+                if t["id"] in self.store.suspended_tasks():  # suspended between the list and the claim: give it back
+                    move(self.store, self.root, t["id"], POOL, "runner: chain suspended")
+                    continue
                 if t["id"] not in self.waiting:
                     self.event("took", t["id"], title=t["title"])
                 if self.launch(t["id"]):

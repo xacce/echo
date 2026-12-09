@@ -152,6 +152,8 @@ class TaskTests(unittest.TestCase):
         self.assertIn("[suspended #2]", self.out("list"))
         self.assertIn("suspended: chain #2", self.out("show", "1"))
         self.assertNotIn("suspended", self.out("show", "3"))
+        self.assertEqual(self.js("show", "2")["waits_for_suspended"], [2])  # it waits for open task 1, of chain 2
+        self.assertNotIn("waits for", self.out("show", "2"))  # but it is held itself: that says it
         self.assertIn("not from a task run", self.run_tasks("chain", "2", "resume", scope=2, check=False).stderr)
         self.assertIn("in no chain going: it was not released", self.run_tasks("chain", "3", "suspend", check=False).stderr)
         self.assertEqual(self.js("chain", "2", "resume"), {"root": 2, "suspended": False, "changed": True})
@@ -226,6 +228,36 @@ class TaskTests(unittest.TestCase):
         self.assertIn("user, not from", self.run_tasks("chains", scope=1, check=False).stderr)
         self.out("chain", "2", "resume")
         self.assertEqual(self.out("chains", "--suspended"), "no chains")
+        for status in ("work", "done"):
+            self.out("move", "3", status)
+        r = self.run_tasks("release", "3", "--suspended", check=False)  # a finished chain is not suspended
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("its chain is finished", r.stderr)
+        self.out("move", "3", "repeat")  # reopened: no suspension comes back
+        self.assertEqual(self.out("chains", "--suspended"), "no chains")
+
+    @tags("slow")
+    def test_a_task_leaves_a_dynamic_chain_when_its_link_is_removed(self):
+        self.out("add", "API")
+        self.out("add", "Login", "--dep", "1")
+        self.out("release", "2", "--dynamic")
+        self.out("chain", "2", "suspend")
+        held = lambda *ids: [t["id"] for t in self.js("list") if t["suspended"] and t["id"] in ids]  # noqa: E731
+        other = int(self.out("add", "Other"))
+        self.out("dep", str(other), "2")
+        self.assertEqual(held(other), [other])  # linked by mistake: held
+        self.out("dep", str(other), "2", "--remove")
+        self.assertEqual(held(other), [])  # unlinked: free again, the chain stays suspended
+        mistake = int(self.out("add", "Mistake", "--dep", "2"))
+        child = int(self.out("add", "Child", "--dep", str(mistake)))
+        self.assertEqual(held(mistake, child), [mistake, child])
+        self.out("dep", str(mistake), "2", "--remove")
+        self.assertEqual(held(mistake, child), [])  # what joined through it leaves with it
+        by_run = int(self.out("add", "From a run", scope=1))
+        self.out("dep", str(by_run), "2")
+        self.out("dep", str(by_run), "2", "--remove")
+        self.assertEqual(held(by_run), [by_run])  # made in a member's run: stays of the chain
+        self.assertEqual(held(1, 2), [1, 2])
 
     @tags("slow")
     def test_a_task_waiting_for_a_suspended_chain_says_so_and_a_reopened_root_is_not_suspended(self):

@@ -54,7 +54,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 from tasks_lib.hooks import fire, move, warn  # noqa: E402
-from tasks_lib.store import POOL, Store, TaskError, main_checkout  # noqa: E402
+from tasks_lib.store import FINISHED, POOL, Store, TaskError, main_checkout  # noqa: E402
 
 
 def checkout() -> Path:
@@ -84,7 +84,7 @@ def fmt_time(seconds: float) -> str:
 
 def show(t: dict) -> str:
     out = [f"#{t['id']} [{t['status']}] {t['title']}", f"type: {t['type']}"]
-    if t["waits_for_suspended"]:
+    if t["waits_for_suspended"] and not t["suspended"]:
         out.append(f"waits for suspended chain {', '.join('#' + str(r) for r in t['waits_for_suspended'])}")
     if t["suspended"]:
         out.append(f"suspended: chain {', '.join('#' + str(r) for r in t['suspended'])} (the runner starts nothing of it)")
@@ -190,6 +190,9 @@ def run(args, root: Path, store: Store) -> int:
         emit(args, {"id": args.id, "from": old, "to": args.status}, f"#{args.id}: {old} -> {args.status}")
     elif c == "release":
         ids = store.release_order(args.id)
+        if args.suspended and store.get(args.id)["status"] in FINISHED:
+            raise TaskError(f"#{args.id} is {store.get(args.id)['status']}: its chain is finished, nothing to release "
+                            "or suspend")
         mode = "dynamic" if args.dynamic else "static"
         if args.suspended:  # before the moves: the runner must not see them open and the chain not yet held
             store.released(args.id, mode, suspended=True)

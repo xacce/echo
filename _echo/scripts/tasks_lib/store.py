@@ -366,9 +366,25 @@ class Store:
             raise TaskError(f"task {tid} -> {on_task} makes a dependency cycle")
         roots = self._joining({tid, on_task}) if on else []
         self._set_member("deps", "on_task", "dep", tid, on_task, on)
-        with self.db:  # a task linked to a dynamic chain's member is of that chain from now on
+        with self.db:  # a task linked to a dynamic chain's member is of that chain from now on; unlinked, it leaves
             self.db.executemany("INSERT OR IGNORE INTO joined VALUES (?,?)",
                                 [(tid, r) for r in roots if tid not in self.members(r)])
+            if not on:
+                self._prune_joined()
+
+    def _prune_joined(self) -> None:
+        """A task joined a dynamic chain through a dependency on one of its members, or by being made in a member's
+        run; it leaves the chain when neither holds any more (and what joined through it leaves with it)."""
+        changed = True
+        while changed:
+            changed = False
+            for tid, root in self.db.execute("SELECT task, root FROM joined").fetchall():
+                others = self.members(root) - {tid}
+                deps = {r[0] for r in self.db.execute("SELECT on_task FROM deps WHERE task=?", (tid,))}
+                origin = self.db.execute("SELECT origin FROM tasks WHERE id=?", (tid,)).fetchone()
+                if tid in {root} | self._ancestors(root) or not (deps & others or origin and origin[0] in others):
+                    self.db.execute("DELETE FROM joined WHERE task=? AND root=?", (tid, root))
+                    changed = True
 
     def _ancestors(self, tid: int) -> set[int]:
         seen, todo = set(), [tid]
@@ -456,8 +472,7 @@ class Store:
             "labels": q("SELECT label FROM labels WHERE task=? ORDER BY label"),
             "areas": q("SELECT area FROM areas WHERE task=? ORDER BY area"),
             "suspended": [root for root, held in suspended.items() if tid in held],
-            "waits_for_suspended": sorted({root for root, held in suspended.items() for d in self._open_deps(tid)
-                                           if d in held}),
+            "waits_for_suspended": self._waits_for(tid, suspended),
             "deps": q("SELECT on_task FROM deps WHERE task=? ORDER BY on_task"),
             "dependents": [d for d in q("SELECT task FROM deps WHERE on_task=? ORDER BY task")
                            if vis is None or d in vis],
@@ -469,9 +484,13 @@ class Store:
             "times": self.times(tid),
         }
 
-    def _open_deps(self, tid: int) -> list[int]:
-        return [r[0] for r in self.db.execute(
-            "SELECT d.on_task FROM deps d JOIN tasks t ON t.id = d.on_task WHERE d.task=? AND t.status != 'done'", (tid,))]
+    def _waits_for(self, tid: int, suspended: dict[int, set[int]]) -> list[int]:
+        """Roots of the suspended chains that hold a dependency of `tid` which is not done."""
+        if not suspended:
+            return []
+        deps = {r[0] for r in self.db.execute(
+            "SELECT d.on_task FROM deps d JOIN tasks t ON t.id = d.on_task WHERE d.task=? AND t.status != 'done'", (tid,))}
+        return sorted(root for root, held in suspended.items() if deps & held)
 
     def ids(self) -> list[int]:
         vis = self.visible()

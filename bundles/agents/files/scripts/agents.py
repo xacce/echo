@@ -202,6 +202,17 @@ MONTHS = {m: i + 1 for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "ju
                                           "nov", "dec"))}
 
 
+NETWORK_RE = re.compile(r"ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|socket hang up|fetch failed"
+                        r"|connection (?:reset|refused|closed|error)|network error|timed? ?out|overloaded"
+                        r"|\b(?:500|502|503|504|529)\b", re.I)
+
+
+def network_error(text: str) -> bool:
+    """The agent's output ends with a network error (connection reset, timeout, the provider's 5xx): the run broke,
+    not the task."""
+    return NETWORK_RE.search(text[-2000:]) is not None
+
+
 def usage_limit(text: str, pause_minutes: float = 15, now: datetime | None = None) -> datetime | None:
     """When an agent's output ends with its account's usage limit: the time the limit resets (UTC), read from the
     message, else `pause_minutes` from now. None when the output says nothing about a limit. Messages: claude

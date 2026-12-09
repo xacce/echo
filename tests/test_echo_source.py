@@ -89,6 +89,15 @@ class OutsideSourceTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn(source.LOCAL, (root / "_echo/knowledge/_all/code.md").read_text(encoding="utf-8"))
 
+    @tags("medium")
+    def test_a_consumer_has_the_rule_and_not_the_check(self):
+        root = make_git_dir(self)
+        install(SOURCE, root, ["core"])
+        self.assertFalse((root / "_echo/checks/echo_source.py").exists())
+        r = echo(root, "prompt", "--no-count", "--tag", "code")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("An echo failure is a defect of echo for every consumer", r.stdout)
+
     @tags("fast")
     def test_text_for(self):
         self.assertEqual(source.mark_local(f"{source.LOCAL} a"), f"{source.LOCAL} a")

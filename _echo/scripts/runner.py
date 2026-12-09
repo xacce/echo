@@ -29,14 +29,18 @@ the runner look gone. All its state is in the tasks database, so a restart conti
   `try again in ...`, a provider's rate limit or quota) does not fail the task: the run ends `limited`, the
   backend rests until the reset read from the message (else `limit_minutes`, 15), its tasks go to a fallback
   that is not limited or wait, then continue by themselves. `status` shows the limits.
+- Network error: a run whose output ends with one (ECONNRESET, a timeout, the provider's 5xx) ends
+  `interrupted` and the same agent continues it, `network_retries` (3) times in a row, then a fallback.
 - Cancel: a running task moved to `dropped` -> its agent is stopped.
 - Stuck: the chat file has not grown for `stuck_minutes` (30) while no command runs, or one command runs over
   `command_hours` (4): the agent is stopped and the session continues; stuck twice in a row -> `blocked`.
+- Cache TTL: claude sessions get CLAUDE_CODE_PROMPT_CACHE_TTL from `prepare`'s `ttl`, the task field `ttl` or
+  `ttl` (1h); a session resumed after it ran out pays its whole context again: a problem (`run problems list`).
 - Log: events in the database and agents' output in _echo/tasks/runs/; older than `log_days` (30) are deleted.
 - Studio (bundle `studio`): the runner beats to the machine's Studio page (http://echo.localhost:4747) and
   installs or updates Studio when it does not answer; `run studio open`.
 Settings: "runner" in _echo/config.json: agent, model, threads, poll_seconds, stuck_minutes, command_hours,
-log_days, unfinished_limit, finish_minutes, limit_minutes.
+log_days, unfinished_limit, finish_minutes, limit_minutes, ttl, network_retries.
 """
 import argparse
 import json

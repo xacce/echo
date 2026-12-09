@@ -249,6 +249,15 @@ class TimeoutTest(unittest.TestCase):
         self.assertEqual(36000, analysis.load_config(root)["timeout"])
 
 
+class NetworkErrorTest(unittest.TestCase):
+    def test_network_errors(self):
+        for text in ("Error: read ECONNRESET\n", "API Error: 503 Service Unavailable", "socket hang up",
+                     "Request timed out.", "overloaded_error"):
+            self.assertTrue(agents.network_error(text), text)
+        for text in ("Error: something broke\n", "tests failed: 3", ""):
+            self.assertFalse(agents.network_error(text), text)
+
+
 class UsageLimitTest(unittest.TestCase):
     NOW = datetime(2026, 12, 9, 10, 23, tzinfo=timezone.utc)
 

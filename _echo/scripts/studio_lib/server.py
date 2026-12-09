@@ -89,9 +89,9 @@ def project_cli(r: dict, *args: str, timeout: float = 20) -> subprocess.Complete
                           stdin=subprocess.DEVNULL)
 
 
-def cli_json(r: dict, *args: str):
+def cli_json(r: dict, *args: str, timeout: float = 20):
     try:
-        p = project_cli(r, *args, "--json")
+        p = project_cli(r, *args, "--json", timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
         return {"error": str(e)}
     if p.returncode != 0:
@@ -116,6 +116,13 @@ def tasks(r: dict) -> dict:
     if not (Path(r["root"]) / "_echo" / "echo.py").exists():
         return {"missing": True}
     return {"tasks": cli_json(r, "tasks", "list"), "statuses": cli_json(r, "tasks", "statuses")}
+
+
+def tests(r: dict) -> dict:
+    """Every test with its measured speed and the median it comes from (bundle tests)."""
+    if not (Path(r["root"]) / "_echo" / "scripts" / "tests.py").exists():
+        return {"missing": True}
+    return {"tests": cli_json(r, "tests", "list", timeout=60)}
 
 
 def host_ok(host: str | None) -> bool:
@@ -168,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"version": paths.version(), "pid": os.getpid()})
         if u.path == "/api/runners":
             return self.reply(200, self.db.runners())
-        if u.path in ("/api/runners/details", "/api/tasks", "/api/tasks/log"):
+        if u.path in ("/api/runners/details", "/api/tasks", "/api/tasks/log", "/api/tests"):
             r = self.db.get(q.get("root", ""))
             if not r:
                 return self.reply(404, {"error": "unknown runner"})
@@ -176,6 +183,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not q.get("id", "").isdigit():
                     return self.reply(400, {"error": "id is required"})
                 return self.reply(200, cli_json(r, "tasks", "log", q["id"]))
+            if u.path == "/api/tests":
+                return self.reply(200, tests(r))
             return self.reply(200, (details if u.path.endswith("details") else tasks)(r))
         self.reply(404, {"error": "not found"})
 

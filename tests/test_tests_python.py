@@ -11,6 +11,7 @@ from tests.helpers import make_git_dir, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 ADAPTER = SOURCE / "bundles/tests-python/files/scripts/test-adapters/python.py"
+MACHINE_LOAD = SOURCE / "bundles/tests/files/scripts/machine_load.py"
 spec = importlib.util.spec_from_file_location("python_adapter", ADAPTER)
 python = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(python)
@@ -60,7 +61,6 @@ class Broken(unittest.TestCase):
 '''
 
 
-@tags("fast")
 class ParseTests(unittest.TestCase):
     def test_tests_groups_and_tags(self):
         got = python.parse(SOURCE_TEXT, "tests.test_x")
@@ -75,7 +75,6 @@ class ParseTests(unittest.TestCase):
         self.assertEqual([i for i, _, _ in python.parse(src, "m")], ["m.A.test_a"])
 
 
-@tags("slow")
 class RunTests(unittest.TestCase):
     """The adapter installed in a project: list, then a run of every test, a group per process."""
 
@@ -84,6 +83,7 @@ class RunTests(unittest.TestCase):
         adapters = self.root / "_echo/scripts/test-adapters"
         adapters.mkdir(parents=True)
         shutil.copy(ADAPTER, adapters / "python.py")
+        shutil.copy(MACHINE_LOAD, adapters.parent / "machine_load.py")
         (self.root / "pkg").mkdir()
         (self.root / "pkg/__init__.py").write_text("", encoding="utf-8")
         (self.root / "pkg/test_sample.py").write_text(SAMPLE, encoding="utf-8")
@@ -111,6 +111,10 @@ class RunTests(unittest.TestCase):
             "pkg.test_sample.Broken.test_never": "failed",
         })
         self.assertIn("setup", r.stdout)  # a failing group's output is shown
+        if importlib.util.find_spec("psutil"):  # each test's load over its own span, for the runner's limit
+            load = report["pkg.test_sample.Good.test_passes"]["load"]
+            self.assertEqual(set(load), {"cpu", "own", "disk"})
+            self.assertTrue(all(0 <= v <= 1 for v in load.values()), load)
 
 
 if __name__ == "__main__":

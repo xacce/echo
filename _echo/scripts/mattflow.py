@@ -282,7 +282,7 @@ def work_input(task: dict, cwd: Path, branch: str, base: str, notes: str) -> str
             f"When the work is done and committed: write what was done into the task, "
             f"`{run} section {tid} result \"...\"`, then `{run} move {tid} done`. When you cannot go on: "
             f"`{run} move {tid} blocked --reason \"...\"`. Found something outside the task: "
-            f"`{run} finding {tid} \"...\"`.\n")
+            "where it goes is in the tasks knowledge, `python _echo/echo.py prompt --area tasks`.\n")
     if notes:
         text += f"\nNotes from the others working on this feature:\n{notes}\n"
     for s in task["sections"]:

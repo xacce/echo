@@ -124,7 +124,7 @@ def plan_priority(item: dict, what: str, default: int = 0) -> int:
     if "priority" not in item:
         return default
     try:
-        from tasks_lib.store import priority_problem  # bundle tasks 9 and later: the rule lives there, once
+        from tasks_lib.store import priority_problem  # bundle tasks 10 and later: the rule lives there, once
     except ImportError:
         raise FlowError("a plan with a priority needs a newer tasks bundle: `python _echo/echo.py bundle upgrade`")
     problem = priority_problem(item["priority"])
@@ -309,7 +309,7 @@ def work_input(task: dict, cwd: Path, branch: str, base: str, notes: str) -> str
             f"When the work is done and committed: write what was done into the task, "
             f"`{run} section {tid} result \"...\"`, then `{run} move {tid} done`. When you cannot go on: "
             f"`{run} move {tid} blocked --reason \"...\"`. Found something outside the task: "
-            f"`{run} finding {tid} \"...\"`.\n")
+            "where it goes is in the tasks knowledge, `python _echo/echo.py prompt --area tasks`.\n")
     if notes:
         text += f"\nNotes from the others working on this feature:\n{notes}\n"
     for s in task["sections"]:

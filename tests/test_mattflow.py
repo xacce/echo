@@ -293,7 +293,7 @@ class GroupNoteTests(unittest.TestCase):
         self.note()  # an adapter without group times: the command prints nothing
         self.answer.returncode = 1  # an older tests bundle: no such command
         self.note()
-        self.assertEqual(self.calls, [])
+        self.assertEqual([c for c in self.calls if c[0] == "section"], [])  # it only looked for a stale note
 
     def test_a_note_of_an_earlier_round_goes_when_the_numbers_do(self):
         self.sections = ["group cost", "other"]

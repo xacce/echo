@@ -121,6 +121,7 @@ class RunTests(unittest.TestCase):
             r = self.adapter("run", str(Path(d) / "ids.txt"), str(Path(d) / "report.json"))
             report = json.loads((Path(d) / "report.json").read_text(encoding="utf-8"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        groups = report.pop("$groups")  # each group's process: wall time and setup
         self.assertEqual({i: v["result"] for i, v in report.items()}, {
             "pkg.test_sample.Good.test_passes": "passed",
             "pkg.test_sample.Good.test_fails": "failed",
@@ -128,7 +129,6 @@ class RunTests(unittest.TestCase):
             "pkg.test_sample.Broken.test_never": "failed",
         })
         self.assertIn("setup", r.stdout)  # a failing group's output is shown
-        groups = report.pop("$groups")  # each group's process: wall time and setup
         self.assertEqual(sorted(groups), ["pkg.test_sample.Broken", "pkg.test_sample.Good"])
         self.assertTrue(all(g["seconds"] >= g["setup"] >= 0 for g in groups.values()), groups)
 

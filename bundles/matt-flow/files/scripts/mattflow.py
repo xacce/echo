@@ -337,24 +337,28 @@ def has_tests() -> bool:
     return (root() / "_echo" / "scripts" / "tests.py").exists()
 
 
-def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None = None,
-          never: bool = True) -> tuple[int, str]:
-    """`run tests run SELECT` in the folder (never very-slow unless never=False): (its exit code: 0 passed, OVER over
-    the budget; the output's tail). base: what --task compares with (default: main)."""
-    if not has_tests():
-        return 0, ""
-    env = {**({"ECHO_TESTS_NOT": NEVER} if never else {}), **({"ECHO_PR_BASE": base} if base else {})}
-    args = (*select, *(("--budget", f"{budget:g}") if budget else ()))
-    r = echo("tests", "run", *args, cwd=cwd, env=env, check=False)
-    return r.returncode, (r.stdout + r.stderr).strip()[-3000:]
-
-
 GROUP_LINE = re.compile(r"^group (.+): ([\d.]+)s wall, ([\d.]+)s tests, ([\d.]+x|-)$", re.M)
 
 
 def group_costs(out: str) -> list[str]:
     """The lines `run tests run` printed for the groups it ran, as they are."""
     return [m.group(0).strip() for m in GROUP_LINE.finditer(out)]
+
+
+def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None = None,
+          never: bool = True, groups: list[str] | None = None) -> tuple[int, str]:
+    """`run tests run SELECT` in the folder (never very-slow unless never=False): (its exit code: 0 passed, OVER over
+    the budget; the output's tail). base: what --task compares with (default: main). groups: the group cost lines
+    go into this list (they are at the output's end, past the tail when there are many)."""
+    if not has_tests():
+        return 0, ""
+    env = {**({"ECHO_TESTS_NOT": NEVER} if never else {}), **({"ECHO_PR_BASE": base} if base else {})}
+    args = (*select, *(("--budget", f"{budget:g}") if budget else ()))
+    r = echo("tests", "run", *args, cwd=cwd, env=env, check=False)
+    text = (r.stdout + r.stderr).strip()
+    if groups is not None:
+        groups += group_costs(text)
+    return r.returncode, text[-3000:]
 
 
 def open_pr(task: dict, cwd: Path, keep_slot: bool) -> str | None:
@@ -453,7 +457,9 @@ def run_tests(tid: int) -> None:
     if has_tests():
         cfg = config()
         budget, budget_pick = float(cfg.get("budget", BUDGET)), float(cfg.get("budget_pick", BUDGET_PICK))
-        rc, out = suite(cwd, "--task", base=chain_base(cwd, work["fields"]["chain"]), budget=budget, never=False)
+        costs: list[str] = []
+        rc, out = suite(cwd, "--task", base=chain_base(cwd, work["fields"]["chain"]), budget=budget, never=False,
+                        groups=costs)
         if rc == OVER:
             red(task, work, "tests", f"The tests of your task took over {budget:g}s together and were killed. Make "
                 "them faster (each test also stays within the limit of its speed tag), commit, then move the task "
@@ -462,7 +468,6 @@ def run_tests(tid: int) -> None:
         if rc:
             red(task, work, "tests", "The tests of your task fail (they ran after you handed in). " + FIX + out)
             return
-        costs = group_costs(out)
         if costs:
             # a note, not red: the work's own groups' numbers, for the next look at this task
             tasks("section", str(work["id"]), "group cost",

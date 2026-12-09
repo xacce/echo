@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git, tags
+from tests.helpers import git
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -64,7 +64,6 @@ class TaskTests(unittest.TestCase):
             subprocess.run([sys.executable, "_echo/echo.py", "trigger", "add", f"echo:{ev}", "scripts/hook_log.py"],
                            cwd=self.repo, check=True, capture_output=True)
 
-    @tags("slow")
     def test_graph_ready_and_moves(self):
         self.assertEqual(self.out("add", "Form", "--label", "ui", "--body", "Posts to /login."), "1")
         self.out("add", "API", "--field", "agent=codex", "--field", 'fallback=["claude"]')
@@ -89,7 +88,6 @@ class TaskTests(unittest.TestCase):
         self.assertEqual([e["event"] for e in self.js("log", "2")], ["created", "moved", "moved", "moved"])
         self.assertEqual(set(self.js("show", "2")["times"]), {"draft", "open", "work", "done"})
 
-    @tags("slow")
     def test_sections_open_at_a_status(self):
         self.out("add", "API")
         self.out("section", "1", "wishes", "Try an empty password.", "--opens-at", "done")
@@ -104,7 +102,6 @@ class TaskTests(unittest.TestCase):
         self.out("section", "1", "wishes", "And a long one.", "--append")
         self.assertIn("\n\nAnd a long one.", self.js("show", "1")["sections"][0]["text"])
 
-    @tags("slow")
     def test_scope(self):
         self.out("add", "base")
         self.out("add", "mine", "--dep", "1")
@@ -117,7 +114,6 @@ class TaskTests(unittest.TestCase):
         self.out("field", "4", "k", "v", scope=2)
         self.assertEqual([t["id"] for t in self.js("list", scope=2)], [1, 2, 4])
 
-    @tags("slow")
     def test_static_chain_takes_no_new_tasks(self):
         self.out("add", "API")
         self.out("add", "Login", "--dep", "1")
@@ -139,7 +135,6 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("show", self.out("add", "Sub", scope=1))["status"], "open")
         self.out("dep", "3", "1")
 
-    @tags("slow")
     def test_backlog_items_lie_there_until_sorted_out(self):
         self.assertEqual(self.out("backlog", "Runner waits for nothing", "--body", "It idles after a retry."), "1")
         self.assertEqual(self.out("backlog", "add", "close"), "2")  # a title is never taken for a subcommand
@@ -186,7 +181,6 @@ class TaskTests(unittest.TestCase):
         self.out("move", "2", "dropped", "--reason", "not worth it")
         self.assertEqual([t["id"] for t in self.js("list", "--backlog")], [3, 1])
 
-    @tags("slow")
     def test_the_backlog_label_has_one_rule_wherever_it_comes_from(self):
         self.out("add", "A")
         self.out("add", "B", "--dep", "1")
@@ -209,7 +203,6 @@ class TaskTests(unittest.TestCase):
         self.out("label", "3", "backlog", "--remove")  # out of the backlog: a task again
         self.assertEqual(self.js("release", "3"), [3])
 
-    @tags("slow")
     def test_closed_holds_only_for_a_proper_item_in_a_proper_chain(self):
         self.out("backlog", "Item")
         self.out("backlog", "Other item")
@@ -233,7 +226,6 @@ class TaskTests(unittest.TestCase):
         self.out("label", "1", "backlog", "--remove")
         self.assertEqual(self.js("show", "1")["labels"], [])
 
-    @tags("slow")
     def test_a_dynamic_chain_leaves_no_half_made_item(self):
         self.out("add", "API")
         self.out("release", "1", "--dynamic")
@@ -241,7 +233,6 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("show", new)["status"], "draft")  # it did not join the chain's pool
         self.assertEqual(self.js("show", "1")["dependents"], [])
 
-    @tags("slow")
     def test_adopt_makes_old_labelled_tasks_items(self):
         for title in ("Old open", "Old with dep", "Needed", "Needs it", "Working", "Fine"):
             self.out("add", title)
@@ -261,7 +252,6 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("show", "4")["deps"], [3])  # what depends on an item is left to the person
         self.assertIn("is not done from inside", self.run_tasks("backlog", "adopt", scope=1, check=False).stderr)
 
-    @tags("slow")
     def test_backlog_is_written_from_a_task_run_in_a_static_chain(self):
         self.out("add", "API")
         self.out("release", "1")
@@ -272,7 +262,6 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("show", "2")["status"], "draft")
         self.assertEqual(self.js("show", "1")["dependents"], [])  # the chain is untouched
 
-    @tags("medium")
     def test_a_finished_chain_is_not_held(self):
         self.out("add", "API")
         self.out("release", "1")
@@ -280,7 +269,6 @@ class TaskTests(unittest.TestCase):
         self.out("move", "1", "done")
         self.assertEqual(self.js("show", self.out("add", "Next", "--dep", "1"))["status"], "draft")
 
-    @tags("medium")
     def test_triggers(self):
         self.bind("task-created", "task-changed", "finding-added", "task-pre-move", "task-moved")
         self.out("add", "A")
@@ -300,7 +288,6 @@ class TaskTests(unittest.TestCase):
         ])
         self.assertEqual(self.js("show", "1")["findings"][0]["text"], "the cache is never cleared")
 
-    @tags("medium")
     def test_bundle_statuses(self):
         (self.repo / "_echo/scripts/tasks.d/review.json").write_text(
             json.dumps({"statuses": ["check"], "moves": [["work", "check"], ["check", "done"]]}), encoding="utf-8")
@@ -312,7 +299,6 @@ class TaskTests(unittest.TestCase):
         self.assertIn("check: -> done, dropped", self.out("statuses"))
         self.assertIn("types: task (default", self.out("statuses"))
 
-    @tags("very-slow")
     def test_worktree_uses_the_main_database(self):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "echo")
@@ -325,12 +311,10 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=self.repo, capture_output=True,
                                         text=True).stdout, "")
 
-    @tags("medium")
     def test_any_language_on_any_console(self):
         self.out("add", "Задача ë 🤖", env={"PYTHONIOENCODING": ""})
         self.assertIn("Задача ë 🤖", self.out("show", "1", env={"PYTHONIOENCODING": ""}))
 
-    @tags("medium")
     def test_export_import(self):
         self.out("add", "A", "--label", "x")
         self.out("add", "B", "--dep", "1")

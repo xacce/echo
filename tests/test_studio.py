@@ -13,7 +13,7 @@ from unittest import mock
 from urllib.parse import quote
 
 from echo_lib.install import install
-from tests.helpers import git, tags
+from tests.helpers import git
 
 SOURCE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SOURCE / "bundles" / "studio" / "files" / "scripts"))
@@ -57,7 +57,6 @@ class StudioServerTests(unittest.TestCase):
                 time.sleep(0.05)
         self.fail("the server does not answer")
 
-    @tags("medium")
     def test_beats_list_and_forget(self):
         root = str(self.home / "proj")
         self.assertEqual(request(self.port, "POST", "/api/beat", {"root": root, "name": "proj", "pid": 7,
@@ -72,7 +71,6 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(len(request(self.port, "GET", "/api/runners")[1]), 1)
         self.assertEqual(request(self.port, "POST", "/api/runners/start", {"root": root})[0], 409)  # folder gone
 
-    @tags("fast")
     def test_page(self):
         status, page = request(self.port, "GET", "/")
         self.assertEqual(status, 200)
@@ -82,7 +80,6 @@ class StudioServerTests(unittest.TestCase):
         for name in ("/server.py", "/../server.py", "/static/index.html"):
             self.assertEqual(request(self.port, "GET", name)[0], 404)
 
-    @tags("slow")
     def test_tasks_of_a_project(self):
         repo = self.home / "repo"
         repo.mkdir()
@@ -109,7 +106,34 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(request(self.port, "GET", "/api/tasks/log" + q + "&id=x")[0], 400)
         self.assertEqual(request(self.port, "GET", "/api/tasks?root=nowhere")[0], 404)
 
-    @tags("slow")
+    def test_tests_of_a_project_with_their_measured_speed(self):
+        repo = self.home / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t")):
+            git(repo, "config", k, v)
+        install(SOURCE, repo, ["tests"])
+        adapters = repo / "_echo/scripts/test-adapters"
+        adapters.mkdir()
+        (adapters / "fake.py").write_text('print(\'[{"id": "t1", "file": "a.fake", "tags": ["fast", "perf"]}, '
+                                          '{"id": "t2", "file": "a.fake", "tags": []}]\')\n', encoding="utf-8")
+        git(repo, "commit", "-q", "--allow-empty", "--no-verify", "-m", "echo")  # a HEAD; adding _echo is slow
+        runs = repo / ".git/echo-tests/runs.jsonl"
+        runs.parent.mkdir(exist_ok=True)
+        runs.write_text("".join(json.dumps({"test": "fake:t1", "commit": "x", "result": "passed", "seconds": s,
+                                            "load": None, "multiplier": m}) + "\n"
+                                for s, m in ((4.0, 2.0), (3.0, 1.0), (9.0, 1.0))), encoding="utf-8")
+        request(self.port, "POST", "/api/beat", {"root": str(repo), "name": "repo", "python": sys.executable})
+        with mock.patch.dict(os.environ, {"ECHO_TESTS_NOT": "very-slow"}):  # started by a pipeline: t2 still shows
+            d = request(self.port, "GET", "/api/tests?root=" + quote(str(repo)))[1]
+        t1, t2 = d["tests"]
+        self.assertEqual({k: t1[k] for k in ("id", "speed", "median", "measured", "runs", "tags")},
+                         {"id": "fake:t1", "speed": "medium", "median": 3.0, "measured": 3, "runs": 3,
+                          "tags": ["perf"]})
+        self.assertIn("speed tag fast", t1["problems"][0])
+        self.assertEqual((t2["speed"], t2["median"], t2["state"]), (None, None, "never"))
+        self.assertEqual(request(self.port, "GET", "/api/tests?root=nowhere")[0], 404)
+
     def test_backlog_items_reach_the_page(self):
         repo = self.home / "repo"
         repo.mkdir()
@@ -129,7 +153,6 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(d["tasks"][0]["sections"][0]["text"], "It waits for nothing.")
         self.assertIn("closed", d["statuses"]["statuses"])
 
-    @tags("fast")
     def test_only_this_machine(self):
         self.assertEqual(request(self.port, "GET", "/api/runners", host="evil.example")[0], 403)
         self.assertEqual(request(self.port, "GET", "/api/runners", host=f"localhost:{self.port}")[0], 200)
@@ -137,7 +160,16 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(request(self.port, "POST", "/api/beat", beat, origin="https://evil.example")[0], 403)
         self.assertEqual(request(self.port, "POST", "/api/beat", beat, origin=f"http://echo.localhost:{self.port}")[0], 200)
 
-    @tags("fast")
+    def test_a_refused_post_gets_its_403_when_the_body_comes_late(self):
+        body = b'{"root": "x"}'
+        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as c:
+            c.sendall(f"POST /api/beat HTTP/1.1\r\nHost: echo.localhost:{self.port}\r\nOrigin: https://evil.example\r\n"
+                      f"Content-Length: {len(body)}\r\n\r\n".encode())
+            time.sleep(0.2)  # a busy client: http.client sends the body apart from the headers
+            c.sendall(body)
+            time.sleep(0.2)  # an answer sent before the body was read: Windows resets and drops it
+            self.assertIn(b" 403 ", c.recv(65536).split(b"\r\n")[0])
+
     def test_second_server_on_the_port_fails(self):
         self.assertEqual(server.serve(self.port, self.home), 1)
 
@@ -199,7 +231,6 @@ class StudioWithRunnerTests(unittest.TestCase):
     def version(self) -> int:
         return int(json.loads((self.repo / "_echo/bundles.json").read_text(encoding="utf-8"))["studio"]["version"])
 
-    @tags("very-slow")
     def test_runner_installs_studio_and_the_page_drives_it(self):
         p = subprocess.Popen([sys.executable, "_echo/echo.py", "run", "runner", "start"], cwd=self.repo,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env())
@@ -226,7 +257,6 @@ class StudioWithRunnerTests(unittest.TestCase):
         self.wait(lambda: self.mine()["alive"], "the runner started from the page")
         self.wait(lambda: json.loads(self.echo("runner", "status", "--json").stdout)["alive"], "the runner alive")
 
-    @tags("slow")
     def test_install_updates_an_older_studio(self):
         self.assertIn(f"Studio {self.version()} started", self.echo("studio", "install").stdout)
         self.assertIn("runs at", self.echo("studio", "install").stdout)  # as new: nothing to do
@@ -242,7 +272,6 @@ class StudioWithRunnerTests(unittest.TestCase):
 
 
 class StudioOffTests(unittest.TestCase):
-    @tags("fast")
     def test_disabled_runner_leaves_studio_alone(self):
         from studio_lib import client
         with mock.patch.dict(os.environ, {"ECHO_STUDIO": "0"}):

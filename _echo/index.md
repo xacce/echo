@@ -31,3 +31,4 @@ Do not edit `_echo/` by hand and do not change knowledge without the user's cons
 - `bundles`: Bundle sources, install, upgrade, remove.
 - `install`: Installing echo, versions, migrations.
 - `tasks`: Tasks: make, plan, run, check or cancel them.
+- `problems`: Red flags of echo's machinery for a person.

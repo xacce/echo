@@ -195,9 +195,10 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
 | `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
-| `runner` | (+tasks, agents, studio) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
+| `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
 | `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's tasks with filters and its task graph; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
-| `matt-flow` | (+tasks, slots, mattpocock-skills, catalog) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, a PR into the chain's branch and a human check; the chain ends with a PR into main |
+| `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, its tests run as a task (red: back to the agent), a PR into the chain's branch and a human check; slow tests on the whole chain; the chain ends with a PR into main |
+| `problems` | (+catalog) area `problems`: `run problems add|list|close`: red flags any script records (a session resumed past its cache TTL); Studio shows the open ones in red |
 | `mattpocock-skills` | (+catalog) [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
 Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `includes`, `tags`, `areas`,
@@ -297,9 +298,12 @@ dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding
 `matt-flow` adds tag `plan`: grilling, domain-modeling, to-spec and `plan-tasks` lead from an idea to a spec and
 then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). Released and run by the
 runner: each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then
-commit, tests and a PR into the chain's branch (5 refused PRs: blocked); a `human-check` task reads the work and
-may send it back with notes up to 3 rounds, then merges the PR; the last task brings `chain/<name>` to main with
-a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in `_echo/config.json`:
+uncommitted changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each
+work task runs the work's tests, then every fast test (very-slow never); red goes back to the same agent session
+and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch (5 refused PRs: blocked); a
+`human-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3 rounds (the tests run
+again), then merges the PR; a `tests-slow` task runs the chain's tests and every slow test, its failures go to the
+last task, which brings `chain/<name>` to main with a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in `_echo/config.json`:
 `findings_agent`, `findings_model`).
 
 ### Runner
@@ -311,7 +315,9 @@ session calls `finish` and looks at the status. No timeouts; all its state is in
 continues the same sessions. A task moved to `dropped` stops its agent. An agent whose chat has not grown for 30
 min (no command running), or whose one command runs over 4 h, is stopped and its session continued; twice in a
 row: `blocked`. `status --json` is for outside software: alive or not, the runs with their session ids and chat
-files. Events are kept 30 days. Settings: `runner` in `_echo/config.json`; details in `run runner --help`.
+files. Events are kept 30 days. Claude's prompt-cache TTL per session: `prepare`'s `ttl`, the task field `ttl`, or
+`runner.ttl` (default `1h`; `5m` for one-prompt tasks); a session resumed after its TTL ran out is recorded as a
+problem. Settings: `runner` in `_echo/config.json`; details in `run runner --help`.
 
 ### Studio
 
@@ -321,7 +327,7 @@ that starts makes sure Studio runs and is not older than its project's, and inst
 with autostart at logon (Windows `HKCU\...\Run`, Linux a systemd user unit or `crontab @reboot`, macOS a
 LaunchAgent). Runners beat to it every 10 s; the page lists them all, running or not, shows a project's runs in
 work and last events; its tasks as a filtered table and as a dependency graph, each task's card with sections,
-fields, findings and log; and starts, stops or forgets a runner. It listens on 127.0.0.1 only and
+fields, findings and log; open problems of the project in red on top; and starts, stops or forgets a runner. It listens on 127.0.0.1 only and
 refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details in `run studio --help`.
 
 ### Compress

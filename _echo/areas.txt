@@ -4,3 +4,4 @@ bundles Bundle sources, install, upgrade, remove.
 install Installing echo, versions, migrations.
 tasks Tasks: make, plan, run, check or cancel them.
 tasks.runner Running tasks with agents: start, status, logs.
+problems Red flags of echo's machinery for a person.

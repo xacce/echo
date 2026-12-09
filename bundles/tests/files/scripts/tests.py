@@ -6,7 +6,8 @@
   lint  [--staged]          every test is classified (only tests in staged files with --staged)
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (tests in files the current branch
-changed since it left main: the task's tests).
+changed since it left main: the task's tests). ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs
+some speed, e.g. very-slow, sets it for the PR check).
 
 Tags are the test framework's categories. Speed, exactly one: fast, slow, very-slow. Load, at most one level per
 resource: cpu-, gpu-, disk- low|mid|high; none means low. perf: the test proves performance. exclusive: the test
@@ -300,7 +301,8 @@ def main(argv: list[str] | None = None) -> int:
         if not adapters():
             print(f"no test adapters in {ADAPTERS.relative_to(ROOT).as_posix()}/; install one (e.g. bundle "
                   "tests-dotnet) or write your own")
-        tests = select(tests, args.tag, args.nots, args.task)
+        nots = args.nots + [t for t in os.environ.get("ECHO_TESTS_NOT", "").split(",") if t.strip()]
+        tests = select(tests, args.tag, nots, args.task)
         runs = Runs(ignore_globs())
         if args.cmd == "list":
             return cmd_list(tests, runs)

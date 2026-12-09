@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -73,7 +74,7 @@ if step == data["task"]["fields"].get("hold", "finish"):
     with open(os.environ["FINISH_LOG"], "a", encoding="utf-8") as f:
         f.write(json.dumps({"task": int(tid), "step": step, "pid": os.getpid()}) + "\\n")
     while not os.path.exists(os.environ["FINISH_GATE"]):
-        time.sleep(0.1)
+        time.sleep(0.02)
 if step == "finish":
     subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", "field", tid, "finished",
                     str(data["task"]["fields"].get("finished", 0) + 1)], check=True, capture_output=True)
@@ -81,14 +82,25 @@ if step == "finish":
 
 
 class RunnerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        """echo with the runner installed once; every test works on a copy (an install is most of a setUp)."""
+        cls.template_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.template = Path(cls.template_dir.name).resolve() / "repo"
+        cls.template.mkdir()
+        git(cls.template, "init", "-q", "-b", "main")
+        install(SOURCE, cls.template, ["runner"])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.template_dir.cleanup()
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
         self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q", "-b", "main")
-        install(SOURCE, self.repo, ["runner"])
+        shutil.copytree(self.template, self.repo)
         self.agent = self.tmp / "agent.py"
         self.agent.write_text(FAKE_AGENT, encoding="utf-8")
         (self.tmp / "fail.py").write_text(FAKE_AGENT, encoding="utf-8")
@@ -96,7 +108,7 @@ class RunnerTests(unittest.TestCase):
         self.configure()
 
     def configure(self, **cfg):
-        settings = {"agent": "script", "model": str(self.agent), "poll_seconds": 0.2, "stuck_minutes": 10, **cfg}
+        settings = {"agent": "script", "model": str(self.agent), "poll_seconds": 0.1, "stuck_minutes": 10, **cfg}
         (self.repo / "_echo/config.json").write_text(json.dumps({"runner": settings}), encoding="utf-8")
 
     def env(self) -> dict:
@@ -135,7 +147,7 @@ class RunnerTests(unittest.TestCase):
         while time.time() < end:
             if cond():
                 return
-            time.sleep(0.2)
+            time.sleep(0.05)
         self.fail(f"timed out waiting for {what}")
 
     def calls(self) -> list[dict]:

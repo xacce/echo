@@ -226,7 +226,7 @@ class CatalogBundleTests(unittest.TestCase):
 
     @tags("medium")
     def test_without_catalog_echo_stays_out_of_agent_files(self):
-        install(SOURCE, self.root, ["core", "file-limits"])
+        install(SOURCE, self.root, ["file-limits"])  # core delivers knowledge: it brings the catalog
         self.assertEqual((self.root / "CLAUDE.md").read_text(encoding="utf-8"), "team rules\n")
         self.assertFalse((self.root / "AGENTS.md").exists())
         self.assertFalse((self.root / "_echo/index.md").exists())
@@ -255,7 +255,7 @@ class CatalogBundleTests(unittest.TestCase):
     @tags("medium")
     def test_pr_needs_the_catalog(self):
         install(SOURCE, self.root, ["pr"])
-        with self.assertRaisesRegex(EchoError, "included by pr"):
+        with self.assertRaisesRegex(EchoError, "included by .*pr"):
             bundles.remove(self.proj, "catalog")
 
 
@@ -303,7 +303,8 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
                            text=True, encoding="utf-8")
         self.assertEqual(r.returncode, 0, r.stderr)
         data = {rel: (root / rel).read_text(encoding="utf-8") for rel in
-                ("_echo/areas.txt", "_echo/tags.txt", "_echo/skills.txt", "_echo/hits.jsonl") if legacy}
+                ("_echo/areas.txt", "_echo/tags.txt", "_echo/skills.txt", "_echo/hits.jsonl")
+                if legacy and (root / rel).exists()}
         if legacy:  # the old files until `layout` moves them
             data["knowledge"] = {p.name: p.read_text(encoding="utf-8") for p in (root / "_echo/knowledge").iterdir()}
         data["hints"] = sorted(p.name for p in (root / "_echo/hints").iterdir())
@@ -316,15 +317,22 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         before = self.snapshot(root)
         history = (root / "_echo/history.jsonl").read_text(encoding="utf-8")
         out = install(SOURCE, root)
-        self.assertIn("installed catalog 6", out)
+        self.assertIn("installed catalog 7", out)
         self.assertEqual(self.snapshot(root), before)
         self.assertTrue((root / "_echo/history.jsonl").read_text(encoding="utf-8").startswith(history))
         rec = bundles.load_record(Project(root))
         self.assertEqual(rec["core"]["version"], "3")  # its old check imported what moved into the catalog
         self.assertIn("link:Before any task, run `python _echo/echo.py index` and follow what it prints.",
                       rec["catalog"]["items"])
-        self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 5"])
+        self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:2],
+                         ["upgraded core 3 -> 4", "upgraded pr 1 -> 5"])
         after = self.snapshot(root)
+        # core 4 brings the tag `design`: the first tag written folds the old tags.txt into tags/
+        self.assertFalse((root / "_echo/tags.txt").exists())
+        old_tags = {l.split()[0] for l in before.pop("_echo/tags.txt").splitlines() if l.strip() and l[0] != "!"}
+        self.assertEqual(set(Project(root).tags().active), old_tags | {"design"})
+        core_rule = (SOURCE / "bundles/core/files/knowledge/echo-failure.md").read_text(encoding="utf-8")
+        self.assertEqual(after["knowledge"].pop("echo-failure.md"), core_rule)  # core's own knowledge
         for f in (SOURCE / "bundles/pr/files/knowledge").iterdir():  # pr's own knowledge is the new version
             self.assertEqual(after["knowledge"].pop(f.name), f.read_text(encoding="utf-8"))
             before["knowledge"].pop(f.name, None)

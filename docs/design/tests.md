@@ -11,8 +11,13 @@ a run journal and a check.
 ## Decisions
 
 - Tags live in the code, as the test framework's categories. A separate registry would drift from the code.
-  Speed is required (fast, slow, very-slow); load per resource is optional (cpu/gpu/disk low|mid|high, none =
-  low); perf and exclusive are flags. Other categories are ignored.
+  Load per resource is optional (cpu/gpu/disk low|mid|high, none = low); perf and exclusive are flags. Other
+  categories are ignored.
+- Speed is measured, never tagged (owner's decision, task 133: agents moved other tasks' tests to a slower speed
+  to get through). A test's speed (fast, medium, slow, very-slow) is the median of its last 5 load-adjusted times
+  in the run journal, by the speed limits; a new test runs once with the very-slow limit. A speed tag in a source is
+  refused by lint and ignored by runs. A median that moves to a slower speed is no red: the test moves and echo
+  makes a draft task to make it faster.
 - The task is the feature: tests in files the branch changed since it left main belong to the task.
   `echo:pre-pr` runs `check --task`. After merge they are ordinary tests, selected by tags.
 - Proof: a test passed on HEAD when its latest run on a commit whose diff to HEAD touches only ignored files

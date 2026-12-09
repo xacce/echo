@@ -58,8 +58,8 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "2ff8de43f6fcf772",
-   "file:scripts/mattflow.py": "c7f773317a377fed",
+   "file:knowledge/matt-flow.md": "b98028b2eb9f1d52",
+   "file:scripts/mattflow.py": "f24991c891c58364",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
    "file:scripts/tasks.d/matt-flow.json": "586a24fc6b178bb8",
    "file:skills/plan-tasks/SKILL.md": "078d6398e0255491",
@@ -68,7 +68,7 @@
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "mattpocock-skills": {
   "includes": [
@@ -224,12 +224,12 @@
    "file:scripts/studio_lib/client.py": "f517aaac8c82b5b0",
    "file:scripts/studio_lib/detach.py": "10496b0489d9265c",
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
-   "file:scripts/studio_lib/server.py": "72d19f36ba791fad",
+   "file:scripts/studio_lib/server.py": "116163afd97a02e1",
    "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
    "file:scripts/studio_lib/static/studio.css": "32b1a04a7ee3ec4d",
-   "file:scripts/studio_lib/static/studio.js": "ec65423f33b7f00a"
+   "file:scripts/studio_lib/static/studio.js": "99280c13c769f12b"
   },
-  "version": "4"
+  "version": "5"
  },
  "tasks": {
   "includes": [
@@ -254,24 +254,24 @@
    "pr"
   ],
   "items": {
-   "file:knowledge/tests.md": "2e571fac5c495255",
+   "file:knowledge/tests.md": "6020edb38ff536af",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "94889cd4a317246b",
+   "file:scripts/tests.py": "41a750c0266caf8b",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "5"
+  "version": "6"
  },
  "tests-python": {
   "includes": [
    "tests"
   ],
   "items": {
-   "file:knowledge/tests-python.md": "0a7d1c43ef0e9030",
-   "file:scripts/test-adapters/python.py": "22c4aaa7e9e4096c"
+   "file:knowledge/tests-python.md": "710b88c9be70f6a9",
+   "file:scripts/test-adapters/python.py": "d4f22a3553927ad4"
   },
-  "version": "2"
+  "version": "3"
  }
 }

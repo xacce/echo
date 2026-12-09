@@ -61,7 +61,6 @@ class Broken(unittest.TestCase):
 '''
 
 
-@tags("fast")
 class ParseTests(unittest.TestCase):
     def test_tests_groups_and_tags(self):
         got = python.parse(SOURCE_TEXT, "tests.test_x")
@@ -76,7 +75,6 @@ class ParseTests(unittest.TestCase):
         self.assertEqual([i for i, _, _ in python.parse(src, "m")], ["m.A.test_a"])
 
 
-@tags("slow")
 class RunTests(unittest.TestCase):
     """The adapter installed in a project: list, then a run of every test, a group per process."""
 

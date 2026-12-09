@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git, tags
+from tests.helpers import git
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -152,7 +152,6 @@ class MattFlowTests(unittest.TestCase):
     def task(self, tid: int) -> dict:
         return json.loads(self.run_echo("tasks", "show", str(tid), "--json"))
 
-    @tags("very-slow")
     def test_chain_from_plan_to_main(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "login", "title": "Login", "tasks": [
@@ -258,7 +257,6 @@ class MattFlowTestsTests(MattFlowTests):
 
     test_chain_from_plan_to_main = None  # covered without the tests bundle
 
-    @tags("very-slow")
     def test_tests_run_as_tasks(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "t", "tasks": [{"key": "a", "title": "Tested", "body": "x"}]}),
@@ -284,7 +282,6 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])
         self.assertEqual(json.loads(self.run_echo("problems", "list", "--json")), [])
 
-    @tags("very-slow")
     def test_project_tests_over_the_budget_the_agent_picks(self):
         (self.tmp / "once").unlink()
         (self.repo / "base.fake").write_text("b1 fast\nz1 medium\ns1 slow\n", encoding="utf-8")

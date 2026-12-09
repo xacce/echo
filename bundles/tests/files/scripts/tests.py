@@ -1,21 +1,26 @@
 """Tests: tags, runs, and proof that the code at HEAD passed them. Run through `python _echo/echo.py run tests ...`.
 
-  list  [SELECT]            tests, their tags, state on HEAD and number of runs
+  list  [SELECT] [--json]   tests, their measured speed and its median, tags, state on HEAD and number of runs
   run   [SELECT] [--force] [--budget SECONDS]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
                             --budget: the whole run's wall clock; over it the run is killed (exit code 3)
   check [SELECT]            every selected test is classified and passed on HEAD
-  lint  [--staged]          every test is classified (only tests in staged files with --staged)
+  lint  [--staged]          every test is classified and has no speed tag (only tests in staged files with --staged)
   deps                      install psutil for the load below (pip, user site), run on echo:bundles-changed;
                             when pip fails, a record in `problems` and limits work unscaled
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (tests in files the current branch
 changed since it left main: the task's tests), --id ID (only these tests, NAME:ID as `list` prints them). ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs
-some speed, e.g. very-slow, sets it for the PR check).
+some speed, e.g. very-slow, sets it for the PR check). A speed selects by the measured speed below.
 
-Tags are the test framework's categories. Speed, exactly one: fast, medium, slow, very-slow. Each speed is a
+Tags are the test framework's categories. Speed is measured, never tagged: fast, medium, slow, very-slow, each a
 limit on one test's time: fast 1.5s, medium 5s, slow 15s, very-slow 150s ("tests": {"limits": {...}} in
-_echo/config.json changes them); a test over its limit fails (too-slow) even when it passed. The limit grows with
+_echo/config.json changes them). A test's speed is the first whose limit holds the median of its last 5
+load-adjusted times (seconds / the load's multiplier, of runs that passed or were too-slow) in runs.jsonl; a test
+without such a run is new: it runs with the very-slow limit and that run gives its speed. A speed tag in a source
+is ignored; `lint` refuses it and `list` marks it. A passed test over its speed's limit fails (too-slow), unless
+the median with this run puts it in a slower speed: then it passes and moves there, and on a recorded run echo
+makes a draft task "make test ID faster" with the commit (bundle tasks; one while it is not finished). The limit grows with
 the machine's load by others while the test ran, when its adapter reports that load (scripts/machine_load.py: CPU
 and disk busy share u, from psutil counters read when the test starts and ends, its own CPU time left out):
 too-slow only over limit x min(cap, 1 / (1 - u)), cap 5 ("tests": {"load_cap": N}, 1: off); a run keeping
@@ -70,6 +75,8 @@ ADAPTERS = HERE / "test-adapters"
 import machine_load  # noqa: E402
 
 SPEED = ("fast", "medium", "slow", "very-slow")
+RECENT = 5  # a test's speed: the median of its last RECENT load-adjusted times
+MEASURED = ("passed", "too-slow")  # results whose seconds measure the test
 LIMITS = {"fast": 1.5, "medium": 5.0, "slow": 15.0, "very-slow": 150.0}
 PARALLEL = 4
 PARALLEL_FROM = 30.0  # seconds a run would take before it borrows slots
@@ -81,6 +88,7 @@ OK = ("passed", "skipped")
 PIP_FAILED = "tests: pip could not install psutil"
 NO_PSUTIL = "tests: psutil is missing"
 DEPS = "python _echo/echo.py run tests deps"
+FASTER = "make test {} faster"
 
 
 class TestsError(Exception):
@@ -99,11 +107,31 @@ def lines_of(out: str) -> list[str]:
 
 
 @dataclass
+class Speed:
+    """A test's measured speed: name None while it is new (no measured run); the median and how many runs."""
+    name: str | None = None
+    median: float | None = None
+    runs: int = 0
+
+    def text(self) -> str:
+        if self.name is None:
+            return "new (no time yet)"
+        return f"{self.name} ({self.median:.2f}s, median of {self.runs})"
+
+
+@dataclass
 class Test:
+    """`tags`: the source's categories but speed; `speed_tags`: the speed tags the source still has (ignored)."""
     id: str
     adapter: str
     file: str
     tags: frozenset[str]
+    speed: Speed | None = None
+
+    def __post_init__(self):
+        self.speed_tags = frozenset(t for t in self.tags if t in SPEED)
+        self.tags = self.tags - self.speed_tags
+        self.speed = self.speed or Speed()
 
     @property
     def local_id(self) -> str:
@@ -111,22 +139,48 @@ class Test:
 
     def problems(self) -> list[str]:
         out = []
-        speed = [t for t in SPEED if t in self.tags]
-        if len(speed) != 1:
-            out.append(f"needs exactly one speed tag ({', '.join(SPEED)}), has {', '.join(speed) or 'none'}")
         for load in LOADS:
             levels = [f"{load}-{l}" for l in LEVELS if f"{load}-{l}" in self.tags]
             if len(levels) > 1:
                 out.append(f"several {load} levels: {', '.join(levels)}")
         return out
 
-    @property
-    def speed(self) -> str:
-        return next((t for t in SPEED if t in self.tags), "very-slow")
+    def lint(self) -> list[str]:
+        """problems() and a speed tag in the source."""
+        speed = sorted(self.speed_tags, key=SPEED.index)
+        return self.problems() + ([f"speed tag {', '.join(speed)}: speed is measured from the test's runs, never "
+                                   "tagged; remove it"] if speed else [])
+
+    def limit(self, limits: dict[str, float]) -> float:
+        """The limit of its speed; a new test's: very-slow."""
+        return limits.get(self.speed.name or "very-slow") or LIMITS["very-slow"]
 
     def effective_tags(self) -> frozenset[str]:
         missing = {f"{load}-low" for load in LOADS if not any(f"{load}-{l}" in self.tags for l in LEVELS)}
-        return self.tags | missing
+        return self.tags | missing | ({self.speed.name} if self.speed.name else set())
+
+
+def speed_of(seconds: float, limits: dict[str, float]) -> str:
+    """The first speed whose limit holds these seconds; over every limit: very-slow."""
+    return next((s for s in SPEED if seconds <= limits.get(s, LIMITS[s])), "very-slow")
+
+
+def adjusted(rec: dict) -> float | None:
+    """A run's load-adjusted seconds (seconds / its multiplier), when it measured the test."""
+    seconds, m = rec.get("seconds"), rec.get("multiplier") or 1.0
+    if rec.get("result") not in MEASURED or not isinstance(seconds, (int, float)):
+        return None
+    return seconds / max(float(m), 1.0)
+
+
+def measure(records: list[dict], limits: dict[str, float]) -> Speed:
+    """The speed of the median of the last RECENT measured runs."""
+    times = sorted([a for a in map(adjusted, records) if a is not None][-RECENT:])
+    if not times:
+        return Speed()
+    mid = len(times) // 2
+    median = times[mid] if len(times) % 2 else (times[mid - 1] + times[mid]) / 2
+    return Speed(speed_of(median, limits), round(median, 3), len(times))
 
 
 def main_root() -> Path:
@@ -222,6 +276,12 @@ class Runs:
     def proven(self, test_id: str) -> bool:
         return self.state(test_id) in OK
 
+    def measure(self, tests: list[Test], limits: dict[str, float]) -> list[Test]:
+        """The tests with their speed measured from their runs."""
+        for t in tests:
+            t.speed = measure(self.by_test.get(t.id, []), limits)
+        return tests
+
     def append(self, results: dict[str, dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         at = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -309,8 +369,8 @@ class Run:
         m = machine_load.multiplier(load, self.cap)
         bare = {} if load else {"bare": "no-psutil" if "load" in r else "no-load"}
         r = {**r, "load": load, "multiplier": m, **bare}
-        limit, seconds = self.limits.get(t.speed), r.get("seconds")
-        if r["result"] == "passed" and limit is not None and isinstance(seconds, (int, float)) and seconds > limit:
+        limit, seconds = t.limit(self.limits), r.get("seconds")
+        if r["result"] == "passed" and isinstance(seconds, (int, float)) and seconds > limit:
             r["limit"] = limit
             if seconds > limit * m:
                 r["result"] = TOO_SLOW
@@ -345,7 +405,7 @@ def estimate(t: Test, runs: "Runs", limits: dict[str, float]) -> float:
     for rec in reversed(runs.by_test.get(t.id, [])):
         if isinstance(rec.get("seconds"), (int, float)):
             return float(rec["seconds"])
-    return limits.get(t.speed) or LIMITS["very-slow"]
+    return t.limit(limits)
 
 
 def split(tests: list[Test], n: int, cost) -> list[list[Test]]:
@@ -410,14 +470,67 @@ def execute(todo: list[Test], runs: "Runs", run: Run, clean: bool) -> dict[str, 
     return results
 
 
-def cmd_list(tests: list[Test], runs: Runs) -> int:
+def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False) -> int:
+    if as_json:
+        print(json.dumps([{"id": t.id, "file": t.file, "tags": sorted(t.tags), "speed": t.speed.name,
+                           "median": t.speed.median, "measured": t.speed.runs, "state": runs.state(t.id),
+                           "runs": len(runs.by_test.get(t.id, [])), "problems": t.lint()} for t in tests]))
+        return 0
     for t in tests:
         n = len(runs.by_test.get(t.id, []))
-        problems = t.problems()
+        problems = t.lint()
         mark = f"  UNCLASSIFIED: {'; '.join(problems)}" if problems else ""
-        print(f"{t.id}  [{' '.join(sorted(t.tags))}]  {runs.state(t.id)}, {n} run{'s' * (n != 1)}{mark}")
+        print(f"{t.id}  {t.speed.text()}  [{' '.join(sorted(t.tags))}]  {runs.state(t.id)}, {n} run{'s' * (n != 1)}"
+              f"{mark}")
     print(f"{len(tests)} test{'s' * (len(tests) != 1)}")
     return 0
+
+
+def settle(tests: list[Test], runs: Runs, limits: dict[str, float], results: dict[str, dict]) -> list[tuple]:
+    """Each measured result's speed with this run in the median. A test this run moves to a slower speed passes
+    (no red: it moved); (test, speed before, speed after) for each of them."""
+    moved = []
+    for t in tests:
+        r = results.get(t.id)
+        if not r or adjusted(r) is None:
+            continue
+        after = measure([*runs.by_test.get(t.id, []), r], limits)
+        r["speed"] = after.name
+        if t.speed.name and SPEED.index(after.name) > SPEED.index(t.speed.name):
+            r["moved"] = t.speed.name
+            if r["result"] == TOO_SLOW:
+                r["result"] = "passed"
+            moved.append((t, t.speed, after))
+        elif t.speed.name is None and r["result"] == "passed":
+            print(f"new test {t.id}: {after.text()}")
+    return moved
+
+
+def faster_task(t: Test, before: Speed, after: Speed, commit: str) -> str:
+    """A draft task to make the moved test faster (bundle tasks), unless one is not finished yet: what was done."""
+    if not (HERE / "tasks.py").exists():
+        return "make it faster (no tasks bundle for a task)"
+    env = {k: v for k, v in os.environ.items() if k != "ECHO_TASK_SCOPE"}  # echo makes it, outside any agent's chain
+
+    def tasks(*args: str):
+        r = subprocess.run([sys.executable, str(ECHO / "echo.py"), "run", "tasks", *args, "--json"], cwd=ROOT,
+                           capture_output=True, text=True, encoding="utf-8", env=env)
+        if r.returncode != 0:
+            raise TestsError(f"tasks {args[0]}: {(r.stderr or r.stdout).strip()}")
+        return json.loads(r.stdout)
+
+    title = FASTER.format(t.id)
+    try:
+        same = [x for x in tasks("list", "--text", title) if x["title"] == title and x["status"] not in ("done", "dropped")]
+        if same:
+            return f"task #{same[0]['id']} is already there"
+        body = (f"Test {t.id} ({t.file}) moved from {before.name} to {after.name} at commit {commit}: the median of its "
+                f"last {after.runs} load-adjusted times is {after.median:.2f}s, over the {before.name} limit. Make the "
+                "test (or the code it runs) faster so that it is back in its speed; never move a test to a slower speed "
+                "by hand (speeds are measured, `python _echo/echo.py run tests list` shows them).")
+        return f"draft task #{tasks('add', title, '--label', 'tests', '--body', body)['id']}: {title}"
+    except (TestsError, ValueError, KeyError) as e:
+        return f"no task made: {e}"
 
 
 def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = None) -> int:
@@ -431,14 +544,21 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
         return 0
     changed = dirty(runs.globs)
     cfg = settings()
-    run = Run(budget, {**LIMITS, **(cfg.get("limits") or {})}, load_cap(cfg))
+    run = Run(budget, limits_of(cfg), load_cap(cfg))
     results = execute(todo, runs, run, clean=not changed)
+    moved = settle(todo, runs, run.limits, results)
     bad = {tid: r for tid, r in results.items() if r["result"] not in OK}
     for tid, r in results.items():
-        if r.get("under_load"):
+        if r.get("under_load") and not r.get("moved"):
             print(f"passed only under load: {tid}{why_slow(r)}")
+    for t, before, after in moved:
+        made = "" if changed else "; " + faster_task(t, before, after, runs.head)
+        print(f"slower: {t.id} moved from {before.name} to {after.text()}{made}")
     for tid, r in bad.items():
         print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}")
+    if any(r["result"] == TOO_SLOW for r in bad.values()):
+        print("too-slow: make the test (or the code it runs) faster; its speed is measured from its runs, never "
+              "set by a tag")
     print(f"{len(results) - len(bad)} passed or skipped, {len(bad)} failed or not run")
     for line in unscaled(todo, results):
         print(line)
@@ -454,6 +574,10 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     else:
         runs.append({tid: r for tid, r in results.items() if r["result"] != TIMEOUT})
     return 3 if run.over.is_set() else 1 if bad else 0
+
+
+def limits_of(cfg: dict) -> dict[str, float]:
+    return {**LIMITS, **(cfg.get("limits") or {})}
 
 
 def load_cap(cfg: dict) -> float:
@@ -521,10 +645,10 @@ def cmd_lint(tests: list[Test], staged: bool) -> int:
     if staged:
         files = set(lines_of(git("diff", "--cached", "--name-only")))
         tests = [t for t in tests if t.file in files]
-    errors = unclassified(tests)
+    errors = [f"{t.id} ({t.file}): {'; '.join(t.lint())}" for t in tests if t.lint()]
     if errors:
-        print("tests without classification (speed: fast|medium|slow|very-slow; load: cpu|gpu|disk-low|mid|high):\n  "
-              + "\n  ".join(errors))
+        print("tests with wrong tags (no speed tag: speed is measured; load: at most one cpu|gpu|disk-low|mid|high):"
+              "\n  " + "\n  ".join(errors))
         return 1
     return 0
 
@@ -562,6 +686,8 @@ def main(argv: list[str] | None = None) -> int:
         s.add_argument("--not", dest="nots", action="append", default=[])
         s.add_argument("--task", action="store_true")
         s.add_argument("--id", dest="ids", action="append", default=[])
+        if name == "list":
+            s.add_argument("--json", action="store_true")
         if name == "run":
             s.add_argument("--force", action="store_true")
             s.add_argument("--budget", type=float)
@@ -578,10 +704,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"no test adapters in {ADAPTERS.relative_to(ROOT).as_posix()}/; install one (e.g. bundle "
                   "tests-dotnet) or write your own")
         nots = args.nots + [t for t in os.environ.get("ECHO_TESTS_NOT", "").split(",") if t.strip()]
-        tests = select(tests, args.tag, nots, args.task, args.ids)
         runs = Runs(ignore_globs())
+        tests = select(runs.measure(tests, limits_of(settings())), args.tag, nots, args.task, args.ids)
         if args.cmd == "list":
-            return cmd_list(tests, runs)
+            return cmd_list(tests, runs, args.json)
         if args.cmd == "run":
             return cmd_run(tests, runs, args.force, args.budget)
         return cmd_check(tests, runs, argv[1:])

@@ -8,7 +8,6 @@ from collections import namedtuple
 from pathlib import Path
 from unittest import mock
 
-from tests.helpers import tags
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "bundles/tests/files/scripts"
 
@@ -30,7 +29,6 @@ LinuxDisk = namedtuple("sdiskio", "read_count write_count read_bytes write_bytes
                                   "read_merged_count write_merged_count busy_time")
 
 
-@tags("fast")
 class LoadTests(unittest.TestCase):
     def test_cpu_is_the_busy_share_of_all_cores(self):
         a = (0.0, WinCpu(10, 5, 85, 0, 0), None, None)
@@ -97,14 +95,16 @@ class LoadTests(unittest.TestCase):
         self.assertGreater(1.5 * machine_load.multiplier({"cpu": 0.568, "own": 0.008, "disk": 0.002}), 2.0)
 
 
-@tags("fast")
+FAST = tests_script.Speed("fast", 0.5, 5)  # measured: the median of its runs
+
+
 class JudgeTests(unittest.TestCase):
     """The runner's verdict on one passed test of speed fast (1.5s) under a load."""
 
     def judge(self, seconds: float, *load: dict | None, result: str = "passed") -> dict:
         """load: the adapter's "load" for the test; none given: the adapter reports none."""
         run = tests_script.Run(None, dict(tests_script.LIMITS))
-        test = tests_script.Test("fake:t1", "fake", "a.fake", frozenset({"fast"}))
+        test = tests_script.Test("fake:t1", "fake", "a.fake", frozenset(), FAST)
         return run.judge(test, {"result": result, "seconds": seconds, **({"load": load[0]} if load else {})})
 
     def test_idle_machine_limits_as_before(self):
@@ -155,7 +155,6 @@ class FakePsutil:
         return types.SimpleNamespace(cpu_times=lambda: own(0.0, 0.0, 0.0, 0.0))
 
 
-@tags("fast")
 class CounterReadsTests(unittest.TestCase):
     """Counters are read when a test starts and ends, nothing in between (no polling)."""
 
@@ -189,7 +188,6 @@ class CounterReadsTests(unittest.TestCase):
         self.assertEqual(sys.path, before)  # scripts/ on it would shadow a project's own modules in its tests
 
 
-@tags("fast")
 class UnscaledTests(unittest.TestCase):
     """`run` says which passed tests kept their bare limits, and why."""
 
@@ -199,8 +197,8 @@ class UnscaledTests(unittest.TestCase):
                                               add=lambda text, source: self.records.append(
                                                   {"text": text, "source": source}))
         self.run_ = tests_script.Run(None, dict(tests_script.LIMITS))
-        self.tests = {"python": tests_script.Test("python:t1", "python", "a.py", frozenset({"fast"})),
-                      "dotnet": tests_script.Test("dotnet:t2", "dotnet", "B.cs", frozenset({"fast"}))}
+        self.tests = {"python": tests_script.Test("python:t1", "python", "a.py", frozenset(), FAST),
+                      "dotnet": tests_script.Test("dotnet:t2", "dotnet", "B.cs", frozenset(), FAST)}
 
     def unscaled(self, reports: dict[str, dict]) -> list[str]:
         """reports: adapter -> the adapter's report of its test; judged by the runner, then told."""
@@ -246,7 +244,6 @@ class UnscaledTests(unittest.TestCase):
         self.assertEqual(tests_script.load_cap({}), machine_load.CAP)
 
 
-@tags("fast")
 class DepsTests(unittest.TestCase):
     """`tests.py deps` on echo:bundles-changed: psutil by pip, else one open record in problems."""
 

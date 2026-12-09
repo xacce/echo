@@ -3,7 +3,7 @@
 list: reads the sources (tracked and untracked, not ignored), no import. Test files: test_*.py and *_test.py,
 in "dirs" of _echo/tests-python.json (default: the whole repo but _echo/). A test is a method test* of a class
 in such a file; a class also gets the test methods of its bases defined in the same file. Tags: the string
-arguments of a decorator named `tags` (`@tags("fast")`, `@helpers.tags("fast", "exclusive")`) on the method and
+arguments of a decorator named `tags` (`@tags("exclusive")`, `@helpers.tags("cpu-high", "exclusive")`) on the method and
 on its class. Id: the unittest name, module.Class.method; the group (tests sharing setUpClass): module.Class.
 
 run: each group in its own `python` process (several at once: "jobs", default the CPU count up to 16), or each

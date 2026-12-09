@@ -1,0 +1,83 @@
+import unittest
+from types import SimpleNamespace
+
+from tests.test_machine_load import tests_script
+
+LIMITS = dict(tests_script.LIMITS)
+
+
+def rec(seconds: float, result: str = "passed", multiplier: float | None = None) -> dict:
+    return {"result": result, "seconds": seconds, **({"multiplier": multiplier} if multiplier else {})}
+
+
+class MeasureTests(unittest.TestCase):
+    """A test's speed: the median of its last 5 load-adjusted measured times, by the limits."""
+
+    def test_a_test_without_a_measured_run_is_new(self):
+        speed = tests_script.measure([rec(1, "failed"), rec(1, "skipped"), {"result": "missing"}], LIMITS)
+        self.assertEqual((speed.name, speed.runs), (None, 0))
+        self.assertEqual(speed.text(), "new (no time yet)")
+
+    def test_the_median_of_the_last_five_picks_the_speed(self):
+        self.assertEqual(tests_script.measure([rec(0.1), rec(4), rec(0.2)], LIMITS).name, "fast")
+        speed = tests_script.measure([rec(0.1)] * 3 + [rec(2), rec(3, "too-slow"), rec(4), rec(1, "failed")], LIMITS)
+        self.assertEqual((speed.name, speed.median, speed.runs), ("medium", 2.0, 5))
+        self.assertEqual(tests_script.measure([rec(1), rec(20)], LIMITS).text(), "slow (10.50s, median of 2)")
+        self.assertEqual(tests_script.measure([rec(999)], LIMITS).name, "very-slow")  # over every limit
+
+    def test_times_are_adjusted_by_the_load(self):
+        self.assertEqual(tests_script.measure([rec(2.8, multiplier=2.0)], LIMITS).name, "fast")
+        self.assertEqual(tests_script.measure([rec(2.8, multiplier=1.0)], LIMITS).name, "medium")
+
+    def test_configured_limits_move_the_bounds(self):
+        self.assertEqual(tests_script.measure([rec(2)], {**LIMITS, "fast": 3}).name, "fast")
+
+
+class TestTagsTests(unittest.TestCase):
+    def test_speed_tags_are_dropped_and_linted(self):
+        t = tests_script.Test("fake:t1", "fake", "a.fake", frozenset({"slow", "fast", "exclusive"}))
+        self.assertEqual(t.tags, {"exclusive"})
+        self.assertEqual(t.problems(), [])
+        self.assertEqual(t.lint(), ["speed tag fast, slow: speed is measured from the test's runs, never tagged; "
+                                    "remove it"])
+        self.assertEqual(t.limit(LIMITS), 150.0)  # new: very-slow
+        self.assertNotIn("fast", t.effective_tags())
+        t.speed = tests_script.Speed("medium", 3.0, 2)
+        self.assertEqual(t.limit(LIMITS), 5.0)
+        self.assertIn("medium", t.effective_tags())
+
+
+class SettleTests(unittest.TestCase):
+    """After a run: each result's speed with it; a move to a slower speed is no red."""
+
+    def settle(self, history: list[dict], result: dict) -> tuple[list, dict]:
+        t = tests_script.Test("fake:t1", "fake", "a.fake", frozenset())
+        t.speed = tests_script.measure(history, LIMITS)
+        runs = SimpleNamespace(by_test={"fake:t1": history})
+        results = {"fake:t1": result}
+        return tests_script.settle([t], runs, LIMITS, results), results["fake:t1"]
+
+    def test_too_slow_that_moves_the_median_passes(self):
+        moved, r = self.settle([rec(0.1), rec(2, "too-slow")], {**rec(2, "too-slow"), "multiplier": 1.0})
+        self.assertEqual(r["result"], "passed")
+        self.assertEqual((r["moved"], r["speed"]), ("fast", "medium"))
+        self.assertEqual([(t.id, b.name, a.name) for t, b, a in moved], [("fake:t1", "fast", "medium")])
+
+    def test_too_slow_that_keeps_the_median_stays_red(self):
+        moved, r = self.settle([rec(0.1), rec(0.1)], {**rec(2, "too-slow"), "multiplier": 1.0})
+        self.assertEqual((moved, r["result"], r["speed"]), ([], "too-slow", "fast"))
+
+    def test_a_faster_median_moves_without_a_task(self):
+        moved, r = self.settle([rec(3), rec(3)], {**rec(0.1), "multiplier": 1.0})
+        self.assertEqual((moved, r["result"], r["speed"]), ([], "passed", "medium"))
+        moved, r = self.settle([rec(3), rec(0.1)], {**rec(0.1), "multiplier": 1.0})  # medium (1.55s) -> fast
+        self.assertEqual((moved, r["speed"]), ([], "fast"))
+
+    def test_a_failure_measures_nothing(self):
+        moved, r = self.settle([rec(0.1)], {**rec(9, "failed"), "multiplier": 1.0})
+        self.assertEqual((moved, r["result"]), ([], "failed"))
+        self.assertNotIn("speed", r)
+
+
+if __name__ == "__main__":
+    unittest.main()

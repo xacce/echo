@@ -11,6 +11,9 @@
   verify NUMBER                    the PR was opened by `open` (its mark matches its branch); for whoever merges
 
 Pushes of branches pass the pre-push check only when `open` makes them (it sets ECHO_PR_PUSH=1).
+gh account: `{"pr": {"gh_user": "NAME"}}` in the main checkout's _echo/config.json makes every gh call (and the push)
+act as NAME (GH_TOKEN from `gh auth token -u NAME`) without switching the user's active account; checked before
+anything is pushed.
 Scripts on `echo:pre-pr` / `echo:post-pr` get ECHO_PR_BRANCH, ECHO_PR_BASE (and ECHO_PR_URL after).
 """
 import argparse
@@ -23,6 +26,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+
+import gh_account  # noqa: E402
+from gh_account import gh  # noqa: E402
 
 PUSH_ENV = "ECHO_PR_PUSH"
 MARK_RE = re.compile(r"<!-- echo-pr: branch=(\S+) -->")
@@ -57,11 +64,6 @@ def base(cwd: Path, fetch: bool = True) -> str:
     if fetch:
         git("fetch", "-q", "origin", branch, cwd=cwd)
     return f"origin/{branch}"
-
-
-def gh() -> list[str]:
-    fake = os.environ.get("ECHO_GH")  # tests: a python script standing in for gh
-    return [sys.executable, fake] if fake else ["gh"]
 
 
 def mark(branch: str) -> str:
@@ -125,22 +127,26 @@ def open_pr(cwd: Path, title: str, body: str, draft: bool, into: str | None = No
     main = into
     if git("rev-list", "--count", f"{b}..HEAD", cwd=top) == "0":
         raise PrError(f"no commits on {branch} since {b}")
+    gh_env = gh_account.env(top)
     env = {"ECHO_PR_BRANCH": branch, "ECHO_PR_BASE": b}
     errors = run_trigger(top, "echo:pre-pr", env)
     if errors:
         raise PrError("PR not opened. Do what the checks say, then run `pr open` again:\n\n" + "\n\n".join(errors))
     push = subprocess.run(["git", "push", "-q", "-u", "origin", branch], cwd=top, capture_output=True, text=True,
-                          encoding="utf-8", env={**os.environ, PUSH_ENV: "1"})
+                          encoding="utf-8", env={**gh_env, PUSH_ENV: "1"})
     if push.returncode != 0:
         raise PrError(f"push failed: {(push.stderr or push.stdout).strip()}")
     view = subprocess.run([*gh(), "pr", "view", branch, "--json", "url,state"], cwd=top, capture_output=True,
-                          text=True, encoding="utf-8")
+                          text=True, encoding="utf-8", env=gh_env)
+    if view.returncode != 0 and "no pull requests found" not in (view.stderr + view.stdout).lower():
+        raise PrError(f"pushed, but gh cannot read the PR of {branch}: {(view.stderr or view.stdout).strip()}")
     if view.returncode == 0 and json.loads(view.stdout).get("state") == "OPEN":
         print(f"pushed to the open PR {json.loads(view.stdout)['url']}")
         return 0
     body = f"{body.rstrip()}\n\n{mark(branch)}".lstrip()
     cmd = [*gh(), "pr", "create", "--base", main, "--head", branch, "--title", title, "--body", body]
-    r = subprocess.run(cmd + (["--draft"] if draft else []), cwd=top, capture_output=True, text=True, encoding="utf-8")
+    r = subprocess.run(cmd + (["--draft"] if draft else []), cwd=top, capture_output=True, text=True, encoding="utf-8",
+                       env=gh_env)
     if r.returncode != 0:
         raise PrError(f"PR not created: {(r.stderr or r.stdout).strip()}")
     url = r.stdout.strip()
@@ -153,7 +159,7 @@ def open_pr(cwd: Path, title: str, body: str, draft: bool, into: str | None = No
 
 def verify(cwd: Path, number: str) -> int:
     r = subprocess.run([*gh(), "pr", "view", number, "--json", "body,headRefName"], cwd=cwd,
-                       capture_output=True, text=True, encoding="utf-8")
+                       capture_output=True, text=True, encoding="utf-8", env=gh_account.env(cwd))
     if r.returncode != 0:
         raise PrError(f"cannot read PR {number}: {(r.stderr or r.stdout).strip()}")
     info = json.loads(r.stdout)
@@ -181,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "open":
             return open_pr(cwd, args.title, args.body, args.draft, args.base)
         return verify(cwd, args.number)
-    except PrError as e:
+    except (PrError, gh_account.GhError) as e:
         print(f"pr: {e}", file=sys.stderr)
         return 1
 

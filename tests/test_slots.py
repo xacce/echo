@@ -16,6 +16,15 @@ with open(os.environ["FAKE_GH_LOG"], "a", encoding="utf-8") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 if os.environ.get("FAKE_GH_FAIL"):
     print("gh: no permission", file=sys.stderr); sys.exit(1)
+if os.environ.get("FAKE_GH_TOKENS"):
+    with open(os.environ["FAKE_GH_TOKENS"], "a", encoding="utf-8") as f:
+        f.write(json.dumps([sys.argv[1:3], os.environ.get("GH_TOKEN")]) + "\\n")
+if sys.argv[1:3] == ["auth", "token"]:
+    if sys.argv[4] not in os.environ.get("FAKE_GH_USERS", "").split(","):
+        print("no oauth token found for github.com account " + sys.argv[4], file=sys.stderr); sys.exit(1)
+    print("tok-" + sys.argv[4]); sys.exit(0)
+if sys.argv[1:3] == ["pr", "view"] and os.environ.get("FAKE_GH_VIEW_FAIL"):
+    print("GraphQL: Could not resolve to a Repository", file=sys.stderr); sys.exit(1)
 if sys.argv[1:3] == ["pr", "view"]:
     if "FAKE_GH_VIEW" not in os.environ:
         print("no pull requests found", file=sys.stderr); sys.exit(1)
@@ -157,7 +166,7 @@ class SlotTests(unittest.TestCase):
         (slot1 / "dirty.txt").unlink()
         r = self.pr_cmd("open", "--title", "T", cwd=slot1, FAKE_GH_FAIL="1")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("PR not created: gh: no permission", r.stderr)
+        self.assertIn("gh: no permission", r.stderr)
         self.assertIn("slot 1: reserved", self.slots_cmd("status").stdout)
         (slot1 / "dirty.txt").write_text("x\n", encoding="utf-8")
         self.assertEqual(self.slots_cmd("release", "--force", cwd=slot1).returncode, 0)

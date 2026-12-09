@@ -33,7 +33,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
-ECHO = HERE.parent / "echo.py"
+import gh_account  # noqa: E402  (bundle pr, through slots)
+from gh_account import gh  # noqa: E402
+
+ECHO =HERE.parent / "echo.py"
 MAX_ROUNDS = 3
 MAX_PR = 5
 IGNORED = ("_echo/hits.jsonl",)
@@ -360,11 +363,6 @@ def prepare_check(data: dict) -> dict:
     return {"input": check_input(task, work), **({"cwd": slot} if slot else {})}
 
 
-def gh() -> list[str]:
-    fake = os.environ.get("ECHO_GH")
-    return [sys.executable, fake] if fake else ["gh"]
-
-
 def accept(work: dict) -> None:
     """The work is taken: its slot freed and its PR merged into the chain's branch. The slot goes first: gh
     deletes the local branch after the merge and fails while a slot still has it checked out."""
@@ -373,16 +371,24 @@ def accept(work: dict) -> None:
         echo("slots", "release", "--force", cwd=Path(slot), check=False)
     url = work["fields"].get("pr")
     if url:
+        try:
+            env = gh_account.env(root())
+        except gh_account.GhError as e:
+            raise FlowError(str(e))
         r = subprocess.run([*gh(), "pr", "merge", url, "--squash", "--delete-branch"], cwd=root(),
-                           capture_output=True, text=True, encoding="utf-8")
+                           capture_output=True, text=True, encoding="utf-8", env=env)
         if r.returncode != 0 and pr_state(url) != "MERGED":
             raise FlowError(f"merging {url}: {(r.stderr or r.stdout).strip()}")
     tasks("field", str(work["id"]), "merged", "true")
 
 
 def pr_state(url: str) -> str:
+    try:
+        env = gh_account.env(root())
+    except gh_account.GhError:
+        return ""
     r = subprocess.run([*gh(), "pr", "view", url, "--json", "state"], cwd=root(), capture_output=True, text=True,
-                       encoding="utf-8")
+                       encoding="utf-8", env=env)
     try:
         return json.loads(r.stdout)["state"] if r.returncode == 0 else ""
     except (ValueError, KeyError):

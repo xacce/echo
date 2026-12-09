@@ -137,9 +137,9 @@ class Timed(unittest.TextTestResult):
         seconds = round(time.perf_counter() - start, 3) if start else 0
         if self.report.get(test.id(), {}).get("result") != "failed":
             self.report[test.id()] = {"result": result, "seconds": seconds}
-            load = machine_load.between(self.loads.get(test.id()), machine_load.snapshot()) if machine_load else None
-            if load is not None:
-                self.report[test.id()]["load"] = load
+            snap = machine_load.snapshot() if machine_load else None
+            # null: could not read it (psutil missing), so the runner says so
+            self.report[test.id()]["load"] = machine_load.between(self.loads.get(test.id()), snap) if snap else None
 
     def addSuccess(self, test):
         super().addSuccess(test)

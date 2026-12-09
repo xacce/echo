@@ -18,7 +18,8 @@ limit on one test's time: fast 1.5s, medium 5s, slow 15s, very-slow 150s ("tests
 _echo/config.json changes them); a test over its limit fails (too-slow) even when it passed. The limit grows with
 the machine's load by others while the test ran, when its adapter reports that load (scripts/machine_load.py: CPU
 and disk busy share u, from psutil counters read when the test starts and ends, its own CPU time left out):
-too-slow only over limit x min(cap, 1 / (1 - u)), cap 5 ("tests": {"load_cap": N}, 1: off). The output names a
+too-slow only over limit x min(cap, 1 / (1 - u)), cap 5 ("tests": {"load_cap": N}, 1: off); CPU counts only
+once the others and the test use 90% of the cores (a run keeping every core busy gets the cap). The output names a
 test that passed only thanks to that, and the tests whose limits were not scaled (psutil missing, or an adapter
 that reports no load, e.g. dotnet). On a quiet machine the multiplier is 1, so a test really over its limit fails
 there; a test that is too slow but always runs under load is not caught (runs.jsonl keeps the data). Load tags, at most one level per
@@ -41,7 +42,8 @@ Adapters run the tests of one language or runner: `_echo/scripts/test-adapters/N
   NAME.py run IDS REPORT    IDS: a file, one ID per line. Writes REPORT: JSON {ID: {"result": "passed" | "failed"
                             | "skipped", "seconds": N}}. A test missing from the report did not run (an error).
                             Optional per test: "load": machine_load.between() over the test itself, in its
-                            process; without it the test's limit is not scaled.
+                            process; null: the adapter could not measure it (psutil missing). Without a load
+                            the test's limit is not scaled.
 Test ids are NAME:ID.
 """
 import argparse
@@ -297,13 +299,16 @@ class Run:
             if not (isinstance(r, dict) and r.get("result") in ("passed", "failed", "skipped")):
                 out[t.id] = {"result": TIMEOUT if self.over.is_set() else "missing"}
                 continue
-            out[t.id] = self.judge(t, r, r["load"] if isinstance(r.get("load"), dict) else None)
+            out[t.id] = self.judge(t, r)
         return out
 
-    def judge(self, t: Test, r: dict, load: dict | None) -> dict:
-        """A passed test over limit x the load's multiplier is too-slow; over the bare limit only: under_load."""
+    def judge(self, t: Test, r: dict) -> dict:
+        """A passed test over limit x the load's multiplier is too-slow; over the bare limit only: under_load.
+        Without a load, bare: no-psutil (the adapter reported null: tried, could not) or no-load (reported none)."""
+        load = r["load"] if isinstance(r.get("load"), dict) else None
         m = machine_load.multiplier(load, self.cap)
-        r = {**r, "load": load, "multiplier": m}
+        bare = {} if load else {"bare": "no-psutil" if "load" in r else "no-load"}
+        r = {**r, "load": load, "multiplier": m, **bare}
         limit, seconds = self.limits.get(t.speed), r.get("seconds")
         if r["result"] == "passed" and limit is not None and isinstance(seconds, (int, float)) and seconds > limit:
             r["limit"] = limit
@@ -466,18 +471,23 @@ def load_cap(cfg: dict) -> float:
 
 
 def unscaled(tests: list[Test], results: dict[str, dict]) -> list[str]:
-    """One line on the tests that ran with bare limits: psutil missing (also a record in `problems`), or adapters
-    that report no load."""
-    bare = [t for t in tests if t.id in results and "seconds" in results[t.id] and results[t.id].get("load") is None]
-    if not bare:
-        return []
-    if machine_load.psutil is None:
-        text = (f"{NO_PSUTIL} for {sys.executable}; speed limits are not scaled by the machine's load (`{DEPS}` "
-                "installs it)")
+    """A line per reason on the passed tests (the ones a limit applies to) that kept bare limits: their adapter
+    could not read the load (psutil missing; also a record in `problems`), or reports none."""
+    out = []
+    for why in ("no-psutil", "no-load"):
+        bare = [t for t in tests if results.get(t.id, {}).get("result") == "passed"
+                and results[t.id].get("bare") == why]
+        if not bare:
+            continue
+        names = ", ".join(sorted({t.adapter for t in bare}))
+        if why == "no-load":
+            out.append(f"limits unscaled for {len(bare)} test(s): adapter {names} reports no load per test")
+            continue
+        text = (f"{NO_PSUTIL} for {sys.executable} (adapter {names}); speed limits are not scaled by the machine's "
+                f"load (`{DEPS}` installs it)")
         record(NO_PSUTIL, text)
-        return [f"limits unscaled for {len(bare)} test(s): {text[len('tests: '):]}"]
-    names = sorted({t.adapter for t in bare})
-    return [f"limits unscaled for {len(bare)} test(s): adapter {', '.join(names)} reports no load per test"]
+        out.append(f"limits unscaled for {len(bare)} test(s): {text[len('tests: '):]}")
+    return out
 
 
 def record(prefix: str, text: str) -> bool:

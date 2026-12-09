@@ -3,7 +3,7 @@
 ## tests
 tests: tag each test w/ framework categories (C#: [Category("fast")])
 speed: exactly one of fast|medium|slow|very-slow = per-test time limit 1.5s|5s|15s|150s; over it -> fails too-slow
-under load: limit x min(5, 1/(1-u)), u = CPU|disk busy share by others while the test ran (psutil, adapter reports it per test); runs.jsonl keeps load+multiplier
+under load: limit x min(5, 1/(1-u)), u = CPU|disk busy share by others while the test ran (psutil, adapter reports it per test; CPU only when cores >=90% used); runs.jsonl keeps load+multiplier
 load: optional; cpu-|gpu-|disk- low|mid|high (none = low)
 perf: proves performance
 exclusive: runs alone

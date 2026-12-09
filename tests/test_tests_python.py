@@ -115,7 +115,7 @@ class RunTests(unittest.TestCase):
         self.assertIn("setup", r.stdout)  # a failing group's output is shown
         if importlib.util.find_spec("psutil"):  # each test's load over its own span, for the runner's limit
             load = report["pkg.test_sample.Good.test_passes"]["load"]
-            self.assertEqual(set(load), {"cpu", "disk"})
+            self.assertEqual(set(load), {"cpu", "own", "disk"})
             self.assertTrue(all(0 <= v <= 1 for v in load.values()), load)
 
 

@@ -16,8 +16,8 @@ SOURCE = Path(__file__).resolve().parent.parent
 
 # Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_DROP leaves one out of the report,
 # FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on them, FAKE_LOAD=id=U,...
-# reports that CPU load over them (else an idle machine; FAKE_NO_LOAD: no load at all). The run log gets the ids of each call and the folder it ran
-# in.
+# reports that CPU load by others over them, the test using the rest of the cores (else an idle machine;
+# FAKE_NO_LOAD: no load at all). The run log gets the ids of each call and the folder it ran in.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
@@ -43,7 +43,8 @@ else:
             time.sleep(float(sec))
     fail, seconds, load = os.environ.get("FAKE_FAIL", "").split(","), pairs("FAKE_SECONDS"), pairs("FAKE_LOAD")
     report = {i: {"result": "failed" if i in fail else "passed", "seconds": float(seconds.get(i, 0.1)),
-                  **({} if os.environ.get("FAKE_NO_LOAD") else {"load": {"cpu": float(load.get(i, 0)), "disk": 0.0}})}
+                  **({} if os.environ.get("FAKE_NO_LOAD") else {"load": {"cpu": float(load.get(i, 0)),
+                                                                   "own": 1 - float(load.get(i, 0)), "disk": 0.0}})}
               for i in ids if i != os.environ.get("FAKE_DROP")}
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
@@ -184,7 +185,8 @@ class TestsBundleTests(unittest.TestCase):
         self.assertIn("too-slow: fake:t2 (3.2s > 1.5s x2 = 3.0s; load cpu 50%, disk 0%)", r.stdout)
         runs = [json.loads(l) for l in (self.repo / ".git/echo-tests/runs.jsonl").read_text().splitlines()]
         t1 = next(x for x in runs if x["test"] == "fake:t1")
-        self.assertEqual((t1["result"], t1["load"], t1["multiplier"]), ("passed", {"cpu": 0.5, "disk": 0.0}, 2.0))
+        self.assertEqual((t1["result"], t1["load"], t1["multiplier"]),
+                         ("passed", {"cpu": 0.5, "own": 0.5, "disk": 0.0}, 2.0))
 
         (self.repo / "_echo/config.json").write_text(json.dumps({"tests": {"load_cap": 1}}), encoding="utf-8")
         r = self.run_tests("run", "--force", "--id", "fake:t1", FAKE_SECONDS="t1=2.8", FAKE_LOAD="t1=0.5")

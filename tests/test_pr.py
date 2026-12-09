@@ -150,14 +150,36 @@ class PrTests(unittest.TestCase):
         create = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
         self.assertEqual(create[create.index("--base") + 1], "develop")
 
+    def push(self, branch: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", branch], capture_output=True,
+                              text=True)
+
     @tags("very-slow")
-    def test_dev_may_be_pushed_and_are_not_task_branches(self):
+    def test_dev_may_be_pushed_and_is_not_a_task_branch_but_staging_may_not(self):
         self.make_dev()
         git(self.repo, "switch", "-q", "-c", "develop", "origin/develop")
         self.assertIn("not on a task branch (on develop)", self.echo("run", "pr", "open", "--title", "F").stderr)
         self.commit("d.txt")
-        r = subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "develop"], capture_output=True, text=True)
+        r = self.push("develop")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "switch", "-q", "-c", "no-such-staging")  # a staging branch apart from main: not for plain pushes
+        r = self.push("no-such-staging")
+        self.assertIn("push of no-such-staging only through", r.stdout + r.stderr)
+
+    @tags("very-slow")
+    def test_a_broken_branches_setting_never_blocks_a_push_to_main(self):
+        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "-x"}}', encoding="utf-8")
+        self.commit("m.txt")
+        r = self.push("main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    @tags("very-slow")
+    def test_a_missing_dev_branch_says_how_to_create_it(self):
+        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop"}}', encoding="utf-8")
+        r = self.echo("run", "pr", "start", "t1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) is not on origin: "
+                      "`git push origin main:refs/heads/develop` creates it", r.stderr)
 
     @tags("very-slow")
     def test_open_refuses_on_main_and_without_commits(self):

@@ -59,7 +59,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "2dce61d88f269beb",
-   "file:scripts/mattflow.py": "3fb91cd7a6dafb8b",
+   "file:scripts/mattflow.py": "2c8a677b8ff5ba95",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
    "file:scripts/tasks.d/matt-flow.json": "586a24fc6b178bb8",
    "file:skills/plan-tasks/SKILL.md": "078d6398e0255491",
@@ -162,12 +162,12 @@
    "catalog"
   ],
   "items": {
-   "file:checks/pr_push_guard.py": "34d8abac43f0d009",
+   "file:checks/pr_push_guard.py": "e69f9f07e71f8cec",
    "file:knowledge/branches.md": "35f1935c2c3062fa",
    "file:knowledge/merging.md": "8a6c5b08e236cbd8",
    "file:knowledge/pull-requests.md": "d51abfb815e02ee9",
    "file:scripts/gh_account.py": "11d20af3434c266b",
-   "file:scripts/pr.py": "1859f67b7c691fe6",
+   "file:scripts/pr.py": "4b13a845b8247d3c",
    "tag:merge": "Task reviews or merges pull requests.",
    "tag:pr": "Task opens a pull request.",
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"
@@ -209,7 +209,7 @@
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
    "file:knowledge/slots.md": "c389133a56af1ecf",
-   "file:scripts/slots.py": "7a1d5697668ca9b5",
+   "file:scripts/slots.py": "b9acf1c265997bde",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },

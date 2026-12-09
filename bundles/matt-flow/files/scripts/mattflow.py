@@ -53,6 +53,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 import gh_account  # noqa: E402  (bundle pr, through slots)
+import pr  # noqa: E402
 from gh_account import gh  # noqa: E402
 
 ECHO =HERE.parent / "echo.py"
@@ -172,7 +173,7 @@ def plan(path: Path) -> dict:
         slow_args += ["--dep", str(m["check"])]
     slow = tasks(*slow_args)["id"]
     end = tasks("add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
-                "--field", f"chain={chain}", "--body", f"Bring {chain} to {dev_branch()}.", "--dep", str(slow))["id"]
+                "--field", f"chain={chain}", "--body", f"Bring {chain} to the dev branch.", "--dep", str(slow))["id"]
     return {"chain": chain, "slow": slow, "end": end, "tasks": made,
             "release": f"python _echo/echo.py run tasks release {end}"}
 
@@ -185,7 +186,6 @@ def has_origin(cwd: Path) -> bool:
 
 def dev_branch() -> str:
     """The project's dev branch (`branches.dev` in _echo/config.json, else the main branch)."""
-    import pr
     try:
         return pr.project_branch(root(), "dev")
     except pr.PrError as e:
@@ -198,11 +198,13 @@ def ensure_chain(chain: str) -> None:
     if has_origin(main):
         if git("ls-remote", "--heads", "origin", chain, cwd=main):
             return
-        branch = dev_branch()
-        git("fetch", "-q", "origin", branch, cwd=main)
-        git("push", "-q", "origin", f"origin/{branch}:refs/heads/{chain}", cwd=main, env={"ECHO_PR_PUSH": "1"})
+        try:
+            start = pr.base(main)  # fetches origin/<dev>; says so when origin lacks it
+        except pr.PrError as e:
+            raise FlowError(str(e))
+        git("push", "-q", "origin", f"{start}:refs/heads/{chain}", cwd=main, env={"ECHO_PR_PUSH": "1"})
     elif not git("branch", "--list", chain, cwd=main):
-        git("branch", chain, cwd=main)
+        git("branch", chain, dev_branch(), cwd=main)
 
 
 def worktree_of(branch: str) -> Path | None:

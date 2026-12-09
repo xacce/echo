@@ -156,7 +156,7 @@ class SlotTests(unittest.TestCase):
         (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop", "staging": "no-such-staging"}}', encoding="utf-8")
         r = self.pr_cmd("start", "t1")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("dev", r.stderr)
+        self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) is not on origin", r.stderr)
         self.assertIn("slot 1: free", self.slots_cmd("status").stdout)
 
     @tags("very-slow")

@@ -1,20 +1,24 @@
-"""Branches are pushed only by `pr open` (it sets ECHO_PR_PUSH=1). The main, dev and staging branches, tags and deletions pass."""
+"""Branches are pushed only by `pr open` (it sets ECHO_PR_PUSH=1). The main and dev branches, tags and deletions pass."""
 import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from pr import PUSH_ENV, PrError, main_branch, project_branch  # noqa: E402
+try:
+    from pr import PUSH_ENV, main_branch, project_branch  # noqa: E402
+except Exception as e:  # a broken or half-upgraded echo never blocks a push
+    print(f"echo pr_push_guard: skipped, {e}", file=sys.stderr)
+    sys.exit(0)
 
 if os.environ.get(PUSH_ENV) == "1":
     sys.exit(0)
-try:
-    shared = {f"refs/heads/{b}" for b in (main_branch(Path.cwd()), project_branch(Path.cwd(), "dev"),
-                                          project_branch(Path.cwd(), "staging"))}
-except PrError as e:
-    print(str(e))
-    sys.exit(1)
+shared = set()  # a failure here never blocks a push: what could not be read is not guarded
+for read in (main_branch, lambda cwd: project_branch(cwd, "dev")):
+    try:
+        shared.add(f"refs/heads/{read(Path.cwd())}")
+    except Exception:
+        pass
 blocked = []
 for line in sys.stdin.read().splitlines():
     parts = line.split()

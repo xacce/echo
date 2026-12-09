@@ -108,31 +108,30 @@ class Repo:
     def has_origin(self) -> bool:
         return "origin" in git("remote", cwd=self.main).split()
 
-    def main_branch(self) -> str:
-        head = git("symbolic-ref", "--short", "refs/remotes/origin/HEAD", cwd=self.main, check=False)
-        if head:
-            return head.split("/", 1)[1]
-        for name in ("main", "master"):
-            if git("rev-parse", "--verify", "--quiet", f"refs/heads/{name}", cwd=self.main, check=False):
-                return name
-        return git("branch", "--show-current", cwd=self.main)
-
     def dev_branch(self) -> str:
         """`branches.dev` in _echo/config.json, else the main branch."""
         from echo_lib.errors import EchoError
         from echo_lib.project import Project
+        if not hasattr(Project, "branch"):
+            raise SlotError("echo's core is older than this bundle: `python echo.py install <project>` first, then "
+                            "`python _echo/echo.py bundle upgrade`")
         try:
-            return Project(self.main).branch("dev", self.main_branch())
+            return Project(self.main).branch("dev")
         except EchoError as e:
             raise SlotError(str(e))
 
     def base(self, fetch: bool = True) -> str:
+        from echo_lib import gitinfo
+        from echo_lib.errors import EchoError
         branch = self.dev_branch()
         if not self.has_origin():
             return branch
-        if fetch:
-            git("fetch", "-q", "origin", branch, cwd=self.main)
-        return f"origin/{branch}"
+        if not fetch:
+            return f"origin/{branch}"
+        try:
+            return gitinfo.fetch_branch(self.main, branch)
+        except EchoError as e:
+            raise SlotError(str(e))
 
     def worktrees(self) -> set[Path]:
         lines = git("worktree", "list", "--porcelain", cwd=self.main).splitlines()

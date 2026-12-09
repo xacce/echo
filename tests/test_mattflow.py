@@ -247,6 +247,35 @@ class MattFlowDevBranchTests(MattFlowTests):
     DEV = "develop"
 
 
+class MattFlowLocalChainTests(unittest.TestCase):
+    """No origin: the chain's branch is made from the dev branch, not from what the main checkout has checked out."""
+
+    @tags("very-slow")
+    def test_chain_branch_starts_from_the_dev_branch(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name).resolve() / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        install(SOURCE, repo, ["matt-flow"])
+        (repo / "_echo/config.json").write_text('{"branches": {"dev": "develop"}}', encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "echo")
+        git(repo, "switch", "-q", "-c", "develop")
+        (repo / "dev-only.txt").write_text("x\n", encoding="utf-8")
+        git(repo, "add", "dev-only.txt")
+        git(repo, "commit", "-q", "-m", "dev")
+        git(repo, "switch", "-q", "-c", "elsewhere", "main")  # checked out: neither main nor develop
+        code = "import mattflow; mattflow.ensure_chain('chain/x')"
+        r = subprocess.run([sys.executable, "-c", code], cwd=repo / "_echo/scripts", capture_output=True, text=True,
+                           env={**os.environ, "ECHO_ROOT": str(repo), "PYTHONPATH": "."}, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        tip = lambda b: subprocess.run(["git", "-C", str(repo), "rev-parse", b], capture_output=True, text=True).stdout
+        self.assertEqual(tip("chain/x"), tip("develop"))
+
+
 class MattFlowTestsTests(MattFlowTests):
     """The chain with the tests bundle: the tests run as tasks, never in the agents' sessions."""
 

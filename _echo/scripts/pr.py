@@ -50,32 +50,36 @@ def git(*args: str, cwd: Path, check: bool = True) -> str:
 
 
 def main_branch(cwd: Path) -> str:
-    head = git("symbolic-ref", "--short", "refs/remotes/origin/HEAD", cwd=cwd, check=False)
-    if head:
-        return head.split("/", 1)[1]
-    for name in ("main", "master"):
-        if git("rev-parse", "--verify", "--quiet", f"refs/heads/{name}", cwd=cwd, check=False):
-            return name
-    return git("branch", "--show-current", cwd=cwd)
+    from echo_lib import gitinfo
+    return gitinfo.main_branch(gh_account.main_checkout(cwd))
 
 
 def project_branch(cwd: Path, which: str) -> str:
-    """`dev` or `staging` from `branches` in _echo/config.json of the main checkout; the main branch by default."""
+    """`dev` or `staging` of the project (`branches` in _echo/config.json of the main checkout; default: the main
+    branch). The one place the bundles read them from."""
     from echo_lib.errors import EchoError
     from echo_lib.project import Project
+    if not hasattr(Project, "branch"):
+        raise PrError("echo's core is older than this bundle: `python echo.py install <project>` first, then "
+                      "`python _echo/echo.py bundle upgrade`")
     try:
-        return Project(gh_account.main_checkout(cwd)).branch(which, main_branch(cwd))
+        return Project(gh_account.main_checkout(cwd)).branch(which)
     except EchoError as e:
         raise PrError(str(e))
 
 
 def base(cwd: Path, fetch: bool = True) -> str:
     """What branches start from and PRs go into by default: the dev branch (origin's copy when there is origin)."""
+    from echo_lib import gitinfo
+    from echo_lib.errors import EchoError
     branch = project_branch(cwd, "dev")
     if "origin" not in git("remote", cwd=cwd).split():
         return branch
     if fetch:
-        git("fetch", "-q", "origin", branch, cwd=cwd)
+        try:
+            return gitinfo.fetch_branch(gh_account.main_checkout(cwd), branch)
+        except EchoError as e:
+            raise PrError(str(e))
     return f"origin/{branch}"
 
 
@@ -126,7 +130,7 @@ def start(cwd: Path, task: str, branch: str | None, base_branch: str | None = No
 def open_pr(cwd: Path, title: str, body: str, draft: bool, into: str | None = None) -> int:
     top = Path(git("rev-parse", "--show-toplevel", cwd=cwd))
     branch, dev = git("branch", "--show-current", cwd=top), project_branch(top, "dev")
-    if not branch or branch in {dev, project_branch(top, "staging"), main_branch(top)}:
+    if not branch or branch in {dev, main_branch(top)}:
         raise PrError(f"not on a task branch (on {branch or 'a detached HEAD'}): `pr start <task>` first")
     if git("status", "--porcelain", "--untracked-files=no", cwd=top):
         raise PrError("uncommitted changes: commit them first")

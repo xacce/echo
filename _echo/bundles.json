@@ -68,7 +68,7 @@
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound"
   },
-  "version": "10"
+  "version": "11"
  },
  "mattpocock-skills": {
   "includes": [

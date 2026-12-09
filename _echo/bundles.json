@@ -58,8 +58,8 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "2ff8de43f6fcf772",
-   "file:scripts/mattflow.py": "c7f773317a377fed",
+   "file:knowledge/matt-flow.md": "2dce61d88f269beb",
+   "file:scripts/mattflow.py": "f5f399adf490d6be",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
    "file:scripts/tasks.d/matt-flow.json": "586a24fc6b178bb8",
    "file:skills/plan-tasks/SKILL.md": "078d6398e0255491",
@@ -68,7 +68,7 @@
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "mattpocock-skills": {
   "includes": [
@@ -162,17 +162,17 @@
    "catalog"
   ],
   "items": {
-   "file:checks/pr_push_guard.py": "4f3c61edfbde560c",
-   "file:knowledge/branches.md": "cccf3eb625d94832",
+   "file:checks/pr_push_guard.py": "184ca84e5f8e7c0d",
+   "file:knowledge/branches.md": "35f1935c2c3062fa",
    "file:knowledge/merging.md": "8a6c5b08e236cbd8",
    "file:knowledge/pull-requests.md": "d51abfb815e02ee9",
    "file:scripts/gh_account.py": "11d20af3434c266b",
-   "file:scripts/pr.py": "3ad88607dfdd3d86",
+   "file:scripts/pr.py": "878e1c7a5b837fea",
    "tag:merge": "Task reviews or merges pull requests.",
    "tag:pr": "Task opens a pull request.",
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"
   },
-  "version": "5"
+  "version": "6"
  },
  "problems": {
   "includes": [
@@ -209,11 +209,11 @@
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
    "file:knowledge/slots.md": "c389133a56af1ecf",
-   "file:scripts/slots.py": "48aea989f417c4bc",
+   "file:scripts/slots.py": "095673fd480d007a",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "studio": {
   "includes": [],
@@ -255,12 +255,12 @@
   ],
   "items": {
    "file:knowledge/tests.md": "39d7b1032412e977",
-   "file:scripts/tests.py": "8e1bbb653b479c3a",
+   "file:scripts/tests.py": "0885e49b9bedaabf",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "4"
+  "version": "5"
  },
  "tests-python": {
   "includes": [

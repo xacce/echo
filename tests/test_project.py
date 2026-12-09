@@ -1,6 +1,7 @@
 import unittest
 
 from echo_lib.errors import EchoError, check_name, has_cyrillic
+from echo_lib import gitinfo
 from echo_lib.gitinfo import head_sha, verify_sha
 from echo_lib.project import Dictionary, Project
 from tests.helpers import make_git_dir, make_repo, tags
@@ -40,6 +41,26 @@ class ProjectTests(unittest.TestCase):
         (self.d / "x.json").write_text('{"description": "тест"}', encoding="utf-8")
         with self.assertRaisesRegex(EchoError, r"x\.json"):
             Dictionary(self.d, self.p)
+
+    @tags("fast")
+    def test_branches_default_to_the_main_branch(self):
+        p = Project(self.root)
+        main = gitinfo.main_branch(self.root)
+        self.assertEqual((p.branch("dev"), p.branch("staging")), (main, main))
+        p.save_config({"branches": {"dev": "develop"}})
+        self.assertEqual((p.branch("dev"), p.branch("staging")), ("develop", main))
+        p.save_config({"branches": {"dev": "develop", "staging": "release/next"}})
+        self.assertEqual(p.branch("staging"), "release/next")
+
+    @tags("fast")
+    def test_bad_branches_setting_fails(self):
+        p = Project(self.root)
+        for bad in ("dev", {"stagin": "x"}, {"dev": ""}, {"dev": 3}, {"dev": None}, {"dev": " dev"}, {"dev": "-x"},
+                    {"dev": "a b"}, {"dev": "origin/dev"}, {"dev": "refs/heads/dev"}, {"dev": "@{-1}"},
+                    {"dev": "a..b"}):
+            p.save_config({"branches": bad})
+            with self.assertRaisesRegex(EchoError, "branches", msg=repr(bad)):
+                p.branch("dev")
 
     @tags("fast")
     def test_check_name(self):

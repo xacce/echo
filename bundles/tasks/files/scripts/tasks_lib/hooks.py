@@ -25,13 +25,14 @@ def warn(errors: list[str]) -> None:
         print(f"warning: {e}", file=sys.stderr)
 
 
-def move(store: Store, root: Path, tid: int, status: str, reason: str = "") -> str:
-    """Moves a task with its triggers: a failing `echo:task-pre-move` refuses the move. Returns the old status."""
-    old = store.check_move(tid, status)
+def move(store: Store, root: Path, tid: int, status: str, reason: str = "", force: bool = False) -> str:
+    """Moves a task with its triggers: a failing `echo:task-pre-move` refuses the move. `force` skips the workflow's
+    allowed moves (closing a backlog item). Returns the old status."""
+    old = store.check_move(tid, status, force)
     env = {"ECHO_TASK_FROM": old, "ECHO_TASK_TO": status}
     errors = fire(root, "echo:task-pre-move", tid, **env)
     if errors:
         raise TaskError(f"#{tid}: move refused:\n" + "\n".join(errors))
-    store.move(tid, status, reason)
+    store.move(tid, status, reason, force)
     warn(fire(root, "echo:task-moved", tid, **env))
     return old

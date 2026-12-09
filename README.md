@@ -285,12 +285,19 @@ echo's own task system; tag `tasks` and its skill tell agents how to use it. Thr
 
 | Command | What |
 |---|---|
-| `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT]` | make a draft task, print its id |
+| `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]` | make a draft task, print its id |
+| `backlog TITLE [--body TEXT]` / `backlog close ID --by CHAIN` / `list --backlog` | write into the backlog; close an item into the chain made from it; the items still lying there, newest first |
 | `release ID` | the task and every draft it depends on go to `open`, the runner's pool |
 | `show ID` / `list [--status S] [--label L] [--type T] [--text X] [--ready]` | read; `--ready`: open, dependencies done |
 | `move ID STATUS [--reason R]` | change the status; only allowed moves (`statuses` lists them) |
 | `dep ID ON`, `label`, `area`, `field ID KEY VALUE`, `section ID NAME TEXT [--opens-at S]`, `edit` | change a task |
 | `finding ID TEXT`, `log ID`, `export [FILE]`, `import FILE` | findings, history, JSONL |
+
+A backlog item is a task labelled `backlog`: no chain, no dependencies, no test wishes, no model. It is what an agent
+writes when it finds work outside its task (not a new task, not a chain) and what "put it in the backlog" means. It is
+never released or opened (`release` and `move ID open` refuse it); it lies there until someone sorts it out: plan-tasks
+takes backlog items as its spec and closes each with `backlog close ID --by CHAIN` (done, `closed_by` = the chain),
+or an item is dropped with a reason.
 
 No epics: a chain of tasks ends with a task that depends on the rest. Statuses `draft`, `open`, `work`, `repeat`,
 `blocked`, `done`, `dropped`;
@@ -335,7 +342,7 @@ http://echo.localhost:4747 (http://echo.localhost too where port 80 is free). No
 that starts makes sure Studio runs and is not older than its project's, and installs it into the user's folder
 with autostart at logon (Windows `HKCU\...\Run`, Linux a systemd user unit or `crontab @reboot`, macOS a
 LaunchAgent). Runners beat to it every 10 s; the page lists them all, running or not, shows a project's runs in
-work and last events; its tasks as a filtered table and as a dependency graph, each task's card with sections,
+work and last events; its tasks as a filtered table and as a dependency graph, the backlog as a list of its own (newest first, closed items with their chain), each task's card with sections,
 fields, findings and log; open problems of the project in red on top; and starts, stops or forgets a runner. It listens on 127.0.0.1 only and
 refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details in `run studio --help`.
 

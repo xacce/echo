@@ -281,8 +281,9 @@ def work_input(task: dict, cwd: Path, branch: str, base: str, notes: str) -> str
                                        "your task's tests together get 5 minutes)" if has_tests() else "") + ".\n"
             f"When the work is done and committed: write what was done into the task, "
             f"`{run} section {tid} result \"...\"`, then `{run} move {tid} done`. When you cannot go on: "
-            f"`{run} move {tid} blocked --reason \"...\"`. Found something outside the task: "
-            f"`{run} finding {tid} \"...\"`.\n")
+            f"`{run} move {tid} blocked --reason \"...\"`. Found work outside the task (a bug, a risk, an idea): "
+            f"write it into the backlog, `{run} backlog \"title\" --body \"...\"`; not a new task, not a chain. A note "
+            f"for the others working on this feature: `{run} finding {tid} \"...\"`.\n")
     if notes:
         text += f"\nNotes from the others working on this feature:\n{notes}\n"
     for s in task["sections"]:

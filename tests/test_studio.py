@@ -120,7 +120,7 @@ class StudioServerTests(unittest.TestCase):
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "--no-verify", "-m", "echo")
         runs = repo / ".git/echo-tests/runs.jsonl"
-        runs.parent.mkdir()
+        runs.parent.mkdir(exist_ok=True)
         runs.write_text("".join(json.dumps({"test": "fake:t1", "commit": "x", "result": "passed", "seconds": s,
                                             "load": None, "multiplier": m}) + "\n"
                                 for s, m in ((4.0, 2.0), (3.0, 1.0), (9.0, 1.0))), encoding="utf-8")
@@ -128,7 +128,8 @@ class StudioServerTests(unittest.TestCase):
         d = request(self.port, "GET", "/api/tests?root=" + quote(str(repo)))[1]
         t1, t2 = d["tests"]
         self.assertEqual({k: t1[k] for k in ("id", "speed", "median", "measured", "runs", "tags")},
-                         {"id": "fake:t1", "speed": "medium", "median": 3.0, "measured": 3, "runs": 3, "tags": ["perf"]})
+                         {"id": "fake:t1", "speed": "medium", "median": 3.0, "measured": 3, "runs": 3,
+                          "tags": ["perf"]})
         self.assertIn("speed tag fast", t1["problems"][0])
         self.assertEqual((t2["speed"], t2["median"], t2["state"]), (None, None, "never"))
         self.assertEqual(request(self.port, "GET", "/api/tests?root=nowhere")[0], 404)

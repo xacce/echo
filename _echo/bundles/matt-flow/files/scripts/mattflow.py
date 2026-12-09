@@ -20,8 +20,8 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   uncommitted changes go back to it.
 - tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the tests of the
   work's files (`run tests run --task`, every speed), within the budget (5 min); then the project's tests but slow
-  and very-slow, within the budget too. Every test also has the time limit of its measured speed (bundle tests). Red: the
-  failures go into the work task (`tests` / `other tests`), the work repeats in its session, this task reopens and
+  and very-slow, within the budget too. Every test also has the time limit of its measured speed (bundle tests).
+  Red: the failures go into the work task (`tests` / `other tests`), the work repeats in its session, this task reopens and
   runs again when the work is done; 99 rounds: blocked. The work's own tests over the budget: red (make them
   faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
   (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:

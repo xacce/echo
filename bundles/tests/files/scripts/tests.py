@@ -20,8 +20,8 @@ load-adjusted times (seconds / the load's multiplier, of runs that passed or wer
 without such a run is new: it runs with the very-slow limit and that run gives its speed. A speed tag in a source
 is ignored; `lint` refuses it and `list` marks it. A passed test over its speed's limit fails (too-slow), unless
 the median with this run puts it in a slower speed: then it passes and moves there, and on a recorded run echo
-makes a draft task "make test ID faster" with the commit (bundle tasks; one while it is not finished). The limit grows with
-the machine's load by others while the test ran, when its adapter reports that load (scripts/machine_load.py: CPU
+makes a draft task "make test ID faster" with the commit (bundle tasks; one while it is not finished).
+The limit grows with the machine's load by others while the test ran, when its adapter reports that load (scripts/machine_load.py: CPU
 and disk busy share u, from psutil counters read when the test starts and ends, its own CPU time left out):
 too-slow only over limit x min(cap, 1 / (1 - u)), cap 5 ("tests": {"load_cap": N}, 1: off); a run keeping
 every core busy gets the cap. The output names a
@@ -521,13 +521,14 @@ def faster_task(t: Test, before: Speed, after: Speed, commit: str) -> str:
 
     title = FASTER.format(t.id)
     try:
-        same = [x for x in tasks("list", "--text", title) if x["title"] == title and x["status"] not in ("done", "dropped")]
+        same = [x for x in tasks("list", "--text", title)
+                if x["title"] == title and x["status"] not in ("done", "dropped")]
         if same:
             return f"task #{same[0]['id']} is already there"
-        body = (f"Test {t.id} ({t.file}) moved from {before.name} to {after.name} at commit {commit}: the median of its "
-                f"last {after.runs} load-adjusted times is {after.median:.2f}s, over the {before.name} limit. Make the "
-                "test (or the code it runs) faster so that it is back in its speed; never move a test to a slower speed "
-                "by hand (speeds are measured, `python _echo/echo.py run tests list` shows them).")
+        body = (f"Test {t.id} ({t.file}) moved from {before.name} to {after.name} at commit {commit}: the median "
+                f"of its last {after.runs} load-adjusted times is {after.median:.2f}s, over the {before.name} limit. "
+                "Make the test (or the code it runs) faster so that it is back in its speed; never move a test to a "
+                "slower speed by hand (speeds are measured, `python _echo/echo.py run tests list` shows them).")
         return f"draft task #{tasks('add', title, '--label', 'tests', '--body', body)['id']}: {title}"
     except (TestsError, ValueError, KeyError) as e:
         return f"no task made: {e}"

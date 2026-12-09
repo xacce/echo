@@ -165,7 +165,7 @@ class TestsBundleTests(unittest.TestCase):
         self.commit("more.fake", "t1 cpu-high\nt2 gpu-mid perf\n")
         listed = lambda *a: [l.split()[0] for l in self.run_tests("list", *a).stdout.splitlines()[:-1]]  # noqa: E731
         self.assertEqual(listed("--tag", "fast"), [])  # new: no speed yet
-        self.assertEqual(listed("--not", "very-slow"), ["fake:b1", "fake:t1", "fake:t2"])
+        self.assertEqual(listed("--not", "very-slow"), [])  # new: selects as very-slow until its first run
         r = self.run_tests("run", FAKE_SECONDS="t1=10")  # new: the very-slow limit; this run gives the speed
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("new test fake:t1: slow (10.00s, median of 1)", r.stdout)
@@ -278,7 +278,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("too-slow: fake:t1", r.stdout)
         self.assertNotIn("slower:", r.stdout)  # one slow outlier does not move it
-        self.assertIn("fake:t1  fast (1.05s, median of 2)", self.run_tests("list").stdout)
+        self.assertIn("fake:t1  fast (0.10s, median of 2)", self.run_tests("list").stdout)  # the lower middle
         self.commit("b.txt")
         r = self.run_tests("run", FAKE_SECONDS="t1=2")  # the median of 0.1s, 2s, 2s: medium
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -302,15 +302,28 @@ class TestsBundleTests(unittest.TestCase):
     def test_measured_very_slow_runs_only_as_the_task_own_tests(self):
         self.assertEqual(self.echo("run", "pr", "start", "t1").returncode, 0)
         self.commit("task.fake", "n1\n")
-        r = self.run_tests("run", "--task", FAKE_SECONDS="n1=20")  # new: the very-slow limit; measured very-slow
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("new test fake:n1: very-slow (20.00s, median of 1)", r.stdout)
 
         def listed(*args: str, **env) -> list[str]:
             return [l.split()[0] for l in self.run_tests("list", *args, **env).stdout.splitlines()[:-1]]
+        self.assertEqual(listed("--not", "very-slow"), [])  # no runs yet: every test new, so very-slow
+        self.assertEqual(listed("--task", ECHO_TESTS_NOT="very-slow"), ["fake:n1"])  # but its own task runs it
+        r = self.run_tests("run", "--task", FAKE_SECONDS="n1=20")  # new: the very-slow limit; measured very-slow
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("new test fake:n1: very-slow (20.00s, median of 1)", r.stdout)
         self.assertEqual(listed("--task"), ["fake:n1"])  # the task's own tests: every speed
-        self.assertEqual(listed(ECHO_TESTS_NOT="very-slow"), ["fake:b1"])  # every other run skips it
-        self.assertEqual(listed("--not", "slow", "--not", "very-slow"), ["fake:b1"])
+        self.assertEqual(listed(ECHO_TESTS_NOT="very-slow"), [])  # every other run skips it (b1: still new)
+        self.assertEqual(listed("--not", "slow", "--not", "very-slow"), [])
+
+    def test_check_lists_the_tests_that_moved_on_the_branch(self):
+        self.assertEqual(self.echo("run", "pr", "start", "t1").returncode, 0)
+        self.commit("task.fake", "n1\n")
+        self.assertEqual(self.run_tests("run", "--task").returncode, 0)  # fast: 0.1s
+        for name in ("a.txt", "b.txt"):  # 2s twice: the median of 0.1s, 2s, 2s is medium
+            self.commit(name)
+            r = self.run_tests("run", "--task", FAKE_SECONDS="n1=2")
+        self.assertIn("slower: fake:n1 moved from fast to medium", r.stdout)
+        self.assertRegex(self.run_tests("check").stdout, r"tests that became slower on this branch .*\n"
+                         r"  fake:n1: fast -> medium at [0-9a-f]{10}")
 
     def test_pr_needs_the_task_tests(self):
         self.assertEqual(self.echo("run", "pr", "start", "t1").returncode, 0)

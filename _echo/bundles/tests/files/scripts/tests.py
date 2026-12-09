@@ -16,15 +16,20 @@ some speed, e.g. very-slow, sets it for the PR check). A speed selects by the me
 Tags are the test framework's categories. Speed is measured, never tagged: fast, medium, slow, very-slow, each a
 limit on one test's time: fast 1.5s, medium 5s, slow 15s, very-slow 150s ("tests": {"limits": {...}} in
 _echo/config.json changes them). A test's speed is the first whose limit holds the median of its last 5
-load-adjusted times (seconds / the load's multiplier, of runs that passed or were too-slow) in runs.jsonl; a test
-without such a run is new: it runs with the very-slow limit and that run gives its speed. A speed tag in a source
-is ignored; `lint` refuses it and `list` marks it. A passed test over its speed's limit fails (too-slow), unless
-the median with this run puts it in a slower speed: then it passes and moves there, and on a recorded run echo
-makes a draft task "make test ID faster" with the commit (bundle tasks; one while it is not finished).
-The limit grows with the machine's load by others while the test ran, when its adapter reports that load (scripts/machine_load.py: CPU
-and disk busy share u, from psutil counters read when the test starts and ends, its own CPU time left out):
-too-slow only over limit x min(cap, 1 / (1 - u)), cap 5 ("tests": {"load_cap": N}, 1: off); a run keeping
-every core busy gets the cap. The output names a
+load-adjusted times (seconds / the load's multiplier, 1 for runs without one, of runs that passed or were too-slow)
+in runs.jsonl; of an even count the lower middle one, so one outlier never moves a test. A test without such a run
+is new: it runs with the very-slow limit and that run gives its speed; until then it selects as very-slow, but as
+one of the task's own tests (--task) it has no speed, so `--not very-slow` runs it only there. The runs, so the
+speeds, are local to the clone: another clone measures its own, a fresh one starts with every test new. A speed tag
+in a source is ignored; `lint` refuses it and `list` marks it. A passed test over its speed's limit fails
+(too-slow; one such run can be noise: run it again), unless the median with this run puts it in a slower speed:
+then it passes and moves there, and on a recorded run echo makes a draft task "make test ID faster" with the commit
+(bundle tasks; one while it is not finished, under a lock next to runs.jsonl). `check` lists the tests that moved
+in runs of the branch's commits.
+The limit grows with the machine's load by others while the test ran, when its adapter reports that load
+(scripts/machine_load.py: CPU and disk busy share u, from psutil counters read when the test starts and ends,
+its own CPU time left out): too-slow only over limit x min(cap, 1 / (1 - u)), cap 5 ("tests": {"load_cap": N},
+1: off); a run keeping every core busy gets the cap. The output names a
 test that passed only thanks to that, and the tests whose limits were not scaled (psutil missing, or an adapter
 that reports no load, e.g. dotnet). On a quiet machine the multiplier is 1, so a test really over its limit fails
 there; a test that is too slow but always runs under load is not caught (runs.jsonl keeps the data). Load tags, at most one level per
@@ -52,6 +57,7 @@ Adapters run the tests of one language or runner: `_echo/scripts/test-adapters/N
 Test ids are NAME:ID.
 """
 import argparse
+import contextlib
 import fnmatch
 import importlib.util
 import json
@@ -155,9 +161,12 @@ class Test:
         """The limit of its speed; a new test's: very-slow."""
         return limits.get(self.speed.name or "very-slow") or LIMITS["very-slow"]
 
-    def effective_tags(self) -> frozenset[str]:
+    def effective_tags(self, own: bool = False) -> frozenset[str]:
+        """Its tags, load levels low by default and its speed; a new test counts as very-slow (its limit) unless it
+        is the task's own test (own), so `--not very-slow` never runs an unmeasured test outside its task."""
         missing = {f"{load}-low" for load in LOADS if not any(f"{load}-{l}" in self.tags for l in LEVELS)}
-        return self.tags | missing | ({self.speed.name} if self.speed.name else set())
+        speed = self.speed.name or ("very-slow" if not own else None)
+        return self.tags | missing | ({speed} if speed else set())
 
 
 def speed_of(seconds: float, limits: dict[str, float]) -> str:
@@ -174,12 +183,12 @@ def adjusted(rec: dict) -> float | None:
 
 
 def measure(records: list[dict], limits: dict[str, float]) -> Speed:
-    """The speed of the median of the last RECENT measured runs."""
+    """The speed of the median of the last RECENT measured runs; of an even count the lower middle one, so one
+    outlier never moves a test (1s and 10s: 1s)."""
     times = sorted([a for a in map(adjusted, records) if a is not None][-RECENT:])
     if not times:
         return Speed()
-    mid = len(times) // 2
-    median = times[mid] if len(times) % 2 else (times[mid - 1] + times[mid]) / 2
+    median = times[(len(times) - 1) // 2]
     return Speed(speed_of(median, limits), round(median, 3), len(times))
 
 
@@ -235,11 +244,26 @@ def dirty(globs: list[str]) -> list[str]:
     return [f for f in files if not ignored(f, globs)]
 
 
-def task_files() -> set[str]:
+def fork_point() -> str:
+    """Where the current branch left main (ECHO_PR_BASE: another base); empty when unknown."""
     import pr
     b = os.environ.get("ECHO_PR_BASE") or pr.base(ROOT, fetch=False)
-    mb = git("merge-base", b, "HEAD", check=False)
+    return git("merge-base", b, "HEAD", check=False)
+
+
+def task_files() -> set[str]:
+    mb = fork_point()
     return set(lines_of(git("diff", "--name-only", mb, "HEAD"))) if mb else set()
+
+
+def moved_here(tests: list[Test], runs: "Runs") -> list[str]:
+    """The tests that moved to a slower speed in runs of this branch's commits (since it left main)."""
+    mb = fork_point()
+    if not mb:
+        return []
+    mine = set(lines_of(git("rev-list", f"{mb}..HEAD", check=False)))
+    return [f"  {t.id}: {rec['moved']} -> {rec['speed']} at {rec['commit'][:10]}" for t in tests
+            for rec in runs.by_test.get(t.id, []) if rec.get("moved") and rec["commit"] in mine]
 
 
 class Runs:
@@ -290,6 +314,8 @@ class Runs:
                 rec = {"test": tid, "commit": self.head, "result": r["result"], "seconds": r.get("seconds"), "at": at}
                 if "multiplier" in r:
                     rec.update(load=r["load"], multiplier=r["multiplier"])
+                if r.get("moved"):
+                    rec.update(moved=r["moved"], speed=r["speed"])
                 f.write(json.dumps(rec) + "\n")
 
 
@@ -300,7 +326,7 @@ def select(tests: list[Test], tags: list[str], nots: list[str], task: bool, ids:
         raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`run tests list` shows the ids)")
     out = []
     for t in tests:
-        eff = t.effective_tags()
+        eff = t.effective_tags(own=files is not None and t.file in files)
         if all(x in eff for x in tags) and not any(x in eff for x in nots) and (files is None or t.file in files) \
                 and (not ids or t.id in ids):
             out.append(t)
@@ -478,7 +504,7 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False) -> int:
         return 0
     for t in tests:
         n = len(runs.by_test.get(t.id, []))
-        problems = t.lint()
+        problems = t.lint()  # once per test: it sorts and joins
         mark = f"  UNCLASSIFIED: {'; '.join(problems)}" if problems else ""
         print(f"{t.id}  {t.speed.text()}  [{' '.join(sorted(t.tags))}]  {runs.state(t.id)}, {n} run{'s' * (n != 1)}"
               f"{mark}")
@@ -506,8 +532,38 @@ def settle(tests: list[Test], runs: Runs, limits: dict[str, float], results: dic
     return moved
 
 
-def faster_task(t: Test, before: Speed, after: Speed, commit: str) -> str:
-    """A draft task to make the moved test faster (bundle tasks), unless one is not finished yet: what was done."""
+@contextlib.contextmanager
+def locked(path: Path, wait: float = 60.0, stale: float = 300.0):
+    """A lock file shared by the clone's worktrees and slots (runs in parallel folders); one older than `stale`
+    seconds is left over from a killed run and taken over."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    end = time.monotonic() + wait
+    while True:
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
+            try:
+                if time.time() - path.stat().st_mtime > stale:
+                    path.unlink()
+                    continue
+            except OSError:
+                continue
+            if time.monotonic() > end:
+                raise TestsError(f"{path} is held by another run")
+            time.sleep(0.2)
+    try:
+        yield
+    finally:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def faster_task(t: Test, before: Speed, after: Speed, commit: str, lock: Path) -> str:
+    """A draft task to make the moved test faster (bundle tasks), unless one with its title is not finished yet:
+    what was done. Under `lock`: runs in several slots of one clone see the same move."""
     if not (HERE / "tasks.py").exists():
         return "make it faster (no tasks bundle for a task)"
     env = {k: v for k, v in os.environ.items() if k != "ECHO_TASK_SCOPE"}  # echo makes it, outside any agent's chain
@@ -521,17 +577,21 @@ def faster_task(t: Test, before: Speed, after: Speed, commit: str) -> str:
 
     title = FASTER.format(t.id)
     try:
-        same = [x for x in tasks("list", "--text", title)
-                if x["title"] == title and x["status"] not in ("done", "dropped")]
-        if same:
-            return f"task #{same[0]['id']} is already there"
-        body = (f"Test {t.id} ({t.file}) moved from {before.name} to {after.name} at commit {commit}: the median "
-                f"of its last {after.runs} load-adjusted times is {after.median:.2f}s, over the {before.name} limit. "
-                "Make the test (or the code it runs) faster so that it is back in its speed; never move a test to a "
-                "slower speed by hand (speeds are measured, `python _echo/echo.py run tests list` shows them).")
-        return f"draft task #{tasks('add', title, '--label', 'tests', '--body', body)['id']}: {title}"
+        with locked(lock):
+            same = [x for x in tasks("list") if x["title"] == title and x["status"] not in ("done", "dropped")]
+            if same:
+                return f"task #{same[0]['id']} is already there"
+            made = tasks("add", title, "--label", "tests", "--body", faster_body(t, before, after, commit))
+            return f"draft task #{made['id']}: {title}"
     except (TestsError, ValueError, KeyError) as e:
         return f"no task made: {e}"
+
+
+def faster_body(t: Test, before: Speed, after: Speed, commit: str) -> str:
+    return (f"Test {t.id} ({t.file}) moved from {before.name} to {after.name} at commit {commit}: the median of its "
+            f"last {after.runs} load-adjusted times is {after.median:.2f}s, over the {before.name} limit. Make the "
+            "test (or the code it runs) faster so that it is back in its speed; never move a test to a slower speed "
+            "by hand (speeds are measured, `python _echo/echo.py run tests list` shows them).")
 
 
 def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = None) -> int:
@@ -553,13 +613,15 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
         if r.get("under_load") and not r.get("moved"):
             print(f"passed only under load: {tid}{why_slow(r)}")
     for t, before, after in moved:
-        made = "" if changed else "; " + faster_task(t, before, after, runs.head)
+        made = ("; no draft task: this run is not recorded (uncommitted changes), the draft comes with the recorded run"
+                if changed else "; " + faster_task(t, before, after, runs.head, runs.path.parent / "faster.lock"))
         print(f"slower: {t.id} moved from {before.name} to {after.text()}{made}")
     for tid, r in bad.items():
         print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}")
     if any(r["result"] == TOO_SLOW for r in bad.values()):
-        print("too-slow: make the test (or the code it runs) faster; its speed is measured from its runs, never "
-              "set by a tag")
+        print("too-slow: over the limit of the test's measured speed. One run over it can be noise (the speed did not "
+              "move): run it again. When it stays over, make the test (or the code it runs) faster; its speed is "
+              "measured from its runs, never set by a tag")
     print(f"{len(results) - len(bad)} passed or skipped, {len(bad)} failed or not run")
     for line in unscaled(todo, results):
         print(line)
@@ -636,6 +698,9 @@ def cmd_check(tests: list[Test], runs: Runs, argv: list[str]) -> int:
         errors += ["tests not passed on this commit:"] + pending + [
             f"run `{cmd}`; for each failure find out whether the code or the test is wrong and fix that cause "
             "(never loosen or skip a test to make it pass), commit"]
+    moved = moved_here(tests, runs)
+    if moved:  # no red (the decision): shown so the PR's reviewer sees it
+        print("\n".join(["tests that became slower on this branch (a draft task makes each faster):"] + moved))
     if errors:
         print("\n".join(errors))
         return 1
@@ -646,7 +711,7 @@ def cmd_lint(tests: list[Test], staged: bool) -> int:
     if staged:
         files = set(lines_of(git("diff", "--cached", "--name-only")))
         tests = [t for t in tests if t.file in files]
-    errors = [f"{t.id} ({t.file}): {'; '.join(t.lint())}" for t in tests if t.lint()]
+    errors = [f"{t.id} ({t.file}): {'; '.join(wrong)}" for t in tests if (wrong := t.lint())]
     if errors:
         print("tests with wrong tags (no speed tag: speed is measured; load: at most one cpu|gpu|disk-low|mid|high):"
               "\n  " + "\n  ".join(errors))

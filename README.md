@@ -247,12 +247,16 @@ Knowledge: tag `code` says to work only in the slot's folder.
 Every test is classified by tags, which are the test framework's own categories (C#: `[Category("exclusive")]`).
 A test's speed is measured, never tagged: `fast`, `medium`, `slow`, `very-slow`, each a limit on one test's time
 (1.5s, 5s, 15s, 150s; `tests.limits` in `_echo/config.json`). The speed is the first whose limit holds the median of
-the test's last 5 load-adjusted times (seconds / the load's multiplier, of passed and too-slow runs in `runs.jsonl`);
-a test without one is new, runs with the very-slow limit and that run gives its speed. A speed tag in a source is
-ignored, `list` marks it and `lint` refuses it, so agents cannot move a test to a slower speed. A passed test over
-its speed's limit fails as `too-slow` (make it faster); when the median with this run puts it in a slower speed it
-passes instead, moves there, and on a recorded run echo makes a draft task "make test ID faster" naming the commit
-(bundle tasks; one while it is open). `--tag fast`, `--not very-slow` and every pipeline step that selects by speed
+the test's last 5 load-adjusted times (seconds / the load's multiplier, 1 for older runs and adapters without a load,
+of passed and too-slow runs in `runs.jsonl`); of an even count the lower middle one, so one outlier never moves a
+test. A test without one is new, runs with the very-slow limit and that run gives its speed; until then it selects
+as very-slow, except as one of the task's own tests (`--task`), so `--not very-slow` runs it only there. A speed tag
+in a source is ignored, `list` marks it and `lint` refuses it, so agents cannot move a test to a slower speed. A
+passed test over its speed's limit fails as `too-slow` (one such run can be noise: run again; if it stays, make it
+faster); when the median with this run puts it in a slower speed it passes instead, moves there, and on a recorded
+run echo makes a draft task "make test ID faster" naming the commit (bundle tasks; one while it is open, under a
+lock); `check` lists the tests that moved on the branch. Speeds come from `runs.jsonl`, so they are local to the
+clone: two machines can disagree, and a fresh clone starts with every test new (very-slow for selection). `--tag fast`, `--not very-slow` and every pipeline step that selects by speed
 use the measured speed. The limit grows with the
 load other work put on the machine while the test ran: too-slow only over limit x min(5, 1 / (1 - u)), u the busier
 of CPU and disk (their busy share from psutil counters read in the test's process when it starts and ends, its own

@@ -20,9 +20,10 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   uncommitted changes go back to it.
 - tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the tests of the
   work's files (`run tests run --task`, every speed), within the budget (5 min); then the project's tests but slow
-  and very-slow, within the budget too. Every test also has the time limit of its measured speed (bundle tests).
-  Red: the failures go into the work task (`tests` / `other tests`), the work repeats in its session, this task reopens and
-  runs again when the work is done; 99 rounds: blocked. The work's own tests over the budget: red (make them
+  and very-slow (measured; an unmeasured test counts as very-slow outside its task), within the budget too. Every
+  test also has the time limit of its measured speed (bundle tests). Red: the failures go into the work task
+  (`tests` / `other tests`), the work repeats in its session, this task reopens and runs again when the work is
+  done; 99 rounds: blocked. The work's own tests over the budget: red (make them
   faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
   (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
   back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR.
@@ -433,9 +434,9 @@ def red(task: dict, work: dict, name: str, text: str) -> None:
 
 
 FIX = ("For each failure find out whether the code or the test is wrong and fix that cause (never loosen or skip a "
-       "test); too-slow: the test is over the time limit of its measured speed, make it (or the code it runs) "
-       "faster; never tag a speed. Commit, then move the "
-       "task to done again; the tests run again then:\n")
+       "test); too-slow: the test is over the time limit of its measured speed; one such run can be noise (moving "
+       "the task to done runs it again), a test that stays over is made (or the code it runs) faster; never tag a "
+       "speed. Commit, then move the task to done again; the tests run again then:\n")
 
 
 def run_tests(tid: int) -> None:
@@ -448,8 +449,8 @@ def run_tests(tid: int) -> None:
         rc, out = suite(cwd, "--task", base=chain_base(cwd, work["fields"]["chain"]), budget=budget, never=False)
         if rc == OVER:
             red(task, work, "tests", f"The tests of your task took over {budget:g}s together and were killed. Make "
-                "them faster (each test also stays within the limit of its measured speed), commit, then move the task "
-                "to done again:\n" + out)
+                "them faster (each test also stays within the limit of its measured speed), commit, then move the "
+                "task to done again:\n" + out)
             return
         if rc:
             red(task, work, "tests", "The tests of your task fail (they ran after you handed in). " + FIX + out)

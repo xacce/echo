@@ -22,10 +22,11 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(tests_script.measure([rec(0.1), rec(4), rec(0.2)], LIMITS).name, "fast")
         speed = tests_script.measure([rec(0.1)] * 3 + [rec(2), rec(3, "too-slow"), rec(4), rec(1, "failed")], LIMITS)
         self.assertEqual((speed.name, speed.median, speed.runs), ("medium", 2.0, 5))
-        self.assertEqual(tests_script.measure([rec(1), rec(20)], LIMITS).text(), "slow (10.50s, median of 2)")
+        self.assertEqual(tests_script.measure([rec(1), rec(20)], LIMITS).text(), "fast (1.00s, median of 2)")
         self.assertEqual(tests_script.measure([rec(999)], LIMITS).name, "very-slow")  # over every limit
 
     def test_one_slow_outlier_does_not_move_a_test(self):
+        self.assertEqual(tests_script.measure([rec(1.0), rec(10, "too-slow")], LIMITS).name, "fast")  # even count
         self.assertEqual(tests_script.measure([rec(0.1)] * 4 + [rec(100, "too-slow")], LIMITS).name, "fast")
 
     def test_times_are_adjusted_by_the_load(self):
@@ -45,6 +46,8 @@ class TestTagsTests(unittest.TestCase):
                                     "remove it"])
         self.assertEqual(t.limit(LIMITS), 150.0)  # new: very-slow
         self.assertNotIn("fast", t.effective_tags())
+        self.assertIn("very-slow", t.effective_tags())  # selects as very-slow until its first run
+        self.assertNotIn("very-slow", t.effective_tags(own=True))  # but not as its task's own test
         t.speed = tests_script.Speed("medium", 3.0, 2)
         self.assertEqual(t.limit(LIMITS), 5.0)
         self.assertIn("medium", t.effective_tags())
@@ -73,8 +76,12 @@ class SettleTests(unittest.TestCase):
     def test_a_faster_median_moves_without_a_task(self):
         moved, r = self.settle([rec(3), rec(3)], {**rec(0.1), "multiplier": 1.0})
         self.assertEqual((moved, r["result"], r["speed"]), ([], "passed", "medium"))
-        moved, r = self.settle([rec(3), rec(0.1)], {**rec(0.1), "multiplier": 1.0})  # medium (1.55s) -> fast
+        moved, r = self.settle([rec(3), rec(3), rec(0.1)], {**rec(0.1), "multiplier": 1.0})  # medium -> fast
         self.assertEqual((moved, r["speed"]), ([], "fast"))
+
+    def test_one_outlier_of_an_even_history_stays_red_and_does_not_move(self):
+        moved, r = self.settle([rec(1.0)], {**rec(10, "too-slow"), "multiplier": 1.0})
+        self.assertEqual((moved, r["result"], r["speed"]), ([], "too-slow", "fast"))
 
     def test_a_failure_measures_nothing(self):
         moved, r = self.settle([rec(0.1)], {**rec(9, "failed"), "multiplier": 1.0})

@@ -8,6 +8,6 @@ the section `group cost` (a note, not red). Bundle tests 5, tests-python 2, test
 
     python _echo/echo.py bundle upgrade
 
-A custom test adapter keeps working; give it a `group` per test in `list` and, when it can, a `_groups` wall time per
-group in its `run` report so the cost line is not just the sum of its tests. Tests in a new group run separately:
-put a new test into the group whose preparation it uses, and clean up after it.
+A custom test adapter keeps working; give it a `group` per test in `list` and a `_groups` wall time per group in its
+`run` report to get a cost line (without both it behaves as before: no groups to split, no numbers). Tests in a new
+group run separately: put a new test into the group whose preparation it uses, and clean up after it.

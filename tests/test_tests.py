@@ -142,6 +142,9 @@ class TestsBundleTests(unittest.TestCase):
         r = self.run_tests("run")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.ran(), ["b1 t1", "t2", "t3"])
+        self.assertNotIn("group costs", r.stdout)  # the adapter reports no group times: no numbers, no error
+        self.assertIn("fake:t1  [fast]", self.run_tests("list").stdout)  # without a group, the id is the group
+        self.assertIn("group fake:t1", self.run_tests("list").stdout)
 
         r = self.run_tests("run")
         self.assertIn("4 test(s) already passed on this code", r.stdout)

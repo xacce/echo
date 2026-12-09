@@ -265,7 +265,8 @@ commit (`slots reserve --detach`), splits whole groups between them by their las
 (`tests.parallel`, default 4, 0: off). Groups (the tests a framework prepares together: a unittest class, an NUnit
 fixture) are never split: the adapter's `list` reports each test's `group`, and without it each test is its own
 group. After a run each group's cost is printed, its wall time against the sum of its tests' times (1.0x: no
-preparation of its own); `list` shows the group. `echo:pre-pr` runs `check --task`: `pr open` refuses while the
+preparation of its own; the adapter reports the wall time as `_groups` in its run report, no report: no numbers);
+`list` shows the group. `echo:pre-pr` runs `check --task`: `pr open` refuses while the
 task's tests have not passed. A project adds its
 own rules the same way, e.g. `trigger add echo:pre-pr scripts/tests.py check --tag fast`.
 
@@ -275,7 +276,8 @@ uncommitted changes are not recorded. Runs are kept in `<git-common-dir>/echo-te
 clone, shared by its worktrees and slots.
 
 Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and group,
-`run IDS REPORT` runs them; contract in `run tests --help`). A project can write its own. `tests-dotnet` reads
+`run IDS REPORT` runs them and may add each group's wall time as `_groups`; contract in `run tests --help`). A
+project can write its own. `tests-dotnet` reads
 the C# sources and runs `dotnet build` + `dotnet test`; the target `.sln`/`.csproj` goes in
 `_echo/tests-dotnet.txt` (default: the one in the repo root); a test's group is its fixture class. `tests-python`
 reads the Python sources (tags: a decorator named `tags`, `@tags("fast")`) and runs each test class in its own

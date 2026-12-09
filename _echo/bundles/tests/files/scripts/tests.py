@@ -24,8 +24,8 @@ Runs are kept in <git-common-dir>/echo-tests/runs.jsonl: local to the clone, sha
 
 Groups: tests the framework runs with one preparation (a unittest class, an NUnit/xUnit fixture). The adapter's
 list may report a test's "group"; without it each test is its own group. A parallel run hands whole groups to
-parts, never part of a group. After a run each group's cost is printed: its wall time against the sum of its
-tests' times (1.0x: no preparation beyond the tests).
+parts, never part of a group. After a run each group's cost is printed, its wall time against the sum of its
+tests' times (1.0x: no preparation beyond the tests), for the groups whose adapter reported their wall time.
 
 Parallel: on a clean working tree, a run that would take over 30s (by the tests' last times, else their limits)
 borrows free prepared slots (bundle slots, `slots reserve --detach`) at the same commit, splits the groups between
@@ -37,7 +37,8 @@ Adapters run the tests of one language or runner: `_echo/scripts/test-adapters/N
                             (group optional: the tests the framework prepares together)
   NAME.py run IDS REPORT    IDS: a file, one ID per line. Writes REPORT: JSON {ID: {"result": "passed" | "failed"
                             | "skipped", "seconds": N}, "_groups": {GROUP: SECONDS}} (_groups optional: each
-                            group's wall time). A test missing from the report did not run (an error).
+                            group's wall time; a group without it has no cost line). A test missing from the
+                            report did not run (an error).
 Test ids are NAME:ID.
 """
 import argparse
@@ -415,15 +416,18 @@ def cmd_list(tests: list[Test], runs: Runs) -> int:
 
 
 def print_group_costs(todo: list[Test], results: dict[str, dict], run: Run) -> None:
-    """Each group's wall time against the sum of its tests' times, as the run left it."""
+    """Each group's wall time against the sum of its tests' times, as the run left it; a group whose adapter
+    reported no wall time has no numbers and no line."""
     groups: dict[tuple[str, str], list[Test]] = {}
     for t in todo:
         if t.id in results:
             groups.setdefault(t.group_key, []).append(t)
     lines = []
     for (adapter, name), tests in groups.items():
+        wall = run.group_seconds.get((adapter, name))
+        if wall is None:
+            continue
         spent = sum(x for x in (results[t.id].get("seconds") for t in tests) if isinstance(x, (int, float)))
-        wall = run.group_seconds.get((adapter, name), spent)
         lines.append((wall, name, spent))
     if not lines:
         return

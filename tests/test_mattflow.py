@@ -227,7 +227,9 @@ else:
     if once.exists() and once.read_text().strip() in ids:
         fail.append(once.read_text().strip())
         once.unlink()
-    Path(sys.argv[3]).write_text(json.dumps({i: {"result": "failed" if i in fail else "passed"} for i in ids}))
+    report = {i: {"result": "failed" if i in fail else "passed"} for i in ids}
+    report["_groups"] = {i: 0.1 for i in report}  # no adapter groups: each test its own, with a wall time
+    Path(sys.argv[3]).write_text(json.dumps(report))
 """
 
 

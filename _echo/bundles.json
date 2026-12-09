@@ -254,8 +254,8 @@
    "pr"
   ],
   "items": {
-   "file:knowledge/tests.md": "e84808e468988b52",
-   "file:scripts/tests.py": "94a7c1131c17603f",
+   "file:knowledge/tests.md": "f9bdf2d89ffff0bd",
+   "file:scripts/tests.py": "0417e74174980de8",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"

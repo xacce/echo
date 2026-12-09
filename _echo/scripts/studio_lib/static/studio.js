@@ -12,7 +12,7 @@ const S = {
 };
 
 const COLORS = {draft: "#a8a29e", open: "#3b82f6", work: "#f59e0b", repeat: "#a855f7", blocked: "#ef4444",
-                done: "#22c55e", dropped: "#57534e"};
+                done: "#22c55e", dropped: "#57534e", closed: "#14b8a6"};
 function color(status) {
   if (COLORS[status]) return COLORS[status];
   let h = 0;
@@ -95,12 +95,18 @@ function renderShell() {
   saveUrl();
   if (!r) { $("detail").innerHTML = `<div class="empty dim">Pick a runner.</div>`; return; }
   $("detail").innerHTML = `<section class="part" id="head"></section>
-    <nav class="tabs">${["overview", "tasks", "graph", "tests"].map((t) =>
-      `<button data-tab="${t}" class="${S.tab === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</nav>
+    <nav class="tabs">${["overview", "tasks", "graph", "backlog", "tests"].map((t) =>
+      `<button data-tab="${t}" class="${S.tab === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}<span class="dim" data-count="${t}"></span></button>`).join("")}</nav>
     <div id="body"></div>`;
   for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => setTab(b.dataset.tab);
   renderHead();
   renderBody(true);
+}
+
+function renderCounts() {
+  const open = backlog().filter((t) => !GONE.includes(t.status)).length;
+  const el = document.querySelector("[data-count=backlog]");
+  if (el) el.textContent = open ? ` ${open}` : "";
 }
 
 function setTab(tab) {
@@ -153,8 +159,12 @@ async function loadTasks() {
   if (S.task) renderTask();
 }
 
-const allTasks = () => (S.data && Array.isArray(S.data.tasks) ? S.data.tasks : []);
-const byId = () => new Map(allTasks().map((t) => [t.id, t]));
+const everyTask = () => (S.data && Array.isArray(S.data.tasks) ? S.data.tasks : []);
+const GONE = ["closed", "done", "dropped"];  // a backlog item in one of these no longer lies there
+const isBacklog = (t) => t.backlog === true;
+const allTasks = () => everyTask().filter((t) => !isBacklog(t));  // the backlog has its own tab
+const backlog = () => everyTask().filter(isBacklog).sort((a, b) => b.id - a.id);
+const byId = () => new Map(everyTask().map((t) => [t.id, t]));
 function statusOrder() {
   const st = S.data && S.data.statuses && Array.isArray(S.data.statuses.statuses) ? S.data.statuses.statuses : [];
   const seen = new Set(st);
@@ -180,7 +190,9 @@ function problems() {
 function renderBody(full) {
   const body = $("body");
   if (!body) return;
+  renderCounts();
   if (S.tab === "overview") return renderOverview(body);
+  if (S.tab === "backlog") return renderBacklog(body);
   if (S.tab === "tests") return renderTests(body);
   if (full || !$("filters")) {
     body.innerHTML = `${errors()}<div class="filters" id="filters"></div><div id="view"></div>`;
@@ -213,6 +225,27 @@ function renderOverview(body) {
   for (const el of body.querySelectorAll("[data-status]")) el.onclick = () => {
     S.f.statuses = new Set([el.dataset.status]); setTab("tasks");
   };
+}
+
+// --- backlog: items nobody has sorted out yet, newest first; closed ones below, with the chain they went into ---
+
+function renderBacklog(body) {
+  const items = backlog(), open = items.filter((t) => !GONE.includes(t.status)), gone = items.filter((t) => !open.includes(t));
+  const all = byId();
+  const row = (t) => {
+    const text = (t.sections.find((x) => x.name === "description") || {}).text || "";
+    const by = (t.fields || {}).closed_by;
+    return `<tr class="t" data-task="${t.id}"><td>${t.id}</td>
+      <td>${esc(t.title)}${text ? `<div class="dim" style="font-size:12px;white-space:pre-wrap">${esc(text.length > 300 ? text.slice(0, 300) + "…" : text)}</div>` : ""}</td>
+      <td class="dim" style="white-space:nowrap">${by ? `<a class="links" data-task="${esc(by)}">chain #${esc(by)}</a>${(all.get(by) || {}).status === "dropped" ? " (dropped)" : ""}` : t.status === "dropped" ? "dropped" : esc(ago(t.created))}</td></tr>`;
+  };
+  const table = (list) => `<table class="tasks"><tr><th>#</th><th>Item</th><th>${list === open ? "Added" : "Closed"}</th></tr>${list.map(row).join("")}</table>`;
+  body.innerHTML = `${errors()}
+    <section class="part"><h3>Backlog (${open.length})</h3>${open.length ? table(open)
+      : `<span class="dim">${S.data ? "The backlog is empty." : "Loading…"}</span>`}
+      <div class="dim mono" style="margin-top:8px">python _echo/echo.py run tasks backlog "title" [--body TEXT]</div></section>
+    ${gone.length ? `<section class="part"><h3>Closed (${gone.length})</h3>${table(gone)}</section>` : ""}`;
+  for (const el of body.querySelectorAll("[data-task]")) el.onclick = (e) => { e.stopPropagation(); openTask(Number(el.dataset.task)); };
 }
 
 // --- filters ---

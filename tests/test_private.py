@@ -1,6 +1,9 @@
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -24,13 +27,22 @@ def status(root: Path) -> str:
 
 
 class PrivateModeTests(unittest.TestCase):
-    def setUp(self):
-        self.repo = make_git_dir(self)
+    @classmethod
+    def setUpClass(cls):  # the team's repo is the same for every test: made once, copied into each test's folder
+        cls.template = types.SimpleNamespace(addCleanup=cls.addClassCleanup)
+        repo = make_git_dir(cls.template)
         for name, text in TEAM.items():
-            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
-            (self.repo / name).write_text(text, encoding="utf-8")
-        git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-q", "-m", "team")
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text(text, encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "team")
+        cls.team = repo
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "repo"
+        shutil.copytree(self.team, self.repo)
 
     def install_and_commit(self, bundles=("core", "catalog")):
         install(SOURCE, self.repo, list(bundles), private=True)

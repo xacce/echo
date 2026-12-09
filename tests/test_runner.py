@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -81,14 +82,22 @@ if step == "finish":
 
 
 class RunnerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):  # the install is the same for every test: made once, copied into each test's folder
+        cls.template = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls.template.cleanup)
+        repo = Path(cls.template.name).resolve() / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        install(SOURCE, repo, ["runner"])
+        cls.installed = repo
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
         self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q", "-b", "main")
-        install(SOURCE, self.repo, ["runner"])
+        shutil.copytree(self.installed, self.repo)
         self.agent = self.tmp / "agent.py"
         self.agent.write_text(FAKE_AGENT, encoding="utf-8")
         (self.tmp / "fail.py").write_text(FAKE_AGENT, encoding="utf-8")
@@ -162,6 +171,18 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(t["sections"][0]["text"], "done by the fake agent")
         self.assertEqual(self.events(1), ["took", "started", "ended"])
         self.assertFalse(json.loads(self.echo("runner", "status", "--json").stdout)["alive"])
+
+    def test_the_runner_leaves_a_backlog_item_alone(self):
+        self.add("Old backlog item", "--label", "backlog")
+        self.add("Real")
+        c = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")  # made open before the backlog existed
+        c.execute("UPDATE tasks SET status='open' WHERE id=1")
+        c.commit()
+        c.close()
+        self.tasks("release", "2")
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [2])
+        self.assertEqual(self.task(1)["status"], "open")
 
     def test_fallback_agent(self):
         self.add("A", "--field", f"model={self.tmp / 'fail.py'}", "--field", f'fallback=["script:{self.agent.as_posix()}"]')

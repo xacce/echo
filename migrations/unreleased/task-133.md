@@ -1,6 +1,6 @@
 bump: minor
 
-Bundle `tests` 6, `tests-python` 3, `matt-flow` 10, `studio` 5: a test's speed is measured, never tagged: the
+Bundle `tests` 6, `tests-python` 3, `matt-flow` 11, `studio` 6: a test's speed is measured, never tagged: the
 median of its last 5 load-adjusted times in runs.jsonl. A test without runs is new: it runs once with the very-slow
 limit. A run is too-slow only over the next slower speed's limit, at most 4x its own (headroom, as the
 tags had). `run tests lint` refuses a speed tag. A test whose median moves slower passes and echo makes a draft task

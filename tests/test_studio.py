@@ -133,6 +133,25 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual((t2["speed"], t2["median"], t2["state"]), (None, None, "never"))
         self.assertEqual(request(self.port, "GET", "/api/tests?root=nowhere")[0], 404)
 
+    def test_backlog_items_reach_the_page(self):
+        repo = self.home / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        install(SOURCE, repo, ["tasks"])
+
+        def tasks(*args):
+            subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", *args], cwd=repo, check=True,
+                           capture_output=True)
+        tasks("backlog", "Idle runner", "--body", "It waits for nothing.")
+        tasks("add", "Old one", "--label", "backlog")  # made before the backlog existed
+        tasks("add", "Plain")
+        root = str(repo)
+        request(self.port, "POST", "/api/beat", {"root": root, "name": "repo", "python": sys.executable})
+        d = request(self.port, "GET", "/api/tasks?root=" + quote(root))[1]
+        self.assertEqual([(t["id"], t["backlog"]) for t in d["tasks"]], [(1, True), (2, True), (3, False)])
+        self.assertEqual(d["tasks"][0]["sections"][0]["text"], "It waits for nothing.")
+        self.assertIn("closed", d["statuses"]["statuses"])
+
     def test_only_this_machine(self):
         self.assertEqual(request(self.port, "GET", "/api/runners", host="evil.example")[0], 403)
         self.assertEqual(request(self.port, "GET", "/api/runners", host=f"localhost:{self.port}")[0], 200)

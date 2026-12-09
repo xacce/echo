@@ -12,7 +12,7 @@ from the index (`python _echo/echo.py index`) and gets back only the matching kn
 Every change is journaled and bound to a commit. The catalog is optional: without it agents work from
 `CLAUDE.md` / `AGENTS.md` as usual.
 
-Requirements: Python 3.10+, git. No dependencies. `gh` for the `pr` bundle.
+Requirements: Python 3.10+, git. `gh` for the `pr` bundle; the `tests` bundle installs `psutil` (pip, user site).
 
 ## Install into a project
 
@@ -189,7 +189,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `unity-limits` | (+file-limits) check: a touched Unity assembly (.asmdef) has at most 10000 lines |
 | `dotnet-limits` | (+file-limits) check: a touched .csproj has at most 10000 lines |
 | `rust-limits` | (+file-limits) check: a touched crate has at most 10000 lines in `src/` |
-| `tests` | (+pr) tag `tests`; tests carry speed/load tags, passed runs are not repeated, a PR needs its task's tests passed |
+| `tests` | (+pr) tag `tests`; tests carry speed/load tags, limits scale with the machine's load (psutil), passed runs are not repeated, a PR needs its task's tests passed |
 | `tests-dotnet` | (+tests) .NET tests (NUnit, xUnit, MSTest) from C# sources, run with `dotnet test` |
 | `tests-python` | (+tests) Python unittest tests from the sources, tags by `@tags(...)`, a class per process |
 | `agents` | `run agents call|batch`: claude, codex, opencode (or a project script) agents by model and effort, alone or in parallel; session ids and resume for every backend; codex and opencode found outside PATH on Windows |
@@ -246,7 +246,17 @@ Knowledge: tag `code` says to work only in the slot's folder.
 
 Every test is classified by tags, which are the test framework's own categories (C#: `[Category("fast")]`).
 Speed, exactly one: `fast`, `medium`, `slow`, `very-slow`; each is a limit on one test's time (1.5s, 5s, 15s,
-150s; `tests.limits` in `_echo/config.json`), and a test over its limit fails as `too-slow`. Load, at most one level per resource: `cpu-`, `gpu-`, `disk-`
+150s; `tests.limits` in `_echo/config.json`), and a test over its limit fails as `too-slow`. The limit grows with the
+load other work put on the machine while the test ran: too-slow only over limit x min(5, 1 / (1 - u)), u the busier
+of CPU and disk (their busy share from psutil counters read in the test's process when it starts and ends, its own
+CPU time left out; no polling; on Windows and macOS disk time counts IOs in flight, so it reads high). A parallel
+run that keeps every core busy (jobs = cores) gets the cap by design, since the cores' counters cannot see how many
+more wait.
+`tests.load_cap` changes the 5 (1: off). Only adapters that report a load per test get scaled limits (tests-python
+does; tests-dotnet does not yet). The output names a test that passed only under load and the tests run with bare
+limits, and why; `runs.jsonl` keeps each run's load and multiplier. A test too slow on a quiet machine fails there;
+one that always runs under load is not caught yet. The bundle installs `psutil` at install and upgrade (pip, user
+site); when pip fails or psutil is missing at a run, limits are unscaled and a record goes to `problems`. Load tags, at most one level per resource: `cpu-`, `gpu-`, `disk-`
 `low|mid|high`; none means low. `perf`: the test proves performance. `exclusive`: the test runs alone.
 A commit with an unclassified test fails (pre-commit).
 

@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,8 +15,10 @@ from tests.test_slots import FAKE_GH, out
 SOURCE = Path(__file__).resolve().parent.parent
 
 # Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_DROP leaves one out of the report,
-# FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on them. The run log gets the ids
-# of each call and the folder it ran in.
+# FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on them, FAKE_LOAD=id=U,...
+# reports that CPU load by others over them, the test using the rest of the cores (else an idle machine;
+# FAKE_NO_LOAD: no load at all). The run log gets the ids of each call and the folder it ran in: a file per call
+# (calls in parallel folders appending to one file clobber each other on Windows), read back in time order.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
@@ -30,49 +33,70 @@ if sys.argv[1] == "list":
     print(json.dumps(items))
 else:
     ids = Path(sys.argv[2]).read_text().split()
-    with open(os.environ["FAKE_RUN_LOG"], "a") as f:
-        f.write(" ".join(ids) + "\\n")
+    log = lambda k, line: Path(f"{os.environ[k]}.{time.time_ns():020d}.{os.getpid()}").write_text(line)
+    log("FAKE_RUN_LOG", " ".join(ids))
     if os.environ.get("FAKE_WHERE_LOG"):
-        with open(os.environ["FAKE_WHERE_LOG"], "a") as f:
-            f.write(os.getcwd() + "\\n")
+        log("FAKE_WHERE_LOG", os.getcwd())
     pairs = lambda k: dict(x.split("=") for x in os.environ.get(k, "").split(",") if x)
     for i, sec in pairs("FAKE_SLEEP").items():
         if i in ids:
             time.sleep(float(sec))
-    fail, seconds = os.environ.get("FAKE_FAIL", "").split(","), pairs("FAKE_SECONDS")
-    report = {i: {"result": "failed" if i in fail else "passed", "seconds": float(seconds.get(i, 0.1))}
+    fail, seconds, load = os.environ.get("FAKE_FAIL", "").split(","), pairs("FAKE_SECONDS"), pairs("FAKE_LOAD")
+    report = {i: {"result": "failed" if i in fail else "passed", "seconds": float(seconds.get(i, 0.1)),
+                  **({} if os.environ.get("FAKE_NO_LOAD") else {"load": {"cpu": float(load.get(i, 0)),
+                                                                   "own": 1 - float(load.get(i, 0)), "disk": 0.0}})}
               for i in ids if i != os.environ.get("FAKE_DROP")}
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
 
 
+def logged(path: Path) -> list[str]:
+    """The lines the fake adapter logged to `path`, a file per call, in time order."""
+    return [f.read_text() for f in sorted(path.parent.glob(path.name + ".*"))]
+
+
+def configure(repo: Path) -> None:
+    for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+        git(repo, "config", k, v)
+
+
 class TestsBundleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        """One installed, committed project; each test clones it (installing and committing echo takes seconds)."""
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.template = Path(tmp.name)
+        git(cls.template, "init", "-q", "-b", "main")
+        configure(cls.template)
+        install(SOURCE, cls.template, ["tests"])
+        adapters = cls.template / "_echo/scripts/test-adapters"
+        adapters.mkdir()
+        (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
+        (cls.template / "base.fake").write_text("b1 fast\n", encoding="utf-8")
+        git(cls.template, "add", "-A")
+        git(cls.template, "commit", "-q", "-m", "echo")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.origin = self.tmp / "origin.git"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
         self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q", "-b", "main")
-        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
-            git(self.repo, "config", k, v)
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.template), str(self.origin)], check=True)
+        subprocess.run(["git", "clone", "-q", "-c", "core.autocrlf=false", str(self.origin), str(self.repo)],
+                       check=True)
+        configure(self.repo)
+        for rel in (".git/hooks", ".git/info"):  # not cloned: echo's hook stubs and local excludes
+            shutil.copytree(self.template / rel, self.repo / rel, dirs_exist_ok=True)
+        if (self.template / "_echo/base.json").exists():  # generated, ignored
+            shutil.copy(self.template / "_echo/base.json", self.repo / "_echo/base.json")
         self.runs = self.tmp / "runs.log"
-        install(SOURCE, self.repo, ["tests"])
-        adapters = self.repo / "_echo/scripts/test-adapters"
-        adapters.mkdir()
-        (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
         (self.tmp / "fake_gh.py").write_text(FAKE_GH, encoding="utf-8")
-        self.write("base.fake", "b1 fast\n")
-        git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-q", "-m", "echo")
-        git(self.repo, "remote", "add", "origin", str(self.origin))
-        git(self.repo, "push", "-q", "-u", "origin", "main")
-        git(self.repo, "remote", "set-head", "origin", "main")
 
     def echo(self, *args: str, **env) -> subprocess.CompletedProcess:
-        e = {**os.environ, "ECHO_GH": str(self.tmp / "fake_gh.py"), "FAKE_GH_LOG": str(self.tmp / "gh.log"),
+        outer = {k: v for k, v in os.environ.items() if not k.startswith("ECHO_")}  # e.g. the runner's ECHO_PR_BASE
+        e = {**outer, "ECHO_GH": str(self.tmp / "fake_gh.py"), "FAKE_GH_LOG": str(self.tmp / "gh.log"),
              "FAKE_RUN_LOG": str(self.runs), **env}
         return subprocess.run([sys.executable, str(self.repo / "_echo/echo.py"), *args], cwd=self.repo,
                               capture_output=True, text=True, env=e)
@@ -90,7 +114,7 @@ class TestsBundleTests(unittest.TestCase):
                               text=True)
 
     def ran(self) -> list[str]:
-        return self.runs.read_text().splitlines() if self.runs.exists() else []
+        return logged(self.runs)
 
     @tags("very-slow")
     def test_runs_once_per_code_exclusive_alone(self):
@@ -158,6 +182,25 @@ class TestsBundleTests(unittest.TestCase):
         self.assertIn("fake:t1: too-slow", self.run_tests("check").stdout)
 
     @tags("slow")
+    def test_the_limit_grows_with_the_load(self):
+        self.commit("more.fake", "t1 fast\nt2 fast\n")
+        r = self.run_tests("run", FAKE_SECONDS="t1=2.8,t2=3.2", FAKE_LOAD="t1=0.5,t2=0.5")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("passed only under load: fake:t1 (2.8s <= 1.5s x2 = 3.0s; load cpu 50%, disk 0%)", r.stdout)
+        self.assertIn("too-slow: fake:t2 (3.2s > 1.5s x2 = 3.0s; load cpu 50%, disk 0%)", r.stdout)
+        runs = [json.loads(l) for l in (self.repo / ".git/echo-tests/runs.jsonl").read_text().splitlines()]
+        t1 = next(x for x in runs if x["test"] == "fake:t1")
+        self.assertEqual((t1["result"], t1["load"], t1["multiplier"]),
+                         ("passed", {"cpu": 0.5, "own": 0.5, "disk": 0.0}, 2.0))
+
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tests": {"load_cap": 1}}), encoding="utf-8")
+        r = self.run_tests("run", "--force", "--id", "fake:t1", FAKE_SECONDS="t1=2.8", FAKE_LOAD="t1=0.5")
+        self.assertIn("too-slow: fake:t1 (2.8s > 1.5s)", r.stdout)  # load_cap 1: no scaling
+
+        r = self.run_tests("run", "--force", "--id", "fake:t1", FAKE_NO_LOAD="1")
+        self.assertIn("limits unscaled for 1 test(s): adapter fake reports no load per test", r.stdout)
+
+    @tags("slow")
     def test_over_budget_the_run_is_killed(self):
         self.commit("more.fake", "t1 fast\n")
         start = time.monotonic()
@@ -191,7 +234,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("running in parallel: this folder and 1 slot(s)", r.stdout)
         self.assertEqual(sorted(" ".join(self.ran()).split()), sorted(["b1"] + [f"t{i}" for i in range(6)]))
-        self.assertEqual(len({Path(l).resolve() for l in where.read_text().splitlines()}), 2)
+        self.assertEqual(len({Path(l).resolve() for l in logged(where)}), 2)
         status = self.echo("run", "slots", "status").stdout
         self.assertNotIn("tests-", status)  # the borrowed slot is free again
         self.assertIn("busy", status)

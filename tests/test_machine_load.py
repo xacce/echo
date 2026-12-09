@@ -1,0 +1,299 @@
+import importlib.util
+import io
+import subprocess
+import sys
+import types
+import unittest
+from collections import namedtuple
+from pathlib import Path
+from unittest import mock
+
+from tests.helpers import tags
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "bundles/tests/files/scripts"
+
+
+def load_module(name: str, file: str):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+machine_load = load_module("machine_load_under_test", "machine_load.py")
+tests_script = load_module("tests_script_under_test", "tests.py")
+
+WinCpu = namedtuple("scputimes", "user system idle interrupt dpc")
+LinuxCpu = namedtuple("scputimes", "user nice system idle iowait irq softirq steal guest guest_nice")
+WinDisk = namedtuple("sdiskio", "read_count write_count read_bytes write_bytes read_time write_time")
+LinuxDisk = namedtuple("sdiskio", "read_count write_count read_bytes write_bytes read_time write_time "
+                                  "read_merged_count write_merged_count busy_time")
+
+
+@tags("fast")
+class LoadTests(unittest.TestCase):
+    def test_cpu_is_the_busy_share_of_all_cores(self):
+        a = (0.0, WinCpu(10, 5, 85, 0, 0), None, None)
+        b = (1.0, WinCpu(22, 8, 90, 0, 0), None, None)  # busy +15 of +20
+        self.assertEqual(machine_load.between(a, b), {"cpu": 0.75, "own": 0.0, "disk": 0.0})
+
+    def test_the_test_own_cpu_is_not_load(self):
+        a = (0.0, WinCpu(0, 0, 0, 0, 0), None, 3.0)
+        b = (1.0, WinCpu(1, 0, 1, 0, 0), None, 4.0)  # 2 cores, 1 busy all along: the test itself
+        self.assertEqual(machine_load.between(a, b), {"cpu": 0.0, "own": 0.5, "disk": 0.0})
+        self.assertEqual(machine_load.multiplier(machine_load.between(a, b)), 1.0)
+        b = (1.0, WinCpu(1.5, 0, 0.5, 0, 0), None, 4.0)  # another process takes half of the other core
+        self.assertEqual(machine_load.between(a, b), {"cpu": 0.25, "own": 0.5, "disk": 0.0})
+
+    def test_linux_iowait_is_idle_and_guest_is_not_counted_twice(self):
+        a = (0.0, LinuxCpu(10, 0, 0, 80, 10, 0, 0, 0, 5, 0), None, None)
+        b = (1.0, LinuxCpu(20, 0, 0, 100, 20, 0, 0, 0, 10, 0), None, None)  # busy +10 of +40 (guest is in user)
+        self.assertEqual(machine_load.between(a, b)["cpu"], 0.25)
+
+    def test_disk_is_the_busy_share_of_the_wall_time(self):
+        cpu = WinCpu(0, 0, 100, 0, 0)
+        linux = machine_load.between((0.0, cpu, LinuxDisk(0, 0, 0, 0, 9000, 9000, 0, 0, 1000), None),
+                                     (2.0, cpu, LinuxDisk(0, 0, 0, 0, 9000, 9000, 0, 0, 1500), None))
+        self.assertEqual(linux["disk"], 0.25)  # busy_time, not the overlapping read + write times
+        win = machine_load.between((0.0, cpu, WinDisk(0, 0, 0, 0, 100, 100), None),
+                                   (2.0, cpu, WinDisk(0, 0, 0, 0, 300, 600), None))
+        self.assertEqual(win["disk"], 0.35)
+        several = machine_load.between((0.0, cpu, WinDisk(0, 0, 0, 0, 0, 0), None),
+                                       (1.0, cpu, WinDisk(0, 0, 0, 0, 3000, 0), None))
+        self.assertEqual(several["disk"], 1.0)
+
+    def test_no_psutil_no_load(self):
+        with mock.patch.object(machine_load, "psutil", None):
+            self.assertIsNone(machine_load.snapshot())
+        self.assertIsNone(machine_load.between(None, None))
+        self.assertEqual(machine_load.multiplier(None), 1.0)
+
+    def test_a_real_interval(self):
+        if machine_load.psutil is None:
+            self.skipTest("no psutil")
+        load = machine_load.between(machine_load.snapshot(), machine_load.snapshot())
+        self.assertTrue(all(0 <= load[k] <= 1 for k in ("cpu", "disk")), load)
+
+    def test_multiplier_is_one_over_the_free_share_up_to_the_cap(self):
+        m = machine_load.multiplier
+        self.assertEqual(m({"cpu": 0.0, "own": 0.0, "disk": 0.0}), 1.0)
+        self.assertEqual(m({"cpu": 0.0, "own": 1.0, "disk": 0.0}), 1.0)  # the test's own work is no excuse
+        self.assertEqual(m({"cpu": 0.5, "own": 0.1, "disk": 0.1}), 2.0)
+        self.assertEqual(m({"cpu": 0.1, "own": 0.1, "disk": 0.75}), 4.0)  # the busier resource
+        self.assertEqual(m({"cpu": 0.8, "own": 0.2, "disk": 0.0}), 5.0)
+        self.assertEqual(m({"cpu": 1.0, "own": 0.0, "disk": 1.0}), 5.0)
+        self.assertEqual(m({"cpu": 0.95, "own": 0.05, "disk": 0.0}, cap=10), 10.0)
+        self.assertEqual(m({"cpu": 0.5, "own": 0.5, "disk": 0.0}, cap=1), 1.0)  # off
+
+    def test_parallel_run(self):
+        m = machine_load.multiplier
+        # 8 jobs on 16 cores: 7 others -> x1.78; such runs here slowed up to 2-3x well before the cores ran short
+        self.assertEqual(m({"cpu": 7 / 16, "own": 1 / 16, "disk": 0.0}), 1.78)
+        # 8 jobs on 8 cores (jobs = cores): every core busy, the excess is invisible -> the cap, by design
+        self.assertEqual(m({"cpu": 7 / 8, "own": 1 / 8, "disk": 0.0}), 5.0)
+
+    def test_a_measured_slowdown_below_saturation_is_excused(self):
+        # test_team_hooks_path_gets_no_stubs: 0.8s alone, 2.0s beside 57% of the cores busy (fast: 1.5s)
+        self.assertGreater(1.5 * machine_load.multiplier({"cpu": 0.568, "own": 0.008, "disk": 0.002}), 2.0)
+
+
+@tags("fast")
+class JudgeTests(unittest.TestCase):
+    """The runner's verdict on one passed test of speed fast (1.5s) under a load."""
+
+    def judge(self, seconds: float, *load: dict | None, result: str = "passed") -> dict:
+        """load: the adapter's "load" for the test; none given: the adapter reports none."""
+        run = tests_script.Run(None, dict(tests_script.LIMITS))
+        test = tests_script.Test("fake:t1", "fake", "a.fake", frozenset({"fast"}))
+        return run.judge(test, {"result": result, "seconds": seconds, **({"load": load[0]} if load else {})})
+
+    def test_idle_machine_limits_as_before(self):
+        r = self.judge(2.0, {"cpu": 0.0, "own": 0.1, "disk": 0.0})
+        self.assertEqual((r["result"], r["multiplier"], r["limit"]), ("too-slow", 1.0, 1.5))
+        self.assertEqual(tests_script.why_slow(r), " (2.0s > 1.5s)")
+        self.assertEqual(self.judge(1.4, {"cpu": 0.0, "own": 0.1, "disk": 0.0})["result"], "passed")
+
+    def test_no_psutil_limits_as_before(self):
+        r = self.judge(2.0, None)
+        self.assertEqual((r["result"], r["load"], r["multiplier"], r["bare"]), ("too-slow", None, 1.0, "no-psutil"))
+        self.assertEqual(self.judge(2.0)["bare"], "no-load")
+
+    def test_cpu_load_passes_under_the_grown_limit_and_is_noted(self):
+        r = self.judge(2.8, {"cpu": 0.5, "own": 0.5, "disk": 0.0})
+        self.assertEqual((r["result"], r["multiplier"], r.get("under_load")), ("passed", 2.0, True))
+        self.assertEqual(tests_script.why_slow(r), " (2.8s <= 1.5s x2 = 3.0s; load cpu 50%, disk 0%)")
+        r = self.judge(3.2, {"cpu": 0.5, "own": 0.5, "disk": 0.0})
+        self.assertEqual(r["result"], "too-slow")
+        self.assertNotIn("under_load", r)
+
+    def test_busy_disk_is_load_too(self):
+        r = self.judge(2.8, {"cpu": 0.0, "own": 0.1, "disk": 0.5})
+        self.assertEqual((r["result"], r["multiplier"], r.get("under_load")), ("passed", 2.0, True))
+        self.assertEqual(self.judge(3.2, {"cpu": 0.0, "own": 0.1, "disk": 0.5})["result"], "too-slow")
+
+    def test_a_test_within_the_bare_limit_is_not_noted(self):
+        r = self.judge(1.0, {"cpu": 0.9, "own": 0.1, "disk": 0.0})
+        self.assertEqual(r["result"], "passed")
+        self.assertNotIn("under_load", r)
+
+
+class FakePsutil:
+    """Counts the counter reads; anything else psutil offers (cpu_percent, a sampling thread) is not there."""
+
+    def __init__(self):
+        self.reads = 0
+
+    def cpu_times(self):
+        self.reads += 1
+        return WinCpu(self.reads, 0, 100, 0, 0)
+
+    def disk_io_counters(self):
+        return WinDisk(0, 0, 0, 0, 0, 0)
+
+    def Process(self):  # noqa: N802
+        own = namedtuple("pcputimes", "user system children_user children_system")
+        return types.SimpleNamespace(cpu_times=lambda: own(0.0, 0.0, 0.0, 0.0))
+
+
+@tags("fast")
+class CounterReadsTests(unittest.TestCase):
+    """Counters are read when a test starts and ends, nothing in between (no polling)."""
+
+    def test_two_reads_per_test_in_the_python_adapter(self):
+        adapter = importlib.util.spec_from_file_location(
+            "python_adapter_reads", SCRIPTS.parents[2] / "tests-python/files/scripts/test-adapters/python.py")
+        python = importlib.util.module_from_spec(adapter)
+        adapter.loader.exec_module(python)
+
+        class Case(unittest.TestCase):
+            def test_a(self): pass
+
+            def test_b(self): pass
+
+            def test_c(self): self.fail("no")
+
+        fake = FakePsutil()
+        with mock.patch.object(machine_load, "psutil", fake), mock.patch.object(machine_load, "_process", None), \
+                mock.patch.object(python, "machine_load", machine_load):
+            suite = unittest.TestLoader().loadTestsFromTestCase(Case)
+            result = unittest.TextTestRunner(stream=io.StringIO(), resultclass=python.Timed).run(suite)
+        self.assertEqual(fake.reads, 6)
+        self.assertEqual(len(result.report), 3)
+        self.assertTrue(all(set(r["load"]) == {"cpu", "own", "disk"} for r in result.report.values()), result.report)
+
+    def test_the_adapter_leaves_sys_path_alone(self):
+        before = list(sys.path)
+        spec = importlib.util.spec_from_file_location(
+            "python_adapter_path", SCRIPTS.parents[2] / "tests-python/files/scripts/test-adapters/python.py")
+        spec.loader.exec_module(importlib.util.module_from_spec(spec))
+        self.assertEqual(sys.path, before)  # scripts/ on it would shadow a project's own modules in its tests
+
+
+@tags("fast")
+class UnscaledTests(unittest.TestCase):
+    """`run` says which passed tests kept their bare limits, and why."""
+
+    def setUp(self):
+        self.records = []
+        self.problems = types.SimpleNamespace(items=lambda: list(self.records),
+                                              add=lambda text, source: self.records.append(
+                                                  {"text": text, "source": source}))
+        self.run_ = tests_script.Run(None, dict(tests_script.LIMITS))
+        self.tests = {"python": tests_script.Test("python:t1", "python", "a.py", frozenset({"fast"})),
+                      "dotnet": tests_script.Test("dotnet:t2", "dotnet", "B.cs", frozenset({"fast"}))}
+
+    def unscaled(self, reports: dict[str, dict]) -> list[str]:
+        """reports: adapter -> the adapter's report of its test; judged by the runner, then told."""
+        results = {self.tests[a].id: self.run_.judge(self.tests[a], r) for a, r in reports.items()}
+        with mock.patch.dict(sys.modules, {"problems": self.problems}):
+            return tests_script.unscaled(list(self.tests.values()), results)
+
+    def test_every_test_scaled_nothing_to_say(self):
+        load = {"cpu": 0, "own": 0, "disk": 0}
+        self.assertEqual(self.unscaled({a: {"result": "passed", "seconds": 1, "load": load} for a in self.tests}), [])
+
+    def test_an_adapter_without_load_is_named_and_psutil_is_not_blamed(self):
+        lines = self.unscaled({"python": {"result": "passed", "seconds": 1, "load": {"cpu": 0, "own": 0, "disk": 0}},
+                               "dotnet": {"result": "passed", "seconds": 1}})
+        self.assertEqual(lines, ["limits unscaled for 1 test(s): adapter dotnet reports no load per test"])
+        self.assertEqual(self.records, [])
+
+    def test_psutil_missing_in_an_adapter_is_said_and_recorded_once(self):
+        reports = {"python": {"result": "passed", "seconds": 1, "load": None},
+                   "dotnet": {"result": "passed", "seconds": 1}}
+        lines = self.unscaled(reports)
+        self.unscaled(reports)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("limits unscaled for 1 test(s): psutil is missing for", lines[0])
+        self.assertIn("(adapter python)", lines[0])
+        self.assertIn("run tests deps", lines[0])
+        self.assertEqual(lines[1], "limits unscaled for 1 test(s): adapter dotnet reports no load per test")
+        self.assertEqual(len(self.records), 1)
+        self.assertTrue(self.records[0]["text"].startswith("tests: psutil is missing"))
+
+    def test_only_passed_tests_count(self):
+        # a group that died in setUpClass: failed, seconds 0, no load; a limit does not apply to it
+        lines = self.unscaled({"python": {"result": "failed", "seconds": 0},
+                               "dotnet": {"result": "skipped", "seconds": 0, "load": None}})
+        self.assertEqual(lines, [])
+        self.assertEqual(self.records, [])
+
+    def test_a_bad_load_cap_falls_back_to_the_default(self):
+        with mock.patch("sys.stdout"):
+            self.assertEqual(tests_script.load_cap({"load_cap": "x"}), machine_load.CAP)
+            self.assertEqual(tests_script.load_cap({"load_cap": 0.5}), machine_load.CAP)
+        self.assertEqual(tests_script.load_cap({"load_cap": 1}), 1.0)
+        self.assertEqual(tests_script.load_cap({}), machine_load.CAP)
+
+
+@tags("fast")
+class DepsTests(unittest.TestCase):
+    """`tests.py deps` on echo:bundles-changed: psutil by pip, else one open record in problems."""
+
+    def setUp(self):
+        self.records = []
+        self.problems = types.SimpleNamespace(items=lambda: list(self.records),
+                                              add=lambda text, source: self.records.append(
+                                                  {"text": text, "source": source}))
+
+    def deps(self, found: bool, pip_code: int):
+        pip = subprocess.CompletedProcess([], pip_code, "", "ERROR: no network\n")
+        with mock.patch.object(tests_script.importlib.util, "find_spec", return_value=object() if found else None), \
+                mock.patch.object(tests_script.subprocess, "run", return_value=pip) as run, \
+                mock.patch.dict(sys.modules, {"problems": self.problems}), mock.patch("sys.stdout"):
+            return tests_script.cmd_deps(), run
+
+    def test_present_nothing_to_do(self):
+        code, run = self.deps(True, 1)
+        self.assertEqual(code, 0)
+        run.assert_not_called()
+        self.assertEqual(self.records, [])
+
+    def test_installed_by_pip(self):
+        code, run = self.deps(False, 0)
+        self.assertEqual(code, 0)
+        cmd = run.call_args[0][0]
+        self.assertEqual(cmd[:4], [sys.executable, "-m", "pip", "install"])
+        self.assertEqual(cmd[-1], "psutil")
+        self.assertEqual("--user" in cmd, sys.prefix == sys.base_prefix)
+        self.assertEqual(self.records, [])
+
+    def test_pip_fails_one_problem_and_the_install_goes_on(self):
+        self.assertEqual(self.deps(False, 1)[0], 0)
+        self.assertEqual(self.deps(False, 1)[0], 0)
+        self.assertEqual(len(self.records), 1)
+        self.assertEqual(self.records[0]["source"], "tests")
+        self.assertIn("could not install psutil (ERROR: no network)", self.records[0]["text"])
+        self.assertIn("not scaled by the machine's load", self.records[0]["text"])
+
+    def test_pip_fails_without_problems_bundle_the_trigger_fails(self):
+        with mock.patch.dict(sys.modules, {"problems": None}):
+            pip = subprocess.CompletedProcess([], 1, "", "ERROR: no network\n")
+            with mock.patch.object(tests_script.importlib.util, "find_spec", return_value=None), \
+                    mock.patch.object(tests_script.subprocess, "run", return_value=pip), \
+                    mock.patch("sys.stderr"):
+                self.assertEqual(tests_script.cmd_deps(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

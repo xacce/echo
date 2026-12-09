@@ -436,7 +436,7 @@ Echo is installed into this repo itself (`_echo/`, bundles `core`, `catalog`, `p
 like in any project. Its own rules:
 
 - `checks/echo_source.py` (pre-commit): `VERSION` and `migrations/` are valid; the copy in `_echo/` matches the
-  source (else `python echo.py install .`); installed bundles are at the source versions.
+  source (else `python echo.py install .`); installed bundles are at the source versions; knowledge text is marked local (below).
 - `checks/echo_pr.py` (`echo:pre-pr`): a PR that changes `echo.py`, `echo_lib/` or `bundles/` adds
   `migrations/unreleased/<name>.md` (first line `bump: patch|minor|major`, then steps); a changed bundle has a
   new version; released migrations and `VERSION` change only on release.

@@ -6,7 +6,7 @@ from catalog_lib import changes, search
 from catalog_lib.stats import stats
 from echo_lib.errors import EchoError
 from echo_lib.project import Project
-from tests.helpers import make_repo, tags
+from tests.helpers import copy_of, make_repo, tags, template_of
 
 
 def keys_for(proj, mapping: dict) -> None:
@@ -18,15 +18,20 @@ def keys_for(proj, mapping: dict) -> None:
 
 
 class SearchTests(unittest.TestCase):
-    def setUp(self):
-        self.root = make_repo(self, tags=["code", "release"])
-        self.proj = Project(self.root)
+    @classmethod
+    def setUpClass(cls):
+        cls.template = template_of(cls, lambda case: make_repo(case, tags=["code", "release"]))
+        proj = Project(cls.template)
         for name, desc in (("billing", "Billing."), ("server", "Server."), ("server.net", "Networking.")):
-            changes.area_add(self.proj, name, desc)
-        changes.set_text(self.proj, "billing", "code", "amounts = int cents, type Money; !float for money")
-        changes.set_text(self.proj, "server", "release", "ship from release branch only; tag vX.Y.Z")
-        changes.set_text(self.proj, "server.net", "code", "relay sockets; one socket per client")
-        changes.set_text(self.proj, "*", "code", "stdlib only; mention money in passing")
+            changes.area_add(proj, name, desc)
+        changes.set_text(proj, "billing", "code", "amounts = int cents, type Money; !float for money")
+        changes.set_text(proj, "server", "release", "ship from release branch only; tag vX.Y.Z")
+        changes.set_text(proj, "server.net", "code", "relay sockets; one socket per client")
+        changes.set_text(proj, "*", "code", "stdlib only; mention money in passing")
+
+    def setUp(self):
+        self.root = copy_of(self, self.template)
+        self.proj = Project(self.root)
 
     @tags("fast")
     def test_keys_find_a_text_without_the_word(self):

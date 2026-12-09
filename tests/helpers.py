@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -25,6 +26,23 @@ def make_git_dir(case: unittest.TestCase, commit=True) -> Path:
         (root / "README").write_text("x\n", encoding="utf-8")
         git(root, "add", "README")
         git(root, "commit", "-q", "-m", "init")
+    return root
+
+
+def template_of(cls: type, build) -> Path:
+    """A directory made once for the class: `build(case)` makes it as `make_git_dir` or `make_repo` would."""
+    holder = type("Holder", (unittest.TestCase,), {"runTest": lambda self: None})()
+    root = build(holder)
+    cls.addClassCleanup(holder.doCleanups)
+    return root
+
+
+def copy_of(case: unittest.TestCase, template: Path) -> Path:
+    """The class's template, copied for one test (cheaper than building it again)."""
+    tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    case.addCleanup(tmp.cleanup)
+    root = Path(tmp.name) / "repo"
+    shutil.copytree(template, root)
     return root
 
 

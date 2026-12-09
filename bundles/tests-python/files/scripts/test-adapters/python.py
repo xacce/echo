@@ -7,9 +7,10 @@ arguments of a decorator named `tags` (`@tags("fast")`, `@helpers.tags("fast", "
 on its class. Id: the unittest name, module.Class.method; the group (tests sharing setUpClass): module.Class.
 
 run: each group in its own `python` process (several at once: "jobs", default the CPU count up to 16), or each
-test ("isolate": "test"). Seconds per test: from setUp to tearDown; setUpClass is the group's. The report also has
-each test's group_seconds: the wall time of its group's process (not with "isolate": "test"). The output of a
-group with failures is printed.
+test ("isolate": "test"). Seconds per test: from setUp to tearDown; setUpClass is the group's. The report's "$groups"
+gives each group's wall time (its process: interpreter start and imports included) and its setup (the time of its
+setUpClass and tearDownClass). With "isolate": "test" no test shares a process, so none has a group (list gives none,
+the report no "$groups"). The output of a group with failures is printed.
 """
 import ast
 import json
@@ -92,6 +93,7 @@ def parse(source: str, module: str) -> list[tuple[str, str, set[str]]]:
 
 def cmd_list() -> int:
     tests = []
+    isolated = config().get("isolate") == "test"  # a process per test: nothing is shared, no group
     for f in files(config().get("dirs") or []):
         module = f[:-3].replace("/", ".")
         try:
@@ -99,7 +101,7 @@ def cmd_list() -> int:
         except SyntaxError as e:
             print(f"{f}: {e}", file=sys.stderr)
             return 1
-        tests += [{"id": i, "file": f, "group": g, "tags": sorted(t)} for i, g, t in found]
+        tests += [{"id": i, "file": f, "tags": sorted(t), **({} if isolated else {"group": g})} for i, g, t in found]
     print(json.dumps(tests))
     return 0
 
@@ -152,21 +154,48 @@ class Timed(unittest.TextTestResult):
             self.done(test, "failed")
 
 
+def time_fixtures(suite: unittest.TestSuite) -> list[float]:
+    """Wraps setUpClass and tearDownClass of the suite's classes; the seconds they take add up in the one item of the
+    returned list."""
+    spent, classes, active = [0.0], set(), [False]
+
+    def walk(items):
+        for t in items:
+            walk(t) if isinstance(t, unittest.TestSuite) else classes.add(type(t))
+    walk(suite)
+    for cls in classes:
+        for name in ("setUpClass", "tearDownClass"):
+            def timed(inner=getattr(cls, name)):
+                if active[0]:  # a base class's fixture called through the subclass's: counted once
+                    return inner()
+                active[0], began = True, time.perf_counter()
+                try:
+                    inner()
+                finally:
+                    active[0] = False
+                    spent[0] += time.perf_counter() - began
+            setattr(cls, name, staticmethod(timed))
+    return spent
+
+
 def cmd_child(report: str, ids: list[str]) -> int:
-    """In the group's process: the tests by name; a test its group's setup broke fails."""
+    """In the group's process: the tests by name; a test its group's setup broke fails. The report's "$setup": what the
+    classes' fixtures took."""
     sys.path.insert(0, str(ROOT))
     suite = unittest.TestLoader().loadTestsFromNames(ids)
+    setup = time_fixtures(suite)
     runner = unittest.TextTestRunner(stream=sys.stdout, verbosity=1, resultclass=Timed)
     result = runner.run(suite)
     out = result.report
     if result.errors or result.failures:
         for i in ids:
             out.setdefault(i, {"result": "failed", "seconds": 0})
-    Path(report).write_text(json.dumps(out), encoding="utf-8")
+    Path(report).write_text(json.dumps({**out, "$setup": round(setup[0], 3)}), encoding="utf-8")
     return 0
 
 
-def run_part(ids: list[str], whole_group: bool = True) -> tuple[dict, str]:
+def run_part(ids: list[str], whole_group: bool = True) -> tuple[dict, str, dict]:
+    """(the tests' results, the output when something failed, the group's times: {group: {"seconds", "setup"}})."""
     with tempfile.TemporaryDirectory() as d:
         report = Path(d) / "part.json"
         began = time.perf_counter()
@@ -176,11 +205,11 @@ def run_part(ids: list[str], whole_group: bool = True) -> tuple[dict, str]:
             got = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
         except ValueError:
             got = {}
-    if whole_group:
-        wall = round(time.perf_counter() - began, 3)
-        got = {i: {**v, "group_seconds": wall} for i, v in got.items()}
+    setup = got.pop("$setup", None)
+    wall = round(time.perf_counter() - began, 3)
+    groups = {ids[0].rsplit(".", 1)[0]: {"seconds": wall, "setup": setup}} if whole_group and ids else {}
     bad = r.returncode != 0 or any(v.get("result") == "failed" for v in got.values()) or len(got) < len(ids)
-    return got, (r.stdout + r.stderr) if bad else ""
+    return got, (r.stdout + r.stderr) if bad else "", groups
 
 
 def cmd_run(ids_file: str, report: str) -> int:
@@ -190,13 +219,15 @@ def cmd_run(ids_file: str, report: str) -> int:
     for i in ids:
         parts.setdefault(i if cfg.get("isolate") == "test" else i.rsplit(".", 1)[0], []).append(i)
     jobs = int(cfg.get("jobs") or min(os.cpu_count() or 4, 16))
-    results = {}
+    results, groups = {}, {}
     with ThreadPoolExecutor(max(1, jobs)) as pool:
-        for got, out in pool.map(lambda p: run_part(p, cfg.get("isolate") != "test"), parts.values()):
+        for got, out, times in pool.map(lambda p: run_part(p, cfg.get("isolate") != "test"), parts.values()):
             results.update(got)
+            groups.update(times)
             if out:
                 print(out, flush=True)
-    Path(report).write_text(json.dumps({i: results[i] for i in ids if i in results}), encoding="utf-8")
+    done = {i: results[i] for i in ids if i in results}
+    Path(report).write_text(json.dumps({**done, **({"$groups": groups} if groups else {})}), encoding="utf-8")
     return 0
 
 

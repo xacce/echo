@@ -88,6 +88,19 @@ class DotnetAdapterTests(unittest.TestCase):
         self.assertEqual(groups, {"Calc.Tests.CalcTests", "Calc.Tests.CalcTests+Inner", "Calc.More.XTests"})
 
     @tags("fast")
+    def test_the_classes_of_an_xunit_collection_are_one_group(self):
+        text = """namespace Calc.Db;
+[Collection("db"), Trait("Category", "slow")]
+public class ReadTests { [Fact] public void Reads() { } }
+[Collection("db")]
+public class WriteTests { [Fact, Trait("Category", "fast")] public void Writes() { } }
+public class OtherTests { [Fact] public void Alone() { } }
+"""
+        got = {tid: dotnet.group_of(tid, tags) for tid, tags in dotnet.parse(text)}
+        self.assertEqual(got, {"Calc.Db.ReadTests.Reads": "db", "Calc.Db.WriteTests.Writes": "db",
+                               "Calc.Db.OtherTests.Alone": "Calc.Db.OtherTests"})
+
+    @tags("fast")
     def test_trx_results_merge_cases(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "r.trx"

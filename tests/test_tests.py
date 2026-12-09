@@ -1,10 +1,14 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
 from pathlib import Path
 
@@ -19,8 +23,8 @@ spec.loader.exec_module(script)
 
 # Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_DROP leaves one out of the report,
 # FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on them. A `group=G` word puts the
-# test into the group G; FAKE_GROUP_SECONDS=G=N,... reports N as the wall time of G. The run log gets the ids of each
-# call and the folder it ran in.
+# test into the group G; FAKE_GROUP_SECONDS=G=N,... reports N as the wall time of G in each call that ran it. The run
+# log gets the ids of each call and the folder it ran in.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
@@ -53,9 +57,11 @@ else:
             tid, *words = line.split() or [""]
             group_of[tid] = next((w[6:] for w in words if w.startswith("group=")), None)
     walls = pairs("FAKE_GROUP_SECONDS")
-    report = {i: {"result": "failed" if i in fail else "passed", "seconds": float(seconds.get(i, 0.1)),
-                  **({"group_seconds": float(walls[group_of[i]])} if group_of.get(i) in walls else {})}
+    report = {i: {"result": "failed" if i in fail else "passed", "seconds": float(seconds.get(i, 0.1))}
               for i in ids if i != os.environ.get("FAKE_DROP")}
+    ran = {group_of.get(i) for i in ids} & set(walls)
+    if ran:
+        report["$groups"] = {g: {"seconds": float(walls[g])} for g in ran}
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
 
@@ -101,15 +107,81 @@ class GroupTests(unittest.TestCase):
 
     def test_the_cost_of_a_group_is_its_wall_time_against_its_tests(self):
         tests = [make("a", "G"), make("b", "G"), make("c", "H"), make("d")]
-        results = {"fake:a": {"result": "passed", "seconds": 1.0, "group_seconds": 5.0},
-                   "fake:b": {"result": "failed", "seconds": 0.5, "group_seconds": 5.0},
-                   "fake:c": {"result": "passed", "seconds": 0.2},  # no wall time reported: no cost
-                   "fake:d": {"result": "passed", "seconds": 0.2, "group_seconds": 0.3}}
-        costs = {c["group"]: c for c in script.group_costs(results, tests)}
-        self.assertEqual(costs["fake:G"], {"group": "fake:G", "wall": 5.0, "tests": 1.5, "count": 2})
-        self.assertEqual(costs["fake:d"]["count"], 1)
-        self.assertNotIn("fake:H", costs)
-        self.assertEqual(script.cost_line(costs["fake:G"]), "fake:G: 5.0s wall, 1.5s in its 2 tests, 3.5s overhead")
+        results = {i: {"result": "passed", "seconds": sec} for i, sec in
+                   (("fake:a", 1.0), ("fake:b", 0.5), ("fake:c", 0.2), ("fake:d", 0.2))}
+        walls = {"fake:G": {"seconds": 5.0, "setup": 3.0}, "fake:fake:gone": {"seconds": 9.0, "setup": None},
+                 "fake:d": {"seconds": 0.3, "setup": None}}  # H reported nothing: no cost
+        costs = {c["group"]: c for c in script.group_costs(results, tests, walls)}
+        self.assertEqual(costs["fake:G"], {"group": "fake:G", "wall": 5.0, "tests": 1.5, "count": 2, "setup": 3.0})
+        self.assertEqual((costs["fake:d"]["count"], costs["fake:d"]["setup"]), (1, None))
+        self.assertEqual(sorted(costs), ["fake:G", "fake:d"])
+        self.assertEqual(script.cost_line(costs["fake:G"]), "fake:G: 5.0s wall, 1.5s in its 2 tests, 3.0s setup")
+        self.assertEqual(script.cost_line(costs["fake:d"]), "fake:d: 0.3s wall, 0.2s in its 1 test, 0.1s overhead")
+
+    def test_a_group_run_in_two_calls_costs_their_sum(self):
+        """An exclusive test of a class runs in a call of its own, with its own fixtures."""
+        tests = [make("a", "G"), make("b", "G")]
+        walls: dict = {}
+        script.add_walls(walls, {"fake:G": {"seconds": 5.0, "setup": 4.0}})  # the shared call
+        script.add_walls(walls, {"fake:G": {"seconds": 20.0, "setup": 19.0}})  # the exclusive test's call
+        self.assertEqual(walls["fake:G"], {"seconds": 25.0, "setup": 23.0})
+        results = {"fake:a": {"result": "passed", "seconds": 0.5}, "fake:b": {"result": "passed", "seconds": 0.5}}
+        (cost,) = script.group_costs(results, tests, walls)
+        self.assertEqual((cost["wall"], cost["tests"], cost["setup"]), (25.0, 1.0, 23.0))
+        script.add_walls(walls, {"fake:G": {"seconds": 1.0, "setup": None}})  # a call that does not tell its setup
+        self.assertEqual(walls["fake:G"], {"seconds": 26.0, "setup": 23.0})
+
+    def test_a_group_with_a_test_that_did_not_pass_has_no_cost(self):
+        tests = [make("a", "G"), make("b", "G"), make("c", "H"), make("d", "I")]
+        results = {"fake:a": {"result": "passed", "seconds": 0.1}, "fake:b": {"result": "failed", "seconds": 0.0},
+                   "fake:c": {"result": "too-slow", "seconds": 9.0}, "fake:d": {"result": "skipped", "seconds": 0.0}}
+        walls = {g: {"seconds": 10.0, "setup": 9.0} for g in ("fake:G", "fake:H", "fake:I")}
+        self.assertEqual([c["group"] for c in script.group_costs(results, tests, walls)], ["fake:I"])
+        results.pop("fake:d")  # missing from the report
+        self.assertEqual(script.group_costs(results, tests, walls), [])
+
+    def test_a_rerun_of_fewer_tests_updates_only_the_setup(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs = object.__new__(script.Runs)
+            runs.groups_path, runs.by_group = Path(d) / "echo-tests" / "groups.json", {}
+            full = {"group": "fake:G", "wall": 20.0, "tests": 10.0, "count": 10, "setup": 8.0}
+            runs.keep_groups([full])
+            runs.keep_groups([{"group": "fake:G", "wall": 3.0, "tests": 0.5, "count": 1, "setup": 2.5}])
+            self.assertEqual(runs.by_group["fake:G"], {**full, "setup": 2.5})
+            runs.keep_groups([{"group": "fake:G", "wall": 3.0, "tests": 0.5, "count": 1, "setup": None}])
+            self.assertEqual(runs.by_group["fake:G"]["setup"], 2.5)  # a rerun that does not tell it keeps the old
+            runs.keep_groups([{"group": "fake:G", "wall": 21.0, "tests": 11.0, "count": 10, "setup": 9.0}])
+            self.assertEqual(json.loads(runs.groups_path.read_text(encoding="utf-8")),
+                             {"fake:G": {"group": "fake:G", "wall": 21.0, "tests": 11.0, "count": 10, "setup": 9.0}})
+
+    def test_the_costliest_groups_are_shown_by_the_time_they_take_to_prepare(self):
+        costs = [{"group": f"fake:g{i}", "wall": 5.0, "tests": 1.0, "count": 1, "setup": float(i)} for i in range(14)]
+        costs.append({"group": "fake:quiet", "wall": 0.9, "tests": 0.1, "count": 1, "setup": None})
+        shown = [c["group"] for c in script.costliest(costs)]
+        self.assertEqual(shown, [f"fake:g{i}" for i in range(13, 3, -1)])  # ten, the most first, none under a second
+        self.assertEqual(len(script.costliest(costs, every=True)), 15)
+
+    def test_the_groups_of_the_selected_tests_only(self):
+        runs = types.SimpleNamespace(by_group={g: {"group": g, "wall": 9.0, "tests": 1.0, "count": 1, "setup": 7.0}
+                                               for g in ("fake:G", "fake:H")})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            script.cmd_groups([make("a", "G"), make("b", "G"), make("c")], runs)
+        self.assertEqual(out.getvalue().splitlines(), ["fake:G: 9.0s wall, 1.0s in its 1 test, 7.0s setup"])
+
+    def test_a_group_that_dominates_the_run_does_not_take_slots_it_cannot_use(self):
+        asked = []
+        script.borrow, borrow = lambda n: asked.append(n) or [], script.borrow
+        script.settings, settings = lambda: {"parallel": 4}, script.settings
+        self.addCleanup(setattr, script, "borrow", borrow)
+        self.addCleanup(setattr, script, "settings", settings)
+        runs = types.SimpleNamespace(by_test={}, by_group={})
+        run = types.SimpleNamespace(limits=script.LIMITS, over=threading.Event(),
+                                    call=lambda folder, adapter, ts: ({t.id: {"result": "passed"} for t in ts}, {}))
+        big = script.Test("fake:big", "fake", "f.fake", frozenset({"very-slow"}), "G")  # 150s: its group dominates
+        small = [make(f"s{i}") for i in range(5)]  # 1.5s each
+        script.execute([big, *small], runs, run, clean=True)
+        self.assertEqual(asked, [1])  # one more part holds all the small ones; four slots would only wait
 
 
 class TestsBundleTests(unittest.TestCase):
@@ -269,23 +341,16 @@ class TestsBundleTests(unittest.TestCase):
     @tags("slow")
     def test_the_cost_of_a_group_is_printed_and_kept(self):
         self.commit("more.fake", "t1 fast group=G\nt2 fast group=G\nt3 fast group=H\nt4 fast\n")
-        listed = self.run_tests("list").stdout
-        self.assertIn("fake:t1  [fast]  group G  never, 0 runs", listed)
-        self.assertIn("fake:t4  [fast]  never, 0 runs", listed)  # no group: its own
-        self.assertEqual(self.run_tests("groups").returncode, 0)  # no numbers yet: no error
+        self.assertIn("fake:t1  [fast]  group G  never, 0 runs", self.run_tests("list").stdout)
+        none = self.run_tests("groups")  # nothing known yet: no numbers, no error
+        self.assertEqual((none.returncode, none.stdout), (0, ""))
         r = self.run_tests("run", FAKE_GROUP_SECONDS="G=4,H=0.5", FAKE_SECONDS="t1=0.5,t2=0.5,t3=0.1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead", r.stdout)
-        self.assertNotIn("fake:H", r.stdout)  # under a second of wall time: not worth a line
-        shown = self.run_tests("groups", "--id", "fake:t2", "--id", "fake:t3").stdout.splitlines()
-        self.assertEqual(shown, ["fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead",
-                                 "fake:H: 0.5s wall, 0.1s in its 1 test, 0.4s overhead"])
-        only = self.run_tests("groups", "--id", "fake:t3").stdout  # only the groups of the selected tests
-        self.assertNotIn("fake:G", only)
-        none = self.run_tests("groups", "--id", "fake:t4")  # its adapter gave no group time: nothing, no error
-        self.assertEqual((none.returncode, none.stdout), (0, ""))
-        self.run_tests("run", "--force", "--id", "fake:t1", FAKE_GROUP_SECONDS="G=1", FAKE_SECONDS="t1=0.3")
-        self.assertIn("fake:G: 1.0s wall, 0.3s in its 1 test", self.run_tests("groups", "--id", "fake:t1").stdout)
+        self.assertNotIn("fake:H", r.stdout)  # prepared in under a second: not worth a line
+        shown = self.run_tests("groups", "--id", "fake:t2", "--id", "fake:t4").stdout  # t4: no group, no time
+        self.assertEqual(shown.splitlines(), ["fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead"])
+        self.assertIn("fake:H: 0.5s wall", self.run_tests("groups", "--id", "fake:t3", "--all").stdout)
 
     @tags("slow")
     def test_unclassified_tests_block_commit_and_run(self):

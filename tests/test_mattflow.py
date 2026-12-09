@@ -1,8 +1,10 @@
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -236,10 +238,67 @@ else:
         for line in Path(f).read_text().splitlines():
             tid, *words = line.split() or [""]
             group_of[tid] = next((w[6:] for w in words if w.startswith("group=")), None)
-    Path(sys.argv[3]).write_text(json.dumps({i: {
-        "result": "failed" if i in fail else "passed", "seconds": 0.5,
-        **({"group_seconds": float(walls[group_of[i]])} if group_of.get(i) in walls else {})} for i in ids}))
+    report = {i: {"result": "failed" if i in fail else "passed", "seconds": 0.5} for i in ids}
+    ran = {group_of.get(i) for i in ids} & set(walls)
+    if ran:
+        report["$groups"] = {g: {"seconds": float(walls[g])} for g in ran}
+    Path(sys.argv[3]).write_text(json.dumps(report))
 """
+
+
+def load_flow():
+    """mattflow.py from the bundle's sources, with the pr bundle's scripts it imports."""
+    pr_scripts = str(SOURCE / "bundles/pr/files/scripts")
+    sys.path.insert(0, pr_scripts)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "mattflow_unit", SOURCE / "bundles/matt-flow/files/scripts/mattflow.py")
+        flow = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(flow)
+    finally:
+        sys.path.remove(pr_scripts)
+    return flow
+
+
+@tags("fast")
+class GroupNoteTests(unittest.TestCase):
+    """The note about the work's groups: numbers when there are, none (and no stale note) when there are not."""
+
+    def setUp(self):
+        self.flow = load_flow()
+        self.asked, self.calls, self.sections = [], [], []
+        self.answer = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.flow.echo = lambda *a, **k: self.asked.append((a, k)) or self.answer
+        self.flow.tasks = self.tasks
+
+    def tasks(self, *a):
+        self.calls.append(a)
+        return {"sections": [{"name": n} for n in self.sections]} if a[0] == "show" else None
+
+    def note(self):
+        self.flow.group_note({"id": 7}, Path("slot"), "origin/chain/x")
+
+    def test_the_numbers_of_the_work_s_own_groups_become_a_note(self):
+        self.answer.stdout = "fake:g1: 3.0s wall, 1.0s in its 2 tests, 2.0s overhead\n"
+        self.note()
+        (args, kwargs), = self.asked
+        self.assertEqual(args, ("tests", "groups", "--task"))  # the groups of the tests of the work's files only
+        self.assertEqual((kwargs["cwd"], kwargs["env"]), (Path("slot"), {"ECHO_PR_BASE": "origin/chain/x"}))
+        (call,) = self.calls
+        self.assertEqual(call[:3], ("section", "7", "group cost"))
+        self.assertIn("A note, not a failure", call[3])
+        self.assertTrue(call[3].endswith("fake:g1: 3.0s wall, 1.0s in its 2 tests, 2.0s overhead"))
+
+    def test_no_numbers_no_note_and_no_error(self):
+        self.note()  # an adapter without group times: the command prints nothing
+        self.answer.returncode = 1  # an older tests bundle: no such command
+        self.note()
+        self.assertEqual(self.calls, [])
+
+    def test_a_note_of_an_earlier_round_goes_when_the_numbers_do(self):
+        self.sections = ["group cost", "other"]
+        self.note()
+        self.assertEqual(self.calls, [("show", "7"), ("section", "7", "group cost", "--remove")])
 
 
 class MattFlowTestsTests(MattFlowTests):

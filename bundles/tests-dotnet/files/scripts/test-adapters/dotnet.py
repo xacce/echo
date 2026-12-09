@@ -4,7 +4,8 @@ list: reads the C# sources (tracked and untracked, not ignored; bin/ obj/ skippe
 with [Test], [TestCase], [TestCaseSource], [UnityTest], [Fact], [Theory] or [TestMethod]. Its tags: [Category("x")]
 (NUnit), [Trait("Category", "x")] (xUnit), [TestCategory("x")] (MSTest), on the method and on its class.
 Id: Namespace.Class.Method, nested classes as Outer+Inner. Group (tests sharing a fixture's preparation): the
-class, Namespace.Class.
+class, Namespace.Class; the classes of an xUnit [Collection("x")] are one group, x. No group times yet: a run of
+this adapter reports none, so no group cost is shown for .NET.
 
 run: `dotnet build TARGET`, then `dotnet test TARGET --no-build` filtered to the ids, results read from TRX.
 TARGET: the first line of `_echo/tests-dotnet.txt` (a .sln or .csproj path); without it dotnet picks the one in
@@ -33,6 +34,7 @@ TOKEN = re.compile(r"""
 """, re.X)
 ATTR_ITEM = re.compile(r"\s*([\w.]+)\s*(?:\((.*?)\))?\s*(?:,|$)", re.S)
 KINDS = ("ns", "type", "attr", "method", "open", "close", "semi")
+COLLECTION = "collection:"  # in a class's tags while parsing: the group of the xUnit collection it belongs to
 STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
 
@@ -80,6 +82,8 @@ def categories(attrs: list[tuple[str, list[str]]]) -> set[str]:
     for name, args in attrs:
         if name in ("Category", "TestCategory"):
             out.update(args)
+        elif name == "Collection" and args:
+            out.add(COLLECTION + args[0])
         elif name == "Trait" and len(args) == 2 and args[0] == "Category":
             out.add(args[1])
     return out
@@ -136,9 +140,9 @@ def cs_files() -> list[str]:
     return sorted({f for f in files if not {"bin", "obj"} & set(f.split("/")[:-1]) and (ROOT / f).exists()})
 
 
-def group_of(test_id: str) -> str:
-    """The fixture class: the id without the method."""
-    return test_id.rsplit(".", 1)[0]
+def group_of(test_id: str, tags: set[str] = frozenset()) -> str:
+    """The xUnit collection of the test's class, else the fixture class: the id without the method."""
+    return next((t[len(COLLECTION):] for t in sorted(tags) if t.startswith(COLLECTION)), test_id.rsplit(".", 1)[0])
 
 
 def cmd_list() -> int:
@@ -147,8 +151,8 @@ def cmd_list() -> int:
         text = (ROOT / f).read_text(encoding="utf-8-sig", errors="replace")
         if "[" not in text:
             continue
-        out += [{"id": tid, "file": f, "group": group_of(tid), "tags": sorted(tags)}
-                for tid, tags in parse(text)]
+        out += [{"id": tid, "file": f, "group": group_of(tid, tags),
+                 "tags": sorted(t for t in tags if not t.startswith(COLLECTION))} for tid, tags in parse(text)]
     print(json.dumps(out))
     return 0
 

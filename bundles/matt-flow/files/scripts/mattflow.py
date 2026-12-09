@@ -26,8 +26,9 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
   (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
   back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR. After the work's own tests
-  ran (green or red) the work gets the section `group cost`: the numbers of its tests' groups (wall time against
-  the sum of its tests' times); a note, never red.
+  ran (green or red; not when killed) the work gets the section `group cost`: the costliest groups of its tests
+  (wall time against the sum of the tests' times, and the groups' setup); a note, never red. The agent reads it when
+  the work comes back (red); after green the human check reads it with the work.
 - human-check: an agent reads the work and writes its opinion (OK or CHANGES and the notes). CHANGES: the notes
   go into the work task as `human check` in a person's words, the work task repeats, the tests and the check
   reopen; at most 3 rounds. Then the work task's PR is merged into the chain's branch and its slot freed. Cache
@@ -434,16 +435,20 @@ def red(task: dict, work: dict, name: str, text: str) -> None:
 
 
 def group_note(work: dict, cwd: Path, base: str) -> None:
-    """The cost of the groups of the work's tests goes into the work as a note (never red): wall time against the
-    sum of its tests' times, as the last run measured. The agent reads it when the work comes back."""
+    """The section `group cost` of the work: the costliest groups of its own tests (`tests groups --task`, the same
+    filter as a run's print) with the time they take to prepare. A note, never red; a note of an earlier round that
+    has no numbers now goes. The agent reads it when the work comes back (red); after a green round the human check
+    reads it with the work."""
     r = echo("tests", "groups", "--task", cwd=cwd, env={"ECHO_PR_BASE": base}, check=False)
     text = r.stdout.strip() if r.returncode == 0 else ""
     if text:
         tasks("section", str(work["id"]), "group cost",
-              "A note, not a failure. Each group of your tests (tests that share their preparation) with its wall "
-              "time against the sum of its tests' times; the difference is what the group's preparation costs. "
-              "Keep a new test in an existing group with the same preparation, and let tests clean up after "
-              "themselves:\n" + text)
+              "A note, not a failure. The groups of your tests (tests that share their preparation) that cost the "
+              "most: wall time against the sum of the tests' times, and the time the group's fixtures take once for "
+              "all its tests. Keep a new test in an existing group with the same preparation, and let tests clean up "
+              "after themselves:\n" + text)
+    elif any(sec["name"] == "group cost" for sec in tasks("show", str(work["id"]))["sections"]):
+        tasks("section", str(work["id"]), "group cost", "--remove")
 
 
 FIX = ("For each failure find out whether the code or the test is wrong and fix that cause (never loosen or skip a "
@@ -460,13 +465,12 @@ def run_tests(tid: int) -> None:
         budget, budget_pick = float(cfg.get("budget", BUDGET)), float(cfg.get("budget_pick", BUDGET_PICK))
         base = chain_base(cwd, work["fields"]["chain"])
         rc, out = suite(cwd, "--task", base=base, budget=budget, never=False)
-        if rc != OVER:
-            group_note(work, cwd, base)
-        if rc == OVER:
+        if rc == OVER:  # killed: no new numbers for the note
             red(task, work, "tests", f"The tests of your task took over {budget:g}s together and were killed. Make "
                 "them faster (each test also stays within the limit of its speed tag), commit, then move the task "
                 "to done again:\n" + out)
             return
+        group_note(work, cwd, base)
         if rc:
             red(task, work, "tests", "The tests of your task fail (they ran after you handed in). " + FIX + out)
             return

@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -185,29 +186,42 @@ class GroupTests(unittest.TestCase):
 
 
 class TestsBundleTests(unittest.TestCase):
+    """A project with the tests bundle and the fake adapter, prepared once for the class (the install, the commit with
+    its hooks and the push cost seconds) and copied for each test."""
+
+    @classmethod
+    def setUpClass(cls):
+        template = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(template.cleanup)
+        cls.template = Path(template.name)
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(cls.template / "origin.git")], check=True)
+        repo = cls.template / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        install(SOURCE, repo, ["tests"])
+        adapters = repo / "_echo/scripts/test-adapters"
+        adapters.mkdir()
+        (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
+        (repo / "base.fake").write_text("b1 fast\n", encoding="utf-8")
+        (cls.template / "fake_gh.py").write_text(FAKE_GH, encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "echo")
+        git(repo, "remote", "add", "origin", str(cls.template / "origin.git"))
+        git(repo, "push", "-q", "-u", "origin", "main")
+        git(repo, "remote", "set-head", "origin", "main")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
-        self.origin = self.tmp / "origin.git"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
-        self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q", "-b", "main")
-        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
-            git(self.repo, "config", k, v)
+        self.origin, self.repo = self.tmp / "origin.git", self.tmp / "repo"
+        shutil.copytree(self.template / "origin.git", self.origin)
+        shutil.copytree(self.template / "repo", self.repo)
+        shutil.copy(self.template / "fake_gh.py", self.tmp / "fake_gh.py")
+        git(self.repo, "remote", "set-url", "origin", str(self.origin))
         self.runs = self.tmp / "runs.log"
-        install(SOURCE, self.repo, ["tests"])
-        adapters = self.repo / "_echo/scripts/test-adapters"
-        adapters.mkdir()
-        (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
-        (self.tmp / "fake_gh.py").write_text(FAKE_GH, encoding="utf-8")
-        self.write("base.fake", "b1 fast\n")
-        git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-q", "-m", "echo")
-        git(self.repo, "remote", "add", "origin", str(self.origin))
-        git(self.repo, "push", "-q", "-u", "origin", "main")
-        git(self.repo, "remote", "set-head", "origin", "main")
 
     def echo(self, *args: str, **env) -> subprocess.CompletedProcess:
         # what a run of echo's own tests (matt-flow's) sets for its project must not steer this temporary project

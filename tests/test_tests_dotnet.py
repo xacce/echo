@@ -3,6 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.helpers import tags
+
 SOURCE = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location(
     "dotnet_adapter", SOURCE / "bundles/tests-dotnet/files/scripts/test-adapters/dotnet.py")
@@ -65,6 +67,7 @@ TRX = """<?xml version="1.0" encoding="utf-8"?>
 
 
 class DotnetAdapterTests(unittest.TestCase):
+    @tags("fast")
     def test_nunit_sources(self):
         self.assertEqual(dotnet.parse(NUNIT), [
             ("Calc.Tests.CalcTests.Adds", {"fast", "cpu-high"}),
@@ -72,12 +75,14 @@ class DotnetAdapterTests(unittest.TestCase):
             ("Calc.Tests.CalcTests+Inner.Nested", {"fast"}),
         ])
 
+    @tags("fast")
     def test_xunit_file_scoped_namespace(self):
         self.assertEqual(dotnet.parse(XUNIT), [
             ("Calc.More.XTests.A", {"fast"}),
             ("Calc.More.XTests.B", {"slow", "exclusive"}),
         ])
 
+    @tags("fast")
     def test_trx_results_merge_cases(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "r.trx"
@@ -90,6 +95,7 @@ class DotnetAdapterTests(unittest.TestCase):
             "N.C+Inner.Skipped": {"result": "skipped", "seconds": 0},
         })
 
+    @tags("fast")
     def test_filters_are_chunked(self):
         ids = [f"N.C.Test{i:04}" for i in range(600)]
         chunks = dotnet.filters(ids)

@@ -10,7 +10,7 @@ from catalog_lib.base import prompt
 from catalog_lib.stats import hit_lines, stats
 from echo_lib import history
 from echo_lib.project import Project, skill_lines
-from tests.helpers import git, make_git_dir
+from tests.helpers import git, make_git_dir, tags
 from tests.test_skills import make_skill
 
 
@@ -40,6 +40,7 @@ class BranchesMerge(unittest.TestCase):
         changes.set_text(self.proj, "server", None, "Server common.")
         commit(self.root, "main")
 
+    @tags("slow")
     def test_two_branches_change_knowledge_and_merge_without_conflicts(self):
         git(self.root, "checkout", "-q", "-b", "a")
         changes.area_add(self.proj, "client", "Client code")
@@ -90,6 +91,7 @@ class BranchesMerge(unittest.TestCase):
         self.assertTrue(stats(self.proj))
         self.assertEqual(layout.legacy_files(self.proj), [])
 
+    @tags("medium")
     def test_hits_of_a_branch_stay_in_its_own_file(self):
         git(self.root, "checkout", "-q", "-b", "slot/1")
         prompt(self.proj, ["server"], ["tests"])
@@ -151,6 +153,7 @@ class OldBranch(unittest.TestCase):
         changes.set_text(self.proj, "server", "docs", "Docs rule.")
         commit(self.root, "layout")
 
+    @tags("medium")
     def test_layout_moves_the_old_files(self):
         self.main_moves()
         self.assertEqual(self.proj.areas().active, ["server"])
@@ -162,12 +165,14 @@ class OldBranch(unittest.TestCase):
         self.assertFalse((self.proj.echo_dir / "index.md").exists())
         self.assertEqual(layout.run(self.proj), ([], []))  # twice: nothing left
 
+    @tags("medium")
     def test_events_of_one_second_keep_their_order(self):
         names = [f"e{i}" for i in range(8)]
         (self.proj.echo_dir / "history.jsonl").write_text("".join(event(1, n) for n in names), encoding="utf-8")
         layout.run(self.proj)
         self.assertEqual([e["event"] for e in history.events(self.proj)], names)
 
+    @tags("slow")
     def test_old_branch_merges_main_then_layout(self):
         self.old_branch(OLD_SERVER.replace("Base rule.", "Rule from old.") + "\n## docs\nOld docs.\n")
         self.main_moves()
@@ -203,6 +208,7 @@ class OldBranch(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(layout.legacy_files(self.proj), [])
 
+    @tags("slow")
     def test_old_branch_without_overlap_needs_no_hand_fix(self):
         self.old_branch(OLD_SERVER.replace("Base rule.", "Rule from old."))
         self.main_moves()
@@ -215,6 +221,7 @@ class OldBranch(unittest.TestCase):
         self.assertEqual(out, "# area: server\nServer common.\n\n## tag: tests\nRule from old.\n\n## tag: docs\n"
                               "Docs rule.\n")
 
+    @tags("medium")
     def test_problems_name_the_old_files(self):
         self.assertIn("run `python _echo/echo.py layout`", layout.problems(self.proj)[0])
 

@@ -11,7 +11,7 @@ from echo_lib import bundles, local, versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project, skill_lines
-from tests.helpers import git, make_git_dir
+from tests.helpers import git, make_git_dir, tags
 from tests.test_bundles import make_bundle, with_catalog
 
 SOURCE = Path(__file__).resolve().parent.parent
@@ -45,6 +45,7 @@ class AreaMappingTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
+    @tags("medium")
     def test_upgrade_moves_knowledge_from_a_tag_to_an_area(self):
         make_bundle(self.src, "board", version="1", includes=["catalog"], tags={"board": "Task uses the board."},
                     skills=[["s2", "*", "board"]],
@@ -60,6 +61,7 @@ class AreaMappingTests(unittest.TestCase):
         self.assertEqual(self.proj.areas().active, ["board"])
         self.assertIn("Use the board.", self.prompt("--area", "board"))
 
+    @tags("medium")
     def test_bundle_area_goes_where_the_consumer_says(self):
         out = bundles.install(self.proj, self.src, "kit", areas={"tests": "qa"})
         self.assertIn("installed kit 1", out)
@@ -81,11 +83,13 @@ class AreaMappingTests(unittest.TestCase):
         self.assertEqual(self.proj.areas().active, [])
         self.assertFalse((self.root / "_echo/knowledge/kit.md").exists())
 
+    @tags("medium")
     def test_no_mapping_keeps_the_bundle_name(self):
         bundles.install(self.proj, self.src, "kit")
         self.assertEqual(self.proj.areas().active, ["tests"])
         self.assertIn("Tests live in tests/.", self.prompt("--area", "tests", "--tag", "code"))
 
+    @tags("medium")
     def test_existing_project_area_keeps_its_description(self):
         echo(self.root, "bundle", "install", "catalog")
         self.assertEqual(echo(self.root, "area", "add", "qa", "Our QA.").returncode, 0)
@@ -103,6 +107,7 @@ class AreaMappingTests(unittest.TestCase):
         r = echo(self.root, "set", "qa", "--tag", "code", text)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    @tags("medium")
     def test_texts_in_the_same_area_sit_side_by_side(self):
         self.own_qa_text("Our rule.")
         bundles.install(self.proj, self.src, "kit", areas={"tests": "qa"})
@@ -110,6 +115,7 @@ class AreaMappingTests(unittest.TestCase):
         self.assertIn("Name tests after the behavior.", served)
         self.assertIn("Our rule.", served)
 
+    @tags("medium")
     def test_text_over_the_limit_is_refused_before_anything_changes(self):
         self.own_qa_text("\n".join(f"Rule {i}." for i in range(199)))
         areas, record = self.proj.areas().active, bundles.load_record(self.proj)
@@ -120,6 +126,7 @@ class AreaMappingTests(unittest.TestCase):
         self.assertEqual(self.proj.areas().active, areas)
         self.assertEqual(bundles.load_record(self.proj), record)
 
+    @tags("medium")
     def test_bad_mappings(self):
         with self.assertRaisesRegex(EchoError, "has no area 'nope'"):
             bundles.install(self.proj, self.src, "kit", areas={"nope": "qa"})
@@ -132,6 +139,7 @@ class AreaMappingTests(unittest.TestCase):
         self.assertNotIn("kit", bundles.load_record(self.proj))
         self.assertEqual(self.proj.areas().active, [])
 
+    @tags("medium")
     def test_cli_mapping(self):
         r = echo(self.root, "bundle", "install", "file-limits", "--area", "tests=qa")
         self.assertEqual(r.returncode, 1)
@@ -153,6 +161,7 @@ class NestedBundleTests(unittest.TestCase):
                     files={"knowledge/kit-unit.md": "tests.unit\n\n## code\nOne behavior per test.\n",
                            "skills/s1/SKILL.md": "---\nname: s1\ndescription: Does s1.\n---\n"})
 
+    @tags("slow")
     def test_mapping_takes_the_children_along(self):
         self.assertEqual(echo(self.root, "area", "add", "qa", "Our QA.").returncode, 0)
         bundles.install(self.proj, self.src, "kit", areas={"tests": "qa.tests"})
@@ -165,10 +174,12 @@ class NestedBundleTests(unittest.TestCase):
         bundles.remove(self.proj, "kit")
         self.assertEqual(self.proj.areas().active, ["qa"])
 
+    @tags("medium")
     def test_any_area_cannot_take_children(self):
         with self.assertRaisesRegex(EchoError, "children"):
             bundles.install(self.proj, self.src, "kit", areas={"tests": "*"})
 
+    @tags("medium")
     def test_remove_keeps_an_area_the_project_grew_under_it(self):
         bundles.install(self.proj, self.src, "kit")
         self.assertEqual(echo(self.root, "area", "add", "tests.mine", "Our own tests.").returncode, 0)
@@ -179,18 +190,21 @@ class NestedBundleTests(unittest.TestCase):
         bundles.remove(self.proj, "kit", mode="keep")
         self.assertEqual(self.proj.areas().active, ["tests", "tests.mine"])
 
+    @tags("medium")
     def test_remove_take_removes_the_subtree(self):
         bundles.install(self.proj, self.src, "kit")
         echo(self.root, "area", "add", "tests.mine", "Our own tests.")
         bundles.remove(self.proj, "kit", mode="take")
         self.assertEqual(self.proj.areas().active, [])
 
+    @tags("slow")
     def test_keep_on_a_child_keeps_its_parent(self):
         bundles.install(self.proj, self.src, "kit")
         self.assertEqual(echo(self.root, "area", "describe", "tests.unit", "Our unit tests.").returncode, 0)
         bundles.remove(self.proj, "kit", mode="keep")
         self.assertEqual(self.proj.areas().active, ["tests", "tests.unit"])
 
+    @tags("medium")
     def test_missing_parent_stops_the_install_before_its_includes(self):
         make_bundle(self.src, "suite", includes=["kit"], areas={"own": "Own."})
         with self.assertRaisesRegex(EchoError, "'qa' is not an area"):
@@ -198,6 +212,7 @@ class NestedBundleTests(unittest.TestCase):
         self.assertNotIn("kit", bundles.load_record(self.proj))
         self.assertEqual(self.proj.areas().active, [])
 
+    @tags("slow")
     def test_validate_wants_the_parent_declared(self):
         make_bundle(self.src, "orphan", includes=["catalog"], areas={"a.b": "Child."})
         self.assertTrue(any("'a.b'" in e and "parent" in e for e in bundles.validate(self.src)))
@@ -209,6 +224,7 @@ class CatalogBundleTests(unittest.TestCase):
         (self.root / "CLAUDE.md").write_text("team rules\n", encoding="utf-8")
         self.proj = Project(self.root)
 
+    @tags("medium")
     def test_without_catalog_echo_stays_out_of_agent_files(self):
         install(SOURCE, self.root, ["core", "file-limits"])
         self.assertEqual((self.root / "CLAUDE.md").read_text(encoding="utf-8"), "team rules\n")
@@ -220,6 +236,7 @@ class CatalogBundleTests(unittest.TestCase):
         self.assertIn("bundle install catalog", r.stderr)
         self.assertEqual(echo(self.root, "trigger", "run", "git:pre-commit").returncode, 0)
 
+    @tags("medium")
     def test_remove_takes_everything_it_placed(self):
         install(SOURCE, self.root, ["catalog"])
         echo(self.root, "area", "add", "server", "Server code.")
@@ -235,6 +252,7 @@ class CatalogBundleTests(unittest.TestCase):
         self.assertTrue((self.root / "_echo/knowledge/server/_common.md").exists())  # the project's knowledge stays
         self.assertEqual(self.proj.areas().active, ["server"])
 
+    @tags("medium")
     def test_pr_needs_the_catalog(self):
         install(SOURCE, self.root, ["pr"])
         with self.assertRaisesRegex(EchoError, "included by pr"):
@@ -330,11 +348,13 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         self.assertEqual((root / "CLAUDE.md").read_text(encoding="utf-8").splitlines()[0], "team rules")
         return root
 
+    @tags("very-slow")
     def test_shared(self):
         root = self.check_update(private=False)
         self.assertTrue((root / ".claude/skills/echo/SKILL.md").exists())
         self.assertIn("Before any task", (root / "AGENTS.md").read_text(encoding="utf-8"))
 
+    @tags("very-slow")
     def test_private(self):
         root = self.check_update(private=True)
         self.assertEqual((root / "CLAUDE.md").read_text(encoding="utf-8"), "team rules\n")

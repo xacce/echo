@@ -7,7 +7,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from tests.helpers import git, make_git_dir
+from tests.helpers import git, make_git_dir, tags
 
 BUNDLES = Path(__file__).resolve().parents[1] / "bundles"
 SCRIPTS = BUNDLES / "agentic-code-analysis" / "files" / "scripts"
@@ -90,11 +90,13 @@ class MergeTest(unittest.TestCase):
         inp.write_text(jsonl(*recs, SUMMARY), encoding="utf-8")
         return analysis.merge(self.root, SCHEMA, [inp])
 
+    @tags("fast")
     def test_valid_problem_is_kept(self):
         m = self.merge(problem())
         self.assertEqual(([], []), (m["rejected"], m["errors"]))
         self.assertEqual(1, len(m["problems"]))
 
+    @tags("fast")
     def test_invalid_records_are_rejected(self):
         cases = {"recommendation": problem(why="you should throw here"),
                  "check text not found": problem(check="if (x) throw;"),
@@ -109,6 +111,7 @@ class MergeTest(unittest.TestCase):
                 self.assertEqual([], m["problems"])
                 self.assertIn(err, m["rejected"][0][2])
 
+    @tags("fast")
     def test_not_json_and_missing_summary(self):
         inp = self.root / "u@m.jsonl"
         inp.write_text("garbage\n", encoding="utf-8")
@@ -116,10 +119,12 @@ class MergeTest(unittest.TestCase):
         self.assertEqual("not JSON", m["rejected"][0][2])
         self.assertEqual(["u@m: no summary record", "none: no output file"], m["errors"])
 
+    @tags("fast")
     def test_ambiguous_failure_with_returns(self):
         m = self.merge(problem(kind="AMBIGUOUS-FAILURE", line=1, check="int Parse(string s)", returns=[3, 4]))
         self.assertEqual(1, len(m["problems"]), m["rejected"])
 
+    @tags("fast")
     def test_models_unite_and_higher_grade_wins(self):
         a, b = self.root / "u@a.jsonl", self.root / "u@b.jsonl"
         a.write_text(jsonl(problem(grade="C", kind="DEFAULT-VALUE"), SUMMARY), encoding="utf-8")
@@ -127,6 +132,7 @@ class MergeTest(unittest.TestCase):
         m = analysis.merge(self.root, SCHEMA, [a, b])
         self.assertEqual([("A", 3), ("A", 4)], [(p["grade"], p["line"]) for p in m["problems"]])
 
+    @tags("fast")
     def test_path_outside_own_is_rejected(self):
         inp = self.root / "u@m.jsonl"
         inp.write_text(jsonl(problem(), SUMMARY), encoding="utf-8")
@@ -135,11 +141,13 @@ class MergeTest(unittest.TestCase):
 
 
 class ProfileTest(unittest.TestCase):
+    @tags("fast")
     def test_every_kind_has_guidance(self):
         self.assertEqual(set(SCHEMA["guidance"]), set(SCHEMA["kinds"]) | {"_"})
 
 
 class SplitTest(unittest.TestCase):
+    @tags("fast")
     def test_module_chunk_and_pack(self):
         root = make_git_dir(self, commit=False)
         for d in ("big", "small1", "small2"):
@@ -158,6 +166,7 @@ class SplitTest(unittest.TestCase):
 
 
 class AgentsTest(unittest.TestCase):
+    @tags("fast")
     def test_commands(self):
         p = make_git_dir(self, commit=False) / "p.md"
         p.write_text("PROMPT", encoding="utf-8")
@@ -185,6 +194,7 @@ class AgentsTest(unittest.TestCase):
         self.assertIn("read-only", argv)
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
 
+    @tags("fast")
     def test_sessions_of_codex_and_opencode(self):
         d = make_git_dir(self, commit=False)
         p = d / "p.md"
@@ -223,6 +233,7 @@ class AgentsTest(unittest.TestCase):
             f.write(json.dumps(done) + "\n")
         self.assertIsNone(agents.running_command(rollout, "codex", uid))
 
+    @tags("fast")
     def test_missing_cli(self):
         d = make_git_dir(self, commit=False)
         (d / "p.md").write_text("P", encoding="utf-8")
@@ -236,11 +247,13 @@ class AgentsTest(unittest.TestCase):
 
 
 class TimeoutTest(unittest.TestCase):
+    @tags("fast")
     def test_no_timeout_by_default(self):
         self.assertIsNone(agents.timeout_of({}))
         self.assertIsNone(agents.timeout_of({"timeout": None}))
         self.assertEqual(7200, agents.timeout_of({"timeout": 7200}))
 
+    @tags("fast")
     def test_config_takes_any_timeout(self):
         root = make_git_dir(self, commit=False)
         (root / "_echo").mkdir()
@@ -250,6 +263,7 @@ class TimeoutTest(unittest.TestCase):
 
 
 class NetworkErrorTest(unittest.TestCase):
+    @tags("fast")
     def test_network_errors(self):
         for text in ("Error: read ECONNRESET\n", "API Error: 503 Service Unavailable", "socket hang up",
                      "Request timed out.", "overloaded_error"):
@@ -264,9 +278,11 @@ class UsageLimitTest(unittest.TestCase):
     def limit(self, text):
         return agents.usage_limit(text, 15, self.NOW)
 
+    @tags("fast")
     def test_no_limit(self):
         self.assertIsNone(self.limit("Error: something broke\n"))
 
+    @tags("fast")
     def test_claude_reset_time(self):
         # Without a tz database (Windows, no tzdata) the zone in brackets falls back to the machine's own.
         at = self.limit("You've hit your session limit · resets 2:40pm (Europe/Moscow)\n")
@@ -276,19 +292,23 @@ class UsageLimitTest(unittest.TestCase):
         self.assertEqual(0, at.minute)
         self.assertTrue(datetime(2026, 12, 11, 12, tzinfo=timezone.utc) < at < datetime(2026, 12, 13, tzinfo=timezone.utc))
 
+    @tags("fast")
     def test_reset_already_passed_today_is_tomorrow(self):
         at = self.limit("usage limit reached, resets 1:05am")
         self.assertEqual(5, at.minute)
         self.assertTrue(self.NOW < at < self.NOW + timedelta(days=1))
 
+    @tags("fast")
     def test_epoch(self):
         self.assertEqual(datetime.fromtimestamp(1765280000, timezone.utc),
                          self.limit("Claude AI usage limit reached|1765280000"))
 
+    @tags("fast")
     def test_codex_try_again_in(self):
         self.assertEqual(self.NOW + timedelta(hours=1, minutes=5),
                          self.limit("You've hit your usage limit. Upgrade or try again in 1 hour 5 minutes."))
 
+    @tags("fast")
     def test_unknown_reset_pauses(self):
         self.assertEqual(self.NOW + timedelta(minutes=15), self.limit("429 Too Many Requests: rate limit exceeded"))
 
@@ -321,6 +341,7 @@ class GateTest(unittest.TestCase):
         (self.root / "src" / "a.cs").write_text(text, encoding="utf-8")
         git(self.root, "commit", "-q", "-am", "change")
 
+    @tags("medium")
     def test_blocks_problem_on_changed_line_only(self):
         self.commit(CODE.replace("return 1;", "if (s == \"x\") return -1;\n    return 1;"))
         r = self.gate()
@@ -332,11 +353,13 @@ class GateTest(unittest.TestCase):
         self.assertEqual(r.stdout.count("SILENT-RETURN: The caller cannot tell"), 1)
         self.assertNotIn("DUPLICATE:", r.stdout)  # guidance only for the kinds found
 
+    @tags("medium")
     def test_passes_when_changed_lines_are_clean(self):
         self.commit(CODE.replace("return 1;", "return 2;"))
         r = self.gate()
         self.assertEqual(0, r.returncode, r.stdout + r.stderr)
 
+    @tags("medium")
     def test_broken_output_runs_again(self):
         self.commit(CODE.replace("return 1;", "if (s == \"x\") return -1;\n    return 1;"))
         flag = self.root.parent / (self.root.name + ".flaky")
@@ -348,6 +371,7 @@ class GateTest(unittest.TestCase):
         self.assertIn("src/a.cs:5: A SILENT-RETURN:", r.stdout)
         self.assertNotIn("not trusted", r.stdout)
 
+    @tags("slow")
     def test_timeout_blocks_and_is_not_run_again(self):
         self.commit(CODE.replace("return 1;", "return 2;"))
         cfg = self.root / "_echo" / "analysis.json"
@@ -361,6 +385,7 @@ class GateTest(unittest.TestCase):
         self.assertIn("timed out", r.stdout)
         self.assertEqual("x", starts.read_text())
 
+    @tags("medium")
     def test_no_config_fails_loud(self):
         (self.root / "_echo" / "analysis.json").unlink()
         r = self.gate()

@@ -191,6 +191,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `rust-limits` | (+file-limits) check: a touched crate has at most 10000 lines in `src/` |
 | `tests` | (+pr) tag `tests`; tests carry speed/load tags, passed runs are not repeated, a PR needs its task's tests passed |
 | `tests-dotnet` | (+tests) .NET tests (NUnit, xUnit, MSTest) from C# sources, run with `dotnet test` |
+| `tests-python` | (+tests) Python unittest tests from the sources, tags by `@tags(...)`, a class per process |
 | `agents` | `run agents call|batch`: claude, codex, opencode (or a project script) agents by model and effort, alone or in parallel; session ids and resume for every backend; codex and opencode found outside PATH on Windows |
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
@@ -273,7 +274,9 @@ clone, shared by its worktrees and slots.
 Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file and tags,
 `run IDS REPORT` runs them; contract in `run tests --help`). A project can write its own. `tests-dotnet` reads
 the C# sources and runs `dotnet build` + `dotnet test`; the target `.sln`/`.csproj` goes in
-`_echo/tests-dotnet.txt` (default: the one in the repo root).
+`_echo/tests-dotnet.txt` (default: the one in the repo root). `tests-python` reads the Python sources (tags: a
+decorator named `tags`, `@tags("fast")`) and runs each test class in its own process, several at once; where to
+look and how goes in `_echo/tests-python.json` (`dirs`, `jobs`, `isolate`: `test` for a process per test).
 
 ### Tasks
 
@@ -364,7 +367,7 @@ that writes the text's search keys. Model: `compress` in `_echo/config.json`: `a
 | `checks/`, `scripts/` | check scripts and tools (`run NAME` runs `scripts/NAME.py`) |
 | `bundles/`, `bundles.json` | bundle sources; what installed bundles delivered, area mappings |
 | `migrate-ignore.txt` | globs `migrate` skips |
-| `tests-ignore.txt`, `tests-dotnet.txt` | `tests` bundle: changes that do not need a rerun; the .NET test target |
+| `tests-ignore.txt`, `tests-dotnet.txt`, `tests-python.json` | `tests` bundle: changes that do not need a rerun; the .NET test target; the Python settings |
 | `analysis.json`, `analysis/profiles/` | `agentic-code-analysis`: what to analyse, with which models; project profiles |
 | `VERSION`, `migrations/`, `migrated` | installed echo version, its migrations, the version the project migrated to |
 

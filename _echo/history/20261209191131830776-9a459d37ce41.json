@@ -1,0 +1,8 @@
+{
+ "time": "2026-12-09T19:11:31.830776+00:00",
+ "event": "area_added",
+ "sha": "72de3136e4ab799b3cdee8b61d62148ebb64428a",
+ "name": "tasks.plan",
+ "description": "Planning a feature into a chain of tasks.",
+ "ref": "bundle:matt-flow"
+}

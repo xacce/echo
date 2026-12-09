@@ -443,8 +443,7 @@ def group_note(work: dict, cwd: Path, base: str) -> None:
               "A note, not a failure. Each group of your tests (tests that share their preparation) with its wall "
               "time against the sum of its tests' times; the difference is what the group's preparation costs. "
               "Keep a new test in an existing group with the same preparation, and let tests clean up after "
-              "themselves:
-" + text)
+              "themselves:\n" + text)
 
 
 FIX = ("For each failure find out whether the code or the test is wrong and fix that cause (never loosen or skip a "

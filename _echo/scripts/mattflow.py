@@ -25,7 +25,9 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   runs again when the work is done; 99 rounds: blocked. The work's own tests over the budget: red (make them
   faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
   (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
-  back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR.
+  back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR. After the work's own tests
+  ran (green or red) the work gets the section `group cost`: the numbers of its tests' groups (wall time against
+  the sum of its tests' times); a note, never red.
 - human-check: an agent reads the work and writes its opinion (OK or CHANGES and the notes). CHANGES: the notes
   go into the work task as `human check` in a person's words, the work task repeats, the tests and the check
   reopen; at most 3 rounds. Then the work task's PR is merged into the chain's branch and its slot freed. Cache
@@ -431,6 +433,20 @@ def red(task: dict, work: dict, name: str, text: str) -> None:
     tasks("move", str(task["id"]), "open")
 
 
+def group_note(work: dict, cwd: Path, base: str) -> None:
+    """The cost of the groups of the work's tests goes into the work as a note (never red): wall time against the
+    sum of its tests' times, as the last run measured. The agent reads it when the work comes back."""
+    r = echo("tests", "groups", "--task", cwd=cwd, env={"ECHO_PR_BASE": base}, check=False)
+    text = r.stdout.strip() if r.returncode == 0 else ""
+    if text:
+        tasks("section", str(work["id"]), "group cost",
+              "A note, not a failure. Each group of your tests (tests that share their preparation) with its wall "
+              "time against the sum of its tests' times; the difference is what the group's preparation costs. "
+              "Keep a new test in an existing group with the same preparation, and let tests clean up after "
+              "themselves:
+" + text)
+
+
 FIX = ("For each failure find out whether the code or the test is wrong and fix that cause (never loosen or skip a "
        "test); too-slow: the test is over the time limit of its speed tag, make it faster. Commit, then move the "
        "task to done again; the tests run again then:\n")
@@ -443,7 +459,10 @@ def run_tests(tid: int) -> None:
     if has_tests():
         cfg = config()
         budget, budget_pick = float(cfg.get("budget", BUDGET)), float(cfg.get("budget_pick", BUDGET_PICK))
-        rc, out = suite(cwd, "--task", base=chain_base(cwd, work["fields"]["chain"]), budget=budget, never=False)
+        base = chain_base(cwd, work["fields"]["chain"])
+        rc, out = suite(cwd, "--task", base=base, budget=budget, never=False)
+        if rc != OVER:
+            group_note(work, cwd, base)
         if rc == OVER:
             red(task, work, "tests", f"The tests of your task took over {budget:g}s together and were killed. Make "
                 "them faster (each test also stays within the limit of its speed tag), commit, then move the task "

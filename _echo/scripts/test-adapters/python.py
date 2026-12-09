@@ -7,7 +7,8 @@ arguments of a decorator named `tags` (`@tags("fast")`, `@helpers.tags("fast", "
 on its class. Id: the unittest name, module.Class.method; the group (tests sharing setUpClass): module.Class.
 
 run: each group in its own `python` process (several at once: "jobs", default the CPU count up to 16), or each
-test ("isolate": "test"). Seconds per test: from setUp to tearDown; setUpClass is the group's. The output of a
+test ("isolate": "test"). Seconds per test: from setUp to tearDown; setUpClass is the group's. The report also has
+each test's group_seconds: the wall time of its group's process (not with "isolate": "test"). The output of a
 group with failures is printed.
 """
 import ast
@@ -165,15 +166,19 @@ def cmd_child(report: str, ids: list[str]) -> int:
     return 0
 
 
-def run_part(ids: list[str]) -> tuple[dict, str]:
+def run_part(ids: list[str], whole_group: bool = True) -> tuple[dict, str]:
     with tempfile.TemporaryDirectory() as d:
         report = Path(d) / "part.json"
+        began = time.perf_counter()
         r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "child", str(report), *ids], cwd=ROOT,
                            capture_output=True, text=True, encoding="utf-8", errors="replace")
         try:
             got = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
         except ValueError:
             got = {}
+    if whole_group:
+        wall = round(time.perf_counter() - began, 3)
+        got = {i: {**v, "group_seconds": wall} for i, v in got.items()}
     bad = r.returncode != 0 or any(v.get("result") == "failed" for v in got.values()) or len(got) < len(ids)
     return got, (r.stdout + r.stderr) if bad else ""
 
@@ -187,7 +192,7 @@ def cmd_run(ids_file: str, report: str) -> int:
     jobs = int(cfg.get("jobs") or min(os.cpu_count() or 4, 16))
     results = {}
     with ThreadPoolExecutor(max(1, jobs)) as pool:
-        for got, out in pool.map(run_part, parts.values()):
+        for got, out in pool.map(lambda p: run_part(p, cfg.get("isolate") != "test"), parts.values()):
             results.update(got)
             if out:
                 print(out, flush=True)

@@ -3,7 +3,8 @@
 list: reads the C# sources (tracked and untracked, not ignored; bin/ obj/ skipped), no build. A test is a method
 with [Test], [TestCase], [TestCaseSource], [UnityTest], [Fact], [Theory] or [TestMethod]. Its tags: [Category("x")]
 (NUnit), [Trait("Category", "x")] (xUnit), [TestCategory("x")] (MSTest), on the method and on its class.
-Id: Namespace.Class.Method, nested classes as Outer+Inner.
+Id: Namespace.Class.Method, nested classes as Outer+Inner. Group (tests sharing a fixture's preparation): the
+class, Namespace.Class.
 
 run: `dotnet build TARGET`, then `dotnet test TARGET --no-build` filtered to the ids, results read from TRX.
 TARGET: the first line of `_echo/tests-dotnet.txt` (a .sln or .csproj path); without it dotnet picks the one in
@@ -141,7 +142,8 @@ def cmd_list() -> int:
         text = (ROOT / f).read_text(encoding="utf-8-sig", errors="replace")
         if "[" not in text:
             continue
-        out += [{"id": tid, "file": f, "tags": sorted(tags)} for tid, tags in parse(text)]
+        out += [{"id": tid, "file": f, "group": tid.rsplit(".", 1)[0], "tags": sorted(tags)}
+                for tid, tags in parse(text)]
     print(json.dumps(out))
     return 0
 

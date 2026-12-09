@@ -82,6 +82,8 @@ if t["type"] == "work":
     elif "uncommitted changes" in prompt:
         subprocess.run(["git", "add", "left.txt"], check=True)
         subprocess.run(["git", "commit", "-q", "-m", "left.txt"], check=True)
+    elif "run mattflow pick" in prompt:
+        subprocess.run([sys.executable, "_echo/echo.py", "run", "mattflow", "pick", tid, "fake:b1"], check=True)
     elif "test wishes" in prompt:
         commit("test_task" + tid + ".txt", "test")
     else:
@@ -198,8 +200,9 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual(self.task(1)["fields"]["merged"], True)
 
 
-# Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once.
-FAKE_ADAPTER = """import json, os, subprocess, sys
+# Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
+# FAKE_SLEEP=id=N,... sleeps that long on them.
+FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
                        capture_output=True, text=True).stdout.split()
@@ -215,6 +218,9 @@ else:
     ids = Path(sys.argv[2]).read_text().split()
     with open(os.environ["FAKE_RUN_LOG"], "a") as f:
         f.write(" ".join(ids) + "\\n")
+    for x in os.environ.get("FAKE_SLEEP", "").split(","):
+        if x and x.split("=")[0] in ids:
+            time.sleep(float(x.split("=")[1]))
     fail = os.environ.get("FAKE_FAIL", "").split(",")
     once = Path(os.environ["FAKE_FAIL_ONCE"])
     if once.exists() and once.read_text().strip() in ids:
@@ -234,6 +240,10 @@ class MattFlowTestsTests(MattFlowTests):
         adapters.mkdir(exist_ok=True)
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
         (self.repo / "base.fake").write_text("b1 fast\ns1 slow\n", encoding="utf-8")
+        config = self.repo / "_echo/config.json"
+        cfg = json.loads(config.read_text(encoding="utf-8"))
+        cfg["tests"] = {"parallel": 0}  # one folder: the run log in a fixed order
+        config.write_text(json.dumps(cfg), encoding="utf-8")
         git(self.repo, "add", "-A")
         r = subprocess.run(["git", "commit", "-q", "-m", "tests"], cwd=self.repo, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -243,7 +253,7 @@ class MattFlowTestsTests(MattFlowTests):
 
     def env(self) -> dict:
         return {**super().env(), "FAKE_RUN_LOG": str(self.run_log), "FAKE_FAIL": "s1",
-                "FAKE_FAIL_ONCE": str(self.tmp / "once")}
+                "FAKE_FAIL_ONCE": str(self.tmp / "once"), **getattr(self, "extra_env", {})}
 
     test_chain_from_plan_to_main = None  # covered without the tests bundle
 
@@ -263,14 +273,41 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertIn("t1", calls[1]["prompt"])
         self.assertIn("slow tests", calls[3]["prompt"])  # the slow failure went to the chain's last agent
         self.assertIn("s1", calls[3]["prompt"])
-        # the task's tests twice (red, green), the other fast ones once, the chain's slow ones; very-slow never
-        self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1", "t1", "b1", "s1"])
+        # the task's tests twice (red, green; its very-slow one too), the project's but slow once, the chain's slow
+        self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "t1 v1", "b1", "s1"])
         self.assertEqual(self.task(2)["fields"]["rounds"], 1)
         self.assertNotIn("tests", [s["name"] for s in self.task(1)["sections"]])
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
         self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])
         self.assertEqual(json.loads(self.run_echo("problems", "list", "--json")), [])
+
+    def test_project_tests_over_the_budget_the_agent_picks(self):
+        (self.tmp / "once").unlink()
+        (self.repo / "base.fake").write_text("b1 fast\nz1 medium\ns1 slow\n", encoding="utf-8")
+        config = self.repo / "_echo/config.json"
+        cfg = json.loads(config.read_text(encoding="utf-8"))
+        cfg["mattflow"].update(budget=4, budget_pick=60)
+        config.write_text(json.dumps(cfg), encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "budget")
+        git(self.repo, "push", "-q", "origin", "main")
+        self.extra_env = {"FAKE_SLEEP": "z1=30", "FAKE_FAIL": ""}
+        plan = self.tmp / "plan.json"
+        plan.write_text(json.dumps({"name": "t", "tasks": [{"key": "a", "title": "Tested", "body": "x"}]}),
+                        encoding="utf-8")
+        self.run_echo("mattflow", "plan", str(plan))
+        self.run_echo("tasks", "release", "5")
+        log = self.run_echo("runner", "start", "--once")
+
+        self.assertEqual({t: self.task(t)["status"] for t in range(1, 6)}, dict.fromkeys(range(1, 6), "done"), log)
+        calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(c["task"], c["resume"]) for c in calls], [(1, False), (1, True), (3, False), (5, False)])
+        self.assertIn("took over 4s and were killed; that is not your fault", calls[1]["prompt"])
+        self.assertEqual(self.task(1)["fields"]["tests_pick"], ["fake:b1"])
+        self.assertNotIn("pick tests", [s["name"] for s in self.task(1)["sections"]])
+        # the task's tests; the project's (killed in z1); the picked one; the chain's slow ones
+        self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "b1 z1", "b1", "s1"])
 
 
 if __name__ == "__main__":

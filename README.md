@@ -233,6 +233,7 @@ slot frees it (`echo:post-pr`). Through `python _echo/echo.py run slots`:
 |---|---|
 | `init` | create the missing slots |
 | `status` | slots and who holds them |
+| `reserve TASK --detach COMMIT` | borrow a free prepared slot at COMMIT without a branch (the tests' parallel runs) |
 | `reserve TASK [--branch B] [--base BASE]` | take a free slot, start `task/TASK` from the current main or BASE (a branch on origin is continued); fails when all are taken; `pr open` with ECHO_PR_KEEP_SLOT=1 keeps the slot |
 | `release [--slot N] [--force]` | free a slot without a PR; the branch stays |
 | `count [N]` | print the slot count, or set it in `_echo/config.json` |
@@ -243,7 +244,8 @@ Knowledge: tag `code` says to work only in the slot's folder.
 ### Tests
 
 Every test is classified by tags, which are the test framework's own categories (C#: `[Category("fast")]`).
-Speed, exactly one: `fast`, `slow`, `very-slow`. Load, at most one level per resource: `cpu-`, `gpu-`, `disk-`
+Speed, exactly one: `fast`, `medium`, `slow`, `very-slow`; each is a limit on one test's time (1.5s, 5s, 15s,
+150s; `tests.limits` in `_echo/config.json`), and a test over its limit fails as `too-slow`. Load, at most one level per resource: `cpu-`, `gpu-`, `disk-`
 `low|mid|high`; none means low. `perf`: the test proves performance. `exclusive`: the test runs alone.
 A commit with an unclassified test fails (pre-commit).
 
@@ -252,11 +254,14 @@ Through `python _echo/echo.py run tests`:
 | Command | What |
 |---|---|
 | `list [SELECT]` | tests, tags, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs |
-| `run [SELECT] [--force]` | run the selected tests not yet passed on this code; exclusive ones alone, one by one, last |
+| `run [SELECT] [--force] [--budget S]` | run the selected tests not yet passed on this code; exclusive ones alone, one by one, last; over the budget (seconds) the run is killed, exit code 3 |
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
 | `lint [--staged]` | every test is classified |
 
-SELECT: `--tag T` (has all), `--not T` (has none), `--task` (tests in files the branch changed since main).
+SELECT: `--tag T` (has all), `--not T` (has none), `--task` (tests in files the branch changed since main),
+`--id ID` (only these). A run that would take over 30s on a clean tree borrows free prepared slots at the same
+commit (`slots reserve --detach`), splits the tests between them by their last times and gives them back after
+(`tests.parallel`, default 4, 0: off).
 `echo:pre-pr` runs `check --task`: `pr open` refuses while the task's tests have not passed. A project adds its
 own rules the same way, e.g. `trigger add echo:pre-pr scripts/tests.py check --tag fast`.
 
@@ -299,8 +304,9 @@ dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding
 then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). Released and run by the
 runner: each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then
 uncommitted changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each
-work task runs the work's tests, then every fast test (very-slow never); red goes back to the same agent session
-and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch (5 refused PRs: blocked); a
+work task runs the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow
+(5 minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
+then on; `mattflow.budget`, `budget_pick`); red goes back to the same agent session and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch (5 refused PRs: blocked); a
 `human-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3 rounds (the tests run
 again), then merges the PR; a `tests-slow` task runs the chain's tests and every slow test, its failures go to the
 last task, which brings `chain/<name>` to main with a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in `_echo/config.json`:

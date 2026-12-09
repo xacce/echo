@@ -4,6 +4,8 @@ task brings the branch to main. Agents never run tests: they build and lint; the
 back to the agent's session.
 
     python _echo/echo.py run mattflow plan FILE.json      make the chain's draft tasks; prints their ids as JSON
+    python _echo/echo.py run mattflow pick TASK ID ...    the tests a work task's agent chose to run instead of the
+                                                          project's (when those did not fit the budget)
 
 Plan file: {"name": "login", "title": "Login", "tasks": [{"key": "api", "title": "...", "body": "what to build,
 how we know it is done", "test_wishes": "...", "after": ["other key"], "agent": "...", "model": "..."}]}.
@@ -17,9 +19,12 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   the task is done: first the test wishes (a section opening at `done`) go back to the same session; then
   uncommitted changes go back to it.
 - tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the tests of the
-  work's files (`run tests run --task`, every speed but very-slow), then every fast test. Red: the failures go into
-  the work task (`tests` / `other tests`), the work repeats in its session, this task reopens and runs again when
-  the work is done; 99 rounds: blocked. Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
+  work's files (`run tests run --task`, every speed), within the budget (5 min); then the project's tests but slow
+  and very-slow, within the budget too. Every test also has the time limit of its speed tag (bundle tests). Red: the
+  failures go into the work task (`tests` / `other tests`), the work repeats in its session, this task reopens and
+  runs again when the work is done; 99 rounds: blocked. The work's own tests over the budget: red (make them
+  faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
+  (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
   back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR.
 - human-check: an agent reads the work and writes its opinion (OK or CHANGES and the notes). CHANGES: the notes
   go into the work task as `human check` in a person's words, the work task repeats, the tests and the check
@@ -30,7 +35,8 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
 - chain-end: in the same slot the agent makes sure everything works together and fixes what `slow tests` says;
   then the chain's tests run again if it changed anything (red: back to it) and the PR of the chain's branch into
   main. very-slow tests never run here.
-Settings: "mattflow" in _echo/config.json: findings_agent (claude), findings_model (haiku).
+Settings: "mattflow" in _echo/config.json: findings_agent (claude), findings_model (haiku), budget (300 seconds),
+budget_pick (180 seconds).
 """
 import json
 import os
@@ -51,8 +57,10 @@ ECHO =HERE.parent / "echo.py"
 MAX_ROUNDS = 3
 MAX_PR = 5
 MAX_TEST_ROUNDS = 99
-NEVER = "very-slow"  # tests of this speed never run in this pipeline
+NEVER = "very-slow"  # tests of this speed run here only as a work task's own tests
 TESTS_AGENT = HERE / "mattflow_tests.py"
+BUDGET, BUDGET_PICK = 300, 180  # seconds: a tests run over it is killed
+OVER = 3  # `tests run` exit code: over the budget
 SHORT_TTL = "5m"  # one-prompt tasks: the cache is not read again an hour later
 IGNORED = ("_echo/hits.jsonl",)
 KEEP = {"ECHO_PR_KEEP_SLOT": "1"}  # the work's slot stays until its human check accepts it
@@ -269,7 +277,8 @@ def work_input(task: dict, cwd: Path, branch: str, base: str, notes: str) -> str
             "Do not run the tests: they run for you after you hand in (slow suites take long and stall your "
             "session); what fails comes back to you here. Write and change tests as the task needs; before you hand "
             "in, build the project" + (" and run `python _echo/echo.py run tests lint` (every test needs its speed "
-                                       "tag)" if has_tests() else "") + ".\n"
+                                       "tag: fast, medium, slow or very-slow, a time limit of 1.5s, 5s, 15s, 150s; "
+                                       "your task's tests together get 5 minutes)" if has_tests() else "") + ".\n"
             f"When the work is done and committed: write what was done into the task, "
             f"`{run} section {tid} result \"...\"`, then `{run} move {tid} done`. When you cannot go on: "
             f"`{run} move {tid} blocked --reason \"...\"`. Found something outside the task: "
@@ -326,14 +335,16 @@ def has_tests() -> bool:
     return (root() / "_echo" / "scripts" / "tests.py").exists()
 
 
-def suite(cwd: Path, *select: str, base: str | None = None) -> tuple[bool, str]:
-    """`run tests run SELECT` (never very-slow) in the folder: (passed, the output's tail). base: what --task
-    compares with (default: main)."""
+def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None = None,
+          never: bool = True) -> tuple[int, str]:
+    """`run tests run SELECT` in the folder (never very-slow unless never=False): (its exit code: 0 passed, OVER over
+    the budget; the output's tail). base: what --task compares with (default: main)."""
     if not has_tests():
-        return True, ""
-    env = {"ECHO_TESTS_NOT": NEVER, **({"ECHO_PR_BASE": base} if base else {})}
-    r = echo("tests", "run", *select, cwd=cwd, env=env, check=False)
-    return r.returncode == 0, (r.stdout + r.stderr).strip()[-3000:]
+        return 0, ""
+    env = {**({"ECHO_TESTS_NOT": NEVER} if never else {}), **({"ECHO_PR_BASE": base} if base else {})}
+    args = (*select, *(("--budget", f"{budget:g}") if budget else ()))
+    r = echo("tests", "run", *args, cwd=cwd, env=env, check=False)
+    return r.returncode, (r.stdout + r.stderr).strip()[-3000:]
 
 
 def open_pr(task: dict, cwd: Path, keep_slot: bool) -> str | None:
@@ -375,8 +386,8 @@ def finish_work(data: dict) -> None:
     if not uncommitted(task, cwd) or task["fields"].get("tests"):
         return  # its tests task runs the tests and opens the PR
     # a chain planned before the tests tasks: the tests and the PR here
-    ok, out = suite(cwd, "--task", base=chain_base(cwd, task["fields"]["chain"]))
-    if not ok:
+    rc, out = suite(cwd, "--task", base=chain_base(cwd, task["fields"]["chain"]))
+    if rc:
         send_back(task["id"], "tests", "The tests fail; fix them, then move the task to done again:\n" + out)
         return
     settled(task, "tests")
@@ -420,25 +431,48 @@ def red(task: dict, work: dict, name: str, text: str) -> None:
     tasks("move", str(task["id"]), "open")
 
 
+FIX = ("For each failure find out whether the code or the test is wrong and fix that cause (never loosen or skip a "
+       "test); too-slow: the test is over the time limit of its speed tag, make it faster. Commit, then move the "
+       "task to done again; the tests run again then:\n")
+
+
 def run_tests(tid: int) -> None:
     task = tasks("show", str(tid))
     work = work_of(task)
     cwd = Path(work["fields"]["slot"])
     if has_tests():
-        ok, out = suite(cwd, "--task", base=chain_base(cwd, work["fields"]["chain"]))
-        if not ok:
-            red(task, work, "tests", "The tests of your task fail (they ran after you handed in). For each failure "
-                "find out whether the code or the test is wrong and fix that cause (never loosen or skip a test), "
-                "commit, then move the task to done again; the tests run again then:\n" + out)
+        cfg = config()
+        budget, budget_pick = float(cfg.get("budget", BUDGET)), float(cfg.get("budget_pick", BUDGET_PICK))
+        rc, out = suite(cwd, "--task", base=chain_base(cwd, work["fields"]["chain"]), budget=budget, never=False)
+        if rc == OVER:
+            red(task, work, "tests", f"The tests of your task took over {budget:g}s together and were killed. Make "
+                "them faster (each test also stays within the limit of its speed tag), commit, then move the task "
+                "to done again:\n" + out)
+            return
+        if rc:
+            red(task, work, "tests", "The tests of your task fail (they ran after you handed in). " + FIX + out)
             return
         settled(work, "tests")
-        ok, out = suite(cwd, "--tag", "fast")
-        if not ok:
-            red(task, work, "other tests", "Your task's tests pass, but other fast tests of the project fail now: "
-                "your change broke them. Find what broke them and fix that cause (never loosen or skip a test), "
-                "commit, then move the task to done again:\n" + out)
+        picked = work["fields"].get("tests_pick") or []
+        if picked:
+            rc, out = suite(cwd, *(a for i in picked for a in ("--id", i)), budget=budget_pick)
+        else:
+            rc, out = suite(cwd, "--not", "slow", "--not", "very-slow", budget=budget)
+        if rc == OVER:
+            red(task, work, "pick tests", (
+                f"The tests you chose took over {budget_pick:g}s and were killed: choose fewer"
+                if picked else f"The project's tests (but slow and very-slow) took over {budget:g}s and were killed; "
+                "that is not your fault. Choose the tests that matter for your change") +
+                f" (`python _echo/echo.py run tests list` shows them; do not run them) and give them: "
+                f"`python _echo/echo.py run mattflow pick {work['id']} ID ID ...`; they must run within "
+                f"{budget_pick:g}s. Then move the task to done again. What ran before the kill:\n" + out)
+            return
+        if rc:
+            red(task, work, "other tests", "Your task's tests pass, but other tests of the project fail now: your "
+                "change broke them. " + FIX + out)
             return
         settled(work, "other tests")
+        settled(work, "pick tests")
     why = open_pr(work, cwd, keep_slot=True)
     if why:
         if refused(work, why):
@@ -473,8 +507,8 @@ def run_slow(tid: int) -> None:
         git("pull", "-q", "--ff-only", "origin", chain, cwd=cwd, check=False)
     failed = []
     for what, select in (("the chain's tests", ("--task",)), ("the slow tests", ("--tag", "slow"))):
-        ok, out = suite(cwd, *select)
-        if not ok:
+        rc, out = suite(cwd, *select)
+        if rc:
             failed.append(f"{what} (`python _echo/echo.py run tests run {' '.join(select)}`):\n{out}")
     end = next((t for t in tasks("list", "--label", f"chain:{chain.split('/', 1)[1]}")
                 if t["type"] == "chain-end" and tid in t["deps"]), None)
@@ -620,8 +654,8 @@ def finish_end(data: dict) -> None:
     cwd = Path(slot)
     if not uncommitted(task, cwd):
         return
-    ok, out = suite(cwd, "--task")  # passed ones are not run again: only what the agent changed, or still fails
-    if not ok:
+    rc, out = suite(cwd, "--task")  # passed ones are not run again: only what the agent changed, or still fails
+    if rc:
         rounds = task["fields"].get("test_rounds", 0) + 1
         tasks("field", str(task["id"]), "test_rounds", str(rounds))
         if rounds >= MAX_TEST_ROUNDS:
@@ -648,11 +682,26 @@ STEPS = {("work", "prepare"): prepare_work, ("work", "finish"): finish_work,
          ("chain-end", "prepare"): prepare_end, ("chain-end", "finish"): finish_end}
 
 
+def pick(tid: str, ids: list[str]) -> None:
+    """The tests the work task's agent chose: checked against `tests list`, kept in its field tests_pick."""
+    task = tasks("show", tid)
+    if task["type"] != "work":
+        raise FlowError(f"#{tid} is not a work task")
+    r = echo("tests", "list", *(a for i in ids for a in ("--id", i)), check=False)
+    if r.returncode != 0:
+        raise FlowError((r.stdout + r.stderr).strip())
+    tasks("field", tid, "tests_pick", json.dumps(ids))
+    print(f"#{tid}: {len(ids)} test(s) chosen; they run after you hand in")
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
     try:
+        if argv[:1] == ["pick"] and len(argv) >= 3:
+            pick(argv[1], argv[2:])
+            return 0
         if argv[:1] == ["plan"] and len(argv) == 2:
             print(json.dumps(plan(Path(argv[1])), indent=1))
             return 0

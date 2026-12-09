@@ -6,6 +6,8 @@
   reserve TASK [--branch B] [--base BASE]
                                take a free slot, start branch B (default task/TASK) from the current main (or
                                BASE); a branch B that exists on origin is continued
+  reserve TASK --detach COMMIT take a free slot that is made and prepared already, at COMMIT without a branch
+                               (borrowed for a while, e.g. to run tests in parallel)
   release [--slot N] [--force] free a slot without a PR; the branch stays
   after-pr                     bound to `echo:post-pr`: a PR opened from a slot frees it
   count [N]                    print the slot count, or set it (kept in _echo/config.json)
@@ -231,9 +233,12 @@ def status(repo: Repo) -> None:
     print_scripts(repo)
 
 
-def reserve(repo: Repo, task: str, branch: str | None, base_branch: str | None = None) -> None:
+def reserve(repo: Repo, task: str, branch: str | None, base_branch: str | None = None,
+            detach: str | None = None) -> None:
     if not TASK_RE.match(task):
         raise SlotError(f"bad task name {task!r}: letters, digits, . _ - /")
+    if detach:
+        return borrow(repo, task, detach)
     branch = branch or f"task/{task}"
     base = repo.base()
     if base_branch:
@@ -287,6 +292,37 @@ def reserve(repo: Repo, task: str, branch: str | None, base_branch: str | None =
                     + (f" ({taken})" if taken else "") + ("; " + "; ".join(skipped) if skipped else ""))
 
 
+def borrow(repo: Repo, task: str, commit: str) -> None:
+    """A free slot at COMMIT (detached); only one already made and prepared: making one may take long."""
+    repo.state.mkdir(parents=True, exist_ok=True)
+    trees = repo.worktrees()
+    for n in range(1, repo.count() + 1):
+        path = repo.path(n)
+        if path.resolve() not in trees or not repo.ready(n).exists():
+            continue
+        try:
+            fd = os.open(repo.lock(n), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            continue
+        if _dirty(path) or subprocess.run(["git", "switch", "-q", "--detach", commit], cwd=path,
+                                          capture_output=True).returncode != 0:
+            os.close(fd)
+            repo.lock(n).unlink()
+            continue
+        info = {"task": task, "branch": "", "base": commit,
+                "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        os.write(fd, json.dumps(info).encode("utf-8"))
+        os.close(fd)
+        errors = repo.run_trigger(n, "echo:slot-reserved", task, "")
+        if errors:
+            repo.lock(n).unlink()
+            continue
+        print(f"reserved slot {n} for {task}: at {commit}")
+        print(f"work only in: {path}")
+        return
+    raise SlotError("all slots are taken, the task cannot start now (no free prepared slot)")
+
+
 def release(repo: Repo, n: int, force: bool, delete_branch: bool = False) -> None:
     h = repo.holder(n)
     if h is None:
@@ -299,10 +335,10 @@ def release(repo: Repo, n: int, force: bool, delete_branch: bool = False) -> Non
             git("reset", "-q", "--hard", cwd=path)
             git("clean", "-q", "-fd", cwd=path)
         git("switch", "-q", "--detach", cwd=path)
-        if delete_branch:
+        if delete_branch and h["branch"]:
             git("branch", "-q", "-D", h["branch"], cwd=path)
     repo.lock(n).unlink()
-    print(f"released slot {n}" + ("" if delete_branch else f"; branch {h['branch']} kept"))
+    print(f"released slot {n}" + ("" if delete_branch or not h["branch"] else f"; branch {h['branch']} kept"))
     errors = repo.run_trigger(n, "echo:slot-released", h["task"], h["branch"]) if path.exists() else []
     if errors:
         print("warning: echo:slot-released failed (the slot is free):\n" + "\n".join(errors), file=sys.stderr)
@@ -335,6 +371,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status")
     s = sub.add_parser("prepare"); s.add_argument("--slot", type=int)
     s = sub.add_parser("reserve"); s.add_argument("task"); s.add_argument("--branch"); s.add_argument("--base")
+    s.add_argument("--detach", metavar="COMMIT")
     s = sub.add_parser("release"); s.add_argument("--slot", type=int); s.add_argument("--force", action="store_true")
     sub.add_parser("after-pr")
     s = sub.add_parser("count"); s.add_argument("n", nargs="?", type=int)
@@ -348,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "prepare":
             prepare(repo, args.slot)
         elif args.cmd == "reserve":
-            reserve(repo, args.task, args.branch, args.base)
+            reserve(repo, args.task, args.branch, args.base, args.detach)
         elif args.cmd == "after-pr":
             after_pr(repo)
         elif args.cmd == "count":

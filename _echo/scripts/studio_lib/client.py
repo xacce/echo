@@ -3,7 +3,6 @@ import json
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import threading
 import time
@@ -11,7 +10,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import autostart, paths
+from . import autostart, detach, paths
 
 BEAT_SECONDS = 10
 REVIVE_SECONDS = 300  # a running runner restarts a dead Studio at most this often
@@ -84,21 +83,10 @@ def copy_app(scripts: Path, home: Path) -> Path:
     return app
 
 
-def spawn(python: str, app: Path) -> None:
-    """Studio as a process of its own, outliving the runner that starts it."""
-    args = [python, str(app / "studio.py"), "serve"]
-    if os.name == "nt":
-        base = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-        for flags in (base | subprocess.CREATE_BREAKAWAY_FROM_JOB, base):  # out of the caller's job, if allowed
-            try:
-                subprocess.Popen(args, cwd=app, creationflags=flags, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
-                return
-            except OSError:
-                continue
-        return
-    subprocess.Popen(args, cwd=app, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, close_fds=True)
+def spawn(python: str, app: Path) -> str:
+    """Studio as a process of its own, outliving the runner and the session that start it; "" or a warning.
+    Its output goes to studio.log next to studio.db."""
+    return detach.start([python, str(app / "studio.py"), "serve"], cwd=app, log=app.parent / "studio.log")
 
 
 def install(scripts: Path | None = None, with_autostart: bool = True, force: bool = False) -> str:
@@ -120,11 +108,12 @@ def install(scripts: Path | None = None, with_autostart: bool = True, force: boo
         app = copy_app(scripts, home)
         python = autostart.background_python(sys.executable)
         started = autostart.register(python, app) if with_autostart else False
-        if not started:
-            spawn(python, app)
+        note = "" if started else spawn(python, app)
+        note = f"; {note}" if note else ""
         if not wait_health(15, mine):
-            return f"Studio {mine} was installed into {app} but does not answer on port {paths.port()}"
-        return f"Studio {mine} {'updated' if h else 'started'} at {paths.url()}"
+            return (f"Studio {mine} was installed into {app} but does not answer on port {paths.port()}{note}; "
+                    f"its output: {home / 'studio.log'}")
+        return f"Studio {mine} {'updated' if h else 'started'} at {paths.url()}{note}"
 
 
 def ensure(scripts: Path | None = None, force: bool = False) -> str | None:

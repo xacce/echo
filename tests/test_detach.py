@@ -1,0 +1,129 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SOURCE = Path(__file__).resolve().parent.parent
+SCRIPTS = SOURCE / "bundles" / "studio" / "files" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+from studio_lib import detach  # noqa: E402
+
+# A process started by detach: writes its pid, whether a console window came to a console child of it, then sleeps.
+SLEEPER = textwrap.dedent("""
+    import ctypes, json, os, subprocess, sys, time
+    child = "import ctypes; print(ctypes.WinDLL('kernel32').GetConsoleWindow())"
+    hwnd = int(subprocess.run([sys.executable, "-c", child], capture_output=True, text=True).stdout or -1)
+    open(sys.argv[1] + ".tmp", "w").write(json.dumps({"pid": os.getpid(), "hwnd": hwnd, "cwd": os.getcwd(),
+                                                     "env": os.environ.get("ECHO_DETACH_TEST")}))
+    os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+    print("to the log", flush=True)
+    time.sleep(120)
+""")
+
+# Like an agent's terminal: puts itself into a job that kills every process in it when closed and allows no
+# breakaway, starts the sleeper through detach, exits once the sleeper has written its file.
+IN_JOB = textwrap.dedent("""
+    import ctypes, ctypes.wintypes as w, sys, time
+    from pathlib import Path
+    sys.path.insert(0, sys.argv[1])
+    from studio_lib import detach
+    k = ctypes.WinDLL("kernel32")
+    k.CreateJobObjectW.restype = w.HANDLE
+    job = k.CreateJobObjectW(None, None)
+    info = (ctypes.c_byte * 144)()
+    info[16:20] = (0x2000).to_bytes(4, "little")  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    assert k.SetInformationJobObject(w.HANDLE(job), 9, info, 144)
+    assert k.AssignProcessToJobObject(w.HANDLE(job), w.HANDLE(-1))
+    out, sleeper, log = sys.argv[2], sys.argv[3], sys.argv[4]
+    print(detach.start([sys.executable, sleeper, out], cwd=Path(log).parent, log=Path(log),
+                       env={"ECHO_DETACH_TEST": "yes"}))
+    end = time.time() + 60
+    while time.time() < end and not Path(out).exists():
+        time.sleep(0.1)
+""")
+
+
+def alive(pid: int) -> bool:
+    import ctypes
+    import ctypes.wintypes as w
+    k = ctypes.WinDLL("kernel32")
+    k.OpenProcess.restype = w.HANDLE
+    h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    code = w.DWORD()
+    k.GetExitCodeProcess(w.HANDLE(h), ctypes.byref(code))
+    k.CloseHandle(w.HANDLE(h))
+    return code.value == 259  # STILL_ACTIVE
+
+
+def wait_file(path: Path, seconds: float = 60) -> dict:
+    end = time.time() + seconds
+    while time.time() < end:
+        if path.exists():
+            return json.loads(path.read_text())
+        time.sleep(0.1)
+    raise AssertionError(f"{path.name} never appeared")
+
+
+@unittest.skipUnless(os.name == "nt", "Windows jobs")
+class DetachWindowsTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        (self.tmp / "sleeper.py").write_text(SLEEPER, encoding="utf-8")
+        (self.tmp / "in_job.py").write_text(IN_JOB, encoding="utf-8")
+
+    def kill_later(self, pid: int) -> None:
+        self.addCleanup(lambda: subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True))
+
+    def test_outlives_the_session_that_started_it(self):
+        out, log = self.tmp / "sleeper.json", self.tmp / "sleeper.log"
+        r = subprocess.run([sys.executable, str(self.tmp / "in_job.py"), str(SCRIPTS), str(out),
+                            str(self.tmp / "sleeper.py"), str(log)], capture_output=True, text=True, timeout=90)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "")  # left the job: nothing to warn about
+        s = wait_file(out)
+        self.kill_later(s["pid"])
+        time.sleep(0.5)  # the job closed with in_job.py: the kill, if any, is done by now
+        self.assertTrue(alive(s["pid"]), "the detached process died with the job of its starter")
+        self.assertEqual(s["hwnd"], 0, "a console child of the detached process got a console window")
+        self.assertEqual((Path(s["cwd"]), s["env"]), (self.tmp, "yes"))
+        end = time.time() + 10
+        while time.time() < end and "to the log" not in log.read_text(encoding="utf-8", errors="replace"):
+            time.sleep(0.1)
+        self.assertIn("to the log", log.read_text(encoding="utf-8", errors="replace"))
+
+    def test_console_children_get_no_window(self):
+        out = self.tmp / "sleeper.json"
+        detach.start([sys.executable, str(self.tmp / "sleeper.py"), str(out)], cwd=self.tmp)
+        s = wait_file(out)
+        self.kill_later(s["pid"])
+        self.assertEqual(s["hwnd"], 0)
+
+    def test_says_when_it_cannot_leave_the_job(self):
+        real = subprocess.Popen
+
+        def popen(args, **kw):
+            if kw.get("creationflags", 0) & subprocess.CREATE_BREAKAWAY_FROM_JOB:
+                raise PermissionError(5, "Access is denied")
+            return real(args, **kw)
+
+        out = self.tmp / "sleeper.json"
+        with mock.patch.object(detach.subprocess, "Popen", popen), mock.patch.object(detach, "via_wmi",
+                                                                                      return_value=False):
+            note = detach.start([sys.executable, str(self.tmp / "sleeper.py"), str(out)], cwd=self.tmp)
+        self.kill_later(wait_file(out)["pid"])
+        self.assertIn("dies with the session", note)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -161,11 +161,11 @@
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
    "file:knowledge/runner.md": "6eb793cbb87768cf",
-   "file:scripts/runner.py": "dbcb3dd6cdc0e85e",
+   "file:scripts/runner.py": "6bd69c8e26d0a53f",
    "file:scripts/runner_lib/db.py": "31dc80b34505ea52",
    "file:scripts/runner_lib/loop.py": "63bcc8c52b4917c6"
   },
-  "version": "5"
+  "version": "6"
  },
  "studio": {
   "includes": [],
@@ -173,14 +173,15 @@
    "file:scripts/studio.py": "1842d7f779f9999a",
    "file:scripts/studio_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/studio_lib/autostart.py": "6c5209fdfc33a060",
-   "file:scripts/studio_lib/client.py": "fb25ccd8069b5fb6",
+   "file:scripts/studio_lib/client.py": "f517aaac8c82b5b0",
+   "file:scripts/studio_lib/detach.py": "10496b0489d9265c",
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
    "file:scripts/studio_lib/server.py": "2394d60959b5f80c",
    "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
    "file:scripts/studio_lib/static/studio.css": "ff2fd0f15e9a9905",
    "file:scripts/studio_lib/static/studio.js": "b6f0a3bf2a08eb0c"
   },
-  "version": "2"
+  "version": "3"
  },
  "tasks": {
   "includes": [

@@ -156,9 +156,10 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("#1 #2", self.tasks("release", "2"))
         self.run_once()
         self.assertEqual([c["task"] for c in self.calls()], [1, 2])
-        self.assertEqual([self.task(t)["status"] for t in (1, 2, 3)], ["done", "done", "draft"])
+        listed = json.loads(self.tasks("list", "--json"))  # one call for the three of them
+        self.assertEqual([t["status"] for t in listed], ["done", "done", "draft"])
         self.assertIn("You work on task #1", self.calls()[0]["prompt"])
-        t = self.task(1)
+        t = listed[0]
         self.assertEqual(t["fields"]["session"], self.calls()[0]["session"])
         self.assertEqual(t["sections"][0]["text"], "done by the fake agent")
         self.assertEqual(self.events(1), ["took", "started", "ended"])

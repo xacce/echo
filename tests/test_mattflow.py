@@ -314,42 +314,78 @@ class MattFlowTestsTests(MattFlowTests):
 
 
 class MattFlowPlanTests(unittest.TestCase):
-    """`mattflow plan` alone: the tasks it makes, nothing runs (no origin, no runner)."""
+    """`mattflow plan` alone: the tasks it makes, nothing runs (no origin, no runner); one install for the class."""
 
-    def setUp(self):
-        self.repo = make_git_dir(self)
-        install(SOURCE, self.repo, ["matt-flow"])
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.repo = Path(tmp.name).resolve()
+        git(cls.repo, "init", "-q", "-b", "main")
+        install(SOURCE, cls.repo, ["matt-flow"])
 
     def env(self) -> dict:
         return {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE")}
 
-    def run_echo(self, *args, check=True) -> subprocess.CompletedProcess:
+    def run_echo(self, *args) -> subprocess.CompletedProcess:
         r = subprocess.run([sys.executable, "_echo/echo.py", "run", *args], cwd=self.repo, capture_output=True,
                            text=True, encoding="utf-8", env=self.env(), timeout=300)
-        if check:
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r
 
+    def plan_calls(self, plan: dict) -> tuple[int, str, list]:
+        """`mattflow.plan` with `tasks` replaced by a recorder (no task is made): (exit code, stderr, the calls)."""
+        (self.repo / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        code = "\n".join([
+            "import json, sys",
+            "sys.path.insert(0, '_echo/scripts')",
+            "import mattflow",
+            "calls = []",
+            "def tasks(*a):",
+            "    calls.append(list(a))",
+            "    return {'id': len(calls)}",
+            "mattflow.tasks = tasks",
+            "try:",
+            "    mattflow.plan(mattflow.Path('plan.json'))",
+            "except mattflow.FlowError as e:",
+            "    print(e, file=sys.stderr)",
+            "    sys.exit(1)",
+            "print(json.dumps(calls))"])
+        r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, timeout=120)
+        return r.returncode, r.stderr, json.loads(r.stdout) if r.returncode == 0 else []
+
     @tags("slow")
-    def test_plan_priority_per_task_and_per_plan(self):
-        plan = self.repo / "plan.json"
-        plan.write_text(json.dumps({"name": "p", "priority": 2, "tasks": [
-            {"key": "a", "title": "A", "body": "x", "priority": 5},
-            {"key": "b", "title": "B", "body": "x", "after": ["a"]},
-        ]}), encoding="utf-8")
-        made = json.loads(self.run_echo("mattflow", "plan", str(plan)).stdout)
+    def test_plan_makes_tasks_with_the_priority(self):
+        plan = {"name": "p", "priority": 2, "tasks": [{"key": "a", "title": "A", "body": "x", "priority": 5}]}
+        (self.repo / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        made = json.loads(self.run_echo("mattflow", "plan", "plan.json").stdout)
         prio = {t["id"]: t["priority"] for t in json.loads(self.run_echo("tasks", "list", "--json").stdout)}
-        # a (its own 5): work, tests, check; b (the plan's 2): work, tests, check; the slow tests and the chain's end: 2
-        self.assertEqual(list(prio.values()), [5, 5, 5, 2, 2, 2, 2, 2], prio)
-        for key, own in (("a", 5), ("b", 2)):
-            self.assertEqual({prio[made["tasks"][key][k]] for k in ("work", "tests", "check")}, {own})
-        for bad in ("high", 11):
-            plan.write_text(json.dumps({"name": "q", "tasks": [{"key": "a", "title": "A", "priority": bad}]}),
-                            encoding="utf-8")
-            r = self.run_echo("mattflow", "plan", str(plan), check=False)
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn("priority must be an integer from -10 to 10", r.stderr)
-        self.assertEqual(len(json.loads(self.run_echo("tasks", "list", "--json").stdout)), made["end"])  # nothing was made
+        # a's work, tests and check: its own 5; the slow tests and the chain's end: the plan's 2
+        self.assertEqual(prio, {1: 5, 2: 5, 3: 5, made["slow"]: 2, made["end"]: 2})
+
+    @tags("medium")
+    def test_plan_priority_of_a_task_falls_back_to_the_plans_and_is_checked_first(self):
+        code, err, calls = self.plan_calls({"name": "p", "priority": 2, "tasks": [
+            {"key": "a", "title": "A", "priority": 5}, {"key": "b", "title": "B", "after": ["a"]},
+            {"key": "c", "title": "C", "priority": 0, "after": ["a"]}]})
+        self.assertEqual(code, 0, err)
+        by_title = {}  # title -> the --field values of its work, tests and check tasks
+        for c in calls:
+            if c[0] == "add" and c[1] in ("A", "B", "C", "Tests: A", "Tests: B", "Tests: C", "Human check: A",
+                                          "Human check: B", "Human check: C", "Slow tests: p", "Finish: p"):
+                by_title[c[1]] = [c[i + 1] for i, x in enumerate(c) if x == "--field"]
+        has = lambda title, field: field in by_title[title]  # noqa: E731
+        for title in ("A", "Tests: A", "Human check: A"):
+            self.assertTrue(has(title, "priority=5"), title)
+        for title in ("B", "Tests: B", "Human check: B", "Slow tests: p", "Finish: p"):
+            self.assertTrue(has(title, "priority=2"), title)
+        for title in ("C", "Tests: C", "Human check: C"):  # its own 0 beats the plan's 2: nothing is written
+            self.assertFalse(any(f.startswith("priority=") for f in by_title[title]), title)
+        for bad in ("high", 11, True):
+            code, err, calls = self.plan_calls({"name": "q", "tasks": [{"key": "a", "title": "A", "priority": bad}]})
+            self.assertEqual(code, 1)
+            self.assertIn("priority must be an integer from -10 to 10", err)
+            self.assertEqual(calls, [])  # refused before any task is made
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ finish: type's `finish` runs in bg (tests, PR); task busy till it ends, deps wai
 threads: max agent sessions + finishes at once (processes, not threads)
 log: `run runner log [--task ID]`
 agent output: `_echo/tasks/runs/<run>.log`
+free place: sessions to continue + `repeat` tasks first (!by priority); then among ready open tasks a priority level is drawn at random by task field `priority` (-10..10, default 0; weight 1.5**N per level, not per task), lowest id of the level goes: higher more often, none starves; set `run tasks field ID priority N`
 suspended chain (`run tasks chain ID suspend`): runner starts no task, repeat or reminder of it; session running ends its step + finish, then waits; `status` lists; `resume` -> goes on by itself
 stop: `run runner stop`; next start resumes same sessions
 restart: a `work` task whose session ended unfinished (reminder lost) gets it again, same 3-in-a-row limit

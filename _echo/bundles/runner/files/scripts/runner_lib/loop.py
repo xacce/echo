@@ -2,6 +2,7 @@
 database."""
 import json
 import os
+import random
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ import agents
 import problems
 from studio_lib.client import Beacon
 from tasks_lib.hooks import move
+from tasks_lib import store as tasks_store
 from tasks_lib.store import POOL, SCOPE_ENV, Store, TaskError, now
 
 from .db import RunnerDB, ago
@@ -110,16 +112,28 @@ def new_notes(store: Store, task: dict, since: str | None) -> str:
 
 
 def need_chains(store: Store) -> None:
-    """The runner leaves suspended chains alone, which needs the tasks bundle that knows them (8 and later)."""
-    if not hasattr(store, "suspended_tasks"):
-        raise TaskError("the runner needs a newer tasks bundle (suspended chains): `python _echo/echo.py bundle upgrade`")
+    """The runner leaves suspended chains alone and picks by priority, which needs the tasks bundle that knows them
+    (9 and later)."""
+    if not hasattr(store, "suspended_tasks") or not hasattr(tasks_store, "priority_weight"):
+        raise TaskError("the runner needs a newer tasks bundle (suspended chains, priority): "
+                        "`python _echo/echo.py bundle upgrade`")
+
+
+def pick_ready(ready: list[dict], rng: random.Random) -> dict:
+    """The ready task for a free place. A priority level is drawn at random, each weighing 1.5 ** priority however
+    many tasks it holds (so a lone urgent task does not fade in a long queue); of the level the first of `ready`
+    (the lowest id) goes, as before priorities existed. A higher level is taken more often, none starves."""
+    levels = sorted({tasks_store.priority_of(t["fields"]) for t in ready})
+    level = rng.choices(levels, weights=[tasks_store.priority_weight(p) for p in levels])[0]
+    return next(t for t in ready if tasks_store.priority_of(t["fields"]) == level)
 
 
 class Runner:
-    def __init__(self, root: Path, store: Store, cfg: dict, out=sys.stdout):
+    def __init__(self, root: Path, store: Store, cfg: dict, out=sys.stdout, rng: random.Random | None = None):
         need_chains(store)
         self.root, self.store, self.cfg, self.out = root, store, {**DEFAULTS, **cfg}, out
         self.db = RunnerDB(store)
+        self.rng = rng or random.Random()  # which ready task a free place goes to (tests give a seeded one)
         self.runs_dir = store.echo / "tasks" / "runs"
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.active: dict[int, Active] = {}
@@ -303,9 +317,10 @@ class Runner:
                 free -= 1
             else:
                 move(self.store, self.root, t["id"], "repeat", "runner: waiting")
-        for t in self.store.find(statuses=[POOL], ready=True):
-            if free <= 0:
-                return
+        ready = self.store.find(statuses=[POOL], ready=True)
+        while free > 0 and ready:
+            t = pick_ready(ready, self.rng)
+            ready.remove(t)
             if t["id"] in held:
                 continue
             if any(d in running for d in t["deps"]):

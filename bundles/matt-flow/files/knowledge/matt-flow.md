@@ -1,6 +1,7 @@
 tasks.plan
 
 plan: grilling (open decisions) + domain-modeling (terms) + to-spec (spec; skip its issue tracker + setup steps) -> docs/design/<topic>.md
+priority: plan file `priority` -10..10 on the plan (every task without its own) or per task; tests-slow + chain-end get the highest of all; runner takes higher more often (weighted, not strict)
 chain: plan-tasks skill: spec -> `run mattflow plan FILE.json` = every task of chain; !`run tasks add` before/after
 unit of work: derive before slicing (1 result + 1 check + reach, from code read); user agrees; every task = 1 unit: bigger -> split, smaller -> merge
 release: only when user says; `run tasks release <chain-end id>`

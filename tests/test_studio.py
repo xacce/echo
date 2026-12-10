@@ -127,9 +127,9 @@ class StudioServerTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ECHO_TESTS_NOT": "very-slow"}):  # started by a pipeline: t2 still shows
             d = request(self.port, "GET", "/api/tests?root=" + quote(str(repo)))[1]
         t1, t2 = d["tests"]
-        self.assertEqual({k: t1[k] for k in ("id", "speed", "median", "measured", "runs", "tags")},
-                         {"id": "fake:t1", "speed": "medium", "median": 3.0, "measured": 3, "runs": 3,
-                          "tags": ["perf"]})
+        self.assertEqual({k: t1[k] for k in ("id", "group", "speed", "median", "measured", "runs", "tags")},
+                         {"id": "fake:t1", "group": "t1", "speed": "medium", "median": 3.0, "measured": 3,
+                          "runs": 3, "tags": ["perf"]})
         self.assertIn("speed tag fast", t1["problems"][0])
         self.assertEqual((t2["speed"], t2["median"], t2["state"]), (None, None, "never"))
         self.assertEqual(request(self.port, "GET", "/api/tests?root=nowhere")[0], 404)

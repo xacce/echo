@@ -227,6 +227,7 @@ else:
         fail.append(once.read_text().strip())
         once.unlink()
     report = {i: {"result": "failed" if i in fail else "passed", "seconds": SECONDS.get(i, 0.1)} for i in ids}
+    report["_groups"] = {i: 0.1 for i in report}  # each test its own group (its id), with a wall time
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
 SECONDS = {"b1": 0.1, "t1": 0.1, "z1": 2.0, "s1": 10.0, "v1": 100.0}  # fast, fast, medium, slow, very-slow
@@ -292,6 +293,10 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "t1 v1", "b1", "s1"])
         self.assertEqual(self.task(2)["fields"]["rounds"], 1)
         self.assertNotIn("tests", [s["name"] for s in self.task(1)["sections"]])
+        costs = [s["text"] for s in self.task(1)["sections"] if s["name"] == "group cost"]
+        self.assertEqual(len(costs), 1)
+        self.assertIn("group t1: ", costs[0])  # the work's own group, a note and not red
+        self.assertNotIn("group b1:", costs[0])  # the project's tests ran too, but their numbers are not its
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
         self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])

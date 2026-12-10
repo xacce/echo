@@ -517,10 +517,11 @@ function renderTests(body) {
   body.innerHTML = `<div class="count dim">${list.length} tests · ${["fast", "medium", "slow", "very-slow", "new"]
       .filter((s) => counts[s]).map((s) => `${s} ${counts[s]}`).join(" · ")}
     · speed: the median of the last load-adjusted times</div>
-    <table class="tasks"><tr><th>Test</th><th>Speed</th><th>Median</th><th>Of runs</th><th>State</th><th>Tags</th></tr>
+    <table class="tasks"><tr><th>Test</th><th>Speed</th><th>Median</th><th>Of runs</th><th>State</th><th>Group</th><th>Tags</th></tr>
     ${list.map((t) => `<tr><td class="mono">${esc(t.id)}${t.problems.length ? `<div class="dim" style="color:#ef4444">${esc(t.problems.join("; "))}</div>` : ""}</td>
       <td>${esc(t.speed || "new")}</td><td class="dim">${t.median === null ? "" : `${t.median.toFixed(2)}s`}</td>
       <td class="dim">${t.measured} of ${t.runs}</td><td class="dim">${esc(t.state)}</td>
+      <td class="dim mono">${esc(t.group || "")}</td>
       <td>${t.tags.map((x) => `<span class="tag">${esc(x)}</span>`).join("")}</td></tr>`).join("")}</table>`;
 }
 

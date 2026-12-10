@@ -92,8 +92,9 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 
 - The adapter's `list` reports each test's group, from the framework's structure; a category may override it.
 - A parallel run splits by groups, never inside one.
-- After a run the cost of each group is known (its time against the sum of its tests' times). The agent whose
-  tests are expensive sees it with numbers in its session.
+- After a run the cost of each group is known (its wall time against the sum of its tests' times) and kept with
+  the runs; it weighs the group in the next split. The work agent gets its own groups' numbers as a note on its
+  work task when the tests go green (read by the owner check and later rounds), not as red.
 - Knowledge for agents that write tests: how to put a new test into an existing group that shares its
   preparation, and that tests clean up after themselves.
 - The runner makes a draft "make the tests faster" when fast and medium take over 70% of the release budget, or

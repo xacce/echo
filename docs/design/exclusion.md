@@ -1,6 +1,6 @@
 # Exclusion keys
 
-Status: implemented (tasks 15, runner 18, matt-flow 21, studio 13). Part of [tasks.md](tasks.md).
+Status: implemented (tasks 15, runner 18, studio 13). Part of [tasks.md](tasks.md).
 
 ## Concept
 
@@ -15,12 +15,14 @@ A **holder** is one of:
 |---|---|---|
 | a task | its type in tasks.d: `"exclusive": {"TYPE": ["KEY", ...]}` (a workflow bundle's type, say) | its type's keys |
 | a task | the task's field `exclusive`: a key or a list of keys (`--field exclusive=db`) | its own keys, added to its type's |
-| a chain | `run tasks chain ID exclusive KEY...`, `run tasks release ID --exclusive KEY`, a mattflow plan's `"exclusive"` | the chain's keys |
+| a chain | `run tasks chain ID exclusive KEY...`, `run tasks release ID --exclusive KEY` | the chain's keys |
 
 There is nothing else to declare: tasks in a row that must hold a key together each declare it, and the key passes
 from one to the next (handoff, below). `chain ID exclusive KEY... --remove` takes keys from the chain (all when none
-named); `chain ID exclusive` alone shows what the chain declares. A chain's keys are the user's or the plan's call: a
-task run cannot set them. The field `exclusive` is checked on every write like any field.
+named); `chain ID exclusive` alone shows what the chain declares. ID is the chain's root or any task of it, or a task
+not released yet that nothing depends on (it will head its own chain); a task in several chains, or in none with
+tasks depending on it (it heads no chain: keys under it would count for nothing), is refused. A chain's keys are the
+user's call: a task run cannot set them. The field `exclusive` is checked on every write like any field.
 
 ## Spans
 
@@ -28,12 +30,20 @@ task run cannot set them. The field `exclusive` is checked on every write like a
   Rounds, repeats, retries and its finish are inside the span: a task back in `repeat` still holds. A **blocked** task
   keeps holding: a person lets the key go by dropping it; moved back to open or repeat it still holds and the runner
   takes it up before anyone waiting. A task done whose session or finish still runs holds until that ends.
-- **Handoff**: when a task holding key K ends, a task that depends on it (directly or along any dependency path) and
-  declares K takes K over at once, started or not: no other claimant can take K between them, however long the
-  dependent waits for its other dependencies or for a free place. So N consecutive tasks with K hold K from the
-  first's start to the last's done. Two such dependents of one task (a fork) do not run together: the lower id goes
-  first, the other waits for it. A task that started on its own (by hand, in the gap) is not overtaken by a task only
-  handed the key.
+- **Handoff**: a task that depends on a task holding key K (directly or along any dependency path) and declares K
+  holds K with it, and when that one is **done** keeps K at once, started or not: no other claimant can take K
+  between them, however long the dependent waits for its other dependencies or for a free place. So N consecutive
+  tasks with K hold K from the first's start to the last's done. Tasks without K in between carry it too: in
+  A(K) -> B -> C(K), C holds K through all of B (the owner's call: "along any length of dependency path"). Only these
+  take a key over:
+  - a dependent that was already out of draft when the holder was done: a task made or released later starts
+    holding when it starts, like any other, and does not jump the tasks waiting by then;
+  - a dependent that can still go: none of the tasks it depends on is dropped or closed. A dropped holder hands
+    nothing over: dropping it frees the key.
+
+  Two such dependents of one task (a fork) do not run together: the lower id goes first and holds the key, the other
+  waits for it and holds nothing meanwhile. A task that started on its own (by hand, in the gap) is not overtaken by a
+  task only handed the key.
 - **A chain** holds from the start of its first task until its root is done or dropped. Its keys count only once the
   chain is released: a chain still in draft holds nothing.
 
@@ -53,15 +63,19 @@ A **candidate** is a task the runner could start, repeat or continue (open, repe
 conflicting holder holds one of its keys. A step already running is never stopped: it finishes, and the next step
 waits. When a key frees, of the candidates that could go now and need it, the one with the **highest priority** goes,
 then the **lowest id**; the runner's random priority draw does not jump this queue (a drawn task behind a waiting one
-for the same key is passed over). A candidate that cannot go anyway (its dependency's session still runs, it is
-suspended, in the backlog, or already busy) comes before nobody.
+for the same key is passed over). A candidate that cannot go anyway (its own session or a dependency's session or
+finish still runs, it is suspended or in the backlog) comes before nobody: `show` and `list` leave it out the same way
+the runner does, so they give the runner's reason.
 
 ## Where it lives
 
 - `tasks_lib/exclusion.py` builds the holders and candidates from the store each time: statuses, dependencies, the log
   (`started`, `moved`), the runner's runs table, the table `chain_keys`, the fields `exclusive` and `priority`, and
   the workflow's `exclusive`. Nothing is kept in memory, so a restarted runner, or a second process, sees the same.
-  With no key declared anywhere it is a no-op.
+  Only what can hold is replayed: tasks with keys not done or dropped (or with a session or finish still running),
+  the tasks with the same key they depend on, and the tasks of chains with keys still going; with no such task or
+  chain it is a no-op, however much finished history the store keeps. `Store.get` reads it only when asked (`show`,
+  `list`, `find(exclusion=True)`): the runner reads tasks often and needs none of it there.
 - The runner checks `take()`: sessions to continue, `repeat` tasks and ready tasks alike; a waiting one is logged once
   per reason as the event `excluded` (`why: waits for KEY held by #N`). `run runner status` lists held keys and
   waiters. The runner needs tasks 15 (it says so and stops otherwise).
@@ -79,6 +93,4 @@ A workflow bundle whose type always needs a key declares it in its tasks.d file 
 ```
 
 Every `deploy` task then holds `deploy-target` from its first start until it is done (and hands it to a `deploy` task
-depending on it). Files merge like the rest of the workflow; a bad key is refused when the workflow loads. A plan
-(`mattflow plan`) declares keys per chain (`"exclusive": ["db"]`) or per task: its work, tests and owner check get the
-field `exclusive`, so the key passes along them, and on to a later plan task with the key that comes `after` it.
+depending on it). Files merge like the rest of the workflow; a bad key is refused when the workflow loads.

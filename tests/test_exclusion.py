@@ -33,7 +33,8 @@ class ExclusionTests(unittest.TestCase):
         sys.path.insert(0, str(repo / "_echo/scripts"))
         cls.addClassCleanup(sys.path.remove, str(repo / "_echo/scripts"))
         from runner_lib.loop import Runner
-        from tasks_lib.store import Store
+        from tasks_lib import exclusion
+        from tasks_lib.store import Store, TaskError
 
         class Probe(Runner):
             """Launches nothing: a launch is a run in the runner's table and the `started` event, as the runner's."""
@@ -44,7 +45,7 @@ class ExclusionTests(unittest.TestCase):
                 self.taken.append(tid)
                 return True
 
-        cls.Store, cls.Probe = Store, Probe
+        cls.Store, cls.Probe, cls.TaskError, cls.excl = Store, Probe, TaskError, exclusion
 
     def setUp(self):
         env = mock.patch.dict(os.environ)
@@ -93,6 +94,10 @@ class ExclusionTests(unittest.TestCase):
     def waits(self, tid):
         w = self.store.exclusion().waits(tid)
         return w and w["text"]
+
+    def exclusive(self, tid) -> dict:
+        """What `show` prints about the task's keys."""
+        return self.store.get(tid, exclusion=True)["exclusive"]
 
     def cli(self, *args, check=True, scope=None) -> subprocess.CompletedProcess:
         e = {**os.environ}
@@ -155,7 +160,7 @@ class ExclusionTests(unittest.TestCase):
         r.take()
         self.assertEqual(r.taken, [])
         self.assertEqual(self.waits(b), f"waits for target held by #{a}")
-        self.assertEqual(self.store.get(b)["exclusive"]["keys"], ["target"])
+        self.assertEqual(self.exclusive(b)["keys"], ["target"])
         self.store.move(a, "dropped")
         r.take()
         self.assertEqual(r.taken, [b])
@@ -205,7 +210,7 @@ class ExclusionTests(unittest.TestCase):
             r.take()
             self.assertNotIn(waiter, r.taken)
             self.assertEqual(self.waits(waiter), f"waits for db held by #{row[i]}")
-            self.assertEqual(self.store.get(row[i])["exclusive"]["handed"], {"db": row[0]})
+            self.assertEqual(self.exclusive(row[i])["handed"], {"db": row[0]})
             for status in ("open", "work", "done"):  # the gate opens: the next one is ready and goes
                 self.store.move(gates[i], status)
             r.take()
@@ -233,9 +238,85 @@ class ExclusionTests(unittest.TestCase):
         r.take()
         self.assertEqual(r.taken, [a, b])  # the lower id first
         self.assertEqual(self.waits(c), f"waits for db held by #{b}")
+        self.assertEqual(self.exclusive(c), {"keys": ["db"], "holds": [], "handed": {},
+                                             "waits": self.store.exclusion().waits(c)})  # it waits: it holds nothing
         self.done(r, b)
         r.take()
         self.assertEqual(r.taken, [a, b, c])
+
+    def test_a_dropped_holder_hands_nothing_over(self):
+        a = self.add("A", exclusive="db")
+        b = self.add("B", deps=[a], exclusive="db")  # can never go now: what it depends on is dropped
+        out = self.add("Outsider", exclusive="db")
+        self.release(b)
+        self.release(out)
+        r = self.runner()
+        r.take()
+        self.assertEqual(r.taken, [a])
+        self.assertEqual(self.waits(out), f"waits for db held by #{a}")
+        for run in r.db.open_runs():
+            r.db.end_run(run["id"], "ended", 0)
+        self.store.move(a, "dropped")
+        self.assertEqual(self.exclusive(b)["holds"], [])
+        self.assertIsNone(self.waits(out))
+        r.take()
+        self.assertEqual(r.taken, [a, out])
+
+    def test_a_task_out_of_draft_after_the_holder_was_done_takes_nothing_over(self):
+        a = self.add("A", exclusive="db")
+        self.release(a)
+        r = self.runner()
+        r.take()
+        waiter = self.add("Waiter", exclusive="db", priority=10)
+        self.release(waiter)
+        self.done(r, a)
+        late = self.add("Late", deps=[a], exclusive="db")  # made after A was done: no handoff from back then
+        self.release(late)
+        self.assertEqual(self.exclusive(late)["holds"], [])
+        self.assertEqual(self.waits(late), f"waits for db: #{waiter} goes first (higher priority or lower id)")
+        r.take()
+        self.assertEqual(r.taken, [a, waiter])
+
+    def test_a_candidate_that_cannot_go_comes_before_nobody_in_show_too(self):
+        d = self.add("D")
+        a = self.add("A", deps=[d], exclusive="db", priority=5)
+        self.release(a)
+        r = self.runner()
+        r.take()
+        self.assertEqual(r.taken, [d])
+        self.store.move(d, "done")  # its session still runs: A cannot go yet, the runner passes it over
+        b = self.add("B", exclusive="db")
+        self.release(b)
+        self.assertIsNone(self.waits(b))  # `show` says what the runner does: B goes
+        r.take()
+        self.assertEqual(r.taken, [d, b])
+
+    def test_finished_history_is_not_read_and_get_reads_keys_only_when_asked(self):
+        old = self.add("Old", exclusive="db")
+        c = self.add("Chain")
+        self.store.exclusive(c, ["env"])
+        self.release(old)
+        self.release(c)
+        r = self.runner()
+        r.take()
+        self.done(r, old)
+        self.done(r, c)
+        with mock.patch.object(self.excl, "spans", wraps=self.excl.spans) as spans:
+            self.assertEqual(self.store.exclusion().holders, [])  # a done task's keys, a finished chain's: nothing
+            spans.assert_not_called()
+            new = self.add("New", exclusive="db")
+            self.release(new)
+            self.store.exclusion()
+            self.assertEqual(spans.call_args.args[1], [new])  # the going task only, not the history
+        self.assertNotIn("exclusive", self.store.get(new))
+
+    def test_chain_keys_go_only_to_a_task_that_heads_a_chain(self):
+        x = self.add("X")
+        self.add("Root", deps=[x])
+        with self.assertRaisesRegex(self.TaskError, "heads no chain"):
+            self.store.exclusive(x, ["db"])
+        with self.assertRaisesRegex(self.TaskError, "heads no chain"):
+            self.store.exclusive_root(x)  # `chain X exclusive` shows nothing under it either
 
     def test_a_task_s_own_key_adds_to_its_type_s_and_different_keys_run_together(self):
         (self.repo / "_echo/scripts/tasks.d/deploy.json").write_text(
@@ -246,7 +327,7 @@ class ExclusionTests(unittest.TestCase):
         d = self.add("D", exclusive="cache")
         for t in (a, b, c, d):
             self.release(t)
-        self.assertEqual(self.store.get(a)["exclusive"]["keys"], ["db", "target"])
+        self.assertEqual(self.exclusive(a)["keys"], ["db", "target"])
         r = self.runner()
         r.take()
         self.assertEqual(sorted(r.taken), sorted([a, d]))  # cache is no one else's: D runs beside A

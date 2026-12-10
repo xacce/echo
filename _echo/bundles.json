@@ -61,18 +61,18 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "2698ffc4f28148b6",
-   "file:scripts/mattflow.py": "b05aec2773327e5d",
+   "file:scripts/mattflow.py": "0123abb3b1483908",
    "file:scripts/mattflow_tests.py": "a5a8a882c268690a",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "138529c44e46d101",
-   "file:skills/plan-tasks/SKILL.md": "5a5f16edc81e0069",
+   "file:skills/plan-tasks/SKILL.md": "b99e65ea329cff6c",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "21"
+  "version": "20"
  },
  "mattpocock-skills": {
   "includes": [
@@ -200,7 +200,7 @@
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "80ccc0ba4e84af27",
+   "file:knowledge/runner.md": "6b6559a8d595ee06",
    "file:scripts/runner.py": "217ce1d0d725de2a",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
    "file:scripts/runner_lib/loop.py": "01912b1646937edf"
@@ -244,15 +244,15 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "eabddbc5c64aed6f",
+   "file:knowledge/tasks.md": "ed9f32248187e92e",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "8014ddc37d180382",
+   "file:scripts/tasks.py": "914ae4af0c275227",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
-   "file:scripts/tasks_lib/exclusion.py": "a209a1e548c3c4b6",
+   "file:scripts/tasks_lib/exclusion.py": "f0343efaf9b34937",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "f8036f5b923eb372",
+   "file:scripts/tasks_lib/store.py": "2c7d6d36f49d4087",
    "file:scripts/tasks_lib/tiers.py": "565740628beb7aef",
-   "file:skills/tasks/SKILL.md": "b207ff9ed893a296",
+   "file:skills/tasks/SKILL.md": "720fe025160a857e",
    "skill:tasks tasks *": "bound"
   },
   "version": "15"

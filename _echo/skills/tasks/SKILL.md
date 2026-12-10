@@ -54,9 +54,10 @@ finish in one session and check by itself. Say in the body what is done when it 
   task adds its own (`--field exclusive=KEY` or a JSON list), and a chain holds keys as a whole (`run tasks chain ID
   exclusive KEY...`, or `release ID --exclusive KEY`; `--remove` takes them away, `chain ID exclusive` alone shows
   them). A task holds its keys from its first start until it is done or dropped (rounds, repeats and its finish
-  included; a blocked task keeps them until someone drops it); then a task depending on it (directly or along a
-  dependency path) with the same key takes the key over with no gap, so tasks in a row with a key hold it from the
-  first's start to the last's done, and nobody slips in between. A chain holds from the start of its first task
+  included; a blocked task keeps them until someone drops it); when it is done, a task depending on it (directly or
+  along a dependency path) with the same key, released by then, takes the key over with no gap, so tasks in a row
+  with a key hold it from the first's start to the last's done, and nobody slips in between. A dropped one hands
+  nothing over. A chain holds from the start of its first task
   until its root is done or dropped. The runner does not start, repeat or continue a task whose key is held elsewhere; when the key
   frees, the waiting task with the highest priority goes, then the lowest id. `list`/`show` say `waits for KEY held by
   #N`, `run tasks exclusive` lists held keys and their waiters. See docs/design/exclusion.md.

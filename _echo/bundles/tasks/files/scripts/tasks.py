@@ -79,13 +79,14 @@ Exclusion (docs/design/exclusion.md): tasks or chains that never run at the same
 or commas). A task holds the keys of its type (tasks.d: {"exclusive": {"TYPE": ["KEY", ...]}}) and of its field
 `exclusive` (a key or a list), from its first start until it is done or dropped (every round, repeat, retry and its
 finish; blocked keeps holding: dropping it releases them). A task depending on it (directly or along any dependency
-path) with the same key takes the key over when it ends, with no gap: tasks in a row with a key hold it from the
-first's start to the last's done. A chain (`chain ID exclusive KEY...`, `release --exclusive`) holds its keys from the
+path, tasks without the key in between too) with the same key, out of draft by then, takes the key over when it is
+done, with no gap: tasks in a row with a key hold it from the first's start to the last's done. A dropped holder hands
+nothing over, and a task that depends on a dropped one takes nothing. A chain (`chain ID exclusive KEY...`, `release --exclusive`) holds its keys from the
 first start of one of its tasks until its root is done or dropped; a task of the chain does not wait for the chain's
 keys. The runner starts, repeats and continues
 no task whose key another holds (a step running finishes); when a key frees, the waiting task with the highest
 priority goes, then the lowest id. `list` and `show` say `waits for KEY held by #N`; `show --json` has `exclusive`
-{keys, holds, waits}.
+{keys, holds, handed, waits}.
 Triggers (bind with `python _echo/echo.py trigger add`); scripts get ECHO_TASK_ID:
   echo:task-created    after `add`
   echo:task-changed    after edit, label, area, dep, field, section; ECHO_TASK_CHANGE names the command
@@ -273,8 +274,7 @@ def exclusive_chain(args, store: Store) -> None:
     if args.keys or args.remove:
         d = store.exclusive(args.id, args.keys, args.remove)
     else:
-        roots = store.chain_roots(args.id)
-        d = store.exclusive_of(roots[0] if len(roots) == 1 else args.id)
+        d = store.exclusive_of(store.exclusive_root(args.id))
     emit(args, d, f"chain #{d['root']}: " + (", ".join(d["keys"]) or "no keys"))
 
 
@@ -363,12 +363,12 @@ def run(args, root: Path, store: Store) -> int:
     elif c == "backlog":
         backlog(args, root, store)
     elif c == "show":
-        t = store.get(args.id, args.all)
+        t = store.get(args.id, args.all, exclusion=True)
         emit(args, t, show(t))
     elif c == "list":
         labels = [*args.label, BACKLOG] if args.backlog else args.label
         statuses = args.status or ([s for s in store.workflow.statuses if s not in GONE] if args.backlog else [])
-        found = store.find(statuses, labels, args.type, args.area, args.text, args.ready)
+        found = store.find(statuses, labels, args.type, args.area, args.text, args.ready, exclusion=True)
         if args.backlog:
             found.sort(key=lambda t: t["id"], reverse=True)
             for t in found:

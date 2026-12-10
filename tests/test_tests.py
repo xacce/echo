@@ -206,16 +206,6 @@ class GroupTests(unittest.TestCase):
             runs.keep_groups([{"group": "fake:B", "wall": 6.0, "tests": 1.0, "count": 1, "setup": 5.0}])
             self.assertEqual(list(json.loads(runs.groups_path.read_text(encoding="utf-8"))), ["fake:B"])
 
-    def test_a_journal_record_of_another_shape_is_skipped_not_fatal(self):
-        with tempfile.TemporaryDirectory() as d:
-            (Path(d) / "echo-tests").mkdir()
-            (Path(d) / "echo-tests/runs.jsonl").write_text(
-                '{"adapter": "python", "group": "fake:G", "wall": 1.0, "tests": 0.5, "at": "t"}\n'
-                '{"test": "fake:A", "commit": "c", "result": "passed", "seconds": 1.0, "at": "t"}\n', encoding="utf-8")
-            with mock.patch.object(script, "git", side_effect=lambda *a, **k: d if "--git-common-dir" in a else "c"):
-                runs = script.Runs([])
-            self.assertEqual(list(runs.by_test), ["fake:A"])
-
     def test_the_costliest_groups_are_shown_by_the_time_they_take_to_prepare(self):
         costs = [{"group": f"fake:g{i}", "wall": 5.0, "tests": 1.0, "count": 1, "setup": float(i)} for i in range(14)]
         costs.append({"group": "fake:quiet", "wall": 0.9, "tests": 0.1, "count": 1, "setup": None})

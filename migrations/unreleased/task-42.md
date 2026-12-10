@@ -1,6 +1,6 @@
 bump: minor
 
-matt-flow: the stage `human-check` is now `owner-check` (an agent reads the work as its owner; no person is involved), and a work task's notes section `human check` is now `owner notes`. Behaviour is the same. The tests bundle (8 -> 9) reads a run journal that holds records of another shape without failing. A tasks.d file or a project script that names `human-check` must say `owner-check`.
+matt-flow: the stage `human-check` is now `owner-check` (an agent reads the work as its owner; no person is involved), and a work task's notes section `human check` is now `owner notes`. Behaviour is the same. A tasks.d file or a project script that names `human-check` must say `owner-check`.
 
 Stop the runner first: one that finds an open task of an unknown type runs it without its steps and reports nothing, so its work PR never merges. Start it again at the end only if it was running (`run runner status`).
 

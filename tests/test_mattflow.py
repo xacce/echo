@@ -307,16 +307,17 @@ def seed_runs(repo: Path, *ids: str) -> None:
 
 
 def load_flow():
-    """mattflow.py from the bundle's sources, with the pr bundle's scripts it imports."""
-    pr_scripts = str(SOURCE / "bundles/pr/files/scripts")
-    sys.path.insert(0, pr_scripts)
+    """mattflow.py from the bundle's sources, with the scripts of the bundles it imports (pr, tasks)."""
+    scripts = [str(SOURCE / f"bundles/{b}/files/scripts") for b in ("pr", "tasks")]
+    sys.path[:0] = scripts
     try:
         spec = importlib.util.spec_from_file_location(
             "mattflow_unit", SOURCE / "bundles/matt-flow/files/scripts/mattflow.py")
         flow = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(flow)
     finally:
-        sys.path.remove(pr_scripts)
+        for d in scripts:
+            sys.path.remove(d)
     return flow
 
 

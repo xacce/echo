@@ -376,10 +376,14 @@ Through `python _echo/echo.py run tests`:
 | `adapter check NAME` | the adapter answers its contract: `list` prints JSON with an id and a file per test, the ids unique, `run` of one test writes its report; what is wrong is printed and the exit code is 1 |
 | `owners [--task N] [--chain C] [--area A] [--json]` | each test's owner from the catalog in git: the task that added it, its chain and areas, or `base`; nothing is listed or run |
 | `owners base` | every listed test in no catalog file goes into `base.json` (no owner): once on the dev branch when the catalog ships, then commit it |
-| `owners record --task N [--chain C] [--area A ...]` | the listed tests in no catalog file and in a file the branch changed since its base (`ECHO_PR_BASE`, as `--task`) are task N's: added to its file and committed on the current branch (only that file); other ids in no file stay unowned and are named; a workflow runs it at hand-in |
+| `owners record --task N [--chain C] [--area A ...]` | the listed tests in no catalog file and in a file the branch changed since its base (`ECHO_PR_BASE`) are task N's: added to its file and committed on the current branch (only that file); other ids in no file stay unowned and are named; a workflow runs it at hand-in |
 
-SELECT: `--tag T` (has all), `--not T` (has none), `--task` (tests in files the branch changed since main),
-`--id ID` (only these). A run that would take over 30s on a clean tree borrows free prepared slots at the same
+SELECT: `--tag T` (has all), `--not T` (has none), `--task` (the tests its chain owns in the owner
+catalog: of every catalog file the branch brought since it left the dev branch, plus its new tests not recorded yet,
+what `owners record` would take; a test it only edited that another task owns is not its own; without
+`_echo/tests/owners/base.json` it is the tests in the files the branch changed and says so on stderr),
+`--id ID` (only these), `--edited` (with the selection, the tests in a file the branch changed that `--task` leaves
+out, every speed: the ones it edited that another task or `base.json` owns; the output names them). A run that would take over 30s on a clean tree borrows free prepared slots at the same
 commit (`slots reserve --detach`), splits the tests between them by their last times and gives them back after
 (`tests.parallel`, default 4, 0: off). The split is by groups: tests that share their preparation (a unittest class,
 a .NET fixture; the adapter reports it, without one a test is its own group) go whole to one part, never divided
@@ -514,8 +518,9 @@ the plan file needs `unit` and a `tier` (or `agent` and `model`) per task; the u
 its agent and its owner check read it. Released and run by the runner:
 each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then uncommitted
 changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each work task runs
-the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow (measured) (5
-minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
+the work's tests, those its chain owns in the owner catalog and its new ones (every speed, 5 minutes in all; over
+it: back to the agent), then the project's tests but slow and very-slow (measured) and the tests the work edited that
+another task owns, every speed (`--edited`; 5 minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
 then on; `mattflow.budget`, `budget_pick`); the work also gets the costliest groups of its tests as a note, section
 `group cost`, never red (the agent reads it when the work comes back, the owner check after green); red goes back to
 the same agent session and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch (5

@@ -19,8 +19,17 @@ a run journal and a check.
   the next slower speed's limit: a median sits close to its limit, and the tags had that headroom (one red run with
   51 tests under load). A speed tag in a source is refused by lint and ignored by runs. A median
   that moves to a slower speed is no red: the test moves and echo makes a draft task to make it faster.
-- The task is the feature: tests in files the branch changed since it left main belong to the task.
-  `echo:pre-pr` runs `check --task`. After merge they are ordinary tests, selected by tags.
+- The task is the feature: its tests are the ones its chain owns in the owner catalog (below), not the ones in the
+  files it changed. The old file rule made an agent own every test in a file it touched (task 50: one edit picked the
+  whole tests/test_runner.py) and red for tests it never wrote. `echo:pre-pr` runs `check --task`. After merge
+  they are ordinary tests, selected by tags.
+- matt-flow's tests step: the task's own tests (`--task`, every speed) within its budget (300 s; over: the task's
+  problem, back to the agent); green, then the project's fast and medium tests within the budget (over: not the
+  task's problem, the agent picks the tests that matter, run within budget_pick, 180 s). The tests the task edited
+  that another task owns run there too, every speed (`--edited`: those in the files it changed that `--task` leaves
+  out), as the project's, not the task's: an agent that fixes a slow or never-measured test still sees it fail at its
+  own step, never first at the chain's end; over the budget they are not its fault either, and it picks them if they
+  matter.
 - Proof: a test passed on HEAD when its latest run on a commit whose diff to HEAD touches only ignored files
   passed. Any other change makes it stale. Dependency tracking per test is not attempted.
 - Runs are local: `<git-common-dir>/echo-tests/runs.jsonl`, shared by worktrees and slots, never pushed.
@@ -60,7 +69,7 @@ a run journal and a check.
   plus `base.json`, every id there when the catalog shipped (`tests owners base`, on the dev branch), no owner. At
   hand-in, before the tests step, matt-flow runs `tests owners record`: the adapters `list` the tests on the task's
   branch, as for any run, and every id in no catalog file whose file the branch changed since the chain's branch
-  (the files `--task` selects by) is new and written to the task's file with its chain and areas (merged with what
+  is new and written to the task's file with its chain and areas (merged with what
   the file had), committed on the task branch by echo, not the agent (only that file, so an agent's leftovers never
   ride along). It travels with the branch into dev. "In no catalog file" alone would hand the next task on a branch
   every id nobody recorded (a record that failed, a chain from before the catalog), and a wrong owner is never
@@ -70,8 +79,19 @@ a run journal and a check.
   code: a renamed test is a new id (the old one stays where it was), adapters are unchanged and nothing is read from
   test code, so an engine adapter (Unity, Unreal, Godot) needs only `list`. Without `base.json` `record` refuses:
   every test would be the first task's. A record that fails is the work's section `owners`, never red: ownership is
-  bookkeeping, not a gate. `tests owners [--task N|--chain C|--area A]` reads the files only. Selection (`--task`)
-  still goes by the files the branch changed.
+  bookkeeping, not a gate. `tests owners [--task N|--chain C|--area A]` reads the files only.
+- Selection by owner: `--task` is the tests of every catalog file (not `base.json`) the branch brought since it
+  left the dev branch, plus the new ids `record` would take now (see above). A task's branch starts from its chain's branch, so that is its own file and those of the chain's
+  tasks merged before it (the chain's tests, as the task asked); the chain's branch against dev has every task's.
+  The chain is read from git, not from a name or an argument, so every caller of `--task` (the tests step, the
+  chain's hand-in, the merge into dev, a sync, a refresh, the pre-pr check) follows with no change. The new ids
+  keep a task's tests selected before its record runs (an agent's `list --task`, a project with no workflow that
+  records). A file only tells a new id from an orphan there, never who owns a recorded test. Without
+  `base.json` every id is unrecorded and only that new-id rule decides: `--task` is then the old file rule, task 50's
+  case with it, and says so on stderr each time until `owners base` seeds the catalog (refusing would stop every
+  project without a catalog at its PR check). `chain_records` diffs against the dev branch, never `ECHO_PR_BASE`: a
+  task's base is its chain's branch, which already holds task 1's file. Areas are recorded only: no selection reads
+  them until the owner says how.
 
 ## Not done
 

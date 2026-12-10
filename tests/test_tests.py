@@ -1,3 +1,4 @@
+import ast
 import contextlib
 import importlib.util
 import io
@@ -371,6 +372,14 @@ def logged(path: Path) -> list[str]:
     return [f.read_text() for f in sorted(path.parent.glob(path.name + ".*"))]
 
 
+def flow_fast() -> tuple[str, ...]:
+    """matt-flow's FAST, the selection its tests step runs after a work's own tests: read from its source (importing
+    mattflow needs an installed project around it)."""
+    tree = ast.parse((SOURCE / "bundles/matt-flow/files/scripts/mattflow.py").read_text(encoding="utf-8"))
+    return next(ast.literal_eval(n.value) for n in tree.body
+                if isinstance(n, ast.Assign) and [getattr(t, "id", None) for t in n.targets] == ["FAST"])
+
+
 def configure(repo: Path) -> None:
     for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
         git(repo, "config", k, v)
@@ -690,6 +699,44 @@ class TestsBundleTests(unittest.TestCase):
         r = self.run_tests("check", "--not", "very-slow")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("unmeasured", r.stdout)
+
+    def seed_owners(self) -> None:
+        """The owner catalog as it ships: every test on main in base.json, committed and pushed."""
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "add", "_echo/tests/owners/base.json")
+        git(self.repo, "commit", "-q", "-m", "owners base")
+        git(self.repo, "push", "-q", "origin", "main")
+
+    def test_a_task_editing_a_big_old_test_file_runs_only_its_new_tests(self):
+        old = "".join(f"o{i}\n" for i in range(1, 9))
+        self.commit("big.fake", old)
+        self.seed_owners()
+        self.assertEqual(self.echo("run", "pr", "start", "t1").returncode, 0)
+        self.commit("big.fake", old + "n1\n")
+        r = self.run_tests("run", "--task")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran(), ["n1"])  # not the file's eight old ones: base.json owns them
+        r = self.run_tests("run", *flow_fast(), ECHO_PR_BASE="main")  # matt-flow's FAST, as its tests step runs it
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("edited, not the task's: 8 test(s) another task or base.json owns", r.stdout)
+        self.assertEqual(sorted(self.ran()[-1].split()), [f"o{i}" for i in range(1, 9)])  # unmeasured, yet they run;
+        # b1, unmeasured and not edited, counts as very-slow: FAST leaves it out
+
+    def test_a_chain_s_second_task_runs_the_first_task_s_tests_too(self):
+        self.seed_owners()
+        git(self.repo, "switch", "-q", "-c", "chain/c")
+        git(self.repo, "switch", "-q", "-c", "task/1")
+        self.commit("one.fake", "a1\n")
+        r = self.run_tests("owners", "record", "--task", "1", "--chain", "chain/c", ECHO_PR_BASE="chain/c")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "switch", "-q", "chain/c")
+        git(self.repo, "merge", "-q", "task/1")
+        git(self.repo, "switch", "-q", "-c", "task/2")
+        self.commit("two.fake", "a2\n")
+        r = self.run_tests("run", "--task", ECHO_PR_BASE="chain/c")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(" ".join(self.ran()).split()), ["a1", "a2"])  # task 1's a1 too, never b1
 
     def test_check_lists_the_tests_that_moved_on_the_branch(self):
         self.assertEqual(self.echo("run", "pr", "start", "t1").returncode, 0)

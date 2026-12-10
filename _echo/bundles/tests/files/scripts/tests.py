@@ -22,6 +22,16 @@
                             file, the ids unique; `run` of one test writes its report; says what is wrong. Each
                             call is bounded (list 15s, the test the very-slow limit plus a minute) and its whole
                             tree killed at the bound
+  owners [--task N] [--chain C] [--area A] [--json]
+                            each test's owner from the catalog (nothing is listed or run): the task that added it,
+                            its chain and areas, or `base` (it was there before the catalog); the filters together
+  owners base               every listed test in no catalog file goes into base.json (once, on the dev branch, when
+                            the catalog ships; again only for tests that came in without an owner)
+  owners record --task N [--chain C] [--area A ...]
+                            the tests listed now that are in no catalog file and in a file the branch changed
+                            since its base (as --task) are the task's: added to its file, committed on the current
+                            branch (only that file); other ids in no file stay unowned and are named; run by the
+                            workflow at hand-in
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (tests in files the current branch
 changed since it left the dev branch: the task's tests), --id ID (only these tests, NAME:ID as `list` prints
@@ -130,6 +140,16 @@ An adapter with no test yet is fine (`list` prints `[]`). `adapter check NAME` b
 test the very-slow limit plus a minute; the whole process tree is killed at the bound (an adapter that starts a build
 holds the pipes, so the kill comes first and the reading after) and the timeout is the problem it names.
 Test ids are NAME:ID.
+
+Owners: a catalog tracked in git, _echo/tests/owners/: a file per task, TASK.json {"task": N, "chain": C, "areas":
+[A, ...], "tests": [ID, ...]}, so tasks in parallel never write the same file, and base.json {"tests": [ID, ...]}:
+the tests that were there before the catalog, with no owner. At hand-in the workflow (matt-flow) runs `owners
+record`: the tests the adapters list on the task's branch that are in no catalog file and in a file the branch
+changed since its base (ECHO_PR_BASE, as --task) are new and go into the task's file, which echo commits there; it
+travels with the branch into dev like any change. Any other id in no catalog file (a record that failed, a branch
+from before the catalog) is not this task's: it stays unowned, named in the output (`owners: unowned ...`), until
+`owners base` takes it. A renamed test is a new id. Nothing is read from test code: an adapter only lists an id and
+its file. Without base.json `record` refuses (every test would be new): `owners base` on the dev branch first.
 """
 import argparse
 import contextlib
@@ -156,6 +176,9 @@ ROOT = ECHO.parent
 ADAPTERS = HERE / "test-adapters"  # echo's own, only what a bundle delivered; a project's live outside _echo
 PROJECT_ADAPTERS = "echo-adapters"  # the project's own folder: `tests.adapters` in _echo/config.json
 LIST_TIMEOUT = 15.0  # `adapter check`: seconds its `list` gets; the one test gets the very-slow limit plus a minute
+OWNERS = ECHO / "tests" / "owners"  # the owner catalog, tracked in git: TASK.json per task and base.json
+BASE = "base"  # owners/base.json: the tests there before the catalog, no owner
+UNOWNED = "owners: unowned "  # the line of `owners record` naming listed ids in no catalog file that are not the task's
 
 import machine_load  # noqa: E402
 
@@ -1511,6 +1534,105 @@ def cmd_merged(branch: str, into: str, conflicts: bool, no_decay: bool = False) 
     return 0
 
 
+def catalog() -> dict[str, dict]:
+    """The owner catalog: {file stem: its record} (base.json as BASE). A file that is no record is an error naming it
+    (conflict markers a merge left, a hand edit): the catalog is read whole or not at all."""
+    out = {}
+    for p in sorted(OWNERS.glob("*.json")) if OWNERS.exists() else []:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except ValueError as e:
+            raise TestsError(f"{rel(p)}: not JSON ({e}); fix the file, the owner catalog is read whole")
+        if not (isinstance(data, dict) and isinstance(data.get("tests"), list)
+                and all(isinstance(t, str) for t in data["tests"])):
+            raise TestsError(f"{rel(p)}: no owner record ({{\"tests\": [ID, ...], ...}}); fix the file, the owner "
+                             "catalog is read whole")
+        out[p.stem] = data
+    return out
+
+
+def owned(cat: dict[str, dict]) -> set[str]:
+    """Every test id in a catalog file: base.json's too."""
+    return {t for rec in cat.values() for t in rec["tests"]}
+
+
+def write_owners(name: str, data: dict) -> Path:
+    path = OWNERS / f"{name}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8", newline="\n")
+    return path
+
+
+def cmd_owners(task: int | None, chain: str | None, areas: list[str], as_json: bool) -> int:
+    """Each test's owner as the catalog holds it; a filter (all of them together) leaves base.json's tests out."""
+    rows = []
+    for name, rec in catalog().items():
+        mine = name != BASE
+        if task is not None and not (mine and rec.get("task") == task):
+            continue
+        if chain and not (mine and rec.get("chain") in (chain, f"chain/{chain}")):
+            continue
+        if areas and not (mine and all(a in (rec.get("areas") or []) for a in areas)):
+            continue
+        rows += [{"id": tid, "task": rec.get("task") if mine else None, "chain": rec.get("chain") if mine else None,
+                  "areas": list(rec.get("areas") or []) if mine else []} for tid in rec["tests"]]
+    rows.sort(key=lambda r: (r["id"], r["task"] or 0))
+    if as_json:
+        print(json.dumps(rows))
+        return 0
+    if not OWNERS.exists():
+        print(f"no owner catalog in {rel(OWNERS)}/ yet: `python _echo/echo.py run tests owners base` starts it",
+              file=sys.stderr)
+    for r in rows:
+        print(f"{r['id']}  " + (f"#{r['task']}  {r['chain'] or '-'}  {', '.join(r['areas']) or '-'}"
+                                if r["task"] is not None else "base"))
+    print(f"{len(rows)} test{'s' * (len(rows) != 1)}")
+    return 0
+
+
+def cmd_owners_base(tests: list[Test]) -> int:
+    """Every listed test in no catalog file into base.json: no owner. Not committed: run on the dev branch, by hand."""
+    cat = catalog()
+    new = {t.id for t in tests} - owned(cat)
+    if not new:
+        print("owners: every listed test is in the catalog already")
+        return 0
+    path = write_owners(BASE, {**cat.get(BASE, {}), "tests": sorted(set(cat.get(BASE, {}).get("tests", [])) | new)})
+    print(f"owners: {len(new)} test(s) into {rel(path)} (no owner); commit it")
+    return 0
+
+
+def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: list[str]) -> int:
+    """The listed tests in no catalog file whose file the branch changed since its base are the task's: into its file,
+    committed on the current branch. Any other id in no catalog file is not the task's: it stays unowned, named."""
+    cat = catalog()
+    if BASE not in cat:
+        raise TestsError(f"no {rel(OWNERS)}/{BASE}.json: every test would be new; run `python _echo/echo.py run "
+                         "tests owners base` on the dev branch and commit it first")
+    if not fork_point():
+        raise TestsError("no base to compare the branch with (ECHO_PR_BASE or the dev branch): the task's own tests "
+                         "are the ones in the files the branch changed")
+    have, mine = owned(cat), task_files()
+    unowned = {t.id: t.file for t in tests if t.id not in have}
+    new = {i for i, f in unowned.items() if f in mine}
+    others = sorted(set(unowned) - new)
+    if not new:
+        print("owners: no new test on this branch")
+    else:
+        old = cat.get(str(task), {})
+        path = write_owners(str(task), {"task": task, "chain": chain or old.get("chain"),
+                                        "areas": sorted(set(old.get("areas") or []) | set(areas)),
+                                        "tests": sorted(set(old.get("tests", [])) | new)})
+        git("add", "--", rel(path))
+        git("commit", "-q", "-m", f"#{task} tests: owner of {len(new)} new test(s)", "--", rel(path))
+        print(f"owners: {len(new)} new test(s) of #{task} in {rel(path)}, committed: " + ", ".join(sorted(new)))
+    if others:
+        print(f"{UNOWNED}{len(others)} test(s) in no catalog file and in no file this branch changed, so not "
+              f"#{task}'s: {', '.join(others)}; `python _echo/echo.py run tests owners base` on the dev branch gives "
+              f"them to {BASE}.json")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     p = argparse.ArgumentParser(prog="tests", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1541,7 +1663,15 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("adapter").add_subparsers(dest="adapter_cmd", required=True)
     s.add_parser("check", help="run the adapter's `list` and one `run`; says what breaks the contract").add_argument(
         "name", help="an adapter's name: echo-adapters/NAME.py or _echo/scripts/test-adapters/NAME.py")
+    s = sub.add_parser("owners", help="the owner catalog: read it (no ACTION), base, record")
+    s.add_argument("action", nargs="?", choices=("base", "record"))
+    s.add_argument("--task", type=int)
+    s.add_argument("--chain")
+    s.add_argument("--area", dest="areas", action="append", default=[])
+    s.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
+    if args.cmd == "owners" and args.action == "record" and args.task is None:
+        p.error("owners record needs --task: the task the new tests belong to")
     if args.cmd == "deps":
         return cmd_deps()
     if args.cmd == "run" and args.fill and args.budget is None:
@@ -1551,7 +1681,12 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_merged(args.branch, args.into, args.conflicts, args.no_decay)
         if args.cmd == "adapter":
             return cmd_adapter_check(args.name)
+        if args.cmd == "owners" and not args.action:
+            return cmd_owners(args.task, args.chain, args.areas, args.json)
         tests = discover()
+        if args.cmd == "owners":
+            return (cmd_owners_record(tests, args.task, args.chain, args.areas) if args.action == "record"
+                    else cmd_owners_base(tests))
         if args.cmd == "lint":
             return cmd_lint(tests, args.staged)
         if not adapters():

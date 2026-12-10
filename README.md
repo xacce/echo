@@ -374,6 +374,9 @@ Through `python _echo/echo.py run tests`:
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
 | `lint [--staged]` | every test is classified and has no speed tag |
 | `adapter check NAME` | the adapter answers its contract: `list` prints JSON with an id and a file per test, the ids unique, `run` of one test writes its report; what is wrong is printed and the exit code is 1 |
+| `owners [--task N] [--chain C] [--area A] [--json]` | each test's owner from the catalog in git: the task that added it, its chain and areas, or `base`; nothing is listed or run |
+| `owners base` | every listed test in no catalog file goes into `base.json` (no owner): once on the dev branch when the catalog ships, then commit it |
+| `owners record --task N [--chain C] [--area A ...]` | the listed tests in no catalog file and in a file the branch changed since its base (`ECHO_PR_BASE`, as `--task`) are task N's: added to its file and committed on the current branch (only that file); other ids in no file stay unowned and are named; a workflow runs it at hand-in |
 
 SELECT: `--tag T` (has all), `--not T` (has none), `--task` (tests in files the branch changed since main),
 `--id ID` (only these). A run that would take over 30s on a clean tree borrows free prepared slots at the same
@@ -416,6 +419,17 @@ shuffled window is not what counts: a too-slow the window left no time to confir
 failure stays a failure; failed and then passed alone is order-dependent, or flaky where the adapter ignores the
 order (.NET). Filler outcomes never change the exit code: the section starting with `filler at COMMIT:` lists the
 `failed`, `order-dependent`, `flaky` and `too-slow` ones for the caller to make draft tasks with the commit.
+
+Owners: a test's owner is the task that added it, kept in git in `_echo/tests/owners/`: a file per task,
+`TASK.json` (`task`, `chain`, `areas`, `tests`), so tasks in parallel never write the same file and never conflict,
+and `base.json`, the tests there before the catalog, with no owner. At hand-in, before the tests, the workflow
+(matt-flow) runs `owners record` on the task's branch: every listed test in no catalog file and in a file the branch
+changed since the chain's branch is new and goes into the task's file with its chain and areas, which echo commits
+there, not the agent; the file travels with the branch into dev like any change. Any other id in no catalog file (a
+record that failed, a branch from before the catalog) is not the task's: it stays unowned and is named, in the work's
+section `owners`, until `owners base` takes it. A renamed test is a new id. Nothing is read from test code: an adapter
+only lists an id and its file. Without `base.json` `record` refuses (every test would be new) and matt-flow writes the
+work's section `owners`, never red; so it does with a tests bundle older than 18.
 
 Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and optional
 group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in `run tests --help`).

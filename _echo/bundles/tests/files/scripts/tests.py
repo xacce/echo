@@ -1,6 +1,7 @@
 """Tests: tags, runs, and proof that the code at HEAD passed them. Run through `python _echo/echo.py run tests ...`.
 
-  list  [SELECT] [--json]   tests, their measured speed and its median, tags, state on HEAD and number of runs
+  list  [SELECT] [--json]   tests, their measured speed and its median, groups, tags, state on HEAD and number of runs
+  groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
   run   [SELECT] [--force] [--budget SECONDS]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
                             --budget: the whole run's wall clock; over it the run is killed (exit code 3)
@@ -52,10 +53,22 @@ borrows free prepared slots (bundle slots, `slots reserve --detach`) at the same
 them and this folder and gives the slots back after. "tests": {"parallel": N} caps the slots (default 4, 0: off).
 A killed run (budget) kills the adapters' whole process trees.
 
+Groups: tests that share their preparation (a unittest class, a .NET fixture) are one group. A parallel run gives
+whole groups to the parts, never part of one (exclusive tests are the exception: each runs alone). A test without a
+group is its own. After a run the costliest groups that reported their wall time are printed with their cost: the wall
+time against the sum of their tests' times; a group that also reports its setup (what its fixtures take once for all
+its tests) is judged by that, else by the difference. Only a group whose tests all passed has a cost. `groups` shows
+the last numbers, one per group, kept in <git-common-dir>/echo-tests/groups.json next to the runs; a rerun of fewer
+tests than the group has updates only the setup.
+
 Adapters run the tests of one language or runner: `_echo/scripts/test-adapters/NAME.py`, from the repo root:
-  NAME.py list              stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...]}, ...]
+  NAME.py list              stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": G}, ...]
+                            group: optional, a name of the group inside the adapter
   NAME.py run IDS REPORT    IDS: a file, one ID per line. Writes REPORT: JSON {ID: {"result": "passed" | "failed"
                             | "skipped", "seconds": N}}. A test missing from the report did not run (an error).
+                            The key "$groups" is optional: {GROUP: {"seconds": N, "setup": N}}, for each group the
+                            call ran: its wall time in this call, and setup: what its fixtures took (optional). A
+                            group run in several calls (an exclusive test is a call of its own) is summed.
                             Optional per test: "load": machine_load.between() over the test itself, in its
                             process; null: the adapter could not measure it (psutil missing). Without a load
                             the test's limit is not scaled.
@@ -66,6 +79,7 @@ import contextlib
 import fnmatch
 import importlib.util
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -97,6 +111,8 @@ LOADS = ("cpu", "gpu", "disk")
 LEVELS = ("low", "mid", "high")
 DEFAULT_IGNORE = ("*.md", "_echo/*")
 OK = ("passed", "skipped")
+GROUPS_KEY = "$groups"  # in an adapter's report: the groups' times
+GROUP_SHOWN, GROUPS_SHOWN = 1.0, 10  # a run prints the costliest groups, those with this many seconds of preparation
 PIP_FAILED = "tests: pip could not install psutil"
 NO_PSUTIL = "tests: psutil is missing"
 DEPS = "python _echo/echo.py run tests deps"
@@ -139,6 +155,8 @@ class Test:
     file: str
     tags: frozenset[str]
     speed: Speed | None = None
+    group: str = ""
+    group_size: int = 1  # the tests the adapter lists in this test's group, selected or not
 
     def __post_init__(self):
         self.speed_tags = frozenset(t for t in self.tags if t in SPEED)
@@ -148,6 +166,11 @@ class Test:
     @property
     def local_id(self) -> str:
         return self.id.split(":", 1)[1]
+
+    @property
+    def group_id(self) -> str:
+        """NAME:GROUP; a test without a group is its own."""
+        return f"{self.adapter}:{self.group}" if self.group else self.id
 
     def problems(self) -> list[str]:
         out = []
@@ -236,9 +259,15 @@ def discover() -> list[Test]:
             raise TestsError(f"adapter {a.stem}: list failed: {(r.stderr or r.stdout).strip()}")
         try:
             items = json.loads(r.stdout)
-            tests += [Test(f"{a.stem}:{t['id']}", a.stem, t["file"], frozenset(t.get("tags", []))) for t in items]
+            tests += [Test(f"{a.stem}:{t['id']}", a.stem, t["file"], frozenset(t.get("tags", [])),
+                           group=str(t.get("group") or "")) for t in items]
         except (ValueError, KeyError, TypeError) as e:
             raise TestsError(f"adapter {a.stem}: bad list output: {e}")
+    sizes: dict[str, int] = {}
+    for t in tests:
+        sizes[t.group_id] = sizes.get(t.group_id, 0) + 1
+    for t in tests:
+        t.group_size = sizes[t.group_id]
     return tests
 
 
@@ -290,11 +319,14 @@ class Runs:
         self.head = git("rev-parse", "HEAD")
         self.by_test: dict[str, list[dict]] = {}
         self._same: dict[str, bool] = {self.head: True}
+        self.groups_path = self.path.with_name("groups.json")
+        self.by_group: dict[str, dict] = {}  # the last cost of each group
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     rec = json.loads(line)
                     self.by_test.setdefault(rec["test"], []).append(rec)
+        self.by_group = self.read_groups()
 
     def same_code(self, commit: str) -> bool:
         if commit not in self._same:
@@ -331,6 +363,37 @@ class Runs:
                 if r.get("moved"):
                     rec.update(moved=r["moved"], speed=r["speed"])
                 f.write(json.dumps(rec) + "\n")
+
+    def read_groups(self) -> dict[str, dict]:
+        try:
+            got = json.loads(self.groups_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return got if isinstance(got, dict) else {}
+
+    def keep_groups(self, costs: list[dict], sizes: dict[str, int] = {}) -> None:
+        """One record per group, merged into what the file holds now (other runs write it too, in other slots) and
+        replaced whole. A run of fewer tests than the group has (sizes) updates only the setup of a record."""
+        if not costs:
+            return
+        kept = self.read_groups()
+        for c in costs:
+            old = kept.get(c["group"])
+            if old and c["count"] < sizes.get(c["group"], c["count"]):
+                c = {**old, "setup": old.get("setup") if c.get("setup") is None else c["setup"]}
+            kept[c["group"]] = c
+        self.by_group = kept
+        self.groups_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.groups_path.with_name(f"groups.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(kept, indent=1), encoding="utf-8")
+        for attempt in range(10):  # a reader holding the file open can refuse the replace for a moment (Windows)
+            try:
+                os.replace(tmp, self.groups_path)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.05)
 
 
 def select(tests: list[Test], tags: list[str], nots: list[str], task: bool, ids: list[str] = (),
@@ -388,8 +451,9 @@ class Run:
     def left(self) -> float | None:
         return None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
 
-    def call(self, folder: Path, adapter: str, tests: list[Test]) -> dict[str, dict]:
-        """The adapter of `folder` on the tests; over the budget: killed, the tests it did not report time out."""
+    def call(self, folder: Path, adapter: str, tests: list[Test]) -> tuple[dict[str, dict], dict[str, dict]]:
+        """The adapter of `folder` on the tests: (the tests' results, the groups' times by group id). Over the budget:
+        killed, the tests it did not report time out."""
         got = {}
         if not self.over.is_set():
             with tempfile.TemporaryDirectory() as d:
@@ -407,6 +471,12 @@ class Run:
                     got = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
                 except ValueError:
                     got = {}
+        walls = {}
+        for g, w in (got.pop(GROUPS_KEY, None) or {}).items():
+            if isinstance(w, dict) and isinstance(w.get("seconds"), (int, float)):
+                walls[f"{adapter}:{g}"] = {"seconds": float(w["seconds"]),
+                                           "setup": float(w["setup"]) if isinstance(w.get("setup"), (int, float))
+                                           else None}
         out = {}
         for t in tests:
             r = got.get(t.local_id)
@@ -414,7 +484,7 @@ class Run:
                 out[t.id] = {"result": TIMEOUT if self.over.is_set() else "missing"}
                 continue
             out[t.id] = self.judge(t, r)
-        return out
+        return out, walls
 
     def judge(self, t: Test, r: dict) -> dict:
         """A passed test over its allowed limit x the load's multiplier is too-slow; over the bare one only: under_load.
@@ -454,6 +524,14 @@ def batches(tests: list[Test]) -> list[tuple[str, list[Test]]]:
     return list(shared.items()) + alone
 
 
+def by_group(tests: list[Test]) -> list[list[Test]]:
+    """The tests in their groups, in the order of the first test of each."""
+    groups: dict[str, list[Test]] = {}
+    for t in tests:
+        groups.setdefault(t.group_id, []).append(t)
+    return list(groups.values())
+
+
 def estimate(t: Test, runs: "Runs", limits: dict[str, float]) -> float:
     """The test's last time, else its limit."""
     for rec in reversed(runs.by_test.get(t.id, [])):
@@ -462,14 +540,26 @@ def estimate(t: Test, runs: "Runs", limits: dict[str, float]) -> float:
     return t.limit(limits)
 
 
+def preparation(c: dict) -> float:
+    """What a group costs once for all its tests: its setup, else its wall time beyond its tests'."""
+    return float(c["setup"]) if c.get("setup") is not None else max(0.0, c["wall"] - c["tests"])
+
+
+def overhead(t: Test, runs: "Runs") -> float:
+    """What the group of the test cost to prepare in its last run (0: unknown)."""
+    c = runs.by_group.get(t.group_id)
+    return preparation(c) if c else 0.0
+
+
 def split(tests: list[Test], n: int, cost) -> list[list[Test]]:
-    """n parts of about the same time (the longest test first, into the part that has the least), in their order."""
+    """n parts of about the same time (the longest group first, into the part that has the least), in their order.
+    A group goes whole into one part; cost(group) is its time."""
     parts = [[] for _ in range(n)]
     load = [0.0] * n
-    for t in sorted(tests, key=cost, reverse=True):
+    for g in sorted(by_group(tests), key=cost, reverse=True):
         i = load.index(min(load))
-        parts[i].append(t)
-        load[i] += cost(t)
+        parts[i] += g
+        load[i] += cost(g)
     order = {t.id: i for i, t in enumerate(tests)}
     return [sorted(p, key=lambda t: order[t.id]) for p in parts if p]
 
@@ -496,21 +586,45 @@ def give_back(folders: list[Path]) -> None:
                        capture_output=True)
 
 
-def execute(todo: list[Test], runs: "Runs", run: Run, clean: bool) -> dict[str, dict]:
-    """The shared tests split between this folder and borrowed slots, in parallel; then the exclusive ones here."""
+def add_walls(into: dict[str, dict], more: dict[str, dict]) -> None:
+    """A group run in several calls (an exclusive test is a call of its own) costs the sum of them."""
+    for g, w in more.items():
+        old = into.get(g)
+        if old is None:
+            into[g] = dict(w)
+            continue
+        old["seconds"] += w["seconds"]
+        if w["setup"] is not None:
+            old["setup"] = w["setup"] + (old["setup"] or 0.0)
+
+
+def execute(todo: list[Test], runs: "Runs", run: Run,
+            clean: bool) -> tuple[dict[str, dict], dict[str, dict]]:
+    """The shared tests split between this folder and borrowed slots, in parallel; then the exclusive ones here.
+    Returns the results and the groups' times."""
     shared = [t for t in todo if "exclusive" not in t.tags]
     alone = [t for t in todo if "exclusive" in t.tags]
-    cost = lambda t: estimate(t, runs, run.limits)  # noqa: E731
-    want = int(settings().get("parallel", PARALLEL)) if clean and sum(map(cost, shared)) > PARALLEL_FROM else 0
-    extra = borrow(min(want, len(shared) - 1))
+    cost = lambda g: sum(estimate(t, runs, run.limits) for t in g) + overhead(g[0], runs)  # noqa: E731
+    groups = by_group(shared)
+    total, longest = sum(map(cost, groups)), max(map(cost, groups), default=0.0)
+    want = int(settings().get("parallel", PARALLEL)) if clean and total > PARALLEL_FROM else 0
+    # a part is worth a slot only while the longest group leaves room for it
+    extra = borrow(min(want, len(groups) - 1, math.ceil(total / longest) - 1 if longest else 0))
     results: dict[str, dict] = {}
+    walls: dict[str, dict] = {}
+    lock = threading.Lock()
+
+    def took(got: tuple[dict[str, dict], dict[str, dict]]) -> None:
+        with lock:
+            results.update(got[0])
+            add_walls(walls, got[1])
     try:
         if extra:
             print(f"running in parallel: this folder and {len(extra)} slot(s)", flush=True)
 
         def part(folder: Path, tests: list[Test]) -> None:
             for adapter, group in batches(tests):
-                results.update(run.call(folder, adapter, group))
+                took(run.call(folder, adapter, group))
         threads = [threading.Thread(target=part, args=(f, p))
                    for f, p in zip([ROOT, *extra], split(shared, 1 + len(extra), cost))]
         for th in threads:
@@ -520,8 +634,54 @@ def execute(todo: list[Test], runs: "Runs", run: Run, clean: bool) -> dict[str, 
     finally:
         give_back(extra)
     for adapter, group in batches(alone):
-        results.update(run.call(ROOT, adapter, group))
-    return results
+        took(run.call(ROOT, adapter, group))
+    return results, walls
+
+
+def group_costs(results: dict[str, dict], tests: list[Test], walls: dict[str, dict]) -> list[dict]:
+    """The cost of each group that reported its times and whose tests of this run all passed (a broken group's wall
+    time is not its cost): {group, wall, tests (the sum of the tests' times), count, setup (None: not reported)}."""
+    members: dict[str, list[Test]] = {}
+    for t in tests:
+        members.setdefault(t.group_id, []).append(t)
+    costs = []
+    for g, w in walls.items():
+        ts = members.get(g, [])
+        rs = [results.get(t.id) or {} for t in ts]
+        if not ts or any(r.get("result") not in OK or not isinstance(r.get("seconds"), (int, float)) for r in rs):
+            continue
+        costs.append({"group": g, "wall": round(w["seconds"], 3), "tests": round(sum(r["seconds"] for r in rs), 3),
+                      "count": len(ts), "setup": None if w["setup"] is None else round(w["setup"], 3)})
+    return costs
+
+
+def cost_line(c: dict) -> str:
+    n = f"{c['count']} test{'s' * (c['count'] != 1)}"
+    prep = f"{c['setup']:.1f}s setup" if c.get("setup") is not None else f"{preparation(c):.1f}s overhead"
+    return f"{c['group']}: {c['wall']:.1f}s wall, {c['tests']:.1f}s in its {n}, {prep}"
+
+
+def costliest(costs: list[dict], every: bool = False) -> list[dict]:
+    """The groups worth a line: the most to prepare first, the top GROUPS_SHOWN with GROUP_SHOWN seconds or more."""
+    ordered = sorted(costs, key=preparation, reverse=True)
+    return ordered if every else [c for c in ordered if preparation(c) >= GROUP_SHOWN][:GROUPS_SHOWN]
+
+
+def print_costs(costs: list[dict], header: bool = True, every: bool = False) -> None:
+    shown = costliest(costs, every)
+    if shown and header:
+        print("groups' cost (wall time against the sum of the tests' times):")
+    for c in shown:
+        print(("  " if header else "") + cost_line(c))
+
+
+def cmd_groups(tests: list[Test], runs: Runs, every: bool = False) -> int:
+    known = {t.group_id: runs.by_group[t.group_id] for t in tests if t.group_id in runs.by_group}
+    print_costs(list(known.values()), header=False, every=every)
+    if not costliest(list(known.values()), every):
+        print("no group cost worth a line for these tests (a group reports its times after a run; --all shows "
+              "every one)", file=sys.stderr)
+    return 0
 
 
 def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False) -> int:
@@ -534,8 +694,9 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False) -> int:
         n = len(runs.by_test.get(t.id, []))
         problems = t.lint()  # once per test: it sorts and joins
         mark = f"  UNCLASSIFIED: {'; '.join(problems)}" if problems else ""
-        print(f"{t.id}  {t.speed.text()}  [{' '.join(sorted(t.tags))}]  {runs.state(t.id)}, {n} run{'s' * (n != 1)}"
-              f"{mark}")
+        group = f"group {t.group}  " if t.group else ""
+        print(f"{t.id}  {t.speed.text()}  [{' '.join(sorted(t.tags))}]  {group}{runs.state(t.id)}, "
+              f"{n} run{'s' * (n != 1)}{mark}")
     print(f"{len(tests)} test{'s' * (len(tests) != 1)}")
     return 0
 
@@ -637,7 +798,7 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     changed = dirty(runs.globs)
     cfg = settings()
     run = Run(budget, limits_of(cfg), load_cap(cfg))
-    results = execute(todo, runs, run, clean=not changed)
+    results, walls = execute(todo, runs, run, clean=not changed)
     moved = settle(todo, runs, run.limits, results)
     bad = {tid: r for tid, r in results.items() if r["result"] not in OK}
     for tid, r in results.items():
@@ -657,6 +818,8 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
               "speed did not move): run it again. When it stays over, make the test (or the code it runs) faster; "
               "its speed is measured from its runs, never set by a tag")
     print(f"{len(results) - len(bad)} passed or skipped, {len(bad)} failed or not run")
+    costs = group_costs(results, todo, walls)
+    print_costs(costs)
     for line in unscaled(todo, results):
         print(line)
     if run.over.is_set():
@@ -670,6 +833,7 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
               "commit and run again to prove these tests")
     else:
         runs.append({tid: r for tid, r in results.items() if r["result"] != TIMEOUT})
+        runs.keep_groups(costs, {t.group_id: t.group_size for t in todo})
     return 3 if run.over.is_set() else 1 if bad else 0
 
 
@@ -780,8 +944,10 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     p = argparse.ArgumentParser(prog="tests", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("list", "run", "check"):
+    for name in ("list", "groups", "run", "check"):
         s = sub.add_parser(name)
+        if name == "groups":
+            s.add_argument("--all", action="store_true")
         s.add_argument("--tag", action="append", default=[])
         s.add_argument("--not", dest="nots", action="append", default=[])
         s.add_argument("--task", action="store_true")
@@ -816,6 +982,8 @@ def main(argv: list[str] | None = None) -> int:
         tests = chosen
         if args.cmd == "list":
             return cmd_list(tests, runs, args.json)
+        if args.cmd == "groups":
+            return cmd_groups(tests, runs, args.all)
         if args.cmd == "run":
             return cmd_run(tests, runs, args.force, args.budget)
         return cmd_check(tests, runs, argv[1:])

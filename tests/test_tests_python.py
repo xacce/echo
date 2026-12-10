@@ -75,6 +75,23 @@ class ParseTests(unittest.TestCase):
         self.assertEqual([i for i, _, _ in python.parse(src, "m")], ["m.A.test_a"])
 
 
+PREPARED = '''import time
+import unittest
+
+
+class Prepared(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): time.sleep(0.4)
+
+    @classmethod
+    def tearDownClass(cls): time.sleep(0.2)
+
+    def test_a(self): pass
+
+    def test_b(self): time.sleep(0.1)
+'''
+
+
 class RunTests(unittest.TestCase):
     """The adapter installed in a project: list, then a run of every test, a group per process."""
 
@@ -104,6 +121,7 @@ class RunTests(unittest.TestCase):
             r = self.adapter("run", str(Path(d) / "ids.txt"), str(Path(d) / "report.json"))
             report = json.loads((Path(d) / "report.json").read_text(encoding="utf-8"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        groups = report.pop("$groups")  # each group's process: wall time and setup
         self.assertEqual({i: v["result"] for i, v in report.items()}, {
             "pkg.test_sample.Good.test_passes": "passed",
             "pkg.test_sample.Good.test_fails": "failed",
@@ -111,10 +129,46 @@ class RunTests(unittest.TestCase):
             "pkg.test_sample.Broken.test_never": "failed",
         })
         self.assertIn("setup", r.stdout)  # a failing group's output is shown
+        self.assertEqual(sorted(groups), ["pkg.test_sample.Broken", "pkg.test_sample.Good"])
+        self.assertTrue(all(g["seconds"] >= g["setup"] >= 0 for g in groups.values()), groups)
         if importlib.util.find_spec("psutil"):  # each test's load over its own span, for the runner's limit
             load = report["pkg.test_sample.Good.test_passes"]["load"]
             self.assertEqual(set(load), {"cpu", "own", "disk"})
             self.assertTrue(all(0 <= v <= 1 for v in load.values()), load)
+
+    def prepared(self, **config):
+        """A package of one class whose fixtures take a while (setUpClass 0.4s, tearDownClass 0.2s), as the only one."""
+        (self.root / "pkg2").mkdir()
+        (self.root / "pkg2/__init__.py").write_text("", encoding="utf-8")
+        (self.root / "pkg2/test_prepared.py").write_text(PREPARED, encoding="utf-8")
+        (self.root / "_echo/tests-python.json").write_text(json.dumps({"dirs": ["pkg2"], **config}), encoding="utf-8")
+
+    def run_all(self) -> dict:
+        ids = [t["id"] for t in json.loads(self.adapter("list").stdout)]
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "ids.txt").write_text("\n".join(ids), encoding="utf-8")
+            r = self.adapter("run", str(Path(d) / "ids.txt"), str(Path(d) / "report.json"))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return json.loads((Path(d) / "report.json").read_text(encoding="utf-8"))
+
+    def test_the_wall_time_of_a_group_holds_its_setup_apart_from_its_tests(self):
+        self.prepared()
+        report = self.run_all()
+        group = report.pop("$groups")["pkg2.test_prepared.Prepared"]
+        tests = sum(v["seconds"] for v in report.values())
+        self.assertGreaterEqual(group["setup"], 0.6)  # setUpClass and tearDownClass, not the tests' 0.1s
+        self.assertLess(tests, group["setup"])
+        self.assertGreaterEqual(group["seconds"], group["setup"] + tests)  # the process holds both and its start
+        self.assertTrue(all(set(v) - {"load"} == {"result", "seconds"} for v in report.values()), report)
+
+    def test_with_a_process_per_test_no_test_has_a_group(self):
+        self.prepared(isolate="test")
+        listed = json.loads(self.adapter("list").stdout)
+        self.assertEqual(len(listed), 2)
+        self.assertTrue(all("group" not in t for t in listed), listed)
+        report = self.run_all()
+        self.assertEqual({v["result"] for v in report.values()}, {"passed"})
+        self.assertNotIn("$groups", report)
 
 
 if __name__ == "__main__":

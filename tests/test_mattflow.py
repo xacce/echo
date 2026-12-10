@@ -1,8 +1,10 @@
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -74,7 +76,7 @@ if t["type"] == "work":
     if not os.environ["ECHO_AGENT_RESUME"]:
         commit("task" + tid + ".txt", "work")
         if t["title"] == "Tested":
-            commit("t.fake", "t1\\nv1")  # no speed tags: v1's first run measures it very-slow
+            commit("t.fake", "t1 group=g1\\nv1")  # no speed tags: v1's first run measures it very-slow
         if t["title"] == "Login API":
             tasks("finding", tid, "the session cache is global")
         if t["title"] == "Login form":
@@ -212,9 +214,37 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual(self.task(3)["fields"]["rounds"], 2)
         self.assertEqual(self.task(1)["fields"]["merged"], True)
 
+    def test_a_human_check_from_before_is_retyped_and_still_finishes(self):
+        # the project's state before the upgrade: the check has the old type and the work its old section; then the
+        # steps of migrations/unreleased/task-42.md: retype, move the section, and the runner runs the chain to the end
+        plan = self.tmp / "plan.json"
+        plan.write_text(json.dumps({"name": "login", "title": "Login", "tasks": [
+            {"key": "api", "title": "Login API", "body": "POST /login.", "test_wishes": "An empty password."}]}),
+            encoding="utf-8")
+        made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
+        check, work = made["tasks"]["api"]["check"], made["tasks"]["api"]["work"]
+        self.run_echo("tasks", "edit", str(check), "--type", "human-check")
+        self.run_echo("tasks", "section", str(work), "human check", "I'd rather name the handler login.")
+        self.run_echo("tasks", "edit", str(check), "--type", "owner-check")
+        self.run_echo("tasks", "section", str(work), "owner notes", "I'd rather name the handler login.")
+        self.run_echo("tasks", "section", str(work), "human check", "--remove")
+        self.run_echo("tasks", "release", str(made["end"]))
+        self.run_echo("runner", "start", "--once")
+
+        self.assertEqual({t: self.task(t)["status"] for t in range(1, made["end"] + 1)},
+                         dict.fromkeys(range(1, made["end"] + 1), "done"))
+        self.assertEqual(self.task(check)["type"], "owner-check")
+        names = [s["name"] for s in self.task(work)["sections"]]
+        self.assertIn("owner notes", names)
+        self.assertNotIn("human check", names)
+        calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn(check, {c["task"] for c in calls if c["type"] == "owner-check"})  # ran as the owner check
+        self.assertEqual(json.loads((self.tmp / "gh.json").read_text(encoding="utf-8"))["task/1"]["state"], "MERGED")
+
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
-# FAKE_SLEEP=id=N,... sleeps that long on them; each reports the seconds of SECONDS (its measured speed).
+# FAKE_SLEEP=id=N,... sleeps that long on them; each reports the seconds of SECONDS (its measured speed). A
+# `group=G` word is the test's group; FAKE_GROUP_SECONDS=G=N,... is the wall time of G.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
@@ -224,8 +254,10 @@ if sys.argv[1] == "list":
     for f in files:
         for line in Path(f).read_text().splitlines():
             if line.strip():
-                tid, *tags = line.split()
-                items.append({"id": tid, "file": f, "tags": tags})
+                tid, *words = line.split()
+                tags = [w for w in words if not w.startswith("group=")]
+                group = next((w[6:] for w in words if w.startswith("group=")), None)
+                items.append({"id": tid, "file": f, "tags": tags, **({"group": group} if group else {})})
     print(json.dumps(items))
 else:
     ids = Path(sys.argv[2]).read_text().split()
@@ -239,7 +271,16 @@ else:
     if once.exists() and once.read_text().strip() in ids:
         fail.append(once.read_text().strip())
         once.unlink()
+    walls = dict(x.split("=") for x in os.environ.get("FAKE_GROUP_SECONDS", "").split(",") if x)
+    group_of = {}
+    for f in files:
+        for line in Path(f).read_text().splitlines():
+            tid, *words = line.split() or [""]
+            group_of[tid] = next((w[6:] for w in words if w.startswith("group=")), None)
     report = {i: {"result": "failed" if i in fail else "passed", "seconds": SECONDS.get(i, 0.1)} for i in ids}
+    ran = {group_of.get(i) for i in ids} & set(walls)
+    if ran:
+        report["$groups"] = {g: {"seconds": float(walls[g])} for g in ran}
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
 SECONDS = {"b1": 0.1, "t1": 0.1, "z1": 2.0, "s1": 10.0, "v1": 100.0}  # fast, fast, medium, slow, very-slow
@@ -255,6 +296,60 @@ def seed_runs(repo: Path, *ids: str) -> None:
         for i in ids:
             f.write(json.dumps({"test": f"fake:{i}", "commit": "seed", "result": "passed", "seconds": SECONDS[i],
                                 "load": None, "multiplier": 1.0}) + "\n")
+
+
+def load_flow():
+    """mattflow.py from the bundle's sources, with the pr bundle's scripts it imports."""
+    pr_scripts = str(SOURCE / "bundles/pr/files/scripts")
+    sys.path.insert(0, pr_scripts)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "mattflow_unit", SOURCE / "bundles/matt-flow/files/scripts/mattflow.py")
+        flow = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(flow)
+    finally:
+        sys.path.remove(pr_scripts)
+    return flow
+
+
+class GroupNoteTests(unittest.TestCase):
+    """The note about the work's groups: numbers when there are, none (and no stale note) when there are not."""
+
+    def setUp(self):
+        self.flow = load_flow()
+        self.asked, self.calls, self.sections = [], [], []
+        self.answer = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.flow.echo = lambda *a, **k: self.asked.append((a, k)) or self.answer
+        self.flow.tasks = self.tasks
+
+    def tasks(self, *a):
+        self.calls.append(a)
+        return {"sections": [{"name": n} for n in self.sections]} if a[0] == "show" else None
+
+    def note(self):
+        self.flow.group_note({"id": 7}, Path("slot"), "origin/chain/x")
+
+    def test_the_numbers_of_the_work_s_own_groups_become_a_note(self):
+        self.answer.stdout = "fake:g1: 3.0s wall, 1.0s in its 2 tests, 2.0s overhead\n"
+        self.note()
+        (args, kwargs), = self.asked
+        self.assertEqual(args, ("tests", "groups", "--task"))  # the groups of the tests of the work's files only
+        self.assertEqual((kwargs["cwd"], kwargs["env"]), (Path("slot"), {"ECHO_PR_BASE": "origin/chain/x"}))
+        (call,) = self.calls
+        self.assertEqual(call[:3], ("section", "7", "group cost"))
+        self.assertIn("A note, not a failure", call[3])
+        self.assertTrue(call[3].endswith("fake:g1: 3.0s wall, 1.0s in its 2 tests, 2.0s overhead"))
+
+    def test_no_numbers_no_note_and_no_error(self):
+        self.note()  # an adapter without group times: the command prints nothing
+        self.answer.returncode = 1  # an older tests bundle: no such command
+        self.note()
+        self.assertEqual([c for c in self.calls if c[0] == "section"], [])  # it only looked for a stale note
+
+    def test_a_note_of_an_earlier_round_goes_when_the_numbers_do(self):
+        self.sections = ["group cost", "other"]
+        self.note()
+        self.assertEqual(self.calls, [("show", "7"), ("section", "7", "group cost", "--remove")])
 
 
 class MattFlowDevBranchTests(MattFlowTests):
@@ -314,7 +409,7 @@ class MattFlowTestsTests(MattFlowTests):
 
     def env(self) -> dict:
         return {**super().env(), "FAKE_RUN_LOG": str(self.run_log), "FAKE_FAIL": "s1",
-                "FAKE_FAIL_ONCE": str(self.tmp / "once"), **getattr(self, "extra_env", {})}
+                "FAKE_FAIL_ONCE": str(self.tmp / "once"), "FAKE_GROUP_SECONDS": "g1=3", **getattr(self, "extra_env", {})}
 
     test_chain_from_plan_to_main = None  # covered without the tests bundle
 
@@ -338,6 +433,10 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "t1 v1", "b1", "s1"])
         self.assertEqual(self.task(2)["fields"]["rounds"], 1)
         self.assertNotIn("tests", [s["name"] for s in self.task(1)["sections"]])
+        note = next(s["text"] for s in self.task(1)["sections"] if s["name"] == "group cost")  # a note, no red
+        self.assertIn("A note, not a failure", note)
+        self.assertIn("fake:g1: 3.0s wall, 0.1s in its 1 test, 2.9s overhead", note)
+        self.assertNotIn("fake:b1", note)  # only the groups of the work's own tests
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
         self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])
@@ -372,5 +471,21 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "b1 z1", "b1", "s1"])
 
 
+class OwnerCheckWordTests(unittest.TestCase):
+    def test_no_human_check_is_left_outside_the_released_migrations(self):
+        # allowed: released migrations (their own text), this task's migration (it retypes the old names) and this
+        # file (the retype test names them)
+        r = subprocess.run(["git", "grep", "-l", "-i", "-E", "human[ -]check", "--", "."], cwd=SOURCE,
+                           capture_output=True, text=True, encoding="utf-8")
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        def released(f: str) -> bool:
+            parts = f.removeprefix("_echo/").split("/")
+            return parts[0] == "migrations" and parts[1][:1].isdigit()
+        left = [f for f in r.stdout.split() if not (
+            released(f) or f in ("migrations/unreleased/task-42.md", "tests/test_mattflow.py"))]
+        self.assertEqual(left, [])
+
+
 if __name__ == "__main__":
     unittest.main()
+

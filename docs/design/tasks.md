@@ -112,7 +112,7 @@ slots, git or PRs.
 
 - Area `tasks.plan` (a child of the tasks bundle's area `tasks`) with grilling, domain-modeling, to-spec and
   plan-tasks bound. plan-tasks (Matt's to-tickets rewritten) slices the spec into vertical slices with `after` edges and test wishes, shows them to the user, then
-  `run mattflow plan FILE.json` makes the chain: per slice a `work` task and a `owner-check` task depending on it;
+  `run mattflow plan FILE.json` makes the chain: per slice a `work` task and an `owner-check` task depending on it;
   a slice with `after` depends on those slices' owner checks; a `chain-end` task depends on every owner check.
   All drafts; the user's word releases the chain.
 - Branches: `chain/<name>` from main; each work task on `task/<id>` from it, in a slot that stays reserved until

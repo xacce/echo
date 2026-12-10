@@ -216,7 +216,7 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual(self.task(cid)["type"], "owner-check")
         log = self.run_echo("runner", "start", "--once")
         self.assertEqual(self.task(cid)["status"], "done", log)
-        self.assertEqual(self.task(cid)["fields"]["merged"], True)  # OK: the check finished and merged the work
+        self.assertEqual(self.task(wid)["fields"]["merged"], True)  # OK: the check finished and merged the work
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;

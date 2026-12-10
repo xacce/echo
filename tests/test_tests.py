@@ -635,6 +635,37 @@ class TestsBundleTests(unittest.TestCase):
         self.run_tests("merged", "chain", "--into", "main")  # its runs were handed in: now everything decays
         self.assertEqual(self.actual(), {"t1": 0.9, "t2": 0.5, "b1": 0.0})
 
+    def test_no_decay_hands_in_a_side_branch_s_runs_and_takes_nothing(self):
+        self.commit("more.fake", "t1\nt2\n")
+        git(self.repo, "checkout", "-q", "-b", "refresh/1")  # a tests refresh: runs on a branch of its own, no code
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)
+        git(self.repo, "checkout", "-q", "main")
+        self.actuality({"t2": 0.8, "b1": 0.05}, branch="main")
+        r = self.run_tests("merged", "refresh/1", "--into", "main", "--no-decay")
+        self.assertIn("refresh/1 merged into main: 1 test(s) run on it handed in", r.stdout)
+        self.assertIn("(no decay: --no-decay)", r.stdout)
+        self.assertEqual(self.actual(), {"t1": 1.0, "t2": 0.8, "b1": 0.05})  # t2 and b1 lost nothing
+
+    def test_a_refresh_run_raises_what_it_ran_on_dev_and_never_picks_very_slow(self):
+        """The commands of a tests-refresh task: on a branch of its own at dev's head, `run --task --fill` (nothing is
+        the branch's own, so only the filler runs), then `merged --no-decay`."""
+        self.commit("more.fake", "t1\nt2\nt3\n")
+        seconds = "t1=1,t2=1,t3=20,b1=1"  # t3: measured very-slow by its first run
+        self.assertEqual(self.run_tests("run", FAKE_SECONDS=seconds).returncode, 0)
+        self.commit("code.txt")
+        git(self.repo, "checkout", "-q", "-b", "refresh/1")
+        self.actuality({"t1": 0.1, "t2": 0.2, "t3": 0.0, "b1": 0.9})
+        before = len(self.ran())
+        r = self.run_tests("run", "--task", "--budget", "20", "--fill", FAKE_SECONDS=seconds, ECHO_PR_BASE="main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        head = out(self.repo, "rev-parse", "HEAD")
+        self.assertIn(f"filler at {head}: 3 ran, all passed (never red)", r.stdout)
+        self.assertEqual(sorted(" ".join(self.ran()[before:]).split()), ["b1", "t1", "t2"])  # t3: very-slow, never
+        git(self.repo, "checkout", "-q", "main")
+        r = self.run_tests("merged", "refresh/1", "--into", "main", "--no-decay")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.actual(), {"t1": 1.0, "t2": 1.0, "b1": 1.0, "t3": 0.0})  # what it ran is up, nothing lost
+
 
 if __name__ == "__main__":
     unittest.main()

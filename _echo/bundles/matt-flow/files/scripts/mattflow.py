@@ -109,11 +109,12 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
 - tests-slow: only in chains planned before (plan no longer makes it): no model; in a slot on the chain's branch the
   chain's tests (but very-slow) and every slow test; failures go to the chain-end task as the section `slow tests`;
   done either way.
+- tests-refresh: stale tests (see mattrefresh.py): a draft after a merge into dev, a script session, no model.
 The dev branch is `branches.dev` in _echo/config.json (default: the main branch): chains start from it and their
 last PR goes into it.
 Settings: "mattflow" in _echo/config.json: findings_agent and findings_model (both, or neither: the tier junior
 filters the findings), budget (300 seconds), budget_pick (180 seconds), budget_end (600 seconds),
-merge_retry_seconds (60), budget_release (1800 seconds).
+merge_retry_seconds (60), budget_release (1800 seconds); mattrefresh.py has its own.
 """
 import json
 import os
@@ -955,10 +956,14 @@ def fill_end(task: dict, cwd: Path, base: str, left: float) -> None:
               "on. Its output:\n" + out[-TAIL:])
         return
     tasks("field", str(task["id"]), "filled", json.dumps(head))
-    commit, lines = found
+    tasks("section", str(task["id"]), "filler", filler_report(task, *found))
+
+
+def filler_report(task: dict, commit: str, lines: list[str]) -> str:
+    """The text of a task's section `filler`: its first line, then each test to fix with its draft task."""
     made = [filler_task(task, commit, line) for line in lines]
     head_line = f"{FILLER}{commit}: " + (f"{len(made)} to fix" if made else "nothing to fix")
-    tasks("section", str(task["id"]), "filler", "\n".join([head_line, *made]))
+    return "\n".join([head_line, *made])
 
 
 def filler_found(out: str) -> tuple[str, list[str]] | None:
@@ -977,15 +982,16 @@ def filler_found(out: str) -> tuple[str, list[str]] | None:
 
 
 def filler_task(end: dict, commit: str, line: str) -> str:
-    """A draft task for the filler's line `KIND: ID (...)`, labelled with the chain (a label only: it is no dependency
-    of the chain, nothing waits for it). One task per test and kind: when one that is not gone (GONE: done, dropped,
-    closed) has the title, this chain's line and commit go into its section `seen again`. What was done, a line for
-    the section `filler`."""
+    """A draft task for the filler's line `KIND: ID (...)` of a chain's hand-in (labelled with the chain: a label only,
+    it is no dependency of the chain, nothing waits for it) or of a tests refresh (`end` has no chain). One task per
+    test and kind: when one that is not gone (GONE: done, dropped, closed) has the title, this run's line and commit
+    go into its section `seen again`. What was done, a line for the section `filler`."""
     kind, _, rest = line.partition(": ")
     test = rest.split(" ", 1)[0]
     title = FILLER_TITLES.get(kind, "fix test {}").format(test)
-    chain = end["fields"]["chain"]
-    seen = f"{chain} (task #{end['id']}) at commit {commit}: {line}"
+    chain = end["fields"].get("chain")
+    source = f"{chain}'s hand-in" if chain else "the tests refresh"
+    seen = f"{chain or 'tests refresh'} (task #{end['id']}) at commit {commit}: {line}"
     try:  # read, then add: two hand-ins finishing at once can both make the task (a rare duplicate, accepted)
         same = [t for t in tasks("list") or [] if t["title"] == title and t["status"] not in GONE]
         if same:
@@ -993,12 +999,12 @@ def filler_task(end: dict, commit: str, line: str) -> str:
             before = section(tasks("show", sid), "seen again")
             tasks("section", sid, "seen again", "\n".join(x for x in (before, seen) if x))
             return f"{line}: task #{sid} is already there (this commit added to it)"
-        body = (f"The filler of {chain}'s hand-in (task #{end['id']}) ran test {test} at commit {commit}: {line}. Find "
+        body = (f"The filler of {source} (task #{end['id']}) ran test {test} at commit {commit}: {line}. Find "
                 "out whether the code or the test is wrong and fix that cause; never loosen or skip a test, never tag "
                 f"a speed. Run it: `python _echo/echo.py run tests run --id {test}`.")
         # `tests`: as tests.py's "make test ID faster" drafts; `run tasks list --label tests` lists every test to fix
-        made = tasks("add", title, "--tier", FILLER_TIER, "--label", f"chain:{chain.split('/', 1)[1]}",
-                     "--label", "tests", "--body", body)
+        labels = (*(("--label", f"chain:{chain.split('/', 1)[1]}") if chain else ()), "--label", "tests")
+        made = tasks("add", title, "--tier", FILLER_TIER, *labels, "--body", body)
     except FlowError as e:  # the filler never blocks the hand-in
         return f"{line}: no task made: {e}"
     return f"{line}: draft task #{made['id']}"

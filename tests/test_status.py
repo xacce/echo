@@ -108,7 +108,7 @@ class StatusTests(unittest.TestCase):
     def test_core_alone_prints_the_three_blocks(self):
         lines, data = text_and_json(self, self.repo)
         self.assertEqual(lines, [
-            "in work: no reporter: a bundle binds `echo:status` (docs/design/status.md) -> nothing reported",
+            "in work: no reporter: a bundle binds `echo:status` (echo README: Status) -> nothing reported",
             "done, not in dev: 1 branch(es) dev lacks",
             "  chain/open · 2001-01-05",
             "in dev, not in a version: 3 since v1.0.0, 2 not in staging",

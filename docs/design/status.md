@@ -43,7 +43,10 @@ in dev, not in a version: 3 since v1.0.0, 2 not in staging
    and date; the first-parent line, so a merge stands for the branch it merged), after a line with the dev and
    staging heads, the version and the next one, and then the unreleased migrations (migrations/unreleased/ on dev),
    one line each. Ends with the next release's hold. Dev and staging one branch: `main @abc = staging`; empty:
-   `none, dev = v1.0.0 -> nothing to release`.
+   `none, dev = v1.0.0 -> nothing to release`. No version tag yet: the block lists dev's whole first-parent
+   history, one line each, with no cap: thousands of lines on an old repo that adopts echo before its first tag.
+   The next version is shown for semver only when migrations/unreleased/ names a bump (status is read only and
+   never runs the `versioning.bump` script); otherwise `python _echo/echo.py version next` gives it.
 
 Problems come last, one line each, starting with `!`. A branch is read at origin's ref when the clone has one
 (`origin/dev`, as of the last fetch; status never fetches), else at the local branch.

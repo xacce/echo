@@ -42,9 +42,9 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("action", nargs="?", choices=["next", "make"])
     s.add_argument("--bump", choices=versions.BUMPS, help="semver: the bump (default: versioning.bump's script)")
     s = sub.add_parser("status", help="where work stands: in work, done and not in dev, in dev and not in a version, "
-                       "and what holds it; bundles report through `echo:status` scripts (docs/design/status.md)")
+                       "and what holds it; bundles report through `echo:status` scripts (echo README: Status)")
     s.add_argument("--json", action="store_true", help="the same picture as JSON")
-    s.add_argument("-v", "--verbose", action="store_true", help="every listed commit, migration and link")
+    s.add_argument("-v", "--verbose", action="store_true", help="add the units' links")
     s = sub.add_parser("migrations", help="print the pending echo migrations; exit 1 if any")
     s.add_argument("action", nargs="?", choices=["done"], help="mark them applied")
     for kind in ("area", "tag"):

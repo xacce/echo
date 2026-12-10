@@ -263,7 +263,7 @@ def collect(project, timeout: float = TIMEOUT) -> dict:
                            for it in rep.get("items", [])]
         block["holds"] += [h.strip() for h in rep.get("holds", [])]
     n = len(work["items"])
-    work["summary"] = (f"{n} unit(s)" if n else "no reporter: a bundle binds `echo:status` (docs/design/status.md)"
+    work["summary"] = (f"{n} unit(s)" if n else "no reporter: a bundle binds `echo:status` (echo README: Status)"
                        if not bound else "none")
     work["hold"] = ("held: " + "; ".join(work["holds"]) if work["holds"] else "nothing holds them" if n
                     else "nothing in work" if bound else "nothing reported")

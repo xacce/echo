@@ -33,7 +33,10 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
   the task, the folder and the findings of the chain that matter for it (chosen by a cheap model). finish, when
   the task is done: first the test wishes (a section opening at `done`) go back to the same session; then
-  uncommitted changes go back to it.
+  uncommitted changes go back to it; then, before the tests, the tests on the task's branch that are in no owner
+  catalog file become the task's, with its chain and areas (`run tests owners record`: echo writes
+  _echo/tests/owners/<id>.json and commits it on the branch, not the agent); a failure is the work's section
+  `owners`, never red.
 - tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the tests of the
   work's files (`run tests run --task`, every speed), within the budget (5 min); then the project's tests but slow
   and very-slow (measured; an unmeasured test counts as very-slow outside its task), within the budget too. Every
@@ -585,7 +588,10 @@ def finish_work(data: dict) -> None:
         tasks("move", str(task["id"]), "repeat")  # the test wishes opened at `done` go to the same session
         return
     cwd = Path(task["fields"]["slot"])
-    if not uncommitted(task, cwd) or task["fields"].get("tests"):
+    if not uncommitted(task, cwd):
+        return
+    record_owners(task, cwd)
+    if task["fields"].get("tests"):
         return  # its tests task runs the tests and opens the PR
     # a chain planned before the tests tasks: the tests and the PR here
     rc, out = suite(cwd, "--task", base=chain_base(cwd, task["fields"]["chain"]))
@@ -596,6 +602,22 @@ def finish_work(data: dict) -> None:
     why = open_pr(task, cwd, keep_slot=True)
     if why and refused(task, why):
         tasks("move", str(task["id"]), "blocked", "--reason", f"the PR was refused {MAX_PR} times")
+
+
+def record_owners(task: dict, cwd: Path) -> None:
+    """At hand-in, before the tests: the tests on the task's branch in no owner catalog file are the task's (`tests
+    owners record`, echo commits the task's file there). A failure is the section `owners` (never red, the hand-in
+    goes on); it goes when a later hand-in records."""
+    if not has_tests():
+        return
+    areas = [a for x in task.get("areas") or [] for a in ("--area", x)]
+    r = echo("tests", "owners", "record", "--task", str(task["id"]), "--chain", task["fields"]["chain"], *areas,
+             cwd=cwd, check=False)
+    if r.returncode:
+        tasks("section", str(task["id"]), "owners", "echo could not record the owners of this task's new tests "
+              "(not your work to fix, the hand-in goes on):\n" + (r.stdout + r.stderr).strip()[-TAIL:])
+    else:
+        settled(task, "owners")
 
 
 def work_of(task: dict) -> dict | None:

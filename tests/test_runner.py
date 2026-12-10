@@ -41,7 +41,16 @@ if mode in ("net", "net-always"):
         open(tries, "w").write(str(n + 1))
         print("Error: read ECONNRESET")
         sys.exit(1)
-if mode == "silent":
+if mode == "orphan":  # a process of its session that left its tree (opencode's launcher on Windows), then it hangs
+    spawn = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)', "
+             "sys.argv[1]], creationflags=0x208 if sys.platform == 'win32' else 0, start_new_session=True, "
+             "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)")
+    pid = subprocess.run([sys.executable, "-c", spawn, os.environ["ECHO_AGENT_SESSION"]], capture_output=True,
+                         text=True).stdout.strip()  # its parent is gone when this returns
+    with open(os.environ["AGENT_LOG"] + ".orphan.tmp", "w") as f:
+        f.write(pid)
+    os.replace(os.environ["AGENT_LOG"] + ".orphan.tmp", os.environ["AGENT_LOG"] + ".orphan")
+if mode in ("silent", "orphan"):
     time.sleep(600)
 if mode == "lazy":
     sys.exit(0)
@@ -543,6 +552,9 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("handed in, but its finish failed: the finish broke",
                       next(e["reason"] for e in log if e["event"] == "blocked"))
         self.assertNotIn("done", self.events(1))
+        got = json.loads(self.echo("problems", "list", "--json").stdout)
+        self.assertEqual([(x["source"], x["task"], x["echo"]) for x in got], [("runner", 1, 0)])  # the project's type
+        self.assertIn("task #1 was handed in, but its finish failed; it is blocked: the finish broke", got[0]["text"])
 
     def test_a_lingering_agent_is_stopped_after_its_hand_in_and_the_finish_runs(self):
         self.configure(handin_seconds=0.3)
@@ -571,6 +583,53 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.task(1)["fields"]["finished"], 1)
         self.assertEqual(len(self.calls()), 1)  # no session again: the work was handed in
 
+    def test_a_move_after_its_runner_died_is_a_hand_in_finished_on_the_next_start(self):
+        self.add("A")
+        self.tasks("release", "1")
+        self.tasks("move", "1", "work")
+        self.echo("runner", "status")  # the runner's tables
+        db = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")
+        with db:  # its runner died: the run is left open, its agent goes on
+            rid = db.execute("INSERT INTO runs (task, backend, model, session, started, state) VALUES "
+                             "(1, 'script', 'm', ?, '2026-01-01T00:00:00+00:00', 'running')",
+                             ("ses_echo" + os.urandom(8).hex(),)).lastrowid
+        db.close()
+        agent = {**self.env(), "ECHO_TASK_SCOPE": "1", "ECHO_TASK_RUN": str(rid)}
+        r = subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", "move", "1", "done"], cwd=self.repo,
+                           capture_output=True, text=True, encoding="utf-8", env=agent, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("handed in", r.stdout)
+        self.assertEqual(self.task(1)["status"], "work")
+        self.assertEqual(self.task(1)["handed_in"]["run"], rid)
+        self.run_once()
+        self.assertIn("recover-handin", self.events(1))
+        self.assertEqual(self.task(1)["status"], "done")
+        self.assertIsNone(self.task(1)["handed_in"])
+        self.assertEqual(self.calls(), [])  # no session again: the work was handed in
+
+    def test_stop_kills_an_agent_process_that_left_its_tree_by_its_session(self):
+        self.add("A", "--field", "mode=orphan")
+        self.tasks("release", "1")
+        p = self.runner_bg()
+        mark = Path(str(self.agent_log) + ".orphan")
+        self.wait(mark.exists, "the agent's process outside its tree")
+        orphan = int(mark.read_text())
+        self.addCleanup(lambda: self.alive(orphan) and os.kill(orphan, 9))
+        self.assertTrue(self.alive(orphan))
+        self.echo("runner", "stop")
+        p.wait(timeout=60)
+        self.wait(lambda: not self.alive(orphan), "the process of the session to be killed", seconds=10)
+
+    def alive(self, pid: int) -> bool:
+        if os.name == "nt":
+            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True)
+            return f" {pid} " in r.stdout
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
     def test_the_agent_of_a_stopped_run_changes_nothing(self):
         """The incident: `runner stop` interrupted a run, its agent survived and moved the task to done."""
         self.add("A", "--field", "mode=silent")
@@ -580,6 +639,7 @@ class RunnerTests(unittest.TestCase):
         rid = self.status()["runs"][0]["run"]
         self.echo("runner", "stop")
         p.wait(timeout=60)
+        self.assertIn("interrupted", self.events(1))
         survivor = {**self.env(), "ECHO_TASK_SCOPE": "1", "ECHO_TASK_RUN": str(rid)}
         for args in (("move", "1", "done"), ("section", "1", "result", "late"), ("backlog", "late idea")):
             r = subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", *args], cwd=self.repo,
@@ -807,6 +867,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("recover-finish", self.events(1))
         self.assertEqual(self.task(1)["fields"]["finished"], 1)
+        self.assertEqual(self.task(1)["status"], "done")  # the session had handed it in; its finish passed now
         self.assertEqual(len(self.calls()), 1)  # the session is not run again
         self.assertEqual(self.status()["finishing"], [])
 

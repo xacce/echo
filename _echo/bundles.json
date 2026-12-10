@@ -200,10 +200,10 @@
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "9bd685a791bb553f",
-   "file:scripts/runner.py": "5fd966adbe76ed94",
+   "file:knowledge/runner.md": "7c27db3db7cbacb2",
+   "file:scripts/runner.py": "ac79c753a3780e40",
    "file:scripts/runner_lib/db.py": "709d7c8049064ff5",
-   "file:scripts/runner_lib/loop.py": "a117da2c2a58dfcf",
+   "file:scripts/runner_lib/loop.py": "a7aae4d1d3f65afc",
    "file:scripts/runner_lib/procs.py": "bdbeff8ea9c73a17"
   },
   "version": "18"

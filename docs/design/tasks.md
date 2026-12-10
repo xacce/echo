@@ -120,7 +120,8 @@ slots, git or PRs.
   (pre-move triggers judge it as the move to done; `task-moved` fires on the real move). The runner sees it, ends the
   session (the agent is stopped `handin_seconds`, 60, after the hand-in when it has not ended), runs the type's
   `finish`; a finish that passes and leaves the task in work: the runner moves it to done (`done` in its log); a
-  failing one blocks it (never done on a finish that did not pass); a finish that moved the task itself decided
+  failing one blocks it (never done on a finish that did not pass) and records a problem (echo's when the type
+  is a bundle's); a finish that moved the task itself decided
   (back to the agent, blocked: any move settles the hand-in). An agent exiting non-zero after its hand-in is no
   failure (no fallback, no retry).
 - **A run that is over changes nothing**: the store refuses every change (moves, sections, fields, new tasks) from

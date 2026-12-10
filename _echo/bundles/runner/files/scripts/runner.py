@@ -18,8 +18,9 @@ sessions and runs a `finish` it did not see to the end again.
 - Hand-in: the agent moving its task to done hands it in (`run tasks show` says so, the log has `handed-in`): the
   task stays in `work`; the session ends (its agent is stopped `handin_seconds`, 60, after the hand-in if it has not
   ended by then), the type's `finish` runs (it sees `handed_in` on the task) and when it passes, leaving the task in
-  work, the runner moves it to done (`done` in the log); a failing finish blocks it. A finish that moves the task
-  itself (back to the agent, blocked) decides. A start runs the finish of every hand-in that has none running or done.
+  work, the runner moves it to done (`done` in the log); a failing finish blocks it and records a problem. A finish
+  that moves the task itself (back to the agent, blocked) decides. A start runs the finish of every hand-in that has
+  none running or done.
 - Stop: agents are killed with their process tree and every process of their session (found by the session id in
   the command line); a run that is over refuses every change from its agent, so a survivor cannot move its task.
 A suspended chain (`run tasks chain ID suspend`) is left alone: no task and no next step of it starts (a session

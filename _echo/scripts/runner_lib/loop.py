@@ -176,19 +176,21 @@ class Runner:
                            capture_output=True, text=True, encoding="utf-8", cwd=self.root, env=self.script_env())
         return r.returncode, (r.stdout if r.returncode == 0 else r.stdout + r.stderr).strip()
 
-    def step_failed(self, task: dict, step: str, out: str) -> None:
+    def step_failed(self, task: dict, step: str, out: str) -> bool:
         """A `prepare` / `finish` step of a task type that a bundle delivers failed: echo's failure, recorded as such
-        (a type of the project's own is the project's business)."""
+        (a type of the project's own is the project's business). True when it was recorded."""
         script = self.store.workflow.types.get(task["type"])
         try:
             bundles = json.loads((self.store.echo / "bundles.json").read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
-            return
+            return False
         if script and any(f"file:{script}" in (b.get("items") or {}) for b in bundles.values() if isinstance(b, dict)):
             first = (out.strip().splitlines() or ["no output"])[0][:200]  # tells echo's bug from the environment's
             problems.add(f"task #{task['id']} ({task['type']}): the {step} step {script} failed ({first}): {out[-500:]}",
                          source="runner", task=task["id"], root=self.root, echo=True,
                          kind=f"step-failed:{step}:{script}")
+            return True
+        return False
 
     def busy_tasks(self) -> set[int]:
         """Tasks with a session or a `finish` running."""
@@ -551,11 +553,12 @@ class Runner:
     def after_finish(self, tid: int, rid: int, code: int | None, rc: int, out: str) -> None:
         if self.db.run(rid)["finish"]:
             self.db.update_run(rid, finish="ok" if rc == 0 else "failed")
+        echoed = False
         if rc != 0:
-            self.step_failed(self.store.get(tid), "finish", out)
+            echoed = self.step_failed(self.store.get(tid), "finish", out)
             self.event("finish-failed", tid, rid, error=out[-500:])
         if self.store.get(tid)["status"] == "work" and self.store.handed_in(tid):
-            self.settle(tid, rid, rc, out)  # a finish that moved the task itself has decided already
+            self.settle(tid, rid, rc, out, echoed)  # a finish that moved the task itself has decided already
         status = self.store.get(tid)["status"]
         self.event("ended", tid, rid, status=status)
         if status == "work":
@@ -566,11 +569,14 @@ class Runner:
             else:
                 self.pending.append((tid, MESSAGES["unfinished"]))
 
-    def settle(self, tid: int, rid: int, rc: int, out: str) -> None:
+    def settle(self, tid: int, rid: int, rc: int, out: str, echoed: bool = False) -> None:
         """The finish of a handed-in task ended and left it in work: passed, the task is done; failed, it is blocked
-        (never done on a finish that did not pass)."""
+        (never done on a finish that did not pass) and a problem says so (echo's, when its type is a bundle's)."""
         if rc != 0:
             self.block(tid, f"handed in, but its finish failed: {out[-500:]}")
+            if not echoed:
+                problems.add(f"task #{tid} was handed in, but its finish failed; it is blocked: {out[-500:]}",
+                             source="runner", task=tid, root=self.root)
             return
         try:
             move(self.store, self.root, tid, "done", "runner: handed in, its finish passed")

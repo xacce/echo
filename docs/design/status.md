@@ -26,6 +26,11 @@ in dev, not in a version: 3 since v1.0.0, 2 not in staging
   #5 Finish: feature A · 2026-12-03
   fix: after release · 2026-12-02
   migration task-5.md: Run the thing. (minor)
+  #6 Finish: feature B
+    in dev: chain/login, not in staging
+  staging:
+    #123 Release
+      blocked: the tests fail at dev
   -> held: dev tests stale
 ! status reporter scripts/x.py: timed out after 10s
 ```
@@ -48,6 +53,10 @@ in dev, not in a version: 3 since v1.0.0, 2 not in staging
    The next version is shown for semver only when migrations/unreleased/ names a bump (status is read only and
    never runs the `versioning.bump` script); otherwise `python _echo/echo.py version next` gives it.
 
+   Reporters add cards to this block: stage `dev` (chains merged into dev and not yet in staging; the tests at the
+   dev head) after the migrations, then, under the line `staging:`, stage `staging` (the release task and its state;
+   the tests at the staging head). Cards there are indented one level deeper.
+
 Problems come last, one line each, starting with `!`. A branch is read at origin's ref when the clone has one
 (`origin/dev`, as of the last fetch; status never fetches), else at the local branch.
 
@@ -55,7 +64,9 @@ Problems come last, one line each, starting with `!`. A branch is read at origin
 
 Blocks 1 and 3 end with one plain line, their hold: what holds the next step (the reporters' holds, joined:
 `held: ...`), or that nothing does: `nothing holds them`, `nothing in work`, `nothing reported` (no reporter bound)
-for block 1; `nothing holds it`, `nothing to move into staging`, `nothing to release` for block 3.
+for block 1; `nothing holds it`, `nothing to move into staging`, `nothing to release` for block 3. Block 3 joins
+what dev's and staging's reporters hold: `held: dev tests stale` reads that the release waits for a run of the dev
+tests; `held: dev red (2 failed)` that it waits for its tests to pass.
 
 ## JSON
 
@@ -67,8 +78,9 @@ nothing else; the text is drawn from it alone (`render`).
 - BRANCHES = `{dev, items}`; `dev`: the ref compared with; `items`: `[{branch, head, since, unit}]`, `null` when
   unknown (no dev branch, a git fault).
 - DEV = `{dev, staging, same_as_staging, version, next, count, not_in_staging, commits, migrations, items, holds,
-  summary, hold, version_known}`; `dev` and `staging` are `{branch, ref, head}`; `count` is `null` when unknown;
-  `commits`: `[{id, title, since}]`; `migrations`: `[{id, title, bump}]`; `items`: the reporters' `dev` items.
+  staging_report, summary, hold, version_known}`; `dev` and `staging` are `{branch, ref, head}`; `count` is `null`
+  when unknown; `commits`: `[{id, title, since}]`; `migrations`: `[{id, title, bump}]`; `items`: the reporters'
+  `dev` items; `staging_report`: `{items, holds}`, the reporters' `staging` items.
 
 ## Adding a reporter (bundle authors)
 
@@ -96,7 +108,8 @@ Contract:
  "holds": ["dev tests stale"]}
 ```
 
-- `stage`: `work` (the units in work: block 1) or `dev` (the next release: block 3).
+- `stage`: `work` (the units in work: block 1), `dev` (block 3: chains merged into dev, not yet in staging) or
+  `staging` (block 3 too: the release task and the staging head).
 - `items`: `id` and `title` are required, non-empty text; `state` and `detail` (what happens now: the card's
   second line, `STATE: DETAIL`), `branch` (the unit's branch: names it under "done, not in dev"), `link` (shown with
   `-v`), `since` (ISO 8601) are optional text; `progress` is optional `{done, total}`, whole numbers.

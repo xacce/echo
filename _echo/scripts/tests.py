@@ -10,6 +10,10 @@
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
                             --budget: the whole run's wall clock; over it the run is killed (exit code 3).
                             --fill (needs --budget): the time the budget has left after them goes to the filler
+  status                    the journal's verdict at the dev and staging heads for `echo status` (JSON): green
+                            when every test it knows passed on that code, red when some failed, stale when a test
+                            has no run at it; holds the release when the dev branch has work to move into staging
+                            and its tests are stale or red
   merged BRANCH --into B [--conflicts] [--no-decay]
                             BRANCH was merged into B: B takes each test's higher actuality; into the dev branch,
                             then every test that did not run on BRANCH loses 0.1 (0.2 with --conflicts; --no-decay:
@@ -369,6 +373,16 @@ def journal_record(line: str) -> dict | None:
     return rec if ok else None
 
 
+def same_code(commit: str, head: str, globs: list[str], cache: dict[tuple[str, str], bool]) -> bool:
+    """`commit` differs from `head` only in ignored files (so a run there proves the code at `head` too)."""
+    key = (commit, head)
+    if key not in cache:
+        r = subprocess.run(["git", "diff", "--name-only", commit, head], cwd=ROOT, capture_output=True,
+                           text=True, encoding="utf-8")
+        cache[key] = r.returncode == 0 and all(ignored(f, globs) for f in lines_of(r.stdout))
+    return cache[key]
+
+
 class Runs:
     """The run journal and what it proves about HEAD."""
 
@@ -378,7 +392,7 @@ class Runs:
         self.globs = globs
         self.head = git("rev-parse", "HEAD")
         self.by_test: dict[str, list[dict]] = {}
-        self._same: dict[str, bool] = {self.head: True}
+        self._same: dict[tuple[str, str], bool] = {}
         self.groups_path = self.path.with_name("groups.json")
         self.by_group: dict[str, dict] = {}  # the last cost of each group
         self.actuality = Actuality(self.path.parent)
@@ -390,11 +404,7 @@ class Runs:
         self.by_group = self.read_groups()
 
     def same_code(self, commit: str) -> bool:
-        if commit not in self._same:
-            r = subprocess.run(["git", "diff", "--name-only", commit, self.head], cwd=ROOT, capture_output=True,
-                               text=True, encoding="utf-8")
-            self._same[commit] = r.returncode == 0 and all(ignored(f, self.globs) for f in lines_of(r.stdout))
-        return self._same[commit]
+        return same_code(commit, self.head, self.globs, self._same)
 
     def state(self, test_id: str) -> str:
         """passed / skipped / failed / missing on HEAD; stale: runs only on other code; never: no runs."""
@@ -1301,6 +1311,67 @@ def cmd_merged(branch: str, into: str, conflicts: bool, no_decay: bool = False) 
     return 0
 
 
+def ref_of(name: str) -> str | None:
+    """origin's branch when the clone has one (what the team sees), else the local branch; None without either."""
+    for ref in (f"refs/remotes/origin/{name}", f"refs/heads/{name}"):
+        if git("rev-parse", "--verify", "--quiet", ref, check=False):
+            return ref
+    return None
+
+
+def journal_state(runs: "Runs", head: str, globs: list[str], cache: dict[tuple[str, str], bool]) -> dict:
+    """What the journal proves at `head`: green (every test it knows passed at that code), red (some failed),
+    stale (a test has no run at it, or the journal knows no test at all)."""
+    ids, failed, stale = sorted(runs.by_test), [], []
+    for tid in ids:
+        rec = next((r for r in reversed(runs.by_test[tid]) if same_code(r["commit"], head, globs, cache)), None)
+        if rec is None:
+            stale.append(tid)
+        elif rec["result"] not in OK:
+            failed.append(tid)
+    if failed:
+        return {"state": "red", "tests": len(ids), "failed": len(failed), "stale": len(stale)}
+    if stale or not ids:
+        return {"state": "stale", "tests": len(ids), "failed": 0, "stale": len(stale) or len(ids)}
+    return {"state": "green", "tests": len(ids), "failed": 0, "stale": 0}
+
+
+def head_item(branch: str, ref: str, verdict: dict) -> dict:
+    """One card for a head: `tests dev @abc1234`, then green/red/stale and how many tests."""
+    n = verdict["tests"]
+    if verdict["state"] == "green":
+        detail = f"{n} test(s) passed at this code"
+    elif verdict["state"] == "red":
+        detail = f"{verdict['failed']} of {n} failed"
+    else:
+        detail = f"{verdict['stale']} of {n} without a run at this code" if n else "no runs in the journal"
+    return {"id": "tests", "title": f"{branch} @{git('rev-parse', '--short', ref)}", "state": verdict["state"],
+            "detail": detail}
+
+
+def cmd_status() -> int:
+    """The `echo:status` report (JSON): the tests at the dev and staging heads, and what holds the release."""
+    globs = ignore_globs()
+    runs = Runs(globs)
+    cache: dict[tuple[str, str], bool] = {}
+    dev, staging = dev_branch(), dev_branch("staging")
+    dev_ref, staging_ref = ref_of(dev), ref_of(staging)
+    dev_at = journal_state(runs, git("rev-parse", dev_ref), globs, cache) if dev_ref else None
+    staging_at = journal_state(runs, git("rev-parse", staging_ref), globs, cache) if staging_ref else None
+    holds = []
+    if dev_ref and staging_ref and dev != staging and dev_at:  # dev has nothing staging lacks: nothing to hold
+        ahead = int(git("rev-list", "--count", "--first-parent", f"{staging_ref}..{dev_ref}"))
+        if ahead and dev_at["state"] == "red":
+            holds.append(f"dev red ({dev_at['failed']} failed)")
+        elif ahead and dev_at["state"] != "green":
+            holds.append("dev tests stale")
+    reports = [{"stage": "dev", "items": [head_item(dev, dev_ref, dev_at)], "holds": holds}] if dev_at else []
+    if staging_at and dev != staging:  # one branch: its head is reported once, under dev
+        reports.append({"stage": "staging", "items": [head_item(staging, staging_ref, staging_at)]})
+    print(json.dumps(reports))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     p = argparse.ArgumentParser(prog="tests", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1328,12 +1399,15 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--no-decay", action="store_true")
     s = sub.add_parser("lint"); s.add_argument("--staged", action="store_true")
     sub.add_parser("deps")
+    sub.add_parser("status")
     args = p.parse_args(argv)
     if args.cmd == "deps":
         return cmd_deps()
     if args.cmd == "run" and args.fill and args.budget is None:
         p.error("--fill needs --budget: the filler fills the time the budget has left")
     try:
+        if args.cmd == "status":
+            return cmd_status()
         if args.cmd == "merged":
             return cmd_merged(args.branch, args.into, args.conflicts, args.no_decay)
         tests = discover()

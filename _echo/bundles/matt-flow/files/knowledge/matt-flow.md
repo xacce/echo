@@ -7,6 +7,7 @@ unit of work: derive before slicing (1 result + 1 check + reach, from code read)
 tier: every task junior|middle|senior (`tiers` in `_echo/config.json`) or direct agent+model; owner check = work's tier, min middle; plan JSON needs `unit` + tier per task (unit goes into each work task, owner check reads it); `run mattflow plan` only after user's yes
 backlog items = spec for plan-tasks; chain made -> `run tasks backlog close ID --by <merge-dev id>` each, or `move ID dropped --reason`
 release: only when user says; `run tasks release <merge-dev id>` (the command `run mattflow plan` prints)
+status: `echo status` (trigger `scripts/mattflow.py status`): chains merged into dev not yet in staging (PR titles from staging..dev) and the release task with its state
 runner: does work after release; !by hand
 task: own slot + branch; test wishes; `tests` task runs its tests (any speed, 5 min total) + project's but slow/very-slow (5 min) (red -> back to same agent, 99 rounds); green -> PR -> chain branch; owner check merges
 project tests over budget: agent picks `run mattflow pick ID ...` (ids from `run tests list`); picked run in 3 min from then on

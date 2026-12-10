@@ -9,6 +9,8 @@ A release, made by a person, runs the tests at release on dev and brings dev int
                                                           project's (when those did not fit the budget)
     python _echo/echo.py run mattflow finish-merge TASK   a merge-dev task (done or blocked) runs its finish again
     python _echo/echo.py run mattflow finish-release TASK a release (done or blocked) runs its finish again
+    python _echo/echo.py run mattflow status             the `echo status` report (JSON): the chains merged into dev,
+                                                         not yet in staging, and the release task with its state
     python _echo/echo.py run tasks add "Release" --type release    a release (tier senior unless one is named)
 
 Plan file: {"name": "login", "title": "Login", "unit": "the unit of work the user agreed on", "tasks": [{"key":
@@ -351,10 +353,10 @@ def has_origin(cwd: Path) -> bool:
     return "origin" in git("remote", cwd=cwd).split()
 
 
-def dev_branch() -> str:
-    """The project's dev branch (`branches.dev` in _echo/config.json, else the main branch)."""
+def dev_branch(which: str = "dev") -> str:
+    """The project's dev (or staging) branch (`branches` in _echo/config.json, else the main branch)."""
     try:
-        return pr.project_branch(root(), "dev")
+        return pr.project_branch(root(), which)
     except pr.PrError as e:
         raise FlowError(str(e))
 
@@ -2362,11 +2364,81 @@ def pick(tid: str, ids: list[str]) -> None:
     print(f"#{tid}: {len(ids)} test(s) chosen; they run after you hand in")
 
 
+# --- status: what `echo status` asks for (echo:status trigger) ---
+
+def status_ref(name: str) -> str | None:
+    """origin's branch when the clone has one (what the team sees), else the local branch; None without either."""
+    for ref in (f"refs/remotes/origin/{name}", f"refs/heads/{name}"):
+        if git("rev-parse", "--verify", "--quiet", ref, cwd=root(), check=False):
+            return ref
+    return None
+
+
+def pr_link(number: str) -> str:
+    """The PR's page on GitHub, when origin is a GitHub remote; empty otherwise."""
+    m = re.search(r"github\.com[:/](.+?)(?:\.git)?/?$", git("remote", "get-url", "origin", cwd=root(), check=False))
+    return f"https://github.com/{m.group(1)}/pull/{number}" if m else ""
+
+
+def release_detail(task: dict) -> str:
+    """What a release task's own line says besides its state: the last block's reason, or what waits."""
+    if task["status"] == "blocked":
+        log = tasks("log", str(task["id"])) or []
+        reason = next((e.get("reason") for e in reversed(log)
+                       if e.get("event") == "moved" and e.get("new") == "blocked"), "")
+        return (reason.strip().splitlines() or [""])[0][:120]
+    return {"draft": "not released", "open": "not started", "work": "in work",
+            "repeat": "back to its agent"}.get(task["status"], "")
+
+
+def status_report() -> list[dict]:
+    """The `echo:status` reports: dev (the chains merged into dev and not yet in staging) and staging (the release
+    task and its state). Core fills the heads, the counts, the version and its own commit list; the tests bundle
+    reports the tests' actuality and the hold."""
+    dev, staging = dev_branch(), dev_branch("staging")
+    dev_ref, staging_ref = status_ref(dev), status_ref(staging)
+    known = {t["id"]: t for t in tasks("list") or []}
+    merged = []
+    if dev_ref and staging_ref:
+        for line in git("log", "--first-parent", "--format=%cI%x1f%s", f"{staging_ref}..{dev_ref}",
+                        cwd=root()).splitlines():
+            when, subject = line.split("\x1f", 1)
+            m = re.match(r"#(\d+)\s+(.*)$", subject)
+            if not m:  # a direct commit: core's own first-parent list shows it
+                continue
+            tid, title = int(m.group(1)), m.group(2)
+            task = known.get(tid)
+            chain = task["fields"].get("chain") if task else None
+            if not chain and task:
+                label = next((l.split(":", 1)[1] for l in task["labels"] if l.startswith("chain:")), "")
+                chain = f"chain/{label}" if label else None
+            pm = re.search(r"\s*\(#(\d+)\)$", title)  # GitHub adds the PR's number to a squash merge's subject
+            link = pr_link(pm.group(1)) if pm else ""
+            if pm:
+                title = title[:pm.start()].rstrip()
+            merged.append({"id": f"#{tid}", "title": title, "state": "in dev",
+                           "detail": (f"{chain}, " if chain else "") + "not in staging", "since": when,
+                           **({"link": link} if link else {})})
+    releases = []
+    for t in sorted((t for t in known.values() if t["type"] == "release" and t["status"] not in GONE),
+                    key=lambda t: t["id"]):
+        detail = release_detail(t)
+        releases.append({"id": f"#{t['id']}", "title": t["title"], "state": t["status"],
+                         **({"detail": detail} if detail else {})})
+    reports = []
+    if merged:
+        reports.append({"stage": "dev", "items": merged, "holds": []})
+    if releases:
+        reports.append({"stage": "staging", "items": releases, "holds": []})
+    return reports
+
+
 COMMANDS = {  # the commands a person runs: usage line, what it does
     "plan": ("plan FILE.json", "make the chain's draft tasks from a plan file; prints their ids as JSON"),
     "pick": ("pick TASK ID ...", "the tests a work task's agent chose to run instead of the project's"),
     "finish-merge": ("finish-merge TASK", "a merge-dev task (done or blocked) runs its finish again"),
     "finish-release": ("finish-release TASK", "a release (done or blocked) runs its finish again"),
+    "status": ("status", "the `echo status` report (JSON): chains merged into dev, not in staging, and the release"),
 }
 HELP = ("-h", "--help")
 
@@ -2387,6 +2459,9 @@ def main(argv: list[str] | None = None) -> int:
         print(command_help(argv[0]))
         return 0
     try:
+        if argv[:1] == ["status"] and len(argv) == 1:
+            print(json.dumps(status_report()))
+            return 0
         if argv[:1] == ["pick"] and len(argv) >= 3:
             pick(argv[1], argv[2:])
             return 0

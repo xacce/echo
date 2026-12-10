@@ -312,7 +312,7 @@ echo's own task system; tag `tasks` and its skill tell agents how to use it. Thr
 | `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]` | make a draft task, print its id |
 | `backlog TITLE [--body TEXT]` / `backlog close ID --by CHAIN` / `backlog reopen ID` / `list --backlog` | write into the backlog; close an item into the chain made from it (status `closed`); undo that; the items still lying there, newest first |
 | `backlog adopt` | tasks labelled `backlog` before the backlog existed become items |
-| `release ID` | the task and every draft it depends on go to `open`, the runner's pool |
+| `release ID [--priority N]` | the task and every draft it depends on go to `open`, the runner's pool; `--priority`: set that priority on every unfinished task of the chain (replaces what they had) |
 | `show ID` / `list [--status S] [--label L] [--type T] [--text X] [--ready]` | read; `--ready`: open, dependencies done |
 | `move ID STATUS [--reason R]` | change the status; only allowed moves (`statuses` lists them) |
 | `dep ID ON`, `label`, `area`, `field ID KEY VALUE`, `section ID NAME TEXT [--opens-at S]`, `edit` | change a task |
@@ -329,6 +329,16 @@ No epics: a chain of tasks ends with a task that depends on the rest. Statuses `
 `blocked`, `done`, `dropped`, `closed` (a backlog item that went into a chain);
 other bundles add theirs in `_echo/scripts/tasks.d/<name>.json`. A section with `--opens-at` shows once the task
 reached that status. The database is `_echo/tasks/tasks.db` in the main checkout, not committed; slots use it too.
+`chain ID suspend|resume` (ID: a chain's root or any task in it) puts a whole released chain out and back: the runner
+starts no task and no next step of it, a task running finishes its current step and waits, statuses stay, slots stay
+reserved (`run slots status`: held by a suspended chain); `list`, `show`, `chains`, `run runner status` and Studio mark it.
+`release ID --suspended` releases a chain that stays out until `chain ID resume`.
+The field `priority` (an integer from -10 to 10, 0 by default; `field ID priority N`, `release ID --priority N` for
+every unfinished task of the chain, `priority` per task or per plan in `mattflow plan`) makes a task more likely to be
+taken: among the ready open tasks the runner draws a priority level at random, each level weighing 1.5 ** priority
+however many tasks it holds, and takes the lowest id of the level, so a low-priority task still gets its turn and
+equal priorities go by id as before. Sessions to continue and `repeat` tasks go first, whatever their priority.
+`list` shows `pN`, Studio a tag.
 With `ECHO_TASK_SCOPE=ID` a caller sees and changes only task ID and the tasks it made (plus reads their
 dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
 (a failure refuses the move), `echo:task-moved`; scripts get `ECHO_TASK_ID` and, for moves, `ECHO_TASK_FROM`,

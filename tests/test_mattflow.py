@@ -326,5 +326,93 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "b1 z1", "b1", "s1"])
 
 
+class MattFlowPlanTests(unittest.TestCase):
+    """`mattflow plan` alone: the tasks it makes, nothing runs (no origin, no runner); one install for the class."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.repo = Path(tmp.name).resolve()
+        git(cls.repo, "init", "-q", "-b", "main")
+        install(SOURCE, cls.repo, ["matt-flow"])
+
+    def env(self) -> dict:
+        return {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE")}
+
+    def run_echo(self, *args) -> subprocess.CompletedProcess:
+        r = subprocess.run([sys.executable, "_echo/echo.py", "run", *args], cwd=self.repo, capture_output=True,
+                           text=True, encoding="utf-8", env=self.env(), timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    def plan_calls(self, plan: dict) -> tuple[int, str, list]:
+        """`mattflow.plan` with `tasks` replaced by a recorder (no task is made): (exit code, stderr, the calls)."""
+        (self.repo / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        code = "\n".join([
+            "import json, sys",
+            "sys.path.insert(0, '_echo/scripts')",
+            "import mattflow",
+            "calls = []",
+            "def tasks(*a):",
+            "    calls.append(list(a))",
+            "    return {'id': len(calls)}",
+            "mattflow.tasks = tasks",
+            "try:",
+            "    mattflow.plan(mattflow.Path('plan.json'))",
+            "except mattflow.FlowError as e:",
+            "    print(e, file=sys.stderr)",
+            "    sys.exit(1)",
+            "print(json.dumps(calls))"])
+        r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, timeout=120)
+        return r.returncode, r.stderr, json.loads(r.stdout) if r.returncode == 0 else []
+
+    def test_plan_makes_tasks_with_the_priority(self):
+        plan = {"name": "p", "priority": 2, "tasks": [{"key": "a", "title": "A", "body": "x", "priority": 5}]}
+        (self.repo / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        made = json.loads(self.run_echo("mattflow", "plan", "plan.json").stdout)
+        prio = {t["id"]: t["priority"] for t in json.loads(self.run_echo("tasks", "list", "--json").stdout)}
+        self.assertEqual(prio, {1: 5, 2: 5, 3: 5, made["slow"]: 5, made["end"]: 5})  # the chain's last two: the highest
+
+    def priorities(self, plan: dict) -> dict:
+        """title -> the priority field the plan gives it (None: no field), without making any task."""
+        code, err, calls = self.plan_calls(plan)
+        self.assertEqual(code, 0, err)
+        out = {}
+        for c in calls:
+            if c[0] == "add":
+                fields = [c[i + 1] for i, x in enumerate(c) if x == "--field"]
+                out[c[1]] = next((int(f.split("=")[1]) for f in fields if f.startswith("priority=")), None)
+        return out
+
+    def test_plan_priority_of_a_task_falls_back_to_the_plans(self):
+        got = self.priorities({"name": "p", "priority": 2, "tasks": [
+            {"key": "a", "title": "A", "priority": 5}, {"key": "b", "title": "B", "after": ["a"]},
+            {"key": "c", "title": "C", "priority": 0, "after": ["a"]}]})
+        self.assertEqual({t: got[t] for t in ("A", "Tests: A", "Human check: A")}, dict.fromkeys(
+            ("A", "Tests: A", "Human check: A"), 5))
+        self.assertEqual({got[t] for t in ("B", "Tests: B", "Human check: B")}, {2})
+        self.assertEqual({got[t] for t in ("C", "Tests: C", "Human check: C")}, {None})  # its own 0 beats the plan's 2
+        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (5, 5))  # the highest of the plan and its tasks
+
+    def test_the_chains_last_tasks_get_the_highest_priority_even_with_only_per_task_ones(self):
+        got = self.priorities({"name": "p", "tasks": [
+            {"key": "a", "title": "A", "priority": 5}, {"key": "b", "title": "B", "priority": 3, "after": ["a"]}]})
+        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (5, 5))
+        got = self.priorities({"name": "p", "tasks": [{"key": "a", "title": "A", "priority": -4}]})
+        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (-4, -4))
+        got = self.priorities({"name": "p", "priority": 2, "tasks": [{"key": "a", "title": "A", "priority": 1}]})
+        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (2, 2))  # the plan's own is the highest here
+        got = self.priorities({"name": "p", "tasks": [{"key": "a", "title": "A"}]})
+        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (None, None))  # no priority anywhere: none written
+
+    def test_plan_priority_is_checked_before_any_task_is_made(self):
+        for bad in ("high", 11, True):
+            code, err, calls = self.plan_calls({"name": "q", "tasks": [{"key": "a", "title": "A", "priority": bad}]})
+            self.assertEqual(code, 1)
+            self.assertIn("priority must be an integer from -10 to 10", err)
+            self.assertEqual(calls, [])  # refused before any task is made
+
+
 if __name__ == "__main__":
     unittest.main()

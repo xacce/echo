@@ -11,7 +11,7 @@ goes in the tasks knowledge.
     python _echo/echo.py bundle upgrade
     python _echo/echo.py run tasks backlog adopt
 
-Upgrade tasks, studio, runner and matt-flow together (Studio reads the `backlog` flag that tasks 8 adds).
+Upgrade tasks, studio, runner and matt-flow together (Studio reads the `backlog` flag that tasks 10 adds).
 
 Tasks already labelled `backlog` are items now and the runner skips them at once. `backlog adopt` removes their
 dependencies and moves the `open` ones back to `draft`; one that other tasks depend on, or that is being worked, is

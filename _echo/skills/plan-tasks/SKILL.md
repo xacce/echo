@@ -7,7 +7,7 @@ description: Turn an agreed spec into a chain of draft tasks (a unit of work, a 
 
 Turns a spec or plan the user agreed on into a chain of tasks in echo's task system. Each task is worked by an
 agent, gets its test wishes after hand-in, goes to a PR into the chain's branch and through an owner check; the
-last task brings the chain to main. All of that is done by the workflow; you only shape the tasks.
+last task brings the chain to the dev branch. All of that is done by the workflow; you only shape the tasks.
 
 Never run `mattflow plan` before the user has said yes to the table of step 6. The tasks it makes are drafts, but
 they are real tasks in the user's system.

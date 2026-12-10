@@ -1,8 +1,9 @@
 {
  "name": "pr",
- "version": "5",
+ "version": "6",
  "description": "Tasks that change files run on a branch and end with a PR opened by a script.",
  "includes": ["core", "catalog"],
+ "requires": {"core": "4"},
  "tags": {
   "pr": "Task opens a pull request.",
   "merge": "Task reviews or merges pull requests."

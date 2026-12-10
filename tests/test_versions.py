@@ -71,6 +71,7 @@ class SchemeTests(unittest.TestCase):
         self.assertEqual(versions.next_after("semver", [], "minor"), "0.1.0")
         self.assertEqual(versions.next_after("counter", ["2", "10", "9"]), "11")
         self.assertEqual(versions.next_after("counter", []), "1")
+        self.assertEqual(versions.next_after("calver", [], today=day), "2026.03.07.1")
         self.assertEqual(versions.next_after("calver", ["2026.03.06.4"], today=day), "2026.03.07.1")
         self.assertEqual(versions.next_after("calver", ["2026.03.07.1", "2026.03.07.2"], today=day), "2026.03.07.3")
         with self.assertRaisesRegex(EchoError, "semver needs a bump"):
@@ -234,6 +235,12 @@ class EchoReleaseTests(unittest.TestCase):
         self.assertIn("### a\n\nRun bundle upgrade.", published)
         self.assertIn("### b\n\nRename x.", published)
         self.assertEqual(out(sys.executable, "_echo/scripts/release.py", "bump", cwd=repo).stdout.strip(), "")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "no migration")
+        again = out(sys.executable, "_echo/scripts/release.py", cwd=repo, env=env)
+        self.assertNotEqual(again.returncode, 0)
+        self.assertIn("nothing to release", again.stderr)
+        self.assertEqual(gitinfo.verify_sha(repo, f"v{new}"), head)
+        self.assertNotIn(f"v{versions.bumped(new, 'patch')}", out("git", "-C", repo, "tag").stdout.split())
 
 
 class ProjectTests(unittest.TestCase):

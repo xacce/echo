@@ -29,13 +29,13 @@
                             the catalog ships; again only for tests that came in without an owner)
   owners record --task N [--chain C] [--area A ...]
                             the tests listed now that are in no catalog file and in a file the branch changed
-                            since its base (as --task) are the task's: added to its file, committed on the current
-                            branch (only that file); other ids in no file stay unowned and are named; run by the
-                            workflow at hand-in
+                            since its base (ECHO_PR_BASE, else the dev branch) are the task's: added to its file,
+                            committed on the current branch (only that file); other ids in no file stay unowned and
+                            are named; run by the workflow at hand-in
 
-SELECT: --tag T (the test has every one), --not T (has none of them), --task (tests in files the current branch
-changed since it left the dev branch: the task's tests), --id ID (only these tests, NAME:ID as `list` prints
-them). ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs some speed, e.g. very-slow, sets it
+SELECT: --tag T (the test has every one), --not T (has none of them), --task (the task's tests by the owner catalog
+below: its chain's and its new ones not recorded yet; a test it only edited that another task or base.json owns is
+not the task's), --id ID (only these tests, NAME:ID as `list` prints them). ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs some speed, e.g. very-slow, sets it
 for the PR check). A speed selects by the measured speed below. --unmeasured: only the tests without a measured
 run, each with the very-slow limit (a fresh clone measures them once); a selection that leaves unmeasured tests out
 (they count as very-slow) says how many.
@@ -145,11 +145,16 @@ Owners: a catalog tracked in git, _echo/tests/owners/: a file per task, TASK.jso
 [A, ...], "tests": [ID, ...]}, so tasks in parallel never write the same file, and base.json {"tests": [ID, ...]}:
 the tests that were there before the catalog, with no owner. At hand-in the workflow (matt-flow) runs `owners
 record`: the tests the adapters list on the task's branch that are in no catalog file and in a file the branch
-changed since its base (ECHO_PR_BASE, as --task) are new and go into the task's file, which echo commits there; it
-travels with the branch into dev like any change. Any other id in no catalog file (a record that failed, a branch
+changed since its base (ECHO_PR_BASE, else the dev branch) are new and go into the task's file, which echo commits
+there; it travels with the branch into dev like any change. Any other id in no catalog file (a record that failed, a branch
 from before the catalog) is not this task's: it stays unowned, named in the output (`owners: unowned ...`), until
 `owners base` takes it. A renamed test is a new id. Nothing is read from test code: an adapter only lists an id and
 its file. Without base.json `record` refuses (every test would be new): `owners base` on the dev branch first.
+--task: the tests of each catalog file (not base.json) that changed between the branch's fork from the dev branch and
+HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file and those merged into the chain's
+branch before it), plus what `record` would take now (in no catalog file, in a file the branch changed). Areas are
+recorded only; no selection reads them. With no catalog nothing is recorded: --task is the tests in the files the
+branch changed.
 """
 import argparse
 import contextlib
@@ -464,6 +469,37 @@ def task_files() -> set[str]:
     return set(lines_of(git("diff", "--name-only", mb, "HEAD"))) if mb else set()
 
 
+def chain_records() -> set[str]:
+    """The catalog files (their stems, not base.json) the branch brought since it left the dev branch: its chain's
+    tasks', on a task's branch also those merged into the chain's branch before it started."""
+    import pr
+    try:
+        dev = pr.base(ROOT, fetch=False)
+    except pr.PrError as e:
+        dev = os.environ.get("ECHO_PR_BASE")  # no dev branch to read: the base it was given
+        if not dev:
+            raise TestsError(str(e))
+    mb = git("merge-base", dev, "HEAD", check=False)
+    if not mb:
+        return set()
+    changed = lines_of(git("diff", "--name-only", mb, "HEAD", "--", rel(OWNERS)))
+    return {Path(f).stem for f in changed if f.endswith(".json")} - {BASE}
+
+
+def unrecorded(tests: list[Test], cat: dict[str, dict]) -> tuple[set[str], list[str]]:
+    """The listed ids in no catalog file: (those in a file the branch changed, its new tests; the others)."""
+    have, files = owned(cat), task_files()
+    unowned = {t.id: t.file for t in tests if t.id not in have}
+    new = {i for i, f in unowned.items() if f in files}
+    return new, sorted(set(unowned) - new)
+
+
+def task_tests(tests: list[Test]) -> set[str]:
+    """--task: the tests of the chain's catalog files and the branch's new tests not recorded yet."""
+    cat = catalog()
+    return {t for name in chain_records() & set(cat) for t in cat[name]["tests"]} | unrecorded(tests, cat)[0]
+
+
 def moved_here(tests: list[Test], runs: "Runs") -> list[str]:
     """The tests that moved to a slower speed in runs of this branch's commits (since it left the dev branch)."""
     mb = fork_point()
@@ -692,27 +728,27 @@ def dev_branch(which: str = "dev") -> str:
         raise TestsError(str(e))
 
 
-def select(tests: list[Test], tags: list[str], nots: list[str], task: bool, ids: list[str] = (),
+def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] | None, ids: list[str] = (),
            new_free: bool = False) -> list[Test]:
-    """new_free: an unmeasured test has no speed (as the task's own tests), so no speed selection hides it."""
-    files = task_files() if task else None
+    """mine: only the task's tests (--task: task_tests), None: no such filter. new_free: an unmeasured test has no
+    speed (as the task's own tests), so no speed selection hides it."""
     unknown = set(ids) - {t.id for t in tests}
     if unknown:
         raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`run tests list` shows the ids)")
     out = []
     for t in tests:
-        eff = t.effective_tags(own=new_free or (files is not None and t.file in files))
-        if all(x in eff for x in tags) and not any(x in eff for x in nots) and (files is None or t.file in files) \
+        eff = t.effective_tags(own=new_free or (mine is not None and t.id in mine))
+        if all(x in eff for x in tags) and not any(x in eff for x in nots) and (mine is None or t.id in mine) \
                 and (not ids or t.id in ids):
             out.append(t)
     return out
 
 
-def hidden_new(tests: list[Test], chosen: list[Test], tags: list[str], nots: list[str], task: bool,
+def hidden_new(tests: list[Test], chosen: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
                ids: list[str]) -> str:
     """The line for unmeasured tests the selection left out only for counting as very-slow; empty when none."""
     picked = {t.id for t in chosen}
-    new = [t for t in select(tests, tags, nots, task, ids, new_free=True)  # all: --id may name measured ones
+    new = [t for t in select(tests, tags, nots, mine, ids, new_free=True)  # all: --id may name measured ones
            if t.speed.name is None and t.id not in picked]
     if not new:
         return ""
@@ -1612,10 +1648,7 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
     if not fork_point():
         raise TestsError("no base to compare the branch with (ECHO_PR_BASE or the dev branch): the task's own tests "
                          "are the ones in the files the branch changed")
-    have, mine = owned(cat), task_files()
-    unowned = {t.id: t.file for t in tests if t.id not in have}
-    new = {i for i, f in unowned.items() if f in mine}
-    others = sorted(set(unowned) - new)
+    new, others = unrecorded(tests, cat)
     if not new:
         print("owners: no new test on this branch")
     else:
@@ -1697,8 +1730,9 @@ def main(argv: list[str] | None = None) -> int:
         tests = everything = runs.measure(tests, limits_of(settings()))
         if args.unmeasured:  # each once, with the very-slow limit, whatever a speed selection says
             tests = [t for t in tests if t.speed.name is None]
-        chosen = select(tests, args.tag, nots, args.task, args.ids, new_free=args.unmeasured)
-        hidden = "" if args.unmeasured else hidden_new(tests, chosen, args.tag, nots, args.task, args.ids)
+        mine = task_tests(tests) if args.task else None
+        chosen = select(tests, args.tag, nots, mine, args.ids, new_free=args.unmeasured)
+        hidden = "" if args.unmeasured else hidden_new(tests, chosen, args.tag, nots, mine, args.ids)
         if hidden:  # never silent: a fresh clone would otherwise select nothing and pass
             print(hidden, file=sys.stderr if args.cmd == "list" else sys.stdout)
         tests = chosen

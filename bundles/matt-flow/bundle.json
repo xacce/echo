@@ -1,6 +1,6 @@
 {
  "name": "matt-flow",
- "version": "23",
+ "version": "24",
  "description": "Workflow: plan with Matt's skills into a chain of tasks; work, test wishes, its new tests recorded to it (owner catalog), PR, owner check; the chain's hand-in runs its tests and the filler; the last task merges the chain into dev, no person involved; after a merge, stale tests get a draft refresh task; a release task runs the tests at release and brings dev into staging as a version.",
  "includes": [
   "tasks",

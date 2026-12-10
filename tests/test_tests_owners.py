@@ -197,6 +197,48 @@ class OwnersCatalogTests(unittest.TestCase):
         self.assertIn("owners: 2 test(s) into _echo/tests/owners/base.json", self.run_tests("owners", "base").stdout)
         self.assertEqual(self.owners_file("base"), {"tests": ["fake:a1", "fake:a2", "fake:b1"]})
 
+    def task_ids(self, base: str) -> list[str]:
+        """`list --task` with the base BASE (ECHO_PR_BASE, as the workflow gives it): the ids."""
+        with mock.patch.dict(os.environ, {"ECHO_PR_BASE": base}):
+            r = self.run_tests("list", "--task", "--json", "--branch", "main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return sorted(t["id"] for t in json.loads(r.stdout))
+
+    def chain_with_a_recorded_task(self) -> None:
+        """chain/c from main; its task 1 added a1, recorded to it, merged into chain/c; task/2 starts from chain/c."""
+        self.seed_owners()
+        git(self.repo, "switch", "-q", "-c", "chain/c", "main")
+        git(self.repo, "switch", "-q", "-c", "task/1")
+        self.commit("a.fake", "a1\n")
+        with mock.patch.dict(os.environ, {"ECHO_PR_BASE": "chain/c"}):
+            self.record("1", "--chain", "chain/c")
+        git(self.repo, "switch", "-q", "chain/c")
+        git(self.repo, "merge", "-q", "task/1")
+        git(self.repo, "switch", "-q", "-c", "task/2")
+
+    def test_task_is_the_chain_s_tests_and_its_new_ones_never_a_file_it_only_edited(self):
+        """#50: an edit in the file of base.json's b1 does not make b1 the task's; the chain's a1 (task 1's) and the
+        task's new n1, recorded or not yet, are its tests."""
+        self.chain_with_a_recorded_task()
+        self.commit("base.fake", "b1\nn1\n")
+        self.assertEqual(self.task_ids("chain/c"), ["fake:a1", "fake:n1"])  # n1: not recorded yet, the task's still
+        with mock.patch.dict(os.environ, {"ECHO_PR_BASE": "chain/c"}):
+            self.record("2", "--chain", "chain/c")
+        self.assertEqual(self.owners_file("2")["tests"], ["fake:n1"])
+        self.assertEqual(self.task_ids("chain/c"), ["fake:a1", "fake:n1"])  # recorded: the same
+
+    def test_the_chain_s_hand_in_takes_every_task_s_tests_and_another_chain_none(self):
+        self.chain_with_a_recorded_task()
+        self.commit("n.fake", "n1\n")
+        with mock.patch.dict(os.environ, {"ECHO_PR_BASE": "chain/c"}):
+            self.record("2", "--chain", "chain/c")
+        git(self.repo, "switch", "-q", "chain/c")
+        git(self.repo, "merge", "-q", "task/2")
+        self.assertEqual(self.task_ids("main"), ["fake:a1", "fake:n1"])  # the chain against dev: both tasks'
+        git(self.repo, "switch", "-q", "-c", "chain/d", "main")
+        self.commit("base.fake", "b1\nd1\n")
+        self.assertEqual(self.task_ids("main"), ["fake:d1"])  # its new test only: no other chain's, no base's
+
     def test_an_adapter_that_only_lists_ids_and_files_is_enough(self):
         """Nothing is read from test code and nothing runs: `list` with an id and a file per test is all it takes."""
         self.seed_owners()

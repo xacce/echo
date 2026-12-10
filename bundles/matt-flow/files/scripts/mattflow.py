@@ -38,9 +38,10 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   (`run tests owners record`: echo writes _echo/tests/owners/<id>.json and commits it on the branch, not the agent);
   a failure, or ids in no catalog file that are not the task's (they stay unowned), is the work's section `owners`,
   never red. It needs the tests bundle 18 (`tests owners`): an older one is that note too.
-- tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the tests of the
-  work's files (`run tests run --task`, every speed), within the budget (5 min); then the project's tests but slow
-  and very-slow (measured; an unmeasured test counts as very-slow outside its task), within the budget too. Every
+- tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the work's own tests
+  (`run tests run --task`: those its chain owns in the owner catalog and its new ones, every speed), within the
+  budget (5 min); then the project's tests but slow and very-slow (measured; an unmeasured test counts as very-slow
+  outside its task; a test the work edited that another task owns runs here), within the budget too. Every
   test also has the time limit of its measured speed (bundle tests). Red: the failures go into the work task
   (`tests` / `other tests`), the work repeats in its session, this task reopens and runs again when the work is
   done; 99 rounds: blocked. The work's own tests over the budget: red (make them
@@ -76,8 +77,8 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   side added must still be there; a file the agent names in `changed_on_purpose` is spared), or back to the agent.
   Dev is fetched again before the tests and after them: what came in meanwhile is merged (conflicts: back to the
   agent) and tested. The tests run when the merge moved the chain, under chain-end's rules (budget_end, too-slow
-  alone, the rounds); the filler only when the agent changed something. They are `--task`: the tests the chain added
-  or changed; a dev test over code the chain changed runs only when the filler picks it. Then the branch is pushed
+  alone, the rounds); the filler only when the agent changed something. They are `--task`: the tests the chain owns
+  (its tasks' catalog files); a dev test over code the chain changed runs only when the filler picks it. Then the branch is pushed
   and the PR squash-merged (merge-dev's result as the body; `--match-head-commit`: only the commit tested lands; dev
   moving after the last fetch is closed only by branch protection, "require branches to be up to date"). Refused:
   closed, or a permission or review a person gives: blocked; dev moved with conflicts: back to the agent; else (dev moved cleanly, a status check, git or gh failing): the finish runs

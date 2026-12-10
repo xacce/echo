@@ -14,6 +14,17 @@ def _git(root: Path, *args: str) -> str:
     return r.stdout.strip()
 
 
+def read(root: Path, *args: str) -> str:
+    """git's output as UTF-8 (subjects and file text are git's, not the locale's), stripped; a failure raises."""
+    try:
+        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+    except FileNotFoundError:
+        raise EchoError("git not found")
+    if r.returncode != 0:
+        raise EchoError(f"git {' '.join(args)}: {r.stderr.decode('utf-8', 'replace').strip()}")
+    return r.stdout.decode("utf-8", "replace").strip()
+
+
 def head_sha(root: Path) -> str:
     return verify_sha(root, "HEAD")
 

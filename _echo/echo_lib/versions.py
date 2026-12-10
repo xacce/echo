@@ -170,10 +170,10 @@ def _key(scheme: str, v: str) -> tuple[int, ...]:
     return tuple(int(x) for x in SCHEMES[scheme].match(v).groups())
 
 
-def tagged(project, scheme: str) -> list[str]:
-    """The project's versions: tags `v<version>` of the scheme reachable from HEAD, lowest first. A tag on a side
+def tagged(project, scheme: str, ref: str = "HEAD") -> list[str]:
+    """The project's versions: tags `v<version>` of the scheme reachable from `ref`, lowest first. A tag on a side
     branch is not a version of this line."""
-    tags = gitinfo._git(project.root, "tag", "--list", "--merged", "HEAD", "v*").split()
+    tags = gitinfo._git(project.root, "tag", "--list", "--merged", ref, "v*").split()
     return sorted((t[1:] for t in tags if SCHEMES[scheme].match(t[1:])), key=lambda v: _key(scheme, v))
 
 

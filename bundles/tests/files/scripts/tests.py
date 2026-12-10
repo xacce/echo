@@ -70,19 +70,26 @@ tests than the group has updates only the setup.
 Actuality: a number 0..1 per test and branch, kept in <git-common-dir>/echo-tests/actuality.json next to the runs. A
 recorded run that finished a test (passed, failed or too-slow) sets it to 1 on the current branch; a test killed by
 the budget, skipped or missing, a run that is not recorded (uncommitted changes) and a detached HEAD (no branch)
-change nothing. A test the file does not hold is at 0. `merged BRANCH --into B` (called by whoever merged: a squash
-merge leaves no ancestry to read): B takes the higher of the two for each test; when B is the dev branch every test
-that did not run on BRANCH since its last merge then loses 0.1, 0.2 with --conflicts, floor 0. Merges into other
-branches never decay; they hand BRANCH's runs on to B. After a merge BRANCH's runs are handed in: its next merge
-counts only new ones.
+change nothing. A test the file does not hold is at 0. Like the runs it is local to the clone: another clone, a
+colleague's or CI's, has its own. `merged BRANCH --into B` (called by whoever merged: a squash merge leaves no ancestry
+to read): each test that ran on BRANCH since its last merge is at the higher of the two on B; when B is the dev branch
+every other test then loses 0.1, 0.2 with --conflicts, floor 0. Merges into other branches never decay; they hand
+BRANCH's runs on to B (a task's runs count for its chain), but a merge out of the dev or staging branch (bringing a
+branch up to date) hands none on. Then BRANCH's record is dropped: its runs are handed in, its next merge counts only
+new ones, and a branch name used again starts at 0 (the dev and staging branches keep theirs). A BRANCH that is no
+branch (local or origin's) and has nothing kept is refused, as is a B that is no branch.
 
 Filler (run --fill): after the selected tests the time the budget has left is filled with other tests, never fewer
-than 3 (the window grows for them). Pick: the test with the lowest actuality on the dev branch (ties in random
+than 3 (the window grows for them: with --fill the budget bounds the selected tests, the whole run may take longer). Pick: the test with the lowest actuality on the dev branch (ties in random
 order), then other tests of its group, lowest actuality first, up to 50% of the time left; then the next lowest test
-outside that group, and so on while the time lasts. A test's time: its last, else its speed's limit (its group's
-preparation counted on the first one). Never very-slow or unmeasured tests. The picks run in a shuffled order and are
-recorded like any run (a test over its limit is too-slow; one killed when the window ends is not recorded and keeps
-its actuality); a failed one runs again alone: passing alone, its result depends on the order. Filler outcomes never
+outside that group, and so on while the time lasts; when fewer than 3 fit, the next picks are taken anyway (the
+group's passed-over tests only when nothing else is left). A test's time: its last, else its speed's limit (its group's
+preparation counted on the first one). Never very-slow or unmeasured tests. The picks run in a shuffled order, in parallel
+when long, and are recorded like any run (one killed when the window ends is not recorded and keeps its actuality). A
+failed or too-slow one runs again alone, in the window, and that result is the one recorded (with "shuffled": what it
+gave first): too-slow again is too-slow, failed again is failed, failed and then passed alone is order-dependent (the
+record keeps "order_dependent"). .NET runs ignore the order, so there a test passing alone is flaky rather than
+order-dependent. Filler outcomes never
 change the exit code; the section that starts with the line `filler at COMMIT: ...` lists them, one per line:
 `  failed: ID`, `  order-dependent: ID`, `  too-slow: ID`. No filler on a run with uncommitted changes (nothing would
 be recorded) or after the selected tests went over the budget.
@@ -406,6 +413,8 @@ class Runs:
                     rec.update(load=r["load"], multiplier=r["multiplier"])
                 if r.get("moved"):
                     rec.update(moved=r["moved"], speed=r["speed"])
+                if r.get("shuffled"):  # a filler test run again alone: what it gave in the shuffled order
+                    rec.update(shuffled=r["shuffled"], **({"order_dependent": True} if r.get("order_dependent") else {}))
                 f.write(json.dumps(rec) + "\n")
 
     def read_groups(self) -> dict[str, dict]:
@@ -483,9 +492,14 @@ class Actuality:
             with self.changing() as data:
                 ran(data, branch, ids)
 
-    def merged(self, branch: str, into: str, decay: float) -> int:
+    def merged(self, branch: str, into: str, decay: float, keep: bool = False) -> tuple[int, int]:
+        """(the tests handed in, the tests decayed); refused when `branch` is neither a branch nor in the file (a
+        typo would merge nothing and say nothing)."""
         with self.changing() as data:
-            return merge(data, branch, into, decay)
+            if branch not in data and not is_branch(branch):
+                raise TestsError(f"no branch {branch} and no runs kept for it")
+            handed = len(entry(data, branch)["ran"])
+            return handed, merge(data, branch, into, decay, keep)
 
 
 def entry(data: dict, branch: str) -> dict:
@@ -505,25 +519,36 @@ def ran(data: dict, branch: str, ids: list[str]) -> None:
     e["ran"] = sorted(set(e["ran"]) | set(ids))
 
 
-def merge(data: dict, branch: str, into: str, decay: float) -> int:
-    """`branch` merged into `into`: each test at the higher of the two; with a decay (a merge into the dev branch)
-    every test that did not run on `branch` since its last merge then loses it, floor 0; without, `into` takes over
-    its runs (a task's runs count for its chain). `branch`'s runs are handed in either way. The tests decayed."""
+def merge(data: dict, branch: str, into: str, decay: float, keep: bool = False) -> int:
+    """`branch` merged into `into`: each test that ran on `branch` since its last merge at the higher of the two (what
+    `branch` holds beyond its runs came from earlier merges and is handed in already); with a decay (a merge into the
+    dev branch) every other test then loses it, floor 0; without, `into` takes over the runs (a task's runs count for
+    its chain), unless `branch` is kept (a sync from dev). Then `branch`'s record goes (its runs are handed in; a reused name starts at 0), unless `keep` (the dev
+    and staging branches live on): then only its runs are handed in. The tests decayed."""
     if branch == into:
         raise TestsError(f"{branch} merged into itself")
     src, dst = entry(data, branch), entry(data, into)
-    for tid, v in src["tests"].items():
-        dst["tests"][tid] = max(number(dst["tests"].get(tid)), number(v))
     handed, decayed = set(src["ran"]), 0
+    for tid in handed:
+        dst["tests"][tid] = max(number(dst["tests"].get(tid)), number(src["tests"].get(tid, 1.0)))
     if decay:
         for tid, v in dst["tests"].items():
             if tid not in handed and number(v) > 0:
                 dst["tests"][tid] = round(max(0.0, number(v) - decay), 3)
                 decayed += 1
-    else:
+    elif not keep:  # from dev or staging it is a sync: their runs are not the branch's
         dst["ran"] = sorted(set(dst["ran"]) | handed)
-    src["ran"] = []
+    if keep:
+        src["ran"] = []
+    else:
+        del data[branch]
     return decayed
+
+
+def is_branch(name: str) -> bool:
+    """A local branch or origin's."""
+    return any(git("rev-parse", "--verify", "--quiet", ref, check=False)
+               for ref in (f"refs/heads/{name}", f"refs/remotes/origin/{name}"))
 
 
 def current_branch() -> str:
@@ -531,10 +556,11 @@ def current_branch() -> str:
     return git("symbolic-ref", "--short", "-q", "HEAD", check=False)
 
 
-def dev_branch() -> str:
+def dev_branch(which: str = "dev") -> str:
+    """The project's dev branch (which: or its staging branch)."""
     import pr
     try:
-        return pr.project_branch(ROOT, "dev")
+        return pr.project_branch(ROOT, which)
     except pr.PrError as e:
         raise TestsError(str(e))
 
@@ -837,33 +863,40 @@ def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> None:
     rng.shuffle(picked)
     print(f"filler: {len(picked)} test(s) by the lowest actuality on {dev}, shuffled{grown}", flush=True)
     results, walls = execute(picked, runs, window, clean=True)
-    order_dependent = []
-    for t in picked:  # alone, in no order but its own: passing then, its result depends on the order
-        if results[t.id]["result"] == "failed" and not window.over.is_set():
-            again, _ = window.call(ROOT, t.adapter, [t])
-            if again[t.id]["result"] in OK:
-                order_dependent.append(t.id)
+    costs = group_costs(results, picked, walls)  # the shuffled call's: a rerun below is not its group's time
+    for t in picked:  # alone, in no order but its own, without the parallel window's load: this result counts
+        first = results[t.id]
+        if first["result"] in ("failed", TOO_SLOW) and not window.over.is_set():
+            again = window.call(ROOT, t.adapter, [t])[0][t.id]
+            if again["result"] != TIMEOUT:
+                results[t.id] = {**again, "shuffled": first["result"],
+                                 **({"order_dependent": True} if first["result"] == "failed" and again["result"] in OK
+                                    else {})}
     moved = settle(picked, runs, run.limits, results)
     report_moved(moved, runs, changed=[])
-    keep_run(runs, picked, results, group_costs(results, picked, walls))
+    keep_run(runs, picked, results, costs)
+    for line in filler_lines(runs.head, [t.id for t in picked], results):
+        print(line)
+
+
+def filler_lines(head: str, ids: list[str], results: dict[str, dict]) -> list[str]:
+    """The filler's section: `filler at COMMIT: counts (never red)`, then a line per test to fix."""
     lines = []
-    for t in picked:
-        r = results[t.id]
-        if t.id in order_dependent:
-            lines.append(f"  order-dependent: {t.id} (failed in the shuffled order, passed alone)")
+    for tid in ids:
+        r = results[tid]
+        if r.get("order_dependent"):
+            lines.append(f"  order-dependent: {tid} (failed in the shuffled order, passed alone)")
         elif r["result"] == "failed":
-            lines.append(f"  failed: {t.id}")
+            lines.append(f"  failed: {tid}")
         elif r["result"] == TOO_SLOW:
-            lines.append(f"  too-slow: {t.id}{why_slow(r)}")
-    killed = sum(r["result"] == TIMEOUT for r in results.values())
-    counts = [f"{len(picked) - killed} ran" + (", all passed" if len(picked) > killed and not lines else "")]
+            lines.append(f"  too-slow: {tid}{why_slow(r)}")
+    killed = sum(results[tid]["result"] == TIMEOUT for tid in ids)
+    counts = [f"{len(ids) - killed} ran" + (", all passed" if len(ids) > killed and not lines else "")]
     if lines:
         counts.append(f"{len(lines)} to fix")
     if killed:
         counts.append(f"{killed} not run: the window ended (actuality kept)")
-    print(f"{FILLER}{runs.head}: {', '.join(counts)} (never red)")
-    for line in lines:
-        print(line)
+    return [f"{FILLER}{head}: {', '.join(counts)} (never red)", *lines]
 
 
 def group_costs(results: dict[str, dict], tests: list[Test], walls: dict[str, dict]) -> list[dict]:
@@ -1199,10 +1232,13 @@ def cmd_deps() -> int:
 
 
 def cmd_merged(branch: str, into: str, conflicts: bool) -> int:
+    if not is_branch(into):
+        raise TestsError(f"no branch {into} to merge into")
     common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+    lasting = {dev_branch(), dev_branch("staging")}
     decay = (DECAY_CONFLICTS if conflicts else DECAY) if into == dev_branch() else 0.0
-    decayed = Actuality(common / "echo-tests").merged(branch, into, decay)
-    print(f"actuality: {branch} merged into {into}, each test at the higher of the two"
+    handed, decayed = Actuality(common / "echo-tests").merged(branch, into, decay, keep=branch in lasting)
+    print(f"actuality: {branch} merged into {into}: {handed} test(s) run on it handed in, at the higher of the two"
           + (f"; {decayed} test(s) that did not run on {branch} lost {decay:g}" if decay else
              " (no decay: not the dev branch)"))
     return 0

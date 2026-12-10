@@ -314,22 +314,26 @@ Ignored files: `_echo/tests-ignore.txt`, one glob per line; default `*.md` and `
 uncommitted changes are not recorded. Runs are kept in `<git-common-dir>/echo-tests/runs.jsonl`: local to the
 clone, shared by its worktrees and slots.
 
-Every test has an actuality per branch, 0..1, kept in `actuality.json` next to the runs. A recorded run that
-finished a test (passed, failed or too-slow) sets it to 1 on the current branch; a test killed by the budget, a run
-with uncommitted changes and a detached HEAD change nothing. Whoever merges a branch calls `merged BRANCH --into B`
-(a squash merge leaves no ancestry to read it from): B takes the higher of the two for each test, and when B is the
-dev branch every test that did not run on BRANCH since its last merge then loses 0.1 (0.2 with `--conflicts`),
-floor 0, so a test no pipeline runs sinks by 0.1 a merge. Merges into other branches never decay; they hand the
-branch's runs on (a task's runs count for its chain's merge).
+Every test has an actuality per branch, 0..1, kept in `actuality.json` next to the runs: local to the clone like
+them, so another clone (a colleague's, CI) has its own actuality and decay. A recorded run that finished a test
+(passed, failed or too-slow) sets it to 1 on the current branch; a test killed by the budget, a run with uncommitted
+changes and a detached HEAD change nothing. Whoever merges a branch calls `merged BRANCH --into B` (a squash merge
+leaves no ancestry to read it from): each test that ran on BRANCH since its last merge is at the higher of the two
+on B, and when B is the dev branch every other test then loses 0.1 (0.2 with `--conflicts`), floor 0, so a test no
+pipeline runs sinks by 0.1 a merge. Merges into other branches never decay; they hand the branch's runs on (a task's
+runs count for its chain's merge), except a merge out of the dev or staging branch, which only brings a branch up to
+date. After the merge BRANCH's record is dropped (dev and staging keep theirs), so its old values never come back
+and a reused branch name starts at 0. A BRANCH that is neither a branch nor in the file is refused (a typo).
 
-The filler (`run --budget S --fill`) spends what the budget has left after the selected tests on the tests nobody
+The filler (`run --budget S --fill`; then the budget bounds the selected tests and the filler may run past it)
+spends what the budget has left after the selected tests on the tests nobody
 ran for longest: the lowest actuality on the dev branch first, then other tests of its group (their preparation is
 paid already) up to half of the time left, then the next lowest outside that group, while the time lasts (a test's
 time: its last, else its speed's limit). At least 3 tests always run: the window grows for them. Never very-slow or
 unmeasured tests. The picks run shuffled (adapters run ids in the order given where the framework can: tests-python
-does, dotnet test does not) and are recorded like any run: over its limit a test is too-slow, killed by the window it
-is not recorded and keeps its actuality. A failed one runs again alone; passing then, its result depends on the
-order. Filler outcomes never change the exit code: the section starting with `filler at COMMIT:` lists the
+does, dotnet test does not) and are recorded like any run; killed by the window a test is not recorded and keeps its
+actuality. A failed or too-slow one runs again alone and that result is recorded, so a moment of load in the shuffled
+window is not what counts; failed and then passed alone is order-dependent (on .NET, which ignores the order: flaky). Filler outcomes never change the exit code: the section starting with `filler at COMMIT:` lists the
 `failed`, `order-dependent` and `too-slow` ones for the caller to make draft tasks with the commit.
 
 Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and optional

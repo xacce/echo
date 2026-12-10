@@ -254,9 +254,9 @@
    "pr"
   ],
   "items": {
-   "file:knowledge/tests.md": "9146cabb01744fca",
+   "file:knowledge/tests.md": "fab3af94fe8dea8c",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "3d9ed0093a89fc37",
+   "file:scripts/tests.py": "030f90f56b7cdb8c",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",

@@ -610,7 +610,12 @@ class TestsBundleTests(unittest.TestCase):
         self.assertIn("fake:t2  new (no time yet)  []  never, 0 runs, actuality 0 on task/1", listed)
         self.assertIn("fake:t1  new (no time yet)  []  failed, 1 run, actuality 0 on main", self.run_tests("list").stdout)
 
+        r = self.run_tests("merged", "task/9", "--into", "main")  # a typo: no branch, no runs
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no branch task/9", r.stderr)
+        git(self.repo, "branch", "chain")
         r = self.run_tests("merged", "task/1", "--into", "chain")
+        self.assertIn("task/1 merged into chain: 1 test(s) run on it handed in", r.stdout)
         self.assertIn("(no decay: not the dev branch)", r.stdout)
         self.actuality({"t2": 0.8, "b1": 0.05}, branch="main")
         r = self.run_tests("merged", "chain", "--into", "main", "--conflicts")

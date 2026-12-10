@@ -4,8 +4,10 @@ Bundle `tests` 9, `tests-python` 5, `tests-dotnet` 3: test actuality and the fil
 Each test has an actuality 0..1 per branch in `<git-common-dir>/echo-tests/actuality.json`: a recorded run that
 finished it (passed, failed, too-slow) sets 1 on the current branch. `run tests merged BRANCH --into B [--conflicts]`
 after a merge: B takes the higher per test; into the dev branch every test not run on BRANCH then loses 0.1 (0.2 with
-conflicts). `run tests list` shows the actuality on the dev branch (`--branch B`). `run tests run --budget S --fill`
-fills the time left with the least actual tests (at least 3, shuffled); filler outcomes never change the exit code,
+conflicts); afterwards BRANCH's record is dropped (dev and staging keep theirs), and a branch that is not one is
+refused. `run tests list` shows the actuality on the dev branch (`--branch B`). `run tests run --budget S --fill`
+fills the time left with the least actual tests (at least 3, shuffled; for them the run may go past the budget;
+failed or too-slow ones run again alone and that result is recorded); filler outcomes never change the exit code,
 the section `filler at COMMIT:` lists them. An adapter's `run` gets the ids in the order to run them.
 `runs.jsonl` is shared by every worktree of a clone: lines that are not a test's run (another bundle
 version's records, a torn line) are skipped instead of stopping every `run tests` command.

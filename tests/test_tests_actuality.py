@@ -27,7 +27,7 @@ class ActualityTests(unittest.TestCase):
         decayed = script.merge(data, "chain", "dev", script.DECAY)
         self.assertEqual(data["dev"]["tests"], {"fake:a": 1.0, "fake:b": 0.65, "fake:c": 0.0, "fake:d": 0.0})
         self.assertEqual(decayed, 2)  # d was at the floor already
-        self.assertEqual(data["chain"]["ran"], [])  # handed in: the next merge counts only new runs
+        self.assertNotIn("chain", data)  # handed in: the next merge counts only new runs
 
     def test_conflicts_decay_twice_as_much(self):
         data = {"dev": {"tests": {"fake:b": 0.75}}}
@@ -41,12 +41,36 @@ class ActualityTests(unittest.TestCase):
         self.assertEqual(data["dev"]["tests"]["fake:a"], 0.0)
 
     def test_a_merge_elsewhere_never_decays_and_hands_the_runs_on(self):
-        data = {"chain": {"tests": {"fake:b": 0.4}, "ran": ["fake:c"]}}
+        data = {"chain": {"tests": {"fake:b": 0.4, "fake:c": 1.0}, "ran": ["fake:c"]}}
         script.ran(data, "task/1", ["fake:a"])
         self.assertEqual(script.merge(data, "task/1", "chain", 0.0), 0)
-        self.assertEqual(data["chain"], {"tests": {"fake:b": 0.4, "fake:a": 1.0}, "ran": ["fake:a", "fake:c"]})
+        self.assertEqual(data["chain"], {"tests": {"fake:b": 0.4, "fake:c": 1.0, "fake:a": 1.0},
+                                         "ran": ["fake:a", "fake:c"]})
+        self.assertNotIn("task/1", data)  # handed in: a branch name used again starts at 0
+        data["dev"] = {"tests": {"fake:d": 0.5}}
         script.merge(data, "chain", "dev", script.DECAY)  # a task's run counts for its chain's merge into dev
-        self.assertEqual(data["dev"]["tests"], {"fake:b": 0.3, "fake:a": 1.0})
+        self.assertEqual(data["dev"]["tests"], {"fake:d": 0.4, "fake:a": 1.0, "fake:c": 1.0})  # b never ran there
+
+    def test_a_merge_again_without_runs_raises_nothing(self):
+        """A long-lived branch merged again: its old values were handed in, they never come back."""
+        data: dict = {}
+        script.ran(data, "chain", ["fake:a", "fake:b"])
+        script.merge(data, "chain", "dev", script.DECAY)
+        for i in range(3):
+            script.merge(data, f"task/{i}", "dev", script.DECAY)
+        self.assertEqual(data["dev"]["tests"], {"fake:a": 0.7, "fake:b": 0.7})
+        script.ran(data, "chain", ["fake:c"])
+        script.merge(data, "chain", "dev", script.DECAY)
+        self.assertEqual(data["dev"]["tests"], {"fake:a": 0.6, "fake:b": 0.6, "fake:c": 1.0})
+
+    def test_a_branch_synced_from_dev_carries_none_of_its_values_back(self):
+        data = {"dev": {"tests": {"fake:a": 1.0, "fake:b": 0.3}, "ran": ["fake:a"]}}
+        script.merge(data, "dev", "chain", 0.0, keep=True)  # dev merged into the chain to bring it up to date
+        script.merge(data, "dev", "dev2", 0.0, keep=True)
+        self.assertEqual(data["dev"], {"tests": {"fake:a": 1.0, "fake:b": 0.3}, "ran": []})  # dev lives on
+        self.assertEqual(data["chain"]["ran"], [])  # dev's runs are not the chain's
+        script.merge(data, "chain", "dev", script.DECAY)
+        self.assertEqual(data["dev"]["tests"], {"fake:a": 0.9, "fake:b": 0.2})  # nothing ran on the chain
 
     def test_the_branch_runs_after_a_merge_count_for_the_next_one(self):
         data: dict = {}
@@ -89,8 +113,29 @@ class ActualityTests(unittest.TestCase):
             self.assertEqual(store.of("dev"), {"fake:a": 0.0, "fake:b": 1.0, "fake:c": 0.5})
             store.finished("", ["fake:a"])  # a detached HEAD: no branch, nothing kept
             store.finished("task/1", ["fake:a"])
-            self.assertEqual(store.merged("task/1", "dev", script.DECAY), 2)  # b and c; a ran
+            self.assertEqual(store.merged("task/1", "dev", script.DECAY), (1, 2))  # a handed in; b and c decayed
             self.assertEqual(store.of("dev"), {"fake:a": 1.0, "fake:b": 0.9, "fake:c": 0.4})
+
+
+class FillerLinesTests(unittest.TestCase):
+    """The filler's section: a header with the commit and counts, a line per test to fix."""
+
+    def test_the_section_names_each_test_to_fix(self):
+        results = {"fake:a": {"result": "passed", "seconds": 0.1},
+                   "fake:b": {"result": "failed"},
+                   "fake:c": {"result": "passed", "shuffled": "failed", "order_dependent": True},
+                   "fake:d": {"result": "too-slow", "seconds": 6.0, "limit": 5.0, "multiplier": 1.0},
+                   "fake:e": {"result": "timeout"}}
+        self.assertEqual(script.filler_lines("c0ffee", list(results), results), [
+            "filler at c0ffee: 4 ran, 3 to fix, 1 not run: the window ended (actuality kept) (never red)",
+            "  failed: fake:b",
+            "  order-dependent: fake:c (failed in the shuffled order, passed alone)",
+            "  too-slow: fake:d (6.0s > 5s)"])
+
+    def test_a_clean_fill_says_so(self):
+        results = {"fake:a": {"result": "passed"}, "fake:b": {"result": "skipped"}}
+        self.assertEqual(script.filler_lines("c0ffee", list(results), results),
+                         ["filler at c0ffee: 2 ran, all passed (never red)"])
 
 
 class PickTests(unittest.TestCase):

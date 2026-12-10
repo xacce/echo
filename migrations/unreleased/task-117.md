@@ -13,6 +13,6 @@ codex and opencode tasks get the index on top of the prompt. A task type's `prep
     python _echo/echo.py bundle upgrade
 
 Commit the hook files and the reworded link (shared mode). A hook file that is not valid JSON stops the upgrade
-before it changes anything: fix it, upgrade again. Codex users: trust the project's hooks with `/hooks`. tests 7 skips
+before it changes anything: fix it, upgrade again. Codex users: trust the project's hooks with `/hooks` (Codex hooks not yet verified live). tests 7 skips
 journal records a newer echo wrote. Upgrade catalog, agents, runner and compress together; restart a running runner (`run runner stop`, `run runner start
 --detach`).

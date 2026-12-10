@@ -46,8 +46,10 @@ def hook(project, event: str, payload: dict | None = None) -> str:
     if job == "tool":
         return ""
     if event == "session":
-        given = os.environ.get(INDEX_ENV) == "prompt" and payload.get("source") == "startup"
-        return "" if given else render(project)
+        source = payload.get("source")
+        given = os.environ.get(INDEX_ENV) == "prompt" and source == "startup"
+        resumed = job == "task" and source == "resume"  # the runner's repeat message: the transcript has it
+        return "" if given or resumed else render(project)
     if job == "task" or len(str(payload.get("prompt", "x " * SHORT_PROMPT)).split()) < SHORT_PROMPT:
         return ""  # a task session is one task: it has the index
     return PROMPT_LINE

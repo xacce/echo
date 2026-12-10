@@ -195,12 +195,14 @@ def has_hook(project, line: str) -> bool:
 
 
 def _write_hooks(p: Path, data: dict) -> None:
-    """In the file's own style: its indent (2 when new) and its BOM."""
+    """In the file's own style: its indent (2 when new), line ends and BOM."""
     raw = p.read_bytes() if p.exists() else b""
     text = raw.decode("utf-8-sig", "replace")
     m = re.search(r"^\{\s*\n([ \t]+)\S", text)
     indent = (m.group(1) if "\t" in m.group(1) else len(m.group(1))) if m else 2
     out = json.dumps(data, ensure_ascii=False, indent=indent) + "\n"
+    if b"\r\n" in raw:
+        out = out.replace("\n", "\r\n")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes((b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b"") + out.encode("utf-8"))
 

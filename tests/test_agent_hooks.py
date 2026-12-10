@@ -120,6 +120,12 @@ class HookPlacementTests(unittest.TestCase):
         p.write_text(json.dumps(MINE, indent="\t"), encoding="utf-8")
         local.ensure_hooks(self.proj)
         self.assertTrue(p.read_text(encoding="utf-8").startswith("{\n\t\"permissions\""))
+        p.write_bytes(json.dumps(MINE, indent=4).replace("\n", "\r\n").encode("utf-8"))  # a Windows team's file
+        local.ensure_hooks(self.proj)
+        out = p.read_bytes()
+        self.assertTrue(out.startswith(b"{\r\n    \"permissions\""), out[:40])
+        self.assertEqual(out.count(b"\n"), out.count(b"\r\n"))
+        self.assertEqual(commands(read(p), "SessionStart"), ["echo mine", SESSION])
 
     def test_broken_settings_are_not_overwritten(self):
         p = self.root / ".claude/settings.json"
@@ -141,6 +147,10 @@ class HookPlacementTests(unittest.TestCase):
             self.assertEqual(echo(self.root, "hook", "session", stdin={"hook_event_name": "SessionStart",
                                                                        "source": source}), index.render(self.proj))
         self.assertEqual(echo(self.root, "hook", "session", job="task"), index.render(self.proj))
+        # the runner resumes a task session for each repeat message: its transcript has the index already
+        self.assertEqual(echo(self.root, "hook", "session", job="task", stdin={"source": "resume"}), "")
+        self.assertEqual(echo(self.root, "hook", "session", job="task", stdin={"source": "compact"}),
+                         index.render(self.proj))
         line = echo(self.root, "hook", "prompt", stdin={"hook_event_name": "UserPromptSubmit", "prompt": LONG})
         self.assertEqual(line, index.PROMPT_LINE)
         self.assertEqual(len(line.splitlines()), 1)

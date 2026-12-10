@@ -139,14 +139,16 @@ it) or any error is silence and exit 0, never a blocked prompt.
 
 Runs that echo starts itself (the `agents` bundle) say what they are in `ECHO_AGENT_JOB`: `tool` for a helper call
 (compress, `"tools": false`, one-shot calls), when the hooks print nothing; `task` for a runner task session, which
-gets the index like a person's session and no prompt line. A script of yours that calls an agent as a helper sets
+gets the index like a person's session, but no prompt line and not again when the runner resumes it for a
+repeat message (its transcript has it; after a compaction it comes again). A script of yours that calls an agent as a helper sets
 `ECHO_AGENT_JOB=tool` too. A new `task` on codex or opencode gets the index on top of its prompt
 (`ECHO_AGENT_INDEX=prompt` keeps Codex's start hook from printing it twice): Codex runs untrusted project hooks
 not at all, and opencode has no command hooks, so an opencode session gets the index only at its start, not after a
 compaction. When the index cannot be made, the job's log says why and the task runs without it.
 
-`bundle upgrade` puts missing hooks back, `bundle remove catalog` takes only echo's out; echo's hook is known by its
-event and command, so a matcher you changed stays yours. The files keep their indent and BOM. A hook file that is
+`bundle upgrade` puts missing hooks back, even with `--keep`, like the links: echo's hook leaves only through
+`bundle remove catalog`, which takes only echo's out; echo's hook is known by its
+event and command, so a matcher you changed stays yours. The files keep their indent, line ends and BOM. A hook file that is
 not valid JSON stops a bundle operation before it changes anything; a checkout (`local`) skips it and says so.
 
 ## Skills

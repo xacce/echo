@@ -1,13 +1,12 @@
-"""`echo.py status`: one picture of the pipeline (docs/design/status.md). Three blocks: in work, not in dev, in dev
-and not in a version.
+"""`echo.py status`: one picture of the pipeline (docs/design/status.md), three blocks: in work, done and not in
+dev, in dev and not in a version.
 
-Core knows units of work only as the reporters report them, and branches from `branches` in _echo/config.json
-(origin's ref when the clone has one, as of the last fetch). It fills what git says: which branches dev lacks
-(`indev`), the dev and staging heads, what dev has since the last version (one line per first-parent commit: a
-merged branch or a squashed unit), the last version and the migrations/unreleased/ files waiting for the next one.
-Bundles report the rest: a script bound to the `echo:status` trigger prints JSON, `{stage, items, holds}` or a list
-of them; core puts the items and holds under that stage. A missing, failing, slow or garbled reporter is one problem
-line, never a crash. Every stage ends with its hold: what holds the next step, or that nothing does.
+Core knows units of work only as reporters report them, and branches from `branches` in _echo/config.json (origin's
+ref when the clone has one, as of the last fetch). It fills what git says: the branches dev lacks (not merged into
+it), the dev and staging heads, dev's commits since the last version tag on staging, the next version and the
+migrations/unreleased/ files waiting for it. Bundles report the rest: a script bound to the `echo:status` trigger
+prints JSON, `{stage, items, holds}` or a list of them, `stage` being `work` (the units in work) or `dev` (the next
+release). A missing, failing, slow or garbled reporter is one problem line, never a crash.
 """
 import json
 import shlex
@@ -15,16 +14,13 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from . import gitinfo, indev, triggers, versions
+from . import gitinfo, triggers, versions
 from .errors import EchoError
 
-STAGES = ("chains", "dev", "staging", "version")
+STAGES = ("work", "dev")  # what a reporter reports on: the units in work, the next release
 TRIGGER = "echo:status"
 TIMEOUT = 10.0  # seconds one reporter may take
-LISTED = 50  # commits kept per list
-SHOWN = 10  # of them printed without -v
 ITEM_TEXT = ("id", "title", "state", "detail", "link", "since", "branch")
-CORE = "core"
 
 
 # --- reporters ------------------------------------------------------------------------------------------------
@@ -111,47 +107,13 @@ def reporters(project, timeout: float = TIMEOUT) -> tuple[int, list[tuple[str, d
 
 def _ref(root, branch: str) -> str | None:
     """origin's ref of the branch when the clone has one (what the team sees), else the local branch."""
-    for ref in (f"refs/remotes/origin/{branch}", f"refs/heads/{branch}"):
-        if gitinfo._quiet(root, "rev-parse", "--verify", "--quiet", ref):
-            return ref.split("/", 2)[2] if ref.startswith("refs/remotes/") else branch
+    for ref, name in ((f"refs/remotes/origin/{branch}", f"origin/{branch}"), (f"refs/heads/{branch}", branch)):
+        try:
+            gitinfo.read(root, "rev-parse", "--verify", "--quiet", ref)
+            return name
+        except EchoError:
+            pass
     return None
-
-
-def _commits(root, base: str | None, ref: str) -> tuple[int, list[dict]]:
-    """(how many, the newest LISTED) first-parent commits `ref` has that `base` lacks: one per merged branch or
-    squashed unit; a merge stands for all it brings."""
-    span = f"{base}..{ref}" if base else ref
-    log = indev._text(root, "log", "--first-parent", f"-n{LISTED}", "--format=%h%x1f%s%x1f%cI", span)
-    items = []
-    for line in log.splitlines():
-        sha, subject, when = line.split("\x1f")
-        items.append({"id": sha, "title": subject, "since": when, "source": CORE})
-    return _count(root, base, ref), items
-
-
-def _count(root, base: str | None, ref: str) -> int:
-    return int(gitinfo._git(root, "rev-list", "--count", "--first-parent", f"{base}..{ref}" if base else ref))
-
-
-def _unreleased(root, ref: str) -> list[dict]:
-    """migrations/unreleased/*.md on `ref` (what waits for the next version), with their bumps."""
-    names = gitinfo._git(root, "ls-tree", "--name-only", ref, "--", "migrations/unreleased/").splitlines()
-    items = []
-    for name in sorted(n for n in names if n.endswith(".md")):
-        first, _, rest = indev._git(root, "show", f"{ref}:{name}").decode("utf-8", "replace").partition("\n")
-        m = versions.BUMP_RE.match(first)
-        items.append({"id": name.rsplit("/", 1)[-1], "title": _first_line(rest)[:100] or "(no text)",
-                      "state": m.group(1) if m else "no bump line", "source": CORE})
-    return items
-
-
-def _head(root, ref: str) -> str:
-    return gitinfo._git(root, "rev-parse", "--short", ref)
-
-
-def _stage(name: str, **kw) -> dict:
-    return {"name": name, "branch": None, "ref": None, "head": None, "summary": "", "count": 0, "items": [],
-            "holds": [], "hold": "", **kw}
 
 
 def _branch(project, role: str, problems: list[str]) -> str | None:
@@ -162,144 +124,155 @@ def _branch(project, role: str, problems: list[str]) -> str | None:
         return None
 
 
+def not_in_dev(root, dev_ref: str | None, skip: set[str], problems: list[str]) -> dict:
+    """Done, not in dev: every branch, local and origin's, but `skip` (dev, staging), with commits dev lacks
+    (`git log DEV..BRANCH` not empty: not merged into dev), newest first. A local branch and origin's at the same
+    head are one, under the local name. {dev, items: [{branch, head, since, unit}] (None: unknown)}."""
+    block = {"dev": dev_ref, "items": None}
+    if not dev_ref:
+        return block
+    fmt = "%(refname)%00%(objectname:short)%00%(committerdate:iso-strict)"
+    try:
+        lines = gitinfo.read(root, "for-each-ref", f"--no-merged={dev_ref}", f"--format={fmt}", "refs/heads",
+                             "refs/remotes/origin").splitlines()
+    except EchoError as e:
+        problems.append(f"not in dev: {e}")
+        return block
+    local, items = {}, []
+    for line in lines:
+        ref, head, since = line.split("\0")
+        if ref.startswith("refs/heads/"):
+            name = local_name = ref[len("refs/heads/"):]
+            local[name] = head
+        else:
+            local_name = ref[len("refs/remotes/origin/"):]
+            name = f"origin/{local_name}"
+        if local_name not in skip and local_name != "HEAD":
+            items.append({"branch": name, "head": head, "since": since, "unit": None})
+    block["items"] = sorted((b for b in items if not (b["branch"].startswith("origin/")
+                                                       and local.get(b["branch"][len("origin/"):]) == b["head"])),
+                            key=lambda b: b["since"], reverse=True)
+    return block
+
+
+def _commits(root, base: str | None, ref: str) -> list[dict]:
+    """Every first-parent commit `ref` has that `base` lacks, newest first: one per merged branch or squashed
+    unit; a merge stands for all it brings."""
+    log = gitinfo.read(root, "log", "--first-parent", "--format=%h%x1f%s%x1f%cI",
+                       f"{base}..{ref}" if base else ref)
+    return [dict(zip(("id", "title", "since"), line.split("\x1f"))) for line in log.splitlines()]
+
+
+def _migrations(root, ref: str) -> list[dict]:
+    """migrations/unreleased/*.md on `ref` (what waits for the next version), with their bumps."""
+    names = gitinfo.read(root, "ls-tree", "--name-only", ref, "--", "migrations/unreleased/").splitlines()
+    items = []
+    for name in sorted(n for n in names if n.endswith(".md")):
+        first, _, rest = gitinfo.read(root, "show", f"{ref}:{name}").partition("\n")
+        m = versions.BUMP_RE.match(first)
+        items.append({"id": name.rsplit("/", 1)[-1], "title": _first_line(rest)[:100] or "(no text)",
+                      "bump": m.group(1) if m else "no bump line"})
+    return items
+
+
 def _missing(role: str, branch: str | None) -> str:
     return (f"no branch {branch!r} (`branches.{role}` in _echo/config.json)" if branch
             else f"no {role} branch: see the problem below")
 
 
-def _dev(project, dev: str | None, dev_ref: str | None, staging_ref: str | None, last: str | None,
-         same: bool, problems: list[str]) -> dict:
-    """In dev, not in a version: what dev has since the last version (no version yet: all of it), and how much of
-    it staging lacks (`not_in_staging`), what the next move into staging takes. Dev and staging one branch: staging."""
-    st = _stage("dev", branch=dev, not_in_staging=0, same_as_staging=same)
+def in_dev(project, dev: str | None, staging: str | None, problems: list[str]) -> dict:
+    """In dev, not in a version: dev's commits since the last version tag on staging (no version yet: all of
+    them), how many of them staging lacks, the version, the next one and the unreleased migrations (read on dev:
+    they wait there). Dev and staging one branch: staging's."""
+    root, same = project.root, bool(dev) and dev == staging
+    staging_ref = _ref(root, staging) if staging else None
+    dev_ref = staging_ref if same else _ref(root, dev) if dev else None
+    block = {"dev": {"branch": dev, "ref": dev_ref, "head": None},
+             "staging": {"branch": staging, "ref": staging_ref, "head": None}, "same_as_staging": same,
+             "version": None, "next": None, "count": None, "not_in_staging": 0, "commits": [], "migrations": [],
+             "items": [], "holds": [], "summary": "", "hold": "", "version_known": False}
+    if staging and not staging_ref:
+        problems.append(f"staging: {_missing('staging', staging)}")
+    if staging_ref:
+        try:
+            block["staging"]["head"] = gitinfo.read(root, "rev-parse", "--short", staging_ref)
+            scheme = versions.versioning(project)[0]
+            tags = versions.tagged(project, scheme, staging_ref)
+            block["version"] = tags[-1] if tags else None
+            block["migrations"] = _migrations(root, dev_ref or staging_ref)
+            bumps = [m["bump"] for m in block["migrations"] if m["bump"] in versions.BUMPS]
+            bump = max(bumps, key=versions.BUMPS.index) if bumps else None
+            if scheme != "semver" or bump:
+                block["next"] = versions.next_after(scheme, tags, bump)
+            block["version_known"] = True
+        except EchoError as e:
+            problems.append(f"version: {e}")
+    last = block["version"]
     if not dev_ref:
-        st.update(summary=_missing("dev", dev), count=None)
-        return st
-    try:
-        st.update(ref=dev_ref, head=_head(project.root, dev_ref))
-        st["count"], st["items"] = _commits(project.root, f"v{last}" if last else None, dev_ref)
-        if not same:
-            st["not_in_staging"] = _count(project.root, staging_ref, dev_ref) if staging_ref else st["count"]
-    except EchoError as e:
-        problems.append(f"dev: {e}")
-        st["count"] = None
-    n = st["count"]
-    st["summary"] = ("unknown: see the problem below" if n is None
-                     else (f"none, dev = v{last}" if last else "none") if not n
-                     else (f"{n} since v{last}" if last else f"{n}, no version yet")
-                     + ("" if same else f", {st['not_in_staging']} not in staging"))
-    return st
+        block["summary"] = _missing("dev", dev)
+    elif not block["version_known"]:
+        block["summary"] = "unknown: see the problem below"
+    else:
+        try:
+            block["dev"]["head"] = gitinfo.read(root, "rev-parse", "--short", dev_ref)
+            block["commits"] = _commits(root, f"v{last}" if last else None, dev_ref)
+            block["count"] = len(block["commits"])
+            if not same:
+                block["not_in_staging"] = int(gitinfo.read(root, "rev-list", "--count", "--first-parent",
+                                                           f"{staging_ref}..{dev_ref}"))
+        except EchoError as e:
+            problems.append(f"dev: {e}")
+        n = block["count"]
+        block["summary"] = ("unknown: see the problem below" if n is None
+                            else (f"none, dev = v{last}" if last else "none") if not n
+                            else (f"{n} since v{last}" if last else f"{n}, no version yet")
+                            + ("" if same else f", {block['not_in_staging']} not in staging"))
+    return block
 
 
-def _staging(project, staging: str | None, staging_ref: str | None, dev_ref: str | None,
-             problems: list[str]) -> tuple[dict, dict]:
-    """The staging and version stages. The unreleased migrations are read on dev (they wait there for the next
-    version; dev has staging's after the merge back), on staging when dev is unknown."""
-    st, ver = _stage("staging", branch=staging), _stage("version", version=None)
-    ref = staging_ref
-    if not ref:
-        st.update(summary=_missing("staging", staging), count=None)
-        ver["summary"] = "unknown: no staging branch"
-        return st, ver
-    last = None
-    try:
-        st.update(ref=ref, head=_head(project.root, ref))
-        scheme = versions.versioning(project)[0]
-        tags = versions.tagged(project, scheme, ref)
-        last = tags[-1] if tags else None
-        st["count"], st["items"] = _commits(project.root, f"v{last}" if last else None, ref)
-        ver["items"] = _unreleased(project.root, dev_ref or ref)
-        ver["summary"] = _version_line(scheme, tags, ver["items"])
-    except EchoError as e:
-        problems.append(f"version: {e}")
-        st["count"] = None
-        ver["summary"] = ver["summary"] or "unknown: see the problem below"
-    since = f"since v{last}" if last else "and no version yet"
-    st["summary"] = ("unknown: see the problem below" if st["count"] is None
-                     else f"{st['count']} {since}" if st["count"]
-                     else f"nothing new since v{last}" if last else "no commits")
-    ver["version"] = last
-    return st, ver
-
-
-def _version_line(scheme: str, tags: list[str], migrations: list[dict]) -> str:
-    line = f"v{tags[-1]}" if tags else "no version yet"
-    bumps = [m["state"] for m in migrations if m["state"] in versions.BUMPS]
-    bump = max(bumps, key=versions.BUMPS.index) if bumps else None
-    if scheme != "semver" or bump:
-        line += f"; next {versions.next_after(scheme, tags, bump)}"
-    if migrations:
-        line += f" ({len(migrations)} unreleased migration(s)" + (f", {bump}" if bump else "") + ")"
-    return line
-
-
-def _hold(st: dict) -> str:
-    if st["holds"]:
-        return "held: " + "; ".join(st["holds"])
-    name = st["name"]
-    if name == "chains":
-        return "nothing holds them" if st["items"] else "nothing reported" if not st["reporters"] else "nothing in work"
-    if name in ("dev", "staging") and st["ref"] and st["count"] == 0:
+def _in_dev_hold(block: dict) -> str:
+    """The next release's hold."""
+    if block["holds"]:
+        return "held: " + "; ".join(block["holds"])
+    if block["count"] == 0:
         return "nothing to release"
-    if name == "dev" and st["ref"] and not st["same_as_staging"] and st["not_in_staging"] == 0:
+    if block["count"] and not block["same_as_staging"] and block["not_in_staging"] == 0:
         return "nothing to move into staging"
     return "nothing holds it"
 
 
-def _not_in_dev(project, dev_ref: str | None, skip: set[str]) -> tuple[dict | None, list[str]]:
-    if not dev_ref:
-        return None, []
-    try:
-        items, checked = indev.check(project.root, dev_ref, skip)
-    except EchoError as e:
-        return None, [f"not in dev: {e}"]
-    return {"dev": dev_ref, "checked": checked, "items": items}, []
-
-
 def collect(project, timeout: float = TIMEOUT) -> dict:
-    """The picture: {"stages": [stage, ...] in STAGES order, "branches": what dev lacks, "problems": [text]}.
+    """The picture, the three blocks as the text shows them: {"in_work", "not_in_dev", "in_dev", "problems"}.
 
-    A stage is {name, branch, ref, head, summary, count (None: unknown), items, holds, hold}; dev adds
-    not_in_staging and same_as_staging, version its version, chains its reporters. Dev's hold is the next
-    release's: the holds of dev, staging and version. "branches" is {dev, checked, items: [{branch, ref, head,
-    since, found, files, state, unit}]}, None when dev is unknown; `unit` is the reported item whose `branch` it is.
-    Never raises for a git, config or reporter fault: it is a problem."""
+    in_work: {summary, reporters (how many are bound), items, holds, hold}; not_in_dev: see `not_in_dev`, an
+    item's `unit` is the reported unit whose `branch` it is; in_dev: see `in_dev`, plus the reporters' `dev` items,
+    holds and the hold. Never raises for a git, config or reporter fault: it is a problem."""
     problems: list[str] = []
     dev, staging = _branch(project, "dev", problems), _branch(project, "staging", problems)
-    same = bool(dev) and dev == staging
-    staging_ref = _ref(project.root, staging) if staging else None
-    dev_ref = staging_ref if same else _ref(project.root, dev) if dev else None
-    with ThreadPoolExecutor(max_workers=2) as pool:  # reporters and the branch check run while git is asked
+    with ThreadPoolExecutor(max_workers=1) as pool:  # reporters run while git is asked
         pending = pool.submit(reporters, project, timeout)
-        lacked = pool.submit(_not_in_dev, project, dev_ref, {b for b in (dev, staging) if b})
-        stages = {"chains": _stage("chains", reporters=0)}
-        stages["staging"], stages["version"] = _staging(project, staging, staging_ref, dev_ref, problems)
-        stages["dev"] = _dev(project, dev, dev_ref, staging_ref, stages["version"]["version"], same, problems)
+        dev_block = in_dev(project, dev, staging, problems)
+        lacked = not_in_dev(project.root, dev_block["dev"]["ref"], {b for b in (dev, staging) if b}, problems)
         bound, reports, failed = pending.result()
-        branches, branch_problems = lacked.result()
-    stages["chains"]["reporters"] = bound
+    work = {"summary": "", "reporters": bound, "items": [], "holds": [], "hold": ""}
+    blocks = {"work": work, "dev": dev_block}
     for source, rep in reports:
-        st = stages[rep["stage"]]
-        st["items"] += [{**{k: it.get(k) for k in ITEM_TEXT}, **({"progress": it["progress"]} if it.get("progress")
-                                                                   else {}), "source": source}
-                        for it in rep.get("items", [])]
-        st["holds"] += [h.strip() for h in rep.get("holds", [])]
-    n = len(stages["chains"]["items"])
-    stages["chains"]["summary"] = (f"{n} unit(s)" if n else
-                                   "no reporter: a bundle binds `echo:status` (docs/design/status.md)" if not bound
-                                   else "none")
-    for st in stages.values():
-        st["hold"] = _hold(st)
-    release = [h for name in ("dev", "staging", "version") for h in stages[name]["holds"]]
-    if release:
-        stages["dev"]["hold"] = "held: " + "; ".join(release)
-    if branches:
-        units = {it["branch"]: f"{it['id']} {it['title']}" for st in stages.values() for it in st["items"]
-                 if it["source"] != CORE and it.get("branch")}
-        for b in branches["items"]:
-            b["unit"] = units.get(b["branch"]) or units.get(b["branch"].removeprefix("origin/"))
-    return {"stages": [stages[n] for n in STAGES], "branches": branches,
-            "problems": problems + branch_problems + failed}
+        block = blocks[rep["stage"]]
+        block["items"] += [{**{k: it.get(k) for k in ITEM_TEXT}, **({"progress": it["progress"]}
+                                                                    if it.get("progress") else {}), "source": source}
+                           for it in rep.get("items", [])]
+        block["holds"] += [h.strip() for h in rep.get("holds", [])]
+    n = len(work["items"])
+    work["summary"] = (f"{n} unit(s)" if n else "no reporter: a bundle binds `echo:status` (docs/design/status.md)"
+                       if not bound else "none")
+    work["hold"] = ("held: " + "; ".join(work["holds"]) if work["holds"] else "nothing holds them" if n
+                    else "nothing in work" if bound else "nothing reported")
+    dev_block["hold"] = _in_dev_hold(dev_block)
+    units = {it["branch"]: f"{it['id']} {it['title']}" for b in blocks.values() for it in b["items"]
+             if it.get("branch")}
+    for b in lacked["items"] or []:
+        b["unit"] = units.get(b["branch"]) or units.get(b["branch"].removeprefix("origin/"))
+    return {"in_work": work, "not_in_dev": lacked, "in_dev": dev_block, "problems": problems + failed}
 
 
 # --- text -----------------------------------------------------------------------------------------------------
@@ -319,49 +292,45 @@ def card(it: dict, verbose: bool = False) -> list[str]:
     return lines + [f"    {x}" for x in (now, verbose and it.get("link")) if x]
 
 
-def _where(dev: dict, staging: dict, version: dict) -> str:
-    """Dev's and staging's heads and the version, one line."""
-    here = f"{dev['ref']} @{dev['head']}" if dev["ref"] else "dev unknown"
-    if dev["same_as_staging"]:
-        here += " = staging"
+def _where(block: dict) -> str:
+    """Dev's and staging's heads, the version, the next one and the unreleased migrations, one line."""
+    dev, staging = block["dev"], block["staging"]
+    line = f"{dev['ref']} @{dev['head']}" if dev["head"] else "dev unknown"
+    if block["same_as_staging"]:
+        line += " = staging"
     else:
-        here += " · " + (f"staging {staging['ref']} @{staging['head']}" if staging["ref"]
-                         else f"staging: {staging['summary']}")
-    return f"{here} · {version['summary']}"
+        line += " · " + (f"staging {staging['ref']} @{staging['head']}" if staging["head"] else "staging unknown")
+    line += " · " + (f"v{block['version']}" if block["version"] else "no version yet" if block["version_known"]
+                     else "version unknown")
+    if block["next"]:
+        line += f"; next {block['next']}"
+    if block["migrations"]:
+        line += f" ({len(block['migrations'])} unreleased migration(s))"
+    return line
 
 
 def render(data: dict, verbose: bool = False) -> list[str]:
-    """In work (the reporters' units), not in dev (the branches dev lacks), in dev and not in a version (dev's
-    first-parent commits since it: SHOWN lines, all with -v; -v adds the unreleased migrations). Problems last."""
-    st = {s["name"]: s for s in data["stages"]}
-    chains, dev = st["chains"], st["dev"]
-    out = [f"in work: {chains['summary']}" + ("" if chains["items"] else f" -> {chains['hold']}")]
-    if chains["items"]:
-        for it in chains["items"]:
+    """The three blocks, then the problems (`!` each); -v adds the units' links."""
+    work, lacked, dev = data["in_work"], data["not_in_dev"], data["in_dev"]
+    out = [f"in work: {work['summary']}" + ("" if work["items"] else f" -> {work['hold']}")]
+    if work["items"]:
+        for it in work["items"]:
             out += card(it, verbose)
-        out.append(f"  -> {chains['hold']}")
+        out.append(f"  -> {work['hold']}")
 
-    br = data["branches"]
-    if br is None:
-        out.append("not in dev: unknown: see the problem below" if dev["ref"] else "not in dev: unknown, no dev branch")
-    elif not br["items"]:
-        out.append(f"not in dev: none, all {br['checked']} branch(es) are in {br['dev']}" if br["checked"]
-                   else "not in dev: none, no branch but dev and staging")
+    if lacked["items"] is None:
+        out.append("done, not in dev: unknown: see the problem below" if lacked["dev"]
+                   else "done, not in dev: unknown, no dev branch")
+    elif not lacked["items"]:
+        out.append(f"done, not in dev: none, every branch is in {lacked['dev']}")
     else:
-        out.append(f"not in dev: {len(br['items'])} of {br['checked']} branch(es), vs {br['dev']}")
-        out += ["  " + " · ".join(x for x in (b["branch"], b.get("unit"), b["state"], b["since"][:10]) if x)
-                for b in br["items"]]
+        out.append(f"done, not in dev: {len(lacked['items'])} branch(es) {lacked['dev']} lacks")
+        out += ["  " + " · ".join(x for x in (b["branch"], b["unit"], b["since"][:10]) if x) for b in lacked["items"]]
 
-    out += [f"in dev, not in a version: {dev['summary']}", "  " + _where(dev, st["staging"], st["version"])]
-    for name in ("dev", "staging", "version"):
-        for it in st[name]["items"]:
-            if it["source"] != CORE:
-                out += card(it, verbose)
-    own = dev["items"] if verbose else dev["items"][:SHOWN]
-    out += [f"  {it['title']} · {it['since'][:10]}" for it in own]
-    if verbose:
-        out += [f"  {it['id']} {it['title']} · {it['state']}" for it in st["version"]["items"] if it["source"] == CORE]
-    if (dev["count"] or 0) > len(own):
-        out.append(f"  ... {dev['count'] - len(own)} more" + ("" if verbose else " (-v)"))
+    out += [f"in dev, not in a version: {dev['summary']}", f"  {_where(dev)}"]
+    for it in dev["items"]:
+        out += card(it, verbose)
+    out += [f"  {c['title']} · {c['since'][:10]}" for c in dev["commits"]]
+    out += [f"  migration {m['id']}: {m['title']} ({m['bump']})" for m in dev["migrations"]]
     out.append(f"  -> {dev['hold']}")
     return out + [f"! {p}" for p in data["problems"]]

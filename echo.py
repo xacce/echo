@@ -41,8 +41,8 @@ def _parser() -> argparse.ArgumentParser:
                        "(echo:new-version, tag, push, echo:version-published); nothing to release: exit 3")
     s.add_argument("action", nargs="?", choices=["next", "make"])
     s.add_argument("--bump", choices=versions.BUMPS, help="semver: the bump (default: versioning.bump's script)")
-    s = sub.add_parser("status", help="where every piece of work stands, chains -> dev -> staging -> version, and "
-                       "what holds it; bundles report through `echo:status` scripts (docs/design/status.md)")
+    s = sub.add_parser("status", help="where work stands: in work, done and not in dev, in dev and not in a version, "
+                       "and what holds it; bundles report through `echo:status` scripts (docs/design/status.md)")
     s.add_argument("--json", action="store_true", help="the same picture as JSON")
     s.add_argument("-v", "--verbose", action="store_true", help="every listed commit, migration and link")
     s = sub.add_parser("migrations", help="print the pending echo migrations; exit 1 if any")

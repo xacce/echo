@@ -211,6 +211,15 @@ Nothing to release (the bump script printed nothing): exit code 3, apart from a 
 
 `make` pushes with the environment it was started with: run it as the account that may push to staging.
 
+## Status
+
+`python _echo/echo.py status` (`--json`: the same data; `-v`: every commit, migration and link) shows where work
+stands on the way chains -> dev -> staging -> version and what holds each next step: the chains in work as cards,
+then dev, staging and the version one line each, then problems. Core fills the dev and staging heads (origin's ref
+as of the last fetch), the commits dev has that staging lacks, the commits since the last version, the last version
+and the unreleased migrations; bundles report the rest through scripts bound to `echo:status`. The contract for a
+reporter: [docs/design/status.md](docs/design/status.md).
+
 ## Triggers and checks
 
 `_echo/triggers.txt` binds scripts to triggers, one per line: `TRIGGER SCRIPT [ARG ...]` (shell-quoted), the
@@ -222,7 +231,8 @@ brought other bundles, see below) and
 `echo:knowledge-changed` (the catalog's `set`; args `AREA TAG PATH REF`, TAG and REF may be empty) and
 `echo:new-version` and `echo:version-published` (`version make`; args `VERSION COMMIT`, see Versions) and
 `echo:merged-dev` (matt-flow's merge-dev task merged a chain into the dev branch; args `CHAIN COMMIT`, COMMIT: the
-PR's merge commit, or the dev branch's head when gh cannot name it).
+PR's merge commit, or the dev branch's head when gh cannot name it) and `echo:status` (`status`: each script prints
+a JSON report of a stage, see Status).
 
 A pull, merge, rebase pull, branch checkout or the commit that concludes a conflicted merge that changed
 `_echo/bundles.json` or `_echo/bundles/` fires `echo:bundles-changed` once, from echo's own `post-merge`,
@@ -663,6 +673,7 @@ install it.
 | `layout` | move the old shared files of `_echo/` into files of their own; after a merge, resolve the conflicts they give |
 | `migrate` | list what the project must change; exit 1 if anything |
 | `version` | installed echo version and the version the project migrated to |
+| `status [--json] [-v]` | where work stands, chains -> dev -> staging -> version, and what holds it (see Status) |
 | `version next\|make [--bump B]` | the project's next version; `make`: on the staging branch `echo:new-version`, tag, push, `echo:version-published`; nothing to release: exit 3 |
 | `migrations [done]` | print the pending echo migrations (exit 1 if any); `done` marks them applied |
 | `new AREA [--tag T ..] [--file NAME.md]` | create `knowledge/AREA/TAG.md` per tag (or NAME.md with them all) |

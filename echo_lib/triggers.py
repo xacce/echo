@@ -25,7 +25,8 @@ STDIN_HOOKS = ("pre-push", "post-rewrite", "reference-transaction")
 ECHO_EVENTS = ("pre-pr", "post-pr", "slot-created", "slot-reserved", "slot-released", "task-created", "task-changed",
                "finding-added", "task-pre-move", "task-moved", "knowledge-changed", "merged-dev",  # by bundle scripts
                # run by the core; never by git
-               "dictionary-changed", "bundles-changed", "new-version", "version-published")
+               "dictionary-changed", "bundles-changed", "new-version", "version-published",
+               "status")  # run by `echo.py status`: its scripts print a report (docs/design/status.md)
 STUB_MARK = "# echo: trigger stub"
 # echo's own hooks, stubbed whether bound or not (not into the team's tracked hooks: `wanted_hooks`): HEAD moved
 # across a change of the bundle record or the bundle sources (`bundle_paths`) -> echo:bundles-changed once, as

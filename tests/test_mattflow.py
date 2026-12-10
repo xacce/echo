@@ -567,7 +567,7 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual(self.actuality["main"]["tests"]["fake:old"], 0.8)
         merged = subprocess.run(["git", "-C", str(self.origin), "show", "main:task1.txt"], capture_output=True,
                                 text=True).stdout
-        self.assertEqual(merged, "work\ndev's line\n")  # neither side lost
+        self.assertEqual(merged.splitlines(), ["work", "dev's line"])  # neither side lost
 
     def test_project_tests_over_the_budget_the_agent_picks(self):
         (self.tmp / "once").unlink()

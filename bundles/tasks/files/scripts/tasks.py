@@ -47,15 +47,17 @@ priority is taken more often, a lower one still gets its turn, equal priorities 
 
 Storage: _echo/tasks/tasks.db in the main checkout (not committed); slots and worktrees find it themselves.
 Statuses and moves: _echo/scripts/tasks.d/*.json, {"statuses": [...], "moves": [[from, to], ...]}, `*` = any;
-also {"types": {"TYPE": "scripts/x.py"}}: a task type's script, for the runner.
+also {"types": {"TYPE": "scripts/x.py"}}: a task type's script, for the runner; {"hand_in": ["TYPE"]}: its types
+whose finish knows the hand-in (below).
 A section with --opens-at shows only once the task has reached that status.
 ECHO_TASK_SCOPE=ID: the caller works on task ID; it sees that task, the tasks it made and their dependencies,
 and changes only those.
-Hand-in: the runner gives its agent ECHO_TASK_RUN=RUN too. That agent moving its task to done hands it in: the task
+Hand-in: the runner gives its agent ECHO_TASK_RUN=RUN too. That agent moving its task (of a type in `hand_in`) to
+done hands it in: the task
 stays in `work`, `list` marks it `[handed in]`, `show` says since when; the runner runs its type's finish and moves it
 to done when that passes (a finish may move it elsewhere: back to the agent, blocked). A run that is over (the runner
 stopped or ended it) changes nothing any more: an agent that outlived it is refused. A move without a run (a person,
-a script) moves as asked.
+a script), or of a type not in `hand_in`, moves as asked (the finish runs after it, as before the hand-in).
 Backlog: a backlog item is a task labelled `backlog` (however it got the label: `add --label backlog` and `label`
 follow the same rules). It takes no dependencies and no dependents, `release`, `move ID open` and the runner leave it
 alone (it is not runnable as it is), and it lies there until someone sorts it out: plans it into a chain

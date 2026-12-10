@@ -26,13 +26,14 @@ def warn(errors: list[str]) -> None:
         print(f"warning: {e}", file=sys.stderr)
 
 
-def move(store: Store, root: Path, tid: int, status: str, reason: str = "") -> str:
+def move(store: Store, root: Path, tid: int, status: str, reason: str = "", judged: bool = False) -> str:
     """Moves a task with its triggers: a failing `echo:task-pre-move` refuses the move. Returns the old status.
     The agent of the task's run moving it to done hands it in (`Store.hand_in`): the pre-move triggers judge it as
-    the move to done; it stays in work, so `echo:task-moved` fires when the runner moves it after its finish."""
+    the move to done; it stays in work, so `echo:task-moved` fires when the runner moves it after its finish.
+    judged: the pre-move triggers passed this move already (the hand-in the runner settles): they do not run again."""
     old = store.check_move(tid, status)
     env = {"ECHO_TASK_FROM": old, "ECHO_TASK_TO": status}
-    errors = fire(root, "echo:task-pre-move", tid, **env)
+    errors = [] if judged else fire(root, "echo:task-pre-move", tid, **env)
     if errors:
         raise TaskError(f"#{tid}: move refused:\n" + "\n".join(errors))
     if store.hands_in(tid, status):

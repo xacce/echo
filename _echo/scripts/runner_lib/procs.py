@@ -1,8 +1,11 @@
 """Processes of an agent's session found by their command line: an agent that left the process tree the runner killed
-(opencode's launcher on Windows) is still found by its session id and killed."""
+(opencode's launcher on Windows) is still found by its session id and killed. Only an id the runner put on the command
+line is found: claude's and opencode's; codex picks its own id, so a codex process outside the tree is not. Without
+psutil the lookup is a PowerShell CIM query (Windows) or `ps`: seconds, so `kill_session_later` runs it in a thread."""
 import os
 import signal
 import subprocess
+import threading
 
 MIN_SESSION = 8  # a shorter session id could match processes it does not name
 
@@ -40,6 +43,13 @@ def with_text(text: str) -> list[int]:
         if pid.isdigit() and text in cmd and int(pid) not in (os.getpid(), p.pid):
             found.append(int(pid))
     return found
+
+
+def kill_session_later(session: str | None) -> None:
+    """`kill_session` in a thread of its own: the runner's loop does not wait for the lookup. Not a daemon: the
+    runner's exit waits for it."""
+    if session and len(session) >= MIN_SESSION:
+        threading.Thread(target=kill_session, args=(session,), name=f"kill {session}").start()
 
 
 def kill_session(session: str | None) -> list[int]:

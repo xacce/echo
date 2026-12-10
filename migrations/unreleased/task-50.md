@@ -1,18 +1,15 @@
 bump: minor
 
-A task the runner runs is done only after its type's finish passed (runner 18, tasks 15, matt-flow 21). The agent's
-`run tasks move ID done` in its run hands the task in: it stays in `work` (`run tasks show` says `handed in`, `list`
-marks it `[handed in]`), the session ends (the agent is stopped `handin_seconds`, 60, after the hand-in), the type's
-finish runs and, when it passes and leaves the task in work, the runner moves it to done (`done` in `run runner log`).
-A failing finish blocks the task and records a problem. A finish that moves the task itself
-(back to the agent, blocked) as before. Dependents start when the task is done, so after its finish. A start of
-the runner runs the finish of every hand-in cut short by a stop. `run runner stop` also kills an agent's processes
-found by its session id, and an agent of a run that is over is refused any change of a task. A move
-without a runner run (a person) is as before.
+A task of a hand-in type is done only after its type's finish passed (runner 18, tasks 15, matt-flow 21; matt-flow's
+types are hand-in types). The agent's `run tasks move ID done` in its run hands it in: it stays in `work` (`show` says
+`handed in`, `list` marks `[handed in]`), the agent is stopped `handin_seconds` (60) after, the finish runs; passed,
+the runner moves it to done; failed, it is blocked with a problem. Dependents start after the finish. A start runs
+the finish of a hand-in cut short by a stop. Other types keep the old order. `run runner stop` also kills an agent's
+processes found by its session id (not codex's); an agent of a run that is over is refused any change.
 
 Steps:
 1. `python _echo/echo.py bundle upgrade` (runner, tasks, matt-flow together: runner 18 refuses an older tasks bundle).
 2. Restart a running runner: `python _echo/echo.py run runner stop`, then `python _echo/echo.py run runner start --detach`.
-3. Only a project with task type scripts of its own (`types` in its own `_echo/scripts/tasks.d/*.json`): a `finish`
-   that does its work only when `task["status"] == "done"` must also do it when `task.get("handed_in")` is set (the
-   task is in `work` then). matt-flow's types do so already.
+3. Optional, a project with type scripts of its own: make a `finish` that works only on `task["status"] == "done"`
+   also work when `task.get("handed_in")` is set (the task is in `work`), then name the type in its tasks.d file:
+   `"hand_in": ["TYPE"]`. Not before: the runner would move a task its finish skipped to done.

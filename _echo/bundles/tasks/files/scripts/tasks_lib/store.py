@@ -100,9 +100,11 @@ def main_checkout(cwd: Path) -> Path:
 class Workflow:
     """Statuses, allowed moves and task type scripts, merged from every `tasks.d/*.json`:
     {"statuses": [...], "moves": [[from, to]], "types": {"TYPE": "scripts/x.py"}, "own_model": ["TYPE"],
-    "default_tier": {"TYPE": "TIER"}}; `*` as `from` means any status. A type in `own_model` brings its model itself (its
-    `prepare` names the agent and model), so its tasks need no tier. A type in `default_tier` gets that tier when it is
-    made with no model named."""
+    "default_tier": {"TYPE": "TIER"}, "hand_in": ["TYPE"]}; `*` as `from` means any status. A type in `own_model` brings
+    its model itself (its `prepare` names the agent and model), so its tasks need no tier. A type in `default_tier` gets
+    that tier when it is made with no model named. A type in `hand_in` has a `finish` that knows the hand-in: its
+    agent's move to done in a runner run hands the task in, done when the finish passed; any other type is moved to
+    done by its agent, then its finish runs (a finish gated on the status done would pass a hand-in in work)."""
 
     def __init__(self, files: list[Path]):
         self.statuses: list[str] = []
@@ -110,6 +112,7 @@ class Workflow:
         self.types: dict[str, str] = {}
         self.own_model: set[str] = set()
         self.default_tier: dict[str, str] = {}
+        self.hand_in: set[str] = set()
         for f in sorted(files):
             try:
                 d = json.loads(f.read_text(encoding="utf-8-sig"))
@@ -120,6 +123,7 @@ class Workflow:
                 self.types.update(d.get("types", {}))
                 self.own_model |= set(d.get("own_model", []))
                 self.default_tier.update(d.get("default_tier", {}))
+                self.hand_in |= set(d.get("hand_in", []))
             except (ValueError, TypeError) as e:
                 raise TaskError(f"{f}: {e}")
         if START not in self.statuses or POOL not in self.statuses:
@@ -197,8 +201,11 @@ class Store:
             return None
         try:
             return self.db.execute("SELECT task, ended, state FROM runs WHERE id=?", (self.run,)).fetchone()
-        except sqlite3.OperationalError:  # no runner has made its tables here
-            return None
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e):  # no runner has made its tables here
+                return None
+            raise TaskError(f"the runner's table `runs` is not as the tasks bundle reads it ({e}): the hand-in and the "
+                            "guard against an ended run cannot work; upgrade the tasks and runner bundles together")
 
     def _live(self) -> None:
         """Refuses a change from an agent whose run is over: one that outlived the runner's stop or its kill."""
@@ -208,8 +215,11 @@ class Store:
                             "task any more; the runner continues the task in a run of its own")
 
     def hands_in(self, tid: int, status: str) -> bool:
-        """Whether moving `tid` to `status` is a hand-in: done, asked by the agent of the task's open run."""
-        row = self._run_row() if status == "done" else None
+        """Whether moving `tid` to `status` is a hand-in: done, asked by the agent of the task's open run, the task of
+        a type in `hand_in` (Workflow)."""
+        if status != "done" or self._get(tid)["type"] not in self.workflow.hand_in:
+            return False
+        row = self._run_row()
         return row is not None and row["task"] == tid and row["ended"] is None
 
     def hand_in(self, tid: int, reason: str = "") -> str:

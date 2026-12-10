@@ -165,7 +165,9 @@ class Runner:
     # --- type scripts ---
 
     def script_env(self) -> dict:
-        return {**os.environ, "ECHO_ROOT": str(self.root), "PYTHONIOENCODING": "utf-8"}
+        """A type script's environment: no task scope and no run of an agent (a runner started from a session)."""
+        env = {k: v for k, v in os.environ.items() if k not in (SCOPE_ENV, RUN_ENV)}
+        return {**env, "ECHO_ROOT": str(self.root), "PYTHONIOENCODING": "utf-8"}
 
     def type_script(self, task: dict, step: str, payload: dict) -> tuple[int, str]:
         script = self.store.workflow.types.get(task["type"])
@@ -450,7 +452,7 @@ class Runner:
     def kill_agent(self, a: Active) -> None:
         """The agent's process tree, and any process of its session that left the tree (opencode's on Windows)."""
         agents.kill(a.proc)
-        procs.kill_session(self.db.run(a.rid)["session"])
+        procs.kill_session_later(self.db.run(a.rid)["session"])
 
     def stop(self, a: Active, state: str, note: str) -> None:
         self.kill_agent(a)
@@ -580,7 +582,7 @@ class Runner:
                              source="runner", task=tid, root=self.root)
             return
         try:
-            move(self.store, self.root, tid, "done", "runner: handed in, its finish passed")
+            move(self.store, self.root, tid, "done", "runner: handed in, its finish passed", judged=True)
         except TaskError as e:
             self.block(tid, f"handed in and its finish passed, but the move to done was refused: {e}")
             return
@@ -601,7 +603,7 @@ class Runner:
         type's finish must bear a second run), and so does the finish of a handed-in task that never got one."""
         for r in self.db.open_runs():
             self.db.end_run(r["id"], "interrupted", None, "the runner stopped")  # first: its agent changes nothing now
-            procs.kill_session(r["session"])
+            procs.kill_session_later(r["session"])
         finishing = self.db.finishing()
         for r in finishing:
             self.event("recover-finish", r["task"], r["id"])
@@ -612,6 +614,10 @@ class Runner:
                     run = self.db.last_run(t["id"])
                     if self.db.has_run(t["handed_in"]["run"]):
                         run = self.db.run(t["handed_in"]["run"])
+                    if run is None:  # its runs pruned (log_days): no finish runs without one, nor is it done
+                        self.block(t["id"], f"handed in, but its run {t['handed_in']['run']} is gone (older than "
+                                            f"log_days): its finish cannot run; look at it and move it by hand")
+                        continue
                     self.event("recover-handin", t["id"], run["id"])
                     self.start_finish(t, run["id"], run["code"])
                 continue

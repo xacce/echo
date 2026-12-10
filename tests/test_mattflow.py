@@ -309,6 +309,31 @@ class MattFlowTests(unittest.TestCase):
         self.assertIn(check, {c["task"] for c in calls if c["type"] == "owner-check"})  # ran as the owner check
         self.assertEqual(json.loads((self.tmp / "gh.json").read_text(encoding="utf-8"))["task/1"]["state"], "MERGED")
 
+    def test_a_hand_in_is_done_only_after_its_finish_made_the_pr(self):
+        """The incident (2026-12-10): a work and a chain-end task are handed in, their finish runs (the tests, the PR
+        and its merge), and only then the runner moves them to done; the merge-dev after it finds the chain's PR."""
+        plan = self.tmp / "plan.json"
+        plan.write_text(json.dumps({"name": "login", "title": "Login", "unit": "one endpoint", "tasks": [
+            {"key": "api", "title": "Login API", "tier": "middle", "body": "POST /login."}]}), encoding="utf-8")
+        made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
+        work, end, merge = made["tasks"]["api"]["work"], made["end"], made["merge"]
+        self.run_echo("tasks", "release", str(merge))
+        self.run_echo("runner", "start", "--once")
+
+        for tid in (work, end):
+            events = [e["event"] for e in json.loads(self.run_echo("runner", "log", "--task", str(tid), "--json"))]
+            self.assertIn("handed-in", events, tid)
+            last = len(events) - 1 - events[::-1].index("handed-in")  # its last hand-in: the one that passed
+            self.assertLess(last, events.index("finishing", last), tid)
+            self.assertLess(events.index("finishing", last), events.index("done", last), tid)
+            self.assertIn("handed_in", [e["event"] for e in json.loads(self.run_echo("tasks", "log", str(tid), "--json"))])
+            self.assertIsNone(self.task(tid)["handed_in"])
+        self.assertEqual({t: self.task(t)["status"] for t in range(1, merge + 1)}, dict.fromkeys(range(1, merge + 1), "done"))
+        gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
+        creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
+        self.assertEqual(creates, [("task/1", "chain/login"), ("chain/login", self.DEV)])  # the finishes made them
+        self.assertEqual(json.loads((self.tmp / "gh.json").read_text(encoding="utf-8"))["chain/login"]["state"], "MERGED")
+
     def step(self, step: str, tid: int, fails: bool = False):
         """The type's prepare or finish of task `tid`, as the runner calls it; fails: its error text."""
         r = subprocess.run([sys.executable, "_echo/scripts/mattflow.py", step], input=json.dumps({"task": self.task(tid)}),
@@ -320,9 +345,19 @@ class MattFlowTests(unittest.TestCase):
         return json.loads(r.stdout) if step == "prepare" else None
 
     def hand_in(self, tid: int) -> None:
-        for status in ("work", "done"):
-            self.run_echo("tasks", "move", str(tid), status)
+        """Task `tid` handed in by the agent of its run, its finish, then done if the finish left it in work: as the
+        runner does it."""
+        self.run_echo("tasks", "move", str(tid), "work")
+        rid = int(self.runner_db(f"print(db.add_run({tid}, backend='script'))"))
+        agent = {**self.env(), "ECHO_TASK_SCOPE": str(tid), "ECHO_TASK_RUN": str(rid)}
+        r = subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", "move", str(tid), "done"], cwd=self.repo,
+                           capture_output=True, text=True, encoding="utf-8", env=agent, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.task(tid)["status"], self.task(tid)["handed_in"]["run"]), ("work", rid))
+        self.runner_db(f"db.end_run({rid}, 'ended', 0)")
         self.step("finish", tid)
+        if self.task(tid)["status"] == "work" and self.task(tid)["handed_in"]:
+            self.run_echo("tasks", "move", str(tid), "done")
 
     def push_to(self, branch: str, name: str, text: str) -> None:
         """A commit on origin's `branch` (through the clone): dev moving on, or the chain's branch."""
@@ -335,15 +370,19 @@ class MattFlowTests(unittest.TestCase):
         git(self.clone, "push", "-q", "origin", branch)
 
     def runner_running(self, tid: int, on: bool) -> None:
-        """A session of task `tid` running in the runner, or ended: through the runner's own tables code."""
-        act = (f"db.add_run({tid}, backend='script')" if on else
-               f"[db.end_run(r['id'], 'ended', 0) for r in db.open_runs() if r['task'] == {tid}]")
-        code = ("import sys; from pathlib import Path; sys.path[:0] = ['_echo/scripts', '_echo']\n"
+        """A session of task `tid` running in the runner, or ended."""
+        self.runner_db(f"db.add_run({tid}, backend='script')" if on else
+                       f"[db.end_run(r['id'], 'ended', 0) for r in db.open_runs() if r['task'] == {tid}]")
+
+    def runner_db(self, act: str) -> str:
+        """`act` (Python, with `db`) on the runner's tables, through the runner's own code; its output."""
+        code =("import sys; from pathlib import Path; sys.path[:0] = ['_echo/scripts', '_echo']\n"
                 "from tasks_lib.store import Store\nfrom runner_lib.db import RunnerDB\n"
                 f"db = RunnerDB(Store(Path('.').resolve()))\n{act}\n")
         r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True,
                            encoding="utf-8", env=self.env())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
 
     def test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress(self):
         plan = self.tmp / "plan.json"

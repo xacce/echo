@@ -90,14 +90,18 @@ Tasks form a graph built in advance (a dynamic graph, built by scripts, comes la
     agent, model and folder (default: the task's fields, the main checkout), or `wait` with a reason (e.g. all
     slots taken): the task goes back and is asked again later;
   - `finish`, after the session: sees the result and may change any task (move it, add to its sections). A task
-    handed in is in `work` with `handed_in` set: a finish checks that, not the status done.
+    handed in is in `work` with `handed_in` set: a finish checks that, not the status done. A type is a hand-in
+    type only when its tasks.d file names it in `"hand_in": [...]`: a finish from before that checks the status
+    done would run on a task still in work and the runner would move it to done (silently); a type not named keeps
+    the old order (the agent moves it to done, then the finish runs; a restart reruns a finish cut short).
   - A type with no script: the input is the task itself, the agent comes from its fields.
 - **Statuses**: `tasks` ships `draft`, `open`, `work`, `repeat`, `blocked` (with a reason), `done`, `dropped`; bundles
   declare more, with the allowed moves between them. No scripts on status moves; the `echo:task-*` hooks stay
   for anything else.
 - **Result**: the agent writes its result into its own task (section `result`). On `repeat` the runner
   continues the same session with only the sections set or opened since the last run (checked on claude).
-- **Hand-in**: under the runner, the agent's move to done is a hand-in, not the move: the task stays in `work`
+- **Hand-in**: under the runner, the agent's move to done of a hand-in type is a hand-in, not the move: the task
+  stays in `work`
   with the hand-in recorded in the store (table `handins`: task, run, time; `show` and `list` say so) and becomes
   done only when its type's `finish` passed. A dependent therefore starts after the finish. A section opening at
   done opens at the hand-in (the finish may send the task back to read it). Without a run (a person, a script) a
@@ -117,7 +121,8 @@ slots, git or PRs.
 - **Done only after finish** (incident 2026-12-10: a stop interrupted a chain-end task, its opencode process
   survived the kill and moved the task to done; finish, which started only on a process exit the runner saw, never
   ran; the merge after it found no PR). The agent of the task's open run moving it to done records a hand-in
-  (pre-move triggers judge it as the move to done; `task-moved` fires on the real move). The runner sees it, ends the
+  (pre-move triggers judge it as the move to done, once: the runner's move after the finish skips them; `task-moved`
+  fires on the real move). The runner sees it, ends the
   session (the agent is stopped `handin_seconds`, 60, after the hand-in when it has not ended), runs the type's
   `finish`; a finish that passes and leaves the task in work: the runner moves it to done (`done` in its log); a
   failing one blocks it (never done on a finish that did not pass) and records a problem (echo's when the type
@@ -129,6 +134,11 @@ slots, git or PRs.
   cannot move its task. The runner itself, type scripts and people carry no run.
 - **Stop**: the agents are killed by their process tree and by their session (every process whose command line
   holds the session id: opencode's launcher on Windows leaves the tree); the running `finish` scripts are waited for.
+  The session id is only on the command line when the runner put it there (claude, opencode): codex picks its own,
+  so a codex process outside the tree is not found. The lookup is psutil, or without it a PowerShell CIM query
+  (Windows, seconds) or `ps`: it runs in a thread of its own, the loop does not wait for it.
+- A handed-in task whose runs are all gone (pruned after `log_days`) when the runner starts is blocked: no finish
+  runs without its run.
 - `repeat`: continues the same session (by its id) with what was added to the task as a new message; a new
   session with the task when the old one cannot continue.
 - **Long tasks**: no timeout (the `agents` bundle's 600 s cap is removed, #15); 20-hour tasks are normal. All

@@ -1,7 +1,9 @@
 """echo repo: its versions. echo's config: `versioning` semver, the bump from this script.
 
 `release.py`: release, on the staging branch: pull, then `echo.py version make` (core) as the project's GitHub
-  account (pr.gh_user), so the core's push and this script's `gh` act as it. Nothing to release: exit 3.
+  account (pr.gh_user), so the core's push and this script's `gh` act as it. Nothing to release: exit 3. The pull
+  is the only step core does not do; the branch and dirty checks before it only keep the pull from running on a
+  wrong or dirty branch (core checks both again).
 `release.py bump` (versioning.bump): the biggest bump of migrations/unreleased/ (major beats minor beats patch);
   nothing when it is empty.
 `release.py new-version VERSION BASE` (echo:new-version): migrations/unreleased/ -> migrations/<VERSION>/, VERSION,

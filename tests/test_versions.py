@@ -62,6 +62,8 @@ class SourceTests(unittest.TestCase):
         with self.assertRaisesRegex(EchoError, "not above VERSION 1.2.3: the VERSION file is ahead of the tags; "
                                                "is the tag v1.2.3 lost"):
             versions.release(self.root, "1.2.3")
+        (self.root / "migrations/3.0.0").mkdir()  # left empty by an undone try: not "above VERSION"
+        self.assertEqual(versions.source_problems(self.root), [])
         self.assertEqual(versions.release(self.root, "3.0.0"), ("3.0.0", ["a.md", "b.md"]))
         self.assertEqual((self.root / "VERSION").read_text(), "3.0.0\n")
 
@@ -89,6 +91,9 @@ with open(root / "fired.log", "a", encoding="utf-8") as f:
 if (root / f"fail-{name}.flag").exists():
     (root / "half-done.txt").write_text("x")
     sys.exit(f"{name} broke")
+if (root / f"litter-{name}.flag").exists():
+    (root / "notes").mkdir()
+    (root / "notes" / f"{name}.txt").write_text(args[0])
 if (root / f"commit-{name}.flag").exists():
     (root / f"{name}.txt").write_text(args[0])
     subprocess.run(["git", "add", f"{name}.txt"], cwd=root, check=True)
@@ -232,7 +237,7 @@ class MakeTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("b broke", r.stderr)
         self.assertIn("1 echo:new-version script(s) failed", r.stderr)
-        self.assertIn(f"`git reset --hard {base} && git clean -f -- half-done.txt`", r.stderr)
+        self.assertIn(f"`git reset --hard {base} && git clean -fd -- half-done.txt`", r.stderr)
         self.assertEqual(self.tags(), [])
         for cmd in undo_commands(r.stderr):
             out(*cmd, cwd=self.repo)
@@ -256,11 +261,46 @@ class MakeTests(unittest.TestCase):
         head = gitinfo.head_sha(self.repo)
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"v1 is tagged at {head[:12]} but the push failed", r.stderr)
+        self.assertIn("If origin accepts the push (a network or account error", r.stderr)
         self.assertIn(f"`git push origin {self.branch} refs/tags/v1`", r.stderr)
         self.assertIn(f"`python _echo/echo.py trigger run echo:version-published -- 1 {head}`", r.stderr)
         self.assertNotIn("echo:version-published", "\n".join(self.fired()))
         r = self.cli("make")
         self.assertIn("HEAD is already v1 and is not on origin: push by hand", r.stderr)
+
+    def test_new_file_left_uncommitted_is_refused(self):
+        base = gitinfo.head_sha(self.repo)
+        self.flag("commit-a")
+        self.flag("litter-b")
+        r = self.cli("make")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("left uncommitted changes or new files; nothing is tagged", r.stderr)
+        self.assertIn(f"`git reset --hard {base} && git clean -fd -- notes/`", r.stderr)
+        self.assertEqual(self.tags(), [])
+        self.assertNotIn("echo:version-published", "\n".join(self.fired()))
+        for cmd in undo_commands(r.stderr):
+            out(*cmd, cwd=self.repo)
+        self.assertFalse((self.repo / "notes").exists())
+        self.assertEqual(gitinfo.head_sha(self.repo), base)
+
+    def test_push_refused_as_non_fast_forward_says_drop_and_redo(self):
+        bare_origin(self, self.repo)
+        git(self.repo, "push", "-q", "origin", self.branch)
+        base = gitinfo.head_sha(self.repo)
+        # another clone pushed staging after make's fetch: a push target whose staging moved on
+        moved = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, moved, True)
+        git(moved, "init", "-q", "--bare")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "pushed by another clone")
+        git(self.repo, "push", "-q", str(moved), self.branch)
+        git(self.repo, "reset", "-q", "--hard", base)
+        git(self.repo, "remote", "set-url", "--push", "origin", str(moved))
+        r = self.cli("make")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"origin/{self.branch} moved since the fetch", r.stderr)
+        self.assertIn(f"`git tag -d v1 && git reset --hard {base} && git pull --ff-only origin {self.branch}`",
+                      r.stderr)
+        self.assertNotIn("push by hand", r.stderr)
 
     def test_failed_publish_says_how_to_rerun(self):
         self.flag("fail-pub")
@@ -380,14 +420,23 @@ class EchoReleaseTests(unittest.TestCase):
         r = self.release()
         self.assertEqual(r.returncode, 1)
         self.assertIn("install broke", r.stderr)
-        self.assertIn(f"git reset --hard {base} && git clean -f -- migrations/{self.new}/a.md", r.stderr)
+        self.assertIn(f"`git reset --hard {base} && git clean -fd -- migrations/{self.new}/`", r.stderr)
         self.assertEqual(out("git", "-C", self.repo, "tag", "--list", f"v{self.new}").stdout, "")
         self.assertEqual(self.on_origin(f"v{self.new}"), "")
         for cmd in undo_commands(r.stderr):
             out(*cmd, cwd=self.repo)
         self.assertEqual(out("git", "-C", self.repo, "status", "--porcelain").stdout, "")
+        self.assertFalse((self.repo / "migrations" / self.new).exists())
         self.assertEqual(versions.read_version(self.repo / "VERSION"), self.old)
         self.assertEqual(sorted(p.name for p in (self.repo / "migrations/unreleased").iterdir()), ["a.md", "b.md"])
+
+        # the undone tree is retryable: fix the cause, release again
+        git(self.repo, "checkout", "HEAD~1", "--", "echo.py")
+        git(self.repo, "commit", "-q", "-m", "echo.py fixed")
+        git(self.repo, "push", "-q", "origin", self.branch)
+        r = self.release()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.on_origin(f"v{self.new}"), gitinfo.head_sha(self.repo))
 
     def test_failed_push_says_how_to_push_and_publish(self):
         git(self.repo, "remote", "set-url", "--push", "origin", "../missing.git")

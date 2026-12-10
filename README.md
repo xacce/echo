@@ -170,10 +170,13 @@ Nothing to release (the bump script printed nothing): exit code 3, apart from a 
 1. Refuses, touching nothing, off the staging branch, with uncommitted changes, when HEAD already has a version,
    and (with an origin) when the staging branch is behind origin's after `git fetch --tags`.
 2. Fires `echo:new-version VERSION BASE` (BASE: HEAD now): subscribers prepare the version (a version file, a
-   changelog) and may commit on top, any number of them. A failure: nothing is tagged or pushed, and the message
-   gives the exact commands that drop what they left (`git reset --hard BASE && git clean -f -- FILES`).
+   changelog) and may commit on top, any number of them; what they write they commit. A failure, or uncommitted
+   changes or new files left: nothing is tagged or pushed, and the message gives the exact commands that drop what
+   they left (`git reset --hard BASE && git clean -fd -- PATHS`); after them `make` can run again.
 3. Tags the resulting HEAD `v<version>` and pushes the staging branch and the tag to origin. A failed push: the
-   message gives the push and publish commands to run by hand.
+   message gives the push and publish commands to run by hand. Refused as non-fast-forward (another clone pushed
+   staging after the fetch): the version cannot go there; the message says how to drop it (`git tag -d`, reset to
+   BASE, pull) and make it again.
 4. Fires `echo:version-published VERSION COMMIT` (the tagged commit, on origin by now): subscribers publish (a
    GitHub release, a package). A failure: the message gives the command that reruns them,
    `python _echo/echo.py trigger run echo:version-published -- VERSION COMMIT`.

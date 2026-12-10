@@ -94,7 +94,7 @@ def source_problems(root: Path) -> list[str]:
                 errs.append(f"migrations/{d.name}: only folders (versions, {UNRELEASED}) belong here")
             elif d.name != UNRELEASED and not VERSION_RE.match(d.name):
                 errs.append(f"migrations/{d.name}: folder name must be a version or {UNRELEASED}")
-            elif d.name != UNRELEASED and parse(d.name) > cur:
+            elif d.name != UNRELEASED and parse(d.name) > cur and any(d.iterdir()):  # empty: a release undone by git
                 errs.append(f"migrations/{d.name}: above VERSION {v}")
             else:
                 for f in sorted(d.iterdir()):
@@ -135,7 +135,7 @@ def release(root: Path, version: str | None = None) -> tuple[str, list[str]]:
     else:
         new = version
     dst = root / "migrations" / new
-    dst.mkdir(parents=True)
+    dst.mkdir(parents=True, exist_ok=True)  # empty (source_problems): left by an undone try
     for f in files:
         f.rename(dst / f.name)
     write_text(root / "VERSION", new + "\n")
@@ -232,7 +232,17 @@ def _has_origin(root: Path) -> bool:
 
 
 def _untracked(root: Path) -> set[str]:
-    return set(gitinfo._git(root, "ls-files", "--others", "--exclude-standard").splitlines())
+    """Untracked files, and folders whose whole content is untracked (`dir/`): a new folder is cleaned whole, so
+    no empty folder stays behind (an empty migrations/<version>/ would stop the next try)."""
+    files = gitinfo._git(root, "ls-files", "--others", "--exclude-standard").splitlines()
+    dirs = gitinfo._git(root, "ls-files", "--others", "--exclude-standard", "--directory").splitlines()
+    return set(files) | set(dirs)
+
+
+def _new_untracked(root: Path, before: set[str]) -> list[str]:
+    new = _untracked(root) - before
+    dirs = [d for d in new if d.endswith("/")]
+    return sorted(p for p in new if not any(p != d and p.startswith(d) for d in dirs))
 
 
 def _fails(trigger: str, errors: list[str]) -> str:
@@ -243,13 +253,13 @@ def _undo(root: Path, base: str, before: set[str]) -> str:
     """What the echo:new-version scripts left behind, and the exact commands that drop it."""
     moved = gitinfo.head_sha(root) != base
     dirty = bool(gitinfo._git(root, "status", "--porcelain", "--untracked-files=no"))
-    new = sorted(_untracked(root) - before)
+    new = _new_untracked(root, before)
     if not (moved or dirty or new):
         return "Nothing is tagged or pushed; the tree is as it was."
     steps = [f"git reset --hard {base}"] if moved or dirty else []
-    steps += [f"git clean -f -- {shlex.join(new)}"] if new else []
+    steps += [f"git clean -fd -- {shlex.join(new)}"] if new else []
     left = ", ".join(x for x, on in (("commits on top of the base", moved), ("uncommitted changes", dirty),
-                                     (f"{len(new)} new file(s)", new)) if on)
+                                     (f"{len(new)} new file(s) or folder(s)", new)) if on)
     return f"Nothing is tagged or pushed. The scripts left {left}; to drop them: `{' && '.join(steps)}`"
 
 
@@ -258,15 +268,31 @@ def _publish_hint(staging: str, tag: str, version: str, commit: str) -> str:
             f"`python _echo/echo.py trigger run {PUBLISHED} -- {version} {commit}`")
 
 
+def _push_failed(r: subprocess.CompletedProcess, staging: str, tag: str, version: str, base: str, commit: str) -> str:
+    said = "\n".join(x for x in (r.stdout.strip(), r.stderr.strip()) if x)
+    head = f"{tag} is tagged at {commit[:12]} but the push failed:\n{said}\n"
+    # `--porcelain`: a refused ref is `!\t<src>:<dst>\t[rejected] (<reason>)`; non-fast-forward or fetch first
+    # means origin's staging moved since the fetch (another clone pushed): this commit can never go there
+    if any(line.startswith("!") and f":refs/heads/{staging}\t[rejected]" in line for line in r.stdout.splitlines()):
+        return (head + f"origin/{staging} moved since the fetch (another clone pushed), so this version cannot be "
+                f"pushed. Drop it and make it again on the new {staging}: `git tag -d {tag} && git reset --hard {base} "
+                f"&& git pull --ff-only origin {staging}`, then `python _echo/echo.py version make` again")
+    return (head + "If origin accepts the push (a network or account error, fixed now): "
+            + _publish_hint(staging, tag, version, commit)
+            + f". If origin refuses it, drop the version: `git tag -d {tag} && git reset --hard {base}`")
+
+
 def make(project, bump: str | None = None, today: date | None = None) -> tuple[str, str]:
     """Makes the next version on the staging branch; returns (version, the tagged commit).
 
     1. Refuses off the staging branch, with uncommitted changes, when HEAD already has a version, and (with an
        origin) when the staging branch is behind origin's after `git fetch --tags`: nothing is touched.
     2. Fires `echo:new-version VERSION BASE` (BASE: HEAD now). Subscribers prepare the version and may commit on
-       top, any number of them. A failure: nothing is tagged, the message says how to drop what they left.
+       top, any number of them, and must commit what they write. A failure, or uncommitted changes or new files
+       left: nothing is tagged, the message gives the commands that drop what they left.
     3. Tags the resulting HEAD `v<version>` and pushes the staging branch and the tag to origin. A failed push
-       says how to push and publish by hand.
+       says how to push and publish by hand; refused as non-fast-forward (origin moved since the fetch), how to
+       drop the version and make it again.
     4. Fires `echo:version-published VERSION COMMIT` (COMMIT: the tagged one, on origin by now).
     Every failure raises EchoError with the state and the recovery."""
     root = project.root
@@ -302,16 +328,17 @@ def make(project, bump: str | None = None, today: date | None = None) -> tuple[s
     errors = triggers.run(project, NEW_VERSION, [version, base])
     if errors:
         raise EchoError(f"v{version}: {_fails(NEW_VERSION, errors)}\n{_undo(root, base, before)}")
-    if gitinfo._git(root, "status", "--porcelain", "--untracked-files=no"):
-        raise EchoError(f"v{version}: the {NEW_VERSION} scripts left uncommitted changes\n{_undo(root, base, before)}")
+    if gitinfo._git(root, "status", "--porcelain", "--untracked-files=no") or _new_untracked(root, before):
+        # a file written and not committed would be missing from the tagged commit
+        raise EchoError(f"v{version}: the {NEW_VERSION} scripts left uncommitted changes or new files; nothing is "
+                        f"tagged, commit them in the script\n{_undo(root, base, before)}")
     commit = gitinfo.head_sha(root)
     gitinfo._git(root, "tag", tag, commit)
     if origin:
-        r = subprocess.run(["git", "-C", str(root), "push", "-q", "origin", staging, f"refs/tags/{tag}"],
+        r = subprocess.run(["git", "-C", str(root), "push", "--porcelain", "origin", staging, f"refs/tags/{tag}"],
                            capture_output=True, text=True)
         if r.returncode != 0:
-            raise EchoError(f"{tag} is tagged at {commit[:12]} but the push failed: {(r.stderr or r.stdout).strip()}\n"
-                            + _publish_hint(staging, tag, version, commit))
+            raise EchoError(_push_failed(r, staging, tag, version, base, commit))
     errors = triggers.run(project, PUBLISHED, [version, commit])
     if errors:
         pushed = " and pushed" if origin else ""

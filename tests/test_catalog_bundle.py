@@ -306,7 +306,7 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         before = self.snapshot(root)
         history = (root / "_echo/history.jsonl").read_text(encoding="utf-8")
         out = install(SOURCE, root)
-        self.assertIn("installed catalog 9", out)
+        self.assertIn("installed catalog 10", out)
         # the catalog brings one file of its own: the rule on echo failures, a common text of area `*` that every
         # prompt serves; nothing else changes
         rule = (SOURCE / "bundles/catalog/files/knowledge/echo-failure.md").read_text(encoding="utf-8")
@@ -319,7 +319,8 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         self.assertEqual(installed, before)
         self.assertTrue((root / "_echo/history.jsonl").read_text(encoding="utf-8").startswith(history))
         rec = bundles.load_record(Project(root))
-        self.assertEqual(rec["core"]["version"], "3")  # its old check imported what moved into the catalog
+        # its old check imported what moved into the catalog: install brings the core to the shipped version
+        self.assertEqual(rec["core"]["version"], bundles.catalog(SOURCE / "bundles")["core"].version)
         self.assertIn(f"link:{index.LINK}", rec["catalog"]["items"])
         pr_version = json.loads((SOURCE / "bundles/pr/bundle.json").read_text(encoding="utf-8"))["version"]
         self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], [f"upgraded pr 1 -> {pr_version}"])

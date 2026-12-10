@@ -330,7 +330,7 @@ Through `python _echo/echo.py run tests`:
 | `list [SELECT] [--json] [--branch B]` | tests, measured speed and the median it comes from, group, tags, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs, actuality on branch B (default: the dev branch) |
 | `groups [SELECT] [--all]` | the last cost of the selected tests' groups (the costliest; `--all`: every one) |
 | `run [SELECT] [--force] [--budget S] [--fill]` | run the selected tests not yet passed on this code; exclusive ones alone, one by one, last; over the budget (seconds) the run is killed, exit code 3; `--fill`: the time the budget has left goes to the filler |
-| `merged BRANCH --into B [--conflicts]` | BRANCH was merged into B: B takes each test's higher actuality; into the dev branch, every test that did not run on BRANCH then loses 0.1 (0.2 with conflicts) |
+| `merged BRANCH --into B [--conflicts] [--no-decay]` | BRANCH was merged into B: B takes each test's higher actuality; into the dev branch, every test that did not run on BRANCH then loses 0.1 (0.2 with conflicts; `--no-decay`: nothing, for a run on a side branch that merged no code) |
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
 | `lint [--staged]` | every test is classified and has no speed tag |
 
@@ -476,6 +476,17 @@ any), `echo:merged-dev CHAIN COMMIT` (the PR's merge commit), then the chain's b
 undoes the merge. A finish cut short, or a blocked merge a person fixed: `python _echo/echo.py run mattflow
 finish-merge TASK`. Known gap: slow tests run in no chain; they belong to the release task
 (`docs/design/release-flow.md`), and until it is built they run nowhere between a chain and the dev branch.
+
+Stale tests: matt-flow binds `python _echo/echo.py run mattflow merged-dev CHAIN COMMIT` to `echo:merged-dev`. After
+each merge it reads dev's actuality (`run tests list --json`): tests at or below 0.5 that the filler can pick (measured,
+not very-slow, classified) and no `tests-refresh` task that is not gone: a draft of that type. It is never released
+automatically. Released, it runs without a model in a slot on its own branch `refresh/ID` at the dev branch's head: only
+the filler (`run tests run --task --fill`: the lowest actuality, shuffled, never very-slow, `budget_refresh`, 600 s).
+Each failing test becomes a draft fix task with the commit and tier `middle` (a `seen again` line on a task already
+there); the runs go to dev's actuality without decay (`run tests merged refresh/ID --into DEV --no-decay`: no code was
+merged); the slot goes back. A filler that did not run blocks the task. The same hook drafts "make the tests faster"
+(tier `middle`, one at a time) when the measured times of the fast and medium tests add up to over 70% of
+`budget_release` (1800 s, the release's tests budget).
 
 ### Runner
 

@@ -12,3 +12,4 @@ git:pre-commit checks/slot_guard.py
 echo:bundles-changed scripts/tests.py deps
 echo:new-version scripts/release.py new-version
 echo:version-published scripts/release.py published
+echo:merged-dev scripts/mattflow.py merged-dev

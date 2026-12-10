@@ -10,9 +10,10 @@
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
                             --budget: the whole run's wall clock; over it the run is killed (exit code 3).
                             --fill (needs --budget): the time the budget has left after them goes to the filler
-  merged BRANCH --into B [--conflicts]
+  merged BRANCH --into B [--conflicts] [--no-decay]
                             BRANCH was merged into B: B takes each test's higher actuality; into the dev branch,
-                            then every test that did not run on BRANCH loses 0.1 (0.2 with --conflicts)
+                            then every test that did not run on BRANCH loses 0.1 (0.2 with --conflicts; --no-decay:
+                            none, for runs on a side branch that merged nothing, e.g. a tests refresh)
   check [SELECT]            every selected test is classified and passed on HEAD
   lint  [--staged]          every test is classified and has no speed tag (only tests in staged files with --staged)
   deps                      install psutil for the load below (pip, user site), run on echo:bundles-changed;
@@ -75,7 +76,8 @@ the budget, skipped or missing, a run that is not recorded (uncommitted changes)
 change nothing. A test the file does not hold is at 0. Like the runs it is local to the clone: another clone, a
 colleague's or CI's, has its own. `merged BRANCH --into B` (called by whoever merged: a squash merge leaves no ancestry
 to read): each test that ran on BRANCH since its last merge is at the higher of the two on B; when B is the dev branch
-every other test then loses 0.1, 0.2 with --conflicts, floor 0. Merges into other branches never decay; they hand
+every other test then loses 0.1, 0.2 with --conflicts, floor 0 (--no-decay: nothing is lost, for BRANCH that
+merged no code, such as a refresh run on its own branch). Merges into other branches never decay; they hand
 BRANCH's runs on to B (a task's runs count for its chain), but a merge out of the dev or staging branch (bringing a
 branch up to date) hands none on. Then BRANCH's record is dropped: its runs are handed in, its next merge counts only
 new ones, and a branch name used again starts at 0 (the dev and staging branches keep theirs). A BRANCH that is no
@@ -1269,16 +1271,17 @@ def cmd_deps() -> int:
     return 0
 
 
-def cmd_merged(branch: str, into: str, conflicts: bool) -> int:
+def cmd_merged(branch: str, into: str, conflicts: bool, no_decay: bool = False) -> int:
+    """no_decay: the branch is no merge into dev, only runs handed in (a tests refresh run on its own branch)."""
     if not is_branch(into):
         raise TestsError(f"no branch {into} to merge into")
     common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
     lasting = {dev_branch(), dev_branch("staging")}
-    decay = (DECAY_CONFLICTS if conflicts else DECAY) if into == dev_branch() else 0.0
+    decay = (DECAY_CONFLICTS if conflicts else DECAY) if into == dev_branch() and not no_decay else 0.0
     handed, decayed = Actuality(common / "echo-tests").merged(branch, into, decay, keep=branch in lasting)
     print(f"actuality: {branch} merged into {into}: {handed} test(s) run on it handed in, at the higher of the two"
           + (f"; {decayed} test(s) that did not run on {branch} lost {decay:g}" if decay else
-             " (no decay: not the dev branch)"))
+             " (no decay: " + ("--no-decay" if no_decay else "not the dev branch") + ")"))
     return 0
 
 
@@ -1306,6 +1309,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("branch")
     s.add_argument("--into", required=True)
     s.add_argument("--conflicts", action="store_true")
+    s.add_argument("--no-decay", action="store_true")
     s = sub.add_parser("lint"); s.add_argument("--staged", action="store_true")
     sub.add_parser("deps")
     args = p.parse_args(argv)
@@ -1315,7 +1319,7 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--fill needs --budget: the filler fills the time the budget has left")
     try:
         if args.cmd == "merged":
-            return cmd_merged(args.branch, args.into, args.conflicts)
+            return cmd_merged(args.branch, args.into, args.conflicts, args.no_decay)
         tests = discover()
         if args.cmd == "lint":
             return cmd_lint(tests, args.staged)

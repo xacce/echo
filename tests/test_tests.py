@@ -635,6 +635,17 @@ class TestsBundleTests(unittest.TestCase):
         self.run_tests("merged", "chain", "--into", "main")  # its runs were handed in: now everything decays
         self.assertEqual(self.actual(), {"t1": 0.9, "t2": 0.5, "b1": 0.0})
 
+    def test_no_decay_hands_in_a_side_branch_s_runs_and_takes_nothing(self):
+        self.commit("more.fake", "t1\nt2\n")
+        git(self.repo, "checkout", "-q", "-b", "refresh/1")  # a tests refresh: runs on a branch of its own, no code
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)
+        git(self.repo, "checkout", "-q", "main")
+        self.actuality({"t2": 0.8, "b1": 0.05}, branch="main")
+        r = self.run_tests("merged", "refresh/1", "--into", "main", "--no-decay")
+        self.assertIn("refresh/1 merged into main: 1 test(s) run on it handed in", r.stdout)
+        self.assertIn("(no decay: --no-decay)", r.stdout)
+        self.assertEqual(self.actual(), {"t1": 1.0, "t2": 0.8, "b1": 0.05})  # t2 and b1 lost nothing
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,11 +1,12 @@
 {
- "own_model": ["tests", "tests-slow"],
+ "own_model": ["tests", "tests-slow", "tests-refresh"],
  "types": {
   "work": "scripts/mattflow.py",
   "tests": "scripts/mattflow.py",
   "owner-check": "scripts/mattflow.py",
   "tests-slow": "scripts/mattflow.py",
   "chain-end": "scripts/mattflow.py",
-  "merge-dev": "scripts/mattflow.py"
+  "merge-dev": "scripts/mattflow.py",
+  "tests-refresh": "scripts/mattflow.py"
  }
 }

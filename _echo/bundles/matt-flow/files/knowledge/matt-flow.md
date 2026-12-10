@@ -22,5 +22,8 @@ net = lost-change check (both sides) + `--task` tests; dev test over chain's cod
 then push + squash merge (body = merge-dev result, `--match-head-commit` HEAD); person merging into dev meanwhile: only branch protection "up to date" stops it; refused: closed/permission/review/base branch policy -> blocked; dev moved w/ conflicts -> back; else retry later, no model (`merge_retry_seconds` x attempts); 5 attempts -> blocked
 after, each once: `run tests merged CHAIN --into DEV` (`--conflicts` if any), event `echo:merged-dev CHAIN COMMIT` (PR merge commit; dev head fallback), chain branch deleted; failing step -> section, merge stands
 finish cut short / blocked merge fixed -> `run mattflow finish-merge TASK`
+tests-refresh (type, no model, draft only: person releases): trigger on echo:merged-dev runs `mattflow merged-dev CHAIN COMMIT`: tests <=0.5 on dev (measured, !very-slow) + no refresh task not gone -> draft
+refresh runs in slot refresh/<id> at dev head: `run tests run --task --fill` = filler only (budget_refresh 600 s, shuffled, !very-slow); each failure -> draft fix task (commit, tier middle, no chain label); runs -> dev via `tests merged refresh/ID --into DEV --no-decay`; filler did not run -> blocked
+also each merge: fast+medium times > 70% of budget_release (1800 s) + no such task not gone -> draft "make the tests faster" (tier middle)
 slow tests: !in chain; release task (not built yet) -> known gap: run nowhere chain->dev; `tests-slow` task only in chains planned before
 needs: runner running (area `tasks.runner`); free slots (`run slots status`); `gh` logged in

@@ -13,19 +13,20 @@
   "includes": [],
   "items": {
    "file:checks/catalog_check.py": "92313bb9a9d854ea",
-   "file:claude-skills/echo-hints/SKILL.md": "db6389e526f20a07",
+   "file:checks/catalog_knowledge_guard.py": "94178df722bce3ce",
+   "file:claude-skills/echo-hints/SKILL.md": "3fd7717d5c4829f1",
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
    "file:knowledge/echo-failure.md": "a057f98022a3bb2e",
-   "file:scripts/catalog.py": "2d7d9b52fa99c7b9",
+   "file:scripts/catalog.py": "fb8977165abd7458",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "0bc3a76cb74c409f",
-   "file:scripts/catalog_lib/changes.py": "4fdac61743a9c6fe",
+   "file:scripts/catalog_lib/changes.py": "0f59e392e44b088b",
    "file:scripts/catalog_lib/index.py": "84f82fb5b37196e4",
    "file:scripts/catalog_lib/knowledge.py": "c5a31c0ac6c8b99c",
    "file:scripts/catalog_lib/layout.py": "6161afe1c984e594",
    "file:scripts/catalog_lib/limits.py": "39b98aeedea0179f",
    "file:scripts/catalog_lib/migrate.py": "c98a6eacb1f349e0",
-   "file:scripts/catalog_lib/records.py": "ad6e6af26d59047e",
+   "file:scripts/catalog_lib/records.py": "450164eb8f43414a",
    "file:scripts/catalog_lib/search.py": "2fcbb8d28c53e71a",
    "file:scripts/catalog_lib/skills.py": "8bd1e1302ffda959",
    "file:scripts/catalog_lib/stats.py": "c9bbbfa739c03e01",
@@ -36,9 +37,10 @@
    "link:The echo index (tags, areas) is printed into your context when a session starts; if you do not see it, run `python _echo/echo.py index` before any task and follow what it prints.": "present",
    "trigger:echo:bundles-changed scripts/catalog.py bundles-changed": "bound",
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
-   "trigger:git:pre-commit checks/catalog_check.py": "bound"
+   "trigger:git:pre-commit checks/catalog_check.py": "bound",
+   "trigger:git:pre-commit checks/catalog_knowledge_guard.py": "bound"
   },
-  "version": "10"
+  "version": "11"
  },
  "core": {
   "includes": [],

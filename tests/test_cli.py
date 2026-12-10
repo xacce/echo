@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import unittest
@@ -26,7 +27,7 @@ class CliTests(unittest.TestCase):
         self.run_echo("set", "server", "--tag", "tests", "Use EditMode.")
         out = self.run_echo("prompt", "--area", "server", "--tag", "tests").stdout
         self.assertTrue(out.endswith("# area: server\n\n## tag: tests\nUse EditMode.\n"), out)
-        self.assertTrue(out.startswith("# any area\necho is a product with consumers."), out)  # the catalog's rule
+        self.assertTrue(out.startswith("# any area\necho failure"), out)  # the catalog's rule
 
     def test_cli_stats(self):
         self.run_echo("area", "add", "server", "Some description.")
@@ -79,7 +80,10 @@ class CliTests(unittest.TestCase):
         self.assertTrue(short.endswith("short"))
         self.assertTrue(long_.endswith("... (full text: _echo/hints/" + long_.split()[0] + ".json)"))
         hid = short.split()[0]
-        self.assertEqual(self.run_echo("hint", "resolve", hid, "applied", "ok").stdout, f"{hid} applied\n")
+        self.assertEqual(self.run_echo("hint", "resolve", hid, "applied", "ok", check=False).returncode, 2)
+        self.run_echo("set", "server", "C short", "--ref", hid)
+        rec = json.loads((self.root / "_echo" / "hints" / f"{hid}.json").read_text(encoding="utf-8"))
+        self.assertEqual((rec["status"], rec["resolution"]["comment"]), ("applied", "set server"))
 
     def test_cli_unset_new_remove(self):
         self.run_echo("area", "add", "server", "Some description.")

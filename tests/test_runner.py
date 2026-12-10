@@ -155,6 +155,13 @@ class RunnerTests(unittest.TestCase):
     def events(self, tid) -> list[str]:
         return [e["event"] for e in json.loads(self.echo("runner", "log", "--task", str(tid), "--json").stdout)]
 
+    def events_now(self, tid) -> list[str]:  # the same events, read from the database: a poll costs no process start
+        c = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")
+        try:
+            return [r[0] for r in c.execute("SELECT event FROM runner_events WHERE task=? ORDER BY id", (tid,))]
+        finally:
+            c.close()
+
     def test_runs_the_graph_in_order(self):
         self.add("A")
         self.add("B", "--dep", "1")
@@ -238,7 +245,7 @@ class RunnerTests(unittest.TestCase):
                                            encoding="utf-8")
         self.tasks("release", "1")
         self.runner_bg()
-        self.wait(lambda: "limited" in self.events(1), "the limit")
+        self.wait(lambda: "limited" in self.events_now(1), "the limit")
         st = json.loads(self.echo("runner", "status", "--json").stdout)
         self.assertEqual(list(st["limits"]), ["script"])
         self.assertIn("script: usage limit until", self.echo("runner", "status").stdout)

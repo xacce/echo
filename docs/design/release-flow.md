@@ -136,7 +136,7 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - As built (#69): the draft "make the tests faster" (tier middle) is made on each merge into dev by the same hook,
   when the load-adjusted medians of the fast and medium tests, summed and divided by `release_parallel` (1: a
   sequential run), add up to over 70% of `budget_release` (1800 s until the release task exists), and none is open.
-  Groups' overhead is not looked at yet (a backlog item).
+  Groups' overhead is not looked at yet: not built, tracked as backlog task #360.
 
 ### Owner check
 

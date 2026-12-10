@@ -48,8 +48,8 @@ public class XTests
 TRX = """<?xml version="1.0" encoding="utf-8"?>
 <TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
   <Results>
-    <UnitTestResult testId="a" outcome="Passed" duration="00:00:00.5000000" />
-    <UnitTestResult testId="b" outcome="Passed" duration="00:00:01.0000000" />
+    <UnitTestResult testId="a" outcome="Passed" duration="00:00:00.5000000" startTime="2024-01-01T10:00:00.0000000+00:00" endTime="2024-01-01T10:00:00.5000000+00:00" />
+    <UnitTestResult testId="b" outcome="Passed" duration="00:00:01.0000000" startTime="2024-01-01T10:00:01.0000000+00:00" endTime="2024-01-01T10:00:02.0000000+00:00" />
     <UnitTestResult testId="c" outcome="Failed" duration="00:00:00.2500000" />
     <UnitTestResult testId="d" outcome="NotExecuted" />
     <UnitTestResult testId="e" outcome="Passed" />
@@ -90,6 +90,30 @@ class DotnetAdapterTests(unittest.TestCase):
             "N.C.Pairs": {"result": "failed", "seconds": 1.25},
             "N.C+Inner.Skipped": {"result": "skipped", "seconds": 0},
         })
+
+    def test_trx_group_spans(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "r.trx"
+            p.write_text(TRX, encoding="utf-8")
+            spans = {}
+            dotnet.read_trx(p, {"N.C.Adds", "N.C.Pairs", "N.C+Inner.Skipped"}, {}, spans)
+        # N.C: from the first test's start (10:00:00) to the last one's end (10:00:02)
+        self.assertEqual(spans, {"N.C": [dotnet.moment("2024-01-01T10:00:00.0000000+00:00"),
+                                         dotnet.moment("2024-01-01T10:00:02.0000000+00:00")]})
+
+    def test_group_is_the_fixture_class(self):
+        self.assertEqual([dotnet.group_of(i) for i, _ in dotnet.parse(NUNIT)],
+                         ["Calc.Tests.CalcTests", "Calc.Tests.CalcTests", "Calc.Tests.CalcTests+Inner"])
+        self.assertEqual(dotnet.moment("2024-01-01T10:00:02.1234567+00:00"),
+                         dotnet.moment("2024-01-01T10:00:02.123456"))
+        self.assertIsNone(dotnet.moment(""))
+
+    def test_spans_of_two_invocations_are_summed_not_merged(self):
+        totals = {}
+        dotnet.add_span(totals, "N.C", dotnet.moment("2024-01-01T10:00:00"), dotnet.moment("2024-01-01T10:00:01"))
+        # the next `dotnet test` invocation runs the same fixture again after a long gap: only its own span counts
+        dotnet.add_span(totals, "N.C", dotnet.moment("2024-01-01T10:00:30"), dotnet.moment("2024-01-01T10:00:32"))
+        self.assertEqual(totals, {"N.C": 3.0})  # 1s + 2s, not 32s from the first start to the last end
 
     def test_filters_are_chunked(self):
         ids = [f"N.C.Test{i:04}" for i in range(600)]

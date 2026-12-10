@@ -3,6 +3,7 @@ import io
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from collections import namedtuple
@@ -371,10 +372,11 @@ class Clock:
 class BudgetTests(unittest.TestCase):
     """A budget of clean seconds: each wall second spends 1 / multiplier(the load by others over it)."""
 
-    def budget(self, seconds: float, *loads: dict | None) -> tuple["machine_load.Budget", Clock]:
+    def budget(self, seconds: float, *loads: dict | None,
+               cap: float = machine_load.CAP) -> tuple["machine_load.Budget", Clock]:
         """loads: what the meter sees on each tick, in turn."""
         clock, seen = Clock(), list(loads)
-        return machine_load.Budget(seconds, meter=lambda: seen.pop(0), now=clock), clock
+        return machine_load.Budget(seconds, cap, meter=lambda: seen.pop(0), now=clock), clock
 
     def test_an_idle_machine_spends_it_at_wall_speed(self):
         b, clock = self.budget(10, {"cpu": 0.0, "own": 0.5, "disk": 0.0})
@@ -400,6 +402,35 @@ class BudgetTests(unittest.TestCase):
         b, clock = self.budget(10, {"cpu": 0.0, "own": 1.0, "disk": 0.0})
         clock.t += 3
         self.assertEqual(b.tick(), 7.0)
+
+    def test_load_rising_mid_run_moves_the_end_out(self):
+        idle, busy = {"cpu": 0.0, "own": 0.1, "disk": 0.0}, {"cpu": 0.8, "own": 0.1, "disk": 0.0}
+        b, clock = self.budget(10, idle, busy, busy)
+        clock.t += 6
+        self.assertEqual(b.tick(), 4.0)  # idle: wall speed
+        clock.t += 10  # past the 10s a wall clock would have ended at
+        self.assertEqual(b.tick(), 2.0)  # x5: 10 wall seconds spent 2
+        clock.t += 10
+        self.assertEqual(b.tick(), 0.0)  # spent at 26s wall, not 10
+
+    def test_load_dropping_spends_at_full_rate_again(self):
+        idle, busy = {"cpu": 0.0, "own": 0.1, "disk": 0.0}, {"cpu": 0.0, "own": 0.1, "disk": 0.8}
+        b, clock = self.budget(10, busy, idle, idle)
+        clock.t += 10
+        self.assertEqual(b.tick(), 8.0)  # x5 on disk
+        clock.t += 3
+        self.assertEqual(b.tick(), 5.0)  # idle again: a wall second is a clean second
+        clock.t += 5
+        self.assertEqual(b.tick(), 0.0)
+
+    def test_the_cap_bounds_how_slow_it_spends(self):
+        b, clock = self.budget(10, {"cpu": 0.99, "own": 0.0, "disk": 1.0})  # 1 / (1 - u) would be 100 and more
+        clock.t += 10
+        self.assertEqual(b.tick(), 8.0)  # x5, the cap
+        self.assertIn("(peak x5, cap 5)", b.verdict())
+        capped, clock = self.budget(10, {"cpu": 0.99, "own": 0.0, "disk": 0.0}, cap=2.0)  # "load_cap": 2
+        clock.t += 10
+        self.assertEqual(capped.tick(), 5.0)
 
     def test_without_psutil_clean_seconds_are_wall_seconds(self):
         b, clock = self.budget(10, None)
@@ -443,8 +474,11 @@ class BudgetRunTests(unittest.TestCase):
         (adapters / "sleeper.py").write_text(SLEEPER, encoding="utf-8")
         cls.test = tests_script.Test("sleeper:t1", "sleeper", "a.sleep", frozenset(), FAST)
 
-    def call(self, budget: float, load: dict) -> "tests_script.Run":
-        clock = machine_load.Budget(budget, meter=lambda: load)
+    def call(self, budget: float, load: dict, then: dict | None = None, after: float = 0.0) -> "tests_script.Run":
+        """load: what the meter sees; then: what it sees from `after` seconds on."""
+        began = time.monotonic()
+        meter = lambda: then if then is not None and time.monotonic() - began >= after else load  # noqa: E731
+        clock = machine_load.Budget(budget, meter=meter)
         run = tests_script.Run(budget, dict(tests_script.LIMITS), clock=clock, tick=0.02)
         self.result = run.call(self.folder, "sleeper", [self.test])[0][self.test.id]
         run.finish()
@@ -463,6 +497,17 @@ class BudgetRunTests(unittest.TestCase):
         self.assertEqual(self.result["result"], "passed")
         self.assertGreater(run.clock.wall(), run.budget)  # past the budget's seconds on the wall clock
         self.assertIn("x5 (peak x5, cap 5)", run.clock.verdict())
+
+    def test_load_rising_mid_run_keeps_it_alive(self):
+        run = self.call(0.4, {"cpu": 0.0, "own": 0.1, "disk": 0.0}, {"cpu": 0.8, "own": 0.1, "disk": 0.0}, 0.1)
+        self.assertFalse(run.over.is_set(), run.clock.verdict())  # idle alone would end it at 0.4s
+        self.assertEqual(self.result["result"], "passed")
+        self.assertGreater(run.clock.wall(), 0.4)
+
+    def test_load_dropping_mid_run_spends_at_full_rate_and_kills_it(self):
+        run = self.call(0.3, {"cpu": 0.8, "own": 0.1, "disk": 0.0}, {"cpu": 0.0, "own": 0.1, "disk": 0.0}, 0.25)
+        self.assertTrue(run.over.is_set(), run.clock.verdict())  # 0.05s clean under load, then wall speed
+        self.assertEqual(self.result["result"], tests_script.TIMEOUT)
 
     def test_no_adapter_starts_after_the_budget_is_spent(self):
         run = self.call(0.3, {"cpu": 0.0, "own": 0.1, "disk": 0.0})

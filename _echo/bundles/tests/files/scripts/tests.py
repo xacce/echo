@@ -291,16 +291,24 @@ def main_root() -> Path:
     return Path(first[0].split(" ", 1)[1]) if first and first[0].startswith("worktree ") else ROOT
 
 
+SETTINGS: dict | None = None  # `tests` of _echo/config.json, read once per process: several places ask for it
+
+
 def settings() -> dict:
     """"tests" in _echo/config.json (the main checkout's: slots may not have it)."""
+    global SETTINGS
+    if SETTINGS is not None:
+        return SETTINGS
+    SETTINGS = {}
     for base in (main_root(), ROOT):
         p = base / "_echo" / "config.json"
         if p.exists():
             try:
-                return json.loads(p.read_text(encoding="utf-8-sig")).get("tests") or {}
+                SETTINGS = json.loads(p.read_text(encoding="utf-8-sig")).get("tests") or {}
             except ValueError:
-                return {}
-    return {}
+                SETTINGS = {}
+            break
+    return SETTINGS
 
 
 def rel(p: Path) -> str:

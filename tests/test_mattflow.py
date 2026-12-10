@@ -7,6 +7,7 @@ import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from echo_lib.install import install
@@ -1539,7 +1540,7 @@ class ReleaseTests(unittest.TestCase):
         self.answers = [(1, "FAIL: test_x\n1 passed or skipped, 1 failed or not run")]
         self.finish()
         self.assertIn("FAIL: test_x", self.sent_back())
-        self.assertEqual(self.staged, [])
+        self.assertEqual((self.staged, self.versions), ([], [("next",)]))  # no merge into staging, no version
 
     def test_too_slow_only_runs_again_alone_with_no_speed_left_out(self):
         self.answers = [(1, ChainEndTests.SLOW), (0, "1 passed")]
@@ -1581,6 +1582,70 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(("slot_for", "release5", "develop", "develop"), self.calls)  # a slot on dev itself
         self.assertEqual(out["cwd"], self.slot)
         self.assertIn("bump patch", out["input"])
+
+
+class ReleaseSelectionTests(unittest.TestCase):
+    """The release's tests on the real tests bundle: fast, medium and slow ones and every `staging` one, a very-slow
+    one too; a very-slow one without the tag never; a red test stops the release before anything else runs."""
+
+    @classmethod
+    def setUpClass(cls):  # the install is the same for every test: made once, copied into each test's folder
+        cls.template = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls.template.cleanup)
+        repo = Path(cls.template.name).resolve() / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        install(SOURCE, repo, ["tests"])
+        adapters = repo / "_echo/scripts/test-adapters"
+        adapters.mkdir(exist_ok=True)
+        (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
+        (repo / "_echo/config.json").write_text(json.dumps({"tests": {"parallel": 0}}), encoding="utf-8")
+        (repo / "base.fake").write_text("b1\nz1\ns1\nv1\nv2 staging\n", encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "tests")
+        cls.installed = repo
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.repo = repo = self.tmp / "repo"
+        shutil.copytree(self.installed, repo)
+        seed_runs(repo, "b1", "z1", "s1", "v1")
+        with (repo / ".git/echo-tests/runs.jsonl").open("a", encoding="utf-8") as f:  # v2 is very-slow as well
+            f.write(json.dumps({"test": "fake:v2", "commit": "seed", "result": "passed", "seconds": 100.0,
+                                "load": None, "multiplier": 1.0}) + "\n")
+        self.run_log = self.tmp / "runs.log"
+        self.environ = {"FAKE_RUN_LOG": str(self.run_log), "FAKE_FAIL_ONCE": str(self.tmp / "once")}
+        self.flow = f = load_flow()
+        self.calls = []
+        f.root = lambda: repo
+        f.config = lambda: {}
+        f.tasks = lambda *a: self.calls.append(a)
+        self.task = {"id": 5, "fields": {}, "sections": []}
+
+    def release_tests(self) -> bool:
+        env = {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE", "ECHO_TESTS_NOT")}
+        with unittest.mock.patch.dict(os.environ, {**env, **self.environ}, clear=True):
+            return self.flow.release_tests(self.task, self.repo)
+
+    def ran(self) -> list[list[str]]:
+        return [sorted(l.split()) for l in self.run_log.read_text(encoding="utf-8").splitlines()]
+
+    def test_staging_tests_run_at_any_speed_untagged_very_slow_never(self):
+        self.assertTrue(self.release_tests())
+        self.assertEqual(self.ran(), [["b1", "s1", "z1"], ["v2"]])
+        self.assertEqual(self.calls, [])  # green: nothing sent back
+
+    def test_a_red_test_stops_the_release(self):
+        self.environ["FAKE_FAIL"] = "s1"
+        self.assertFalse(self.release_tests())
+        self.assertEqual(self.ran(), [["b1", "s1", "z1"]])  # the staging ones wait for the red one's fix
+        (section,) = [c for c in self.calls if c[:3] == ("section", "5", "tests")]
+        self.assertIn("s1", section[3])
+        self.assertIn(("move", "5", "repeat"), self.calls)
 
 
 class ReleaseGitTests(unittest.TestCase):

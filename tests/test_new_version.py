@@ -170,8 +170,8 @@ class EchoReleaseTests(unittest.TestCase):
         self.root = make_git_dir(self)
         git(self.root, "branch", "-M", "main")
         shutil.copy2(SOURCE / "echo.py", self.root / "echo.py")
-        for d in ("echo_lib", "bundles"):
-            shutil.copytree(SOURCE / d, self.root / d, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(SOURCE / "echo_lib", self.root / "echo_lib", ignore=shutil.ignore_patterns("__pycache__"))
+        (self.root / "bundles").mkdir()  # a release needs no bundles; copying them all is the slow part
         write(self.root / "VERSION", "1.2.3\n")
         write(self.root / "migrations/1.2.3/old.md", "bump: patch\nOld step.\n")
         subprocess.run([sys.executable, "echo.py", "install", "."], cwd=self.root, check=True, capture_output=True)
@@ -180,11 +180,14 @@ class EchoReleaseTests(unittest.TestCase):
             shutil.copy2(SOURCE / "_echo/scripts" / s, self.root / "_echo/scripts" / s)
         Project(self.root).save_config({"versioning": {"scheme": "semver", "bump": "scripts/release.py bump"}})
         write(self.root / "_echo/triggers.txt", "echo:new-version scripts/release.py new-version\n")
-        write(self.root / "migrations/unreleased/a.md", "bump: patch\nRun `bundle upgrade`.\n")
-        write(self.root / "migrations/unreleased/b.md", "bump: minor\nRename x.\n")
         git(self.root, "add", "-A")
         git(self.root, "commit", "-q", "-m", "setup")
         git(self.root, "tag", "v1.2.3")
+        # the work merged since v1.2.3
+        write(self.root / "migrations/unreleased/a.md", "bump: patch\nRun `bundle upgrade`.\n")
+        write(self.root / "migrations/unreleased/b.md", "bump: minor\nRename x.\n")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "work")
         self.bare = with_origin(self, self.root)
         self.log = self.root.parent / f"{self.root.name}-gh.log"
         self.addCleanup(lambda: self.log.unlink(missing_ok=True))

@@ -2,9 +2,9 @@
  "agents": {
   "includes": [],
   "items": {
-   "file:scripts/agents.py": "a3b2b976f96f8bf8"
+   "file:scripts/agents.py": "ce22ea27d87fe3dc"
   },
-  "version": "10"
+  "version": "11"
  },
  "catalog": {
   "generated": [
@@ -16,11 +16,11 @@
    "file:claude-skills/echo-hints/SKILL.md": "db6389e526f20a07",
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
    "file:knowledge/echo-failure.md": "93239048ffabaca1",
-   "file:scripts/catalog.py": "a4f018b995cd7c75",
+   "file:scripts/catalog.py": "09c18ff220d10de9",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "0bc3a76cb74c409f",
    "file:scripts/catalog_lib/changes.py": "4fdac61743a9c6fe",
-   "file:scripts/catalog_lib/index.py": "af2b9d664ccc87a3",
+   "file:scripts/catalog_lib/index.py": "749d185b3a583844",
    "file:scripts/catalog_lib/knowledge.py": "c5a31c0ac6c8b99c",
    "file:scripts/catalog_lib/layout.py": "6161afe1c984e594",
    "file:scripts/catalog_lib/limits.py": "ea32c6aed323a5f3",
@@ -32,12 +32,14 @@
    "file:scripts/catalog_lib/validate.py": "42a04ee87fa6872d",
    "file:scripts/prompts/compress.md": "a8993b7f6bb020ae",
    "file:scripts/prompts/keys.md": "92f7fa54b66bd9b3",
-   "link:Before any task, run `python _echo/echo.py index` and follow what it prints.": "present",
+   "hook:SessionStart 'startup|resume|clear|compact' 'hook session'": "present",
+   "hook:UserPromptSubmit '' 'hook prompt'": "present",
+   "link:The echo index (tags, areas) is printed into your context when a session starts; if you do not see it, run `python _echo/echo.py index` before any task and follow what it prints.": "present",
    "trigger:echo:bundles-changed scripts/catalog.py bundles-changed": "bound",
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
    "trigger:git:pre-commit checks/catalog_check.py": "bound"
   },
-  "version": "7"
+  "version": "8"
  },
  "core": {
   "includes": [],
@@ -181,10 +183,11 @@
   ],
   "items": {
    "area:problems": "Red flags of echo's machinery for a person.",
-   "file:knowledge/problems.md": "4b1791d44dcf71d7",
-   "file:scripts/problems.py": "b19e4a5c09b319b7"
+   "file:knowledge/problems.md": "29cabbeb7365a2de",
+   "file:scripts/problems.py": "3a45454ae8dfd7da",
+   "link:echo itself failed (its runner, a pipeline step, a skill, a default; not the project's own code): record it as echo's, never work around it silently: `python _echo/echo.py run problems add \"what failed, the command, the output\" --source S --echo` (no secrets, paths or project data in the text); never send records on your own, only the owner sends them.": "present"
   },
-  "version": "1"
+  "version": "2"
  },
  "runner": {
   "includes": [
@@ -197,11 +200,11 @@
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
    "file:knowledge/runner.md": "ce58296386b6f204",
-   "file:scripts/runner.py": "463b60c28b485a93",
+   "file:scripts/runner.py": "030c7820912714c6",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "8dea63bbefe6cf16"
+   "file:scripts/runner_lib/loop.py": "6d7369c643ffc6fe"
   },
-  "version": "13"
+  "version": "14"
  },
  "slots": {
   "includes": [
@@ -227,8 +230,8 @@
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
    "file:scripts/studio_lib/server.py": "def2f0268ddaf3a3",
    "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
-   "file:scripts/studio_lib/static/studio.css": "33d9975bfa935227",
-   "file:scripts/studio_lib/static/studio.js": "c809cb4b84e53e38"
+   "file:scripts/studio_lib/static/studio.css": "7a32b4244d7b9947",
+   "file:scripts/studio_lib/static/studio.js": "1851df3cf6cc108d"
   },
   "version": "8"
  },
@@ -257,13 +260,13 @@
   "items": {
    "file:knowledge/tests.md": "6ffe58c7c2538f3c",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "2ffadd18f7b94ce7",
+   "file:scripts/tests.py": "7dc9f04dfab8b47b",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "6"
+  "version": "7"
  },
  "tests-python": {
   "includes": [

@@ -209,6 +209,18 @@ class TestsBundleTests(unittest.TestCase):
         r = self.run_tests("run", "--force", "--id", "fake:t1", FAKE_NO_LOAD="1")
         self.assertIn("limits unscaled for 1 test(s): adapter fake reports no load per test", r.stdout)
 
+    def test_a_journal_line_that_is_no_test_run_is_skipped(self):
+        self.assertEqual(self.run_tests("run").returncode, 0)
+        journal = self.repo / ".git/echo-tests/runs.jsonl"
+        with journal.open("a", encoding="utf-8") as f:  # what another echo version (a worktree of this clone) wrote
+            f.write(json.dumps({"adapter": "fake", "group": "g", "commit": "x", "wall": 1.0, "tests": 0.5}) + "\n")
+            f.write("[]\n")
+            f.write("not json\n")
+        listed = self.run_tests("list")
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+        self.assertIn("fake:b1  fast (0.10s, median of 1)  []  passed, 1 run", listed.stdout)
+        self.assertEqual(self.run_tests("check").returncode, 0)
+
     def test_over_budget_the_run_is_killed(self):
         self.commit("more.fake", "t1\n")
         start = time.monotonic()

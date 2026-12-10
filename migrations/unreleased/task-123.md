@@ -1,6 +1,6 @@
 bump: minor
 
-Bundle `catalog` 7 delivers the knowledge `echo-failure.md`: an echo failure is a defect of echo for every consumer
+Bundle `catalog` 8 delivers the knowledge `echo-failure.md`: an echo failure is a defect of echo for every consumer
 (record it in problems, name the cause in echo, agree the fix's design with the owner, a local patch only unblocks).
 Area `*` now takes a common text (until now only tag texts), and every `prompt` serves it whatever the task's tags
 and areas are: the rule reaches every task once. Only projects with the catalog get it; `core` is unchanged. A

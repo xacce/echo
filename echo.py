@@ -72,7 +72,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 CATALOG_COMMANDS = ("prompt", "validate", "build", "index", "migrate", "new", "set", "unset", "hint", "request",
-                    "stats", "skill", "search", "keys", "layout")
+                    "stats", "skill", "search", "keys", "layout", "hook")
 
 
 def _catalog_alias(argv: list[str]) -> tuple[Path | None, list[str]] | None:
@@ -97,6 +97,23 @@ def _run_catalog(root: Path | None, args: list[str]) -> int:
     sys.stdout.flush()
     env = {**os.environ, "ECHO_ROOT": str(proj.root), "PYTHONIOENCODING": "utf-8"}
     return subprocess.run([sys.executable, str(script), *args], env=env).returncode
+
+
+def _hook(root: Path | None, args: list[str]) -> int:
+    """An agent's hook (`hook session|prompt`): whatever goes wrong, nothing printed and exit 0. A hook that fails
+    shows the person an error, and exit 2 on a prompt hook blocks their prompt."""
+    try:
+        proj = Project(root or _git_root())
+        script = proj.scripts_dir / "catalog.py"
+        if script.exists():
+            sys.stdout.flush()
+            env = {**os.environ, "ECHO_ROOT": str(proj.root), "PYTHONIOENCODING": "utf-8"}
+            r = subprocess.run([sys.executable, str(script), *args], env=env, capture_output=True)
+            if r.returncode == 0:
+                sys.stdout.buffer.write(r.stdout)
+    except Exception:  # noqa: BLE001 - a hook never fails
+        pass
+    return 0
 
 
 def _rest(args: list[str]) -> list[str]:
@@ -221,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         alias = _catalog_alias(argv)
         if alias:
-            return _run_catalog(*alias)
+            return _hook(*alias) if alias[1][0] == "hook" else _run_catalog(*alias)
         return run(_parser().parse_args(argv))
     except EchoError as e:
         print(f"echo: {e}", file=sys.stderr)

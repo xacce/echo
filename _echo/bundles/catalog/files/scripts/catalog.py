@@ -2,6 +2,7 @@
 `hint`, ... are aliases of `run catalog prompt`, ...
 """
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -27,6 +28,8 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("build")
     sub.add_parser("index", help="print the index of areas, tags and skills; link it from CLAUDE.md / AGENTS.md "
                    "(private mode: CLAUDE.local.md)")
+    s = sub.add_parser("hook", help="the agent's hooks: `session` prints the index, `prompt` one line; nothing when "
+                       "ECHO_AGENT_JOB=tool"); s.add_argument("event", choices=["session", "prompt"])
     sub.add_parser("layout", help="move the old shared files of _echo/ into files of their own; after a merge, "
                    "resolve the conflicts they give")
     sub.add_parser("migrate", help="list what the project must change for echo; exit 1 if anything")
@@ -65,6 +68,17 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("kind", choices=["area", "tag"]); s.add_argument("action"); s.add_argument("name"); s.add_argument("--ref")
     sub.add_parser("bundles-changed", help="echo:bundles-changed: a bundle was installed, upgraded or removed")
     return p
+
+
+def _payload() -> dict:
+    """The JSON an agent sends its hook on stdin; {} when run by hand or unreadable."""
+    if sys.stdin is None or sys.stdin.isatty():
+        return {}
+    try:
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig", "replace") or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _format_record(r: dict) -> str:
@@ -135,6 +149,8 @@ def run(proj, args) -> int:
     elif args.cmd == "index":
         local.ensure_links(proj)
         sys.stdout.write(index.render(proj))
+    elif args.cmd == "hook":
+        sys.stdout.write(index.hook(proj, args.event, _payload()))
     elif args.cmd == "layout":
         done, conflicts = layout.run(proj)
         base.build(proj)

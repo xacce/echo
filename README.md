@@ -131,16 +131,15 @@ to call `prompt`. It is made from the dictionaries each time, no file is kept: b
 conflict over it. `CLAUDE.md` and `AGENTS.md` only tell agents to run it, so they stay small.
 
 An agent can skip that line (after a compaction, or for a new task in the same session), so the catalog also
-installs agent hooks and the tool, not the agent, brings the index. Claude Code (`.claude/settings.json`) and
+installs an agent hook and the tool, not the agent, brings the index. Claude Code (`.claude/settings.json`) and
 Codex (`.codex/hooks.json`, only where the project has `.codex/`): on session start, resume, clear and compaction
-`echo.py hook session` prints the index into the context; on a person's prompt of four words or more `hook prompt`
-adds one line (a new task: pick tags and areas, run `prompt`). The hook is one `python -c` line that finds
+`echo.py hook session` prints the index into the context. The hook is one `python -c` line that finds
 `_echo/echo.py` from `CLAUDE_PROJECT_DIR` or any folder below the root; it never fails: no echo (a branch without
 it) or any error is silence and exit 0, never a blocked prompt.
 
 Runs that echo starts itself (the `agents` bundle) say what they are in `ECHO_AGENT_JOB`: `tool` for a helper call
-(compress, `"tools": false`, one-shot calls), when the hooks print nothing; `task` for a runner task session, which
-gets the index like a person's session, but no prompt line and not again when the runner resumes it for a
+(compress, `"tools": false`, one-shot calls), when the hook prints nothing; `task` for a runner task session, which
+gets the index like a person's session, but not again when the runner resumes it for a
 repeat message (its transcript has it; after a compaction it comes again). A script of yours that calls an agent as a helper sets
 `ECHO_AGENT_JOB=tool` too. A new `task` on codex or opencode gets the index on top of its prompt
 (`ECHO_AGENT_INDEX=prompt` keeps Codex's start hook from printing it twice): Codex runs untrusted project hooks
@@ -650,7 +649,7 @@ install it.
 | `keys [--all] [--backend B --model M] [--parallel N]` | write search keys for changed knowledge with a cheap model (`agents` bundle) |
 | `validate [files]`, `build` | check knowledge files, rebuild the base |
 | `index` | print the index of tags and areas, add the links to `CLAUDE.md` / `AGENTS.md` |
-| `hook session|prompt` | what the agent's hooks print: the index, or one line on a prompt; nothing when `ECHO_AGENT_JOB=tool` |
+| `hook session` | what the agent's hook prints: the index; nothing when `ECHO_AGENT_JOB=tool` |
 | `layout` | move the old shared files of `_echo/` into files of their own; after a merge, resolve the conflicts they give |
 | `migrate` | list what the project must change; exit 1 if anything |
 | `version` | installed echo version and the version the project migrated to |

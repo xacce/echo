@@ -1,6 +1,6 @@
 {
  "name": "catalog",
- "version": "8",
+ "version": "9",
  "description": "Knowledge by area and tag in place of CLAUDE.md: index, prompt, hints, stats, catalog skills.",
  "link": "The echo index (tags, areas) is printed into your context when a session starts; if you do not see it, run `python _echo/echo.py index` before any task and follow what it prints.",
  "hooks": [
@@ -8,11 +8,6 @@
    "SessionStart",
    "startup|resume|clear|compact",
    "hook session"
-  ],
-  [
-   "UserPromptSubmit",
-   "",
-   "hook prompt"
   ]
  ],
  "generated": [

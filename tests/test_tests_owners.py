@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -15,7 +16,7 @@ from unittest import mock
 
 from tests.helpers import git
 from tests.test_mattflow import load_flow
-from tests.test_tests import configure, script
+from tests.test_tests import SOURCE, configure, script
 
 # Lists `ID` lines of the *.fake files in the repo root; it is never asked to run.
 LISTER = """import json
@@ -41,7 +42,12 @@ def git_status(repo: Path) -> str:
 class OwnersCatalogTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        """One committed project with one test, fake:b1; each test copies it."""
+        """One committed project with one test, fake:b1; each test copies it. The script's bundle includes pr, whose
+        scripts lie next to it once installed: here they come from pr's sources."""
+        for patch in (mock.patch.object(sys, "path", [str(SOURCE / "bundles/pr/files/scripts"), *sys.path]),
+                      mock.patch.dict(sys.modules)):
+            patch.start()
+            cls.addClassCleanup(patch.stop)
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cls.addClassCleanup(tmp.cleanup)
         cls.template = Path(tmp.name).resolve() / "repo"

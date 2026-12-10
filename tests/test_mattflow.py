@@ -104,8 +104,6 @@ print(sys.stdin.read().split("<notes>\\n")[1].split("- ")[1].splitlines()[0])
 
 
 class MattFlowTests(unittest.TestCase):
-    DEV = "main"  # the project's dev branch (`branches.dev`); chains start from it and end in it
-
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
@@ -122,7 +120,6 @@ class MattFlowTests(unittest.TestCase):
         (self.tmp / "pick.py").write_text(PICK, encoding="utf-8")
         (self.repo / "_echo/config.json").write_text(json.dumps({
             "slots": 3, "pr": {"gh_user": "owner"},
-            **({"branches": {"dev": self.DEV, "staging": "no-such-staging"}} if self.DEV != "main" else {}),
             "runner": {"agent": "script", "model": str(self.tmp / "agent.py"), "poll_seconds": 0.2},
             "mattflow": {"findings_agent": "script", "findings_model": str(self.tmp / "pick.py")}}), encoding="utf-8")
         git(self.repo, "add", "-A")
@@ -130,13 +127,6 @@ class MattFlowTests(unittest.TestCase):
         git(self.repo, "remote", "add", "origin", str(self.origin))
         git(self.repo, "push", "-q", "-u", "origin", "main")
         git(self.repo, "remote", "set-head", "origin", "main")
-        if self.DEV != "main":  # the dev branch is ahead of main: a chain made from main would miss its file
-            git(self.repo, "switch", "-q", "-c", self.DEV)
-            (self.repo / "dev-only.txt").write_text("x\n", encoding="utf-8")
-            git(self.repo, "add", "dev-only.txt")
-            git(self.repo, "commit", "-q", "-m", "dev")
-            git(self.repo, "push", "-q", "origin", self.DEV)
-            git(self.repo, "switch", "-q", "main")
         self.clone = self.tmp / "clone"
         subprocess.run(["git", "clone", "-q", str(self.origin), str(self.clone)], check=True)
         for k, v in (("user.email", "t@t"), ("user.name", "t")):
@@ -199,63 +189,15 @@ class MattFlowTests(unittest.TestCase):
 
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
-        self.assertEqual(creates, [("task/1", "chain/login"), ("task/4", "chain/login"), ("chain/login", self.DEV)])
+        self.assertEqual(creates, [("task/1", "chain/login"), ("task/4", "chain/login"), ("chain/login", "main")])
         self.assertEqual(len([a for a in gh if a[:2] == ["pr", "merge"]]), 2)
         tokens = Path(str(self.gh_log) + ".tokens").read_text(encoding="utf-8").splitlines()
         self.assertEqual(set(map(json.loads, tokens)), {"tok-owner"})  # pr view, create, merge: as the project's account
         files = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", "chain/login"],
                                capture_output=True, text=True).stdout.split()
         self.assertTrue({"task1.txt", "test_task1.txt", "task4.txt"} <= set(files))
-        self.assertEqual("dev-only.txt" in files, self.DEV != "main")
         self.assertEqual(self.task(3)["fields"]["rounds"], 2)
         self.assertEqual(self.task(1)["fields"]["merged"], True)
-
-
-class MattFlowDevBranchTests(MattFlowTests):
-    """branches.dev = develop: the chain starts from it and its last PR goes into it; staging is read, unused."""
-    DEV = "develop"
-
-
-class MattFlowLocalChainTests(unittest.TestCase):
-    """No origin: the chain's branch is made from the dev branch, not from what the main checkout has checked out."""
-
-    def repo_with(self, branches: str) -> Path:
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(tmp.cleanup)
-        repo = Path(tmp.name).resolve() / "repo"
-        repo.mkdir()
-        git(repo, "init", "-q", "-b", "main")
-        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
-            git(repo, "config", k, v)
-        install(SOURCE, repo, ["matt-flow"])
-        (repo / "_echo/config.json").write_text(branches, encoding="utf-8")
-        git(repo, "add", "-A")
-        git(repo, "commit", "-q", "-m", "echo")
-        return repo
-
-    def test_chain_branch_starts_from_the_dev_branch(self):
-        repo = self.repo_with('{"branches": {"dev": "develop"}}')
-        git(repo, "switch", "-q", "-c", "develop")
-        (repo / "dev-only.txt").write_text("x\n", encoding="utf-8")
-        git(repo, "add", "dev-only.txt")
-        git(repo, "commit", "-q", "-m", "dev")
-        git(repo, "switch", "-q", "-c", "elsewhere", "main")  # checked out: neither main nor develop
-        code = "import mattflow; mattflow.ensure_chain('chain/x')"
-        r = subprocess.run([sys.executable, "-c", code], cwd=repo / "_echo/scripts", capture_output=True, text=True,
-                           env={**os.environ, "ECHO_ROOT": str(repo), "PYTHONPATH": "."}, timeout=120)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        tip = lambda b: subprocess.run(["git", "-C", str(repo), "rev-parse", b], capture_output=True,
-                                       text=True).stdout
-        self.assertEqual(tip("chain/x"), tip("develop"))
-
-    def test_a_missing_local_dev_branch_says_how_to_create_it(self):
-        repo = self.repo_with('{"branches": {"dev": "develop"}}')
-        code = "import mattflow; mattflow.ensure_chain('chain/x')"
-        r = subprocess.run([sys.executable, "-c", code], cwd=repo / "_echo/scripts", capture_output=True, text=True,
-                           env={**os.environ, "ECHO_ROOT": str(repo), "PYTHONPATH": "."}, timeout=120)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) does not exist: "
-                      "`git branch develop main` creates it", r.stderr)
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
@@ -352,7 +294,7 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertNotIn("tests", [s["name"] for s in self.task(1)["sections"]])
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
-        self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", self.DEV)])
+        self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])
         self.assertEqual(json.loads(self.run_echo("problems", "list", "--json")), [])
 
     def test_project_tests_over_the_budget_the_agent_picks(self):

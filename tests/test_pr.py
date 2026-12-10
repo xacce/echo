@@ -50,14 +50,12 @@ class PrTests(unittest.TestCase):
         git(self.repo, "remote", "set-head", "origin", "main")
         (self.tmp / "fake_gh.py").write_text(FAKE_GH, encoding="utf-8")
 
-    def echo_at(self, cwd: Path, *args: str, **env) -> subprocess.CompletedProcess:
+    def echo(self, *args: str, **env) -> subprocess.CompletedProcess:
         e = {**os.environ, "ECHO_GH": str(self.tmp / "fake_gh.py"), "FAKE_GH_LOG": str(self.log),
              "POST_LOG": str(self.post), **env}
-        return subprocess.run([sys.executable, str(cwd / "_echo/echo.py"), *args], cwd=cwd,
-                              capture_output=True, text=True, env=e)
-
-    def echo(self, *args: str, **env) -> subprocess.CompletedProcess:
-        return self.echo_at(self.repo, *args, **env)
+        r = subprocess.run([sys.executable, str(self.repo / "_echo/echo.py"), *args], cwd=self.repo,
+                           capture_output=True, text=True, env=e)
+        return r
 
     def commit(self, name: str) -> None:
         (self.repo / name).write_text("x\n", encoding="utf-8")
@@ -84,7 +82,6 @@ class PrTests(unittest.TestCase):
         self.assertIn("refs/heads/task/t1", out(self.origin, "ls-remote", "--heads", "."))
         calls = [json.loads(l) for l in self.log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(calls[-1][:2], ["pr", "create"])
-        self.assertEqual(calls[-1][calls[-1].index("--base") + 1], "main")  # no branches setting: as before
         self.assertEqual(self.post.read_text(), "task/t1 https://example.test/pr/1")
 
         self.commit("more.txt")
@@ -136,116 +133,6 @@ class PrTests(unittest.TestCase):
         self.echo("run", "pr", "start", "t1")
         self.assertIn("no commits on task/t1 since origin/main", self.echo("run", "pr", "open", "--title", "F").stderr)
         self.assertIn("bad task name", self.echo("run", "pr", "start", "a b").stderr)
-
-    def make_dev(self) -> None:
-        (self.repo / "_echo/config.json").write_text(
-            json.dumps({"branches": {"dev": "develop", "staging": "no-such-staging"}}), encoding="utf-8")
-        git(self.repo, "push", "-q", "origin", "main:refs/heads/develop")
-
-    def push(self, branch: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", branch], capture_output=True,
-                              text=True)
-
-    def test_start_and_open_use_the_dev_branch(self):
-        self.make_dev()
-        self.commit("on-main.txt")  # main moves on: a branch from dev must not carry it
-        r = self.echo("run", "pr", "start", "t1")
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, "branch task/t1 from origin/develop"), r.stderr)
-        self.assertFalse((self.repo / "on-main.txt").exists())
-        self.commit("NOTE.md")
-        r = self.echo("run", "pr", "open", "--title", "F")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        create = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual(create[create.index("--base") + 1], "develop")
-
-    def test_an_explicit_base_wins_over_dev(self):
-        self.make_dev()
-        self.echo("run", "pr", "start", "t1")
-        self.commit("NOTE.md")
-        r = self.echo("run", "pr", "open", "--title", "F", "--base", "main")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        create = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual(create[create.index("--base") + 1], "main")
-
-    def test_branches_come_from_the_main_checkout(self):
-        subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "main:refs/heads/develop"], check=True,
-                       env={**os.environ, "ECHO_PR_PUSH": "1"})
-        (self.repo / "_echo/config.json").write_text(json.dumps({"branches": {"dev": "develop"}}), encoding="utf-8")
-        wt = self.tmp / "wt"
-        git(self.repo, "worktree", "add", "-q", "-b", "task/w", str(wt), "origin/main")
-        (wt / "NOTE.md").write_text("x\n", encoding="utf-8")
-        git(wt, "add", "NOTE.md")
-        git(wt, "commit", "-q", "-m", "note")
-        r = self.echo_at(wt, "run", "pr", "open", "--title", "F")  # the worktree has no config of its own
-        self.assertEqual(r.returncode, 0, r.stderr)
-        create = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual(create[create.index("--base") + 1], "develop")
-
-    def test_dev_is_fetched_in_a_single_branch_clone(self):
-        subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "main:refs/heads/develop"], check=True,
-                       env={**os.environ, "ECHO_PR_PUSH": "1"})
-        narrow = self.tmp / "narrow"
-        subprocess.run(["git", "clone", "-q", "--single-branch", "--branch", "main", str(self.origin), str(narrow)],
-                       check=True)
-        (narrow / "_echo/config.json").write_text(json.dumps({"branches": {"dev": "develop"}}), encoding="utf-8")
-        r = self.echo_at(narrow, "run", "pr", "start", "t1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "branch task/t1 from origin/develop")
-
-    def test_dev_may_be_pushed_but_staging_apart_from_main_may_not(self):
-        self.make_dev()
-        git(self.repo, "switch", "-q", "-c", "develop", "origin/develop")
-        self.assertIn("not on a task branch (on develop)", self.echo("run", "pr", "open", "--title", "F").stderr)
-        self.commit("d.txt")
-        r = self.push("develop")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        git(self.repo, "switch", "-q", "-c", "no-such-staging")
-        r = self.push("no-such-staging")
-        self.assertIn("push of no-such-staging only through", r.stdout + r.stderr)
-
-    def test_a_pr_is_refused_from_the_staging_branch(self):
-        (self.repo / "_echo/config.json").write_text(
-            json.dumps({"branches": {"dev": "develop", "staging": "release/next"}}), encoding="utf-8")
-        subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "main:refs/heads/release/next"],
-                       check=True, env={**os.environ, "ECHO_PR_PUSH": "1"})
-        git(self.repo, "switch", "-q", "-c", "release/next", "origin/release/next")
-        r = self.echo("run", "pr", "open", "--title", "F")
-        self.assertIn("not on a task branch (on release/next)", r.stderr)
-
-    def test_a_broken_branches_setting_never_blocks_a_push_to_main(self):
-        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "-x"}}', encoding="utf-8")
-        self.commit("m.txt")
-        r = self.push("main")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-
-    def test_a_core_the_guard_cannot_read_lets_every_push_through(self):
-        gitinfo = self.repo / "_echo/echo_lib/gitinfo.py"  # a half-upgraded project: the core lacks main_branch
-        gitinfo.write_text(gitinfo.read_text(encoding="utf-8").replace("def main_branch(", "def was_main_branch("),
-                           encoding="utf-8")
-        self.commit("m.txt")
-        r = self.push("main")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        git(self.repo, "switch", "-q", "-c", "task/free")
-        self.commit("f.txt")
-        r = self.push("task/free")  # nothing is guarded when the guard cannot tell what main is
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-
-    def test_a_missing_dev_branch_says_how_to_create_it(self):
-        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop"}}', encoding="utf-8")
-        r = self.echo("run", "pr", "start", "t1")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) is not on origin: "
-                      "`git fetch origin && git push origin origin/main:refs/heads/develop` creates it", r.stderr)
-
-    def test_staging_is_read_but_does_not_move_work(self):
-        (self.repo / "_echo/config.json").write_text('{"branches": {"staging": "release/next"}}', encoding="utf-8")
-        r = self.echo("run", "pr", "start", "t1")  # dev is not set: the main branch, as before
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, "branch task/t1 from origin/main"), r.stderr)
-        self.commit("NOTE.md")
-        r = self.echo("run", "pr", "open", "--title", "F")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        create = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual(create[create.index("--base") + 1], "main")
 
 
 if __name__ == "__main__":

@@ -7,5 +7,19 @@
  "versioning": {
   "scheme": "semver",
   "bump": "scripts/release.py bump"
+ },
+ "tiers": {
+  "junior": {
+   "agent": "claude",
+   "model": "haiku"
+  },
+  "middle": {
+   "agent": "claude",
+   "model": "sonnet"
+  },
+  "senior": {
+   "agent": "claude",
+   "model": "opus"
+  }
  }
 }

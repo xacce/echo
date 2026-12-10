@@ -1,4 +1,5 @@
 {
+ "own_model": ["compress", "keys"],
  "types": {
   "compress": "scripts/compress.py",
   "keys": "scripts/compress.py"

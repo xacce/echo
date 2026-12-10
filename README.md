@@ -389,7 +389,7 @@ echo's own task system; tag `tasks` and its skill tell agents how to use it. Thr
 
 | Command | What |
 |---|---|
-| `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]` | make a draft task, print its id |
+| `add TITLE --tier junior\|middle\|senior [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]` | make a draft task, print its id; refused without a tier or a direct `--field agent=A --field model=M` (a backlog item needs none) |
 | `backlog TITLE [--body TEXT]` / `backlog close ID --by CHAIN` / `backlog reopen ID` / `list --backlog` | write into the backlog; close an item into the chain made from it (status `closed`); undo that; the items still lying there, newest first |
 | `backlog adopt` | tasks labelled `backlog` before the backlog existed become items |
 | `release ID` | the task and every draft it depends on go to `open`, the runner's pool |
@@ -405,6 +405,16 @@ spec and closes each with `backlog close ID --by CHAIN` (status `closed`, field 
 not an item and not dropped), or an item is dropped with a reason. A chain dropped later leaves its items closed: `backlog reopen ID` (`list --backlog --status closed` shows `(dropped)`). `import FILE` writes what the export holds; an old labelled task with dependencies comes in as it was and `backlog adopt` fixes it. What goes into the backlog and what is a finding is
 in the tasks knowledge.
 
+Model tiers: `tiers` in `_echo/config.json` defines the agent and model of `junior`, `middle` and `senior`, all three
+(`{"tiers": {"junior": {"agent": "claude", "model": "haiku"}, "middle": {...}, "senior": {...}}}`); a project without
+them gets a clear error. A task made for an agent has a tier (the field `tier`) or a direct `agent` and `model`;
+`run tasks add`, `run tasks release` and `mattflow plan` refuse otherwise, and the runner resolves the tier when it
+starts the task; it does not start without the three tiers, and a task with no model waits in `open` with a problem. The
+agent and the model come together from one place, the tier or the task's own pair, never mixed. Tasks made before tiers
+existed: `run tasks tier-missing middle`. A task type whose `prepare` names the model (`own_model` in `tasks.d`: compress
+and the matt-flow tests types) needs none; the make-it-faster and the chain-end task have tier `middle`, an owner check
+has its work's tier but at least `middle`.
+
 No epics: a chain of tasks ends with a task that depends on the rest. Statuses `draft`, `open`, `work`, `repeat`,
 `blocked`, `done`, `dropped`, `closed` (a backlog item that went into a chain);
 other bundles add theirs in `_echo/scripts/tasks.d/<name>.json`. A section with `--opens-at` shows once the task
@@ -417,7 +427,11 @@ dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding
 ### Matt's workflow
 
 `matt-flow` adds tag `plan`: grilling, domain-modeling, to-spec and `plan-tasks` lead from an idea to a spec and
-then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). Released and run by the runner:
+then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). `plan-tasks` first derives the
+unit of work (one result, one check, its reach) and shows it, merges before it splits, lets same-code-path tasks merge,
+puts `after` only between tasks on the same functions, gives each task a tier and makes nothing before the user's yes;
+the plan file needs `unit` and a `tier` (or `agent` and `model`) per task; the unit is written into each work task, where
+its agent and its owner check read it. Released and run by the runner:
 each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then uncommitted
 changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each work task runs
 the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow (measured) (5
@@ -428,13 +442,13 @@ the same agent session and the task runs again (99 rounds: blocked), green opens
 refused PRs: blocked); an `owner-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3
 rounds (the tests run again), then merges the PR; a `tests-slow` task runs the chain's tests and every slow test, its
 failures go to the last task, which brings `chain/<name>` to the dev branch with a PR. Findings of the chain reach the
-next tasks through a cheap model (`mattflow` in `_echo/config.json`: `findings_agent`, `findings_model`).
+next tasks through a cheap model (the tier junior, or `findings_agent` and `findings_model` together in the `mattflow` settings of `_echo/config.json`).
 
 ### Runner
 
 One runner per project runs the task graph: `python _echo/echo.py run runner start [--threads 8] [--detach]`,
 `stop`, `status [--json]`, `log [--task ID]`. It takes `open` tasks whose dependencies are done, calls the task
-type's `prepare` script, starts the agent (task fields `agent`, `model`, `effort`, `fallback`), and after the
+type's `prepare` script, starts the agent (task fields `tier`, `agent`, `model`, `effort`, `fallback`; there is no default model: a task with none is `blocked`), and after the
 session calls `finish` and looks at the status. No timeouts; all its state is in the tasks database, so a restart
 continues the same sessions. A task moved to `dropped` stops its agent. An agent whose chat has not grown for 30
 min (no command running), or whose one command runs over 4 h, is stopped and its session continued; twice in a
@@ -463,8 +477,8 @@ refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details 
 with `{text}` = the compressed text (it is also the task's `result`). First user, hint review:
 `run compress hint ID --area A [--tag T] [--text TEXT]` compresses the area's text plus the hint (or TEXT, any
 language), `set`s it and resolves the hint; the skill `echo-hints` uses it. Every `set` also makes a `keys` task
-that writes the text's search keys. Model: `compress` in `_echo/config.json`: `agent` (claude), `model` (haiku),
-`effort`.
+that writes the text's search keys. Model: the tier `junior`; `compress` in `_echo/config.json` may name its own `agent` and `model`
+(both), and `effort`.
 
 ## Layout of `_echo/`
 

@@ -39,11 +39,18 @@ class CompressTests(unittest.TestCase):
         model = self.tmp / "model.py"
         model.write_text(FAKE_MODEL, encoding="utf-8")
         self.silent = self.tmp / "silent"
-        (self.repo / "_echo/config.json").write_text(json.dumps({
-            "runner": {"poll_seconds": 0.2}, "compress": {"agent": "script", "model": str(model)}}), encoding="utf-8")
+        self.model = model
+        self.config()
         self.echo("area", "add", "billing", "Billing.")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "--no-verify", "-m", "start")  # a hint keeps HEAD
+
+    def config(self, compress=True) -> None:
+        """The runner needs the tiers; compress names its own model, or (compress=False) uses the tier junior."""
+        tiers = {t: {"agent": "script", "model": str(self.model)} for t in ("junior", "middle", "senior")}
+        (self.repo / "_echo/config.json").write_text(json.dumps({
+            "tiers": tiers, "runner": {"poll_seconds": 0.2},
+            **({"compress": {"agent": "script", "model": str(self.model)}} if compress else {})}), encoding="utf-8")
 
     def echo(self, *args, ok=True) -> str:
         env = {**os.environ, "MODEL_SILENT": str(self.silent)}
@@ -77,6 +84,14 @@ class CompressTests(unittest.TestCase):
         keys = json.loads((self.repo / "_echo/search/billing/code.json").read_text(encoding="utf-8"))
         self.assertEqual(keys["keys"], ["money", "cents"])  # the set made a keys task
         self.assertEqual([(t["type"], t["status"]) for t in self.tasks()], [("compress", "done"), ("keys", "done")])
+
+    def test_without_its_own_model_compress_uses_the_tier_junior(self):
+        self.config(compress=False)
+        self.echo("set", "billing", "Amounts are int cents. Never float.", "--tag", "code")
+        self.run_once()
+        self.assertIn("amounts are int cents\n", self.knowledge())
+        self.assertEqual([(t["type"], t["status"]) for t in self.tasks()], [("compress", "done"), ("keys", "done")])
+        self.assertNotIn("tier", self.tasks()[0]["fields"])  # the type brings its model: no tier on the task
 
     def test_accepted_hint_joins_the_text_there(self):
         self.echo("set", "billing", "Old rule here. More.")

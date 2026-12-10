@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git, make_git_dir, tags
+from tests.helpers import git
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -74,7 +74,7 @@ if t["type"] == "work":
     if not os.environ["ECHO_AGENT_RESUME"]:
         commit("task" + tid + ".txt", "work")
         if t["title"] == "Tested":
-            commit("t.fake", "t1 fast\\nv1 very-slow")
+            commit("t.fake", "t1\\nv1")  # no speed tags: v1's first run measures it very-slow
         if t["title"] == "Login API":
             tasks("finding", tid, "the session cache is global")
         if t["title"] == "Login form":
@@ -152,7 +152,6 @@ class MattFlowTests(unittest.TestCase):
     def task(self, tid: int) -> dict:
         return json.loads(self.run_echo("tasks", "show", str(tid), "--json"))
 
-    @tags("very-slow")
     def test_chain_from_plan_to_main(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "login", "title": "Login", "tasks": [
@@ -202,7 +201,7 @@ class MattFlowTests(unittest.TestCase):
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
-# FAKE_SLEEP=id=N,... sleeps that long on them.
+# FAKE_SLEEP=id=N,... sleeps that long on them; each reports the seconds of SECONDS (its measured speed).
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
@@ -227,8 +226,22 @@ else:
     if once.exists() and once.read_text().strip() in ids:
         fail.append(once.read_text().strip())
         once.unlink()
-    Path(sys.argv[3]).write_text(json.dumps({i: {"result": "failed" if i in fail else "passed"} for i in ids}))
+    report = {i: {"result": "failed" if i in fail else "passed", "seconds": SECONDS.get(i, 0.1)} for i in ids}
+    Path(sys.argv[3]).write_text(json.dumps(report))
 """
+SECONDS = {"b1": 0.1, "t1": 0.1, "z1": 2.0, "s1": 10.0, "v1": 100.0}  # fast, fast, medium, slow, very-slow
+FAKE_ADAPTER = FAKE_ADAPTER.replace("from pathlib import Path\n", f"from pathlib import Path\nSECONDS = {SECONDS!r}\n",
+                                    1)
+
+
+def seed_runs(repo: Path, *ids: str) -> None:
+    """Earlier runs of these tests in the clone's journal: their measured speed (speeds are never tagged)."""
+    runs = repo / ".git/echo-tests/runs.jsonl"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    with runs.open("a", encoding="utf-8") as f:
+        for i in ids:
+            f.write(json.dumps({"test": f"fake:{i}", "commit": "seed", "result": "passed", "seconds": SECONDS[i],
+                                "load": None, "multiplier": 1.0}) + "\n")
 
 
 class MattFlowTestsTests(MattFlowTests):
@@ -240,7 +253,8 @@ class MattFlowTestsTests(MattFlowTests):
         adapters = self.repo / "_echo/scripts/test-adapters"
         adapters.mkdir(exist_ok=True)
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
-        (self.repo / "base.fake").write_text("b1 fast\ns1 slow\n", encoding="utf-8")
+        (self.repo / "base.fake").write_text("b1\ns1\n", encoding="utf-8")
+        seed_runs(self.repo, "b1", "s1")
         config = self.repo / "_echo/config.json"
         cfg = json.loads(config.read_text(encoding="utf-8"))
         cfg["tests"] = {"parallel": 0}  # one folder: the run log in a fixed order
@@ -258,7 +272,6 @@ class MattFlowTestsTests(MattFlowTests):
 
     test_chain_from_plan_to_main = None  # covered without the tests bundle
 
-    @tags("very-slow")
     def test_tests_run_as_tasks(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "t", "tasks": [{"key": "a", "title": "Tested", "body": "x"}]}),
@@ -284,10 +297,10 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])
         self.assertEqual(json.loads(self.run_echo("problems", "list", "--json")), [])
 
-    @tags("very-slow")
     def test_project_tests_over_the_budget_the_agent_picks(self):
         (self.tmp / "once").unlink()
-        (self.repo / "base.fake").write_text("b1 fast\nz1 medium\ns1 slow\n", encoding="utf-8")
+        (self.repo / "base.fake").write_text("b1\nz1\ns1\n", encoding="utf-8")
+        seed_runs(self.repo, "z1")
         config = self.repo / "_echo/config.json"
         cfg = json.loads(config.read_text(encoding="utf-8"))
         cfg["mattflow"].update(budget=4, budget_pick=60)
@@ -354,7 +367,6 @@ class MattFlowPlanTests(unittest.TestCase):
         r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, timeout=120)
         return r.returncode, r.stderr, json.loads(r.stdout) if r.returncode == 0 else []
 
-    @tags("slow")
     def test_plan_makes_tasks_with_the_priority(self):
         plan = {"name": "p", "priority": 2, "tasks": [{"key": "a", "title": "A", "body": "x", "priority": 5}]}
         (self.repo / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
@@ -373,7 +385,6 @@ class MattFlowPlanTests(unittest.TestCase):
                 out[c[1]] = next((int(f.split("=")[1]) for f in fields if f.startswith("priority=")), None)
         return out
 
-    @tags("medium")
     def test_plan_priority_of_a_task_falls_back_to_the_plans(self):
         got = self.priorities({"name": "p", "priority": 2, "tasks": [
             {"key": "a", "title": "A", "priority": 5}, {"key": "b", "title": "B", "after": ["a"]},
@@ -384,7 +395,6 @@ class MattFlowPlanTests(unittest.TestCase):
         self.assertEqual({got[t] for t in ("C", "Tests: C", "Human check: C")}, {None})  # its own 0 beats the plan's 2
         self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (5, 5))  # the highest of the plan and its tasks
 
-    @tags("medium")
     def test_the_chains_last_tasks_get_the_highest_priority_even_with_only_per_task_ones(self):
         got = self.priorities({"name": "p", "tasks": [
             {"key": "a", "title": "A", "priority": 5}, {"key": "b", "title": "B", "priority": 3, "after": ["a"]}]})
@@ -396,7 +406,6 @@ class MattFlowPlanTests(unittest.TestCase):
         got = self.priorities({"name": "p", "tasks": [{"key": "a", "title": "A"}]})
         self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (None, None))  # no priority anywhere: none written
 
-    @tags("medium")
     def test_plan_priority_is_checked_before_any_task_is_made(self):
         for bad in ("high", 11, True):
             code, err, calls = self.plan_calls({"name": "q", "tasks": [{"key": "a", "title": "A", "priority": bad}]})

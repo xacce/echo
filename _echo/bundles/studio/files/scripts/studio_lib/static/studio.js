@@ -1,4 +1,4 @@
-// echo studio: the runners of this machine; a project's overview, tasks and task graph. Read only, except
+// echo studio: the runners of this machine; a project's overview, tasks, task graph and tests. Read only, except
 // start / stop / forget a runner.
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
@@ -7,12 +7,12 @@ const url = new URLSearchParams(location.search);
 const S = {
   runners: [], selected: url.get("root") || localStorage.getItem("runner"), tab: url.get("tab") || "overview",
   task: Number(url.get("task")) || null, busy: false, output: "",
-  detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null,
+  detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null, tests: null,
   f: {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false},
 };
 
 const COLORS = {draft: "#a8a29e", open: "#3b82f6", work: "#f59e0b", repeat: "#a855f7", blocked: "#ef4444",
-                done: "#22c55e", dropped: "#57534e"};
+                done: "#22c55e", dropped: "#57534e", closed: "#14b8a6"};
 function color(status) {
   if (COLORS[status]) return COLORS[status];
   let h = 0;
@@ -73,7 +73,8 @@ async function loadList() {
 
 function select(root) {
   if (root === S.selected && $("head")) return;
-  Object.assign(S, {selected: root, output: "", detail: null, data: null, dataKey: "", task: null, log: null, scale: null});
+  Object.assign(S, {selected: root, output: "", detail: null, data: null, dataKey: "", task: null, log: null, scale: null,
+                    tests: null});
   S.f = {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false};
   root ? localStorage.setItem("runner", root) : localStorage.removeItem("runner");
   closeTask();
@@ -99,12 +100,18 @@ function renderShell() {
   saveUrl();
   if (!r) { $("detail").innerHTML = `<div class="empty dim">Pick a runner.</div>`; return; }
   $("detail").innerHTML = `<section class="part" id="head"></section>
-    <nav class="tabs">${["overview", "tasks", "graph"].map((t) =>
-      `<button data-tab="${t}" class="${S.tab === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</nav>
+    <nav class="tabs">${["overview", "tasks", "graph", "backlog", "tests"].map((t) =>
+      `<button data-tab="${t}" class="${S.tab === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}<span class="dim" data-count="${t}"></span></button>`).join("")}</nav>
     <div id="body"></div>`;
   for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => setTab(b.dataset.tab);
   renderHead();
   renderBody(true);
+}
+
+function renderCounts() {
+  const open = backlog().filter((t) => !GONE.includes(t.status)).length;
+  const el = document.querySelector("[data-count=backlog]");
+  if (el) el.textContent = open ? ` ${open}` : "";
 }
 
 function setTab(tab) {
@@ -112,6 +119,7 @@ function setTab(tab) {
   for (const b of document.querySelectorAll(".tabs button")) b.classList.toggle("on", b.dataset.tab === tab);
   saveUrl();
   renderBody(true);
+  if (tab === "tests") loadTests();
 }
 
 function renderHead() {
@@ -156,9 +164,13 @@ async function loadTasks() {
   if (S.task) renderTask();
 }
 
+const everyTask = () => (S.data && Array.isArray(S.data.tasks) ? S.data.tasks : []);
+const GONE = ["closed", "done", "dropped"];  // a backlog item in one of these no longer lies there
+const isBacklog = (t) => t.backlog === true;
+const allTasks = () => everyTask().filter((t) => !isBacklog(t));  // the backlog has its own tab
+const backlog = () => everyTask().filter(isBacklog).sort((a, b) => b.id - a.id);
+const byId = () => new Map(everyTask().map((t) => [t.id, t]));
 const suspendedRoots = () => [...new Set(allTasks().flatMap((t) => t.suspended || []))].sort((a, b) => a - b);
-const allTasks = () => (S.data && Array.isArray(S.data.tasks) ? S.data.tasks : []);
-const byId = () => new Map(allTasks().map((t) => [t.id, t]));
 function statusOrder() {
   const st = S.data && S.data.statuses && Array.isArray(S.data.statuses.statuses) ? S.data.statuses.statuses : [];
   const seen = new Set(st);
@@ -184,7 +196,10 @@ function problems() {
 function renderBody(full) {
   const body = $("body");
   if (!body) return;
+  renderCounts();
   if (S.tab === "overview") return renderOverview(body);
+  if (S.tab === "backlog") return renderBacklog(body);
+  if (S.tab === "tests") return renderTests(body);
   if (full || !$("filters")) {
     body.innerHTML = `${errors()}<div class="filters" id="filters"></div><div id="view"></div>`;
     renderFilters();
@@ -217,6 +232,27 @@ function renderOverview(body) {
   for (const el of body.querySelectorAll("[data-status]")) el.onclick = () => {
     S.f.statuses = new Set([el.dataset.status]); setTab("tasks");
   };
+}
+
+// --- backlog: items nobody has sorted out yet, newest first; closed ones below, with the chain they went into ---
+
+function renderBacklog(body) {
+  const items = backlog(), open = items.filter((t) => !GONE.includes(t.status)), gone = items.filter((t) => !open.includes(t));
+  const all = byId();
+  const row = (t) => {
+    const text = (t.sections.find((x) => x.name === "description") || {}).text || "";
+    const by = (t.fields || {}).closed_by;
+    return `<tr class="t" data-task="${t.id}"><td>${t.id}</td>
+      <td>${esc(t.title)}${text ? `<div class="dim" style="font-size:12px;white-space:pre-wrap">${esc(text.length > 300 ? text.slice(0, 300) + "…" : text)}</div>` : ""}</td>
+      <td class="dim" style="white-space:nowrap">${by ? `<a class="links" data-task="${esc(by)}">chain #${esc(by)}</a>${(all.get(by) || {}).status === "dropped" ? " (dropped)" : ""}` : t.status === "dropped" ? "dropped" : esc(ago(t.created))}</td></tr>`;
+  };
+  const table = (list) => `<table class="tasks"><tr><th>#</th><th>Item</th><th>${list === open ? "Added" : "Closed"}</th></tr>${list.map(row).join("")}</table>`;
+  body.innerHTML = `${errors()}
+    <section class="part"><h3>Backlog (${open.length})</h3>${open.length ? table(open)
+      : `<span class="dim">${S.data ? "The backlog is empty." : "Loading…"}</span>`}
+      <div class="dim mono" style="margin-top:8px">python _echo/echo.py run tasks backlog "title" [--body TEXT]</div></section>
+    ${gone.length ? `<section class="part"><h3>Closed (${gone.length})</h3>${table(gone)}</section>` : ""}`;
+  for (const el of body.querySelectorAll("[data-task]")) el.onclick = (e) => { e.stopPropagation(); openTask(Number(el.dataset.task)); };
 }
 
 // --- filters ---
@@ -466,6 +502,35 @@ function renderTask() {
   d.scrollTop = top;
 }
 
+// --- tests: each with its measured speed and the median of the runs it comes from ---
+
+async function loadTests() {
+  if (!S.selected || S.tab !== "tests" || document.hidden && S.tests) return;
+  const root = S.selected;
+  let d;
+  try { d = await q("/api/tests"); } catch { return; }
+  if (root !== S.selected) return;
+  S.tests = d;
+  if (S.tab === "tests") renderBody(false);
+}
+
+function renderTests(body) {
+  const d = S.tests;
+  if (!d) { body.innerHTML = `<div class="empty dim">Loading…</div>`; loadTests(); return; }
+  if (d.missing) { body.innerHTML = `<div class="empty dim">No tests bundle in this project.</div>`; return; }
+  if (d.tests && d.tests.error) { body.innerHTML = `<section class="part err">${esc(d.tests.error)}</section>`; return; }
+  const list = Array.isArray(d.tests) ? d.tests : [], counts = {};
+  for (const t of list) counts[t.speed || "new"] = (counts[t.speed || "new"] || 0) + 1;
+  body.innerHTML = `<div class="count dim">${list.length} tests · ${["fast", "medium", "slow", "very-slow", "new"]
+      .filter((s) => counts[s]).map((s) => `${s} ${counts[s]}`).join(" · ")}
+    · speed: the median of the last load-adjusted times</div>
+    <table class="tasks"><tr><th>Test</th><th>Speed</th><th>Median</th><th>Of runs</th><th>State</th><th>Tags</th></tr>
+    ${list.map((t) => `<tr><td class="mono">${esc(t.id)}${t.problems.length ? `<div class="dim" style="color:#ef4444">${esc(t.problems.join("; "))}</div>` : ""}</td>
+      <td>${esc(t.speed || "new")}</td><td class="dim">${t.median === null ? "" : `${t.median.toFixed(2)}s`}</td>
+      <td class="dim">${t.measured} of ${t.runs}</td><td class="dim">${esc(t.state)}</td>
+      <td>${t.tags.map((x) => `<span class="tag">${esc(x)}</span>`).join("")}</td></tr>`).join("")}</table>`;
+}
+
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.task) closeTask(); });
 
 loadList().then(() => {
@@ -477,3 +542,4 @@ loadList().then(() => {
 setInterval(loadList, 3000);
 setInterval(loadDetail, 5000);
 setInterval(loadTasks, 8000);
+setInterval(loadTests, 30000);

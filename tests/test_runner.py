@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -9,7 +10,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git, tags
+from tests.helpers import git
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -81,14 +82,22 @@ if step == "finish":
 
 
 class RunnerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):  # the install is the same for every test: made once, copied into each test's folder
+        cls.template = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls.template.cleanup)
+        repo = Path(cls.template.name).resolve() / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        install(SOURCE, repo, ["runner"])
+        cls.installed = repo
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
         self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q", "-b", "main")
-        install(SOURCE, self.repo, ["runner"])
+        shutil.copytree(self.installed, self.repo)
         self.agent = self.tmp / "agent.py"
         self.agent.write_text(FAKE_AGENT, encoding="utf-8")
         (self.tmp / "fail.py").write_text(FAKE_AGENT, encoding="utf-8")
@@ -146,7 +155,6 @@ class RunnerTests(unittest.TestCase):
     def events(self, tid) -> list[str]:
         return [e["event"] for e in json.loads(self.echo("runner", "log", "--task", str(tid), "--json").stdout)]
 
-    @tags("slow")
     def test_runs_the_graph_in_order(self):
         self.add("A")
         self.add("B", "--dep", "1")
@@ -165,7 +173,18 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.events(1), ["took", "started", "ended"])
         self.assertFalse(json.loads(self.echo("runner", "status", "--json").stdout)["alive"])
 
-    @tags("slow")
+    def test_the_runner_leaves_a_backlog_item_alone(self):
+        self.add("Old backlog item", "--label", "backlog")
+        self.add("Real")
+        c = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")  # made open before the backlog existed
+        c.execute("UPDATE tasks SET status='open' WHERE id=1")
+        c.commit()
+        c.close()
+        self.tasks("release", "2")
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [2])
+        self.assertEqual(self.task(1)["status"], "open")
+
     def test_fallback_agent(self):
         self.add("A", "--field", f"model={self.tmp / 'fail.py'}", "--field", f'fallback=["script:{self.agent.as_posix()}"]')
         self.tasks("release", "1")
@@ -174,14 +193,12 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.task(1)["status"], "done")
         self.assertIn("fallback", self.events(1))
 
-    @tags("slow")
     def test_no_agent_left_blocks(self):
         self.add("A", "--field", f"model={self.tmp / 'fail.py'}")
         self.tasks("release", "1")
         self.run_once()
         self.assertEqual(self.task(1)["status"], "blocked")
 
-    @tags("very-slow")
     def test_usage_limit_waits_for_the_reset(self):
         self.add("A", "--field", "mode=limit")
         self.tasks("release", "1")
@@ -198,7 +215,6 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual([r[0] for r in sqlite3.connect(self.repo / "_echo/tasks/tasks.db").execute(
             "SELECT state FROM runs ORDER BY id")], ["limited", "ended"])
 
-    @tags("slow")
     def test_network_error_retries_the_same_agent(self):
         self.add("A", "--field", "mode=net", "--field", f'fallback=["script:{(self.tmp / 'fail.py').as_posix()}"]')
         self.tasks("release", "1")
@@ -208,7 +224,6 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("retry", self.events(1))
         self.assertNotIn("fallback", self.events(1))
 
-    @tags("slow")
     def test_network_error_retries_then_falls_back(self):
         self.add("A", "--field", "mode=net-always", "--field", f"fallback=[\"script:{self.agent.as_posix()}\"]")
         self.tasks("release", "1")
@@ -217,7 +232,6 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.task(1)["status"], "blocked")
         self.assertIn("fallback", self.events(1))
 
-    @tags("medium")
     def test_usage_limit_shows_in_status(self):
         self.configure(limit_minutes=1)
         self.add("A", "--field", f"model={self.tmp / 'limit.py'}")
@@ -232,7 +246,6 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.task(1)["status"], "work")
         self.echo("runner", "stop")
 
-    @tags("medium")
     def test_unfinished_three_times_blocks(self):
         self.add("A", "--field", "mode=lazy")
         self.tasks("release", "1")
@@ -243,7 +256,6 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("still in work", calls[1]["prompt"])
         self.assertEqual(self.task(1)["status"], "blocked")
 
-    @tags("slow")
     def test_stuck_continues_then_blocks(self):
         self.configure(stuck_minutes=0.03)
         self.add("A", "--field", "mode=silent")
@@ -256,7 +268,6 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.task(1)["status"], "blocked")
         self.assertEqual(self.events(1).count("stuck"), 2)
 
-    @tags("medium")
     def test_cancel_stops_the_agent(self):
         self.add("A", "--field", "mode=silent")
         self.tasks("release", "1")
@@ -272,7 +283,6 @@ class RunnerTests(unittest.TestCase):
         p.wait(timeout=60)
         self.assertEqual(self.task(1)["status"], "dropped")
 
-    @tags("medium")
     def test_restart_continues_the_session(self):
         self.add("A", "--field", "mode=silent")
         self.tasks("release", "1")
@@ -287,7 +297,6 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("previous run stopped unfinished", calls[1]["prompt"])
         self.assertEqual(self.task(1)["status"], "done")
 
-    @tags("slow")
     def test_type_script_repeats_the_task_it_checks(self):
         (self.repo / "_echo/scripts/check_type.py").write_text(CHECK_TYPE, encoding="utf-8")
         (self.repo / "_echo/scripts/tasks.d/check.json").write_text(
@@ -330,7 +339,6 @@ class RunnerTests(unittest.TestCase):
         self.wait(lambda: self.status()["heartbeat"] != first, "a fresh heartbeat")
         self.assertTrue(self.status()["alive"])
 
-    @tags("slow")
     def test_finish_runs_in_the_background(self):
         self.slow_type()
         self.add("A", "--type", "slow")
@@ -357,7 +365,6 @@ class RunnerTests(unittest.TestCase):
         calls = [c["task"] for c in self.calls()]
         self.assertGreater(calls.index(3), calls.index(4))
 
-    @tags("medium")
     def test_the_runner_asks_for_a_tasks_bundle_that_knows_suspended_chains(self):
         store = self.repo / "_echo/scripts/tasks_lib/store.py"
         store.write_text(store.read_text(encoding="utf-8").replace("def suspended_tasks", "def old_suspended_tasks"),
@@ -383,7 +390,6 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return {int(k): v for k, v in json.loads(r.stdout).items()}
 
-    @tags("medium")
     def test_a_higher_priority_is_picked_more_often_and_none_is_left_out(self):
         count = self.pick_counts("ready = [{'id': i, 'fields': {'priority': p}} for i, p in enumerate((0, 4, -4, 10))]",
                                  20000)
@@ -393,7 +399,6 @@ class RunnerTests(unittest.TestCase):
         self.assertAlmostEqual(count[3] / count[1], 1.5 ** 6, delta=1.5 ** 6 / 4)
         self.assertGreater(count[3], count[0] + count[1] + count[2])  # the highest is taken first in most picks
 
-    @tags("medium")
     def test_a_priority_does_not_fade_in_a_long_queue(self):
         # one p3 task among 30 p0 tasks: the level weighs 1.5 ** 3 against 1, whatever the number of tasks in it
         count = self.pick_counts("ready = [{'id': i, 'fields': {'priority': 3 if i == 0 else 0}} for i in range(31)]",
@@ -401,13 +406,11 @@ class RunnerTests(unittest.TestCase):
         self.assertAlmostEqual(count[0] / 4000, 3.375 / 4.375, delta=0.04)  # 77%, not 3.375 / 33.375 = 10%
         self.assertEqual(max(i for i in count), 1)  # of the p0 level the lowest id goes: 1; no other
 
-    @tags("medium")
     def test_equal_priorities_go_lowest_id_first(self):
         for fields in ("{}", "{'priority': 3}", "{'priority': 'high'}", "{'priority': 11}"):  # all equal to each other
             count = self.pick_counts(f"ready = [{{'id': i, 'fields': {fields}}} for i in (4, 7, 9)]", 200)
             self.assertEqual(count, {4: 200}, fields)
 
-    @tags("slow")
     def test_the_runner_takes_its_places_by_the_pick(self):
         # one place, two ready tasks (p0, p5), a held p10 task and a p10 task whose dependency is not done
         self.add("Plain")
@@ -446,7 +449,6 @@ class RunnerTests(unittest.TestCase):
         self.assertGreater(taken.count(2), 3 * taken.count(1))  # 1.5 ** 5 = 7.6 times the weight; and 1 is still taken
         self.assertGreater(taken.count(1), 0)
 
-    @tags("slow")
     def test_suspended_chain_starts_nothing(self):
         self.add("A")
         self.add("B", "--dep", "1")
@@ -465,7 +467,6 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual([c["task"] for c in self.calls()], [3, 1, 2])
         self.assertEqual([self.task(t)["status"] for t in (1, 2, 3)], ["done"] * 3)
 
-    @tags("slow")
     def test_running_task_finishes_its_step_then_the_chain_waits(self):
         self.slow_type()
         self.add("A", "--type", "slow")
@@ -485,7 +486,6 @@ class RunnerTests(unittest.TestCase):
         self.echo("runner", "stop")
         p.wait(timeout=60)
 
-    @tags("slow")
     def test_reminder_of_a_suspended_chain_waits_for_the_resume_even_after_a_restart(self):
         self.slow_type()
         self.add("A", "--type", "slow", "--field", "mode=lazy")  # its agent ends without moving the task
@@ -504,7 +504,6 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(self.calls()), 3)  # reminded twice more, then three in a row
         self.assertEqual(self.task(1)["status"], "blocked")
 
-    @tags("slow")
     def test_restart_reminds_a_task_whose_session_ended_unfinished(self):
         self.slow_type()
         self.add("A", "--type", "slow", "--field", "mode=lazy")  # its agent ends without moving the task
@@ -520,7 +519,6 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(self.calls()), 3)  # the three unfinished sessions in a row are counted across it
         self.assertEqual(self.task(1)["status"], "blocked")
 
-    @tags("slow")
     def test_long_prepare_keeps_the_heartbeat(self):
         self.slow_type()
         self.add("A", "--type", "slow", "--field", "hold=prepare")
@@ -533,7 +531,6 @@ class RunnerTests(unittest.TestCase):
         p.wait(timeout=60)
         self.assertEqual(self.task(1)["status"], "done")
 
-    @tags("medium")
     def test_stop_waits_for_the_finish(self):
         self.slow_type()
         self.add("A", "--type", "slow")
@@ -547,7 +544,6 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.status()["finishing"], [])
         self.assertIn("ended", self.events(1))
 
-    @tags("medium")
     def test_finish_cut_by_a_dead_runner_runs_again(self):
         self.slow_type()
         self.add("A", "--type", "slow")
@@ -573,7 +569,6 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)  # the session is not run again
         self.assertEqual(self.status()["finishing"], [])
 
-    @tags("medium")
     def test_prepare_failure_blocks(self):
         (self.repo / "_echo/scripts/bad_type.py").write_text("import sys\nprint('no input')\nsys.exit(1)\n",
                                                              encoding="utf-8")
@@ -586,7 +581,6 @@ class RunnerTests(unittest.TestCase):
         t = self.task(1)
         self.assertEqual(t["status"], "blocked")
 
-    @tags("medium")
     def test_resume_past_the_cache_ttl_is_a_problem(self):
         self.add("A", "--field", "ttl=1m")
         chat = self.tmp / "chat.jsonl"
@@ -614,7 +608,6 @@ r.check_ttl(t, {{}}, {{**last, "backend": "script"}})  # no cache: no problem
         self.assertIn("past its cache TTL 1m", got[0]["text"])
         self.assertIn("ttl-missed", self.events(1))
 
-    @tags("medium")
     def test_problems_add_list_close(self):
         self.echo("problems", "add", "first", "--source", "me")
         self.echo("problems", "add", "second", "--task", "3")

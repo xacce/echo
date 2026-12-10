@@ -4,7 +4,7 @@ bump: minor
 
 Also, a runner fix that applies to every project: a `work` task whose session ended unfinished got its reminder only in memory, so a runner restart lost it and the task sat in `work` for good; after the restart it is reminded again (the three-in-a-row limit still counts the earlier sessions).
 
-The runner needs tasks 8 or newer (it says so and stops otherwise); both upgrade together.
+The runner needs tasks 10 or newer (it says so and stops otherwise); both upgrade together.
 
     python _echo/echo.py bundle upgrade
 

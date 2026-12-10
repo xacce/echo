@@ -6,7 +6,7 @@ from echo_lib import changes as dictionary, local
 from echo_lib.errors import EchoError
 from echo_lib.project import Project
 from catalog_lib.stats import stats
-from tests.helpers import install_catalog, make_repo, tags, write_md
+from tests.helpers import install_catalog, make_repo, write_md
 
 
 class DescriptionTests(unittest.TestCase):
@@ -14,7 +14,6 @@ class DescriptionTests(unittest.TestCase):
         self.root = make_repo(self)
         self.proj = Project(self.root)
 
-    @tags("fast")
     def test_description_roundtrip_and_describe(self):
         tag_add(self.proj, "code", "Task writes   or changes code.")
         self.assertEqual(self.proj.tags().description("code"), "Task writes or changes code.")
@@ -24,7 +23,6 @@ class DescriptionTests(unittest.TestCase):
         tag_remove(self.proj, "code")
         self.assertEqual((self.root / "_echo/tags/code.json").read_text(encoding="utf-8"), '{"removed": true}\n')
 
-    @tags("fast")
     def test_description_rules(self):
         for bad in ("", "   ", "x" * 51, "описание"):
             with self.assertRaises(EchoError, msg=bad):
@@ -33,7 +31,6 @@ class DescriptionTests(unittest.TestCase):
         with self.assertRaises(EchoError):
             describe(self.proj, "area", "nope", "Something.")
 
-    @tags("fast")
     def test_old_dictionary_without_descriptions_still_loads(self):
         (self.root / "_echo/tags.txt").write_text("code\n!old\n", encoding="utf-8")
         tags = self.proj.tags()
@@ -45,7 +42,6 @@ class IndexTests(unittest.TestCase):
         self.root = make_repo(self)
         self.proj = Project(self.root)
 
-    @tags("medium")
     def test_index_is_printed_and_linked(self):
         install_catalog(self.root)
         tag_add(self.proj, "code", "Task writes code.")
@@ -58,14 +54,12 @@ class IndexTests(unittest.TestCase):
             self.assertEqual((self.root / name).read_text(encoding="utf-8"), index.LINK + "\n")
         self.assertEqual(index.problems(self.proj), [])
 
-    @tags("fast")
     def test_links_appended_once_keeping_content(self):
         (self.root / "CLAUDE.md").write_bytes(b"# Rules\r\nBe nice.")
         local.ensure_links(self.proj, [index.LINK])
         local.ensure_links(self.proj, [index.LINK])
         self.assertEqual((self.root / "CLAUDE.md").read_bytes(), b"# Rules\r\nBe nice.\n\n" + index.LINK.encode() + b"\n")
 
-    @tags("fast")
     def test_problems(self):
         tag_add(self.proj, "code", "Task writes code.")
         (self.root / "AGENTS.md").write_text("no link\n", encoding="utf-8")
@@ -85,7 +79,6 @@ class AnyAreaTests(unittest.TestCase):
         self.root = make_repo(self, areas=["server"], tags=["code", "tests"])
         self.proj = Project(self.root)
 
-    @tags("fast")
     def test_tag_text_without_area(self):
         set_text(self.proj, "*", "code", "Work in a slot.")
         self.assertEqual((self.root / "_echo/knowledge/_all/code.md").read_text(encoding="utf-8"),
@@ -98,7 +91,6 @@ class AnyAreaTests(unittest.TestCase):
         self.assertEqual([(x["area"], x["tag"], x["hits"]) for x in s["sections"]], [("server", "tests", 1), ("*", "code", 2)])
         self.assertEqual(s["missing"], [])
 
-    @tags("fast")
     def test_any_area_rules(self):
         with self.assertRaises(EchoError):
             set_text(self.proj, "*", None, "common text")

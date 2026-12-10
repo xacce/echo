@@ -24,9 +24,10 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   uncommitted changes go back to it.
 - tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the tests of the
   work's files (`run tests run --task`, every speed), within the budget (5 min); then the project's tests but slow
-  and very-slow, within the budget too. Every test also has the time limit of its speed tag (bundle tests). Red: the
-  failures go into the work task (`tests` / `other tests`), the work repeats in its session, this task reopens and
-  runs again when the work is done; 99 rounds: blocked. The work's own tests over the budget: red (make them
+  and very-slow (measured; an unmeasured test counts as very-slow outside its task), within the budget too. Every
+  test also has the time limit of its measured speed (bundle tests). Red: the failures go into the work task
+  (`tests` / `other tests`), the work repeats in its session, this task reopens and runs again when the work is
+  done; 99 rounds: blocked. The work's own tests over the budget: red (make them
   faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
   (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
   back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR.
@@ -124,7 +125,7 @@ def plan_priority(item: dict, what: str, default: int = 0) -> int:
     if "priority" not in item:
         return default
     try:
-        from tasks_lib.store import priority_problem  # bundle tasks 9 and later: the rule lives there, once
+        from tasks_lib.store import priority_problem  # bundle tasks 10 and later: the rule lives there, once
     except ImportError:
         raise FlowError("a plan with a priority needs a newer tasks bundle: `python _echo/echo.py bundle upgrade`")
     problem = priority_problem(item["priority"])
@@ -303,13 +304,14 @@ def work_input(task: dict, cwd: Path, branch: str, base: str, notes: str) -> str
             "Do not open the PR or give the folder back yourself: both are done for you after you hand in.\n"
             "Do not run the tests: they run for you after you hand in (slow suites take long and stall your "
             "session); what fails comes back to you here. Write and change tests as the task needs; before you hand "
-            "in, build the project" + (" and run `python _echo/echo.py run tests lint` (every test needs its speed "
-                                       "tag: fast, medium, slow or very-slow, a time limit of 1.5s, 5s, 15s, 150s; "
-                                       "your task's tests together get 5 minutes)" if has_tests() else "") + ".\n"
+            "in, build the project" + (" and run `python _echo/echo.py run tests lint` (never give a test a speed "
+                                       "tag: its speed is measured from its runs, a time limit of 1.5s, 5s, 15s or "
+                                       "150s; a too-slow test is made faster, never moved; your task's tests "
+                                       "together get 5 minutes)" if has_tests() else "") + ".\n"
             f"When the work is done and committed: write what was done into the task, "
             f"`{run} section {tid} result \"...\"`, then `{run} move {tid} done`. When you cannot go on: "
             f"`{run} move {tid} blocked --reason \"...\"`. Found something outside the task: "
-            f"`{run} finding {tid} \"...\"`.\n")
+            "where it goes is in the tasks knowledge, `python _echo/echo.py prompt --area tasks`.\n")
     if notes:
         text += f"\nNotes from the others working on this feature:\n{notes}\n"
     for s in task["sections"]:
@@ -459,8 +461,9 @@ def red(task: dict, work: dict, name: str, text: str) -> None:
 
 
 FIX = ("For each failure find out whether the code or the test is wrong and fix that cause (never loosen or skip a "
-       "test); too-slow: the test is over the time limit of its speed tag, make it faster. Commit, then move the "
-       "task to done again; the tests run again then:\n")
+       "test); too-slow: the test is over the time limit of the speed after its measured one; one such run can be "
+       "noise (moving the task to done runs it again), a test that stays over is made (or the code it runs) faster; "
+       "never tag a speed. Commit, then move the task to done again; the tests run again then:\n")
 
 
 def run_tests(tid: int) -> None:
@@ -473,8 +476,8 @@ def run_tests(tid: int) -> None:
         rc, out = suite(cwd, "--task", base=chain_base(cwd, work["fields"]["chain"]), budget=budget, never=False)
         if rc == OVER:
             red(task, work, "tests", f"The tests of your task took over {budget:g}s together and were killed. Make "
-                "them faster (each test also stays within the limit of its speed tag), commit, then move the task "
-                "to done again:\n" + out)
+                "them faster (each test also stays within the limit of its measured speed), commit, then move the "
+                "task to done again:\n" + out)
             return
         if rc:
             red(task, work, "tests", "The tests of your task fail (they ran after you handed in). " + FIX + out)

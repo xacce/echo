@@ -6,6 +6,6 @@ Set it with `run tasks field ID priority N`, `add --field priority=N`, `release 
 
 `priority` is now a reserved field: anything but an integer from -10 to 10 is refused. A project using `priority=high` or the like gets the error on its next write: rename it (`field ID NAME VALUE`, then `field ID priority --remove`). Old or imported values stay, count as 0, and `list` and `show` flag them as ignored.
 
-The runner (and a `mattflow plan` with a priority) needs tasks 9 or newer and says so otherwise; upgrade together.
+The runner (and a `mattflow plan` with a priority) needs tasks 10 or newer and says so otherwise; upgrade together.
 
     python _echo/echo.py bundle upgrade

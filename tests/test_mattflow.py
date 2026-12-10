@@ -2790,5 +2790,49 @@ class MattFlowPlanTests(unittest.TestCase):
             self.assertEqual(calls, [])  # refused before any task is made
 
 
+class MattFlowHelpTests(unittest.TestCase):
+    """`mattflow.main` for help and for a missing plan file: no task is made, no runner needed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.flow = load_flow()
+
+    def capture(self, *argv) -> tuple[int, str, str]:
+        """(exit code, stdout, stderr) of `main(argv)`; main reconfigures the streams, so they are wrappers."""
+        streams = [io.BytesIO(), io.BytesIO()]
+        wrappers = [io.TextIOWrapper(b, encoding="utf-8") for b in streams]
+        with mock.patch.object(sys, "stdout", wrappers[0]), mock.patch.object(sys, "stderr", wrappers[1]):
+            code = self.flow.main(list(argv))
+        for w in wrappers:
+            w.flush()
+        return code, streams[0].getvalue().decode("utf-8"), streams[1].getvalue().decode("utf-8")
+
+    def test_help_flags_print_the_usage_and_exit_0(self):
+        for flag in ("--help", "-h"):
+            code, out, err = self.capture(flag)
+            self.assertEqual((code, err), (0, ""), flag)
+            self.assertIn("plan FILE.json", out)
+            self.assertIn("finish-release TASK", out)
+
+    def test_each_command_help_prints_its_own_usage(self):
+        for name, (usage, what) in self.flow.COMMANDS.items():
+            for flag in ("--help", "-h"):
+                code, out, err = self.capture(name, flag)
+                self.assertEqual((code, err), (0, ""), f"{name} {flag}")
+                self.assertEqual(out, f"usage: mattflow.py {usage}\n\n{what}\n", f"{name} {flag}")
+
+    def test_command_help_works_with_arguments_before_the_flag(self):
+        code, out, err = self.capture("pick", "5", "1", "--help")  # would be a pick of tasks 5 and 1 without the flag
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(out.startswith("usage: mattflow.py pick TASK ID ..."), out)
+
+    def test_missing_plan_file_is_a_one_line_error(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            missing = Path(tmp) / "missing.json"
+            code, out, err = self.capture("plan", str(missing))
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err, f"mattflow: plan file not found: {missing}\n")
+
+
 if __name__ == "__main__":
     unittest.main()

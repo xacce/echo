@@ -38,7 +38,7 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   beside the hand-in; still too-slow alone, or no time left for that, goes back 3 times, then blocked: it may be
   load); over the budget goes back 3 times, then the task is blocked for a person; the 10 minutes bound
   the chain's tests, the filler's at least 3 tests may run past them; a filler that did not run is written into the
-  task. Until the release task is built, slow tests run nowhere between a chain and dev (a known gap).
+  task. Slow tests run at release (built, #66).
 
 ### Filler
 
@@ -98,6 +98,27 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   budget 30 minutes. very-slow: not here.
 - Over 30 minutes: its job is to make the tests faster in its slot, commit, run again; 3 rounds, then blocked.
 - Green: dev is merged into staging; core makes the version and fires `echo:new-version`.
+- As built (#66): type `release` in matt-flow, tier senior by default (a type's `default_tier` in tasks.d: `run
+  tasks add "Release" --type release` needs no tier). One at a time (a blocked one holds too). The slot holds the
+  release's own branch release/<id> made from dev (dev may be checked out anywhere: the default dev == main); its
+  runs count for dev through `tests merged` once it is pushed as dev. A merge-dev waits from a release's prepare to
+  that push. The agent's first round: what came in, build, lint, the bump (field `bump`) when semver has no bump
+  script; finish checks `version next` before the tests. Three runs share the budget (`--unmeasured`, `--not
+  very-slow`, `--tag staging`: tests.py has no union; an unmeasured test would count as very-slow), so a very-slow
+  test tagged `staging` runs too. No tests bundle, no test run or a test left unmeasured blocks: the gate never
+  passes empty. Red goes back to the agent (5 rounds) and too-slow only runs again alone, as at the hand-in; the
+  budget running out there counts as over it. Staging not in dev is merged in first. Tests dev added or removed
+  while the release ran move the count it compares with. The agent's commits go unreviewed, so `git log --stat` of
+  them is written into the task, and fewer tests than at the start blocks. Origin's dev is merged into the slot
+  before the tests (conflicts: back to the agent); the agent's commits are pushed to dev after green (refused: dev
+  is merged in and tested again, 3 rounds, then blocked). The staging merge happens where git allows it: the folder
+  holding the staging branch (it must be clean; for echo the main checkout, as release.py did), else the slot; a
+  conflict aborts it and blocks. `version make` exit 3 (nothing to release): the merge is pushed, no version. Then
+  staging is merged back into dev (the version's commit and tag reach dev, so the next `version next` on dev and the
+  next merge agree); dev moving meanwhile is merged and pushed again (3 rounds); a failure there is written down,
+  never undoes the release. A block in the staging step leaves the slot on its branch; `mattflow finish-release
+  TASK` reruns the finish and, with the tested commit kept, goes straight to that step. `run release` stays a manual
+  bypass of the gate.
 - Versioning schemes are core's, chosen in `_echo/config.json`: `semver` (major/minor/patch: the release agent
   picks the bump from what came into dev, unless a project script gives it), `calver` (date, plus a counter
   within a day), `counter` (1, 2, 3...). The version is the tag `v<version>` on staging. echo: `semver`, the

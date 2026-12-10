@@ -32,7 +32,7 @@ import mattflow as flow  # noqa: E402
 REFRESH = "tests-refresh"  # the task type
 REFRESH_AT = 0.5  # a test at or below this actuality on dev is stale
 REFRESH_BUDGET = 600  # seconds (`budget_refresh`): the refresh's run
-RELEASE_BUDGET = 1800  # seconds (`budget_release`): the release's tests; the release task is not built yet
+RELEASE_BUDGET = 1800  # seconds (`budget_release`): the release's tests (the release task's own default)
 FASTER_SHARE = 0.7  # fast and medium tests over this share of the release budget: a draft to make them faster
 FASTER_TITLE = "make the tests faster"
 PAUSE_HOURS = 24  # a dropped draft: not made again for this long (`draft_pause_hours`)

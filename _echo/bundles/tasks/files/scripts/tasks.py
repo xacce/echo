@@ -3,7 +3,8 @@
   add TITLE [--tier TIER] [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]
                                     make a draft, print its id; the model is a tier (junior|middle|senior, defined by
                                     "tiers" in _echo/config.json) or a direct --field agent=A --field model=M, not a
-                                    mix of the two; a type that brings its own model (`own_model` in tasks.d) needs none
+                                    mix of the two; a type that brings its own model (`own_model` in tasks.d) needs none;
+                                    a type with a `default_tier` in tasks.d gets it when no model is named
   backlog [add] TITLE [--body TEXT] write into the backlog: `add --backlog`, no chain, no dependencies, no model
   backlog close ID --by CHAIN       the item went into chain CHAIN (a task, not dropped): status closed, `closed_by`
                                     = CHAIN (not planned after all: `move ID dropped --reason "..."`)
@@ -253,6 +254,8 @@ def run(args, root: Path, store: Store) -> int:
             fields[k] = parse_value(v)
         if args.tier:
             fields["tier"] = args.tier
+        elif args.type in store.workflow.default_tier and not (fields.get("agent") or fields.get("model")):
+            fields["tier"] = store.workflow.default_tier[args.type]
         if not (args.backlog or BACKLOG in args.label):  # an item is never run: it has no model
             check_given(root, fields, args.type in store.workflow.own_model)
         tid = make(store, root, args.title, type_=args.type, labels=args.label, areas=args.area, deps=args.dep,

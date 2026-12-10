@@ -48,8 +48,9 @@ a run keeping every core busy gets the cap. The output names a test that passed 
 whose limits were not scaled (psutil missing, or an adapter that reports no load, e.g. dotnet). On a quiet machine
 the multiplier is 1, so a test really over its limit fails there; a test that is too slow but always runs under load
 is not caught (runs.jsonl keeps the data). Load tags, at most one level per resource: cpu-, gpu-, disk-
-low|mid|high; none means low. perf: the test proves performance. exclusive: the test runs alone. Other categories
-are allowed and ignored.
+low|mid|high; none means low. perf: the test proves performance. exclusive: the test runs alone. staging: the test
+must pass before the dev branch goes into the staging branch (matt-flow's release task runs it whatever its speed,
+very-slow too). Other categories are allowed and ignored.
 
 A test passed on HEAD when its latest run on a commit that differs from HEAD only in ignored files passed (or was
 skipped by the framework). Ignored files: `_echo/tests-ignore.txt`, one glob per line (`*` also matches `/`);

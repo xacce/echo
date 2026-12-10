@@ -58,11 +58,11 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "f2f81d2cac1c8643",
-   "file:scripts/mattflow.py": "c30a40c6697fee0a",
+   "file:knowledge/matt-flow.md": "521a1177fc67d12b",
+   "file:scripts/mattflow.py": "eb1e4416e4075991",
    "file:scripts/mattflow_tests.py": "a5a8a882c268690a",
-   "file:scripts/mattrefresh.py": "0efa49c837cac59e",
-   "file:scripts/tasks.d/matt-flow.json": "a9a5254b48cf4b48",
+   "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
+   "file:scripts/tasks.d/matt-flow.json": "c0ddb5203d9cdc24",
    "file:skills/plan-tasks/SKILL.md": "17e6ce83d662e991",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
@@ -70,7 +70,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "18"
+  "version": "19"
  },
  "mattpocock-skills": {
   "includes": [
@@ -241,32 +241,32 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "6a6db255f1bbb170",
+   "file:knowledge/tasks.md": "df7ccdea5beef318",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "083b5f67741606a1",
+   "file:scripts/tasks.py": "2cc09c1386a8081f",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "279e6f06eea91888",
+   "file:scripts/tasks_lib/store.py": "8b4c612b5eecbd05",
    "file:scripts/tasks_lib/tiers.py": "565740628beb7aef",
    "file:skills/tasks/SKILL.md": "57e16b5a878d23b1",
    "skill:tasks tasks *": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "tests": {
   "includes": [
    "pr"
   ],
   "items": {
-   "file:knowledge/tests.md": "ddc7e483470f7812",
+   "file:knowledge/tests.md": "72f3bc917398b6ef",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "33b5c374cf515b8e",
+   "file:scripts/tests.py": "e1b135f3bf1681b0",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "12"
+  "version": "13"
  },
  "tests-python": {
   "includes": [

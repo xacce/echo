@@ -1,5 +1,6 @@
 {
  "own_model": ["tests", "tests-slow", "tests-refresh"],
+ "default_tier": {"release": "senior"},
  "types": {
   "work": "scripts/mattflow.py",
   "tests": "scripts/mattflow.py",
@@ -7,6 +8,7 @@
   "tests-slow": "scripts/mattflow.py",
   "chain-end": "scripts/mattflow.py",
   "merge-dev": "scripts/mattflow.py",
+  "release": "scripts/mattflow.py",
   "tests-refresh": "scripts/mattrefresh.py"
  }
 }

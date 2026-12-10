@@ -218,7 +218,9 @@ Nothing to release (the bump script printed nothing): exit code 3, apart from a 
 script path relative to `_echo/`. Triggers are git hooks (`git:pre-commit`, `git:commit-msg`, ...) and echo
 events run by echo scripts: `echo:pre-pr` (before `pr open` pushes; a failure stops it), `echo:post-pr`
 (after the PR is opened), `echo:dictionary-changed` (an area or tag was added, described or removed; args
-`KIND ACTION NAME [--ref=ID]`), `echo:bundles-changed` (after a bundle install, upgrade or remove) and
+`KIND ACTION NAME [--ref=ID]`), `echo:bundles-changed` (after a bundle install, upgrade or remove, and after a
+pull, merge or branch checkout that changed `_echo/bundles.json` or `_echo/bundles/`: echo's own `post-merge` and
+`post-checkout` stubs, written whether bound or not) and
 `echo:knowledge-changed` (the catalog's `set`; args `AREA TAG PATH REF`, TAG and REF may be empty) and
 `echo:new-version` and `echo:version-published` (`version make`; args `VERSION COMMIT`, see Versions) and
 `echo:merged-dev` (matt-flow's merge-dev task merged a chain into the dev branch; args `CHAIN COMMIT`, COMMIT: the

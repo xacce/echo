@@ -27,6 +27,10 @@ ECHO_EVENTS = ("pre-pr", "post-pr", "slot-created", "slot-reserved", "slot-relea
                # run by the core; never by git
                "dictionary-changed", "bundles-changed", "new-version", "version-published")
 STUB_MARK = "# echo: trigger stub"
+# echo's own hooks, stubbed whether bound or not: a pull or checkout that brings another bundle record or other bundle
+# sources fires echo:bundles-changed once, as `bundle install|upgrade|remove` does. Value: the range git moved through.
+CORE_HOOKS = {"post-merge": "ORIG_HEAD HEAD", "post-checkout": '"$1" "$2"'}
+BUNDLE_PATHS = "_echo/bundles.json _echo/bundles"
 
 
 @dataclass(frozen=True)
@@ -131,21 +135,32 @@ def _stub(hook: str) -> str:
     python = Path(sys.executable).as_posix()
     # a post- hook cannot undo what git did; its failure would only fail the command (checkout, worktree add)
     rc = "0" if hook.startswith("post-") else "$rc"
+    echo = f'"{python}" "$top/_echo/echo.py" --root "$top" trigger run'
+    cmd = f'{echo} "git:$hook" -- "$@"'
     if hook in STDIN_HOOKS:
         local = ('  in="$(mktemp)"; cat > "$in"\n'
                  '  "$here/$hook.local" "$@" < "$in" || { rc=$?; rm -f "$in"; exit $rc; }\n')
-        cmd = f'"{python}" "$top/_echo/echo.py" --root "$top" trigger run "git:$hook" -- "$@"'
         tail = (f'if [ -n "$in" ]; then {cmd} < "$in"; else {cmd}; fi\n'
                 f'rc=$?; [ -n "$in" ] && rm -f "$in"; exit {rc}\n')
+    elif hook in CORE_HOOKS:
+        local = '  "$here/$hook.local" "$@" || exit $?\n'
+        # the no-change path is shell only: python starts for a binding of this hook or a range that changed bundles
+        changed = f'git -C "$top" diff --quiet {CORE_HOOKS[hook]} -- {BUNDLE_PATHS} 2>/dev/null; [ $? -eq 1 ]'
+        if hook == "post-checkout":
+            changed = f'[ "$3" = 1 ] && {{ {changed}; }}'  # a file checkout (flag 0) moves no branch
+        tail = (f'if grep -Eq "^[[:space:]]*git:$hook([[:space:]]|$)" "$top/_echo/triggers.txt" 2>/dev/null; then\n'
+                f'  {cmd} || echo "echo: git:$hook failed (ignored)" >&2\nfi\n'
+                f'if {changed}; then\n'
+                f'  {echo} echo:bundles-changed || echo "echo: echo:bundles-changed failed (ignored)" >&2\nfi\n'
+                'exit 0\n')
     else:
         local = '  "$here/$hook.local" "$@" || exit $?\n'
-        cmd = f'"{python}" "$top/_echo/echo.py" --root "$top" trigger run "git:$hook" -- "$@"'
         tail = f'exec {cmd}\n' if rc == "$rc" else f'{cmd} || echo "echo: git:$hook failed (ignored)" >&2\nexit 0\n'
     return ("#!/bin/sh\n"
             f"{STUB_MARK}, written by `echo.py trigger install`. Your own hook goes to {hook}.local.\n"
             'hook="$(basename "$0")"; here="$(dirname "$0")"; in=""\n'
             'if [ -x "$here/$hook.local" ]; then\n' + local + "fi\n"
-            'top="$(git rev-parse --show-toplevel)" || exit 1\n'
+            f'top="$(git rev-parse --show-toplevel)" || exit {rc if rc == "0" else 1}\n'
             '[ -f "$top/_echo/echo.py" ] || exit 0\n' + tail)
 
 
@@ -154,7 +169,7 @@ def _is_stub(path: Path) -> bool:
 
 
 def wanted_hooks(project) -> list[str]:
-    return sorted({b.trigger.split(":", 1)[1] for b in load(project) if b.trigger.startswith("git:")})
+    return sorted({*CORE_HOOKS, *(b.trigger.split(":", 1)[1] for b in load(project) if b.trigger.startswith("git:"))})
 
 
 def missing_hooks(project) -> list[str]:
@@ -186,7 +201,8 @@ def team_hooks(project) -> bool:
 
 
 def install_hooks(project) -> list[str]:
-    """Writes stubs for every hook in triggers.txt. An existing foreign hook is kept as `<hook>.local`.
+    """Writes stubs for every hook in triggers.txt and echo's own (`CORE_HOOKS`). An existing foreign hook is kept
+    as `<hook>.local`.
     Private mode writes none into the team's hooks (see `team_hooks`)."""
     if project.private and team_hooks(project):
         return []

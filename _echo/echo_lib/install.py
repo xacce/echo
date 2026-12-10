@@ -69,10 +69,10 @@ def install(source: Path, repo: Path, bundle_names: list[str] = (), private: boo
         local.exclude(proj)
         local.ensure(proj)
         triggers.add(proj, local.POST_CHECKOUT)
-        triggers.install_hooks(proj)
-        if triggers.team_hooks(proj):
-            out.append(f"core.hooksPath {triggers.hooks_dir(proj)} holds the team's hooks: echo writes none, so "
-                       "commit checks do not run; in a new worktree run `python _echo/echo.py local`")
+    triggers.install_hooks(proj)  # echo's own hooks too, with no bundle to install
+    if private and triggers.team_hooks(proj):
+        out.append(f"core.hooksPath {triggers.hooks_dir(proj)} holds the team's hooks: echo writes none, so "
+                   "commit checks do not run; in a new worktree run `python _echo/echo.py local`")
     pending = versions.pending(proj)
     if pending:
         out.append(f"echo {versions.installed(proj)}: {len(pending)} migration(s) to apply: "

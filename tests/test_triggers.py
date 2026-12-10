@@ -89,8 +89,8 @@ class HookTests(unittest.TestCase):
         gate = write_check(self.root, "gate.py",
                            "import pathlib, sys\nif pathlib.Path('block').exists():\n    print('blocked by gate'); sys.exit(1)")
         triggers.add(self.proj, Binding("git:pre-commit", gate))
-        self.assertEqual(triggers.missing_hooks(self.proj), ["pre-commit"])
-        self.assertEqual(triggers.install_hooks(self.proj), ["pre-commit"])
+        self.assertEqual(triggers.missing_hooks(self.proj), ["pre-commit"])  # echo's own came with the install
+        self.assertEqual(triggers.install_hooks(self.proj), ["post-checkout", "post-merge", "pre-commit"])
         self.assertEqual(triggers.missing_hooks(self.proj), [])
         self.assertTrue((hooks / "pre-commit.local").exists())
 
@@ -102,6 +102,58 @@ class HookTests(unittest.TestCase):
         self.assertEqual((self.root / "own.log").read_text(encoding="utf-8"), "own\nown\n")
         triggers.install_hooks(self.proj)  # idempotent: stub stays, .local untouched
         self.assertTrue((hooks / "pre-commit.local").exists())
+
+    def run_git(self, *args: str) -> subprocess.CompletedProcess:
+        """A git command with the hooks (the stubs speak on stderr). It never fails."""
+        r = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    def branch_with(self, branch: str, path: str) -> None:
+        """Branch `branch` from HEAD with one commit that writes `path`; HEAD stays where it was."""
+        here = self.run_git("branch", "--show-current").stdout.strip()
+        self.run_git("checkout", "-q", "-b", branch)
+        (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / path).write_text(f"{branch}\n", encoding="utf-8")
+        self.run_git("add", path)
+        self.run_git("commit", "-q", "--no-verify", "-m", branch)
+        self.run_git("checkout", "-q", here)
+
+    def test_pull_or_checkout_of_other_bundles_fires_bundles_changed_once(self):
+        self.branch_with("record", "_echo/bundles.json")
+        self.branch_with("sources", "_echo/bundles/new/bundle.json")
+        self.branch_with("plain", "a.txt")
+        log = (self.root / ".git" / "fired.log").as_posix()
+        s = write_check(self.root, "fired.py", "import sys\nopen(sys.argv[1], 'a').write('fired\\n')\nsys.exit('boom')")
+        triggers.add(self.proj, Binding("echo:bundles-changed", s, (log,)))  # uncommitted: it rides every checkout
+
+        def fired() -> int:
+            return Path(log).read_text(encoding="utf-8").count("fired") if Path(log).exists() else 0
+
+        err = self.run_git("checkout", "-q", "record").stderr
+        self.assertEqual(fired(), 1)
+        self.assertIn("echo: echo:bundles-changed failed (ignored)", err)  # its failure never fails git
+        self.run_git("checkout", "-q", "plain")  # back from the record's change
+        self.assertEqual(fired(), 2)
+        self.run_git("merge", "-q", "--no-edit", "sources")  # a pull: ORIG_HEAD..HEAD
+        self.assertEqual(fired(), 3)
+        self.run_git("checkout", "-q", "-b", "after")  # a branch at HEAD: the same bundles
+        self.branch_with("more", "b.txt")
+        self.run_git("merge", "-q", "more")  # nothing of the bundles in the range
+        self.run_git("checkout", "-q", "sources", "--", "README")  # a file checkout
+        self.assertEqual(fired(), 3)
+
+    def test_no_bundle_change_starts_no_python(self):
+        self.branch_with("plain", "a.txt")
+        self.branch_with("sources", "_echo/bundles/new/bundle.json")
+        started = (self.root / ".git" / "started").as_posix()
+        (self.root / "_echo/echo.py").write_text(f"open({started!r}, 'a').write('x')\n", encoding="utf-8")
+        self.run_git("checkout", "-q", "plain")
+        self.run_git("checkout", "-q", "-")
+        self.run_git("merge", "-q", "plain")
+        self.assertFalse(Path(started).exists())
+        self.run_git("checkout", "-q", "sources")
+        self.assertTrue(Path(started).exists())
 
 
 if __name__ == "__main__":

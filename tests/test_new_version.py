@@ -63,6 +63,7 @@ class SchemeTests(unittest.TestCase):
         tags = ["2026.12.10.1", "2026.12.10.2", "2026.12.09.7", "3"]
         self.assertEqual(versions.next_version("calver", tags, today=day), "2026.12.10.3")
         self.assertEqual(versions.next_version("calver", tags, today=date(2026, 12, 11)), "2026.12.11.1")
+        self.assertEqual(versions.next_version("calver", [], today=day), "2026.12.10.1")
         with self.assertRaisesRegex(EchoError, "takes no bump"):
             versions.next_version("calver", tags, "patch", today=day)
 
@@ -202,6 +203,20 @@ class EchoReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(EchoError, "VERSION 1.2.3 with the bump minor gives 1.3.0, not 1.4.0"):
             versions.release(self.root, "1.4.0")
         self.assertTrue((self.root / "migrations/unreleased/a.md").exists())
+        write(self.root / "migrations/unreleased/c.md", "bump: major\nDrop y.\n")
+        self.assertEqual(versions.unreleased_bump(self.root), "major")
+
+    def test_no_unreleased_migrations_no_release(self):
+        for f in (self.root / "migrations/unreleased").glob("*.md"):
+            f.unlink()
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "nothing to release")
+        r = self.run_release()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("nothing to release", r.stderr)
+        self.assertEqual(out(self.root, "tag", "-l"), "v1.2.3")
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.3\n")
+        self.assertFalse(self.log.exists())
 
     def test_release_moves_commits_tags_pushes_and_publishes(self):
         r = self.run_release()

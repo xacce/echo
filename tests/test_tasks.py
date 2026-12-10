@@ -227,6 +227,10 @@ class TaskTests(unittest.TestCase):
         (self.repo / "_echo/scripts/tasks.d/sync.json").write_text('{"types": {"sync": "scripts/sync.py"}}',
                                                                    encoding="utf-8")
 
+    def done(self, tid: str) -> None:
+        for status in ("work", "done"):
+            self.out("move", tid, status)
+
     def test_sync_needs_a_workflow_with_the_type(self):
         self.out("add", "API")
         self.out("release", "1")
@@ -255,6 +259,11 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("being synced by task 3", r.stderr)
         self.assertIn("not from a task run", self.run_tasks("chain", "2", "synced", scope=3, check=False).stderr)
+        r = self.run_tasks("chain", "2", "synced", check=False)  # its merge may be under way: not yet
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("being synced by task 3, which is open", r.stderr)
+        self.assertEqual(self.js("chains")[0]["sync"], 3)
+        self.done("3")
         self.assertEqual(self.out("chain", "2", "synced"), "chain #2: synced, resumed")
         self.assertEqual([t["suspended"] for t in self.js("list")], [[], [], []])
         self.assertIn("not being synced", self.run_tasks("chain", "2", "synced", check=False).stderr)
@@ -267,6 +276,7 @@ class TaskTests(unittest.TestCase):
         self.out("release", "1")
         self.out("chain", "1", "suspend")
         self.assertEqual(self.js("chain", "1", "sync")["held"], True)
+        self.done("2")
         self.assertEqual(self.out("chain", "1", "synced"), "chain #1: synced, stays suspended (`chain 1 resume` "
                                                            "continues it)")
         self.assertEqual(self.js("chains")[0]["suspended"], True)
@@ -278,6 +288,7 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.out("chain", "1", "resume"), "chain #1: suspended for sync #3; it resumes when the "
                                                            "sync is done")
         self.assertEqual(self.js("chains")[0]["suspended"], True)  # still out until it is synced
+        self.done("3")
         self.assertEqual(self.out("chain", "1", "synced"), "chain #1: synced, resumed")
 
     def test_a_dropped_sync_leaves_the_chain_suspended(self):

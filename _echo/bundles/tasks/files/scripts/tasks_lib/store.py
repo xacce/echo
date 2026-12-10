@@ -273,6 +273,12 @@ class Store:
             sync = self.db.execute("SELECT task, held FROM syncs WHERE root=?", (root,)).fetchone()
             if sync is None:
                 raise TaskError(f"chain {root} is not being synced")
+            status = self._get(sync["task"])["status"]
+            if status != "done":  # its merge may be under way: the chain must not run on it
+                raise TaskError(f"chain {root} is being synced by task {sync['task']}, which is {status}: it is "
+                                "marked synced when that is done. To give the sync up: `move "
+                                f"{sync['task']} dropped --reason \"...\"` (the chain stays suspended), then "
+                                f"`chain {root} resume`")
             self.db.execute("DELETE FROM syncs WHERE root=?", (root,))
             if not sync["held"]:
                 self._set_suspended(root, False)

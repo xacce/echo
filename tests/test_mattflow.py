@@ -1,6 +1,5 @@
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -200,10 +199,13 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual(self.task(3)["fields"]["rounds"], 2)
         self.assertEqual(self.task(1)["fields"]["merged"], True)
 
-    def step(self, step: str, tid: int):
-        """The type's prepare or finish of task `tid`, as the runner calls it."""
+    def step(self, step: str, tid: int, fails: bool = False):
+        """The type's prepare or finish of task `tid`, as the runner calls it; fails: its error text."""
         r = subprocess.run([sys.executable, "_echo/scripts/mattflow.py", step], input=json.dumps({"task": self.task(tid)}),
                            cwd=self.repo, capture_output=True, text=True, encoding="utf-8", env=self.env(), timeout=300)
+        if fails:
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            return r.stderr
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return json.loads(r.stdout) if step == "prepare" else None
 
@@ -223,16 +225,15 @@ class MattFlowTests(unittest.TestCase):
         git(self.clone, "push", "-q", "origin", branch)
 
     def runner_running(self, tid: int, on: bool) -> None:
-        """A session of task `tid` running in the runner (its runs table), or ended."""
-        self.run_echo("runner", "status")  # makes the runner's tables
-        db = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")
-        with db:
-            if on:
-                db.execute("INSERT INTO runs (task, started, state) VALUES (?, '2026-01-01T00:00:00+00:00', "
-                           "'running')", (tid,))
-            else:
-                db.execute("UPDATE runs SET ended='2026-01-01T00:01:00+00:00', state='ended' WHERE task=?", (tid,))
-        db.close()
+        """A session of task `tid` running in the runner, or ended: through the runner's own tables code."""
+        act = (f"db.add_run({tid}, backend='script')" if on else
+               f"[db.end_run(r['id'], 'ended', 0) for r in db.open_runs() if r['task'] == {tid}]")
+        code = ("import sys; from pathlib import Path; sys.path[:0] = ['_echo/scripts', '_echo']\n"
+                "from tasks_lib.store import Store\nfrom runner_lib.db import RunnerDB\n"
+                f"db = RunnerDB(Store(Path('.').resolve()))\n{act}\n")
+        r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True,
+                           encoding="utf-8", env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress(self):
         plan = self.tmp / "plan.json"
@@ -286,6 +287,62 @@ class MattFlowTests(unittest.TestCase):
                                    capture_output=True, text=True).stdout
         self.assertNotIn("refs/heads/chain/login", worktrees)  # the slot the sync reserved is free again
         self.assertIn("refs/heads/task/1", worktrees)  # the task's stays for its agent
+        note = next(s["text"] for s in self.task(1)["sections"] if s["name"] == "dev merged")  # its agent is told
+        self.assertIn("Sync #6 merged dev (origin/main) into your branch task/1", note)
+
+    def test_sync_without_a_free_slot_skips_and_reports_what_it_cannot_merge(self):
+        cfg_path = self.repo / "_echo/config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["slots"], cfg["mattflow"]["dev"] = 1, "develop"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        git(self.repo, "commit", "-q", "-am", "one slot, a dev branch")
+        git(self.clone, "push", "-q", "origin", "origin/main:refs/heads/develop")
+        plan = self.tmp / "plan.json"
+        plan.write_text(json.dumps({"name": "login", "tasks": [{"key": "a", "title": "A", "body": "x"},
+                                                              {"key": "b", "title": "B", "body": "x"}]}),
+                        encoding="utf-8")
+        self.run_echo("mattflow", "plan", str(plan))  # work 1 and 4, slow 7, end 8
+        self.run_echo("tasks", "release", "8")
+        mine = Path(self.step("prepare", 1)["cwd"])  # takes the one slot
+        (mine / "left.txt").write_text("its agent's work, not committed\n", encoding="utf-8")
+        git(self.clone, "push", "-q", "origin", "origin/main:refs/heads/task/4")  # a branch no folder holds
+        self.push_to("develop", "dev.txt", "dev\n")
+        self.push_to("chain/login", "chain.txt", "merged work\n")
+        git(self.repo, "fetch", "-q", "origin")
+        local = subprocess.run(["git", "-C", str(self.repo), "commit-tree", "origin/main^{tree}", "-p", "origin/main",
+                                "-m", "local"], capture_output=True, text=True).stdout.strip()
+        git(self.repo, "branch", "-f", "chain/login", local)  # diverged from origin's
+
+        self.run_echo("tasks", "chain", "1", "sync")
+        runner = self.repo / "_echo/scripts/runner.py"
+        runner.rename(runner.with_suffix(".off"))  # the runner's status cannot be read: the sync must not go on
+        self.assertIn("runner status unreadable", self.step("prepare", 9)["wait"])
+        runner.with_suffix(".off").rename(runner)
+        self.assertIn("chain/login has diverged from origin/chain/login", self.step("prepare", 9, fails=True))
+        git(self.repo, "branch", "-f", "chain/login", "origin/chain/login")  # settled by hand
+        prep = self.step("prepare", 9)
+        cwd = Path(prep["cwd"])
+        self.assertEqual(cwd.resolve(), (self.tmp / "repo.sync" / "9").resolve())  # all slots taken: a worktree beside the project
+        self.assertIn("with dev (origin/develop)", prep["input"])
+        self.assertNotIn("- task/1 in", prep["input"])
+        self.assertIn("- task/1 (task #1): its folder", prep["input"])
+        self.assertIn("- task/4 (task #4): no folder holds it", prep["input"])
+        git(cwd, "merge", "-q", "--no-edit", "origin/develop")
+        self.hand_in(9)
+
+        self.assertEqual(self.task(9)["status"], "done")
+        self.assertEqual(self.task(1)["suspended"], [])
+        result = next(s["text"] for s in self.task(9)["sections"] if s["name"] == "result")
+        self.assertIn("Not synced: task/1 (task #1)", result)
+        self.assertIn("task/4 (task #4): no folder holds it", result)
+        for tid in (1, 4):
+            note = next(s["text"] for s in self.task(tid)["sections"] if s["name"] == "dev not merged")
+            self.assertIn(f"Sync #9 did not merge dev (origin/develop) into your branch task/{tid}", note)
+        self.assertFalse(cwd.exists())  # its worktree is gone
+        self.assertTrue((mine / "left.txt").exists())  # the dirty folder was not touched
+        pushed = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", "chain/login"],
+                                capture_output=True, text=True).stdout.split()
+        self.assertTrue({"dev.txt", "chain.txt"} <= set(pushed), pushed)
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
@@ -360,6 +417,7 @@ class MattFlowTestsTests(MattFlowTests):
 
     test_chain_from_plan_to_main = None  # covered without the tests bundle
     test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress = None
+    test_sync_without_a_free_slot_skips_and_reports_what_it_cannot_merge = None
 
     def test_tests_run_as_tasks(self):
         plan = self.tmp / "plan.json"

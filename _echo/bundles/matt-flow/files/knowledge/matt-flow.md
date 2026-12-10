@@ -12,6 +12,8 @@ project tests over budget: agent picks `run mattflow pick ID ...` (ids from `run
 agents !run tests: build + `run tests lint`; very-slow (measured) runs only as the task's own tests
 slow: `tests-slow` task before last; failures -> section `slow tests` of chain-end task
 last task: fixes slow failures; tests rerun on its changes; chain PR -> main; user merges
-sync (`run tasks chain ID sync`, user's word): waits till no step of chain runs; agent merges dev (`mattflow.dev`, default main) into chain branch + branches of work tasks in progress (dirty ones skipped), resolves conflicts (others' unfinished work: keep its intent, !finish it), builds + lint, !run tests, !push
-sync _echo: echo repo `python echo.py install .` + `bundle upgrade`; consumer chain changing _echo: `bundle upgrade`; after hand-in: every branch holds dev, nothing uncommitted, chain's tests vs dev (red -> back), push, chain resumes
+sync (`run tasks chain ID sync`, user's word): waits till no step of chain runs; agent merges dev (`mattflow.dev`, else origin's HEAD, else main) into chain branch + branches of work tasks in progress held by a clean folder, resolves conflicts (others' unfinished work: keep its intent, !finish it), builds + lint, !run tests, !push
+sync _echo: echo repo `python echo.py install .` + `bundle upgrade`; consumer chain changing _echo: `bundle upgrade`; after hand-in: every branch holds dev, nothing uncommitted, tests of each merged branch vs dev (red -> back), push, chain resumes
+sync skips: task branch dirty or held by no folder (slot given back) -> !merged, task gets section `dev not merged`, sync result lists it; merged tasks get `dev merged` (re-read before going on). All slots taken -> chain branch in worktree `<project>.sync/ID`, removed after
+sync waits: a step of chain running, or runner status unreadable (fail closed); runs a dead runner left open count as running until the runner restarts and finishes them. Local chain branch diverged from origin's -> prepare fails, task blocked: settle by hand, move sync to open
 needs: runner running (area `tasks.runner`); free slots (`run slots status`); `gh` logged in

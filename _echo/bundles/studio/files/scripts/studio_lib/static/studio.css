@@ -18,6 +18,7 @@ main { display: grid; grid-template-columns: minmax(260px, 320px) minmax(0, 1fr)
 .err { color: var(--bad); white-space: pre-wrap; }
 .problems { border: 1px solid var(--bad); color: var(--bad); }
 .echo-mark { border: 1px solid var(--bad); border-radius: 3px; padding: 0 4px; font-size: 11px; }
+.echo-mark.sent { border-color: var(--off); color: var(--dim); }  /* red = the owner has to act */
 .problems > div { margin: 4px 0; white-space: pre-wrap; }
 .out { white-space: pre-wrap; margin-top: 8px; }
 

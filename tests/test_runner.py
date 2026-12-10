@@ -426,6 +426,23 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         t = self.task(1)
         self.assertEqual(t["status"], "blocked")
+        self.assertEqual(json.loads(self.echo("problems", "list", "--json").stdout), [])  # the project's own type
+
+    def test_a_failed_step_of_a_bundles_task_type_is_echos_problem(self):
+        (self.repo / "_echo/scripts/bad_type.py").write_text("import sys\nprint('boom')\nsys.exit(1)\n", encoding="utf-8")
+        (self.repo / "_echo/scripts/tasks.d/bad.json").write_text(json.dumps({"types": {"bad": "scripts/bad_type.py"}}),
+                                                                  encoding="utf-8")
+        marks = self.repo / "_echo/bundles.json"  # the script is now one a bundle delivers
+        data = json.loads(marks.read_text(encoding="utf-8-sig"))
+        data["fake"] = {"version": "1", "items": {"file:scripts/bad_type.py": "h"}}
+        marks.write_text(json.dumps(data), encoding="utf-8")
+        self.add("A", "--type", "bad")
+        self.tasks("release", "1")
+        self.run_once()
+        self.assertEqual(self.task(1)["status"], "blocked")
+        got = json.loads(self.echo("problems", "list", "--echo", "--json").stdout)
+        self.assertEqual([(x["source"], x["task"]) for x in got], [("runner", 1)])
+        self.assertIn("prepare step scripts/bad_type.py failed: boom", got[0]["text"])
 
     def test_resume_past_the_cache_ttl_is_a_problem(self):
         self.add("A", "--field", "ttl=1m")
@@ -450,7 +467,7 @@ r.check_ttl(t, {{}}, {{**last, "backend": "script"}})  # no cache: no problem
         p = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, env=self.env())
         self.assertEqual(p.returncode, 0, p.stderr)
         got = json.loads(self.echo("problems", "list", "--json").stdout)
-        self.assertEqual([(x["source"], x["task"]) for x in got], [("runner", 1)])
+        self.assertEqual([(x["source"], x["task"], x["echo"]) for x in got], [("runner", 1, 1)])  # echo's own flag
         self.assertIn("past its cache TTL 1m", got[0]["text"])
         self.assertIn("ttl-missed", self.events(1))
 
@@ -487,9 +504,13 @@ r.check_ttl(t, {{}}, {{**last, "backend": "script"}})  # no cache: no problem
         import problems
         return problems
 
-    def _fake_gh(self, problems, outcome):
-        """Only `gh` is faked (the db is found with a real git call); outcome: a result, or an exception to raise."""
+    def _fake_gh(self, problems, issues=(), no_label=False, outcome=None):
+        """Only `gh` is faked (the db is found with a real git call). issues: titles of open issues in the
+        repository; no_label: it has no such label; outcome: a result for every call, or an exception to raise."""
         real, calls = subprocess.run, []
+
+        def done(out="", code=0, err=""):
+            return subprocess.CompletedProcess([], code, stdout=out, stderr=err)
 
         def run(cmd, *a, **k):
             if cmd[0] != "gh":
@@ -497,51 +518,143 @@ r.check_ttl(t, {{}}, {{**last, "backend": "script"}})  # no cache: no problem
             calls.append(cmd)
             if isinstance(outcome, Exception):
                 raise outcome
-            return outcome
+            if outcome is not None:
+                return outcome
+            if cmd[1:3] == ["issue", "list"]:
+                return done(json.dumps([{"title": t, "url": f"https://github.com/o/echo/issues/{i + 50}"}
+                                        for i, t in enumerate(issues)]))
+            if cmd[1:3] == ["issue", "create"]:
+                if no_label and "--label" in cmd:
+                    return done(code=1, err="could not add label: 'from-consumer' not found")
+                return done(f"https://github.com/o/echo/issues/{len(calls)}")
+            return done()
         self.enterContext(mock.patch.object(problems.subprocess, "run", side_effect=run))
         return calls
+
+    def test_send_preview_calls_nothing_and_names_the_ids_to_send(self):
+        problems = self._problems_module()
+        problems.add("not ours", source="x", root=self.repo)
+        a = problems.add("step failed", source="matt-flow", root=self.repo, echo=True)
+        b = problems.add("skill skipped", source="skill", root=self.repo, echo=True)
+        calls = self._fake_gh(problems)
+        n, text = problems.send("o/echo", root=self.repo)
+        self.assertEqual((n, calls), (0, []))
+        self.assertIn("step failed", text)
+        self.assertIn("skill skipped", text)
+        self.assertNotIn("not ours", text)
+        self.assertIn(f"send --yes {a},{b}", text)
+        self.assertEqual(problems.send(yes=[], root=self.repo)[0], -1)  # a bare --yes names nothing
+        self.assertEqual(calls, [])
+        bare = self.echo("problems", "send", "--yes", check=False)  # the CLI wants the ids too
+        self.assertNotEqual(bare.returncode, 0)
+        self.assertEqual(len(problems.unsent(self.repo)), 2)
 
     def test_send_opens_one_report_per_problem_and_never_sends_one_twice(self):
         problems = self._problems_module()
         (self.repo / "_echo/VERSION").write_text("9.8.7", encoding="utf-8")
         problems.add("not ours", source="x", root=self.repo)
-        problems.add("step failed", source="matt-flow", task=42, root=self.repo, echo=True)
-        problems.add("skill skipped", source="skill", root=self.repo, echo=True)
-        calls = self._fake_gh(problems, subprocess.CompletedProcess([], 0, stdout="https://github.com/o/echo/issues/1", stderr=""))
-        n, text = problems.send("o/echo", yes=True, root=self.repo)
+        a = problems.add("step failed", source="matt-flow", task=42, root=self.repo, echo=True)
+        b = problems.add("skill skipped", source="skill", root=self.repo, echo=True)
+        calls = self._fake_gh(problems)
+        n, text = problems.send("o/echo", yes=[a, b], root=self.repo)
         self.assertEqual(n, 2)
-        self.assertEqual([c[:5] for c in calls], [["gh", "issue", "create", "--repo", "o/echo"]] * 2)
-        first, second = calls[0][-1], calls[1][-1]
+        creates = [c for c in calls if c[1:3] == ["issue", "create"]]
+        self.assertEqual([c[3:5] for c in creates], [["--repo", "o/echo"]] * 2)
+        self.assertEqual([c[c.index("--label") + 1] for c in creates], ["from-consumer"] * 2)
+        first, second = creates[0][creates[0].index("--body") + 1], creates[1][creates[1].index("--body") + 1]
         self.assertIn("step failed", first)
         self.assertNotIn("skill skipped", first)
         self.assertIn("skill skipped", second)
         for body in (first, second):
             self.assertIn("project: " + self.repo.name, body)
             self.assertIn("echo: 9.8.7", body)
+            self.assertIn("bundles: ", body)
+            self.assertIn("runner ", body)  # the installed bundles with their versions
+            self.assertIn("python: " + sys.version.split()[0], body)
             self.assertNotIn("not ours", body)
         self.assertIn("task: #42", first)
         self.assertNotIn("task:", second)
-        self.assertEqual(problems.send("o/echo", yes=True, root=self.repo), (0, "no echo problems to send"))
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(len(problems.items(True, self.repo, echo=True)), 2)
+        self.assertIn(f"problem: {self.repo.name}#{a}", first)  # a retry after a crash finds the issue by it
+        before = len(calls)
+        self.assertEqual(problems.send("o/echo", root=self.repo), (0, "no echo problems to send"))
+        self.assertEqual(problems.send("o/echo", yes=[a], root=self.repo)[0], -1)  # sent already
+        self.assertEqual(len(calls), before)
         self.assertTrue(all(r["sent"] for r in problems.items(True, self.repo, echo=True)))
+
+    def test_send_goes_out_only_for_the_ids_the_owner_read(self):
+        problems = self._problems_module()
+        a = problems.add("first", source="x", root=self.repo, echo=True)
+        calls = self._fake_gh(problems)
+        problems.send("o/echo", root=self.repo)  # the owner reads this preview
+        late = problems.add("recorded after the preview", source="x", root=self.repo, echo=True)
+        n, text = problems.send("o/echo", yes=[a], root=self.repo)
+        self.assertEqual(n, 1)
+        self.assertEqual([r["id"] for r in problems.unsent(self.repo)], [late])
+        self.assertNotIn("after the preview", " ".join(" ".join(c) for c in calls))
+        before = len(calls)
+        n, text = problems.send("o/echo", yes=[late, 999], root=self.repo)  # one id never previewed: nothing goes
+        self.assertEqual(n, -1)
+        self.assertIn("#999", text)
+        self.assertEqual(len(calls), before)
+        self.assertEqual([r["id"] for r in problems.unsent(self.repo)], [late])
+
+    def test_a_problem_closed_before_sending_is_not_sent(self):
+        problems = self._problems_module()
+        a = problems.add("closed first", source="x", root=self.repo, echo=True)
+        problems.close([a], self.repo)
+        self.assertEqual(problems.send("o/echo", root=self.repo), (0, "no echo problems to send"))
+        self.assertEqual(problems.send("o/echo", yes=[a], root=self.repo)[0], -1)
+
+    def test_a_known_issue_gets_a_comment_and_a_missing_label_is_left_out(self):
+        problems = self._problems_module()
+        a = problems.add("same failure", source="runner", root=self.repo, echo=True)
+        title = problems.issue(problems.items(True, self.repo)[0], self.repo)[0]
+        calls = self._fake_gh(problems, issues=["other", title])
+        self.assertEqual(problems.send("o/echo", yes=[a], root=self.repo)[0], 1)
+        self.assertEqual([c[1:3] for c in calls], [["issue", "list"], ["issue", "comment"]])
+        self.assertIn("issues/51", calls[1][3])
+        b = problems.add("a new failure", source="runner", root=self.repo, echo=True)
+        calls = self._fake_gh(problems, no_label=True)
+        self.assertEqual(problems.send("o/echo", yes=[b], root=self.repo)[0], 1)
+        creates = [c for c in calls if c[1:3] == ["issue", "create"]]
+        self.assertEqual(["--label" in c for c in creates], [True, False])
+
+    def test_a_report_carries_no_paths_of_the_owner_and_no_secrets(self):
+        problems = self._problems_module()
+        token = "ghp_" + "a1B2c3D4e5" * 4
+        text = (f"failed in {self.repo / 'x.py'} for {Path.home() / 'secret-dir' / 'a.txt'} "
+                f"with {token} and password=hunter2 and Authorization: Bearer abcdefghijklmnop1234")
+        a = problems.add(text, source="runner", root=self.repo, echo=True)
+        title, body = problems.issue(problems.items(True, self.repo)[0], self.repo)
+        for leaked in (str(self.repo), Path.home().as_posix(), token, "hunter2", "abcdefghijklmnop1234"):
+            self.assertNotIn(leaked, body + title)
+        self.assertIn("<project>", body)
+        self.assertIn("~", body)
+
+    def test_the_repository_is_the_projects_to_choose(self):
+        problems = self._problems_module()
+        problems.add("x", source="runner", root=self.repo, echo=True)
+        self.assertIn("on xacce/echo", problems.send(root=self.repo)[1])
+        (self.repo / "_echo/config.json").write_text(json.dumps({"problems": {"echo_repo": "me/echo-fork"}}),
+                                                     encoding="utf-8")
+        self.assertIn("on me/echo-fork", problems.send(root=self.repo)[1])
+        self.assertIn("on other/echo", problems.send("other/echo", root=self.repo)[1])
 
     def test_a_failed_send_keeps_the_records_to_send_again(self):
         problems = self._problems_module()
-        problems.add("again", source="x", root=self.repo, echo=True)
-        self._fake_gh(problems, subprocess.CompletedProcess([], 1, stdout="", stderr="no auth"))
-        n, text = problems.send("o/echo", yes=True, root=self.repo)
+        a = problems.add("again", source="x", root=self.repo, echo=True)
+        self._fake_gh(problems, outcome=subprocess.CompletedProcess([], 1, stdout="", stderr="no auth"))
+        n, text = problems.send("o/echo", yes=[a], root=self.repo)
         self.assertEqual(n, -1)
         self.assertIn("no auth", text)
         self.assertEqual([r["text"] for r in problems.unsent(self.repo)], ["again"])
 
     def test_send_without_gh_says_so_and_keeps_the_records(self):
         problems = self._problems_module()
-        problems.add("again", source="x", root=self.repo, echo=True)
-        calls = self._fake_gh(problems, FileNotFoundError("gh"))
-        n, text = problems.send("o/echo", yes=True, root=self.repo)
+        a = problems.add("again", source="x", root=self.repo, echo=True)
+        calls = self._fake_gh(problems, outcome=FileNotFoundError("gh"))
+        n, text = problems.send("o/echo", yes=[a], root=self.repo)
         self.assertEqual((n, len(calls)), (-1, 1))
-        self.assertIn("gh", text)
         self.assertIn("not installed", text)
         self.assertEqual([r["text"] for r in problems.unsent(self.repo)], ["again"])
 

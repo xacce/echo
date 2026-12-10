@@ -207,8 +207,8 @@ class UnscaledTests(unittest.TestCase):
     def setUp(self):
         self.records = []
         self.problems = types.SimpleNamespace(items=lambda: list(self.records),
-                                              add=lambda text, source: self.records.append(
-                                                  {"text": text, "source": source}))
+                                              add=lambda text, source, echo=False: self.records.append(
+                                                  {"text": text, "source": source, "echo": echo}))
         self.run_ = tests_script.Run(None, dict(tests_script.LIMITS))
         self.tests = {"python": tests_script.Test("python:t1", "python", "a.py", frozenset(), FAST),
                       "dotnet": tests_script.Test("dotnet:t2", "dotnet", "B.cs", frozenset(), FAST)}
@@ -241,6 +241,7 @@ class UnscaledTests(unittest.TestCase):
         self.assertEqual(lines[1], "limits unscaled for 1 test(s): adapter dotnet reports no load per test")
         self.assertEqual(len(self.records), 1)
         self.assertTrue(self.records[0]["text"].startswith("tests: psutil is missing"))
+        self.assertTrue(self.records[0]["echo"])  # echo's own failure
 
     def test_only_passed_tests_count(self):
         # a group that died in setUpClass: failed, seconds 0, no load; a limit does not apply to it
@@ -263,8 +264,8 @@ class DepsTests(unittest.TestCase):
     def setUp(self):
         self.records = []
         self.problems = types.SimpleNamespace(items=lambda: list(self.records),
-                                              add=lambda text, source: self.records.append(
-                                                  {"text": text, "source": source}))
+                                              add=lambda text, source, echo=False: self.records.append(
+                                                  {"text": text, "source": source, "echo": echo}))
 
     def deps(self, found: bool, pip_code: int):
         pip = subprocess.CompletedProcess([], pip_code, "", "ERROR: no network\n")
@@ -293,6 +294,7 @@ class DepsTests(unittest.TestCase):
         self.assertEqual(self.deps(False, 1)[0], 0)
         self.assertEqual(len(self.records), 1)
         self.assertEqual(self.records[0]["source"], "tests")
+        self.assertTrue(self.records[0]["echo"])
         self.assertIn("could not install psutil (ERROR: no network)", self.records[0]["text"])
         self.assertIn("not scaled by the machine's load", self.records[0]["text"])
 

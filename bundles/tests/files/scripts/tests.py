@@ -11,9 +11,9 @@
                             --budget: the whole run's wall clock; over it the run is killed (exit code 3).
                             --fill (needs --budget): the time the budget has left after them goes to the filler
   status                    the journal's verdict at the dev and staging heads for `echo status` (JSON): green
-                            when every test it knows passed on that code, red when some failed, stale when a test
-                            has no run at it; holds the release when the dev branch has work to move into staging
-                            and its tests are stale or red
+                            when every test the last discovery listed passed on that code, red when some failed,
+                            stale when a test has no run at it; holds the release when the dev branch has work to
+                            move into staging and its tests are stale or red
   merged BRANCH --into B [--conflicts] [--no-decay]
                             BRANCH was merged into B: B takes each test's higher actuality; into the dev branch,
                             then every test that did not run on BRANCH loses 0.1 (0.2 with --conflicts; --no-decay:
@@ -393,6 +393,8 @@ class Runs:
         self.head = git("rev-parse", "HEAD")
         self.by_test: dict[str, list[dict]] = {}
         self._same: dict[tuple[str, str], bool] = {}
+        self.known_path = self.path.with_name("tests.json")
+        self.known = self.read_known()  # the last discovery's ids: the journal keeps runs of tests that are gone
         self.groups_path = self.path.with_name("groups.json")
         self.by_group: dict[str, dict] = {}  # the last cost of each group
         self.actuality = Actuality(self.path.parent)
@@ -436,6 +438,27 @@ class Runs:
                 if r.get("shuffled"):  # a filler test run again alone: what it gave in the shuffled order
                     rec.update(shuffled=r["shuffled"], **{k: True for k in ("order_dependent", "flaky") if r.get(k)})
                 f.write(json.dumps(rec) + "\n")
+
+    def read_known(self) -> list[str] | None:
+        """The tests the last discovery listed, or None without the file (a clone that never ran a tests command)."""
+        try:
+            data = json.loads(self.known_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        ids = data.get("tests") if isinstance(data, dict) else data
+        return [i for i in ids if isinstance(i, str)] if isinstance(ids, list) else None
+
+    def keep_known(self, ids: list[str]) -> None:
+        """Remembers what discovery listed: status counts these, so a test removed from the sources stops counting
+        (its runs stay in the journal). A read-only clone keeps the old list."""
+        ids = sorted(set(ids))
+        if not ids or ids == self.known:
+            return
+        try:
+            replace_json(self.known_path, {"tests": ids})
+        except OSError:
+            return
+        self.known = ids
 
     def read_groups(self) -> dict[str, dict]:
         try:
@@ -1322,9 +1345,11 @@ def ref_of(name: str) -> str | None:
 def journal_state(runs: "Runs", head: str, globs: list[str], cache: dict[tuple[str, str], bool]) -> dict:
     """What the journal proves at `head`: green (every test it knows passed at that code), red (some failed),
     stale (a test has no run at it, or the journal knows no test at all)."""
-    ids, failed, stale = sorted(runs.by_test), [], []
+    ids = sorted(runs.known) if runs.known is not None else sorted(runs.by_test)
+    failed, stale = [], []
     for tid in ids:
-        rec = next((r for r in reversed(runs.by_test[tid]) if same_code(r["commit"], head, globs, cache)), None)
+        rec = next((r for r in reversed(runs.by_test.get(tid, [])) if same_code(r["commit"], head, globs, cache)),
+                   None)
         if rec is None:
             stale.append(tid)
         elif rec["result"] not in OK:
@@ -1418,6 +1443,7 @@ def main(argv: list[str] | None = None) -> int:
                   "tests-dotnet) or write your own")
         nots = args.nots + [t for t in os.environ.get("ECHO_TESTS_NOT", "").split(",") if t.strip()]
         runs = Runs(ignore_globs())
+        runs.keep_known([t.id for t in tests])
         tests = everything = runs.measure(tests, limits_of(settings()))
         if args.unmeasured:  # each once, with the very-slow limit, whatever a speed selection says
             tests = [t for t in tests if t.speed.name is None]

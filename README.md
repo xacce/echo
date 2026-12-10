@@ -330,10 +330,13 @@ very-slow or unmeasured tests, nor what the run's `--not` (and `ECHO_TESTS_NOT`)
 window grows for them). The filler runs shuffled, whole groups in random order (`--seed` repeats an order; adapters
 run the ids in the order given where the framework allows: tests-python does, dotnet test cannot). Its outcomes
 never change the exit code, and its records (key `filler` in `runs.jsonl`) prove nothing and fail nothing for
-`check`: they give times and actuality. A failed filler test gets a draft task `fix test ID`, one that failed in the
-shuffle but passed run alone right after a draft `test ID leaks state`, each with the commit (bundle tasks; one
-while it is open); the lines `filler failed|order-dependent|too-slow: ID at COMMIT[; draft task #N: TITLE]` say
-it. A filler test the window kills is not recorded.
+`check`: they give times and actuality (`list` counts them apart: `3 runs (2 filler)`). A failed or unreported
+filler test gets a draft task `fix test ID`, one that failed in the shuffle but passed run alone right after a draft
+`test ID leaks state` (with the order to repeat it through the adapter), each with the commit (bundle tasks; one
+while it is open). Each outcome is a line: `filler failed|missing|order-dependent: ID at COMMIT; draft task #N:
+TITLE` (` (already open)` when the draft was there), `; no draft task (WHY): add it by hand, ...` without one;
+`filler too-slow: ID at COMMIT (...)`. A filler test the window kills is not recorded. Nothing in echo parses
+these lines yet.
 
 A test passed on this code when its latest run on a commit that differs from HEAD only in ignored files passed.
 Ignored files: `_echo/tests-ignore.txt`, one glob per line; default `*.md` and `_echo/*`. Runs with other

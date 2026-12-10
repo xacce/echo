@@ -63,6 +63,9 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - One per chain, after chain-end. An agent merges the chain's PR into dev, no person involved.
 - Conflicts: it resolves them; decay 0.2. When it changed anything, the tests of what it merged run again with
   the chain-end rules (10 minutes, fast and medium, filler).
+- Calls `run tests merged CHAIN --into dev` (`--conflicts` when it resolved some) in the clone where the chain's
+  tests ran. A forgotten call is silent (dev keeps its values, nothing decays), so when it cannot call it (no
+  such clone, no such branch) the task fails loudly (blocked), never merges on without it.
 - Fires `echo:merged-dev`.
 
 ### Release (task type `release`)

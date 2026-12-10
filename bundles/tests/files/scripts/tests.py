@@ -2,7 +2,7 @@
 
   list  [SELECT] [--json] [--branch B]
                             tests, their measured speed and its median, tags, group, state on HEAD, number of runs
-                            and actuality on B (default: the dev branch)
+                            (of them filler: N) and actuality on B (default: the dev branch)
   run   [SELECT] [--force] [--budget SECONDS] [--fill] [--seed N] [--branch B]
                             run the selected tests not yet passed on HEAD; the exclusive pass last, a whole group
                             together when a member is exclusive. --budget: the whole run's wall clock; over it the
@@ -95,11 +95,13 @@ inside too; --seed repeats an order). A filler test over its limit is too-slow, 
 not recorded. Filler outcomes never change the exit code, and a filler record (key "filler") proves nothing and
 fails nothing for `check`: it gives the test's time and actuality only. Each outcome is one line:
   filler failed: ID at COMMIT; draft task #N: fix test ID
+  filler missing: ID at COMMIT; draft task #N: fix test ID       (the adapter did not report it)
   filler order-dependent: ID at COMMIT; draft task #N: test ID leaks state
                             (failed in the shuffle, passed run alone right after; that rerun is not recorded)
   filler too-slow: ID at COMMIT (...)
   filler killed by the window, not recorded: ID
-A draft is not made twice while one with its title is open; without the tasks bundle the line says how to add it.
+A draft is not made twice while one with its title is open: the line then ends `draft task #N: TITLE (already
+open)`; without a task (no tasks bundle, an error) it ends `; no draft task (WHY): add it by hand, ...`.
 
 Adapters run the tests of one language or runner: `_echo/scripts/test-adapters/NAME.py`, from the repo root:
   NAME.py list              stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": GROUP}, ...]
@@ -397,11 +399,12 @@ def branch_name(name: str) -> str:
 
 class Actuality:
     """Each test's actuality per branch, 0..1 (no value: 0), in actuality.json next to runs.jsonl:
-    {BRANCH: {"tests": {ID: N}, "ran": [ID, ...], "merged": {"into": B, "tip": COMMIT}}}. "ran": the tests that
-    finished a run on the branch, or on a branch merged into it: what ran in its PR. A merge of the dev branch itself
-    brings values, not runs. A merged branch hands its values and runs to INTO and keeps only "merged", so the same
-    merge again (a retry) changes nothing; a new run on it starts a new PR. Disposable: without the file every test
-    has 0. Changed under an OS lock: runs in several slots of the clone write it."""
+    {BRANCH: {"tests": {ID: N}, "ran": [ID, ...], "merged": [{"into": B, "tip": COMMIT}, ...]}}. "ran": the tests
+    that finished a run on the branch, or on a branch merged into it: what ran in its PR. A merge of the dev branch
+    itself brings values, not runs. A merged branch hands its values and runs to INTO and keeps only a mark per
+    merge, so the same merge again (same INTO and tip, a retry) changes nothing; a new run on it starts a new PR.
+    Disposable: without the file every test has 0. Changed under an OS lock: runs in several slots of the clone
+    write it."""
 
     def __init__(self, folder: Path):
         self.path, self.lock = folder / "actuality.json", folder / "actuality.lock"
@@ -419,10 +422,10 @@ class Actuality:
         e = data.get(branch) if isinstance(data.get(branch), dict) else {}
         tests = e.get("tests") if isinstance(e.get("tests"), dict) else {}
         ran = e.get("ran") if isinstance(e.get("ran"), list) else []
-        mark = e.get("merged") if isinstance(e.get("merged"), dict) and isinstance(e["merged"].get("into"), str) \
-            else None
+        marks = [m for m in e["merged"] if isinstance(m, dict) and isinstance(m.get("into"), str)] \
+            if isinstance(e.get("merged"), list) else []
         data[branch] = e = {"tests": {k: min(1.0, max(0.0, v)) for k, v in tests.items() if number(v) is not None},
-                            "ran": [x for x in ran if isinstance(x, str)], **({"merged": mark} if mark else {})}
+                            "ran": [x for x in ran if isinstance(x, str)], **({"merged": marks} if marks else {})}
         return e
 
     def of(self, branch: str) -> dict[str, float]:
@@ -449,13 +452,13 @@ class Actuality:
     def merged(self, branch: str, into: str, decay: float | None, from_dev: bool, tip: str | None = None) -> int | None:
         """`into` takes the max of each test; then, decay given (a merge into the dev branch), each test of `into`
         not run in `branch` loses it (floor 0). The branch (not the dev branch: it merges into many) then keeps only
-        the mark of this merge. How many tests lost; None: this merge was already counted (same into, same tip or
-        one of them unknown), nothing changed."""
+        the marks of its merges. How many tests lost; None: this merge was already counted (a mark with the same
+        into and the same tip, or one of them unknown), nothing changed."""
         with locked(self.lock):
             data = self.read()
             src, dst = self.entry(data, branch), self.entry(data, into)
-            mark = src.get("merged")
-            if not from_dev and mark and mark["into"] == into and (tip is None or mark.get("tip") in (None, tip)):
+            marks = src.get("merged", [])
+            if not from_dev and any(m["into"] == into and (tip is None or m.get("tip") in (None, tip)) for m in marks):
                 return None
             for t, v in src["tests"].items():
                 dst["tests"][t] = max(dst["tests"].get(t, 0.0), v)
@@ -469,7 +472,7 @@ class Actuality:
             elif not from_dev:
                 dst["ran"] = sorted({*dst["ran"], *src["ran"]})
             if not from_dev:
-                data[branch] = {"tests": {}, "ran": [], "merged": {"into": into, "tip": tip}}
+                data[branch] = {"tests": {}, "ran": [], "merged": [*marks, {"into": into, "tip": tip}]}
             self.write(data)
             return lost
 
@@ -846,14 +849,18 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str =
         print(json.dumps([{"id": t.id, "file": t.file, "tags": sorted(t.tags), "group": t.group_name,
                            "speed": t.speed.name, "median": t.speed.median, "measured": t.speed.runs,
                            "state": runs.state(t.id), "runs": len(runs.by_test.get(t.id, [])),
+                           "filler_runs": sum(1 for r in runs.by_test.get(t.id, []) if r.get("filler")),
                            "actuality": actuality.get(t.id, 0.0), "problems": t.lint()} for t in tests]))
         return 0
     for t in tests:
         n = len(runs.by_test.get(t.id, []))
+        nf = sum(1 for r in runs.by_test.get(t.id, []) if r.get("filler"))
         problems = t.lint()  # once per test: it sorts and joins
         mark = f"  UNCLASSIFIED: {'; '.join(problems)}" if problems else ""
+        filler = f" ({nf} filler)" if nf else ""
         print(f"{t.id}  {t.speed.text()}  [{' '.join(sorted(t.tags))}]  group {t.group_name}  "
-              f"{runs.state(t.id)}, {n} run{'s' * (n != 1)}  actuality {actuality.get(t.id, 0.0):g} on {branch}{mark}")
+              f"{runs.state(t.id)}, {n} run{'s' * (n != 1)}{filler}  actuality {actuality.get(t.id, 0.0):g} on "
+              f"{branch}{mark}")
     print(f"{len(tests)} test{'s' * (len(tests) != 1)}")
     return 0
 
@@ -968,7 +975,7 @@ def draft_task(title: str, body: str, lock: Path) -> str | None:
         with locked(lock):
             same = [x for x in tasks("list") if x["title"] == title and x["status"] not in ("done", "dropped")]
             if same:
-                return f"task #{same[0]['id']} is already there"
+                return f"draft task #{same[0]['id']}: {title} (already open)"
             made = tasks("add", title, "--label", "tests", "--body", body)
             return f"draft task #{made['id']}: {title}"
     except (TestsError, ValueError, KeyError) as e:
@@ -1114,6 +1121,7 @@ def filler(fill: Fill, chosen: list[Test], runs: Runs, run: Run, branch: str | N
         r = results[t.id]
         if r["result"] == "failed" and not frun.over.is_set():
             alone = frun.call(ROOT, t.adapter, [t])[t.id]  # not recorded: the shuffled run's result stands
+            r["alone"] = alone["result"]
             if alone["result"] in OK:
                 r["order"] = True
     lines = []
@@ -1122,10 +1130,12 @@ def filler(fill: Fill, chosen: list[Test], runs: Runs, run: Run, branch: str | N
         r = results[t.id]
         if r.get("order"):
             lines.append(f"filler order-dependent: {t.id} at {runs.head}" + drafted(draft_task(
-                LEAKS.format(t.id), leaks_body(t, runs.head, fill.seed), lock), LEAKS.format(t.id)))
+                LEAKS.format(t.id), leaks_body(t, runs.head, [x for x in order if x.adapter == t.adapter]), lock),
+                LEAKS.format(t.id)))
         elif r["result"] in ("failed", "missing"):
             lines.append(f"filler {r['result']}: {t.id} at {runs.head}" + drafted(draft_task(
-                FIX.format(t.id), fix_body(t, runs.head, r["result"], fill.seed), lock), FIX.format(t.id)))
+                FIX.format(t.id), fix_body(t, runs.head, r["result"], fill.seed, r.get("alone")), lock),
+                FIX.format(t.id)))
         elif r["result"] == TOO_SLOW:
             lines.append(f"filler too-slow: {t.id} at {runs.head}{why_slow(r)}")
         elif r["result"] == TIMEOUT:
@@ -1137,25 +1147,35 @@ def filler(fill: Fill, chosen: list[Test], runs: Runs, run: Run, branch: str | N
 
 
 def drafted(made: str | None, title: str) -> str:
-    """`; draft task #N: ...` after a filler line; without a task, how to add it by hand."""
+    """`; draft task #N: TITLE[ (already open)]` after a filler line; without a task `; no draft task (WHY): ...`,
+    how to add it by hand."""
     if made is None or made.startswith("no task made"):
-        return (f"; {made or 'no tasks bundle'}: add it by hand, `python _echo/echo.py run tasks add \"{title}\" "
+        why = made[len("no task made: "):] if made else "no tasks bundle"
+        return (f"; no draft task ({why}): add it by hand, `python _echo/echo.py run tasks add \"{title}\" "
                 "--label tests`")
     return f"; {made}"
 
 
-def fix_body(t: Test, commit: str, result: str, seed: int) -> str:
+def fix_body(t: Test, commit: str, result: str, seed: int, alone: str | None) -> str:
+    """`alone`: the result of the rerun alone right after (failed only); None: there was none."""
+    how = ("the adapter did not report it" if result == "missing" else
+           f"run again alone right after, it {alone} too" if alone else
+           "not run again alone: the window was over")
     return (f"Test {t.id} ({t.file}) {result} at commit {commit}, run by the filler (tests picked into a run's time "
-            f"left; shuffled with seed {seed}) and again alone right after. Find out whether the code or the test is "
-            "wrong and fix that cause; never loosen or skip the test.")
+            f"left; shuffled with seed {seed}); {how}. Repeat it with `python _echo/echo.py run tests run --id "
+            f"{t.id} --force`. Find out whether the code or the test is wrong and fix that cause; never loosen or "
+            "skip the test.")
 
 
-def leaks_body(t: Test, commit: str, seed: int) -> str:
-    return (f"Test {t.id} ({t.file}) failed at commit {commit} in the filler's shuffled order (seed {seed}; `python "
-            f"_echo/echo.py run tests run --fill --seed {seed}` with the same picks repeats it) and passed run alone "
+def leaks_body(t: Test, commit: str, order: list[Test]) -> str:
+    """`order`: the filler's tests of t's adapter, in the shuffled order they ran in."""
+    ids = " ".join(x.local_id for x in order[:order.index(t) + 1])
+    return (f"Test {t.id} ({t.file}) failed at commit {commit} in the filler's shuffled order and passed run alone "
             "right after: its result depends on the order. It leaks state to the tests after it, or needs state a "
-            "test before it left. Make it (and the tests it meets) clean up after themselves and set up what they "
-            "need.")
+            f"test before it left. The order of adapter {t.adapter} up to it: {ids}. Repeat it with those ids, one "
+            f"per line in that order, in a file IDS: `python _echo/scripts/test-adapters/{t.adapter}.py run IDS "
+            "REPORT` (`run --fill --seed N` picks other tests now: the filler set the actuality of these to 1). "
+            "Make it (and the tests it meets) clean up after themselves and set up what they need.")
 
 
 def cmd_merged(branch: str, into: str, conflicts: bool) -> int:

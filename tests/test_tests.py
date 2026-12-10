@@ -278,6 +278,14 @@ class ActualityTests(unittest.TestCase):
         self.assertEqual(self.store.merged("task", "dev", 0.1, from_dev=False, tip="c2"), 1)
         self.assertEqual(self.store.of("dev"), {"a": 0.8, "b": 1.0})
 
+    def test_a_retry_is_known_after_a_merge_elsewhere(self):
+        self.store.finished("dev", ["a", "b"])
+        self.store.finished("task", ["a"])
+        self.assertEqual(self.store.merged("task", "dev", 0.1, from_dev=False, tip="c1"), 1)
+        self.store.merged("task", "chain", None, from_dev=False, tip="c1")
+        self.assertIsNone(self.store.merged("task", "dev", 0.1, from_dev=False, tip="c1"))  # a retry: a mark each
+        self.assertEqual(self.store.of("dev"), {"a": 1.0, "b": 0.9})
+
     def test_a_merge_elsewhere_carries_runs_and_never_decays(self):
         self.store.finished("dev", ["a", "b"])
         self.store.finished("task", ["a"])
@@ -712,23 +720,36 @@ class TestsBundleTests(unittest.TestCase):
         drafts = {t["title"]: t for t in json.loads(self.echo("run", "tasks", "list", "--json").stdout)}
         self.assertEqual(set(drafts), {"fix test fake:t3", "test fake:t2 leaks state"})
         self.assertEqual({t["status"] for t in drafts.values()}, {"draft"})
-        body = json.loads(self.echo("run", "tasks", "show", str(drafts["test fake:t2 leaks state"]["id"]),
-                                    "--json").stdout)
-        self.assertIn(f"failed at commit {head} in the filler's shuffled order (seed 7",
-                      next(x["text"] for x in body["sections"] if x["name"] == "description"))
+        calls = self.ran()
+        upto = calls[2].split()[:calls[2].split().index("t2") + 1]
+        leaks = self.description(drafts["test fake:t2 leaks state"]["id"])
+        self.assertIn(f"failed at commit {head} in the filler's shuffled order", leaks)
+        self.assertIn(f"The order of adapter fake up to it: {' '.join(upto)}. ", leaks)
+        self.assertIn("_echo/scripts/test-adapters/fake.py run IDS REPORT", leaks)
+        fix = self.description(drafts["fix test fake:t3"]["id"])
+        self.assertIn("run again alone right after, it failed too", fix)
+        self.assertIn("run tests run --id fake:t3 --force", fix)
+        self.assertIn("stale, 2 runs (1 filler)", self.run_tests("list", "--id", "fake:t1").stdout)
         # a filler record proves nothing and fails nothing: check reads the tests as if the filler never ran
         self.assertIn("fake:t3: stale", self.run_tests("check", "--id", "fake:t3").stdout)
         self.assertEqual(self.run_tests("check", "--id", "fake:b1").returncode, 0)
-        calls = self.ran()
         self.assertEqual(calls[1], "b1")
         self.assertEqual(sorted(calls[2].split()), ["t1", "t2", "t3", "t4"])  # never the very-slow one
         self.assertEqual(sorted(calls[3:]), ["t2", "t3"])  # each failure again, alone
         self.assertEqual(self.actuality(), {"fake:b1": 1.0, "fake:t1": 1.0, "fake:t2": 1.0, "fake:t3": 1.0,
                                             "fake:t4": 1.0, "fake:slow1": 1.0})
-        # the same seed, the same order
+        # the same seed, the same order; a failure again: its open draft, no second one
         self.commit("code2.txt")
-        self.run_tests("run", "--id", "fake:b1", "--budget", "60", "--fill", "--seed", "7")
-        self.assertEqual(self.ran()[-1], calls[2])
+        head = git_out(self.repo, "rev-parse", "HEAD")
+        r = self.run_tests("run", "--id", "fake:b1", "--budget", "60", "--fill", "--seed", "7", FAKE_FAIL="t3")
+        self.assertEqual(self.ran()[-2], calls[2])
+        self.assertIn(f"filler failed: fake:t3 at {head}; draft task #{drafts['fix test fake:t3']['id']}: fix test "
+                      "fake:t3 (already open)\n", r.stdout)
+        self.assertEqual(len(json.loads(self.echo("run", "tasks", "list", "--json").stdout)), 2)
+
+    def description(self, task: int) -> str:
+        body = json.loads(self.echo("run", "tasks", "show", str(task), "--json").stdout)
+        return next(x["text"] for x in body["sections"] if x["name"] == "description")
 
     def test_the_filler_runs_after_a_green_pass_and_keeps_the_runs_nots(self):
         self.commit("more.fake", "t1\nt2\nt3\nslow1\n")
@@ -738,6 +759,10 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("filler skipped: the selected tests did not pass", r.stdout)
         self.assertEqual(self.ran()[-1], "b1")  # nothing after the red pass
+        r = self.run_tests("run", "--id", "fake:b1", "--budget", "1", "--fill", FAKE_SLEEP="b1=60")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("filler skipped: the budget is spent", r.stdout)
+        self.assertEqual(self.ran()[-1], "b1")  # nothing after the killed pass
         self.write("wip.txt", "x\n")
         r = self.run_tests("run", "--id", "fake:b1", "--budget", "60", "--fill")
         self.assertIn("filler skipped: uncommitted changes", r.stdout)

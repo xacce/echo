@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -21,9 +22,9 @@ spec = importlib.util.spec_from_file_location("tests_script", SCRIPT)
 tests_script = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tests_script)
 
-# Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_DROP leaves one out of the report,
-# FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on them, FAKE_LOAD=id=U,...
-# reports that CPU load by others over them, the test using the rest of the cores (else an idle machine;
+# Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_LEAK fails ids run with any other,
+# FAKE_DROP leaves one out of the report, FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that
+# long on them, FAKE_LOAD=id=U,... reports that CPU load by others over them, the test using the rest of the cores (else an idle machine;
 # FAKE_NO_LOAD: no load at all). FAKE_GROUPS=id=group,... makes each test's group and reports every group's wall
 # time plus FAKE_OVERHEAD. The run log gets the ids of each call and the folder it ran in: a file per call
 # (calls in parallel folders appending to one file clobber each other on Windows), read back in time order.
@@ -54,7 +55,9 @@ else:
         if i in ids:
             time.sleep(float(sec))
     fail, seconds, load = os.environ.get("FAKE_FAIL", "").split(","), pairs("FAKE_SECONDS"), pairs("FAKE_LOAD")
-    report = {i: {"result": "failed" if i in fail else "passed", "seconds": float(seconds.get(i, 0.1)),
+    leak = os.environ.get("FAKE_LEAK", "").split(",")
+    failed = lambda i: i in fail or (i in leak and len(ids) > 1)
+    report = {i: {"result": "failed" if failed(i) else "passed", "seconds": float(seconds.get(i, 0.1)),
                   **({} if os.environ.get("FAKE_NO_LOAD") else {"load": {"cpu": float(load.get(i, 0)),
                                                                    "own": 1 - float(load.get(i, 0)), "disk": 0.0}})}
               for i in ids if i != os.environ.get("FAKE_DROP")}
@@ -172,6 +175,91 @@ class GroupCostTests(unittest.TestCase):
         results = {"fake:a": {"result": "passed", "seconds": 0.2}, "fake:b": {"result": "skipped"}}
         self.assertEqual(tests_script.group_costs(tests, results, run),
                          [("fake", "g1", 1.0, 0.2, False)])
+
+
+class PickFillerTests(unittest.TestCase):
+    """The filler's pick: lowest actuality first, a group's share, never fewer than 3."""
+
+    def pick(self, tests, actuality, costs, window, seed=0):
+        got = tests_script.pick_filler(tests, {f"fake:{k}": v for k, v in actuality.items()},
+                                       lambda t: costs.get(t.local_id, 1.0), window, random.Random(seed))
+        return [t.local_id for t in got]
+
+    def test_lowest_actuality_first(self):
+        tests = [unit("a"), unit("b"), unit("c"), unit("d")]
+        self.assertEqual(self.pick(tests, {"a": 0.5, "b": 0.1, "c": 0.9, "d": 1.0}, {}, 3), ["b", "a", "c"])
+
+    def test_its_group_gets_half_the_time_left_then_another_group(self):
+        tests = [unit("x", "g"), unit("y", "g"), unit("z", "g"), unit("o", "h"), unit("p", "h")]
+        actuality = {"x": 0.0, "y": 0.1, "z": 0.2, "o": 0.5, "p": 0.6}
+        # window 12: g may take 6 (x, y); then h's lowest o; 3s left: z (no other group fits it)
+        self.assertEqual(self.pick(tests, actuality, dict.fromkeys("xyzop", 3.0), 12), ["x", "y", "o", "z"])
+
+    def test_a_test_that_does_not_fit_gives_way_to_one_that_does(self):
+        tests = [unit("big"), unit("a"), unit("b"), unit("c")]
+        got = self.pick(tests, {"big": 0.0, "a": 0.1, "b": 0.2, "c": 0.3}, {"big": 20.0}, 10)
+        self.assertEqual(got, ["a", "b", "c"])
+
+    def test_never_fewer_than_three(self):
+        tests = [unit("a"), unit("b"), unit("c"), unit("d")]
+        self.assertEqual(self.pick(tests, {"a": 0.4, "b": 0.3, "c": 0.2, "d": 0.1}, {}, 0), ["d", "c", "b"])
+        self.assertEqual(sorted(self.pick(tests[:2], {}, {}, 0)), ["a", "b"])  # fewer in the pool: all of them
+
+    def test_one_group_alone_still_fills_the_window(self):
+        tests = [unit(f"t{i}", "g") for i in range(6)]
+        self.assertEqual(len(self.pick(tests, {}, {}, 4)), 4)
+
+    def test_a_shuffle_keeps_each_group_together(self):
+        tests = [unit("a", "g1"), unit("b", "g1"), unit("c", "g2"), unit("d", "g2"), unit("e")]
+        orders = set()
+        for seed in range(20):
+            got = [t.local_id for t in tests_script.shuffled(tests, random.Random(seed))]
+            self.assertEqual(sorted(got), list("abcde"))
+            for members in ("ab", "cd"):
+                at = sorted(got.index(m) for m in members)
+                self.assertEqual(at[1] - at[0], 1, got)
+            orders.add("".join(got))
+        self.assertGreater(len(orders), 1)
+
+
+class ActualityTests(unittest.TestCase):
+    """The store's rules: a finished run sets 1, a merge takes the max, only a merge into dev decays."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.store = tests_script.Actuality(Path(tmp.name))
+
+    def test_a_merge_into_dev_takes_the_max_then_decays_what_did_not_run(self):
+        self.store.finished("dev", ["a", "b", "c"])
+        self.store.finished("task", ["a"])
+        self.assertEqual(self.store.merged("task", "dev", 0.1, from_dev=False), 2)
+        self.assertEqual(self.store.of("dev"), {"a": 1.0, "b": 0.9, "c": 0.9})
+        self.assertEqual(self.store.merged("task", "dev", 0.2, from_dev=False), 3)  # its runs count once
+        self.assertEqual(self.store.of("dev"), {"a": 0.8, "b": 0.7, "c": 0.7})
+        for _ in range(5):
+            self.store.merged("other", "dev", 0.2, from_dev=False)
+        self.assertEqual(self.store.of("dev"), {"a": 0.0, "b": 0.0, "c": 0.0})  # floor 0
+
+    def test_a_merge_elsewhere_carries_runs_and_never_decays(self):
+        self.store.finished("dev", ["a", "b"])
+        self.store.finished("task", ["a"])
+        self.assertEqual(self.store.merged("task", "chain", None, from_dev=False), 0)
+        self.store.merged("dev", "chain", None, from_dev=True)  # values from dev, not its runs
+        self.assertEqual(self.store.of("chain"), {"a": 1.0, "b": 1.0})
+        self.store.merged("chain", "dev", 0.1, from_dev=False)
+        self.assertEqual(self.store.of("dev"), {"a": 1.0, "b": 0.9})  # b came from dev, did not run in the chain
+
+    def test_a_broken_file_reads_as_empty(self):
+        self.store.path.write_text("{not json", encoding="utf-8")
+        self.assertEqual(self.store.of("dev"), {})
+        self.store.path.write_text(json.dumps({"dev": {"tests": {"a": "x", "b": 2, "c": 0.5}, "ran": "no"}}),
+                                   encoding="utf-8")
+        self.assertEqual(self.store.of("dev"), {"b": 1.0, "c": 0.5})
+
+
+def git_out(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
 
 
 def logged(path: Path) -> list[str]:
@@ -517,6 +605,59 @@ class TestsBundleTests(unittest.TestCase):
         self.assertIn("slower: fake:n1 moved from fast to medium", r.stdout)
         self.assertRegex(self.run_tests("check").stdout, r"tests that became slower on this branch .*\n"
                          r"  fake:n1: fast -> medium at [0-9a-f]{10}")
+
+    def actuality(self, *args: str) -> dict[str, float]:
+        return {t["id"]: t["actuality"] for t in json.loads(self.run_tests("list", "--json", *args).stdout)}
+
+    def test_actuality_per_branch_and_merges(self):
+        self.commit("more.fake", "t1\nt2\n")
+        self.assertEqual(self.run_tests("run").returncode, 0)  # on main, the dev branch here
+        self.assertEqual(self.actuality(), {"fake:b1": 1.0, "fake:t1": 1.0, "fake:t2": 1.0})
+        git(self.repo, "checkout", "-q", "-b", "feat")
+        self.commit("code.txt")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)
+        r = self.run_tests("run", "--id", "fake:t2", "--budget", "1", FAKE_SLEEP="t2=60")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(self.actuality("--branch", "feat"), {"fake:b1": 0, "fake:t1": 1.0, "fake:t2": 0})  # killed
+        self.assertIn("passed, 2 runs  actuality 1 on feat", self.run_tests("list", "--branch", "feat").stdout)
+
+        r = self.run_tests("merged", "feat", "--into", "origin/main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("main took the highest actuality of each test from feat; 2 test(s) not run in feat lost 0.1",
+                      r.stdout)
+        self.assertEqual(self.actuality(), {"fake:b1": 0.9, "fake:t1": 1.0, "fake:t2": 0.9})
+        self.run_tests("merged", "other", "--into", "main", "--conflicts")
+        self.assertEqual(self.actuality(), {"fake:b1": 0.7, "fake:t1": 0.8, "fake:t2": 0.7})
+        r = self.run_tests("merged", "feat", "--into", "chain")
+        self.assertIn("(not the dev branch: nothing decays)", r.stdout)
+        self.assertEqual(self.actuality("--branch", "chain"), {"fake:b1": 0, "fake:t1": 1.0, "fake:t2": 0})
+
+    def test_the_filler_fills_the_time_left_and_never_turns_the_run_red(self):
+        self.commit("more.fake", "t1\nt2\nt3\nt4\nslow1\n")
+        self.assertEqual(self.run_tests("run", FAKE_SECONDS="slow1=20").returncode, 0)  # measured; slow1 very-slow
+        self.commit("code.txt")  # new code: nothing passed on it yet
+        r = self.run_tests("run", "--id", "fake:b1", "--fill")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--fill fills the time --budget leaves", r.stderr)
+        head = git_out(self.repo, "rev-parse", "HEAD")
+        r = self.run_tests("run", "--id", "fake:b1", "--budget", "60", "--fill", "--seed", "7",
+                           FAKE_FAIL="t3", FAKE_LEAK="t2", FAKE_SECONDS="t4=9")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # failures in the filler: never red
+        self.assertIn(f"filler at {head}: 4 test(s), lowest actuality on main first, shuffled (seed 7)", r.stdout)
+        self.assertIn(f"filler failed: fake:t3 at {head}", r.stdout)
+        self.assertIn(f"filler order-dependent: fake:t2 at {head} (failed in the shuffled order, passed alone",
+                      r.stdout)
+        self.assertIn(f"filler too-slow: fake:t4 at {head}", r.stdout)
+        calls = self.ran()
+        self.assertEqual(calls[1], "b1")
+        self.assertEqual(sorted(calls[2].split()), ["t1", "t2", "t3", "t4"])  # never the very-slow one
+        self.assertEqual(sorted(calls[3:]), ["t2", "t3"])  # each failure again, alone
+        self.assertEqual(self.actuality(), {"fake:b1": 1.0, "fake:t1": 1.0, "fake:t2": 1.0, "fake:t3": 1.0,
+                                            "fake:t4": 1.0, "fake:slow1": 1.0})
+        # the same seed, the same order
+        self.commit("code2.txt")
+        self.run_tests("run", "--id", "fake:b1", "--budget", "60", "--fill", "--seed", "7")
+        self.assertEqual(self.ran()[-1], calls[2])
 
     def test_pr_needs_the_task_tests(self):
         self.assertEqual(self.echo("run", "pr", "start", "t1").returncode, 0)

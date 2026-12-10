@@ -10,7 +10,8 @@ run: `dotnet build TARGET`, then `dotnet test TARGET --no-build` filtered to the
 "_groups" adds each group's span: its first test's start to its last test's end within one `dotnet test`
 invocation, summed over invocations (not from the first of one to the last of another, which would include the gap
 between them). TARGET: the first line of `_echo/tests-dotnet.txt` (a .sln or .csproj path); without it dotnet picks
-the one in the repo root.
+the one in the repo root. Order: dotnet test runs in the framework's own order, whatever the order of the ids (a
+filter cannot order), so a shuffled run (the filler's) is not shuffled here.
 """
 import json
 import re

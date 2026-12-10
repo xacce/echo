@@ -202,7 +202,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `unity-limits` | (+file-limits) check: a touched Unity assembly (.asmdef) has at most 10000 lines |
 | `dotnet-limits` | (+file-limits) check: a touched .csproj has at most 10000 lines |
 | `rust-limits` | (+file-limits) check: a touched crate has at most 10000 lines in `src/` |
-| `tests` | (+pr) tag `tests`; a test's speed is measured from its runs (never tagged), load tags, limits scale with the machine's load (psutil), passed runs are not repeated, a PR needs its task's tests passed |
+| `tests` | (+pr) tag `tests`; a test's speed is measured from its runs (never tagged), load tags, limits scale with the machine's load (psutil), passed runs are not repeated, a PR needs its task's tests passed; each test's actuality per branch, merges decay the dev branch's; `run --fill` fills a run's time left with the least actual tests |
 | `tests-dotnet` | (+tests) .NET tests (NUnit, xUnit, MSTest) from C# sources, run with `dotnet test` |
 | `tests-python` | (+tests) Python unittest tests from the sources, tags by `@tags(...)`, a class per process |
 | `agents` | `run agents call|batch`: claude, codex, opencode (or a project script) agents by model and effort, alone or in parallel; session ids and resume for every backend; codex and opencode found outside PATH on Windows |
@@ -291,8 +291,9 @@ Through `python _echo/echo.py run tests`:
 
 | Command | What |
 |---|---|
-| `list [SELECT] [--json]` | tests, measured speed and the median it comes from, tags, group, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs |
-| `run [SELECT] [--force] [--budget S]` | run the selected tests not yet passed on this code; the exclusive pass last (a whole group together when a member is exclusive); over the budget (seconds) the run is killed, exit code 3 |
+| `list [SELECT] [--json] [--branch B]` | tests, measured speed and the median it comes from, tags, group, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs, actuality on B (default: the dev branch) |
+| `run [SELECT] [--force] [--budget S] [--fill [--seed N]] [--branch B]` | run the selected tests not yet passed on this code; the exclusive pass last (a whole group together when a member is exclusive); over the budget (seconds) the run is killed, exit code 3; `--fill`: the time the budget left is filled (below); the run sets the actuality of B (default: the current branch) |
+| `merged BRANCH --into INTO [--conflicts]` | the merger says BRANCH was merged: INTO takes each test's highest actuality; into the dev branch, the tests not run in BRANCH lose 0.1 (0.2 with conflicts) |
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
 | `lint [--staged]` | every test is classified and has no speed tag |
 
@@ -310,6 +311,21 @@ sum, commit), so a group's last wall time weighs it in the next split, and `list
 times share the load of the run itself (its parallel parts included): compare them within one quiet run.
 `list` shows the group. `echo:pre-pr` runs `check --task`: `pr open` refuses while the task's tests have not passed.
 A project adds its own rules the same way, e.g. `trigger add echo:pre-pr scripts/tests.py check --not very-slow`.
+
+Actuality says how recently a test ran on a branch: a number 0..1 per test and branch, kept in
+`<git-common-dir>/echo-tests/actuality.json` next to the runs (local to the clone). A recorded run that finished a
+test (passed, failed, too-slow, skipped) sets it to 1 on the current branch, as does a selected test not run again
+because it passed on this code; a test the budget killed, uncommitted changes and a detached HEAD (without
+`--branch`) change nothing. Squash merges leave no ancestry, so whoever merges calls `run tests merged BRANCH --into
+INTO`: INTO takes the highest value of each test; only a merge into the dev branch decays, every test not run in
+BRANCH (on it or on branches merged into it since its last merge into dev) losing 0.1, 0.2 with `--conflicts`,
+floor 0. `run --fill --budget S` fills the time the selected tests leave: the lowest actuality on the dev branch
+first, then other tests of its group up to 50% of the time left, then the next lowest outside that group, and so on
+(times: last run, else the limit); never very-slow or unmeasured tests; never fewer than 3 (the window grows for
+them). The filler runs shuffled, whole groups in random order (`--seed` repeats an order; adapters run the ids in the
+order given where the framework allows: tests-python does, dotnet test cannot). Its outcomes never change the exit
+code: lines `filler failed|order-dependent|too-slow: ID at COMMIT` are for the caller (order-dependent: failed in
+the shuffle, passed alone right after); a filler test the window kills is not recorded.
 
 A test passed on this code when its latest run on a commit that differs from HEAD only in ignored files passed.
 Ignored files: `_echo/tests-ignore.txt`, one glob per line; default `*.md` and `_echo/*`. Runs with other

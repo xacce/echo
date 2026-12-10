@@ -119,6 +119,17 @@ class RunTests(unittest.TestCase):
             self.assertEqual(set(load), {"cpu", "own", "disk"})
             self.assertTrue(all(0 <= v <= 1 for v in load.values()), load)
 
+    def test_the_ids_run_in_the_order_given(self):
+        order = "import unittest\nfrom pathlib import Path\n\n\nclass Order(unittest.TestCase):\n" + "".join(
+            f"    def test_{n}(self):\n        with open(Path(__file__).with_name('order.log'), 'a') as f:\n"
+            f"            f.write('{n} ')\n\n" for n in "abc")
+        (self.root / "pkg/test_order.py").write_text(order, encoding="utf-8")
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "ids.txt").write_text("".join(f"pkg.test_order.Order.test_{n}\n" for n in "cab"),
+                                             encoding="utf-8")
+            self.adapter("run", str(Path(d) / "ids.txt"), str(Path(d) / "report.json"))
+        self.assertEqual((self.root / "pkg/order.log").read_text(encoding="utf-8"), "c a b ")
+
     def test_isolate_reports_no_group_wall(self):
         # one process per test: the key is the test's id, not its class, so the runner prints no group cost
         (self.root / "_echo/tests-python.json").write_text('{"dirs": ["pkg"], "isolate": "test"}',

@@ -256,13 +256,13 @@
   "items": {
    "file:knowledge/tests.md": "dc9cd72be8dafd83",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "dd91b3a1bf0ddf4b",
+   "file:scripts/tests.py": "38dc3605f61cbfaf",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "8"
+  "version": "9"
  },
  "tests-python": {
   "includes": [

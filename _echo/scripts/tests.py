@@ -325,7 +325,8 @@ class Runs:
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     rec = json.loads(line)
-                    self.by_test.setdefault(rec["test"], []).append(rec)
+                    if "test" in rec:  # a record of another shape (a group's cost from another version) is no test's run
+                        self.by_test.setdefault(rec["test"], []).append(rec)
         self.by_group = self.read_groups()
 
     def same_code(self, commit: str) -> bool:

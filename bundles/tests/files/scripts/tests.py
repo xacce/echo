@@ -1458,9 +1458,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--no-decay", action="store_true")
     s = sub.add_parser("lint"); s.add_argument("--staged", action="store_true")
     sub.add_parser("deps")
-    s = sub.add_parser("adapter")
-    s.add_argument("action", choices=["check"])
-    s.add_argument("name", help="an adapter's name: echo-tests/adapters/NAME.py or _echo/scripts/test-adapters/NAME.py")
+    s = sub.add_parser("adapter").add_subparsers(dest="adapter_cmd", required=True)
+    s.add_parser("check", help="run the adapter's `list` and one `run`; says what breaks the contract").add_argument(
+        "name", help="an adapter's name: echo-tests/adapters/NAME.py or _echo/scripts/test-adapters/NAME.py")
     args = p.parse_args(argv)
     if args.cmd == "deps":
         return cmd_deps()

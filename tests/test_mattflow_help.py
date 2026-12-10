@@ -20,7 +20,7 @@ class MattFlowHelpTests(unittest.TestCase):
     def capture(self, *argv) -> tuple[int, str, str]:
         """(exit code, stdout, stderr) of `main(argv)`; main reconfigures the streams, so they are wrappers."""
         streams = [io.BytesIO(), io.BytesIO()]
-        wrappers = [io.TextIOWrapper(b, encoding="utf-8") for b in streams]
+        wrappers = [io.TextIOWrapper(b, encoding="utf-8", newline="\n") for b in streams]  # no \r\n on Windows
         with mock.patch.object(sys, "stdout", wrappers[0]), mock.patch.object(sys, "stderr", wrappers[1]):
             code = self.flow.main(list(argv))
         for w in wrappers:

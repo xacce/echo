@@ -466,7 +466,8 @@ def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None
     branch); env: more for the run (it may name its own ECHO_TESTS_NOT)."""
     if not has_tests():
         return 0, ""
-    env = {**({"ECHO_TESTS_NOT": NEVER} if never else {}), **({"ECHO_PR_BASE": base} if base else {}), **(env or {})}
+    # named either way: never what the runner's own environment carries
+    env = {"ECHO_TESTS_NOT": NEVER if never else "", **({"ECHO_PR_BASE": base} if base else {}), **(env or {})}
     args = (*select, *(("--budget", f"{budget:g}") if budget else ()))
     r = echo("tests", "run", *args, cwd=cwd, env=env, check=False)
     out = (r.stdout + r.stderr).strip()
@@ -537,6 +538,16 @@ def prepare_tests(data: dict) -> dict:
     if work is None or not work["fields"].get("slot"):
         raise FlowError("the tests task has no work task with a slot")
     return {"agent": "script", "model": str(TESTS_AGENT), "cwd": work["fields"]["slot"], "input": "tests"}
+
+
+def dev_base(cwd: Path) -> str:
+    """The dev branch as --task compares with it: named, never left to an ECHO_PR_BASE the runner's own
+    environment may carry."""
+    dev = dev_branch()
+    if has_origin(cwd):
+        git("fetch", "-q", "origin", dev, cwd=cwd)
+        return f"origin/{dev}"
+    return dev
 
 
 def chain_base(cwd: Path, chain: str) -> str:
@@ -808,7 +819,7 @@ def finish_end(data: dict) -> None:
     budget = end_budget()
     label = f"chain:{task['fields']['chain'].split('/', 1)[1]}"
     # the chain's tests, fast and medium, against the dev branch; passed ones are not run again; green: the filler
-    rc, out = suite(cwd, "--task", "--fill", budget=budget, full=True,
+    rc, out = suite(cwd, "--task", "--fill", base=dev_base(cwd), budget=budget, full=True,
                     env={"ECHO_TESTS_NOT": ",".join(END_NOT), "ECHO_TESTS_LABEL": label})
     if rc:
         rounds = task["fields"].get("test_rounds", 0) + 1

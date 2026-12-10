@@ -165,8 +165,8 @@ class MattFlowTests(unittest.TestCase):
         e = {**os.environ, "AGENT_LOG": str(self.agent_log), "ECHO_GH": str(self.tmp / "gh.py"),
              "FAKE_GH_LOG": str(self.gh_log), "FAKE_GH_STATE": str(self.tmp / "gh.json"),
              "FAKE_GH_CLONE": str(self.clone)}
-        for k in ("ECHO_ROOT", "ECHO_TASK_SCOPE"):
-            e.pop(k, None)
+        for k in ("ECHO_ROOT", "ECHO_TASK_SCOPE", "ECHO_PR_BASE", "ECHO_TESTS_NOT", "ECHO_TESTS_LABEL"):
+            e.pop(k, None)  # a pipeline running these tests sets them for its own repo
         return e
 
     def run_echo(self, *args) -> str:
@@ -487,11 +487,11 @@ class HandInTests(TestsBundleChain):
 
         self.assertEqual({t: self.task(t)["status"] for t in range(1, 5)}, dict.fromkeys(range(1, 5), "done"), log)
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([(c["task"], c["resume"]) for c in calls],
-                         [(1, False), (1, True), (3, False), (4, False), (4, True)])
-        self.assertIn("fast and medium", calls[3]["prompt"])
-        self.assertNotIn("slow tests", calls[3]["prompt"])
-        self.assertIn("took over 8s together and were killed", calls[4]["prompt"])  # over: back to make them faster
+        # the work's tests pass at once (no red round); the chain-end goes back once, over the budget
+        self.assertEqual([(c["task"], c["resume"]) for c in calls], [(1, False), (3, False), (4, False), (4, True)])
+        self.assertIn("fast and medium", calls[2]["prompt"])
+        self.assertNotIn("slow tests", calls[2]["prompt"])
+        self.assertIn("took over 8s together and were killed", calls[3]["prompt"])  # over: back to make them faster
         runs = self.run_log.read_text(encoding="utf-8").split("\n")[:-1]
         self.assertNotIn("s1", " ".join(runs))  # slow tests run at release, not here
         self.assertNotIn("v1", " ".join(runs[2:]))  # very-slow: only the work's own run

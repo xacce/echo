@@ -341,6 +341,17 @@ def moved_here(tests: list[Test], runs: "Runs") -> list[str]:
             for rec in runs.by_test.get(t.id, []) if rec.get("moved") and rec["commit"] in mine]
 
 
+def journal_record(line: str) -> dict | None:
+    """A test's run from a line of runs.jsonl; None for anything else: the journal is shared by every worktree and
+    slot of the clone, whose tests bundles may be other versions writing other records (or a torn last line)."""
+    try:
+        rec = json.loads(line)
+    except ValueError:
+        return None
+    ok = isinstance(rec, dict) and all(isinstance(rec.get(k), str) for k in ("test", "commit", "result"))
+    return rec if ok else None
+
+
 class Runs:
     """The run journal and what it proves about HEAD."""
 
@@ -356,8 +367,8 @@ class Runs:
         self.actuality = Actuality(self.path.parent)
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    rec = json.loads(line)
+                rec = journal_record(line)
+                if rec:
                     self.by_test.setdefault(rec["test"], []).append(rec)
         self.by_group = self.read_groups()
 

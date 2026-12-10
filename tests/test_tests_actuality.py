@@ -66,6 +66,14 @@ class ActualityTests(unittest.TestCase):
         self.assertEqual(store["dev"]["tests"], {"fake:a": 1.0})
         self.assertEqual(store["task/2"]["tests"], {"fake:b": 1.0})  # dev's gain is not task/2's
 
+    def test_the_shared_journal_skips_what_another_bundle_version_wrote(self):
+        """runs.jsonl is shared by every worktree of the clone; another branch's tests bundle may write other records."""
+        run = {"test": "fake:a", "commit": "c1", "result": "passed", "seconds": 0.1}
+        self.assertEqual(script.journal_record(json.dumps(run)), run)
+        for line in ('{"adapter": "python", "group": "G", "commit": "c1", "wall": 1.0}', '{"test": "fake:a"}',
+                     '{"test": 3, "commit": "c1", "result": "passed"}', "[1]", '{"test": "fake:a", "comm', ""):
+            self.assertIsNone(script.journal_record(line), line)
+
     def test_a_branch_merged_into_itself_is_refused(self):
         with self.assertRaises(script.TestsError):
             script.merge({}, "dev", "dev", script.DECAY)

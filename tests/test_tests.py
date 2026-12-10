@@ -618,8 +618,8 @@ class TestsBundleTests(unittest.TestCase):
             self.commit(name)
             r = self.run_tests("run", FAKE_SECONDS="t1=20")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("slower: fake:t1 moved from medium to very-slow (20.00s, median of 5); task #1 is already "
-                      "there", r.stdout)
+        self.assertIn("slower: fake:t1 moved from medium to very-slow (20.00s, median of 5); draft task #1: make "
+                      "test fake:t1 faster (already open)\n", r.stdout)
         made = json.loads(self.echo("run", "tasks", "list", "--json").stdout)
         self.assertEqual([t["title"] for t in made], ["make test fake:t1 faster"])  # one draft, not two
 

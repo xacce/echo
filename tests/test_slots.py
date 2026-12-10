@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -7,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git, tags
+from tests.helpers import git
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -48,25 +49,36 @@ def out(root: Path, *args: str) -> str:
 
 
 class SlotTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # the installed and pushed repo is made once (git add and commit of the install take seconds); each test copies it
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.template = Path(tmp.name).resolve()
+        origin, repo = cls.template / "origin.git", cls.template / "repo"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        install(SOURCE, repo, ["slots"])
+        with (repo / "CLAUDE.md").open("a", encoding="utf-8") as f:
+            f.write("echo-slots: 2\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "echo")
+        git(repo, "remote", "add", "origin", str(origin))
+        git(repo, "push", "-q", "-u", "origin", "main")
+        git(repo, "remote", "set-head", "origin", "main")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()  # TEMP may be an 8.3 short path; git reports long ones
         self.origin = self.tmp / "origin.git"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
         self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q", "-b", "main")
-        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
-            git(self.repo, "config", k, v)
-        install(SOURCE, self.repo, ["slots"])
-        with (self.repo / "CLAUDE.md").open("a", encoding="utf-8") as f:
-            f.write("echo-slots: 2\n")
-        git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-q", "-m", "echo")
-        git(self.repo, "remote", "add", "origin", str(self.origin))
-        git(self.repo, "push", "-q", "-u", "origin", "main")
-        git(self.repo, "remote", "set-head", "origin", "main")
+        shutil.copytree(self.template / "origin.git", self.origin)
+        shutil.copytree(self.template / "repo", self.repo)
+        git(self.repo, "remote", "set-url", "origin", str(self.origin))
         (self.tmp / "fake_gh.py").write_text(FAKE_GH, encoding="utf-8")
         self.log = self.tmp / "gh.log"
         self.slots = self.tmp / "repo.slots"
@@ -87,7 +99,6 @@ class SlotTests(unittest.TestCase):
         git(where, "add", name)
         return subprocess.run(["git", "-C", str(where), "commit", "-q", "-m", name], capture_output=True, text=True)
 
-    @tags("very-slow")
     def test_full_cycle(self):
         r = self.pr_cmd("start", "t1")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -124,7 +135,6 @@ class SlotTests(unittest.TestCase):
         self.assertIn("reserved slot 1 for t3", r.stdout)
         self.assertEqual(out(slot1, "log", "-1", "--format=%s"), "echo")  # fresh branch from main
 
-    @tags("very-slow")
     def test_base_branch_keep_slot_and_continue(self):
         subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "main:refs/heads/chain/x"], check=True,
                        env={**os.environ, "ECHO_PR_PUSH": "1"})
@@ -141,7 +151,6 @@ class SlotTests(unittest.TestCase):
         self.assertIn("branch task/t1 continued from origin/task/t1", r.stdout, r.stderr)
         self.assertEqual(out(slot1, "log", "-1", "--format=%s"), "a.txt")
 
-    @tags("very-slow")
     def test_guard_and_release(self):
         self.slots_cmd("reserve", "t1")
         slot1 = self.slots / "1"
@@ -175,7 +184,6 @@ class SlotTests(unittest.TestCase):
         self.assertEqual(self.slots_cmd("release", "--force", cwd=slot1).returncode, 0)
         self.assertFalse((slot1 / "dirty.txt").exists())
 
-    @tags("very-slow")
     def test_main_checkout_commits_pass_and_count_default(self):
         self.assertEqual(self.commit(self.repo, "direct.txt").returncode, 0)
         (self.repo / "CLAUDE.md").write_text("Before any task, read `_echo/index.md` and follow it.\n", encoding="utf-8")
@@ -199,7 +207,6 @@ class SlotTests(unittest.TestCase):
         p = self.tmp / "slot.log"
         return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
 
-    @tags("very-slow")
     def test_slot_scripts(self):
         self.assertIn("slot scripts: none; add one with", self.slots_cmd("status").stdout)
         self.bind_slot_script()
@@ -234,7 +241,20 @@ class SlotTests(unittest.TestCase):
         self.assertIn("warning: echo:slot-released failed (the slot is free)", r.stderr)
         self.assertIn("slot 1: free", self.slots_cmd("status").stdout)
 
-    @tags("slow")
+    def test_status_shows_a_slot_held_by_a_suspended_chain(self):
+        install(SOURCE, self.repo, ["tasks"])
+        tasks = lambda *a: self.script("tasks", *a, ECHO_TASK_SCOPE="")  # noqa: E731
+        for title in ("API", "Login"):
+            tasks("add", title, *(["--dep", "1"] if title == "Login" else []))
+        tasks("release", "2")
+        self.assertEqual(self.slots_cmd("reserve", "t1").returncode, 0)
+        self.assertNotIn("suspended", self.slots_cmd("status").stdout)
+        tasks("chain", "2", "suspend")
+        self.assertIn("slot 1: reserved: t1 on task/t1 since", self.slots_cmd("status").stdout)
+        self.assertIn(", held by suspended chain #2", self.slots_cmd("status").stdout)
+        tasks("chain", "2", "resume")
+        self.assertNotIn("suspended", self.slots_cmd("status").stdout)
+
     def test_failed_preparation_keeps_the_slot(self):
         self.bind_slot_script()
         env = {"SLOT_LOG": str(self.tmp / "slot.log")}
@@ -254,7 +274,6 @@ class SlotTests(unittest.TestCase):
         r = self.slots_cmd("prepare", **env)
         self.assertIn("slot 1: reserved, skipped\nslot 2: prepared", r.stdout)
 
-    @tags("slow")
     def test_verify(self):
         def verify(body: str, head: str = "task/t1") -> subprocess.CompletedProcess:
             return self.pr_cmd("verify", "7", FAKE_GH_VIEW=json.dumps({"body": body, "headRefName": head}))

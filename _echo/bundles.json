@@ -58,17 +58,17 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "ac2fd509aca18a0b",
-   "file:scripts/mattflow.py": "0c2fc725465939d0",
+   "file:knowledge/matt-flow.md": "1ef11b94a79eea74",
+   "file:scripts/mattflow.py": "c70485f29592b31f",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
    "file:scripts/tasks.d/matt-flow.json": "586a24fc6b178bb8",
-   "file:skills/plan-tasks/SKILL.md": "34f2ec33f8ca2334",
+   "file:skills/plan-tasks/SKILL.md": "0b425ba2ce870f1e",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound"
   },
-  "version": "10"
+  "version": "13"
  },
  "mattpocock-skills": {
   "includes": [
@@ -195,12 +195,12 @@
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "63a398fc7fee732b",
-   "file:scripts/runner.py": "78db45b77ddf2b76",
+   "file:knowledge/runner.md": "ce58296386b6f204",
+   "file:scripts/runner.py": "463b60c28b485a93",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "e404733753647f6a"
+   "file:scripts/runner_lib/loop.py": "8dea63bbefe6cf16"
   },
-  "version": "11"
+  "version": "13"
  },
  "slots": {
   "includes": [
@@ -208,12 +208,12 @@
   ],
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
-   "file:knowledge/slots.md": "c389133a56af1ecf",
-   "file:scripts/slots.py": "48aea989f417c4bc",
+   "file:knowledge/slots.md": "d46b05eeccd9bc89",
+   "file:scripts/slots.py": "e3d274b283d0f1bd",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "studio": {
   "includes": [],
@@ -224,12 +224,12 @@
    "file:scripts/studio_lib/client.py": "f517aaac8c82b5b0",
    "file:scripts/studio_lib/detach.py": "10496b0489d9265c",
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
-   "file:scripts/studio_lib/server.py": "72d19f36ba791fad",
+   "file:scripts/studio_lib/server.py": "def2f0268ddaf3a3",
    "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
-   "file:scripts/studio_lib/static/studio.css": "32b1a04a7ee3ec4d",
-   "file:scripts/studio_lib/static/studio.js": "9c8aa7f4ba2683b6"
+   "file:scripts/studio_lib/static/studio.css": "33d9975bfa935227",
+   "file:scripts/studio_lib/static/studio.js": "c809cb4b84e53e38"
   },
-  "version": "5"
+  "version": "8"
  },
  "tasks": {
   "includes": [
@@ -238,40 +238,40 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "e8796b4bd4c45160",
+   "file:knowledge/tasks.md": "9ca14384d7e11795",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "01f30ffe3e9b2948",
+   "file:scripts/tasks.py": "2e56552288fc2f66",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "c4b78355d9bd5531",
-   "file:skills/tasks/SKILL.md": "f187e8724774b8c2",
+   "file:scripts/tasks_lib/store.py": "73d1d15e325a85fc",
+   "file:skills/tasks/SKILL.md": "3ea45154f35aaf52",
    "skill:tasks tasks *": "bound"
   },
-  "version": "8"
+  "version": "10"
  },
  "tests": {
   "includes": [
    "pr"
   ],
   "items": {
-   "file:knowledge/tests.md": "2e571fac5c495255",
+   "file:knowledge/tests.md": "6ffe58c7c2538f3c",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "94889cd4a317246b",
+   "file:scripts/tests.py": "2ffadd18f7b94ce7",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "5"
+  "version": "6"
  },
  "tests-python": {
   "includes": [
    "tests"
   ],
   "items": {
-   "file:knowledge/tests-python.md": "0a7d1c43ef0e9030",
-   "file:scripts/test-adapters/python.py": "22c4aaa7e9e4096c"
+   "file:knowledge/tests-python.md": "710b88c9be70f6a9",
+   "file:scripts/test-adapters/python.py": "d4f22a3553927ad4"
   },
-  "version": "2"
+  "version": "3"
  }
 }

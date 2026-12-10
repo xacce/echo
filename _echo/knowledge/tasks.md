@@ -10,3 +10,7 @@ finding (`run tasks finding ID "text"`) = only a note on your own task's chain f
 backlog item = task labelled backlog: no chain/deps/test wishes/model, never released or run; `list --backlog` newest first
 sort out: chain made from items -> `run tasks backlog close ID --by CHAIN` each (`backlog reopen ID` undoes; do it when the chain is dropped: a closed item is not in `list --backlog`), or `move ID dropped --reason`
 cancel: `run tasks move ID dropped --reason "..."`; running agent stopped
+suspend chain: `run tasks chain ID suspend` (ID: root or any task of it); runner starts no task/next step, running task finishes its step then waits; statuses stay; `resume` continues; `list`/`show` mark it, `run tasks chains` lists them; slots stay reserved; a task added to a dynamic chain is held too
+release but keep out: `run tasks release ID --suspended`, later `chain ID resume`
+priority: field `priority`, integer -10..10 (others refused), default 0; `run tasks field ID priority N`; `release ID --priority N` = every unfinished task of chain, replaces own, 0 removes; mattflow plan per task/plan; runner draws a level among ready open tasks, weight 1.5**N per level (not per task), then lowest id of level: higher more often, low still taken; resumes + `repeat` go first, !by priority; `list` shows `pN`, flags a non-priority value (counts 0)
+not a draft-reset: suspend instead of moving open tasks back to draft and releasing again

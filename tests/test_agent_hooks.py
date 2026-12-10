@@ -79,7 +79,10 @@ class HookPlacementTests(unittest.TestCase):
         prompt = local.hook_command("hook prompt")
         for name in local.HOOK_FILES:
             data = read(self.root / name)
-            data["hooks"]["UserPromptSubmit"] = [{"hooks": [{"type": "command", "command": prompt}]}]
+            data["hooks"]["UserPromptSubmit"] = [
+                {"hooks": [{"type": "command", "command": prompt}]},          # echo's per-prompt hook
+                {"hooks": [{"type": "command", "command": "echo my prompt"}]},  # the project's own, same event
+            ]
             data["hooks"]["PreToolUse"] = [{"hooks": [{"type": "command", "command": "echo foreign"}]}]
             (self.root / name).write_text(json.dumps(data, indent=2), encoding="utf-8")
         rec = bundles.load_record(self.proj)
@@ -91,7 +94,8 @@ class HookPlacementTests(unittest.TestCase):
         self.assertIn("upgraded catalog 8 -> 9", out)
         for name in local.HOOK_FILES:
             data = read(self.root / name)
-            self.assertNotIn("UserPromptSubmit", data["hooks"], name)  # echo's per-prompt hook is gone
+            # echo's per-prompt hook is gone; the project's own UserPromptSubmit hook stays
+            self.assertEqual(commands(data, "UserPromptSubmit"), ["echo my prompt"], name)
             self.assertIn(SESSION, commands(data, "SessionStart"), name)  # the session hook stays
             self.assertEqual(commands(data, "PreToolUse"), ["echo foreign"], name)  # the project's hook stays
         # the user's own SessionStart hook sits next to echo's, untouched
@@ -181,6 +185,8 @@ class HookPlacementTests(unittest.TestCase):
         self.assertEqual(echo(self.root, "hook", "session", job="task", stdin={"source": "compact"}),
                          index.render(self.proj))
         self.assertEqual(echo(self.root, "hook", "session", job="tool"), "")
+        # an old stub still calling `hook prompt` prints nothing and never blocks the prompt
+        self.assertEqual(echo(self.root, "hook", "prompt", stdin={"prompt": "fix the login page please"}), "")
         # the first prompt of a codex/opencode task carries the index: not again on its start, but after a compaction
         given = {"ECHO_AGENT_INDEX": "prompt"}
         self.assertEqual(echo(self.root, "hook", "session", job="task", stdin={"source": "startup"}, **given), "")

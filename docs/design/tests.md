@@ -26,6 +26,8 @@ a run journal and a check.
 - Runs are local: `<git-common-dir>/echo-tests/runs.jsonl`, shared by worktrees and slots, never pushed.
   Reviewers and CI do not see them.
 - Runs on a tree with uncommitted non-ignored changes are not recorded: their commit would not be the code.
+- A run takes a budget in seconds (`--budget S`): over it the run is killed and exits 3. A run that would take long
+  borrows free prepared slots and runs in parallel by itself.
 - One core bundle `tests` (journal, selection, checks) and one bundle per language with an adapter script.
   Adapters are found by folder, `_echo/scripts/test-adapters/*.py`, so a project adds its own runner by
   dropping a script there. First language: .NET (`tests-dotnet`), tests found by reading the C# sources (no

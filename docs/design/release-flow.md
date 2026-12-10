@@ -40,6 +40,17 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   the chain's tests, the filler's at least 3 tests may run past them; a filler that did not run is written into the
   task. Slow tests run at release (built, #66).
 
+### A work task's own tests (task type `tests`; built, #35)
+
+- A `tests` task is made with the work task and has no model: in the work's slot a script runs the tests of the
+  files the work changed (`run tests run --task`, every speed) within 5 minutes, then the project's tests but slow
+  and very-slow (an unmeasured test counts as very-slow outside its task), within 5 minutes too.
+- Red: the failures go into the work task (`tests`, `other tests`), the work repeats in its session, and the
+  `tests` task runs again when the work is done; 99 rounds, then blocked.
+- The work's own tests over the budget: red, the agent makes them faster.
+- The project's tests over the budget are not the agent's fault: the agent picks the tests that matter
+  (`run mattflow pick ID ...`, ids from `run tests list`) and from then on those run instead, within 3 minutes.
+
 ### Filler
 
 - At least 3 tests, always: when the window is smaller, it grows to fit 3. More while the window lasts.
@@ -90,6 +101,14 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   `run tests merged CHAIN --into DEV [--conflicts]`, `echo:merged-dev CHAIN COMMIT` (the PR's merge commit from gh,
   dev's head as the fallback; neither known: not fired, written down), the chain's branch deleted; each step is
   written into the task and never undoes the merge. `run mattflow finish-merge TASK` reruns what a cut finish left.
+
+### Sync (task type `sync`; built, #62)
+
+- A sync pulls dev into a running chain on request: the branches of the chain's work tasks in progress are merged
+  too. Each task branch's tests run once at prepare, before that merge.
+- After it, only a test that was green at prepare and is red now goes back to the sync's agent. A test that was
+  already red is that task's unfinished work (it has not built it yet): the sync's result lists it and the task
+  keeps it, and the sync does not wait for it. On the chain's branch any red goes back.
 
 ### Release (task type `release`)
 

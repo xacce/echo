@@ -260,7 +260,7 @@ class HookTests(unittest.TestCase):
         self.assertFalse(lock.exists())
 
     def test_echo_commands_run_the_check(self):
-        """Every echo command but `trigger` (the stubs' own call) and the agent's hook run the check first."""
+        """Every echo command but `trigger` (the stubs' own call) runs the check first."""
         self.branch_with("sources", "_echo/bundles/new/bundle.json")
         self.run_git("reset", "-q", "--hard", "sources")
         fired = self.bind_fired()
@@ -272,12 +272,38 @@ class HookTests(unittest.TestCase):
             self.assertEqual(fired(), 1)
             echo.run(echo._parser().parse_args([*root, "version"]))
             self.assertEqual(fired(), 1)
-            (self.root / ".git" / triggers.SEEN).unlink()
-            (self.root / ".git" / "fail").touch()
-            with contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(echo._hook(self.root, ["hook", "session"]), 0)
-        self.assertEqual(fired(), 2)
-        self.assertEqual(err.getvalue(), "")  # the agent's hook says nothing, even of a failure
+
+    def test_a_bad_triggers_txt_fails_no_echo_command(self):
+        self.branch_with("sources", "_echo/bundles/new/bundle.json")
+        self.run_git("reset", "-q", "--hard", "sources")
+        with open(self.root / "_echo/triggers.txt", "a", encoding="utf-8") as f:
+            f.write("git:post-merge\n")  # one field: triggers.txt cannot be read
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(echo.run(echo._parser().parse_args(["--root", str(self.root), "version"])), 0)
+        self.assertIn("echo: echo:bundles-changed failed: ", err.getvalue())
+        self.assertTrue(triggers.bundles_changed(self.proj))  # not seen: it fires again once fixed
+
+    def test_the_agents_hook_never_waits_for_the_scripts(self):
+        """The hook (its caller kills it after a while) starts the check detached and returns: the script still
+        waits for `.git/go` when it is back."""
+        self.branch_with("sources", "_echo/bundles/new/bundle.json")
+        self.run_git("reset", "-q", "--hard", "sources")
+        log = self.root / ".git" / "fired.log"
+        s = write_check(self.root, "slow.py", "import pathlib, sys, time\ngo = pathlib.Path(sys.argv[1]).with_name('go')\n"
+                        "end = time.time() + 30\nwhile not go.exists() and time.time() < end:\n    time.sleep(0.05)\n"
+                        "print('fired', file=open(sys.argv[1], 'a'))")
+        triggers.add(self.proj, Binding("echo:bundles-changed", s, (log.as_posix(),)))
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(echo._hook(self.root, ["hook", "session"]), 0)
+        self.assertFalse(log.exists())
+        self.assertEqual(out.getvalue() + err.getvalue(), "")
+        (self.root / ".git" / "go").touch()
+        lock, end = self.root / ".git" / (triggers.SEEN + ".lock"), time.time() + 30
+        while (triggers.bundles_changed(self.proj) or lock.exists()) and time.time() < end:
+            time.sleep(0.1)  # the detached check ends: its state is written, its lock gone
+        self.assertFalse(triggers.bundles_changed(self.proj))
+        self.assertFalse(lock.exists())
+        self.assertEqual(log.read_text(encoding="utf-8"), "fired\n")
 
     def other_dir(self) -> Path:
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)

@@ -60,6 +60,8 @@ def _parser() -> argparse.ArgumentParser:
         s.add_argument("args", nargs=argparse.REMAINDER)
     t.add_parser("list")
     t.add_parser("install", help="write git hook stubs for the triggers in _echo/triggers.txt")
+    t.add_parser("check", help="fire echo:bundles-changed if the bundles in HEAD differ from the last state this "
+                 "worktree saw (every other echo command runs it first)")
     s = t.add_parser("run"); s.add_argument("trigger"); s.add_argument("args", nargs=argparse.REMAINDER)
 
     b = sub.add_parser("bundle").add_subparsers(dest="bundle_cmd", required=True)
@@ -92,11 +94,23 @@ def _catalog_alias(argv: list[str]) -> tuple[Path | None, list[str]] | None:
     return (root, argv[i:]) if i < len(argv) and argv[i] in CATALOG_COMMANDS else None
 
 
-def _bundles_check(proj, quiet: bool = False) -> None:
+def _bundles_check(proj) -> None:
     """What no git hook saw (`reset --hard`, a fresh clone, the team's hooksPath) fires on echo's next command."""
     for e in triggers.fire_if_bundles_changed(proj):
-        if not quiet:
-            print(f"echo: echo:bundles-changed failed: {e}", file=sys.stderr)
+        print(f"echo: echo:bundles-changed failed: {e}", file=sys.stderr)
+
+
+def _bundles_check_later(proj) -> None:
+    """The agent's hook never waits for the scripts (its caller kills it, and the lock would stay): with a change
+    pending it starts `trigger check` detached, says nothing, and the next echo command says a failure."""
+    try:
+        if not triggers.bundles_changed(proj):
+            return
+        flags = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}             if os.name == "nt" else {"start_new_session": True}
+        subprocess.Popen([sys.executable, str(proj.echo_dir / "echo.py"), "--root", str(proj.root), "trigger", "check"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
+    except Exception:  # noqa: BLE001 - a hook never fails
+        pass
 
 
 def _run_catalog(root: Path | None, args: list[str]) -> int:
@@ -116,7 +130,7 @@ def _hook(root: Path | None, args: list[str]) -> int:
     shows the person an error, and exit 2 on a prompt hook blocks their prompt."""
     try:
         proj = Project(root or _git_root())
-        _bundles_check(proj, quiet=True)
+        _bundles_check_later(proj)
         script = proj.scripts_dir / "catalog.py"
         if script.exists():
             sys.stdout.flush()
@@ -157,6 +171,8 @@ def _trigger(proj, args) -> int:
             print(bd.line())
     elif args.trigger_cmd == "install":
         print("hooks: " + (", ".join(triggers.install_hooks(proj)) or "(none)"))
+    elif args.trigger_cmd == "check":
+        _bundles_check(proj)
     else:
         stdin = b"" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.buffer.read()
         errors = triggers.run(proj, args.trigger, _rest(args.args), stdin)
@@ -240,8 +256,10 @@ def run(args) -> int:
     proj = Project(args.root or _git_root())
     if args.cmd == "trigger":  # the stubs' own call, and the check's: never a second check inside
         return _trigger(proj, args)
-    # `run catalog hook` is the agent's hook (agents' index): quiet, as `_hook`
-    _bundles_check(proj, quiet=args.cmd == "run" and args.name == "catalog" and args.args[:1] == ["hook"])
+    if args.cmd == "run" and args.name == "catalog" and args.args[:1] == ["hook"]:
+        _bundles_check_later(proj)  # the agent's hook (agents' index), as `_hook`
+    else:
+        _bundles_check(proj)
     if args.cmd == "migrations":
         return _migrations(proj, args)
     if args.cmd == "bundle":

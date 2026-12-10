@@ -167,25 +167,39 @@ def _claim(lock: Path) -> bool:
     return False
 
 
+def _bundles_state(project) -> tuple[Path, str] | None:
+    """(the state file of this worktree, the bundle state of HEAD); None with no echo installed (as the stub), out
+    of a git checkout or with no commit yet."""
+    if not (project.echo_dir / "echo.py").exists():
+        return None
+    try:
+        return git_path(project, SEEN), _git(project.root, "ls-tree", "HEAD", "--", *bundle_paths(project)).rstrip("\n")
+    except EchoError:
+        return None
+
+
+def bundles_changed(project) -> bool:
+    """The bundle state of HEAD differs from the last one this worktree saw, or none was seen: two git calls."""
+    st = _bundles_state(project)
+    return st is not None and not (st[0].exists() and st[0].read_text(encoding="utf-8").rstrip("\n") == st[1])
+
+
 def fire_if_bundles_changed(project) -> list[str]:
     """The stubs' check in Python, for what runs no hook (`reset --hard`, a fresh clone, the team's hooks): the
     bundle state of HEAD differs from the last one seen in this worktree (or none was seen) -> echo:bundles-changed;
-    once every script passed the state is seen. Returns the failed scripts' error texts. The value is byte for byte
-    the stubs' one; a run already going (the lock) is left to finish."""
-    if not (project.echo_dir / "echo.py").exists():
-        return []  # as the stub: no echo installed in this checkout
-    try:
-        seen = git_path(project, SEEN)
-        now = _git(project.root, "ls-tree", "HEAD", "--", *bundle_paths(project)).rstrip("\n")
-    except EchoError:
-        return []  # not a git checkout, or no commit yet
-    if seen.exists() and seen.read_text(encoding="utf-8").rstrip("\n") == now:
+    once every script passed the state is seen. Returns the error texts (a bad triggers.txt is one), never raises
+    them. The value is byte for byte the stubs' one; a run already going (the lock) is left to finish."""
+    if not bundles_changed(project):
         return []
+    seen, now = _bundles_state(project)
     lock = seen.with_name(SEEN + ".lock")
     if not _claim(lock):
         return []
     try:
-        errors = run(project, "echo:bundles-changed", [])
+        try:
+            errors = run(project, "echo:bundles-changed", [])
+        except EchoError as e:  # triggers.txt cannot be read: not seen, so it fires again once fixed
+            errors = [str(e)]
         if not errors:
             write_text(seen, now + "\n")
         return errors

@@ -2,6 +2,7 @@
 database."""
 import json
 import os
+import random
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ import agents
 import problems
 from studio_lib.client import Beacon
 from tasks_lib.hooks import move
+from tasks_lib import store as tasks_store
 from tasks_lib.store import POOL, SCOPE_ENV, Store, TaskError, now
 
 from .db import RunnerDB, ago
@@ -110,10 +112,29 @@ def new_notes(store: Store, task: dict, since: str | None) -> str:
     return "\n\n".join(parts)
 
 
+def need_chains(store: Store) -> None:
+    """The runner leaves suspended chains alone and picks by priority, which needs the tasks bundle that knows them
+    (10 and later)."""
+    if not hasattr(store, "suspended_tasks") or not hasattr(tasks_store, "priority_weight"):
+        raise TaskError("the runner needs a newer tasks bundle (suspended chains, priority): "
+                        "`python _echo/echo.py bundle upgrade`")
+
+
+def pick_ready(ready: list[dict], rng: random.Random) -> dict:
+    """The ready task for a free place. A priority level is drawn at random, each weighing 1.5 ** priority however
+    many tasks it holds (so a lone urgent task does not fade in a long queue); of the level the first of `ready`
+    (the lowest id) goes, as before priorities existed. A higher level is taken more often, none starves."""
+    levels = sorted({tasks_store.priority_of(t["fields"]) for t in ready})
+    level = rng.choices(levels, weights=[tasks_store.priority_weight(p) for p in levels])[0]
+    return next(t for t in ready if tasks_store.priority_of(t["fields"]) == level)
+
+
 class Runner:
-    def __init__(self, root: Path, store: Store, cfg: dict, out=sys.stdout):
+    def __init__(self, root: Path, store: Store, cfg: dict, out=sys.stdout, rng: random.Random | None = None):
+        need_chains(store)
         self.root, self.store, self.cfg, self.out = root, store, {**DEFAULTS, **cfg}, out
         self.db = RunnerDB(store)
+        self.rng = rng or random.Random()  # which ready task a free place goes to (tests give a seeded one)
         self.runs_dir = store.echo / "tasks" / "runs"
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.active: dict[int, Active] = {}
@@ -276,15 +297,22 @@ class Runner:
         w = self.waiting.get(tid)
         return w is not None and time.time() - w[1] < self.cfg["wait_seconds"]
 
+    def pending_now(self) -> list[tuple[int, str]]:
+        """Sessions waiting to continue, but those of a suspended chain: they wait for the resume, not for the runner."""
+        held = self.store.suspended_tasks()
+        return [p for p in self.pending if p[0] not in held]
+
     def take(self) -> None:
         free = self.cfg["threads"] - len(self.active) - len(self.finishing)  # a `finish` runs tests: it takes a place
         running = self.busy_tasks()
-        busy = running | {t for t in self.waiting if self.resting(t)}
+        held = self.store.suspended_tasks()  # a suspended chain starts no task and no next step
+        busy = running | held | {t for t in self.waiting if self.resting(t)}
         later = []
         while free > 0 and self.pending:
             tid, msg = self.pending.pop(0)
-            if tid in busy:
-                if self.resting(tid) or tid in running:
+            stopped = tid in held or tid in self.store.suspended_tasks()  # asked again: a suspend may have come meanwhile
+            if tid in busy or stopped:
+                if stopped or self.resting(tid) or tid in running:
                     later.append((tid, msg))
                 continue
             if self.launch(tid, msg, resume=True):
@@ -296,7 +324,7 @@ class Runner:
         for t in self.store.find(statuses=["repeat"]):
             if free <= 0:
                 return
-            if t["id"] in busy:
+            if t["id"] in busy or t["id"] in self.store.suspended_tasks():
                 continue
             last = self.db.last_run(t["id"])
             notes = new_notes(self.store, t, last["started"] if last else None)
@@ -306,12 +334,18 @@ class Runner:
                 free -= 1
             else:
                 move(self.store, self.root, t["id"], "repeat", "runner: waiting")
-        for t in self.store.find(statuses=[POOL], ready=True):
-            if free <= 0:
-                return
+        ready = self.store.find(statuses=[POOL], ready=True)
+        while free > 0 and ready:
+            t = pick_ready(ready, self.rng)
+            ready.remove(t)
+            if t["id"] in held:
+                continue
             if any(d in running for d in t["deps"]):
                 continue  # a dependency moved itself to done, but its session or `finish` has not ended yet
             if t["id"] not in busy and self.store.claim(t["id"]):
+                if t["id"] in self.store.suspended_tasks():  # suspended between the list and the claim: give it back
+                    move(self.store, self.root, t["id"], POOL, "runner: chain suspended")
+                    continue
                 if t["id"] not in self.waiting:
                     self.event("took", t["id"], title=t["title"])
                 if self.launch(t["id"]):
@@ -501,8 +535,9 @@ class Runner:
             self.start_finish(self.store.get(r["task"]), r["id"], r["code"])
         for t in self.store.find(statuses=["work"]):
             last = self.db.last_run(t["id"])
-            if last and last["state"] in ("interrupted", "limited"):
-                self.pending.append((t["id"], MESSAGES["restarted" if last["state"] == "interrupted" else "limited"]))
+            if last and last["state"] in ("interrupted", "limited", "unfinished"):
+                self.pending.append((t["id"], MESSAGES[{"interrupted": "restarted", "limited": "limited",
+                                                        "unfinished": "unfinished"}[last["state"]]]))
                 self.event("recover", t["id"], last["id"])
 
     def prune(self) -> None:
@@ -535,7 +570,7 @@ class Runner:
                 self.watch()
                 self.watch_finishes()
                 self.take()
-                if once and not self.active and not self.pending and not self.finishing:
+                if once and not self.active and not self.finishing and not self.pending_now():
                     break
                 time.sleep(self.cfg["poll_seconds"])
         except KeyboardInterrupt:
@@ -555,6 +590,7 @@ class Runner:
 
 
 def status(store: Store) -> dict:
+    need_chains(store)
     db = RunnerDB(store)
     r = db.row()
     runs = []
@@ -576,4 +612,4 @@ def status(store: Store) -> dict:
     return {"alive": db.alive(), "pid": r["pid"] if r else None, "host": r["host"] if r else None,
             "started": r["started"] if r else None, "heartbeat": r["heartbeat"] if r else None,
             "threads": r["threads"] if r else None, "runs": runs, "finishing": finishing,
-            "limits": db.limits()}
+            "limits": db.limits(), "suspended": {str(root): sorted(held) for root, held in store.suspended().items()}}

@@ -219,9 +219,7 @@ def _check_knowledge(where: str, path: Path, tags: set[str], areas: set[str], li
     knowledge, limits = lib
     kf = knowledge.parse_md(path)
     errs = []
-    if kf.area == ALL and kf.common:
-        errs.append(f"{where}: area {ALL!r} has tag sections only")
-    elif kf.area != ALL and kf.area not in areas:
+    if kf.area != ALL and kf.area not in areas:
         errs.append(f"{where}: area {kf.area!r} is not declared by the bundle or its includes")
     for s in kf.sections:
         if s.tag not in tags:
@@ -270,9 +268,6 @@ def check_mapping(b: Bundle, amap: dict[str, str]) -> None:
             check_name(dst, "area")
         elif any(a.startswith(src + ".") for a in known):
             raise EchoError(f"bundle {b.name}: area {src!r} has children; area {ALL!r} takes none")
-        elif any(_sections(p.read_text(encoding="utf-8-sig"))[:2] == (src, True)
-                 for rel, p in b.files.items() if rel.startswith("knowledge/")):
-            raise EchoError(f"bundle {b.name}: area {src!r} has a common text; area {ALL!r} takes tag texts only")
 
 
 def _skill_line(line: str, amap: dict[str, str]) -> str:

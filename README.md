@@ -98,6 +98,7 @@ python _echo/echo.py set server "Relay server, authoritative state."            
 python _echo/echo.py set server --tag tests "Use EditMode tests; no sleeps."     # text of a tag in the area
 python _echo/echo.py set server --tag tests "No mocks." --file team.md          # another author's file
 python _echo/echo.py set '*' --tag tests "Name tests after the behavior."       # tag text for any area
+python _echo/echo.py set '*' "Ask before deleting files."                        # common text for any area: every prompt serves it
 python _echo/echo.py prompt --area server --tag tests
 ```
 
@@ -210,7 +211,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | Bundle | What |
 |---|---|
 | `core` | tags `code`, `feature`; check: areas and tags described, echo migrations applied |
-| `catalog` | knowledge by area and tag in place of `CLAUDE.md`: index, `prompt`, hints, stats, catalog skills, skills `echo` / `echo-hints`; agent hooks that print the index (Claude Code, Codex); check: links, layout of `_echo/`, knowledge, no nested CLAUDE.md / AGENTS.md |
+| `catalog` | knowledge by area and tag in place of `CLAUDE.md`: index, `prompt`, hints, stats, catalog skills, skills `echo` / `echo-hints`; agent hooks that print the index (Claude Code, Codex); knowledge `echo-failure.md`, served with every `prompt` (an echo failure is a defect of echo for every consumer: problems, cause in echo, design agreed with the owner, a local patch only unblocks); check: links, layout of `_echo/`, knowledge, no nested CLAUDE.md / AGENTS.md |
 | `pr` | (+core, catalog) tags `pr`, `merge`; tasks run on a branch and end with a PR opened by `run pr open` |
 | `slots` | (+pr) tasks work in reserved worktree slots; a PR frees the slot |
 | `file-limits` | check: a staged source file has at most 800 lines |
@@ -342,7 +343,7 @@ echo's own task system; tag `tasks` and its skill tell agents how to use it. Thr
 | `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]` | make a draft task, print its id |
 | `backlog TITLE [--body TEXT]` / `backlog close ID --by CHAIN` / `backlog reopen ID` / `list --backlog` | write into the backlog; close an item into the chain made from it (status `closed`); undo that; the items still lying there, newest first |
 | `backlog adopt` | tasks labelled `backlog` before the backlog existed become items |
-| `release ID` | the task and every draft it depends on go to `open`, the runner's pool |
+| `release ID [--priority N]` | the task and every draft it depends on go to `open`, the runner's pool; `--priority`: set that priority on every unfinished task of the chain (replaces what they had) |
 | `show ID` / `list [--status S] [--label L] [--type T] [--text X] [--ready]` | read; `--ready`: open, dependencies done |
 | `move ID STATUS [--reason R]` | change the status; only allowed moves (`statuses` lists them) |
 | `dep ID ON`, `label`, `area`, `field ID KEY VALUE`, `section ID NAME TEXT [--opens-at S]`, `edit` | change a task |
@@ -359,6 +360,16 @@ No epics: a chain of tasks ends with a task that depends on the rest. Statuses `
 `blocked`, `done`, `dropped`, `closed` (a backlog item that went into a chain);
 other bundles add theirs in `_echo/scripts/tasks.d/<name>.json`. A section with `--opens-at` shows once the task
 reached that status. The database is `_echo/tasks/tasks.db` in the main checkout, not committed; slots use it too.
+`chain ID suspend|resume` (ID: a chain's root or any task in it) puts a whole released chain out and back: the runner
+starts no task and no next step of it, a task running finishes its current step and waits, statuses stay, slots stay
+reserved (`run slots status`: held by a suspended chain); `list`, `show`, `chains`, `run runner status` and Studio mark it.
+`release ID --suspended` releases a chain that stays out until `chain ID resume`.
+The field `priority` (an integer from -10 to 10, 0 by default; `field ID priority N`, `release ID --priority N` for
+every unfinished task of the chain, `priority` per task or per plan in `mattflow plan`) makes a task more likely to be
+taken: among the ready open tasks the runner draws a priority level at random, each level weighing 1.5 ** priority
+however many tasks it holds, and takes the lowest id of the level, so a low-priority task still gets its turn and
+equal priorities go by id as before. Sessions to continue and `repeat` tasks go first, whatever their priority.
+`list` shows `pN`, Studio a tag.
 With `ECHO_TASK_SCOPE=ID` a caller sees and changes only task ID and the tasks it made (plus reads their
 dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
 (a failure refuses the move), `echo:task-moved`; scripts get `ECHO_TASK_ID` and, for moves, `ECHO_TASK_FROM`,
@@ -439,7 +450,7 @@ Knowledge file format:
 
 ```
 server.net                  <- first line: the area (full dotted path), or * for any area
-Relay networking.           <- text before any header: the area's common text (not for *)
+Relay networking.           <- text before any header: the area's common text (of *: served with every prompt)
 ## tests                    <- header: a tag
 Use EditMode tests.         <- text of the tag in this area; common + tag <= 200 lines
 ```
@@ -464,7 +475,7 @@ install it.
 | `version` | installed echo version and the version the project migrated to |
 | `migrations [done]` | print the pending echo migrations (exit 1 if any); `done` marks them applied |
 | `new AREA [--tag T ..] [--file NAME.md]` | create `knowledge/AREA/TAG.md` per tag (or NAME.md with them all) |
-| `set AREA [--tag T] TEXT [--ref ID] [--file NAME.md]` | replace a common/tag text in its own file (or NAME.md); AREA `*` = any area |
+| `set AREA [--tag T] TEXT [--ref ID] [--file NAME.md] [--local]` | replace a common/tag text in its own file (or NAME.md); AREA `*` = any area; `--local`: see "Developing echo" |
 | `unset AREA --tag T [--ref ID] [--file NAME.md]` | remove a tag text |
 | `area\|tag add NAME DESC`, `area\|tag describe NAME DESC`, `area\|tag remove NAME` | core: dictionaries; with the catalog remove also deletes its knowledge |
 | `hint add [--area A] [--tag T] [--sha SHA] TEXT` | agent: leave a hint |
@@ -501,10 +512,19 @@ Echo is installed into this repo itself (`_echo/`, bundles `core`, `catalog`, `p
 like in any project. Its own rules:
 
 - `checks/echo_source.py` (pre-commit): `VERSION` and `migrations/` are valid; the copy in `_echo/` matches the
-  source (else `python echo.py install .`); installed bundles are at the source versions.
+  source (else `python echo.py install .`); installed bundles are at the source versions; knowledge text is marked local (below).
 - `checks/echo_pr.py` (`echo:pre-pr`): a PR that changes `echo.py`, `echo_lib/` or `bundles/` adds
   `migrations/unreleased/<name>.md` (first line `bump: patch|minor|major`, then steps); a changed bundle has a
   new version; released migrations and `VERSION` change only on release.
+- Knowledge in echo's own repo: a rule for agents working on echo goes into `bundles/` (the owning bundle's knowledge,
+  with a version bump and a migration), never only into this repo's `_echo/knowledge`. Here `set` refuses with a
+  pointer to `bundles/` unless given `--local` (a fact about this repository only). A local text is stored with
+  `[local]` at the start of every line (the line's indentation stays; the mark does not count toward the 500-char line limit); `prompt` and `search` serve it without the mark. `checks/echo_source.py`
+  judges the lines a commit adds to `_echo/knowledge` one by one: each must start with `[local]`, unless the staged
+  file is exactly what an installed bundle delivers. A hint (`hint add`) is a proposal for the owner to review, not
+  knowledge, and works as in any project. Echo's source is a repo with `echo.py`, `bundles/` and
+  `_echo/checks/echo_source.py` (a project that vendors all three is treated as echo's source); in any other project
+  `set` works as usual and `--local` changes nothing.
 - `python _echo/echo.py run release` on main: the biggest bump gives the version, `unreleased/` moves to
   `migrations/<version>/`, commit, tag `v<version>`, push.
 

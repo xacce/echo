@@ -15,6 +15,8 @@ One runner per project. It takes `open` tasks whose dependencies are done and ta
 not started again, tasks depending on it wait. The heartbeat has a thread of its own: a long `prepare` does not make
 the runner look gone. All its state is in the tasks database, so a restart continues the same sessions and runs a
 `finish` it did not see to the end again.
+A suspended chain (`run tasks chain ID suspend`) is left alone: no task and no next step of it starts (a session
+running finishes its current step and its `finish`, then waits); `resume` continues. `status` lists suspended chains.
 - Agent: task fields `agent` (claude, codex, opencode, script), `model`, `effort`, `fallback` (list of "agent",
   "agent:model" or {"agent", "model", "effort"}); `prepare` may override them. A failing agent: the next fallback.
 - Type scripts: `{"types": {"TYPE": "scripts/x.py"}}` in `_echo/scripts/tasks.d/*.json`. Called as
@@ -86,6 +88,8 @@ def detach(main: Path, argv: list[str]) -> int:
 
 def show_status(s: dict) -> str:
     limits = [f"  {b}: usage limit until {until}, its tasks wait" for b, until in s["limits"].items()]
+    limits += [f"  chain #{root} suspended: its {len(held)} tasks start nothing (`run tasks chain {root} resume`)"
+               for root, held in s["suspended"].items()]
     if not s["alive"]:
         return "\n".join(["runner: not running" + (f" (last heartbeat {s['heartbeat']})" if s["heartbeat"] else "")]
                          + limits)

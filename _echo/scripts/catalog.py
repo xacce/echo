@@ -12,9 +12,12 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]  # _echo/ for echo_lib, scripts/ fo
 
 from catalog_lib import base, changes, index, layout, migrate, records, skills  # noqa: E402
 from catalog_lib.validate import validate  # noqa: E402
-from echo_lib import local, triggers  # noqa: E402
+from echo_lib import local, source, triggers  # noqa: E402
 from echo_lib.errors import EchoError  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
+
+
+LOCAL_HELP = "in echo's own source repo: a fact about this repository only (a rule for agents working on echo goes into bundles/)"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -34,6 +37,7 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--no-count", action="store_true", help="do not count this call in stats (reviews, checks)")
     s = sub.add_parser("new"); s.add_argument("area"); s.add_argument("--tag", action="append", default=[]); s.add_argument("--file")
     s = sub.add_parser("set"); s.add_argument("area"); s.add_argument("text"); s.add_argument("--tag"); s.add_argument("--ref"); s.add_argument("--file")
+    s.add_argument("--local", action="store_true", help=LOCAL_HELP)
     s = sub.add_parser("unset"); s.add_argument("area"); s.add_argument("--tag", required=True); s.add_argument("--ref"); s.add_argument("--file")
 
     h = sub.add_parser("hint").add_subparsers(dest="hint_cmd", required=True)
@@ -168,7 +172,8 @@ def run(proj, args) -> int:
         for path in changes.new_file(proj, args.area, args.tag, args.file):
             print(path)
     elif args.cmd == "set":
-        changes.set_text(proj, args.area, args.tag, args.text, ref=args.ref, file=args.file)
+        text = source.text_for(proj.root, args.text, args.local)
+        changes.set_text(proj, args.area, args.tag, text, ref=args.ref, file=args.file)
         print(f"set {args.area}" + (f"/{args.tag}" if args.tag else ""))
     elif args.cmd == "unset":
         changes.unset_text(proj, args.area, args.tag, ref=args.ref, file=args.file)

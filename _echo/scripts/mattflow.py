@@ -8,10 +8,14 @@ back to the agent's session.
                                                           project's (when those did not fit the budget)
 
 Plan file: {"name": "login", "title": "Login", "tasks": [{"key": "api", "title": "...", "body": "what to build,
-how we know it is done", "test_wishes": "...", "after": ["other key"], "agent": "...", "model": "..."}]}.
+how we know it is done", "test_wishes": "...", "after": ["other key"], "agent": "...", "model": "...",
+"priority": 3}], "priority": 1}.
 Every task becomes a `work` task, a `tests` task after it and a `human-check` task after that (both with the field
 `work`); a task with `after` depends on the human checks of those tasks; a `tests-slow` task depends on every human
 check and the last `chain-end` task on it. Branch: chain/<name>.
+Priority (an integer from -10 to 10, default 0; the runner takes a higher one more often): "priority" of the plan
+is for every task without its own; a task's own is for its work, tests and human-check tasks; the tests-slow and
+chain-end tasks take the highest of them all, so an urgent chain does not wait at the finish.
 
 Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepare|finish` with JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -116,6 +120,20 @@ def section(task: dict, name: str) -> str:
 
 # --- plan ---
 
+def plan_priority(item: dict, what: str, default: int = 0) -> int:
+    """The priority a plan file gives `item` (a task or the plan), `default` when it gives none; refused when it is none."""
+    if "priority" not in item:
+        return default
+    try:
+        from tasks_lib.store import priority_problem  # bundle tasks 10 and later: the rule lives there, once
+    except ImportError:
+        raise FlowError("a plan with a priority needs a newer tasks bundle: `python _echo/echo.py bundle upgrade`")
+    problem = priority_problem(item["priority"])
+    if problem:
+        raise FlowError(f"{what}: {problem}")
+    return item["priority"]
+
+
 def plan(path: Path) -> dict:
     p = json.loads(path.read_text(encoding="utf-8-sig"))
     items = p.get("tasks") or []
@@ -126,6 +144,9 @@ def plan(path: Path) -> dict:
         for k in t.get("after", []):
             if k not in keys:
                 raise FlowError(f"task {t['key']!r}: unknown `after` key {k!r}")
+    default = plan_priority(p, "plan")
+    for t in items:
+        plan_priority(t, f"task {t['key']!r}")  # refused before anything is made
     order, seen = [], set()
 
     def visit(k, path=()):
@@ -146,7 +167,9 @@ def plan(path: Path) -> dict:
     made: dict[str, dict] = {}
     for k in order:
         t = next(x for x in items if x["key"] == k)
-        args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}",
+        prio = plan_priority(t, f"task {k!r}", default)
+        extra = ["--field", f"priority={prio}"] if prio else []
+        args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra,
                 "--body", t.get("body") or t["title"]]
         for d in t.get("after", []):
             args += ["--dep", str(made[d]["check"])]
@@ -159,19 +182,23 @@ def plan(path: Path) -> dict:
         if t.get("test_wishes"):
             tasks("section", str(w), "test wishes", t["test_wishes"], "--opens-at", "done")
         ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", "--label", label, "--field", f"chain={chain}",
-                   "--field", f"work={w}", "--dep", str(w))["id"]
+                   "--field", f"work={w}", *extra, "--dep", str(w))["id"]
         tasks("field", str(w), "tests", str(ts))
         h = tasks("add", f"Human check: {t['title']}", "--type", "human-check", "--label", label,
                   "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
-                  "--dep", str(ts))["id"]
+                  *extra, "--dep", str(ts))["id"]
         made[k] = {"work": w, "tests": ts, "check": h}
+    # the slow tests and the chain's end go with the most urgent task of the chain, or the chain waits at the finish
+    last = max([plan_priority(t, "", default) for t in items] + ([default] if "priority" in p else []), default=default)
+    extra = ["--field", f"priority={last}"] if last else []
     slow_args = ["add", f"Slow tests: {p.get('title') or name}", "--type", "tests-slow", "--label", label,
-                 "--field", f"chain={chain}"]
+                 "--field", f"chain={chain}", *extra]
     for m in made.values():
         slow_args += ["--dep", str(m["check"])]
     slow = tasks(*slow_args)["id"]
     end = tasks("add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
-                "--field", f"chain={chain}", "--body", f"Bring {chain} to main.", "--dep", str(slow))["id"]
+                "--field", f"chain={chain}", *extra, "--body", f"Bring {chain} to main.",
+                "--dep", str(slow))["id"]
     return {"chain": chain, "slow": slow, "end": end, "tasks": made,
             "release": f"python _echo/echo.py run tasks release {end}"}
 

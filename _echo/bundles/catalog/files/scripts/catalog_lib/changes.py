@@ -20,8 +20,6 @@ def _rel(project, path: Path) -> str:
 
 
 def _require(project, area: str, tag: str | None) -> None:
-    if area == ALL and tag is None:
-        raise EchoError(f"area {ALL!r} has tag texts only")
     if area != ALL and not project.areas().is_active(area):
         raise EchoError(f"unknown area {area!r}")
     if tag is not None and not project.tags().is_active(tag):

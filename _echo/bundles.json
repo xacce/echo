@@ -227,8 +227,8 @@
    "file:scripts/studio_lib/server.py": "04989b9add552866",
    "file:scripts/studio_lib/static/index.html": "603ea95d85253d34",
    "file:scripts/studio_lib/static/studio.css": "de180b8f47ae4b42",
-   "file:scripts/studio_lib/static/studio.js": "79f369669f994ee5",
-   "file:scripts/studio_lib/static/tests_view.js": "1e0377245af3ef40"
+   "file:scripts/studio_lib/static/studio.js": "753e0acbe5196b24",
+   "file:scripts/studio_lib/static/tests_view.js": "b03778e4673a78b3"
   },
   "version": "7"
  },

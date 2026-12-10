@@ -219,6 +219,32 @@ class TestsTabTests(unittest.TestCase):
         self.assertEqual(ids(f'v.sortTests({rows}, "actuality", -1)'), ["a", "c", "b", "d"])
         self.assertEqual(ids(f'v.sortTests({rows}, "last", 1)'), ["d", "a", "c", "b"])  # unknown, never, oldest...
 
+    def test_a_test_alone_sorts_as_its_blank_group_cell(self):
+        rows = ('[{id: "a", group: "a", group_size: 1}, {id: "b", group: "p:B", group_size: 2}, '
+                '{id: "c", group: "c", group_size: 1}, {id: "d", group: "p:A", group_size: 2}]')
+        ids = lambda expr: [t["id"] for t in self.view(expr)]  # noqa: E731
+        self.assertEqual(ids(f'v.sortTests({rows}, "group", 1)'), ["a", "c", "d", "b"])  # alone first, list order
+
+    def test_the_page_is_made_of_rows_with_a_colour_for_each_result(self):
+        rows = ('[{id: "a", group: "a", group_size: 1, speed: "fast", median: 0.5, state: "failed", tags: ["perf"], '
+                'problems: [], actuality: 0, branch: "dev", last: {result: "too-slow", commit: "0123456789abcdef", '
+                'at: "x"}}, {id: "b", speed: "slow", median: 9, state: "passed", tags: [], problems: []}]')
+        stubs = "{esc: (x) => `<${x}>`, pill: (x) => `[${x}]`, ago: () => 'ago'}"
+        html = self.view(f'v.testsPage({rows}, ["last", 1], {stubs})')
+        for part in ("2 tests", "fast 1 · slow 1", "[failed]", "[too-slow] <ago> <span class=\"mono\"><0123456789>",
+                     "actuality on <dev>", "this project's runs", "1 of the tests come from a tests bundle older",
+                     "unknown", "<th class=\"sort\" data-sort=\"last\">Last run ▲</th>"):
+            self.assertIn(part, html)
+        self.assertNotIn("Actuality ▲", html)
+        flipped = self.view(f'v.testsPage({rows}, ["last", -1], {stubs})')
+        self.assertIn("Last run ▼", flipped)
+
+    def test_every_result_the_tab_shows_has_a_colour(self):
+        text = (self.VIEW.parent / "studio.js").read_text(encoding="utf-8")
+        colors = text[text.index("const COLORS"):text.index("function color")]
+        for name in ("passed", "failed", "too-slow", "skipped", "missing", "stale", "never"):
+            self.assertRegex(colors, rf'(?<![\w-])"?{name}"?:', name)
+
     def test_while_actuality_tells_nothing_the_tab_sorts_by_last_run(self):
         flat = '[{id: "a", actuality: 0, last: null}, {id: "b", actuality: 0, last: {at: "2026-12-10T05:00:00"}}]'
         varied = '[{id: "a", actuality: 0, last: null}, {id: "b", actuality: 0.1, last: null}]'

@@ -11,7 +11,8 @@ const S = {
   f: {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false},
 };
 
-const COLORS = {draft: "#a8a29e", open: "#3b82f6", work: "#f59e0b", repeat: "#a855f7", blocked: "#ef4444",
+const COLORS = {passed: "#22c55e", failed: "#ef4444", "too-slow": "#f59e0b", skipped: "#a8a29e", missing: "#a855f7",
+                stale: "#eab308", never: "#78716c", draft: "#a8a29e", open: "#3b82f6", work: "#f59e0b", repeat: "#a855f7", blocked: "#ef4444",
                 done: "#22c55e", dropped: "#57534e", closed: "#14b8a6"};
 function color(status) {
   if (COLORS[status]) return COLORS[status];
@@ -496,7 +497,7 @@ function renderTask() {
 }
 
 // --- tests: group, measured speed, state on HEAD, actuality on dev, last run and its commit; sortable. The
-// sorting and the cells are in tests_view.js ---
+// sorting and the page's HTML are in tests_view.js ---
 
 async function loadTests() {
   if (!S.selected || S.tab !== "tests" || document.hidden && S.tests) return;
@@ -508,35 +509,14 @@ async function loadTests() {
   if (S.tab === "tests") renderBody(false);
 }
 
-function testRow(t) {
-  const c = testCells(t), l = c.last;
-  const last = l.kind === "run" ? `${pill(l.result)} ${esc(ago(l.at))} <span class="mono">${esc(l.commit)}</span>`
-    : l.kind === "never" ? "never run" : `<span title="this project's tests bundle is older than Studio: upgrade it">unknown</span>`;
-  return `<tr><td class="mono">${esc(t.id)}${t.problems.length ? `<div class="dim" style="color:#ef4444">${esc(t.problems.join("; "))}</div>` : ""}</td>
-    <td class="dim mono">${esc(c.group)}${c.groupSize ? `<div>${c.groupSize} tests</div>` : ""}</td>
-    <td>${esc(c.speed)}</td><td class="dim">${esc(c.state)}</td>
-    <td>${c.actuality ?? `<span class="dim">unknown</span>`}</td>
-    <td class="dim">${last}</td>
-    <td>${(t.tags || []).map((x) => `<span class="tag">${esc(x)}</span>`).join("")}</td></tr>`;
-}
-
 function renderTests(body) {
   const d = S.tests;
   if (!d) { body.innerHTML = `<div class="empty dim">Loading…</div>`; loadTests(); return; }
   if (d.tests && d.tests.error) { body.innerHTML = `<section class="part err">${esc(d.tests.error)}</section>`; return; }
-  const list = Array.isArray(d.tests) ? d.tests : [], counts = {};
+  const list = Array.isArray(d.tests) ? d.tests : [];
   if (!list.length) { body.innerHTML = `<div class="empty dim">No tests in this project.</div>`; return; }
-  for (const t of list) counts[t.speed || "new"] = (counts[t.speed || "new"] || 0) + 1;
-  const [key, dir] = S.testSort || autoSort(list), branch = testBranch(list), old = testsFromOlderBundle(list);
-  const head = Object.entries(TEST_COLS).map(([k, [name]]) =>
-    `<th class="sort" data-sort="${k}">${name}${k === key && !sameValues(list, k) ? (dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("");
-  body.innerHTML = `<div class="count dim">${list.length} tests · ${[...TEST_SPEEDS, "new"]
-      .filter((s) => counts[s]).map((s) => `${s} ${counts[s]}`).join(" · ")}
-    · speed: the median of the last load-adjusted times · state: this project's code as it is now
-    · actuality${branch ? ` on ${esc(branch)}` : ""}: 0 = not proven there yet, 1 = just run
-    · last run: the newest of this machine's runs of the test, on any branch</div>
-    ${old ? `<section class="part err">${old === list.length ? "All" : old} of the tests come from a tests bundle older than Studio (no last run or group): upgrade it in the project.</section>` : ""}
-    <table class="tasks"><tr>${head}</tr>${sortTests(list, key, dir).map(testRow).join("")}</table>`;
+  const [key, dir] = S.testSort || autoSort(list);
+  body.innerHTML = testsPage(list, [key, dir], {esc, pill, ago});
   for (const th of body.querySelectorAll("th.sort")) th.onclick = () => {
     const k = th.dataset.sort;
     S.testSort = [k, k === key ? -dir : 1];

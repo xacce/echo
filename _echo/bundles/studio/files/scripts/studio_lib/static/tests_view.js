@@ -5,7 +5,7 @@ const TEST_SPEEDS = ["fast", "medium", "slow", "very-slow"];
 const TEST_STATES = ["failed", "stale", "never", "missing", "skipped", "passed"];  // the least proven first
 const TEST_COLS = {  // key: [header, sort value]
   id: ["Test", (t) => t.id],
-  group: ["Group", (t) => t.group || ""],
+  group: ["Group", (t) => t.group_size > 1 ? t.group : ""],  // the cell is blank for a test alone: so is its sort value
   speed: ["Speed", (t) => t.speed ? TEST_SPEEDS.indexOf(t.speed) : TEST_SPEEDS.length],
   state: ["State", (t) => TEST_STATES.indexOf(t.state)],
   actuality: ["Actuality", (t) => t.actuality ?? -1],
@@ -40,4 +40,32 @@ function testCells(t) {
   };
 }
 
-if (typeof module !== "undefined") module.exports = {sortTests, autoSort, sameValues, testBranch, testsFromOlderBundle, testCells, TEST_COLS};
+// h: the page's esc, pill and ago (they live in studio.js, with the DOM's world).
+function testRow(t, h) {
+  const c = testCells(t), l = c.last;
+  const last = l.kind === "run" ? `${h.pill(l.result)} ${h.esc(h.ago(l.at))} <span class="mono">${h.esc(l.commit)}</span>`
+    : l.kind === "never" ? "never run" : `<span title="this project's tests bundle is older than Studio: upgrade it">unknown</span>`;
+  return `<tr><td class="mono">${h.esc(t.id)}${(t.problems || []).length ? `<div class="dim" style="color:#ef4444">${h.esc(t.problems.join("; "))}</div>` : ""}</td>
+    <td class="dim mono">${h.esc(c.group)}${c.groupSize ? `<div>${c.groupSize} tests</div>` : ""}</td>
+    <td>${h.esc(c.speed)}</td><td>${h.pill(c.state)}</td>
+    <td>${c.actuality ?? `<span class="dim">unknown</span>`}</td>
+    <td class="dim">${last}</td>
+    <td>${(t.tags || []).map((x) => `<span class="tag">${h.esc(x)}</span>`).join("")}</td></tr>`;
+}
+
+// The tab's body for a non-empty list sorted by [key, dir].
+function testsPage(list, [key, dir], h) {
+  const counts = {}, branch = testBranch(list), old = testsFromOlderBundle(list);
+  for (const t of list) counts[t.speed || "new"] = (counts[t.speed || "new"] || 0) + 1;
+  const head = Object.entries(TEST_COLS).map(([k, [name]]) =>
+    `<th class="sort" data-sort="${k}">${name}${k === key && !sameValues(list, k) ? (dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("");
+  return `<div class="count dim">${list.length} tests · ${[...TEST_SPEEDS, "new"]
+      .filter((s) => counts[s]).map((s) => `${s} ${counts[s]}`).join(" · ")}
+    · speed: the median of the last load-adjusted times · state: this project's code as it is now
+    · actuality${branch ? ` on ${h.esc(branch)}` : ""}: 0 = not proven there yet, 1 = just run
+    · last run: the newest of this project's runs of the test (all its branches and worktrees)</div>
+    ${old ? `<section class="part err">${old === list.length ? "All" : old} of the tests come from a tests bundle older than Studio (no last run or group): upgrade it in the project.</section>` : ""}
+    <table class="tasks"><tr>${head}</tr>${sortTests(list, key, dir).map((t) => testRow(t, h)).join("")}</table>`;
+}
+
+if (typeof module !== "undefined") module.exports = {sortTests, autoSort, sameValues, testBranch, testsFromOlderBundle, testCells, testRow, testsPage, TEST_COLS};

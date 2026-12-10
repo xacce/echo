@@ -243,7 +243,7 @@
    "file:scripts/tasks.py": "99a03a61758acd91",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "92b447f40478f085",
+   "file:scripts/tasks_lib/store.py": "6d2927b880292aab",
    "file:skills/tasks/SKILL.md": "c37e1a425c917e0c",
    "skill:tasks tasks *": "bound"
   },

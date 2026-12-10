@@ -242,9 +242,9 @@ class Store:
     def check_sync(self, tid: int) -> int:
         """The root of the chain to sync, after checking it can be: one chain going, no sync of it going, a workflow
         that knows the type `sync`, asked by the user."""
+        if self.scope is not None:  # first: a task run may not even see the chain
+            raise TaskError("a chain is synced on the user's word, not from a task run")
         root = self.chain_root(tid, "sync")
-        if self.scope is not None:
-            raise TaskError(f"chain {root} is synced on the user's word, not from a task run")
         if SYNC not in self.workflow.types:
             raise TaskError(f"no workflow gives the task type {SYNC!r} its steps (bundle matt-flow does): "
                             "`python _echo/echo.py bundle upgrade`, or install matt-flow")
@@ -266,9 +266,9 @@ class Store:
     def synced(self, tid: int) -> tuple[int, bool]:
         """The sync of the chain `tid` heads or belongs to is over: the chain resumes unless it was suspended by hand
         (before or during the sync). Returns the root and whether it stays suspended."""
+        if self.scope is not None:  # first: the sync task's run does not see the chain it syncs
+            raise TaskError("a chain is marked synced by its sync task's workflow, not from a task run")
         root = self.chain_root(tid, "mark synced")
-        if self.scope is not None:
-            raise TaskError(f"chain {root} is marked synced by its sync task's workflow, not from a task run")
         with self.db:
             sync = self.db.execute("SELECT task, held FROM syncs WHERE root=?", (root,)).fetchone()
             if sync is None:

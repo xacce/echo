@@ -136,6 +136,7 @@ class RunTests(unittest.TestCase):
             r = self.adapter("run", str(Path(d) / "ids.txt"), str(Path(d) / "report.json"))
             report = json.loads((Path(d) / "report.json").read_text(encoding="utf-8"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIs(report.pop("$ordered"), True)  # the tests ran in the order of the ids
         groups = report.pop("$groups")  # each group's process: wall time and setup
         self.assertEqual({i: v["result"] for i, v in report.items()}, {
             "pkg.test_sample.Good.test_passes": "passed",
@@ -164,7 +165,9 @@ class RunTests(unittest.TestCase):
             (Path(d) / "ids.txt").write_text("\n".join(ids), encoding="utf-8")
             r = self.adapter("run", str(Path(d) / "ids.txt"), str(Path(d) / "report.json"))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            return json.loads((Path(d) / "report.json").read_text(encoding="utf-8"))
+            report = json.loads((Path(d) / "report.json").read_text(encoding="utf-8"))
+        self.assertIs(report.pop("$ordered"), True)  # with a process per test too
+        return report
 
     def test_the_wall_time_of_a_group_holds_its_setup_apart_from_its_tests(self):
         self.prepared()
@@ -182,8 +185,10 @@ class RunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "ids.txt").write_text("\n".join(ids), encoding="utf-8")
             r = self.adapter("run", str(Path(d) / "ids.txt"), str(Path(d) / "report.json"))
+            report = json.loads((Path(d) / "report.json").read_text(encoding="utf-8"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.root / "order.txt").read_text(encoding="utf-8"), "cab")
+        self.assertIs(report["$ordered"], True)  # and the report says so: the filler may call a failure order-dependent
 
     def test_with_a_process_per_test_no_test_has_a_group(self):
         self.prepared(isolate="test")

@@ -1,11 +1,16 @@
 """Problems: what went wrong in the project's machinery (a red flag a person must see), written by any script.
 Studio shows the open ones in red at the top. Run through `python _echo/echo.py run problems ...`.
 
-  add TEXT [--source S] [--task ID]   record a problem; prints its id
-  list [--all] [--json]               open problems (--all: closed too), newest first
+  add TEXT [--source S] [--task ID] [--echo]
+                                      record a problem; prints its id. --echo: echo itself failed (its runner, a
+                                      pipeline step, a skill, a default; not the project's own code)
+  list [--all] [--echo] [--json]      open problems (--all: closed too; --echo: only echo's), newest first
   close ID... | --all                 a person saw to them
+  send [--repo OWNER/NAME] [--yes]    echo's open problems not sent yet, as one issue on echo's repository via gh.
+                                      Without --yes it only shows the issue: nothing leaves this machine until the
+                                      owner says so; then run it with --yes
 
-From Python (scripts in _echo/scripts): `import problems; problems.add("text", source="runner", task=12)`.
+From Python (scripts in _echo/scripts): `import problems; problems.add("text", source="runner", task=12, echo=True)`.
 Kept in the main checkout, `_echo/problems/problems.db` (not in git), shared by every worktree.
 """
 import argparse
@@ -20,8 +25,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS problems (id INTEGER PRIMARY KEY, time TEXT NOT NULL, source TEXT NOT NULL,
-    task INTEGER, text TEXT NOT NULL, closed TEXT);
+    task INTEGER, text TEXT NOT NULL, closed TEXT, echo INTEGER NOT NULL DEFAULT 0, sent TEXT);
 """
+COLUMNS = {"echo": "INTEGER NOT NULL DEFAULT 0", "sent": "TEXT"}  # added to a db made before them
+ECHO_REPO = "xacce/echo"
 
 
 def main_checkout(cwd: Path) -> Path:
@@ -42,25 +49,68 @@ def connect(root: Path | None = None) -> sqlite3.Connection:
     c = sqlite3.connect(d / "problems.db", timeout=30)
     c.row_factory = sqlite3.Row
     c.executescript(SCHEMA)
+    have = {r["name"] for r in c.execute("PRAGMA table_info(problems)")}
+    for name, kind in COLUMNS.items():
+        if name not in have:
+            try:
+                c.execute(f"ALTER TABLE problems ADD COLUMN {name} {kind}")
+            except sqlite3.OperationalError:  # another process added it first
+                pass
+    c.commit()
     return c
 
 
-def add(text: str, source: str = "", task: int | None = None, root: Path | None = None) -> int:
-    """Records a problem; never raises (a broken record must not break the script that found the problem)."""
+def add(text: str, source: str = "", task: int | None = None, root: Path | None = None, echo: bool = False) -> int:
+    """Records a problem; never raises (a broken record must not break the script that found the problem).
+    echo: the failure is echo's own, not the project's."""
     try:
         with connect(root) as c:
-            cur = c.execute("INSERT INTO problems (time, source, task, text) VALUES (?, ?, ?, ?)",
-                            (datetime.now(timezone.utc).isoformat(timespec="seconds"), source or "?", task, text))
+            cur = c.execute("INSERT INTO problems (time, source, task, text, echo) VALUES (?, ?, ?, ?, ?)",
+                            (datetime.now(timezone.utc).isoformat(timespec="seconds"), source or "?", task, text,
+                             int(echo)))
             return cur.lastrowid
     except (sqlite3.Error, OSError) as e:
         print(f"problems: not recorded ({e}): {text}", file=sys.stderr)
         return 0
 
 
-def items(all_: bool = False, root: Path | None = None) -> list[dict]:
+def items(all_: bool = False, root: Path | None = None, echo: bool = False) -> list[dict]:
+    where = ([] if all_ else ["closed IS NULL"]) + (["echo=1"] if echo else [])
     with connect(root) as c:
-        rows = c.execute("SELECT * FROM problems" + ("" if all_ else " WHERE closed IS NULL") + " ORDER BY id DESC")
+        rows = c.execute("SELECT * FROM problems" + (" WHERE " + " AND ".join(where) if where else "")
+                         + " ORDER BY id DESC")
         return [dict(r) for r in rows]
+
+
+def unsent(root: Path | None = None) -> list[dict]:
+    """Echo's open problems not sent yet, oldest first."""
+    return [r for r in reversed(items(False, root, echo=True)) if not r["sent"]]
+
+
+def issue(rows: list[dict]) -> tuple[str, str]:
+    """Title and body of one issue for echo's repository. Only what the records say; the owner reads it before it goes."""
+    title = f"echo failure reported by a consumer ({len(rows)} problem{'s' * (len(rows) != 1)})"
+    body = "\n".join(f"- [{r['source']}] {r['time']}: {r['text']}" for r in rows)
+    return title, body
+
+
+def send(repo: str = ECHO_REPO, yes: bool = False, root: Path | None = None) -> tuple[int, str]:
+    """(count, text). Without yes nothing leaves the machine: the text is the issue that would be opened."""
+    rows = unsent(root)
+    if not rows:
+        return 0, "no echo problems to send"
+    title, body = issue(rows)
+    if not yes:
+        return 0, (f"would open an issue on {repo}:\n{title}\n\n{body}\n\nNothing sent. When the owner agrees: "
+                   "python _echo/echo.py run problems send --yes")
+    r = subprocess.run(["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
+                       capture_output=True, text=True, encoding="utf-8", cwd=root or Path.cwd())
+    if r.returncode != 0:
+        return -1, f"gh issue create failed: {(r.stderr or r.stdout).strip()}"
+    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with connect(root) as c:
+        c.executemany("UPDATE problems SET sent=? WHERE id=?", [(at, x["id"]) for x in rows])
+    return len(rows), f"sent {len(rows)} to {repo}: {r.stdout.strip()}"
 
 
 def close(ids: list[int] | None, root: Path | None = None) -> int:
@@ -81,10 +131,15 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("text")
     s.add_argument("--source", default="")
     s.add_argument("--task", type=int)
+    s.add_argument("--echo", action="store_true", help="echo itself failed, not the project's code")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("list")
     s.add_argument("--all", action="store_true")
+    s.add_argument("--echo", action="store_true", help="only echo's problems")
     s.add_argument("--json", action="store_true")
+    s = sub.add_parser("send")
+    s.add_argument("--repo", default=ECHO_REPO)
+    s.add_argument("--yes", action="store_true", help="the owner agreed to send")
     s = sub.add_parser("close")
     s.add_argument("ids", nargs="*", type=int)
     s.add_argument("--all", action="store_true")
@@ -92,19 +147,24 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(sys.argv[1:] if argv is None else argv)
     root = Path.cwd()
     if a.cmd == "add":
-        pid = add(a.text, a.source or "cli", a.task, root)
+        pid = add(a.text, a.source or "cli", a.task, root, a.echo)
         print(json.dumps({"id": pid}) if a.json else pid)
         return 0 if pid else 1
     if a.cmd == "list":
-        rows = items(a.all, root)
+        rows = items(a.all, root, a.echo)
         if a.json:
             print(json.dumps(rows, ensure_ascii=False, indent=1))
         else:
             for r in rows:
                 task = f" #{r['task']}" if r["task"] else ""
-                print(f"{r['id']} {r['time']} [{r['source']}{task}]{' closed' if r['closed'] else ''} {r['text']}")
+                marks = (" echo" if r["echo"] else "") + (" sent" if r["sent"] else "") + (" closed" if r["closed"] else "")
+                print(f"{r['id']} {r['time']} [{r['source']}{task}]{marks} {r['text']}")
             print(f"{len(rows)} problem{'s' * (len(rows) != 1)}")
         return 0
+    if a.cmd == "send":
+        n, text = send(a.repo, a.yes, root)
+        print(text)
+        return 1 if n < 0 else 0
     if not a.ids and not a.all:
         p.error("close: give ids or --all")
     n = close(None if a.all else a.ids, root)

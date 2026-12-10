@@ -176,14 +176,16 @@
  },
  "problems": {
   "includes": [
+   "core",
    "catalog"
   ],
   "items": {
    "area:problems": "Red flags of echo's machinery for a person.",
-   "file:knowledge/problems.md": "4b1791d44dcf71d7",
-   "file:scripts/problems.py": "b19e4a5c09b319b7"
+   "file:knowledge/echo-failures.md": "06856a125b745e73",
+   "file:knowledge/problems.md": "b5733f114370fb29",
+   "file:scripts/problems.py": "c707ce43f5137c9e"
   },
-  "version": "1"
+  "version": "2"
  },
  "runner": {
   "includes": [
@@ -226,10 +228,10 @@
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
    "file:scripts/studio_lib/server.py": "def2f0268ddaf3a3",
    "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
-   "file:scripts/studio_lib/static/studio.css": "32b1a04a7ee3ec4d",
-   "file:scripts/studio_lib/static/studio.js": "a8f264f3b320c79a"
+   "file:scripts/studio_lib/static/studio.css": "af4052ecaa9bca5d",
+   "file:scripts/studio_lib/static/studio.js": "4fd0ebaae8f9dab5"
   },
-  "version": "6"
+  "version": "7"
  },
  "tasks": {
   "includes": [

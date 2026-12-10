@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from echo_lib.install import install
 from tests.helpers import git
@@ -464,6 +465,65 @@ r.check_ttl(t, {{}}, {{**last, "backend": "script"}})  # no cache: no problem
         self.echo("problems", "close", "--all")
         self.assertEqual(json.loads(self.echo("problems", "list", "--json").stdout), [])
         self.assertEqual((self.repo / "_echo/problems/.gitignore").read_text(encoding="utf-8"), "*\n")
+
+    def test_echo_problems_are_marked_and_sent_only_on_the_owners_word(self):
+        self.echo("problems", "add", "ours", "--source", "me")
+        self.echo("problems", "add", "runner lost a task", "--source", "runner", "--echo")
+        got = json.loads(self.echo("problems", "list", "--echo", "--json").stdout)
+        self.assertEqual([(x["text"], x["echo"], x["sent"]) for x in got], [("runner lost a task", 1, None)])
+        self.assertEqual([x["echo"] for x in json.loads(self.echo("problems", "list", "--json").stdout)], [1, 0])
+        self.assertIn(" echo ", self.echo("problems", "list", "--echo").stdout)
+        shown = self.echo("problems", "send").stdout  # no --yes: only shows, gh is not run
+        self.assertIn("runner lost a task", shown)
+        self.assertNotIn("ours", shown)
+        self.assertIn("Nothing sent", shown)
+        self.assertIsNone(json.loads(self.echo("problems", "list", "--echo", "--json").stdout)[0]["sent"])
+
+    def test_send_opens_one_issue_and_marks_the_records_sent(self):
+        sys.path.insert(0, str(self.repo / "_echo/scripts"))
+        self.addCleanup(sys.path.remove, str(self.repo / "_echo/scripts"))
+        sys.modules.pop("problems", None)
+        self.addCleanup(sys.modules.pop, "problems", None)
+        import problems
+        problems.add("not ours", source="x", root=self.repo)
+        problems.add("step failed", source="matt-flow", root=self.repo, echo=True)
+        real = subprocess.run
+        calls = []
+
+        def gh(result):  # only `gh` is faked: the db is found with a real git call
+            def run(cmd, *a, **k):
+                if cmd[0] != "gh":
+                    return real(cmd, *a, **k)
+                calls.append(cmd)
+                return result
+            return run
+
+        done = subprocess.CompletedProcess([], 0, stdout="https://github.com/o/echo/issues/1\n", stderr="")
+        with mock.patch.object(problems.subprocess, "run", side_effect=gh(done)):
+            n, text = problems.send("o/echo", yes=True, root=self.repo)
+        self.assertEqual(n, 1)
+        cmd = calls[0]
+        self.assertEqual(cmd[:5], ["gh", "issue", "create", "--repo", "o/echo"])
+        self.assertIn("step failed", cmd[-1])
+        self.assertNotIn("not ours", cmd[-1])
+        self.assertEqual(problems.send("o/echo", yes=True, root=self.repo), (0, "no echo problems to send"))
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="no auth")
+        problems.add("again", source="x", root=self.repo, echo=True)
+        with mock.patch.object(problems.subprocess, "run", side_effect=gh(failed)):
+            n, text = problems.send("o/echo", yes=True, root=self.repo)
+        self.assertEqual(n, -1)
+        self.assertIn("no auth", text)
+        self.assertEqual([r["text"] for r in problems.unsent(self.repo)], ["again"])
+
+    def test_a_problems_db_from_before_the_echo_mark_gets_its_columns(self):
+        d = self.repo / "_echo/problems"
+        d.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(d / "problems.db") as c:
+            c.execute("CREATE TABLE problems (id INTEGER PRIMARY KEY, time TEXT NOT NULL, source TEXT NOT NULL, "
+                      "task INTEGER, text TEXT NOT NULL, closed TEXT)")
+            c.execute("INSERT INTO problems (time, source, text) VALUES ('t', 's', 'old')")
+        got = json.loads(self.echo("problems", "list", "--json").stdout)
+        self.assertEqual([(x["text"], x["echo"], x["sent"]) for x in got], [("old", 0, None)])
 
 
 if __name__ == "__main__":

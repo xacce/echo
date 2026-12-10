@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -137,12 +138,13 @@ class HookTests(unittest.TestCase):
         self.run_git("commit", "-q", "--no-verify", "-m", branch)
         self.run_git("checkout", "-q", here)
 
-    def bind_fired(self):
-        """Binds echo:bundles-changed to a script that counts its runs and fails; returns the count.
-        The binding is not committed: it rides every checkout, merge and rebase."""
+    def bind_fired(self, root: Path = None):
+        """Binds echo:bundles-changed (in `root`, this repo by default) to a script that counts its runs and fails;
+        returns the count. The binding is not committed: it rides every checkout, merge and rebase."""
+        root = root or self.root
         log = self.root / ".git" / "fired.log"
-        s = write_check(self.root, "fired.py", "import sys\nprint('fired', file=open(sys.argv[1], 'a'))\nsys.exit('boom')")
-        triggers.add(self.proj, Binding("echo:bundles-changed", s, (log.as_posix(),)))
+        s = write_check(root, "fired.py", "import sys\nprint('fired', file=open(sys.argv[1], 'a'))\nsys.exit('boom')")
+        triggers.add(Project(root), Binding("echo:bundles-changed", s, (log.as_posix(),)))
         return lambda: log.read_text(encoding="utf-8").count("fired") if log.exists() else 0
 
     def test_pull_or_checkout_of_other_bundles_fires_bundles_changed_once(self):
@@ -226,6 +228,45 @@ class HookTests(unittest.TestCase):
         seen.unlink()
         triggers.fire_if_bundles_changed(self.proj)
         triggers.fire_if_bundles_changed(self.proj)
+        self.assertEqual(fired(), 3)
+
+    def other_dir(self) -> Path:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name) / "repo"
+
+    def test_fresh_clone_fires_once(self):
+        """A clone has no hooks and no state seen: its first `prompt` check fires, the next ones do not."""
+        self.branch_with("sources", "_echo/bundles/new/bundle.json")
+        clone = self.other_dir()
+        self.run_git("clone", "-q", str(self.root), str(clone))
+        fired = self.bind_fired(clone)
+        self.assertEqual(fired(), 0)
+        self.assertEqual(len(triggers.fire_if_bundles_changed(Project(clone))), 1)
+        self.assertEqual(triggers.fire_if_bundles_changed(Project(clone)), [])
+        self.assertEqual(fired(), 1)
+        triggers.install_hooks(Project(clone))
+        subprocess.run(["git", "-C", str(clone), "checkout", "-q", "-b", "mine"], check=True, capture_output=True)
+        self.assertEqual(fired(), 1)  # the stub reads the state the check wrote
+        subprocess.run(["git", "-C", str(clone), "checkout", "-q", "sources"], check=True, capture_output=True)
+        self.assertEqual(fired(), 2)
+
+    def test_a_second_worktree_keeps_its_own_state(self):
+        self.branch_with("sources", "_echo/bundles/new/bundle.json")
+        fired = self.bind_fired()
+        self.run_git("add", "_echo")
+        self.run_git("commit", "-q", "--no-verify", "-m", "bind")  # the new worktree checks out the binding
+        self.assertEqual(fired(), 0)
+        wt = self.other_dir()
+        self.run_git("worktree", "add", "-q", "-b", "wt", str(wt))
+        self.assertEqual(fired(), 1)  # a worktree with no state seen yet: once
+        r = subprocess.run(["git", "-C", str(wt), "merge", "-q", "--no-edit", "sources"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(fired(), 2)
+        self.assertEqual(triggers.fire_if_bundles_changed(Project(wt)), [])
+        self.assertEqual(triggers.fire_if_bundles_changed(self.proj), [])  # this worktree's state did not move
+        self.assertEqual(fired(), 2)
+        self.run_git("merge", "-q", "--no-edit", "sources")  # its own change of state, seen by its own stub
         self.assertEqual(fired(), 3)
 
     def test_no_bundle_change_starts_no_python(self):

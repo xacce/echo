@@ -160,13 +160,16 @@ def run(proj, args) -> int:
                   + "".join(f"- {c}\n" for c in conflicts), end="")
             return 1
     elif args.cmd == "prompt":
+        # what no hook saw (`reset --hard`, a fresh clone, the team's hooks) fires here, before the knowledge is read
+        for e in triggers.fire_if_bundles_changed(proj):
+            print(f"echo: echo:bundles-changed failed (ignored): {e}", file=sys.stderr)
         sys.stdout.write(base.prompt(proj, args.area, args.tag, count=not args.no_count))
         try:
             missing = triggers.missing_hooks(proj)
         except EchoError:
             missing = []
         if missing:
-            print(f"echo: git hooks not installed ({', '.join(missing)}): run `python _echo/echo.py trigger install`",
+            print(f"echo: git hooks missing or stale ({', '.join(missing)}): run `python _echo/echo.py trigger install`",
                   file=sys.stderr)
     elif args.cmd == "new":
         for path in changes.new_file(proj, args.area, args.tag, args.file):

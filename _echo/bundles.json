@@ -16,7 +16,7 @@
    "file:claude-skills/echo-hints/SKILL.md": "db6389e526f20a07",
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
    "file:knowledge/echo-failure.md": "93239048ffabaca1",
-   "file:scripts/catalog.py": "2d7d9b52fa99c7b9",
+   "file:scripts/catalog.py": "3336d84a28fdd1a9",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "0bc3a76cb74c409f",
    "file:scripts/catalog_lib/changes.py": "4fdac61743a9c6fe",
@@ -38,7 +38,7 @@
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
    "trigger:git:pre-commit checks/catalog_check.py": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "core": {
   "includes": [],

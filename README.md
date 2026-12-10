@@ -224,14 +224,15 @@ brought other bundles, see below) and
 `echo:merged-dev` (matt-flow's merge-dev task merged a chain into the dev branch; args `CHAIN COMMIT`, COMMIT: the
 PR's merge commit, or the dev branch's head when gh cannot name it).
 
-A pull, merge, rebase pull, branch checkout or the commit that concludes a conflicted merge that changed
-`_echo/bundles.json` or `_echo/bundles/` fires `echo:bundles-changed` once, from echo's own `post-merge`,
-`post-checkout` and `post-commit` stubs (written whether bound or not; with no bundle change they start no Python).
-Its scripts must be idempotent: `commit --amend` of such a merge fires again. A rebase pull fires on the upstream's
-tree before the local commits are replayed, so a local commit's bundle change fires nothing. A squash merge, `reset`
-or a fresh clone fires nothing, and neither does a project whose `core.hooksPath` holds the team's tracked hooks
-(echo writes its own stubs there only for a hook a trigger binds): run
-`python _echo/echo.py trigger run echo:bundles-changed`.
+`echo:bundles-changed` fires once whenever the bundle state of HEAD (`_echo/bundles.json` and `_echo/bundles/`)
+differs from the last one this worktree saw (kept in `git rev-parse --git-path echo-bundles-seen`). echo's own
+`post-merge`, `post-checkout` and `post-commit` stubs (written whether bound or not) compare it in shell, so with the
+same state they start no Python; `prompt` runs the same check for what runs no hook: `reset --hard`, a fresh clone, a
+project whose `core.hooksPath` holds the team's tracked hooks (echo writes its own stubs there only for a hook a
+trigger binds). A pull, merge, squash merge, rebase, branch checkout or commit that leaves HEAD with other bundles
+fires it; so does the first check in a worktree that has no state yet. Its scripts must be idempotent: committing a
+bundle change made by `bundle install|upgrade|remove` fires it again. A failure is printed and never fails git or
+`prompt`. A stub written by an older echo counts as missing: `prompt` asks for `trigger install`, which rewrites it.
 
 ```
 python _echo/echo.py trigger add git:pre-commit checks/max_file_lines.py 800

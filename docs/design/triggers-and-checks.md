@@ -48,6 +48,28 @@ Trigger names carry a prefix to leave room for other kinds later: `git:pre-commi
   Respects `core.hooksPath`.
 - An existing hook is not overwritten: the stub calls it first, then echo's scripts.
 
+## Bundles changed: a state, not a range
+
+`echo:bundles-changed` must reach every machine whose bundles changed, however git got there. A git range
+(post-merge `ORIG_HEAD..HEAD`, post-checkout `old..new`, the post-commit of a merge) misses a squash merge,
+`reset --hard` and a fresh clone, so echo compares states instead:
+
+- The state is `git ls-tree HEAD -- _echo/bundles.json _echo/bundles`: the record's blob and the sources' tree.
+  `ls-tree`, not `rev-parse HEAD:<path>`: a path HEAD lacks is no line rather than a failure; no HEAD fails, and
+  then nothing fires and nothing is written.
+- The last state seen is kept per worktree in `git rev-parse --git-path echo-bundles-seen`.
+- echo's own stubs (`post-merge`, `post-checkout`, `post-commit`) compare the two in shell only, so the same state
+  starts no Python; when they differ, or no state was seen yet (an existing worktree's first run fires once), the
+  stub fires `echo:bundles-changed` and then writes the new state. A failure is printed; git never fails.
+- `prompt` runs the same check in Python (`triggers.fire_if_bundles_changed`), byte for byte the same value, for
+  what runs no hook: `reset --hard`, a fresh clone, a project whose `core.hooksPath` holds the team's hooks.
+- Scripts on it are idempotent: committing a change made by `bundle install|upgrade|remove` (which fires it itself)
+  fires it again.
+
+A stub of an older echo still carries the stub mark, so `missing_hooks` compares its body to the stub this echo
+writes, the python path aside (it differs by machine): a stale stub counts as missing and `trigger install` (or
+`bundle upgrade`, `install`) rewrites it in place, never moving it to `<hook>.local`.
+
 ## Built-in checks (shipped with echo, copied by `install`)
 
 1. **File length**: a file is at most 800 lines. Limit is an argument.

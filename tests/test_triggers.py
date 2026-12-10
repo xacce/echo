@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -65,6 +66,21 @@ class TriggerTests(unittest.TestCase):
         errs = triggers.run(self.proj, "git:commit-msg", ["MSGFILE"], b"input")
         self.assertEqual(errs, ["checks/bad.py: args ['x', 'MSGFILE'] stdin input", "checks/silent.py: exit code 3"])
         self.assertEqual(triggers.run(self.proj, "git:post-commit", []), [])
+
+    def test_a_stale_stub_counts_as_missing(self):
+        hooks = triggers.hooks_dir(self.proj)
+        triggers.install_hooks(self.proj)
+        self.assertEqual(triggers.missing_hooks(self.proj), [])
+        stub = (hooks / "post-merge").read_text(encoding="utf-8")
+        python = Path(sys.executable).as_posix()
+        (hooks / "post-merge").write_text(stub.replace(python, "/other/machine/python3"), encoding="utf-8")
+        self.assertEqual(triggers.missing_hooks(self.proj), [])  # another python is the same stub
+        old = f"#!/bin/sh\n{triggers.STUB_MARK}, an older echo's.\nexec true\n"
+        (hooks / "post-merge").write_text(old, encoding="utf-8")
+        self.assertEqual(triggers.missing_hooks(self.proj), ["post-merge"])
+        self.assertEqual(triggers.install_hooks(self.proj), ["post-checkout", "post-commit", "post-merge"])
+        self.assertEqual(triggers.missing_hooks(self.proj), [])
+        self.assertFalse((hooks / "post-merge.local").exists())  # an older stub is replaced, not kept as own
 
 
 class HookTests(unittest.TestCase):
@@ -183,6 +199,36 @@ class HookTests(unittest.TestCase):
         self.assertEqual(fired(), 1)
         self.assertEqual(self.commit("b.txt").returncode, 0)  # a commit that is no merge
         self.assertEqual(fired(), 1)
+
+    def test_squash_merge_fires_on_its_commit(self):
+        self.branch_with("sources", "_echo/bundles/new/bundle.json")
+        fired = self.bind_fired()
+        self.run_git("merge", "-q", "--squash", "sources")
+        self.assertEqual(fired(), 0)  # nothing committed yet: HEAD holds the old bundles
+        self.run_git("commit", "-q", "--no-verify", "-m", "squash")
+        self.assertEqual(fired(), 1)
+
+    def test_what_no_hook_sees_fires_from_python_once(self):
+        """`reset --hard` and a fresh clone run no hook: `fire_if_bundles_changed` (prompt) sees the state."""
+        self.branch_with("sources", "_echo/bundles/new/bundle.json")
+        fired = self.bind_fired()
+        self.assertEqual(triggers.fire_if_bundles_changed(self.proj), [])  # the commit's stub saw this state
+        self.run_git("reset", "-q", "--hard", "sources")
+        self.assertEqual(fired(), 0)
+        self.assertEqual(len(triggers.fire_if_bundles_changed(self.proj)), 1)  # its failure, never raised
+        self.assertEqual(fired(), 1)
+        triggers.fire_if_bundles_changed(self.proj)
+        self.run_git("checkout", "-q", "-b", "after")  # the stub reads what python wrote: the same state
+        self.assertEqual(fired(), 1)
+        seen = self.root / ".git" / triggers.SEEN
+        seen.unlink()  # a worktree no hook ran in yet: once
+        self.run_git("checkout", "-q", "-b", "fresh")
+        self.assertEqual(fired(), 2)
+        self.assertEqual(triggers.fire_if_bundles_changed(self.proj), [])  # python reads what the stub wrote
+        seen.unlink()
+        triggers.fire_if_bundles_changed(self.proj)
+        triggers.fire_if_bundles_changed(self.proj)
+        self.assertEqual(fired(), 3)
 
     def test_no_bundle_change_starts_no_python(self):
         self.branch_with("plain", "a.txt")

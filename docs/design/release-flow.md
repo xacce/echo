@@ -103,8 +103,8 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 
 The stage is an agent that reads the work as the person who will own the code and writes OK or CHANGES with
 notes. The notes reach the work agent as a teammate's words (the wording rule in tasks.md stays). No person is
-involved. It is task type `owner-check`, and its notes go into the work task's section `owner notes`. It also
-merges the work's PR into the chain's branch, as now.
+involved; the old name said otherwise. It is task type `owner-check`, and its notes go into the work task's
+section `owner notes`. It also merges the work's PR into the chain's branch, as now.
 
 ### Studio
 

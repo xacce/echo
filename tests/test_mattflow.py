@@ -13,11 +13,22 @@ from tests.helpers import git
 SOURCE = Path(__file__).resolve().parent.parent
 
 
+def migration_note() -> str:
+    """The owner-check migration note, wherever the release put it."""
+    return sorted(SOURCE.glob("migrations/*/task-77.md"))[0].read_text(encoding="utf-8")
+
+
 def migration_types() -> tuple[str, str]:
-    """(old, new) task type names from the owner-check migration note, wherever the release put it."""
-    note = sorted(SOURCE.glob("migrations/*/task-77.md"))[0]
-    found = re.findall(r"--type\s+([a-z-]+)", note.read_text(encoding="utf-8"))
-    return found[0], found[1]
+    """(old, new) task type names from the note."""
+    found = re.findall(r"--type\s+([a-z-]+)", migration_note())
+    old, new = found[0], found[1]
+    assert old != new, "the migration note must name the old and the new type"
+    return old, new
+
+
+def migration_statuses() -> list[str]:
+    """The statuses the note's retype command lists."""
+    return re.findall(r"--status\s+([a-z-]+)", migration_note())
 
 # gh stand-in: keeps PRs in a state file; `pr merge` really squashes the branch into its base on origin.
 FAKE_GH = """import json, os, subprocess, sys
@@ -160,6 +171,31 @@ class MattFlowTests(unittest.TestCase):
     def task(self, tid: int) -> dict:
         return json.loads(self.run_echo("tasks", "show", str(tid), "--json"))
 
+    def old_work_with_pr(self) -> tuple[int, str]:
+        """A done work task with a real open PR into chain/old; returns (its id, the base branch)."""
+        wid = json.loads(self.run_echo("tasks", "add", "Old work", "--type", "work", "--field", "chain=chain/old",
+                                       "--json"))["id"]
+        base, head = "chain/old", f"task/{wid}"
+        wt = self.tmp / "wt"
+        git(self.repo, "worktree", "add", "-q", "-b", base, str(wt), "main")
+        self.addCleanup(git, self.repo, "worktree", "remove", "--force", str(wt))
+        (wt / "change.txt").write_text("change\n", encoding="utf-8")
+        git(wt, "add", "change.txt")
+        git(wt, "commit", "-q", "-m", "change")
+        git(wt, "checkout", "-q", "-b", head)
+        (wt / "check.txt").write_text("check\n", encoding="utf-8")
+        git(wt, "add", "check.txt")
+        git(wt, "commit", "-q", "-m", "check")
+        subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", base, head], check=True,
+                       capture_output=True, env={**os.environ, "ECHO_PR_PUSH": "1"})  # as `pr open` pushes
+        url = f"https://example.test/pr/{head}"
+        self.run_echo("tasks", "field", str(wid), "pr", json.dumps(url))
+        (self.tmp / "gh.json").write_text(json.dumps({head: {"url": url, "base": base, "state": "OPEN"}}),
+                                          encoding="utf-8")
+        for status in ("open", "work", "done"):
+            self.run_echo("tasks", "move", str(wid), status)
+        return wid, base
+
     def test_chain_from_plan_to_main(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "login", "title": "Login", "tasks": [
@@ -173,6 +209,7 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual([self.task(t)["deps"] for t in (2, 3, 4, 7, 8)], [[1], [2], [3], [3, 6], [7]])
         self.assertEqual((self.task(3)["type"], self.task(3)["title"]), ("owner-check", "Owner check: Login API"))
         self.assertEqual(self.task(3)["fields"]["ttl"], "5m")
+        self.run_echo("tasks", "section", "1", "human check", "an old note")  # a chain planned before the rename
         self.run_echo("tasks", "release", "8")
         log = self.run_echo("runner", "start", "--once")
 
@@ -209,41 +246,46 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual(self.task(1)["fields"]["merged"], True)
         self.assertEqual(self.task(4)["fields"]["merged"], True)  # the OK check merged its work too
         self.assertIn("owner notes", [s["name"] for s in self.task(1)["sections"]])  # the check's notes
+        self.assertNotIn("human check", [s["name"] for s in self.task(1)["sections"]])  # the old heading went
 
     def test_migration_retypes_an_open_check_task(self):
         old, new = migration_types()
-        wid = json.loads(self.run_echo("tasks", "add", "Old work", "--type", "work", "--field", "chain=chain/old",
-                                       "--json"))["id"]
-        base, head = "chain/old", f"task/{wid}"
-        wt = self.tmp / "wt"
-        git(self.repo, "worktree", "add", "-q", "-b", base, str(wt), "main")
-        self.addCleanup(git, self.repo, "worktree", "remove", "--force", str(wt))
-        (wt / "change.txt").write_text("change\n", encoding="utf-8")
-        git(wt, "add", "change.txt")
-        git(wt, "commit", "-q", "-m", "change")
-        git(wt, "checkout", "-q", "-b", head)
-        (wt / "check.txt").write_text("check\n", encoding="utf-8")
-        git(wt, "add", "check.txt")
-        git(wt, "commit", "-q", "-m", "check")
-        subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", base, head], check=True,
-                       capture_output=True, env={**os.environ, "ECHO_PR_PUSH": "1"})  # as `pr open` pushes
-        url = f"https://example.test/pr/{head}"
-        self.run_echo("tasks", "field", str(wid), "pr", json.dumps(url))
-        (self.tmp / "gh.json").write_text(json.dumps({head: {"url": url, "base": base, "state": "OPEN"}}),
-                                          encoding="utf-8")
-        for status in ("open", "work", "done"):
-            self.run_echo("tasks", "move", str(wid), status)
+        statuses = migration_statuses()
+        self.assertTrue({"draft", "open", "work", "repeat", "blocked"} <= set(statuses), statuses)
+        wid, base = self.old_work_with_pr()
         cid = json.loads(self.run_echo("tasks", "add", "Old check", "--type", old, "--field", f"work={wid}",
                                        "--dep", str(wid), "--json"))["id"]
         self.run_echo("tasks", "move", str(cid), "open")  # a check left open before the rename
-        self.run_echo("tasks", "edit", str(cid), "--type", new)  # the migration step
+        done = json.loads(self.run_echo("tasks", "add", "Old finished check", "--type", old, "--json"))["id"]
+        for status in ("open", "work", "done"):
+            self.run_echo("tasks", "move", str(done), status)
+        # the note's own command, statuses included: only the open ones are retyped
+        listed = json.loads(self.run_echo("tasks", "list", "--type", old, *[a for s in statuses for a in
+                                                                          ("--status", s)], "--json"))
+        self.assertEqual([t["id"] for t in listed], [cid])
+        for t in listed:
+            self.run_echo("tasks", "edit", str(t["id"]), "--type", new)
         self.assertEqual(self.task(cid)["type"], new)
+        self.assertEqual(self.task(done)["type"], old)  # finished history is not rewritten
         log = self.run_echo("runner", "start", "--once")
         self.assertEqual(self.task(cid)["status"], "done", log)
         self.assertEqual(self.task(wid)["fields"]["merged"], True)  # OK: the check merged the work's PR
         files = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", base],
                                capture_output=True, text=True).stdout.split()
         self.assertIn("check.txt", files)  # the PR was really merged
+
+    def test_an_old_check_runs_through_the_alias(self):
+        old, _ = migration_types()
+        wid, base = self.old_work_with_pr()
+        cid = json.loads(self.run_echo("tasks", "add", "Old check", "--type", old, "--field", f"work={wid}",
+                                       "--dep", str(wid), "--json"))["id"]
+        self.run_echo("tasks", "move", str(cid), "open")  # not retyped: the alias must carry it
+        log = self.run_echo("runner", "start", "--once")
+        self.assertEqual(self.task(cid)["status"], "done", log)
+        self.assertEqual(self.task(wid)["fields"]["merged"], True)
+        files = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", base],
+                               capture_output=True, text=True).stdout.split()
+        self.assertIn("check.txt", files)
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
@@ -373,7 +415,7 @@ class MattFlowTestsTests(MattFlowTests):
 
 
 class RenameTests(unittest.TestCase):
-    """The owner-check rename: the old name survives only in migrations and one history line."""
+    """The owner-check rename: its old name survives in prose only in migrations and the release-flow history line."""
 
     def test_old_check_type_is_an_alias_for_one_version(self):
         old, new = migration_types()
@@ -384,18 +426,19 @@ class RenameTests(unittest.TestCase):
         self.assertIn(f'("{old}", "prepare")', script)
         self.assertIn(f'("{old}", "finish")', script)
 
-    def test_no_old_check_name_in_what_agents_and_consumers_read(self):
+    def test_no_old_check_name_in_prose(self):
         old, _ = migration_types()
         old_text = old.replace("-", " ")
+        history = f"### owner check (was `{old}`)"
         tracked = subprocess.run(["git", "ls-files", "-z"], cwd=SOURCE, capture_output=True, text=True,
                                  encoding="utf-8").stdout.split("\0")
         hits = []
         for name in tracked:
             if not name.endswith(".md") or name.startswith(("migrations/", "_echo/migrations/")):
                 continue
-            if name == "docs/design/release-flow.md":  # its history line names the stage that was renamed
-                continue
             text = (SOURCE / name).read_text(encoding="utf-8", errors="ignore").lower()
+            if name == "docs/design/release-flow.md":  # the one history line may name the old stage
+                text = "\n".join(l for l in text.splitlines() if l.strip() != history)
             if old in text or old_text in text:
                 hits.append(name)
         self.assertEqual(hits, [])

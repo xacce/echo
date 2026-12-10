@@ -155,7 +155,7 @@ class TestsBundleTests(unittest.TestCase):
         journal = self.repo / ".git/echo-tests/runs.jsonl"
         journal.parent.mkdir(parents=True, exist_ok=True)
         journal.write_text(json.dumps({"adapter": "python", "group": "tests.X", "commit": "0", "wall": 1,
-                                       "tests": 0.5}) + "\n", encoding="utf-8")
+                                       "tests": 0.5}) + "\n{not json\n", encoding="utf-8")
         r = self.run_tests("run")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.ran()[-1], "b1")

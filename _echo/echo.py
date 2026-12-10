@@ -240,7 +240,8 @@ def run(args) -> int:
     proj = Project(args.root or _git_root())
     if args.cmd == "trigger":  # the stubs' own call, and the check's: never a second check inside
         return _trigger(proj, args)
-    _bundles_check(proj)
+    # `run catalog hook` is the agent's hook (agents' index): quiet, as `_hook`
+    _bundles_check(proj, quiet=args.cmd == "run" and args.name == "catalog" and args.args[:1] == ["hook"])
     if args.cmd == "migrations":
         return _migrations(proj, args)
     if args.cmd == "bundle":

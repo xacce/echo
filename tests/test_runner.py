@@ -104,9 +104,10 @@ class RunnerTests(unittest.TestCase):
         self.agent_log = self.tmp / "agent.jsonl"
         self.configure()
 
-    def configure(self, **cfg):
-        settings = {"agent": "script", "model": str(self.agent), "poll_seconds": 0.2, "stuck_minutes": 10, **cfg}
-        (self.repo / "_echo/config.json").write_text(json.dumps({"runner": settings}), encoding="utf-8")
+    def configure(self, tiers=None, **cfg):
+        settings = {"poll_seconds": 0.2, "stuck_minutes": 10, **cfg}
+        tiers = tiers or {t: {"agent": "script", "model": str(self.agent)} for t in ("junior", "middle", "senior")}
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers, "runner": settings}), encoding="utf-8")
 
     def env(self) -> dict:
         e = {**os.environ, "AGENT_LOG": str(self.agent_log)}
@@ -128,6 +129,12 @@ class RunnerTests(unittest.TestCase):
         return json.loads(self.tasks("show", str(tid), "--json"))
 
     def add(self, title, *args) -> str:
+        """A task has a model; most tests here are not about which. A lone `model=` is the script agent's model."""
+        fields = [a for a in args if a.startswith(("agent=", "model="))]
+        if any(f.startswith("model=") for f in fields) and not any(f.startswith("agent=") for f in fields):
+            args = (*args, "--field", "agent=script")
+        elif not fields and not {"backlog", "--backlog", "--tier"} & set(args):
+            args = (*args, "--tier", "middle")
         return self.tasks("add", title, *args)
 
     def run_once(self) -> str:
@@ -155,6 +162,15 @@ class RunnerTests(unittest.TestCase):
     def events(self, tid) -> list[str]:
         return [e["event"] for e in json.loads(self.echo("runner", "log", "--task", str(tid), "--json").stdout)]
 
+    def events_now(self, tid) -> list[str]:  # the same events, read from the database: a poll costs no process start
+        c = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")
+        try:
+            return [r[0] for r in c.execute("SELECT event FROM runner_events WHERE task=? ORDER BY id", (tid,))]
+        except sqlite3.OperationalError:  # the runner has not made its tables yet
+            return []
+        finally:
+            c.close()
+
     def test_runs_the_graph_in_order(self):
         self.add("A")
         self.add("B", "--dep", "1")
@@ -171,6 +187,83 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(t["sections"][0]["text"], "done by the fake agent")
         self.assertEqual(self.events(1), ["took", "started", "ended"])
         self.assertFalse(json.loads(self.echo("runner", "status", "--json").stdout)["alive"])
+
+    def test_a_tier_gives_the_agent_and_model(self):
+        tiers = {"junior": {"agent": "script", "model": str(self.agent)},
+                 "middle": {"agent": "script", "model": str(self.tmp / "fail.py")},
+                 "senior": {"agent": "script", "model": str(self.agent)}}
+        self.configure(tiers=tiers)
+        self.add("Easy", "--tier", "junior")
+        self.add("Medium", "--tier", "middle", "--field", f'fallback=["script:{self.agent.as_posix()}"]')
+        self.tasks("release", "2")
+        self.tasks("release", "1")
+        log = self.run_once()
+        self.assertEqual({c["task"]: c["mode"] for c in self.calls()}, {1: "ok", 2: "ok"})  # 2 failed, then fell back
+        self.assertIn("fail.py", log.split("#2", 1)[1])  # the middle tier's model started task 2
+        self.assertEqual([self.task(t)["status"] for t in (1, 2)], ["done", "done"])
+
+    def test_a_task_s_own_pair_is_used_not_the_tier(self):
+        self.configure(tiers={t: {"agent": "script", "model": str(self.tmp / "fail.py")}
+                              for t in ("junior", "middle", "senior")})
+        self.add("A", "--field", "agent=script", "--field", f"model={self.agent}")
+        self.tasks("release", "1")
+        self.run_once()
+        self.assertEqual([c["mode"] for c in self.calls()], ["ok"])
+
+    def test_no_tiers_no_runner_and_the_tasks_stay_open(self):
+        self.add("A")
+        self.tasks("release", "1")
+        (self.repo / "_echo/config.json").write_text(
+            json.dumps({"runner": {"agent": "claude", "model": "opus", "poll_seconds": 0.2}}), encoding="utf-8")
+        r = self.echo("runner", "start", "--once", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("defines no model tiers", r.stderr)
+        self.assertIn('"model": "opus"', r.stderr)  # the block to add, built from the old runner settings
+        self.assertEqual((self.calls(), self.task(1)["status"]), ([], "open"))
+
+    def test_a_tier_missing_from_the_config_names_it(self):
+        self.configure(tiers={"junior": {"agent": "script", "model": str(self.agent)}})
+        r = self.echo("runner", "start", "--once", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("'middle'", r.stderr)
+
+    def test_a_task_without_a_model_waits_open_with_a_problem_until_it_has_one(self):
+        self.add("A")
+        self.tasks("release", "1")
+        self.tasks("field", "1", "tier", "--remove")  # the tier taken away after the release
+        log = self.run_once()
+        self.assertEqual((self.calls(), self.task(1)["status"]), ([], "open"))  # waiting, not blocked
+        self.assertIn("waiting #1", log)
+        texts = [x["text"] for x in json.loads(self.echo("problems", "list", "--json").stdout)]
+        self.assertEqual(len(texts), 1)
+        self.assertIn("task #1: it has no tier and no agent and model", texts[0])
+        self.run_once()  # a restart: the same problem is not added again
+        self.assertEqual(len(json.loads(self.echo("problems", "list", "--json").stdout)), 1)
+        self.tasks("field", "1", "tier", "junior")
+        self.run_once()
+        self.assertEqual((len(self.calls()), self.task(1)["status"]), (1, "done"))
+        self.assertEqual(json.loads(self.echo("problems", "list", "--json").stdout), [])  # closed with the fix
+
+    def test_an_agent_alone_is_no_model(self):
+        self.add("A")
+        self.tasks("release", "1")
+        self.tasks("field", "1", "tier", "--remove")
+        self.tasks("field", "1", "agent", "script")
+        self.run_once()
+        self.assertEqual((self.calls(), self.task(1)["status"]), ([], "open"))
+        texts = [x["text"] for x in json.loads(self.echo("problems", "list", "--json").stdout)]
+        self.assertIn("names only an agent", texts[0])
+
+    def test_a_tier_that_stops_resolving_waits_too(self):
+        self.add("A")
+        self.tasks("release", "1")
+        self.configure(tiers={"junior": {"agent": "script", "model": str(self.agent)},
+                              "middle": {"agent": "script", "model": str(self.agent)}, "senior": {}})
+        r = self.echo("runner", "start", "--once", check=False)  # the config lost the senior tier: no start
+        self.assertEqual((r.returncode, self.task(1)["status"]), (1, "open"))
+        self.configure()  # fixed: the same task runs, nobody had to move it back
+        self.run_once()
+        self.assertEqual(self.task(1)["status"], "done")
 
     def test_the_runner_leaves_a_backlog_item_alone(self):
         self.add("Old backlog item", "--label", "backlog")
@@ -238,7 +331,7 @@ class RunnerTests(unittest.TestCase):
                                            encoding="utf-8")
         self.tasks("release", "1")
         self.runner_bg()
-        self.wait(lambda: "limited" in self.events(1), "the limit")
+        self.wait(lambda: "limited" in self.events_now(1), "the limit")
         st = json.loads(self.echo("runner", "status", "--json").stdout)
         self.assertEqual(list(st["limits"]), ["script"])
         self.assertIn("script: usage limit until", self.echo("runner", "status").stdout)

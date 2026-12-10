@@ -14,7 +14,7 @@ Type script of `compress` and `keys` (registered in tasks.d/compress.json): `com
 Trigger echo:knowledge-changed (`compress.py changed AREA TAG PATH REF`): a `compress` task for the changed text
 (fields area, tag, file; it reads the text when it starts and sets the result back into the same file), or a `keys`
 task when the change comes from a compress task (ECHO_COMPRESSED in the environment) or the text is gone.
-Settings: "compress" in _echo/config.json: agent (claude), model (haiku), effort.
+Settings: "compress" in _echo/config.json: agent and model together (instead of the tier junior), effort.
 """
 import argparse
 import json
@@ -31,6 +31,8 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]  # _echo/ for echo_lib, scripts/ fo
 from catalog_lib import changes, search  # noqa: E402
 from catalog_lib.knowledge import parse_md  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
+from tasks_lib.store import TaskError  # noqa: E402  (bundle tasks, through runner)
+from tasks_lib.tiers import resolve  # noqa: E402
 
 PROMPTS = HERE / "prompts"
 SPLIT = "\n\n---\n\n"
@@ -61,9 +63,19 @@ def tasks(*args: str) -> str:
 
 
 def config() -> dict:
+    """The model of the compress tasks: the tier `junior` (the cheap one), unless `compress` in _echo/config.json
+    names its own agent and model, both."""
     p = project().echo_dir / "config.json"
     cfg = json.loads(p.read_text(encoding="utf-8-sig")).get("compress", {}) if p.exists() else {}
-    return {"agent": cfg.get("agent", "claude"), "model": cfg.get("model", "haiku"), "effort": cfg.get("effort")}
+    if bool(cfg.get("agent")) != bool(cfg.get("model")):
+        raise Failed('"compress" in _echo/config.json names an agent or a model alone: name both, or neither '
+                     "(then the tier junior does it)")
+    if not cfg.get("agent"):
+        try:
+            cfg = {**cfg, **resolve(project().root, "junior")}
+        except TaskError as e:
+            raise Failed(str(e)) from None
+    return {"agent": cfg["agent"], "model": cfg["model"], "effort": cfg.get("effort")}
 
 
 # --- making tasks ---

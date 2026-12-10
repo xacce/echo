@@ -34,8 +34,10 @@ runner to run it; the runner walks the graph, calling each task's type script ar
   refused, and the refusal sends an agent to `finding`. Dynamic (`release ID --dynamic`): such a task starts
   `open`, so the chain does not wait on a draft nobody releases. `run tasks chain ID [static|dynamic]` reads or
   switches the mode; a task run cannot switch it.
-- **Fields**: free key-value data. A task carries which agent should preferably run it and the fallback agents
-  (another backend when the first is out of limits or fails).
+- **Fields**: free key-value data. A task carries its model: a `tier` (junior, middle or senior; the agent and model
+  of each are `tiers` in `_echo/config.json`) or a direct `agent` and `model`, never a mix; `add` and `release` refuse
+  a task with neither, except for a type that brings its own model (`own_model` in `tasks.d`). It also carries the
+  fallback agents (another backend, each with its own model, when the first is out of limits or fails).
 - **Sections**: free, name -> text. A section can open at a status: shown by `show` from that status on (this is
   how a workflow gives test wishes after hand-in).
 - **Statuses**: extensible, see the task graph below. Every change is timed.

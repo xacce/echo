@@ -1,4 +1,5 @@
 {
+ "own_model": ["tests", "tests-slow"],
  "types": {
   "work": "scripts/mattflow.py",
   "tests": "scripts/mattflow.py",

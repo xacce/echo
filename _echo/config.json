@@ -1,3 +1,17 @@
 {
- "slots": 9
+ "slots": 9,
+ "tiers": {
+  "junior": {
+   "agent": "claude",
+   "model": "haiku"
+  },
+  "middle": {
+   "agent": "claude",
+   "model": "sonnet"
+  },
+  "senior": {
+   "agent": "claude",
+   "model": "opus"
+  }
+ }
 }

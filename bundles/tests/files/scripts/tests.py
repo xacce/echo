@@ -116,6 +116,7 @@ PIP_FAILED = "tests: pip could not install psutil"
 NO_PSUTIL = "tests: psutil is missing"
 DEPS = "python _echo/echo.py run tests deps"
 FASTER = "make test {} faster"
+FASTER_TIER = "middle"  # the draft task's model tier (`"tiers"` in _echo/config.json)
 
 
 class TestsError(Exception):
@@ -737,7 +738,7 @@ def faster_task(t: Test, before: Speed, after: Speed, commit: str, lock: Path) -
             same = [x for x in tasks("list") if x["title"] == title and x["status"] not in ("done", "dropped")]
             if same:
                 return f"task #{same[0]['id']} is already there"
-            made = tasks("add", title, "--label", "tests", "--body", faster_body(t, before, after, commit))
+            made = tasks("add", title, "--tier", FASTER_TIER, "--label", "tests", "--body", faster_body(t, before, after, commit))
             return f"draft task #{made['id']}: {title}"
     except (TestsError, ValueError, KeyError) as e:
         return f"no task made: {e}"
@@ -774,7 +775,7 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
                 if changed else "; " + faster_task(t, before, after, runs.head, runs.path.parent / "faster.lock"))
         if made.startswith("; no task made"):  # the move is recorded: no later run sees it again
             made += (f"; the move is recorded, so add the task yourself: `python _echo/echo.py run tasks add "
-                     f"\"{FASTER.format(t.id)}\" --label tests`")
+                     f"\"{FASTER.format(t.id)}\" --tier {FASTER_TIER} --label tests`")
         print(f"slower: {t.id} moved from {before.name} to {after.text()}{made}")
     for tid, r in bad.items():
         print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}")

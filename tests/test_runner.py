@@ -202,6 +202,26 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("fail.py", log.split("#2", 1)[1])  # the middle tier's model started task 2
         self.assertEqual([self.task(t)["status"] for t in (1, 2)], ["done", "done"])
 
+    def test_the_tier_is_the_configs_agent_and_model(self):
+        tiers = {"junior": {"agent": "script", "model": str(self.agent)},
+                 "middle": {"agent": "script", "model": str(self.tmp / "fail.py")},
+                 "senior": {"agent": "script", "model": str(self.tmp / "senior.py")}}
+        self.configure(tiers=tiers)
+        scripts = self.repo / "_echo/scripts"
+        code = f"""import json, sys
+sys.path[:0] = [{str(scripts)!r}, {str(scripts.parent)!r}]
+from pathlib import Path
+from runner_lib.loop import agent_chain
+root = Path({str(self.repo)!r})
+print(json.dumps([agent_chain({{"id": 1, "fields": {{"tier": t}}}}, {{}}, root)[0]["model"]
+                  for t in ("junior", "middle", "senior")]))
+"""
+        r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True,
+                           env=self.env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), [str(self.agent), str(self.tmp / "fail.py"),
+                                               str(self.tmp / "senior.py")])
+
     def test_a_task_s_own_pair_is_used_not_the_tier(self):
         self.configure(tiers={t: {"agent": "script", "model": str(self.tmp / "fail.py")}
                               for t in ("junior", "middle", "senior")})

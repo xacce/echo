@@ -38,6 +38,8 @@ except ImportError:  # the tests bundle installs it (tests.py deps); limits are 
 CAP = 5.0  # the most a limit grows under load
 TICK = 1.0  # seconds between a budget's load samples
 _process = None
+# what reading a counter can raise: psutil's own (NoSuchProcess: a process ended meanwhile) are not OSErrors
+ERRORS = (OSError, RuntimeError, AttributeError, *((psutil.Error,) if psutil is not None else ()))
 
 
 def _own_seconds() -> float | None:
@@ -46,7 +48,7 @@ def _own_seconds() -> float | None:
     try:
         _process = _process or psutil.Process()
         t = _process.cpu_times()
-    except (OSError, RuntimeError, AttributeError):
+    except ERRORS:
         return None
     return t.user + t.system + getattr(t, "children_user", 0.0) + getattr(t, "children_system", 0.0)
 
@@ -58,14 +60,14 @@ def _tree_seconds() -> dict | None:
     try:
         _process = _process or psutil.Process()
         procs = [_process, *_process.children(recursive=True)]
-    except (OSError, RuntimeError, AttributeError):
+    except ERRORS:
         return None
     out = {}
     for p in procs:
         try:
             t = p.cpu_times()
             out[(p.pid, p.create_time())] = t.user + t.system
-        except (OSError, RuntimeError, AttributeError):  # ended meanwhile, or not ours to read
+        except ERRORS:  # ended meanwhile, or not ours to read
             continue
     return out
 
@@ -77,11 +79,11 @@ def snapshot(tree: bool = False):
         return None
     try:
         disk = psutil.disk_io_counters()
-    except (OSError, RuntimeError, AttributeError):
+    except ERRORS:
         disk = None
     try:
         return time.monotonic(), psutil.cpu_times(), disk, _tree_seconds() if tree else _own_seconds()
-    except (OSError, RuntimeError):
+    except ERRORS:
         return None
 
 
@@ -166,7 +168,11 @@ class Budget:
     def tick(self) -> float:
         """Spends the time since the last tick; the clean seconds left."""
         with self.lock:
-            t, load = self.now(), self.meter()
+            t = self.now()
+            try:
+                load = self.meter()
+            except Exception:  # noqa: BLE001  a sample that fails is no load: the clock must never stop
+                load = None
             dt, m = max(0.0, t - self.at), multiplier(load, self.cap)
             self.spent += dt / m
             self.at = t

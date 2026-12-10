@@ -445,6 +445,27 @@ class BudgetTests(unittest.TestCase):
         b = (1.0, WinCpu(3, 0, 1, 0, 0), None, {(1, 1.0): 5.5, (3, 3.0): 2.5, (4, 9.0): 1.0})  # 2 ended, 4 is new
         self.assertEqual(machine_load.between(a, b), {"cpu": 0.25, "own": 0.5, "disk": 0.0})
 
+    def test_a_failed_sample_is_no_load_and_the_clock_goes_on(self):
+        def broken():
+            raise RuntimeError("counters gone")
+        clock = Clock()
+        b = machine_load.Budget(10, meter=broken, now=clock)
+        clock.t += 3
+        self.assertEqual(b.tick(), 7.0)
+
+    def test_a_process_of_the_tree_that_ends_while_read_is_left_out(self):
+        if machine_load.psutil is None:
+            self.skipTest("no psutil")
+        times = namedtuple("pcputimes", "user system")
+
+        def gone():
+            raise machine_load.psutil.NoSuchProcess(7)  # not an OSError
+        live = types.SimpleNamespace(pid=1, create_time=lambda: 1.0, cpu_times=lambda: times(2.0, 1.0))
+        dead = types.SimpleNamespace(pid=7, create_time=lambda: 7.0, cpu_times=gone)
+        live.children = lambda recursive: [dead]
+        with mock.patch.object(machine_load, "_process", live):
+            self.assertEqual(machine_load._tree_seconds(), {(1, 1.0): 3.0})
+
     def test_a_real_tree_sample(self):
         if machine_load.psutil is None:
             self.skipTest("no psutil")
@@ -456,13 +477,15 @@ class BudgetTests(unittest.TestCase):
 SLEEPER = """import json, sys, time
 from pathlib import Path
 ids = Path(sys.argv[2]).read_text().split()
-time.sleep(0.6)
-Path(sys.argv[3]).write_text(json.dumps({i: {"result": "passed", "seconds": 0.6} for i in ids}))
+time.sleep(sum(20.0 if i == "long" else 0.8 for i in ids))
+Path(sys.argv[3]).write_text(json.dumps({i: {"result": "passed", "seconds": 0.8} for i in ids}))
 """
+IDLE, BUSY = {"cpu": 0.0, "own": 0.1, "disk": 0.0}, {"cpu": 0.8, "own": 0.1, "disk": 0.0}  # x1, x5
 
 
 class BudgetRunTests(unittest.TestCase):
-    """A run with a budget, on a fixture adapter that takes 0.6s: killed only when the clean seconds are spent."""
+    """A run with a budget on a fixture adapter: `short` takes 0.8s, `long` 20s (a kill never races its end).
+    Killed only when the clean seconds are spent."""
 
     @classmethod
     def setUpClass(cls):
@@ -472,46 +495,51 @@ class BudgetRunTests(unittest.TestCase):
         adapters = cls.folder / tests_script.ADAPTERS.relative_to(tests_script.ROOT)
         adapters.mkdir(parents=True)
         (adapters / "sleeper.py").write_text(SLEEPER, encoding="utf-8")
-        cls.test = tests_script.Test("sleeper:t1", "sleeper", "a.sleep", frozenset(), FAST)
+        cls.tests = {n: tests_script.Test(f"sleeper:{n}", "sleeper", "a.sleep", frozenset(), FAST)
+                     for n in ("short", "long")}
 
-    def call(self, budget: float, load: dict, then: dict | None = None, after: float = 0.0) -> "tests_script.Run":
+    def call(self, name: str, budget: float, load: dict, then: dict | None = None,
+             after: float = 0.0) -> "tests_script.Run":
         """load: what the meter sees; then: what it sees from `after` seconds on."""
         began = time.monotonic()
         meter = lambda: then if then is not None and time.monotonic() - began >= after else load  # noqa: E731
         clock = machine_load.Budget(budget, meter=meter)
         run = tests_script.Run(budget, dict(tests_script.LIMITS), clock=clock, tick=0.02)
-        self.result = run.call(self.folder, "sleeper", [self.test])[0][self.test.id]
+        test = self.tests[name]
+        self.result = run.call(self.folder, "sleeper", [test])[0][test.id]
         run.finish()
         return run
 
     def test_an_idle_machine_kills_it_when_the_wall_clock_spends_the_budget(self):
-        run = self.call(0.3, {"cpu": 0.0, "own": 0.1, "disk": 0.0})
+        run = self.call("long", 0.3, IDLE)
         self.assertTrue(run.over.is_set())
         self.assertEqual(self.result["result"], tests_script.TIMEOUT)
-        self.assertLess(run.clock.wall(), 0.6)
-        self.assertRegex(run.clock.verdict(), r"^budget: 0\.3s clean of 0\.3s spent in [\d.]+s wall; ")
+        self.assertGreaterEqual(run.clock.spent, 0.3)
+        self.assertLess(run.clock.wall(), 1.5)  # at wall speed: x5 would take 1.5s
+        self.assertRegex(run.clock.verdict(), r"^budget: [\d.]+s clean of 0\.3s spent in [\d.]+s wall; load by ")
 
     def test_under_load_the_same_run_is_not_killed_for_the_load_s_time(self):
-        run = self.call(0.3, {"cpu": 0.8, "own": 0.1, "disk": 0.0})  # x5: 0.6s and the start cost ~0.15s clean
+        run = self.call("short", 0.5, BUSY)  # idle would kill it at 0.5s; x5 leaves it 2.5s
         self.assertFalse(run.over.is_set(), run.clock.verdict())
         self.assertEqual(self.result["result"], "passed")
         self.assertGreater(run.clock.wall(), run.budget)  # past the budget's seconds on the wall clock
-        self.assertIn("x5 (peak x5, cap 5)", run.clock.verdict())
+        self.assertIn("x5.00 (peak x5, cap 5)", run.clock.verdict())
 
     def test_load_rising_mid_run_keeps_it_alive(self):
-        run = self.call(0.4, {"cpu": 0.0, "own": 0.1, "disk": 0.0}, {"cpu": 0.8, "own": 0.1, "disk": 0.0}, 0.1)
-        self.assertFalse(run.over.is_set(), run.clock.verdict())  # idle alone would end it at 0.4s
+        run = self.call("short", 0.5, IDLE, BUSY, 0.1)  # idle alone would end it at 0.5s; this at 2.1s
+        self.assertFalse(run.over.is_set(), run.clock.verdict())
         self.assertEqual(self.result["result"], "passed")
-        self.assertGreater(run.clock.wall(), 0.4)
+        self.assertGreater(run.clock.wall(), 0.5)
 
     def test_load_dropping_mid_run_spends_at_full_rate_and_kills_it(self):
-        run = self.call(0.3, {"cpu": 0.8, "own": 0.1, "disk": 0.0}, {"cpu": 0.0, "own": 0.1, "disk": 0.0}, 0.25)
-        self.assertTrue(run.over.is_set(), run.clock.verdict())  # 0.05s clean under load, then wall speed
+        run = self.call("long", 0.3, BUSY, IDLE, 0.25)  # 0.05s clean under load, then wall speed: ends at ~0.5s
+        self.assertTrue(run.over.is_set(), run.clock.verdict())
         self.assertEqual(self.result["result"], tests_script.TIMEOUT)
+        self.assertLess(run.clock.wall(), 1.5)  # x5 all along would take 1.5s
 
     def test_no_adapter_starts_after_the_budget_is_spent(self):
-        run = self.call(0.3, {"cpu": 0.0, "own": 0.1, "disk": 0.0})
-        again = run.call(self.folder, "sleeper", [self.test])[0][self.test.id]
+        run = self.call("long", 0.3, IDLE)
+        again = run.call(self.folder, "sleeper", [self.tests["short"]])[0][self.tests["short"].id]
         self.assertEqual(again["result"], tests_script.TIMEOUT)
 
 

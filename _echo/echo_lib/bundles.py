@@ -196,9 +196,10 @@ def validate(src: Path) -> list[str]:
         if b.link is not None and (not b.link.strip() or "\n" in b.link):
             errs.append(f"{w}: link must be one non-empty line")
         for h in b.hooks:
-            if len(h) != 3 or not all(isinstance(x, str) for x in h) or not h[0].strip() or not h[2].strip() \
-                    or any("\n" in x for x in h):
-                errs.append(f"{w}: hook {h!r}: expected [EVENT, MATCHER, COMMAND], one line each")
+            if len(h) != 3 or not all(isinstance(x, str) for x in h) or not h[0].strip() \
+                    or any("\n" in x for x in h) or not local.HOOK_ARGS_RE.fullmatch(h[2]):
+                errs.append(f"{w}: hook {h!r}: expected [EVENT, MATCHER, ARGS], ARGS = echo.py's arguments, "
+                            "lowercase words")
         for g in b.generated:
             if g in b.files or "/" in g:
                 errs.append(f"{w}: generated {g!r}: a file directly in _echo/ that the bundle does not deliver")
@@ -360,6 +361,8 @@ def _preflight(project, src: Path, plan: list[tuple[str, Bundle, dict[str, str]]
         items = desired(b, amap)
         _check_parents(project, name, items, present)
         present |= {k[5:] for k in items if k.startswith("area:")}
+    if any(b.hooks for _, b, _ in plan):
+        local.check_hook_files(project)
     _check_limits(project, src, plan)
 
 
@@ -533,8 +536,8 @@ def _sync(project, name: str, b: Bundle | None, mode: str | None, amap: dict[str
 
 def _finish(project) -> list[str]:
     triggers.install_hooks(project)
-    local.place(project)
-    return [f"{BUNDLES_CHANGED} failed: {e}" for e in triggers.run(project, BUNDLES_CHANGED, [])]
+    out = [l for l in local.place(project) if l.startswith("skipped ")]
+    return out + [f"{BUNDLES_CHANGED} failed: {e}" for e in triggers.run(project, BUNDLES_CHANGED, [])]
 
 
 def parse_mapping(pairs: list[str]) -> dict[str, str]:
@@ -563,6 +566,8 @@ def install(project, src: Path, name: str, mode: str | None = None, areas: dict[
                      **({"areas": amap} if amap else {}))
         out.append(f"installed {n} {cat[n].version}")
     out += _finish(project)
+    if any(b.hooks for _, b, _ in plan):
+        out += [f"no agent hook in {s}" for s in local.skipped_hook_files(project)]
     return out or [f"{name} is already installed"]
 
 
@@ -605,6 +610,8 @@ def remove(project, name: str, mode: str | None = None) -> list[str]:
     users = [n for n, r in rec.items() if name in r.get("includes", [])]
     if users:
         raise EchoError(f"bundle {name!r} is included by {', '.join(users)}; remove those first")
+    if any(k.startswith("hook:") for k in rec[name]["items"]):
+        local.check_hook_files(project)
     out = _sync(project, name, None, mode)
     append_event(project, "bundle_removed", head_sha(project.root), name=name, version=rec[name]["version"])
     out += _finish(project)

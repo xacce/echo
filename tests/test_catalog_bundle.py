@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from catalog_lib import index
 from echo_lib import bundles, local, versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
@@ -303,8 +304,7 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         self.assertTrue((root / "_echo/history.jsonl").read_text(encoding="utf-8").startswith(history))
         rec = bundles.load_record(Project(root))
         self.assertEqual(rec["core"]["version"], "3")  # its old check imported what moved into the catalog
-        self.assertIn("link:Before any task, run `python _echo/echo.py index` and follow what it prints.",
-                      rec["catalog"]["items"])
+        self.assertIn(f"link:{index.LINK}", rec["catalog"]["items"])
         self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 5"])
         after = self.snapshot(root)
         for f in (SOURCE / "bundles/pr/files/knowledge").iterdir():  # pr's own knowledge is the new version

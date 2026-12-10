@@ -82,7 +82,8 @@ class InstallTests(unittest.TestCase):
 
     def test_install_with_includes(self):
         out = bundles.install(self.proj, self.src, "rules")
-        self.assertEqual(out, ["installed catalog 7", "installed base 1", "installed rules 1"])
+        self.assertEqual(out, ["installed catalog 7", "installed base 1", "installed rules 1",
+                               "no agent hook in .codex/hooks.json: no .codex/ in the project"])
         self.assertEqual(self.proj.tags().active, ["code", "perf"])
         self.assertEqual(prompt(self.proj, [], ["code"]), "# any area\n\n## tag: code\nKeep it short.\n")
         self.assertEqual(own_triggers(self.proj), ["git:pre-commit checks/c.py 5"])

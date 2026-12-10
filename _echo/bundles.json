@@ -2,7 +2,7 @@
  "agents": {
   "includes": [],
   "items": {
-   "file:scripts/agents.py": "2cffba83df9cbbbc"
+   "file:scripts/agents.py": "ce22ea27d87fe3dc"
   },
   "version": "11"
  },
@@ -15,11 +15,11 @@
    "file:checks/catalog_check.py": "92313bb9a9d854ea",
    "file:claude-skills/echo-hints/SKILL.md": "db6389e526f20a07",
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
-   "file:scripts/catalog.py": "5db8a340db520275",
+   "file:scripts/catalog.py": "ddadeae539b363d9",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "d3b0dfda0ce819cf",
    "file:scripts/catalog_lib/changes.py": "191f513be59448fb",
-   "file:scripts/catalog_lib/index.py": "99fa7372f07fe186",
+   "file:scripts/catalog_lib/index.py": "d51781d3bc6930d5",
    "file:scripts/catalog_lib/knowledge.py": "c5a31c0ac6c8b99c",
    "file:scripts/catalog_lib/layout.py": "6161afe1c984e594",
    "file:scripts/catalog_lib/limits.py": "c2a1502a47508ad5",
@@ -31,9 +31,9 @@
    "file:scripts/catalog_lib/validate.py": "21e369f407f82c4b",
    "file:scripts/prompts/compress.md": "a8993b7f6bb020ae",
    "file:scripts/prompts/keys.md": "92f7fa54b66bd9b3",
-   "hook:SessionStart 'startup|resume|clear|compact' 'python _echo/echo.py hook session'": "present",
-   "hook:UserPromptSubmit '' 'python _echo/echo.py hook prompt'": "present",
-   "link:Before any task, run `python _echo/echo.py index` and follow what it prints.": "present",
+   "hook:SessionStart 'startup|resume|clear|compact' 'hook session'": "present",
+   "hook:UserPromptSubmit '' 'hook prompt'": "present",
+   "link:The echo index (tags, areas) is printed into your context when a session starts; if you do not see it, run `python _echo/echo.py index` before any task and follow what it prints.": "present",
    "trigger:echo:bundles-changed scripts/catalog.py bundles-changed": "bound",
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
    "trigger:git:pre-commit checks/catalog_check.py": "bound"

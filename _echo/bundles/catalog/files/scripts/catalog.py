@@ -2,6 +2,7 @@
 `hint`, ... are aliases of `run catalog prompt`, ...
 """
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -63,6 +64,17 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("kind", choices=["area", "tag"]); s.add_argument("action"); s.add_argument("name"); s.add_argument("--ref")
     sub.add_parser("bundles-changed", help="echo:bundles-changed: a bundle was installed, upgraded or removed")
     return p
+
+
+def _payload() -> dict:
+    """The JSON an agent sends its hook on stdin; {} when run by hand or unreadable."""
+    if sys.stdin is None or sys.stdin.isatty():
+        return {}
+    try:
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig", "replace") or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _format_record(r: dict) -> str:
@@ -134,7 +146,7 @@ def run(proj, args) -> int:
         local.ensure_links(proj)
         sys.stdout.write(index.render(proj))
     elif args.cmd == "hook":
-        sys.stdout.write(index.hook(proj, args.event))
+        sys.stdout.write(index.hook(proj, args.event, _payload()))
     elif args.cmd == "layout":
         done, conflicts = layout.run(proj)
         base.build(proj)

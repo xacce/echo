@@ -15,24 +15,35 @@ from echo_lib.project import Project
 from tests.helpers import git, make_git_dir
 
 SOURCE = Path(__file__).resolve().parent.parent
-SESSION = "python _echo/echo.py hook session"
-PROMPT = "python _echo/echo.py hook prompt"
+SESSION = local.hook_command("hook session")
+PROMPT = local.hook_command("hook prompt")
 MINE = {"permissions": {"allow": ["Bash(ls)"]},
         "hooks": {"SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "echo mine"}]}]}}
+LONG = "fix the login page please"
 
 
 def read(p: Path) -> dict:
-    return json.loads(p.read_text(encoding="utf-8"))
+    return json.loads(p.read_text(encoding="utf-8-sig"))
 
 
 def commands(data: dict, event: str) -> list[str]:
     return [h["command"] for g in data.get("hooks", {}).get(event, []) for h in g["hooks"]]
 
 
-def echo(root: Path, *args: str, job: str | None = None, stdin: dict | None = None) -> str:
-    env = {k: v for k, v in os.environ.items() if k != "ECHO_AGENT_JOB"} | ({"ECHO_AGENT_JOB": job} if job else {})
+def env_for(job: str | None = None, **extra: str) -> dict:
+    drop = ("ECHO_AGENT_JOB", "ECHO_AGENT_INDEX", "CLAUDE_PROJECT_DIR")
+    return {k: v for k, v in os.environ.items() if k not in drop} | ({"ECHO_AGENT_JOB": job} if job else {}) | extra
+
+
+def shell(command: str, cwd: Path, stdin: dict | None = None, **env: str) -> subprocess.CompletedProcess:
+    """The hook as the agent runs it: through the shell, in `cwd`."""
+    return subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                          env=env_for(**env), input=json.dumps(stdin or {}))
+
+
+def echo(root: Path, *args: str, job: str | None = None, stdin: dict | None = None, **extra: str) -> str:
     r = subprocess.run([sys.executable, str(root / "_echo/echo.py"), *args], cwd=root, capture_output=True,
-                       text=True, encoding="utf-8", env=env, input=json.dumps(stdin or {}))
+                       text=True, encoding="utf-8", env=env_for(job, **extra), input=json.dumps(stdin or {}))
     assert r.returncode == 0, r.stdout + r.stderr
     return r.stdout
 
@@ -41,6 +52,7 @@ class HookPlacementTests(unittest.TestCase):
     def setUp(self):
         self.root = make_git_dir(self)
         (self.root / ".claude").mkdir()
+        (self.root / ".codex").mkdir()
         (self.root / ".claude/settings.json").write_text(json.dumps(MINE, indent=2), encoding="utf-8")
         install(SOURCE, self.root, ["catalog"])
         self.proj = Project(self.root)
@@ -63,8 +75,20 @@ class HookPlacementTests(unittest.TestCase):
             self.assertEqual(commands(data, "UserPromptSubmit"), [PROMPT], name)
         self.assertEqual(commands(read(self.root / ".claude/settings.json"), "SessionStart"), ["echo mine", SESSION])
 
+    def test_a_matcher_the_project_changed_is_still_echos_hook(self):
+        p = self.root / ".claude/settings.json"
+        data = read(p)
+        data["hooks"]["SessionStart"][1]["matcher"] = "startup|compact"
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        local.ensure_hooks(self.proj)
+        bundles.upgrade(self.proj, SOURCE / "bundles", ["catalog"], mode="take")
+        self.assertEqual(commands(read(p), "SessionStart"), ["echo mine", SESSION])
+        self.assertEqual(read(p)["hooks"]["SessionStart"][1]["matcher"], "startup|compact")
+        bundles.remove(self.proj, "catalog")
+        self.assertEqual(commands(read(p), "SessionStart"), ["echo mine"])
+
     def test_upgrade_puts_back_a_hook_the_file_lost_and_remove_takes_only_ours(self):
-        (self.root / ".codex/hooks.json").unlink()
+        (self.root / ".claude/settings.json").write_text(json.dumps(MINE, indent=2), encoding="utf-8")
         rec = bundles.load_record(self.proj)
         rec["catalog"]["version"] = "0"
         (self.proj.bundles_path).write_text(json.dumps(rec), encoding="utf-8")
@@ -72,7 +96,7 @@ class HookPlacementTests(unittest.TestCase):
             bundles.upgrade(self.proj, SOURCE / "bundles")
         self.assertIn("hook:SessionStart", str(cm.exception))
         bundles.upgrade(self.proj, SOURCE / "bundles", mode="take")
-        self.assertEqual(commands(read(self.root / ".codex/hooks.json"), "SessionStart"), [SESSION])
+        self.assertEqual(commands(read(self.root / ".claude/settings.json"), "SessionStart"), ["echo mine", SESSION])
 
         mine = read(self.root / ".claude/settings.json")
         mine["hooks"]["UserPromptSubmit"].append({"hooks": [{"type": "command", "command": "echo also mine"}]})
@@ -82,37 +106,92 @@ class HookPlacementTests(unittest.TestCase):
         self.assertEqual(claude["permissions"], MINE["permissions"])
         self.assertEqual(claude["hooks"], {**MINE["hooks"], "UserPromptSubmit": [
             {"hooks": [{"type": "command", "command": "echo also mine"}]}]})
-        self.assertFalse((self.root / ".codex").exists())  # echo made it for its hooks only
+        self.assertFalse((self.root / ".codex/hooks.json").exists())  # held only echo's hooks
+        self.assertTrue((self.root / ".codex").is_dir())  # the project's: Codex is still used here
+
+    def test_the_files_keep_their_indent_and_bom(self):
+        p = self.root / ".claude/settings.json"
+        raw = b"\xef\xbb\xbf" + json.dumps(MINE, indent=4).encode("utf-8")
+        p.write_bytes(raw)
+        local.ensure_hooks(self.proj)
+        out = p.read_bytes()
+        self.assertTrue(out.startswith(b"\xef\xbb\xbf{\n    \"permissions\""), out[:40])
+        self.assertEqual(commands(read(p), "SessionStart"), ["echo mine", SESSION])
+        p.write_text(json.dumps(MINE, indent="\t"), encoding="utf-8")
+        local.ensure_hooks(self.proj)
+        self.assertTrue(p.read_text(encoding="utf-8").startswith("{\n\t\"permissions\""))
 
     def test_broken_settings_are_not_overwritten(self):
-        (self.root / ".claude/settings.json").write_text("{ not json", encoding="utf-8")
+        p = self.root / ".claude/settings.json"
+        p.write_text("{ not json", encoding="utf-8")
         with self.assertRaises(EchoError) as cm:
             local.ensure_hooks(self.proj)
         self.assertIn("settings.json", str(cm.exception))
-        self.assertEqual((self.root / ".claude/settings.json").read_text(encoding="utf-8"), "{ not json")
+        rec = self.proj.bundles_path.read_bytes()
+        with self.assertRaises(EchoError) as cm:  # a bundle operation stops before it changes anything
+            bundles.remove(self.proj, "catalog")
+        self.assertIn("nothing was changed", str(cm.exception))
+        self.assertEqual(self.proj.bundles_path.read_bytes(), rec)
+        notes = local.place(self.proj)  # a checkout: the file is skipped, said, not fatal
+        self.assertTrue(any(n.startswith("skipped .claude/settings.json") for n in notes), notes)
+        self.assertEqual(p.read_text(encoding="utf-8"), "{ not json")
 
     def test_hook_command_prints_by_job(self):
         for source in ("startup", "resume", "clear", "compact"):  # what the agent sends on stdin
             self.assertEqual(echo(self.root, "hook", "session", stdin={"hook_event_name": "SessionStart",
                                                                        "source": source}), index.render(self.proj))
         self.assertEqual(echo(self.root, "hook", "session", job="task"), index.render(self.proj))
-        line = echo(self.root, "hook", "prompt", stdin={"hook_event_name": "UserPromptSubmit", "prompt": "fix x"})
+        line = echo(self.root, "hook", "prompt", stdin={"hook_event_name": "UserPromptSubmit", "prompt": LONG})
         self.assertEqual(line, index.PROMPT_LINE)
         self.assertEqual(len(line.splitlines()), 1)
+        self.assertEqual(echo(self.root, "hook", "prompt", stdin={"prompt": "ok go on"}), "")  # a reply, not a task
+        self.assertEqual(echo(self.root, "hook", "prompt", job="task", stdin={"prompt": LONG}), "")
         self.assertEqual(echo(self.root, "hook", "session", job="tool"), "")
-        self.assertEqual(echo(self.root, "hook", "prompt", job="tool"), "")
+        self.assertEqual(echo(self.root, "hook", "prompt", job="tool", stdin={"prompt": LONG}), "")
+        # the first prompt of a codex/opencode task carries the index: not again on its start, but after a compaction
+        given = {"ECHO_AGENT_INDEX": "prompt"}
+        self.assertEqual(echo(self.root, "hook", "session", job="task", stdin={"source": "startup"}, **given), "")
+        self.assertEqual(echo(self.root, "hook", "session", job="task", stdin={"source": "compact"}, **given),
+                         index.render(self.proj))
+
+    def test_the_hook_runs_from_any_folder_and_never_fails(self):
+        sub = self.root / "a/b"
+        sub.mkdir(parents=True)
+        r = shell(SESSION, sub, {"source": "startup"})
+        self.assertEqual((r.returncode, r.stdout), (0, index.render(self.proj)), r.stderr)
+        r = shell(PROMPT, sub, {"prompt": LONG})
+        self.assertEqual((r.returncode, r.stdout), (0, index.PROMPT_LINE), r.stderr)
+        elsewhere = make_git_dir(self)  # Claude Code says where the project is, wherever the hook runs
+        r = shell(SESSION, elsewhere, {"source": "startup"}, CLAUDE_PROJECT_DIR=str(self.root))
+        self.assertEqual((r.returncode, r.stdout), (0, index.render(self.proj)), r.stderr)
+        for cwd in (elsewhere, Path(self.root.anchor)):  # no echo.py: silent, exit 0; exit 2 would block the prompt
+            r = shell(PROMPT, cwd, {"prompt": LONG})
+            self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        (self.root / "_echo/scripts/catalog.py").write_text("raise SystemExit(2)\n", encoding="utf-8")
+        r = shell(PROMPT, sub, {"prompt": LONG})
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
 
     def test_validate_rejects_a_bad_hook(self):
         b = bundles.catalog(SOURCE / "bundles")["catalog"]
-        b.hooks = [["SessionStart", "x"], ["", "", "cmd"]]
+        b.hooks = [["SessionStart", "x"], ["", "", "hook session"], ["SessionStart", "", "python x.py"]]
         with mock.patch.object(bundles, "catalog", return_value={"catalog": b}):
             errs = bundles.validate(SOURCE / "bundles")
-        self.assertEqual(sum("expected [EVENT, MATCHER, COMMAND]" in e for e in errs), 2, errs)
+        self.assertEqual(sum("expected [EVENT, MATCHER, ARGS]" in e for e in errs), 3, errs)
+
+
+class CodexFileTests(unittest.TestCase):
+    def test_no_codex_folder_no_codex_hooks_and_install_says_so(self):
+        root = make_git_dir(self)
+        out = install(SOURCE, root, ["catalog"])
+        self.assertIn("no agent hook in .codex/hooks.json: no .codex/ in the project", out)
+        self.assertFalse((root / ".codex").exists())
+        self.assertEqual(commands(read(root / ".claude/settings.json"), "SessionStart"), [SESSION])
 
 
 class PrivateHookTests(unittest.TestCase):
     def test_private_hooks_stay_out_of_git_and_unshare_takes_the_shared_ones(self):
         root = make_git_dir(self)
+        (root / ".codex").mkdir()
         install(SOURCE, root, ["catalog"])
         git(root, "add", "-A")
         git(root, "commit", "-q", "--no-verify", "-m", "shared echo")
@@ -133,7 +212,8 @@ class PrivateHookTests(unittest.TestCase):
         (root / ".codex/hooks.json").write_text('{"hooks": {}}\n', encoding="utf-8")
         git(root, "add", "-A")
         git(root, "commit", "-q", "-m", "team codex")
-        install(SOURCE, root, ["catalog"], private=True)
+        out = install(SOURCE, root, ["catalog"], private=True)
+        self.assertIn("no agent hook in .codex/hooks.json: the team tracks it (private mode)", out)
         self.assertEqual((root / ".codex/hooks.json").read_text(encoding="utf-8"), '{"hooks": {}}\n')
         self.assertEqual(commands(read(root / ".claude/settings.local.json"), "UserPromptSubmit"), [PROMPT])
         self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles"), ["everything is up to date"])
@@ -170,14 +250,13 @@ class AgentJobTests(unittest.TestCase):
             self.assertEqual(self.agents.call(job)["code"], 0)
             self.assertEqual(log.read_text(encoding="utf-8").strip(), want)
 
-    def test_codex_task_trusts_the_project_hooks(self):
+    def test_codex_and_opencode_tasks_get_the_index_on_top(self):
         argv, stdin = self.agents.command(self.job(backend="codex", job="task"))
-        self.assertIn("--dangerously-bypass-hook-trust", argv)
-        self.assertEqual(stdin, "PROMPT\n")  # codex has a hook: the index comes from it, not twice
-        argv, _ = self.agents.command(self.job(backend="codex"))
-        self.assertNotIn("--dangerously-bypass-hook-trust", argv)
-
-    def test_opencode_task_gets_the_index_on_top(self):
+        self.assertTrue(stdin.startswith("# echo: project knowledge"), stdin[:80])
+        self.assertTrue(stdin.endswith("PROMPT\n"))
+        self.assertNotIn("--dangerously-bypass-hook-trust", argv)  # the project's hooks are the person's to trust
+        _, stdin = self.agents.command(self.job(backend="codex"))  # a helper call: no index
+        self.assertEqual(stdin, "PROMPT\n")
         argv, _ = self.agents.command(self.job(backend="opencode", job="task", log=str(self.root / "1.log")))
         text = Path(argv[argv.index("-f") + 1]).read_text(encoding="utf-8")
         self.assertTrue(text.startswith("# echo: project knowledge"), text[:80])
@@ -186,3 +265,26 @@ class AgentJobTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("-f") + 1], str(self.prompt))
         _, stdin = self.agents.command(self.job(job="task"))  # claude: its own hook brings the index
         self.assertEqual(stdin, "PROMPT\n")
+
+    def test_a_codex_task_says_its_prompt_has_the_index(self):
+        agent = self.root / "agent.py"
+        agent.write_text("import os, sys\nprint(sys.stdin.readline().strip())\nprint(os.environ.get('ECHO_AGENT_INDEX'))\n",
+                         encoding="utf-8")
+        real = self.agents.command
+
+        def as_script(job, head=None):  # codex's prompt, run by a fake codex
+            return [sys.executable, str(agent)], real(job, head)[1]
+
+        log = self.root / "codex.log"
+        with mock.patch.object(self.agents, "command", as_script), \
+                mock.patch.object(self.agents, "find_exe", return_value=sys.executable):
+            self.assertEqual(self.agents.call(self.job(backend="codex", job="task", log=str(log)))["code"], 0)
+        self.assertEqual(log.read_text(encoding="utf-8").split(), ["#", "echo:", "project", "knowledge", "prompt"])
+
+    def test_an_index_that_cannot_be_made_is_said_in_the_log(self):
+        (self.root / "_echo/scripts/catalog.py").write_text("raise SystemExit('catalog broke')\n", encoding="utf-8")
+        log = self.root / "fail.log"
+        with mock.patch.object(self.agents, "find_exe", return_value=None):
+            self.agents.call(self.job(backend="codex", job="task", log=str(log)))
+        text = log.read_text(encoding="utf-8")
+        self.assertIn("[agents] echo's index is not in the prompt: catalog broke", text)

@@ -10,8 +10,11 @@ sessions also session (start a new session with this id) or resume (continue tha
 usual, so give them an empty cwd).
 `job`: what the run is for, set as ECHO_AGENT_JOB for the agent's hooks (the catalog's print echo's index into
 its context): `task` for a runner task session (the index), `tool` for a helper call (nothing); default `tool`,
-and always `tool` with `"tools": false`. Codex runs a `task` with the project's hooks trusted; opencode has no
-command hooks, so a new `task` gets the index on top of its prompt.
+and always `tool` with `"tools": false`. Claude Code's hook prints the index. opencode has no command hooks, and
+Codex runs a project's hooks only once a person trusted them, so a new `task` on either gets the index on top of
+its prompt (ECHO_AGENT_INDEX=prompt: a hook that does run then skips the start and prints after a compaction); an
+index that cannot be made is said in the job's log. CLAUDE_PROJECT_DIR of the session that started echo is not
+passed on: the agent's hooks find the project from their own.
 `batch` prints a JSON list of {"id", "code", "seconds", "log"}; code 124 = timeout, 127 = CLI not found.
 Timeout: none by default, the agent runs to the end; a job's `timeout` (seconds) stops it earlier.
 With --check-clean DIR it fails (exit 1) when the agents changed the git working tree of DIR.
@@ -52,6 +55,7 @@ BACKENDS = ("claude", "codex", "opencode", "script")
 SESSION_BACKENDS = BACKENDS
 TIMEOUT_CODE, MISSING_CODE = 124, 127
 JOB_ENV, JOBS = "ECHO_AGENT_JOB", ("task", "tool")
+INDEX_ENV, PROMPT_INDEX = "ECHO_AGENT_INDEX", ("codex", "opencode")  # backends whose task prompt carries the index
 HERE = Path(__file__).resolve().parent
 IGNORED_CHANGES = ("_echo/hits.jsonl", "_echo/hits/")  # echo's own usage stats, written by any agent that loads knowledge
 
@@ -64,29 +68,39 @@ def job_kind(job: dict) -> str:
     return "tool" if job.get("tools") is False else kind
 
 
-def index_text(job: dict) -> str:
-    """echo's index as the agent's hook prints it for a task; empty where echo is not installed."""
+def prompt_index(job: dict) -> tuple[str, str]:
+    """For a new `task` on a backend in PROMPT_INDEX: (echo's index, ""), or ("", why it could not be made).
+    ("", "") for any other job, and where echo is not installed next to this script."""
+    if job["backend"] not in PROMPT_INDEX or job.get("resume") or job_kind(job) != "task":
+        return "", ""
     echo = HERE.parent / "echo.py"
     if not echo.exists():
-        return ""
+        return "", ""
     root = job.get("env", {}).get("ECHO_ROOT") or job.get("cwd") or os.getcwd()
-    r = subprocess.run([sys.executable, str(echo), "--root", str(root), "hook", "session"], capture_output=True,
-                       text=True, encoding="utf-8", errors="replace", env={**os.environ, JOB_ENV: "task"})
-    return r.stdout.strip() if r.returncode == 0 else ""
+    env = {k: v for k, v in os.environ.items() if k != INDEX_ENV} | {JOB_ENV: "task", "PYTHONIOENCODING": "utf-8"}
+    try:
+        r = subprocess.run([sys.executable, str(echo), "--root", str(root), "run", "catalog", "hook", "session"],
+                           input="", capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+                           timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "", str(e)
+    if r.returncode != 0 or not r.stdout.strip():
+        return "", (r.stderr or r.stdout).strip()[-500:] or f"exit {r.returncode}, nothing printed"
+    return r.stdout.strip(), ""
 
 
-def command(job: dict) -> tuple[list[str], str | None]:
-    """The CLI argv and its stdin text for a job."""
+def command(job: dict, head: str | None = None) -> tuple[list[str], str | None]:
+    """The CLI argv and its stdin text for a job. `head`: echo's index for the top of the prompt (None: made here
+    by `prompt_index`)."""
     backend, model, effort = job["backend"], job["model"], job.get("effort")
     message = job.get("message") or ""
-    is_task = job_kind(job) == "task"
-    head = ""
+    head = prompt_index(job)[0] if head is None else head
     if job.get("resume"):
         stdin = message + "\n"
     else:
         prompt = Path(job["prompt_file"]).read_text(encoding="utf-8")
         stdin = prompt + ("\n\n---\n\n" + message if message else "") + "\n"
-        if backend == "opencode" and is_task and (head := index_text(job)):
+        if head:
             stdin = head + "\n\n---\n\n" + stdin
     plain = job.get("tools") is False
     if backend == "claude":
@@ -100,7 +114,6 @@ def command(job: dict) -> tuple[list[str], str | None]:
         argv = ["codex", "exec"] + (["resume", job["resume"]] if job.get("resume") else [])
         argv += ["-m", model, "--skip-git-repo-check"]
         argv += ["--sandbox", "read-only"] if plain else ["--dangerously-bypass-approvals-and-sandbox"]
-        argv += ["--dangerously-bypass-hook-trust"] if is_task else []  # the project's hooks bring echo's index
         return argv + (["-c", f"model_reasoning_effort={effort}"] if effort else []) + ["-"], stdin
     if backend == "opencode":
         # The message goes into the attached file, not argv: on Windows opencode is a .cmd shim and cmd.exe
@@ -323,14 +336,19 @@ def kill(p: subprocess.Popen) -> None:
 def start(job: dict, out) -> subprocess.Popen | None:
     """Starts the job's agent writing to the open file `out`; None when its CLI is not found (said in `out`).
     `env` in the job adds environment variables."""
-    argv, stdin = command(job)
+    head, why = prompt_index(job)
+    if why:
+        out.write(f"[agents] echo's index is not in the prompt: {why}\n")
+        out.flush()
+    argv, stdin = command(job, head)
     exe = find_exe(argv[0])
     if exe is None:
         out.write(f"{argv[0]}: command not found\n")
         out.flush()
         return None
-    env = {**os.environ, "ECHO_AGENT_SESSION": job.get("session") or "",
-           "ECHO_AGENT_RESUME": job.get("resume") or "", **job.get("env", {}), JOB_ENV: job_kind(job)}
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_PROJECT_DIR", INDEX_ENV)}
+    env.update({"ECHO_AGENT_SESSION": job.get("session") or "", "ECHO_AGENT_RESUME": job.get("resume") or "",
+                **job.get("env", {}), JOB_ENV: job_kind(job), **({INDEX_ENV: "prompt"} if head else {})})
     p = subprocess.Popen([exe, *argv[1:]], cwd=job.get("cwd") or None, stdout=out, stderr=subprocess.STDOUT,
                          stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,
                          text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt")

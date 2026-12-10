@@ -10,7 +10,9 @@ from echo_lib import local
 
 from .knowledge import read_md
 
-LINK = "Before any task, run `python _echo/echo.py index` and follow what it prints."
+# The agent's hook prints the index; the link is for an agent without one (opencode, any other).
+LINK = ("The echo index (tags, areas) is printed into your context when a session starts; if you do not "
+        "see it, run `python _echo/echo.py index` before any task and follow what it prints.")
 
 HEAD = """# echo: project knowledge
 
@@ -29,16 +31,26 @@ Do not edit `_echo/` by hand and do not change knowledge without the user's cons
 
 
 JOB_ENV = "ECHO_AGENT_JOB"  # set by the agents bundle: `tool` (a helper call: nothing), `task` (a runner session)
+INDEX_ENV = "ECHO_AGENT_INDEX"  # `prompt`: the agents bundle put the index on top of the first prompt
 PROMPT_LINE = ("echo: a new task? Pick its tags and areas from the index (`python _echo/echo.py index`) and run "
                "`python _echo/echo.py prompt --area A --tag T` before you start it.\n")
+SHORT_PROMPT = 4  # words: fewer is a reply in the same work ("ok", "go on"), not a new task
 
 
-def hook(project, event: str) -> str:
-    """What the agent's hook adds to its context: the index on `session`, one line on `prompt`; nothing for a
-    helper call."""
-    if os.environ.get(JOB_ENV) == "tool":
+def hook(project, event: str, payload: dict | None = None) -> str:
+    """What the agent's hook adds to its context. `session` (start, resume, clear, compaction): the index, except
+    on the start of a run whose first prompt carries it already. `prompt`: one line for a person's prompt that can
+    be a new task. Nothing for a helper call. `payload`: the JSON the agent sends on stdin (`source`, `prompt`)."""
+    payload = payload or {}
+    job = os.environ.get(JOB_ENV)
+    if job == "tool":
         return ""
-    return render(project) if event == "session" else PROMPT_LINE
+    if event == "session":
+        given = os.environ.get(INDEX_ENV) == "prompt" and payload.get("source") == "startup"
+        return "" if given else render(project)
+    if job == "task" or len(str(payload.get("prompt", "x " * SHORT_PROMPT)).split()) < SHORT_PROMPT:
+        return ""  # a task session is one task: it has the index
+    return PROMPT_LINE
 
 
 def _list(d, names: list[str]) -> str:

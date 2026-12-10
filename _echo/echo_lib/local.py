@@ -13,6 +13,7 @@ the agent itself on its own events) and Claude skills (`files/claude-skills/<nam
   gets them on checkout.
 """
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -95,21 +96,59 @@ def remove_link(project, line: str, names: tuple[str, ...] | None = None) -> lis
 
 
 # --- agent hooks: `{"hooks": {EVENT: [{"matcher": M, "hooks": [{"type": "command", "command": C}]}]}}` ---------
+#
+# A bundle's hook is `[EVENT, MATCHER, ARGS]`: ARGS are echo.py's arguments, run through a launcher that finds the
+# project from Claude Code's CLAUDE_PROJECT_DIR or the hook's cwd (any folder below the root) and never fails: no
+# echo.py (a branch without `_echo/`) is silence, not an error, and never exit 2, which blocks a person's prompt.
+# echo's hook is known by its event and command; a matcher the project changed stays the project's.
+
+HOOK_ARGS_RE = re.compile(r"[a-z0-9_ -]+")
+LAUNCHER = ("import os,sys,pathlib as p,subprocess as s;"
+            "g=lambda d:next((q for q in (d,*d.parents) if (q/'.git').exists()),d)/'_echo'/'echo.py';"
+            "f=[x for x in (g(p.Path(d).resolve()) for d in (os.environ.get('CLAUDE_PROJECT_DIR'),os.getcwd()) if d)"
+            " if x.is_file()];f and s.run([sys.executable,str(f[0]),'--root',str(f[0].parent.parent),{args}])")
+
+
+def hook_command(args: str) -> str:
+    """The shell command for echo.py ARGS: one `python -c` with no `$`, backslash or inner double quote, so sh,
+    cmd and PowerShell all pass it as is."""
+    if not HOOK_ARGS_RE.fullmatch(args):
+        raise EchoError(f"hook args {args!r}: lowercase words only")
+    return 'python -c "' + LAUNCHER.format(args=",".join(f"'{a}'" for a in args.split())) + '"'
+
 
 def hooks(project) -> list[str]:
-    """The hook lines (`EVENT MATCHER COMMAND`, shell-quoted) of the installed bundles."""
+    """The hook lines (`EVENT MATCHER ARGS`, shell-quoted) of the installed bundles."""
     if not project.bundles_path.exists():
         return []
     rec = json.loads(project.bundles_path.read_text(encoding="utf-8"))
     return list(dict.fromkeys(k[5:] for r in rec.values() for k in r["items"] if k.startswith("hook:")))
 
 
-def hook_files(project) -> tuple[str, ...]:
-    """Private mode skips a file the team tracks (their `.codex/hooks.json`): echo's hook would show in their diff."""
-    if not project.private:
-        return HOOK_FILES
-    tracked = set(_git(project, "ls-files", "--", *LOCAL_HOOK_FILES).splitlines())
-    return tuple(f for f in LOCAL_HOOK_FILES if f not in tracked)
+def _parse(line: str) -> tuple[str, str, str]:
+    """(event, matcher, command); a recorded line whose last part is not echo.py's arguments is a whole command."""
+    event, matcher, args = shlex.split(line)
+    return event, matcher, hook_command(args) if HOOK_ARGS_RE.fullmatch(args) else args
+
+
+def _hook_files(project) -> tuple[list[str], list[str]]:
+    """The files echo's hooks go to, and the ones skipped with why. Claude Code's always; Codex's where the project
+    has `.codex/` (a project without it gets no Codex folder; echo's codex runs get the index in the prompt);
+    private mode skips a file the team tracks: echo's hook would show in their diff."""
+    claude, codex = HOOK_FILES if not project.private else LOCAL_HOOK_FILES
+    if not (project.root / ".codex").is_dir():
+        return [claude], [f"{codex}: no .codex/ in the project"]
+    if project.private and _git(project, "ls-files", "--", codex).strip():
+        return [claude], [f"{codex}: the team tracks it (private mode)"]
+    return [claude, codex], []
+
+
+def hook_files(project) -> list[str]:
+    return _hook_files(project)[0]
+
+
+def skipped_hook_files(project) -> list[str]:
+    return _hook_files(project)[1] if hooks(project) else []
 
 
 def _read_hooks(p: Path) -> dict:
@@ -118,10 +157,22 @@ def _read_hooks(p: Path) -> dict:
     try:
         data = json.loads(p.read_text(encoding="utf-8-sig") or "{}")
     except ValueError as e:
-        raise EchoError(f"{p}: not valid JSON ({e}); fix it, then run `python _echo/echo.py bundle upgrade`")
+        raise EchoError(f"{p.name}: not valid JSON ({e}); fix it, then run `python _echo/echo.py bundle upgrade`")
     if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
-        raise EchoError(f"{p}: expected an object with a `hooks` object")
+        raise EchoError(f"{p.name}: expected an object with a `hooks` object")
     return data
+
+
+def check_hook_files(project) -> None:
+    """Before a bundle operation changes anything: every hook file echo would write is readable."""
+    errs = []
+    for name in hook_files(project):
+        try:
+            _read_hooks(project.root / name)
+        except EchoError as e:
+            errs.append(f"{name}: {e}")
+    if errs:
+        raise EchoError("nothing was changed:\n" + "\n".join(errs))
 
 
 def _groups(data: dict, event: str) -> list:
@@ -129,56 +180,73 @@ def _groups(data: dict, event: str) -> list:
     return groups if isinstance(groups, list) else []
 
 
-def _ours(group, matcher: str, command: str) -> bool:
-    return isinstance(group, dict) and (group.get("matcher") or "") == matcher and any(
-        isinstance(h, dict) and h.get("command") == command for h in group.get("hooks", []))
+def _ours(group, command: str) -> bool:
+    return isinstance(group, dict) and isinstance(group.get("hooks"), list) and any(
+        isinstance(h, dict) and h.get("command") == command for h in group["hooks"])
 
 
 def has_hook(project, line: str) -> bool:
-    event, matcher, command = shlex.split(line)
+    """In Claude Code's file, the one always written; Codex's follows it on every bundle operation (`place`)."""
+    event, _, command = _parse(line)
     try:
-        return all(any(_ours(g, matcher, command) for g in _groups(_read_hooks(project.root / n), event))
-                   for n in hook_files(project))
+        return any(_ours(g, command) for g in _groups(_read_hooks(project.root / hook_files(project)[0]), event))
     except EchoError:
         return False
 
 
 def _write_hooks(p: Path, data: dict) -> None:
+    """In the file's own style: its indent (2 when new) and its BOM."""
+    raw = p.read_bytes() if p.exists() else b""
+    text = raw.decode("utf-8-sig", "replace")
+    m = re.search(r"^\{\s*\n([ \t]+)\S", text)
+    indent = (m.group(1) if "\t" in m.group(1) else len(m.group(1))) if m else 2
+    out = json.dumps(data, ensure_ascii=False, indent=indent) + "\n"
     p.parent.mkdir(parents=True, exist_ok=True)
-    write_text(p, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    p.write_bytes((b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b"") + out.encode("utf-8"))
 
 
-def ensure_hooks(project, lines: list[str] | None = None) -> None:
-    """Adds each hook as a group of its own; the project's hooks and settings stay as they are."""
+def ensure_hooks(project, lines: list[str] | None = None, strict: bool = True) -> list[str]:
+    """Adds each missing hook as a group of its own; the project's hooks and settings stay as they are. A file that
+    is not valid JSON: an error, or with `strict=False` left alone and named in the returned notes."""
     lines = hooks(project) if lines is None else lines
+    notes = []
     for name in hook_files(project):
         p = project.root / name
-        data = _read_hooks(p)
-        add = [shlex.split(l) for l in lines]
-        add = [(e, m, c) for e, m, c in add if not any(_ours(g, m, c) for g in _groups(data, e))]
+        try:
+            data = _read_hooks(p)
+        except EchoError as e:
+            if strict:
+                raise
+            notes.append(f"skipped {name}: {e}")
+            continue
+        add = [(e, m, c) for e, m, c in map(_parse, lines) if not any(_ours(g, c) for g in _groups(data, e))]
         if not add:
             continue
         for event, matcher, command in add:
             group = {**({"matcher": matcher} if matcher else {}), "hooks": [{"type": "command", "command": command}]}
             data.setdefault("hooks", {}).setdefault(event, []).append(group)
         _write_hooks(p, data)
+    return notes
 
 
 def remove_hook(project, line: str, names: tuple[str, ...] | None = None) -> list[str]:
-    """Takes echo's hook out; a group, event or file left empty goes too. Returns the files changed."""
-    event, matcher, command = shlex.split(line)
+    """Takes echo's hook out of every file that has it; a group, event or file left empty goes too. Returns the
+    files changed."""
+    event, _, command = _parse(line)
     done = []
-    for name in hook_files(project) if names is None else names:
+    for name in (*HOOK_FILES, *LOCAL_HOOK_FILES) if names is None else names:
         p = project.root / name
+        if name in done or not p.exists():
+            continue
         try:
             data = _read_hooks(p)
         except EchoError:
             continue
         groups = _groups(data, event)
-        if not any(_ours(g, matcher, command) for g in groups):
+        if not any(_ours(g, command) for g in groups):
             continue
         for g in groups:
-            if _ours(g, matcher, command):
+            if _ours(g, command):
                 g["hooks"] = [h for h in g["hooks"] if not (isinstance(h, dict) and h.get("command") == command)]
         data["hooks"][event] = [g for g in groups if not isinstance(g, dict) or g.get("hooks")]
         if not data["hooks"][event]:
@@ -189,7 +257,8 @@ def remove_hook(project, line: str, names: tuple[str, ...] | None = None) -> lis
             _write_hooks(p, data)
         else:
             p.unlink()
-            _prune_empty(p.parent, project.root)
+            if p.parent.name != ".codex":  # the project's sign that it uses Codex: it stays
+                _prune_empty(p.parent, project.root)
         done.append(name)
     return done
 
@@ -271,19 +340,20 @@ def drop_skill(project, name: str) -> None:
 
 
 def place(project) -> list[str]:
-    """Writes the missing or stale links, hooks and Claude skills of the installed bundles; returns what it wrote."""
+    """Writes the missing or stale links, hooks and Claude skills of the installed bundles; returns what it wrote,
+    and `skipped ...` for a hook file it could not read (it never stops a checkout or a bundle operation)."""
     done = []
     names = (*link_files(project), *hook_files(project))
     before = {n: (p.read_bytes() if (p := project.root / n).exists() else None) for n in names}
     ensure_links(project)
-    ensure_hooks(project)
+    skipped = ensure_hooks(project, strict=False)
     done += [n for n, b in before.items() if ((p := project.root / n).read_bytes() if p.exists() else None) != b]
     for name in _skill_names(project):
         if _sync(skills_source(project) / name, project.root / ".claude" / "skills" / name):
             done.append(f".claude/skills/{name}")
     if project.private and done:
         exclude(project)
-    return done
+    return done + skipped
 
 
 def ensure(project) -> list[str]:

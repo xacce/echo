@@ -24,10 +24,10 @@ python echo/echo.py install <path-to-your-repo> [--bundle NAME ...]
 This copies `_echo/` into your repo: the tool (`echo.py`, `echo_lib/`, bundle sources in `bundles/`), the
 project's data and the `core` bundle. `--bundle catalog` (or `bundle install catalog` later) adds:
 
-- one line in `CLAUDE.md` and `AGENTS.md` that tells agents to run `python _echo/echo.py index` (files are created
-  if missing);
-- agent hooks in `.claude/settings.json` (Claude Code) and `.codex/hooks.json` (Codex) that put the index into the
-  agent's context themselves (see [Index](#index-what-agents-read-first)); your own hooks and settings there stay;
+- one line in `CLAUDE.md` and `AGENTS.md` for an agent without a hook: run `python _echo/echo.py index` if the index
+  is not in its context (files are created if missing);
+- agent hooks in `.claude/settings.json` (Claude Code) and, where the project has `.codex/`, `.codex/hooks.json`
+  (Codex) that put the index into the agent's context themselves (see [Index](#index-what-agents-read-first)); your own hooks and settings there stay;
 - `.claude/skills/echo/` and `.claude/skills/echo-hints/` — skills for Claude Code agents;
 - `_echo/base.json` (the built base) in your `.gitignore`.
 
@@ -37,6 +37,7 @@ its knowledge.
 
 Commit everything under `_echo/`, `.claude/skills/echo*`, `.claude/settings.json`, `.codex/hooks.json`,
 `CLAUDE.md`, `AGENTS.md` to your repo. Codex runs a project's hooks once a person trusts them (`/hooks` in Codex).
+`install` names a hook file it skipped and why (no `.codex/`, a file the team tracks in private mode).
 Git hooks are local to each clone: after cloning run `python _echo/echo.py trigger install`
 (`prompt` warns when they are missing).
 
@@ -130,13 +131,23 @@ conflict over it. `CLAUDE.md` and `AGENTS.md` only tell agents to run it, so the
 
 An agent can skip that line (after a compaction, or for a new task in the same session), so the catalog also
 installs agent hooks and the tool, not the agent, brings the index. Claude Code (`.claude/settings.json`) and
-Codex (`.codex/hooks.json`): on session start, resume, clear and compaction `python _echo/echo.py hook session`
-prints the index into the context; on every prompt `hook prompt` adds one line (a new task: pick tags and areas,
-run `prompt`). Runs that echo starts itself (the `agents` bundle) say what they are in `ECHO_AGENT_JOB`: `tool` for
-a helper call (compress, `"tools": false`, one-shot calls), when the hooks print nothing; `task` for a runner task
-session, which gets the index like a person's session. Codex runs a `task` with the project's hooks trusted;
-opencode has no command hooks, so a new `task` on opencode gets the index on top of its prompt. `bundle upgrade`
-puts missing hooks back, `bundle remove catalog` takes only echo's out.
+Codex (`.codex/hooks.json`, only where the project has `.codex/`): on session start, resume, clear and compaction
+`echo.py hook session` prints the index into the context; on a person's prompt of four words or more `hook prompt`
+adds one line (a new task: pick tags and areas, run `prompt`). The hook is one `python -c` line that finds
+`_echo/echo.py` from `CLAUDE_PROJECT_DIR` or any folder below the root; it never fails: no echo (a branch without
+it) or any error is silence and exit 0, never a blocked prompt.
+
+Runs that echo starts itself (the `agents` bundle) say what they are in `ECHO_AGENT_JOB`: `tool` for a helper call
+(compress, `"tools": false`, one-shot calls), when the hooks print nothing; `task` for a runner task session, which
+gets the index like a person's session and no prompt line. A script of yours that calls an agent as a helper sets
+`ECHO_AGENT_JOB=tool` too. A new `task` on codex or opencode gets the index on top of its prompt
+(`ECHO_AGENT_INDEX=prompt` keeps Codex's start hook from printing it twice): Codex runs untrusted project hooks
+not at all, and opencode has no command hooks, so an opencode session gets the index only at its start, not after a
+compaction. When the index cannot be made, the job's log says why and the task runs without it.
+
+`bundle upgrade` puts missing hooks back, `bundle remove catalog` takes only echo's out; echo's hook is known by its
+event and command, so a matcher you changed stays yours. The files keep their indent and BOM. A hook file that is
+not valid JSON stops a bundle operation before it changes anything; a checkout (`local`) skips it and says so.
 
 ## Skills
 
@@ -219,7 +230,8 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 
 Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `includes`, `tags`, `areas`,
 `triggers`, `skills`: `[NAME, AREA, TAG]` bindings, `link`: a line for `CLAUDE.md` / `AGENTS.md`, `hooks`:
-`[EVENT, MATCHER, COMMAND]` agent hooks for `.claude/settings.json` and `.codex/hooks.json`, `generated`:
+`[EVENT, MATCHER, ARGS]` agent hooks for `.claude/settings.json` and `.codex/hooks.json`, ARGS = `echo.py`'s
+arguments, `generated`:
 files under `_echo/` the bundle's scripts write, deleted on remove) and
 `bundles/<name>/files/{checks,scripts,knowledge,skills,claude-skills}/` copied into `_echo/`;
 `claude-skills/` also goes to `.claude/skills/`. Bundle knowledge is area `*` or an area the bundle or its

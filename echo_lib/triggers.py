@@ -24,7 +24,7 @@ GIT_HOOKS = (
 STDIN_HOOKS = ("pre-push", "post-rewrite", "reference-transaction")
 ECHO_EVENTS = ("pre-pr", "post-pr", "slot-created", "slot-reserved", "slot-released", "task-created", "task-changed",
                "finding-added", "task-pre-move", "task-moved", "knowledge-changed",  # run by bundle scripts
-               "dictionary-changed", "bundles-changed", "new-version")  # run by the core; never by git
+               "dictionary-changed", "bundles-changed", "new-version", "version-published")  # run by the core; never by git
 STUB_MARK = "# echo: trigger stub"
 
 

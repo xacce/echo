@@ -1,6 +1,7 @@
 """The core's project versions: schemes, `echo.py new-version`, and echo's own subscriber `_echo/scripts/release.py`."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,16 +19,36 @@ SOURCE = Path(__file__).resolve().parent.parent
 
 SUBSCRIBER = """import os, sys
 with open(os.path.join(os.environ["ECHO_ROOT"], "fired.txt"), "a", encoding="utf-8") as f:
-    f.write(" ".join(sys.argv[1:]) + "\\n")
-sys.exit(int(os.environ.get("FAIL_SUBSCRIBER", "0")))
+    f.write(" ".join([os.environ["ECHO_TRIGGER"], *sys.argv[1:]]) + "\\n")
+sys.exit(1 if os.environ.get("FAIL_ON") == os.environ["ECHO_TRIGGER"] else 0)
 """
 
+# gh: logs every call; keeps the releases it made next to the log; FAKE_GH_FAIL_ONCE fails one create
 FAKE_GH = """import json, os, sys
+args = sys.argv[1:]
+stdin = sys.stdin.read() if args[:2] == ["release", "create"] else ""
 log = os.environ["FAKE_GH_LOG"]
 with open(log, "a", encoding="utf-8") as f:
-    f.write(json.dumps({"args": sys.argv[1:], "stdin": "" if sys.argv[1:3] == ["release", "view"] else sys.stdin.read()}) + "\\n")
-sys.exit(1 if sys.argv[1:3] == ["release", "view"] else 0)
+    f.write(json.dumps({"args": args, "stdin": stdin}) + "\\n")
+made = log + ".made"
+have = open(made, encoding="utf-8").read().split() if os.path.exists(made) else []
+if args[:2] == ["release", "view"]:
+    sys.exit(0 if args[2] in have else 1)
+once = os.environ.get("FAKE_GH_FAIL_ONCE")
+if once and not os.path.exists(once):
+    open(once, "w").close()
+    print("HTTP 401: Bad credentials", file=sys.stderr)
+    sys.exit(1)
+with open(made, "a", encoding="utf-8") as f:
+    f.write(args[2] + "\\n")
 """
+
+# an agent session sets these; a test must not run against the session's repo or gh
+AMBIENT = ("ECHO_ROOT", "ECHO_TRIGGER", "ECHO_GH", "ECHO_PR_PUSH", "FAKE_GH_LOG", "FAKE_GH_FAIL_ONCE", "FAIL_ON")
+
+
+def env(**extra: str) -> dict:
+    return {**{k: v for k, v in os.environ.items() if k not in AMBIENT}, **extra}
 
 
 def write(path: Path, text: str) -> None:
@@ -45,7 +66,7 @@ def with_origin(case: unittest.TestCase, root: Path) -> Path:
     bare = Path(tmp.name) / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
     git(root, "remote", "add", "origin", str(bare))
-    git(root, "push", "-q", "origin", "HEAD")
+    git(root, "push", "-q", "--tags", "origin", "HEAD")
     return bare
 
 
@@ -84,10 +105,13 @@ class SchemeTests(unittest.TestCase):
             proj.save_config({"versioning": bad})
             with self.assertRaises(EchoError):
                 versions.versioning(proj)
+        proj.save_config({"versioning": {"scheme": "semver", "bump": "scripts\\bump.py"}})
+        with self.assertRaisesRegex(EchoError, "write paths with /"):
+            versions.versioning(proj)
 
 
 class NewVersionTests(unittest.TestCase):
-    """`echo.py new-version` in a project with a subscriber bound to echo:new-version."""
+    """`echo.py new-version` in a project with a subscriber bound to echo:new-version and echo:version-published."""
 
     def setUp(self):
         self.root = make_git_dir(self)
@@ -96,51 +120,96 @@ class NewVersionTests(unittest.TestCase):
         proj.save_config({"versioning": {"scheme": "semver", "bump": "scripts/bump.py"}})
         write(self.root / "_echo/scripts/bump.py", "print('minor')\n")
         write(self.root / "_echo/scripts/sub.py", SUBSCRIBER)
-        write(self.root / "_echo/triggers.txt", "echo:new-version scripts/sub.py\n")
+        write(self.root / "_echo/triggers.txt",
+              "echo:new-version scripts/sub.py\necho:version-published scripts/sub.py\n")
         write(self.root / ".gitignore", "fired.txt\n")
         git(self.root, "add", "-A")
         git(self.root, "commit", "-q", "-m", "setup")
         git(self.root, "tag", "v1.2.3")
 
-    def cli(self, *args: str, **env: str) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, str(SOURCE / "echo.py"), "--root", str(self.root), "new-version", *args],
-                              capture_output=True, text=True, env={**os.environ, **env})
+    def echo(self, *args: str, **extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SOURCE / "echo.py"), "--root", str(self.root), *args],
+                              capture_output=True, text=True, env=env(**extra))
+
+    def cli(self, *args: str, **extra: str) -> subprocess.CompletedProcess:
+        return self.echo("new-version", *args, **extra)
 
     def fired(self) -> str:
         p = self.root / "fired.txt"
         return p.read_text(encoding="utf-8") if p.exists() else ""
 
-    def test_off_staging_and_dry_run_only_print(self):
+    def work(self) -> str:
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "work")
+        return out(self.root, "rev-parse", "HEAD")
+
+    def test_off_staging_only_prints_and_make_refuses(self):
         git(self.root, "checkout", "-q", "-b", "dev")
         r = self.cli("--bump", "patch")
         self.assertEqual((r.returncode, r.stdout), (0, "1.2.4\n"), r.stderr)
+        self.assertIn("only printed: versions are made on the staging branch main", r.stderr)
+        with self.assertRaisesRegex(EchoError, "only on the staging branch 'main'"):
+            versions.make(Project(self.root), "1.2.4")
+        self.assertIn("only on the staging branch", self.cli("--resume", "1.2.3").stderr)
         git(self.root, "checkout", "-q", "main")
         self.assertEqual(self.cli("--dry-run").stdout, "1.3.0\n")
         self.assertEqual(out(self.root, "tag", "-l"), "v1.2.3")
         self.assertEqual(self.fired(), "")
 
-    def test_on_staging_tags_fires_and_pushes(self):
+    def test_on_staging_tags_fires_pushes_and_publishes(self):
         bare = with_origin(self, self.root)
-        git(self.root, "commit", "-q", "--allow-empty", "-m", "work")
-        head = out(self.root, "rev-parse", "HEAD")
+        head = self.work()
         r = self.cli()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertTrue(r.stdout.startswith("1.3.0\n"), r.stdout)
-        self.assertIn("pushed v1.3.0", r.stdout)
-        self.assertEqual(self.fired(), f"1.3.0 {head}\n")
+        self.assertEqual((r.returncode, r.stdout), (0, "1.3.0\n"), r.stderr)
+        self.assertIn("pushed main and v1.3.0", r.stderr)
+        self.assertEqual(self.fired(), f"echo:new-version 1.3.0 {head}\necho:version-published 1.3.0 {head}\n")
         self.assertEqual(out(bare, "rev-parse", "v1.3.0^{commit}"), head)
+        self.assertEqual(out(bare, "rev-parse", "main"), head)
         r = self.cli()
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertIn("HEAD is already v1.3.0", r.stderr)
 
-    def test_a_failed_subscriber_keeps_the_tag_local_and_says_how_to_go_on(self):
+    def test_a_failed_subscriber_leaves_the_version_pending_until_resumed(self):
         bare = with_origin(self, self.root)
-        git(self.root, "commit", "-q", "--allow-empty", "-m", "work")
-        r = self.cli("--bump", "major", FAIL_SUBSCRIBER="1")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("trigger run echo:new-version -- 2.0.0 ", r.stdout)
+        head = self.work()
+        r = self.cli("--bump", "major", FAIL_ON="echo:new-version")
+        self.assertEqual((r.returncode, r.stdout), (1, "2.0.0\n"))
+        self.assertIn("v2.0.0 was made here and is not pushed", r.stderr)
+        self.assertIn("new-version --resume 2.0.0", r.stderr)
         self.assertEqual(out(self.root, "tag", "-l", "v2*"), "v2.0.0")
         self.assertEqual(out(bare, "tag", "-l", "v2*"), "")
+        self.assertNotIn("version-published", self.fired())
+        for args in (["--dry-run"], []):
+            r = self.cli(*args)
+            self.assertEqual((r.returncode, r.stdout), (1, ""), args)
+            self.assertIn("v2.0.0 was made here and is not pushed", r.stderr)
+        r = self.cli("--resume", "2.0.0")
+        self.assertEqual((r.returncode, r.stdout), (0, "2.0.0\n"), r.stderr)
+        self.assertEqual(out(bare, "rev-parse", "v2.0.0^{commit}"), head)
+        self.assertEqual(self.fired().splitlines()[-2:], [f"echo:new-version 2.0.0 {head}",
+                                                          f"echo:version-published 2.0.0 {head}"])
+
+    def test_a_failed_publish_says_the_version_is_out_and_reruns_only_the_publish(self):
+        bare = with_origin(self, self.root)
+        head = self.work()
+        r = self.cli(FAIL_ON="echo:version-published")
+        self.assertEqual((r.returncode, r.stdout), (1, "1.3.0\n"))
+        self.assertIn("released and pushed v1.3.0; echo:version-published failed", r.stderr)
+        self.assertNotIn("not pushed", r.stderr)
+        self.assertEqual(out(bare, "rev-parse", "v1.3.0^{commit}"), head)
+        rerun = re.search(r"trigger run echo:version-published -- (\S+) (\S+)`", r.stderr).groups()
+        self.assertEqual(rerun, ("1.3.0", head))
+        r = self.echo("trigger", "run", "echo:version-published", "--", *rerun)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(self.fired().count("echo:new-version"), 1)
+
+    def test_a_scheme_switch_does_not_version_a_tagged_commit_again(self):
+        Project(self.root).save_config({"versioning": "counter"})
+        git(self.root, "commit", "-q", "-am", "counter")
+        git(self.root, "tag", "v1.2.4")
+        self.assertEqual(self.cli("--dry-run").stdout, "1\n")
+        r = self.cli()
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("HEAD is already v1.2.4", r.stderr)
 
     def test_refuses_uncommitted_and_behind_origin(self):
         bare = with_origin(self, self.root)
@@ -153,7 +222,7 @@ class NewVersionTests(unittest.TestCase):
         git(other, "commit", "-q", "--allow-empty", "-m", "ahead")
         git(other, "push", "-q", str(bare), "HEAD:refs/heads/main")
         r = self.cli()
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertIn("main is behind origin/main: pull first", r.stderr)
 
     def test_a_bad_bump_script(self):
@@ -164,7 +233,8 @@ class NewVersionTests(unittest.TestCase):
 
 
 class EchoReleaseTests(unittest.TestCase):
-    """echo's own versions: a copy of the echo source with `_echo/scripts/release.py` as the bump and the subscriber."""
+    """echo's own versions: a copy of the echo source with `_echo/scripts/release.py` as the bump and the subscriber.
+    Its VERSION (1.2.0) lags its tags (v1.2.3), as a dev branch's does: the tags give the number."""
 
     def setUp(self):
         self.root = make_git_dir(self)
@@ -172,42 +242,55 @@ class EchoReleaseTests(unittest.TestCase):
         shutil.copy2(SOURCE / "echo.py", self.root / "echo.py")
         shutil.copytree(SOURCE / "echo_lib", self.root / "echo_lib", ignore=shutil.ignore_patterns("__pycache__"))
         (self.root / "bundles").mkdir()  # a release needs no bundles; copying them all is the slow part
-        write(self.root / "VERSION", "1.2.3\n")
-        write(self.root / "migrations/1.2.3/old.md", "bump: patch\nOld step.\n")
-        subprocess.run([sys.executable, "echo.py", "install", "."], cwd=self.root, check=True, capture_output=True)
+        write(self.root / "VERSION", "1.2.0\n")
+        write(self.root / "migrations/1.2.0/old.md", "bump: patch\nOld step.\n")
+        subprocess.run([sys.executable, "echo.py", "install", "."], cwd=self.root, check=True, capture_output=True,
+                       env=env())
         (self.root / "_echo/scripts").mkdir(exist_ok=True)  # an install without bundles has no scripts
         for s in ("release.py", "gh_account.py"):
             shutil.copy2(SOURCE / "_echo/scripts" / s, self.root / "_echo/scripts" / s)
         Project(self.root).save_config({"versioning": {"scheme": "semver", "bump": "scripts/release.py bump"}})
-        write(self.root / "_echo/triggers.txt", "echo:new-version scripts/release.py new-version\n")
+        write(self.root / "_echo/triggers.txt", "echo:new-version scripts/release.py new-version\n"
+                                                "echo:version-published scripts/release.py publish\n")
         git(self.root, "add", "-A")
         git(self.root, "commit", "-q", "-m", "setup")
         git(self.root, "tag", "v1.2.3")
         # the work merged since v1.2.3
-        write(self.root / "migrations/unreleased/a.md", "bump: patch\nRun `bundle upgrade`.\n")
-        write(self.root / "migrations/unreleased/b.md", "bump: minor\nRename x.\n")
+        write(self.root / "migrations/unreleased/task-1.md", "bump: patch\nRun `bundle upgrade`.\n")
+        write(self.root / "migrations/unreleased/task-2.md", "bump: minor\nRename x.\n")
         git(self.root, "add", "-A")
         git(self.root, "commit", "-q", "-m", "work")
         self.bare = with_origin(self, self.root)
-        self.log = self.root.parent / f"{self.root.name}-gh.log"
-        self.addCleanup(lambda: self.log.unlink(missing_ok=True))
-        self.fake = self.root.parent / f"{self.root.name}-gh.py"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.gh_dir = Path(tmp.name)
+        self.log = self.gh_dir / "gh.log"
+        self.fake = self.gh_dir / "gh.py"
         self.fake.write_text(FAKE_GH, encoding="utf-8")
-        self.addCleanup(lambda: self.fake.unlink(missing_ok=True))
 
-    def run_release(self, *args: str) -> subprocess.CompletedProcess:
-        env = {**os.environ, "ECHO_GH": str(self.fake), "FAKE_GH_LOG": str(self.log)}
+    def gh_env(self, **extra: str) -> dict:
+        return env(ECHO_GH=str(self.fake), FAKE_GH_LOG=str(self.log), **extra)
+
+    def run_release(self, *args: str, **extra: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, "_echo/echo.py", "run", "release", *args], cwd=self.root,
-                              capture_output=True, text=True, env=env)
+                              capture_output=True, text=True, env=self.gh_env(**extra))
 
-    def test_bump_and_version_mismatch(self):
+    def gh_calls(self, what: str) -> list[dict]:
+        calls = [json.loads(l) for l in self.log.read_text(encoding="utf-8").splitlines()]
+        return [c for c in calls if c["args"][:2] == ["release", what]]
+
+    def releases(self) -> list[str]:
+        made = Path(f"{self.log}.made")
+        return made.read_text(encoding="utf-8").split() if made.exists() else []
+
+    def test_bump_from_migrations_and_the_version_from_the_tags(self):
         r = subprocess.run([sys.executable, "_echo/scripts/release.py", "bump"], cwd=self.root, capture_output=True,
-                           text=True)
+                           text=True, env=env())
         self.assertEqual(r.stdout, "minor\n", r.stderr)
-        with self.assertRaisesRegex(EchoError, "VERSION 1.2.3 with the bump minor gives 1.3.0, not 1.4.0"):
+        with self.assertRaisesRegex(EchoError, "the highest tag v1.2.3 with the bump minor gives 1.3.0, not 1.4.0"):
             versions.release(self.root, "1.4.0")
-        self.assertTrue((self.root / "migrations/unreleased/a.md").exists())
-        write(self.root / "migrations/unreleased/c.md", "bump: major\nDrop y.\n")
+        self.assertTrue((self.root / "migrations/unreleased/task-1.md").exists())
+        write(self.root / "migrations/unreleased/task-3.md", "bump: major\nDrop y.\n")
         self.assertEqual(versions.unreleased_bump(self.root), "major")
 
     def test_no_unreleased_migrations_no_release(self):
@@ -219,29 +302,56 @@ class EchoReleaseTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("nothing to release", r.stderr)
         self.assertEqual(out(self.root, "tag", "-l"), "v1.2.3")
-        self.assertEqual((self.root / "VERSION").read_text(), "1.2.3\n")
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.0\n")
         self.assertFalse(self.log.exists())
+
+    def test_run_release_refuses_off_staging(self):
+        git(self.root, "checkout", "-q", "-b", "dev")
+        r = self.run_release()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("versions are made only on the staging branch 'main'", r.stderr)
+        git(self.root, "checkout", "-q", "--detach")
+        self.assertIn("not on a detached HEAD", self.run_release().stderr)
+        self.assertEqual(out(self.root, "tag", "-l"), "v1.2.3")
 
     def test_release_moves_commits_tags_pushes_and_publishes(self):
         r = self.run_release()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((r.returncode, r.stdout), (0, "1.3.0\n"), r.stderr)
         self.assertEqual((self.root / "VERSION").read_text(), "1.3.0\n")
-        self.assertEqual(sorted(p.name for p in (self.root / "migrations/1.3.0").iterdir()), ["a.md", "b.md"])
-        self.assertTrue((self.root / "_echo/migrations/1.3.0/b.md").exists())
+        self.assertEqual(sorted(p.name for p in (self.root / "migrations/1.3.0").iterdir()), ["task-1.md", "task-2.md"])
+        self.assertTrue((self.root / "_echo/migrations/1.3.0/task-2.md").exists())
         self.assertEqual(out(self.root, "log", "-1", "--format=%s"), "release v1.3.0")
         head = out(self.root, "rev-parse", "HEAD")
         self.assertEqual(out(self.root, "rev-parse", "v1.3.0^{commit}"), head)
         self.assertEqual(out(self.bare, "rev-parse", "v1.3.0^{commit}"), head)
         self.assertEqual(out(self.bare, "rev-parse", "main"), head)
-        calls = [json.loads(l) for l in self.log.read_text(encoding="utf-8").splitlines()]
-        create = [c for c in calls if c["args"][:2] == ["release", "create"]]
+        create = self.gh_calls("create")
         self.assertEqual(len(create), 1)
         self.assertEqual(create[0]["args"][2:5], ["v1.3.0", "--verify-tag", "--title"])
-        self.assertIn("## a (patch)\n\nRun `bundle upgrade`.", create[0]["stdin"])
-        self.assertIn("## b (minor)\n\nRename x.", create[0]["stdin"])
+        body = create[0]["stdin"]
+        self.assertEqual(body, "## New\n\nRename x.\n\n## Fixes\n\nRun `bundle upgrade`.\n")
+        self.assertNotIn("task", body)
         r = self.run_release()
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("nothing to release", r.stderr)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("HEAD is already v1.3.0", r.stderr)
+
+    def test_a_failed_github_release_is_reported_apart_and_its_rerun_publishes_once(self):
+        r = self.run_release(FAKE_GH_FAIL_ONCE=str(self.gh_dir / "failed-once"))
+        self.assertEqual((r.returncode, r.stdout), (1, "1.3.0\n"))
+        self.assertIn("released and pushed v1.3.0; echo:version-published failed", r.stderr)
+        self.assertIn("HTTP 401: Bad credentials", r.stderr)
+        head = out(self.root, "rev-parse", "HEAD")
+        self.assertEqual(out(self.bare, "rev-parse", "v1.3.0^{commit}"), head)
+        self.assertEqual(self.releases(), [])
+        rerun = re.search(r"`python _echo/echo\.py (trigger run echo:version-published -- \S+ \S+)`", r.stderr).group(1)
+        for _ in range(2):
+            r = subprocess.run([sys.executable, "_echo/echo.py", *rerun.split()], cwd=self.root, capture_output=True,
+                               text=True, env=self.gh_env())
+            self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(self.releases(), ["v1.3.0"])
+        self.assertEqual(len(self.gh_calls("create")), 2)
+        self.assertEqual(out(self.root, "log", "--format=%s").splitlines().count("release v1.3.0"), 1)
+        self.assertEqual(out(self.root, "rev-parse", "HEAD"), head)
 
 
 if __name__ == "__main__":

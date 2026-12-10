@@ -1,11 +1,13 @@
 """echo repo: its versions. `versioning` in _echo/config.json is semver with the bump from this script; the core's
-`echo.py new-version` on main makes the version and fires `echo:new-version`, bound to this script.
+`echo.py new-version` on main makes the version, fires `echo:new-version`, pushes main and the tag, then fires
+`echo:version-published`; both are bound to this script. The core pushes; this script never does. Each step may
+run again after a failure (the core's rerun fires every subscriber): a step already done is skipped.
 
-  bump                        print the biggest bump of migrations/unreleased/ (major beats minor beats patch)
-  new-version VERSION COMMIT  migrations/unreleased/ -> migrations/VERSION/, VERSION, _echo/ refreshed, commit,
-                              the tag moved onto that commit, push, a GitHub release with the version's migrations
-                              as its notes. Run again after a failure: a step already done is skipped.
-  (no args)                   pull, then `echo.py new-version` (the old `run release`)
+  bump                          print the biggest bump of migrations/unreleased/ (major beats minor beats patch)
+  new-version VERSION COMMIT    migrations/unreleased/ -> migrations/VERSION/, VERSION, _echo/ refreshed, commit,
+                                the tag moved onto that commit
+  publish VERSION COMMIT        a GitHub release of vVERSION with the version's migrations as its notes
+  (no args)                     on the staging branch only: pull, then `echo.py new-version` (the old `run release`)
 """
 import os
 import subprocess
@@ -17,9 +19,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import gh_account  # noqa: E402
 from echo_lib import versions  # noqa: E402
 from echo_lib.errors import EchoError  # noqa: E402
+from echo_lib.project import Project  # noqa: E402
 
 root = Path(os.environ.get("ECHO_ROOT") or Path.cwd())
 ADD = ("VERSION", "migrations", "_echo", ".claude/skills/echo", ".claude/skills/echo-hints")
+HEADINGS = {"major": "Changes that need you", "minor": "New", "patch": "Fixes"}
 
 
 def git(*args: str) -> str:
@@ -34,14 +38,18 @@ def echo(*args: str) -> None:
 
 
 def notes(version: str) -> str:
-    parts = []
+    """The version's migrations by their bump, biggest first; file names (task ids, branches) stay out."""
+    by_bump = {b: [] for b in HEADINGS}
     for f in sorted((root / "migrations" / version).glob("*.md")):
         bump, _, text = f.read_text(encoding="utf-8-sig").partition("\n")
-        parts.append(f"## {f.stem} ({bump.partition(':')[2].strip()})\n\n{text.strip()}")
-    return "\n\n".join(parts) + "\n"
+        by_bump.setdefault(bump.partition(":")[2].strip(), []).append(text.strip())
+    return "\n\n".join(f"## {HEADINGS.get(b, b)}\n\n" + "\n\n".join(texts) for b, texts in by_bump.items() if texts) + "\n"
 
 
-def publish(tag: str, version: str) -> None:
+def publish(version: str) -> None:
+    tag = f"v{version}"
+    if not versions.has_origin(root):
+        return
     try:
         env = gh_account.env(root)
     except gh_account.GhError as e:
@@ -71,26 +79,30 @@ def new_version(version: str, commit: str) -> None:
     if git("rev-parse", f"{tag}^{{commit}}") != git("rev-parse", "HEAD"):
         git("merge-base", "--is-ancestor", tag, "HEAD")
         git("tag", "-f", tag, "HEAD")
-    if versions.has_origin(root):
-        git("push", "-q", "origin", git("branch", "--show-current"), f"refs/tags/{tag}")
-        publish(tag, version)
 
 
 def wrapper(args: list[str]) -> int:
+    try:
+        staging = versions.staging_here(Project(root))
+    except EchoError as e:
+        sys.exit(f"release: {e}")
     if versions.has_origin(root):
-        git("pull", "-q", "--ff-only", "origin", git("branch", "--show-current"))
+        git("pull", "-q", "--ff-only", "origin", staging)
     return subprocess.run([sys.executable, "_echo/echo.py", "new-version", *args], cwd=root).returncode
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["bump"]:
+    cmd, rest = sys.argv[1:2], sys.argv[2:]
+    if cmd == ["bump"] and not rest:
         try:
             print(versions.unreleased_bump(root))
         except EchoError as e:
             sys.exit(f"release: {e}")
-    elif sys.argv[1:2] == ["new-version"] and len(sys.argv) == 4:
-        new_version(sys.argv[2], sys.argv[3])
-    elif sys.argv[1:2] == ["new-version"]:
-        sys.exit("usage: release.py bump | new-version VERSION COMMIT | [new-version options]")
+    elif cmd == ["new-version"] and len(rest) == 2:
+        new_version(*rest)
+    elif cmd == ["publish"] and len(rest) == 2:
+        publish(rest[0])
+    elif cmd and cmd[0] in ("bump", "new-version", "publish"):
+        sys.exit("usage: release.py bump | new-version VERSION COMMIT | publish VERSION COMMIT | [new-version options]")
     else:
         sys.exit(wrapper(sys.argv[1:]))

@@ -37,9 +37,11 @@ def _parser() -> argparse.ArgumentParser:
 
     sub.add_parser("version", help="installed echo version and the version the project has migrated to")
     s = sub.add_parser("new-version", help="print the project's next version; on the staging branch make it: tag "
-                       "v<version>, fire echo:new-version VERSION COMMIT, push the tag")
+                       "v<version>, fire echo:new-version, push the branch and the tag, fire echo:version-published")
     s.add_argument("--bump", choices=versions.BUMPS, help="semver: the bump (else versioning.bump's script gives it)")
     s.add_argument("--dry-run", action="store_true", help="only print it, on the staging branch too")
+    s.add_argument("--resume", metavar="VERSION", help="a version made here whose echo:new-version subscribers "
+                   "failed: fire it again, then push and publish")
     s = sub.add_parser("migrations", help="print the pending echo migrations; exit 1 if any")
     s.add_argument("action", nargs="?", choices=["done"], help="mark them applied")
     for kind in ("area", "tag"):
@@ -182,25 +184,42 @@ def _migrations(proj, args) -> int:
 
 
 def _new_version(proj, args) -> int:
+    """stdout: the version, nothing else (`V=$(python _echo/echo.py new-version)`); the rest goes to stderr."""
     staging = proj.branch("staging")
-    make = not args.dry_run and gitinfo._git(proj.root, "branch", "--show-current") == staging
-    if make:
-        versions.prepare(proj, staging)
-    v = versions.next_of(proj, args.bump)
-    print(v)
-    if not make:
+    here = gitinfo.git(proj.root, "branch", "--show-current")
+    if args.resume:
+        versions.staging_here(proj)
+        versions.prepare(proj, staging, strict=False, resume=args.resume)  # a failed subscriber may leave changes
+        v = args.resume
+        commit, errors = versions.resume(proj, v)
+    elif args.dry_run or here != staging:
+        if here == staging:
+            versions.prepare(proj, staging, strict=False)
+        print(versions.next_of(proj, args.bump))
+        if here != staging:
+            print(f"echo: only printed: versions are made on the staging branch {staging}", file=sys.stderr)
         return 0
-    commit, errors = versions.make(proj, v)
-    print(f"tagged v{v} at {commit[:12]}")
-    for e in errors:
-        print(f"FAIL {e}\n")
+    else:
+        versions.prepare(proj, staging)
+        versions.check_head(proj)
+        v = versions.next_of(proj, args.bump)
+        commit, errors = versions.make(proj, v)
+    print(v, flush=True)
+    print(f"echo: v{v} at {commit[:12]}", file=sys.stderr)
     if errors:
-        print(f"echo: {len(errors)} subscriber(s) of {versions.NEW_VERSION} failed; v{v} is tagged here, not pushed. "
-              f"Fix, then `python _echo/echo.py trigger run {versions.NEW_VERSION} -- {v} {commit}` and "
-              f"`git push origin v{v}`")
+        for e in errors:
+            print(f"FAIL {e}\n", file=sys.stderr)
+        print(f"echo: {versions.pending_message(v)}", file=sys.stderr)
         return 1
-    if versions.push_tag(proj, v):
-        print(f"pushed v{v}")
+    pushed, commit, errors = versions.publish(proj, v)
+    if pushed:
+        print(f"echo: pushed {staging} and v{v}", file=sys.stderr)
+    if errors:
+        for e in errors:
+            print(f"FAIL {e}\n", file=sys.stderr)
+        print(f"echo: released{' and pushed' if pushed else ''} v{v}; {versions.VERSION_PUBLISHED} failed. Fix, then "
+              f"`python _echo/echo.py trigger run {versions.VERSION_PUBLISHED} -- {v} {commit}`", file=sys.stderr)
+        return 1
     return 0
 
 

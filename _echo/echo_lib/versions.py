@@ -116,13 +116,18 @@ def unreleased_bump(root: Path) -> str:
 
 def release(root: Path, version: str | None = None) -> tuple[str, list[str]]:
     """Moves migrations/unreleased/* to migrations/<new version>/ and writes VERSION. Returns (version, files).
-    `version`: the version the caller made; refused when VERSION and the bump give another one."""
+    `version`: the version the core made from the `v*` tags; it must be the highest other tag with the bump, and
+    VERSION becomes it (VERSION is an output, never the base). Without it: VERSION with the bump."""
     files = _unreleased(root)
     bump = unreleased_bump(root)
-    cur = read_version(root / "VERSION")
-    new = bumped(cur, bump)
-    if version is not None and version != new:
-        raise EchoError(f"VERSION {cur} with the bump {bump} gives {new}, not {version}")
+    if version is None:
+        new = bumped(read_version(root / "VERSION"), bump)
+    else:
+        prev = show(max((parse(t) for t in version_tags(root) if t != version and VERSION_RE.match(t)),
+                        default=(0, 0, 0)))
+        if bumped(prev, bump) != version:
+            raise EchoError(f"the highest tag v{prev} with the bump {bump} gives {bumped(prev, bump)}, not {version}")
+        new = version
     dst = root / "migrations" / new
     dst.mkdir(parents=True)
     for f in files:
@@ -169,12 +174,14 @@ SCHEMES = ("semver", "calver", "counter")
 SCHEME_RES = {"semver": VERSION_RE, "calver": re.compile(r"^(\d{4})\.(\d{2})\.(\d{2})\.([1-9]\d*)$"),
               "counter": re.compile(r"^([1-9]\d*)$")}
 NEW_VERSION = "echo:new-version"
+VERSION_PUBLISHED = "echo:version-published"
+PUSH_ENV = "ECHO_PR_PUSH"  # the pre-push check lets a push with it through (the pr bundle's `pr open` sets it too)
 
 
 def versioning(project) -> tuple[str, list[str] | None]:
     """`versioning` in _echo/config.json: a scheme, or `{"scheme": S, "bump": "SCRIPT [ARG ...]"}`. semver: X.Y.Z,
-    the bump from the caller, else the script (inside _echo/) prints patch|minor|major. calver: YYYY.MM.DD.N, N
-    counts the versions within the day (UTC). counter: 1, 2, 3..."""
+    the bump from the caller, else the script (inside _echo/, `/` in paths) prints patch|minor|major. calver:
+    YYYY.MM.DD.N, N counts the versions within the day (UTC). counter: 1, 2, 3..."""
     v = project.config().get("versioning")
     if v is None:
         raise EchoError(f"no versioning scheme: set `versioning` in _echo/config.json to {', '.join(SCHEMES)}")
@@ -187,6 +194,8 @@ def versioning(project) -> tuple[str, list[str] | None]:
         return v["scheme"], None
     if v["scheme"] != "semver" or not isinstance(bump, str) or not bump.strip():
         raise EchoError("_echo/config.json: versioning.bump is a script line, and only semver takes a bump")
+    if "\\" in bump:  # shlex reads a backslash as an escape: a Windows path would silently become another one
+        raise EchoError(f"_echo/config.json: versioning.bump: write paths with /, not \\: {bump!r}")
     return v["scheme"], shlex.split(bump)
 
 
@@ -196,7 +205,8 @@ def scheme_key(scheme: str, v: str) -> tuple[int, ...] | None:
 
 
 def next_version(scheme: str, existing: list[str], bump: str | None = None, today: date | None = None) -> str:
-    """The version after the highest of `existing` (versions without `v`; those of other schemes are ignored)."""
+    """The version after the highest of `existing` (versions without `v`; those of other schemes are ignored, so a
+    project that switches its scheme starts the new one from its first version)."""
     keys = [k for k in (scheme_key(scheme, v) for v in existing) if k]
     if scheme == "semver":
         if bump not in BUMPS:
@@ -213,7 +223,7 @@ def next_version(scheme: str, existing: list[str], bump: str | None = None, toda
 
 def version_tags(root: Path, at: str | None = None) -> list[str]:
     """The versions of the `v<version>` tags (only those on commit `at` when given)."""
-    out = gitinfo._git(root, "tag", "-l", "v*", *(["--points-at", at] if at else []))
+    out = gitinfo.git(root, "tag", "-l", "v*", *(["--points-at", at] if at else []))
     return [t[1:] for t in out.split()]
 
 
@@ -231,20 +241,51 @@ def _bump(project, cmd: list[str]) -> str:
 
 
 def has_origin(root: Path) -> bool:
-    return "origin" in gitinfo._git(root, "remote").split()
+    return "origin" in gitinfo.git(root, "remote").split()
 
 
-def prepare(project, staging: str) -> None:
-    """Before a version is made on the staging branch: nothing uncommitted, origin's tags known, the branch not
-    behind origin."""
+def staging_here(project) -> str:
+    """The staging branch, when it is checked out; versions are made only there."""
+    staging = project.branch("staging")
+    here = gitinfo.git(project.root, "branch", "--show-current")
+    if here != staging:
+        raise EchoError(f"versions are made only on the staging branch {staging!r} "
+                        f"(`branches.staging` in _echo/config.json), not on {repr(here) if here else 'a detached HEAD'}")
+    return staging
+
+
+def pending_message(version: str) -> str:
+    return (f"v{version} was made here and is not pushed: its {NEW_VERSION} subscribers failed. Fix them, then "
+            f"`python _echo/echo.py new-version --resume {version}`")
+
+
+def prepare(project, staging: str, strict: bool = True, resume: str | None = None) -> None:
+    """On the staging branch: origin's tags known, the branch not behind origin, no version made here and left
+    unpushed (but `resume`); `strict` (a version is made): nothing uncommitted."""
     root = project.root
-    if gitinfo._git(root, "status", "--porcelain", "--untracked-files=no"):
+    if strict and gitinfo.git(root, "status", "--porcelain", "--untracked-files=no"):
         raise EchoError("uncommitted changes: commit them first")
-    if has_origin(root):
-        gitinfo._git(root, "fetch", "-q", "--tags", "origin")
-        ref = gitinfo.fetch_branch(root, staging, "staging")
-        if subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ref, "HEAD"]).returncode != 0:
-            raise EchoError(f"{staging} is behind {ref}: pull first")
+    if not has_origin(root):
+        return
+    gitinfo.git(root, "fetch", "-q", "--tags", "origin")
+    ref = gitinfo.fetch_branch(root, staging, "staging")
+    if subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ref, "HEAD"]).returncode != 0:
+        raise EchoError(f"{staging} is behind {ref}: pull first")
+    scheme, _ = versioning(project)
+    remote = {line.rsplit("/", 1)[-1].removesuffix("^{}")[1:]
+              for line in gitinfo.git(root, "ls-remote", "--tags", "origin", "v*").splitlines()}
+    unpushed = sorted((v for v in version_tags(root) if scheme_key(scheme, v) and v not in remote and v != resume),
+                      key=lambda v: scheme_key(scheme, v))
+    if unpushed:
+        raise EchoError(pending_message(unpushed[-1]))
+
+
+def check_head(project) -> None:
+    """HEAD carries no version tag yet (of any scheme: a scheme switch does not version a commit twice)."""
+    on_head = version_tags(project.root, "HEAD")
+    if on_head:
+        raise EchoError(f"HEAD is already v{on_head[0]}: nothing new to version (if its {NEW_VERSION} subscribers "
+                        f"failed: `python _echo/echo.py new-version --resume {on_head[0]}`)")
 
 
 def next_of(project, bump: str | None = None) -> str:
@@ -256,23 +297,39 @@ def next_of(project, bump: str | None = None) -> str:
 
 
 def make(project, version: str) -> tuple[str, list[str]]:
-    """Tags HEAD `v<version>` and fires `echo:new-version VERSION COMMIT`. Returns (commit, the subscribers'
-    errors). A subscriber may commit on top of it and move the tag onto its own commit before the push."""
-    root = project.root
-    scheme, _ = versioning(project)
-    on_head = [v for v in version_tags(root, "HEAD") if scheme_key(scheme, v)]
-    if on_head:
-        raise EchoError(f"HEAD is already v{on_head[0]}: nothing new to version")
-    if version in version_tags(root):
+    """On the staging branch: tags HEAD `v<version>` and fires `echo:new-version VERSION COMMIT`. Returns (commit,
+    the subscribers' errors). A subscriber may commit on top and move the tag onto its commit; it never pushes."""
+    staging_here(project)
+    check_head(project)
+    if version in version_tags(project.root):
         raise EchoError(f"tag v{version} exists")
-    commit = gitinfo.head_sha(root)
-    gitinfo._git(root, "tag", f"v{version}", commit)
+    commit = gitinfo.head_sha(project.root)
+    gitinfo.git(project.root, "tag", f"v{version}", commit)
     return commit, triggers.run(project, NEW_VERSION, [version, commit])
 
 
-def push_tag(project, version: str) -> bool:
-    """Pushes `v<version>` to origin; False without origin."""
-    if not has_origin(project.root):
-        return False
-    gitinfo._git(project.root, "push", "-q", "origin", f"refs/tags/v{version}")
-    return True
+def resume(project, version: str) -> tuple[str, list[str]]:
+    """Fires `echo:new-version` again for `v<version>` made here (its subscribers failed): VERSION and the commit
+    the tag is on. Every subscriber runs again, so each must skip what it has done."""
+    staging_here(project)
+    if version not in version_tags(project.root):
+        raise EchoError(f"no tag v{version} here to resume")
+    commit = gitinfo.verify_sha(project.root, f"v{version}")
+    return commit, triggers.run(project, NEW_VERSION, [version, commit])
+
+
+def publish(project, version: str) -> tuple[bool, str, list[str]]:
+    """After `echo:new-version`: pushes the staging branch and `v<version>` to origin (when there is one), then
+    fires `echo:version-published VERSION COMMIT`. Returns (pushed, the tag's commit, the subscribers' errors)."""
+    root = project.root
+    staging = staging_here(project)
+    commit = gitinfo.verify_sha(root, f"v{version}")
+    pushed = has_origin(root)
+    if pushed:
+        r = subprocess.run(["git", "-C", str(root), "push", "-q", "origin", staging, f"refs/tags/v{version}"],
+                           capture_output=True, text=True, env={**os.environ, PUSH_ENV: "1"})
+        if r.returncode != 0:
+            raise EchoError(f"git push origin {staging} v{version}: {(r.stderr or r.stdout).strip()}\n"
+                            f"v{version} is made here, not pushed: push them, then "
+                            f"`python _echo/echo.py trigger run {VERSION_PUBLISHED} -- {version} {commit}`")
+    return pushed, commit, triggers.run(project, VERSION_PUBLISHED, [version, commit])

@@ -60,15 +60,18 @@ Trigger names carry a prefix to leave room for other kinds later: `git:pre-commi
 - The last state seen is kept per worktree in `git rev-parse --git-path echo-bundles-seen`.
 - echo's own stubs (`post-merge`, `post-checkout`, `post-commit`) compare the two in shell only, so the same state
   starts no Python; when they differ, or no state was seen yet (an existing worktree's first run fires once), the
-  stub fires `echo:bundles-changed` and then writes the new state. A failure is printed; git never fails.
-- `prompt` runs the same check in Python (`triggers.fire_if_bundles_changed`), byte for byte the same value, for
-  what runs no hook: `reset --hard`, a fresh clone, a project whose `core.hooksPath` holds the team's hooks.
+  stub fires `echo:bundles-changed` and writes the new state only if it passed. A failure is printed, git never fails,
+  and the next check fires again.
+- The core runs the same check in Python (`triggers.fire_if_bundles_changed`, byte for byte the same value) at the
+  start of every echo command but `trigger` (the stubs' own call) and of the agent's hook, for what runs no hook:
+  `reset --hard`, a fresh clone, a project whose `core.hooksPath` holds the team's hooks. The first command in a new
+  clone or worktree waits for the scripts (the tests bundle's `deps`, say).
+- A run claims `echo-bundles-seen.lock` next to the state (`O_EXCL`; the stub's `set -C`): a second check while one
+  runs starts nothing. A lock older than an hour is a run that died; Python takes it over, the stub never does.
+- The path comes from plain `--git-path`, resolved against the top level as `hooks_dir` is (`--path-format` needs git
+  2.31).
 - Scripts on it are idempotent: committing a change made by `bundle install|upgrade|remove` (which fires it itself)
   fires it again.
-
-A stub of an older echo still carries the stub mark, so `missing_hooks` compares its body to the stub this echo
-writes, the python path aside (it differs by machine): a stale stub counts as missing and `trigger install` (or
-`bundle upgrade`, `install`) rewrites it in place, never moving it to `<hook>.local`.
 
 ## Built-in checks (shipped with echo, copied by `install`)
 

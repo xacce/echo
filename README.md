@@ -227,12 +227,14 @@ PR's merge commit, or the dev branch's head when gh cannot name it).
 `echo:bundles-changed` fires once whenever the bundle state of HEAD (`_echo/bundles.json` and `_echo/bundles/`)
 differs from the last one this worktree saw (kept in `git rev-parse --git-path echo-bundles-seen`). echo's own
 `post-merge`, `post-checkout` and `post-commit` stubs (written whether bound or not) compare it in shell, so with the
-same state they start no Python; `prompt` runs the same check for what runs no hook: `reset --hard`, a fresh clone, a
-project whose `core.hooksPath` holds the team's tracked hooks (echo writes its own stubs there only for a hook a
-trigger binds). A pull, merge, squash merge, rebase, branch checkout or commit that leaves HEAD with other bundles
-fires it; so does the first check in a worktree that has no state yet. Its scripts must be idempotent: committing a
-bundle change made by `bundle install|upgrade|remove` fires it again. A failure is printed and never fails git or
-`prompt`. A stub written by an older echo counts as missing: `prompt` asks for `trigger install`, which rewrites it.
+same state they start no Python; every echo command (but `trigger`) and the agent's hook run the same check first, for
+what runs no hook: `reset --hard`, a fresh clone, a project whose `core.hooksPath` holds the team's tracked hooks
+(echo writes its own stubs there only for a hook a trigger binds). A pull, merge, squash merge, rebase, branch
+checkout or commit that leaves HEAD with other bundles fires it; so does the first check in a worktree that has no
+state yet, which makes that first command wait for the scripts. Its scripts must be idempotent: committing a bundle
+change made by `bundle install|upgrade|remove` fires it again. The state is written only once every script passed: a
+failure is printed (never failing git or the command) and fires again on the next check. A lock file next to the
+state keeps a second check from starting the scripts while one runs.
 
 ```
 python _echo/echo.py trigger add git:pre-commit checks/max_file_lines.py 800

@@ -92,8 +92,16 @@ def _catalog_alias(argv: list[str]) -> tuple[Path | None, list[str]] | None:
     return (root, argv[i:]) if i < len(argv) and argv[i] in CATALOG_COMMANDS else None
 
 
+def _bundles_check(proj, quiet: bool = False) -> None:
+    """What no git hook saw (`reset --hard`, a fresh clone, the team's hooksPath) fires on echo's next command."""
+    for e in triggers.fire_if_bundles_changed(proj):
+        if not quiet:
+            print(f"echo: echo:bundles-changed failed: {e}", file=sys.stderr)
+
+
 def _run_catalog(root: Path | None, args: list[str]) -> int:
     proj = Project(root or _git_root())
+    _bundles_check(proj)
     script = proj.scripts_dir / "catalog.py"
     if not script.exists():
         raise EchoError(f"`{args[0]}` is a command of the catalog bundle, which is not installed: "
@@ -108,6 +116,7 @@ def _hook(root: Path | None, args: list[str]) -> int:
     shows the person an error, and exit 2 on a prompt hook blocks their prompt."""
     try:
         proj = Project(root or _git_root())
+        _bundles_check(proj, quiet=True)
         script = proj.scripts_dir / "catalog.py"
         if script.exists():
             sys.stdout.flush()
@@ -229,10 +238,11 @@ def run(args) -> int:
             print(line)
         return 0
     proj = Project(args.root or _git_root())
+    if args.cmd == "trigger":  # the stubs' own call, and the check's: never a second check inside
+        return _trigger(proj, args)
+    _bundles_check(proj)
     if args.cmd == "migrations":
         return _migrations(proj, args)
-    if args.cmd == "trigger":
-        return _trigger(proj, args)
     if args.cmd == "bundle":
         return _bundle(proj, args)
     if args.cmd == "run":

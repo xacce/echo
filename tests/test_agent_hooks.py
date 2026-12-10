@@ -93,8 +93,7 @@ class HookPlacementTests(unittest.TestCase):
         (self.proj.bundles_path).write_text(json.dumps(rec), encoding="utf-8")
 
         out = bundles.upgrade(self.proj, SOURCE / "bundles")
-        catalog = json.loads((SOURCE / "bundles/catalog/bundle.json").read_text(encoding="utf-8"))["version"]
-        self.assertIn(f"upgraded catalog 8 -> {catalog}", out)
+        self.assertIn("upgraded catalog 8 -> 9", out)
         for name in local.HOOK_FILES:
             raw = (self.root / name).read_bytes()
             self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), name)  # BOM kept

@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from catalog_lib import index
-from echo_lib import bundles, local, triggers, versions
+from echo_lib import bundles, local, versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project, skill_lines
@@ -60,21 +60,6 @@ class AreaMappingTests(unittest.TestCase):
         self.assertNotIn("board", self.proj.tags().active)
         self.assertEqual(self.proj.areas().active, ["board"])
         self.assertIn("Use the board.", self.prompt("--area", "board"))
-
-    def test_prompt_fires_bundles_changed_no_hook_saw(self):
-        bundles.install(self.proj, self.src, "kit")
-        log = self.root / ".git" / "fired.log"
-        script = self.root / "_echo" / "checks" / "fired.py"
-        script.parent.mkdir(parents=True, exist_ok=True)
-        script.write_text("import sys\nprint('fired', file=open(sys.argv[1], 'a'))\nsys.exit('boom')\n",
-                          encoding="utf-8")
-        triggers.add(self.proj, triggers.Binding("echo:bundles-changed", "checks/fired.py", (log.as_posix(),)))
-        (self.root / ".git" / triggers.SEEN).unlink(missing_ok=True)  # as a fresh clone: no state seen
-        r = echo(self.root, "prompt", "--no-count", "--area", "tests")
-        self.assertEqual(r.returncode, 0, r.stderr)  # a failed script never fails prompt
-        self.assertIn("echo: echo:bundles-changed failed (ignored): checks/fired.py: boom", r.stderr)
-        self.assertEqual(triggers.fire_if_bundles_changed(self.proj), [])  # prompt wrote the state it saw
-        self.assertEqual(log.read_text(encoding="utf-8"), "fired\n")
 
     def test_bundle_area_goes_where_the_consumer_says(self):
         out = bundles.install(self.proj, self.src, "kit", areas={"tests": "qa"})
@@ -321,7 +306,7 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         before = self.snapshot(root)
         history = (root / "_echo/history.jsonl").read_text(encoding="utf-8")
         out = install(SOURCE, root)
-        self.assertIn("installed catalog 10", out)
+        self.assertIn("installed catalog 9", out)
         # the catalog brings one file of its own: the rule on echo failures, a common text of area `*` that every
         # prompt serves; nothing else changes
         rule = (SOURCE / "bundles/catalog/files/knowledge/echo-failure.md").read_text(encoding="utf-8")

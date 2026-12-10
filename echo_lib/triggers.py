@@ -6,11 +6,11 @@ A script gets its binding args, then the trigger's own args (git hook args), and
 Exit code 0 is OK; anything else is an error, and the script's output is the error text.
 """
 import os
-import re
 import shlex
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,17 +29,19 @@ ECHO_EVENTS = ("pre-pr", "post-pr", "slot-created", "slot-reserved", "slot-relea
                "dictionary-changed", "bundles-changed", "new-version", "version-published")
 STUB_MARK = "# echo: trigger stub"
 # echo's own hooks, stubbed whether bound or not (not into the team's tracked hooks: `wanted_hooks`). Each compares
-# the bundle state of HEAD (`bundles_state`) with the last one seen in this worktree (`SEEN`, a git path) and fires
-# echo:bundles-changed once when it differs (no file yet: once), as `bundle install|upgrade|remove` fires it; its
-# scripts must be idempotent. A state, not a range: a squash merge, a rebase, an amend count by what HEAD holds after.
-# No hook runs on `reset --hard` or a fresh clone: `prompt` runs the same check (`fire_if_bundles_changed`).
+# the bundle state of HEAD (`git ls-tree`, `bundle_paths`) with the last one seen in this worktree (`SEEN`, a git path)
+# and, when it differs or none was seen, fires echo:bundles-changed as `bundle install|upgrade|remove` does; the state is
+# written once every script passed, so a failure fires again next time. Its scripts must be idempotent. A state, not a
+# range: a squash merge, a rebase, an amend count by what HEAD holds after. A run claims `SEEN.lock` (O_EXCL): a
+# parallel one skips. No hook runs on `reset --hard` or a fresh clone: echo's commands run the same check
+# (`fire_if_bundles_changed`).
 CORE_HOOKS = (
     "post-merge",  # a pull or merge; a rebase pull that fast-forwards
     "post-checkout",  # a branch checkout, a rebase's onto; a file checkout leaves HEAD and so the state as it was
     "post-commit",  # any commit: the one that concludes a conflicted merge, a squash, a rebase's replayed commits
 )
 SEEN = "echo-bundles-seen"
-PYTHON_IN_STUB = re.compile(r'"[^"\n]*" "\$top/_echo/echo\.py"')  # the one part of a stub that differs by machine
+STALE_LOCK = 3600  # seconds: a lock this old is a run that died (the stub's shell never takes one over)
 
 
 @dataclass(frozen=True)
@@ -131,8 +133,9 @@ def run(project, trigger: str, hook_args: list[str], stdin: bytes = b"") -> list
     return errors
 
 
-def hooks_dir(project) -> Path:
-    r = subprocess.run(["git", "-C", str(project.root), "rev-parse", "--git-path", "hooks"],
+def git_path(project, name: str) -> Path:
+    """`git rev-parse --git-path NAME`, absolute (no `--path-format`: git before 2.31 lacks it)."""
+    r = subprocess.run(["git", "-C", str(project.root), "rev-parse", "--git-path", name],
                        capture_output=True, text=True)
     if r.returncode != 0:
         raise EchoError(f"git rev-parse: {r.stderr.strip()}")
@@ -140,29 +143,58 @@ def hooks_dir(project) -> Path:
     return p if p.is_absolute() else project.root / p
 
 
+def hooks_dir(project) -> Path:
+    return git_path(project, "hooks")
+
+
 def bundle_paths(project) -> list[str]:
     """What echo:bundles-changed watches: the bundle record and the bundle sources `install` copies."""
     return [p.relative_to(project.root).as_posix() for p in (project.bundles_path, project.echo_dir / "bundles")]
 
 
+def _claim(lock: Path) -> bool:
+    for _ in range(2):
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime < STALE_LOCK:
+                    return False
+                lock.unlink()
+            except FileNotFoundError:
+                pass
+    return False
+
+
 def fire_if_bundles_changed(project) -> list[str]:
     """The stubs' check in Python, for what runs no hook (`reset --hard`, a fresh clone, the team's hooks): the
-    bundle state of HEAD differs from the last one seen in this worktree (or none was seen) -> echo:bundles-changed,
-    then the state is seen. Returns the failed scripts' error texts. The value is byte for byte the stubs' one."""
+    bundle state of HEAD differs from the last one seen in this worktree (or none was seen) -> echo:bundles-changed;
+    once every script passed the state is seen. Returns the failed scripts' error texts. The value is byte for byte
+    the stubs' one; a run already going (the lock) is left to finish."""
+    if not (project.echo_dir / "echo.py").exists():
+        return []  # as the stub: no echo installed in this checkout
     try:
-        seen = Path(_git(project.root, "rev-parse", "--path-format=absolute", "--git-path", SEEN).strip())
+        seen = git_path(project, SEEN)
         now = _git(project.root, "ls-tree", "HEAD", "--", *bundle_paths(project)).rstrip("\n")
     except EchoError:
         return []  # not a git checkout, or no commit yet
     if seen.exists() and seen.read_text(encoding="utf-8").rstrip("\n") == now:
         return []
-    errors = run(project, "echo:bundles-changed", [])
-    write_text(seen, now + "\n")
-    return errors
+    lock = seen.with_name(SEEN + ".lock")
+    if not _claim(lock):
+        return []
+    try:
+        errors = run(project, "echo:bundles-changed", [])
+        if not errors:
+            write_text(seen, now + "\n")
+        return errors
+    finally:
+        lock.unlink(missing_ok=True)
 
 
-def _stub(project, hook: str, python: str = "") -> str:
-    python = python or Path(sys.executable).as_posix()
+def _stub(project, hook: str) -> str:
+    python = Path(sys.executable).as_posix()
     # a post- hook cannot undo what git did; its failure would only fail the command (checkout, worktree add)
     rc = "0" if hook.startswith("post-") else "$rc"
     echo = f'"{python}" "$top/_echo/echo.py" --root "$top" trigger run'
@@ -175,16 +207,19 @@ def _stub(project, hook: str, python: str = "") -> str:
     elif hook in CORE_HOOKS:
         local = '  "$here/$hook.local" "$@" || exit $?\n'
         # the same-state path is shell only: python starts for a binding of this hook or a state not seen yet.
-        # ls-tree, not rev-parse HEAD:<path>: a path HEAD lacks is no entry (rev-parse fails on it); no HEAD fails
+        # ls-tree, not rev-parse HEAD:<path>: a path HEAD lacks is no entry (rev-parse fails on it); no HEAD fails.
+        # --git-path is relative to $top unless absolute (a linked worktree's); `set -C`: the lock is O_EXCL
         paths = shlex.join(bundle_paths(project))
-        changed = (f'seen="$(git -C "$top" rev-parse --path-format=absolute --git-path {SEEN} 2>/dev/null)" &&\n'
-                   f'  now="$(git -C "$top" ls-tree HEAD -- {paths} 2>/dev/null)" &&\n'
-                   '  { [ ! -f "$seen" ] || [ "$now" != "$(cat "$seen")" ]; }')
         tail = (f'if grep -Eq "^[[:space:]]*git:$hook([[:space:]]|$)" "$top/_echo/triggers.txt" 2>/dev/null; then\n'
                 f'  {cmd} || echo "echo: git:$hook failed (ignored)" >&2\nfi\n'
-                f'if {changed}; then\n'
-                f'  {echo} echo:bundles-changed || echo "echo: echo:bundles-changed failed (ignored)" >&2\n'
-                '  printf \'%s\\n\' "$now" > "$seen"\nfi\n'
+                f'seen="$(git -C "$top" rev-parse --git-path {SEEN} 2>/dev/null)" || exit 0\n'
+                'case "$seen" in /*|[A-Za-z]:*) ;; *) seen="$top/$seen" ;; esac\n'
+                f'if now="$(git -C "$top" ls-tree HEAD -- {paths} 2>/dev/null)" &&\n'
+                '  { [ ! -f "$seen" ] || [ "$now" != "$(cat "$seen")" ]; } &&\n'
+                '  ( set -C; : > "$seen.lock" ) 2>/dev/null; then\n'
+                f'  if {echo} echo:bundles-changed; then printf \'%s\\n\' "$now" > "$seen"\n'
+                '  else echo "echo: echo:bundles-changed failed (ignored)" >&2; fi\n'
+                '  rm -f "$seen.lock"\nfi\n'
                 'exit 0\n')
     else:
         local = '  "$here/$hook.local" "$@" || exit $?\n'
@@ -198,15 +233,7 @@ def _stub(project, hook: str, python: str = "") -> str:
 
 
 def _is_stub(path: Path) -> bool:
-    """An echo stub, of this echo or an older one (kept as the stub, never moved to `<hook>.local`)."""
     return path.exists() and STUB_MARK in path.read_text(encoding="utf-8", errors="replace")
-
-
-def _is_current(project, path: Path, hook: str) -> bool:
-    """The stub this echo writes, whatever python it was written with."""
-    def norm(text: str) -> str:
-        return PYTHON_IN_STUB.sub('"python" "$top/_echo/echo.py"', text.replace("\r\n", "\n"))
-    return _is_stub(path) and norm(path.read_text(encoding="utf-8", errors="replace")) == norm(_stub(project, hook))
 
 
 def wanted_hooks(project) -> list[str]:
@@ -216,11 +243,10 @@ def wanted_hooks(project) -> list[str]:
 
 
 def missing_hooks(project) -> list[str]:
-    """Wanted hooks with no stub or a stale one (an older echo's: it may watch what this echo no longer does)."""
     if project.private and team_hooks(project):
         return []
     d = hooks_dir(project)
-    return [h for h in wanted_hooks(project) if not _is_current(project, d / h, h)]
+    return [h for h in wanted_hooks(project) if not _is_stub(d / h)]
 
 
 def _git(cwd: Path, *args: str) -> str:

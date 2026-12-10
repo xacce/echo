@@ -1,9 +1,13 @@
+import contextlib
+import io
+import os
 import subprocess
-import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
+import echo
 from echo_lib import triggers
 from echo_lib.errors import EchoError
 from echo_lib.install import install
@@ -68,21 +72,6 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(errs, ["checks/bad.py: args ['x', 'MSGFILE'] stdin input", "checks/silent.py: exit code 3"])
         self.assertEqual(triggers.run(self.proj, "git:post-commit", []), [])
 
-    def test_a_stale_stub_counts_as_missing(self):
-        hooks = triggers.hooks_dir(self.proj)
-        triggers.install_hooks(self.proj)
-        self.assertEqual(triggers.missing_hooks(self.proj), [])
-        stub = (hooks / "post-merge").read_text(encoding="utf-8")
-        python = Path(sys.executable).as_posix()
-        (hooks / "post-merge").write_text(stub.replace(python, "/other/machine/python3"), encoding="utf-8")
-        self.assertEqual(triggers.missing_hooks(self.proj), [])  # another python is the same stub
-        old = f"#!/bin/sh\n{triggers.STUB_MARK}, an older echo's.\nexec true\n"
-        (hooks / "post-merge").write_text(old, encoding="utf-8")
-        self.assertEqual(triggers.missing_hooks(self.proj), ["post-merge"])
-        self.assertEqual(triggers.install_hooks(self.proj), ["post-checkout", "post-commit", "post-merge"])
-        self.assertEqual(triggers.missing_hooks(self.proj), [])
-        self.assertFalse((hooks / "post-merge.local").exists())  # an older stub is replaced, not kept as own
-
 
 class HookTests(unittest.TestCase):
     def setUp(self):
@@ -143,11 +132,13 @@ class HookTests(unittest.TestCase):
         self.run_git("-c", self.no_hooks, "checkout", "-q", here)
 
     def bind_fired(self, root: Path = None):
-        """Binds echo:bundles-changed (in `root`, this repo by default) to a script that counts its runs and fails;
-        returns the count. The binding is not committed: it rides every checkout, merge and rebase."""
+        """Binds echo:bundles-changed (in `root`, this repo by default) to a script that counts its runs and fails
+        while `.git/fail` exists; returns the count. The binding is not committed: it rides every checkout, merge and
+        rebase."""
         root = root or self.root
         log = self.root / ".git" / "fired.log"
-        s = write_check(root, "fired.py", "import sys\nprint('fired', file=open(sys.argv[1], 'a'))\nsys.exit('boom')")
+        s = write_check(root, "fired.py", "import pathlib, sys\nprint('fired', file=open(sys.argv[1], 'a'))\n"
+                        "if pathlib.Path(sys.argv[1]).with_name('fail').exists(): sys.exit('boom')")
         triggers.add(Project(root), Binding("echo:bundles-changed", s, (log.as_posix(),)))
         return lambda: log.read_text(encoding="utf-8").count("fired") if log.exists() else 0
 
@@ -163,9 +154,8 @@ class HookTests(unittest.TestCase):
         self.assertIn("post-merge", triggers.install_hooks(self.proj))
         self.assertTrue((hooks / "post-merge.local").exists())  # a foreign hook is kept and runs first
 
-        err = self.run_git("checkout", "-q", "record").stderr
+        self.run_git("checkout", "-q", "record")
         self.assertEqual(fired(), 1)
-        self.assertIn("echo: echo:bundles-changed failed (ignored)", err)  # its failure never fails git
         self.run_git("checkout", "-q", "plain")  # back from the record's change
         self.assertEqual(fired(), 2)
         self.run_git("pull", "-q", "--no-rebase", "--no-edit", ".", "sources")  # ORIG_HEAD..HEAD
@@ -215,13 +205,13 @@ class HookTests(unittest.TestCase):
         self.assertEqual(fired(), 1)
 
     def test_what_no_hook_sees_fires_from_python_once(self):
-        """`reset --hard` and a fresh clone run no hook: `fire_if_bundles_changed` (prompt) sees the state."""
+        """`reset --hard` and a fresh clone run no hook: `fire_if_bundles_changed` (echo's commands) sees the state."""
         self.branch_with("sources", "_echo/bundles/new/bundle.json")
         self.run_git("reset", "-q", "--hard", "sources")  # before the binding: reset drops what is not committed
         fired = self.bind_fired()
-        self.assertEqual(len(triggers.fire_if_bundles_changed(self.proj)), 1)  # its failure, never raised
+        self.assertEqual(triggers.fire_if_bundles_changed(self.proj), [])
         self.assertEqual(fired(), 1)
-        triggers.fire_if_bundles_changed(self.proj)
+        self.assertEqual(triggers.fire_if_bundles_changed(self.proj), [])
         self.run_git("checkout", "-q", "-b", "after")  # the stub reads what python wrote: the same state
         self.assertEqual(fired(), 1)
         seen = self.root / ".git" / triggers.SEEN
@@ -234,19 +224,74 @@ class HookTests(unittest.TestCase):
         triggers.fire_if_bundles_changed(self.proj)
         self.assertEqual(fired(), 3)
 
+    def test_a_failed_run_is_not_seen_and_fires_again(self):
+        self.branch_with("sources", "_echo/bundles/new/bundle.json")
+        self.run_git("reset", "-q", "--hard", "sources")
+        fired = self.bind_fired()
+        fail = self.root / ".git" / "fail"
+        fail.touch()
+        self.assertEqual(len(triggers.fire_if_bundles_changed(self.proj)), 1)  # its failure, never raised
+        self.assertEqual(len(triggers.fire_if_bundles_changed(self.proj)), 1)  # not seen: once more
+        self.assertEqual(fired(), 2)
+        err = self.run_git("checkout", "-q", "-b", "after").stderr  # run_git: the failure never fails git
+        self.assertEqual(fired(), 3)
+        self.assertIn("echo: echo:bundles-changed failed (ignored)", err)
+        fail.unlink()
+        self.run_git("checkout", "-q", "-b", "fixed")
+        self.assertEqual(fired(), 4)
+        self.assertEqual(triggers.fire_if_bundles_changed(self.proj), [])
+        self.assertEqual(fired(), 4)
+
+    def test_a_run_going_on_is_left_alone(self):
+        """The lock next to the state: a second check (another command, a hook) starts nothing; a lock older than
+        STALE_LOCK is a run that died and is taken over (by python, never by the stub)."""
+        self.branch_with("sources", "_echo/bundles/new/bundle.json")
+        self.run_git("reset", "-q", "--hard", "sources")
+        fired = self.bind_fired()
+        lock = self.root / ".git" / (triggers.SEEN + ".lock")
+        lock.touch()
+        self.assertEqual(triggers.fire_if_bundles_changed(self.proj), [])
+        self.run_git("checkout", "-q", "-b", "after")
+        self.assertEqual(fired(), 0)
+        old = time.time() - triggers.STALE_LOCK - 1
+        os.utime(lock, (old, old))
+        self.assertEqual(triggers.fire_if_bundles_changed(self.proj), [])
+        self.assertEqual(fired(), 1)
+        self.assertFalse(lock.exists())
+
+    def test_echo_commands_run_the_check(self):
+        """Every echo command but `trigger` (the stubs' own call) and the agent's hook run the check first."""
+        self.branch_with("sources", "_echo/bundles/new/bundle.json")
+        self.run_git("reset", "-q", "--hard", "sources")
+        fired = self.bind_fired()
+        root = ["--root", str(self.root)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            echo.run(echo._parser().parse_args([*root, "trigger", "list"]))
+            self.assertEqual(fired(), 0)
+            echo.run(echo._parser().parse_args([*root, "version"]))
+            self.assertEqual(fired(), 1)
+            echo.run(echo._parser().parse_args([*root, "version"]))
+            self.assertEqual(fired(), 1)
+            (self.root / ".git" / triggers.SEEN).unlink()
+            (self.root / ".git" / "fail").touch()
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(echo._hook(self.root, ["hook", "session"]), 0)
+        self.assertEqual(fired(), 2)
+        self.assertEqual(err.getvalue(), "")  # the agent's hook says nothing, even of a failure
+
     def other_dir(self) -> Path:
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         return Path(tmp.name) / "repo"
 
     def test_fresh_clone_fires_once(self):
-        """A clone has no hooks and no state seen: its first `prompt` check fires, the next ones do not."""
+        """A clone has no hooks and no state seen: its first echo command's check fires, the next ones do not."""
         self.branch_with("sources", "_echo/bundles/new/bundle.json")
         clone = self.other_dir()
         self.run_git("clone", "-q", str(self.root), str(clone))
         fired = self.bind_fired(clone)
         self.assertEqual(fired(), 0)
-        self.assertEqual(len(triggers.fire_if_bundles_changed(Project(clone))), 1)
+        self.assertEqual(triggers.fire_if_bundles_changed(Project(clone)), [])
         self.assertEqual(triggers.fire_if_bundles_changed(Project(clone)), [])
         self.assertEqual(fired(), 1)
         triggers.install_hooks(Project(clone))

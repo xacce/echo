@@ -277,8 +277,10 @@ def make(project, bump: str | None = None, today: date | None = None) -> tuple[s
         raise EchoError("uncommitted changes")
     origin = _has_origin(root)
     if origin:
-        gitinfo._git(root, "fetch", "-q", "--tags", "origin", staging)
-        behind = gitinfo._git(root, "rev-list", "--count", f"HEAD..refs/remotes/origin/{staging}")
+        # origin without the staging branch yet: nothing to be behind, the push creates it
+        on_origin = gitinfo._git(root, "ls-remote", "--heads", "origin", f"refs/heads/{staging}")
+        gitinfo._git(root, "fetch", "-q", "--tags", "origin", *([staging] if on_origin else []))
+        behind = gitinfo._git(root, "rev-list", "--count", f"HEAD..refs/remotes/origin/{staging}") if on_origin else "0"
         if int(behind):
             raise EchoError(f"{staging} is {behind} commit(s) behind origin/{staging}: "
                             f"`git pull --ff-only origin {staging}` first; nothing was done")

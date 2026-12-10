@@ -533,7 +533,7 @@ class TestsBundleTests(unittest.TestCase):
         tiers = {t: {"agent": "claude", "model": "m"} for t in ("junior", "middle", "senior")}
         (self.repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers}), encoding="utf-8")
         self.write("more.fake", "t1\n")
-        git(self.repo, "add", "-A")
+        git(self.repo, "add", "more.fake")  # not -A: the tasks bundle's own area file is not an agent's to commit
         git(self.repo, "commit", "-q", "-m", "tasks")
         self.assertEqual(self.run_tests("run").returncode, 0)  # fast: 0.1s
         self.commit("a.txt")
@@ -719,9 +719,9 @@ class TestsBundleTests(unittest.TestCase):
         return d / f"{name}.py"
 
     def own_adapter(self) -> Path:
-        """`echo-tests/adapters/own.py` on `own.fake`, committed: a project's own adapter, outside _echo."""
-        path = self.project_adapter("own")
-        self.write("own.fake", "o1\n")
+        """`echo-tests/adapters/own.py`: echo's fake adapter over `*.own` files, so its tests are its own; committed."""
+        path = self.project_adapter("own", FAKE_ADAPTER.replace("*.fake", "*.own"))
+        self.write("own.own", "o1\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "own adapter")
         return path

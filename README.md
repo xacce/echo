@@ -145,10 +145,50 @@ PRs go into it. The staging branch is the publishing one: what lands in it is a 
 main branch, so a project that sets nothing works as before. A branch must exist on origin (a missing one is
 reported with the `git push` that creates it, an unreachable origin as itself). `dev` and `staging` are read; a role
 a newer config adds is ignored by an older core. The setting lives in the main checkout's `_echo/config.json`, like
-`pr.gh_user`, not in a slot's older copy. For now only the dev branch is used; staging is read and validated (a PR
-may not be opened from it either) but nothing moves work from dev to staging yet (that is the release step, built
-next), so with dev apart from main a release still publishes main as it was. Plain pushes (the pre-push check) are
-allowed to main and the dev branch, not to a staging branch other than main.
+`pr.gh_user`, not in a slot's older copy. A PR may not be opened from the staging branch; `new-version` makes a
+version there (see Versions). Plain pushes (the pre-push check) are allowed to main, the dev branch and the staging
+branch (`new-version` pushes it), not to task branches.
+
+## Versions
+
+A project's versions are the core's: `versioning` in `_echo/config.json` picks the scheme, and a version is the tag
+`v<version>` on the staging branch.
+
+| scheme | versions | next |
+|---|---|---|
+| `semver` | `X.Y.Z` | the highest tag bumped by `--bump patch\|minor\|major`, else by the script in `bump` |
+| `calver` | `YYYY.MM.DD.N` | today (UTC), N counts the versions within the day |
+| `counter` | `1`, `2`, ... | the highest plus one |
+
+```json
+{"versioning": "counter"}
+{"versioning": {"scheme": "semver", "bump": "scripts/bump.py"}}
+```
+
+The bump script (a path inside `_echo/` written with `/`, then its args) prints `patch`, `minor` or `major`; a
+failure stops the version with its output. Versions of another scheme are ignored, so a project that switches its
+scheme starts the new one from its first version.
+
+`python _echo/echo.py new-version [--bump B] [--dry-run]` prints the next version: stdout carries the version and
+nothing else (`V=$(python _echo/echo.py new-version)`), the rest goes to stderr. Off the staging branch it only
+prints. On the staging branch it makes it, in this order, and the core is the only one that pushes:
+
+1. Checks: nothing uncommitted, origin's tags fetched, the branch not behind origin, no version made here and left
+   unpushed, HEAD not a version yet (of any scheme).
+2. The tag `v<version>` on HEAD, then `echo:new-version VERSION COMMIT`. A subscriber may commit on top (a changelog,
+   a version file) and move the tag onto its commit; it never pushes.
+3. The staging branch and the tag pushed to origin. A rejected push leaves the version pending, as below.
+4. `echo:version-published VERSION COMMIT` (COMMIT: where the tag is now): what goes out after the push, e.g. a
+   GitHub release.
+
+A failed `echo:new-version` subscriber or a rejected push leaves the version made here and not on origin (pending):
+every later `new-version` on staging refuses and names it (`--dry-run` prints the number and names it on stderr;
+offline it reads no origin), until `new-version --resume VERSION` fires `echo:new-version` again, pushes and
+publishes. `--resume` takes only that pending version (without origin: the newest one), never one origin has. A
+version tag that sits on another commit here than on origin stops `new-version` until it agrees. A failed
+`echo:version-published` subscriber happens after the push: the version is out, and the command prints the
+`trigger run echo:version-published -- VERSION COMMIT` that publishes again. A rerun fires every subscriber of the
+event, not only the failed one, so each must skip what it has already done.
 
 ## Triggers and checks
 
@@ -157,7 +197,9 @@ script path relative to `_echo/`. Triggers are git hooks (`git:pre-commit`, `git
 events run by echo scripts: `echo:pre-pr` (before `pr open` pushes; a failure stops it), `echo:post-pr`
 (after the PR is opened), `echo:dictionary-changed` (an area or tag was added, described or removed; args
 `KIND ACTION NAME [--ref=ID]`), `echo:bundles-changed` (after a bundle install, upgrade or remove) and
-`echo:knowledge-changed` (the catalog's `set`; args `AREA TAG PATH REF`, TAG and REF may be empty).
+`echo:knowledge-changed` (the catalog's `set`; args `AREA TAG PATH REF`, TAG and REF may be empty) and
+`echo:new-version` (`new-version` made a version; args `VERSION COMMIT`) and `echo:version-published` (after
+`new-version` pushed it; args `VERSION COMMIT`).
 
 ```
 python _echo/echo.py trigger add git:pre-commit checks/max_file_lines.py 800
@@ -359,10 +401,10 @@ echo's own task system; tag `tasks` and its skill tell agents how to use it. Thr
 
 | Command | What |
 |---|---|
-| `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]` | make a draft task, print its id |
+| `add TITLE --tier junior\|middle\|senior [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]` | make a draft task, print its id; refused without a tier or a direct `--field agent=A --field model=M` (a backlog item needs none) |
 | `backlog TITLE [--body TEXT]` / `backlog close ID --by CHAIN` / `backlog reopen ID` / `list --backlog` | write into the backlog; close an item into the chain made from it (status `closed`); undo that; the items still lying there, newest first |
 | `backlog adopt` | tasks labelled `backlog` before the backlog existed become items |
-| `release ID` | the task and every draft it depends on go to `open`, the runner's pool |
+| `release ID` | the task and every draft it depends on go to `open`, the runner's pool; refused, moving none, while one of them has no model or the config has no tiers |
 | `show ID` / `list [--status S] [--label L] [--type T] [--text X] [--ready]` | read; `--ready`: open, dependencies done |
 | `move ID STATUS [--reason R]` | change the status; only allowed moves (`statuses` lists them) |
 | `dep ID ON`, `label`, `area`, `field ID KEY VALUE`, `section ID NAME TEXT [--opens-at S]`, `edit` | change a task |
@@ -384,27 +426,45 @@ dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding
 (a failure refuses the move), `echo:task-moved`; scripts get `ECHO_TASK_ID` and, for moves, `ECHO_TASK_FROM`,
 `ECHO_TASK_TO`.
 
+Model tiers: `tiers` in `_echo/config.json` defines the agent and model of `junior`, `middle` and `senior`, all three
+(`{"tiers": {"junior": {"agent": "claude", "model": "haiku"}, "middle": {...}, "senior": {...}}}`); a project without
+them gets a clear error. A task made for an agent has a tier (the field `tier`) or a direct `agent` and `model`;
+`run tasks add`, `run tasks release` and `mattflow plan` refuse otherwise, and the runner resolves the tier when it
+starts the task; it does not start without the three tiers, and a task with no model waits in `open` with a problem
+(source `runner:model`). The three tiers are always required; a direct pair is a per-task override, so `release`
+refuses a chain whose project has no tiers too. The agent and the model come together from one place, the tier or the
+task's own pair, never mixed. A fallback names its own agent and model, `agent:model`. Tasks made before tiers
+existed: `run tasks tier-missing middle` gives a tier to the ones without a model, rewrites a fallback that named an
+agent alone with the model it inherited, and lists what still needs a person. A task type whose `prepare` names the
+model (`own_model` in `tasks.d`: compress and the matt-flow tests types) needs none; the make-it-faster task has tier
+`middle`, an owner check has its work's tier but at least `middle`, and the chain-end task has the plan's `tier`
+(default `senior`), never below any of its tasks.
+
 ### Matt's workflow
 
 `matt-flow` adds tag `plan`: grilling, domain-modeling, to-spec and `plan-tasks` lead from an idea to a spec and
-then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). Released and run by the runner:
-each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then uncommitted
-changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each work task runs
-the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow (measured) (5
-minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
-then on; `mattflow.budget`, `budget_pick`); red goes back to the same agent session and the task runs again (99
-rounds: blocked), green puts the costs of the work's own test groups into the work task as the section `group cost`
-(a note, not red) and opens a PR into the chain's branch (5 refused PRs: blocked); an `owner-check` task (cache TTL
-5m) reads the work and may send it back with notes up to 3 rounds (the tests run again), then merges the PR; a
-`tests-slow` task runs the chain's tests and every slow test, its failures go to the last task, which brings
-`chain/<name>` to the dev branch with a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in
-`_echo/config.json`: `findings_agent`, `findings_model`).
+then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). `plan-tasks` first derives the
+unit of work (one result, one check, its reach) and shows it, merges before it splits, lets same-code-path tasks merge,
+puts `after` only between tasks on the same functions, gives each task a tier and makes nothing before the user's yes;
+the plan file needs `unit` and a `tier` (or `agent` and `model`) per task, and may name the chain-end's `tier` (default
+senior, never below its tasks); the unit is written into each work task, where
+its agent and its owner check read it. Released and run by the runner: each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then
+uncommitted changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each
+work task runs the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow
+(measured) (5 minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3
+minutes from then on; `mattflow.budget`, `budget_pick`); red goes back to the same agent session and the task runs
+again (99 rounds: blocked); green puts the costs of the work's own test groups into the work task as the section
+`group cost` (a note, not red) and opens a PR into the chain's branch (5 refused PRs: blocked); an `owner-check` task
+(cache TTL 5m) reads the work and may send it back with notes up to 3 rounds (the tests run again), then merges the
+PR; a `tests-slow` task runs the chain's tests and every slow test, its failures go to the last task, which brings
+`chain/<name>` to the dev branch with a PR. Findings of the chain reach the next tasks through a cheap model (the tier junior,
+or `findings_agent` and `findings_model` together in the `mattflow` settings of `_echo/config.json`).
 
 ### Runner
 
 One runner per project runs the task graph: `python _echo/echo.py run runner start [--threads 8] [--detach]`,
 `stop`, `status [--json]`, `log [--task ID]`. It takes `open` tasks whose dependencies are done, calls the task
-type's `prepare` script, starts the agent (task fields `agent`, `model`, `effort`, `fallback`), and after the
+type's `prepare` script, starts the agent (task fields `tier`, `agent`, `model`, `effort`, `fallback`; there is no default model: a task with none waits open with a problem), and after the
 session calls `finish` and looks at the status. No timeouts; all its state is in the tasks database, so a restart
 continues the same sessions. A task moved to `dropped` stops its agent. An agent whose chat has not grown for 30
 min (no command running), or whose one command runs over 4 h, is stopped and its session continued; twice in a
@@ -432,8 +492,8 @@ refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details 
 with `{text}` = the compressed text (it is also the task's `result`). First user, hint review:
 `run compress hint ID --area A [--tag T] [--text TEXT]` compresses the area's text plus the hint (or TEXT, any
 language), `set`s it and resolves the hint; the skill `echo-hints` uses it. Every `set` also makes a `keys` task
-that writes the text's search keys. Model: `compress` in `_echo/config.json`: `agent` (claude), `model` (haiku),
-`effort`.
+that writes the text's search keys. Model: the tier `junior`; `compress` in `_echo/config.json` may name its own `agent` and `model`
+(both), and `effort`.
 
 ## Layout of `_echo/`
 
@@ -482,6 +542,7 @@ install it.
 | `layout` | move the old shared files of `_echo/` into files of their own; after a merge, resolve the conflicts they give |
 | `migrate` | list what the project must change; exit 1 if anything |
 | `version` | installed echo version and the version the project migrated to |
+| `new-version [--bump B] [--dry-run] [--resume V]` | the project's next version; on the staging branch make it (see Versions) |
 | `migrations [done]` | print the pending echo migrations (exit 1 if any); `done` marks them applied |
 | `new AREA [--tag T ..] [--file NAME.md]` | create `knowledge/AREA/TAG.md` per tag (or NAME.md with them all) |
 | `set AREA [--tag T] TEXT [--ref ID] [--file NAME.md]` | replace a common/tag text in its own file (or NAME.md); AREA `*` = any area |
@@ -525,7 +586,12 @@ like in any project. Its own rules:
 - `checks/echo_pr.py` (`echo:pre-pr`): a PR that changes `echo.py`, `echo_lib/` or `bundles/` adds
   `migrations/unreleased/<name>.md` (first line `bump: patch|minor|major`, then steps); a changed bundle has a
   new version; released migrations and `VERSION` change only on release.
-- `python _echo/echo.py run release` on main: the biggest bump gives the version, `unreleased/` moves to
-  `migrations/<version>/`, commit, tag `v<version>`, push.
+- Versions: `versioning` is semver, its bump `scripts/release.py bump` (the biggest bump of `unreleased/`).
+  `python _echo/echo.py new-version` on main (or `run release`: on main only, pull, then the same) makes the
+  version from the tags. `scripts/release.py new-version` (`echo:new-version`) moves `unreleased/` to
+  `migrations/<version>/`, writes that version to `VERSION` (an output: the tags are the base, so a dev branch with an
+  older `VERSION` releases fine), refreshes `_echo/`, commits and moves the tag onto that commit; the core pushes
+  main and the tag; `scripts/release.py publish` (`echo:version-published`) makes the GitHub release, its notes the
+  version's migrations by bump, without file names. Each step skips what is done.
 
 Tests: `python -m tests` runs the suite in parallel (`python -m unittest` still works, one test at a time).

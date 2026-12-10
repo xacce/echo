@@ -1,0 +1,15 @@
+{
+ "id": "20261210-044726-a77f",
+ "kind": "hint",
+ "areas": [],
+ "tags": [
+  "release"
+ ],
+ "text": "Supersedes hint 20261210-042620-b631: on main `python _echo/echo.py new-version` (or `run release`, main only) tags, fires echo:new-version (scripts/release.py new-version: migrations, VERSION, _echo, commit, re-tag; never pushes), the core pushes main and the tag, then echo:version-published (scripts/release.py publish: GitHub release). Failed new-version subscriber: `new-version --resume V`. Failed publish: the printed `trigger run echo:version-published -- V COMMIT`.",
+ "name": null,
+ "sha": "9eebf2aeb089bf49db0b0017d0eff7f4299e46e3",
+ "uncommitted": [],
+ "created": "2026-12-10T04:47:26.212081+00:00",
+ "status": "open",
+ "resolution": null
+}

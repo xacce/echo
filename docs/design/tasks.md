@@ -115,7 +115,8 @@ slots, git or PRs.
 - Area `tasks.plan` (a child of the tasks bundle's area `tasks`) with grilling, domain-modeling, to-spec and
   plan-tasks bound. plan-tasks (Matt's to-tickets rewritten) slices the spec into vertical slices with `after` edges and test wishes, shows them to the user, then
   `run mattflow plan FILE.json` makes the chain: per slice a `work` task and an `owner-check` task depending on it;
-  a slice with `after` depends on those slices' owner checks; a `chain-end` task depends on every owner check.
+  a slice with `after` depends on those slices' owner checks; a `chain-end` task depends on every owner check; a
+  `merge-dev` task depends on the chain-end task.
   All drafts; the user's word releases the chain.
 - Branches: `chain/<name>` from main; each work task on `task/<id>` from it, in a slot that stays reserved until
   the owner check accepts the work (so `repeat` continues the same session in the same folder).
@@ -127,8 +128,9 @@ slots, git or PRs.
 - `owner-check`: the agent reads the work and writes `opinion`: OK or CHANGES with notes in the first person.
   CHANGES: the notes go into the work task as section `owner notes`, the work task repeats, the check reopens;
   at most 3 rounds. Then the work PR is merged into the chain's branch and the slot freed.
-- `chain-end`: a slot on the chain's branch; the agent makes everything work together; then the PR into main,
-  same retries. Merging it is the user's.
+- `chain-end`: a slot on the chain's branch; the agent makes everything work together; then the PR into the dev
+  branch, same retries.
+- `merge-dev`: the agent merges that PR into the dev branch, no person involved (docs/design/release-flow.md).
 
 Wording rule: what the working agent sees never says "critic", "reviewer", "review stage", "acceptance test"
 and the like, and the test wishes are never presented as hidden or as a check on the agent. Words: "test

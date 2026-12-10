@@ -63,12 +63,20 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - Squash merges leave no ancestry, so the maximum is taken at merge time by the merger, not read from git.
 - Kept next to the runs journal (`<git-common-dir>/echo-tests/`), local to the clone.
 
-### Merge into dev (task type `merge-dev`)
+### Merge into dev (task type `merge-dev`; built, #60)
 
 - One per chain, after chain-end. An agent merges the chain's PR into dev, no person involved.
 - Conflicts: it resolves them; decay 0.2. When it changed anything, the tests of what it merged run again with
   the chain-end rules (10 minutes, fast and medium, filler).
 - Fires `echo:merged-dev`.
+- As built (#60): tier senior. The dev branch is merged into the chain's branch in a slot (a merge commit, never a
+  rebase); the agent resolves the conflicts. "Changed anything": the chain's branch moved from where it was before
+  that merge (dev had something new, or the agent committed), so a clean merge of new dev commits runs the tests
+  too: two chains green apart can break together. Not concluded (a merge under way, a marker left in a file that was
+  in conflict, dev's commit missing): back to the agent. Then push and a squash merge of the PR; refused (dev moved
+  on): dev comes in again, back to the agent, 5 times, then blocked. After: `run tests merged CHAIN --into DEV
+  [--conflicts]`, the chain's branch deleted, `echo:merged-dev CHAIN COMMIT` (dev's head); a failing step is
+  written into the task and never undoes the merge.
 
 ### Release (task type `release`)
 

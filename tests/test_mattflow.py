@@ -47,11 +47,11 @@ elif args[:2] == ["pr", "merge"]:
     head = next(h for h, p in state.items() if p["url"] == args[2])
     base = state[head]["base"]
     g("fetch", "-q", "origin")
-    if "--match-head-commit" in args:  # as gh does: the PR's head must be the commit named
-        at = subprocess.run(["git", "-C", os.environ["FAKE_GH_CLONE"], "rev-parse", "origin/" + head],
-                            capture_output=True, text=True).stdout.strip()
-        if at != args[args.index("--match-head-commit") + 1]:
-            sys.exit("GraphQL: Head branch was modified. Review and try the merge again.")
+    tip = subprocess.run(["git", "-C", os.environ["FAKE_GH_CLONE"], "rev-parse", "origin/" + head],
+                         capture_output=True, text=True).stdout.strip()
+    state[head]["head_commit"] = tip  # what the branch's head was when it went in
+    if "--match-head-commit" in args and tip != args[args.index("--match-head-commit") + 1]:
+        sys.exit("GraphQL: Head branch was modified. Review and try the merge again.")
     if "--merge" not in args:
         sys.exit("the stand-in merges with a merge commit only: --merge expected")
     g("checkout", "-q", "-B", base, "origin/" + base)
@@ -275,10 +275,18 @@ class MattFlowTests(unittest.TestCase):
         merges = [a for a in gh if a[:2] == ["pr", "merge"]]
         self.assertEqual(len(merges), 3)
         self.assertEqual([m[3] for m in merges], ["--merge"] * 3)  # no squash, a work PR and the chain one alike
-        self.assertEqual(merges[-1][2:5], ["https://example.test/pr/chain/login", "--merge",  # the chain into dev
-                                           "--match-head-commit"])  # only the commit tested lands
-        self.assertEqual(merges[-1][6:], ["--body", "merged cleanly"])  # merge-dev's result in the merge commit
-        chain_head = merges[-1][merges[-1].index("--match-head-commit") + 1]
+        chain_into_dev = merges[-1]
+        self.assertEqual(chain_into_dev[2], "https://example.test/pr/chain/login")  # the chain into dev
+        self.assertNotIn("--squash", chain_into_dev)
+        self.assertIn("--match-head-commit", chain_into_dev)  # only the commit tested lands
+        self.assertIn("--delete-branch", chain_into_dev)  # and the chain's branch goes
+        self.assertEqual(chain_into_dev[chain_into_dev.index("--body") + 1],
+                         "merged cleanly")  # merge-dev's result in the merge commit
+        self.assertEqual([a for a in merges[0][3:] + merges[1][3:] if a.startswith("--")],
+                         ["--merge", "--delete-branch"] * 2)  # a work PR: no head to match, no body
+        state = json.loads((self.tmp / "gh.json").read_text(encoding="utf-8"))
+        chain_head = state["chain/login"]["head_commit"]  # the chain's head when it went in
+        self.assertEqual(chain_head, chain_into_dev[chain_into_dev.index("--match-head-commit") + 1])
         self.assertTrue(self.ancestor(self.origin, self.DEV, chain_head))  # git knows the chain is in dev
         self.assertEqual(self.merge_count(self.origin, self.DEV), 3)  # each PR left a merge commit behind
         tokens = Path(str(self.gh_log) + ".tokens").read_text(encoding="utf-8").splitlines()
@@ -1576,6 +1584,54 @@ def load_refresh():
     return refresh
 
 
+class MergePrCommandTests(unittest.TestCase):
+    """`merge_pr` alone: what it hands to git and gh - the chain's branch pushed, gh merging it with a merge commit,
+    the commit tested here matched and the branch deleted, merge-dev's result as the merge commit's body."""
+
+    def setUp(self):
+        self.flow = f = load_flow()
+        self.runs = []
+        f.has_origin = lambda cwd: True
+        f.root = lambda: Path("main")
+        f.git = lambda *a, **k: "h1"
+        f.gh = lambda: ["gh"]
+        f.gh_account = types.SimpleNamespace(env=lambda root: {})
+        f.tasks = lambda *a: {"id": 8, "fields": {}, "sections": [{"name": "result", "text": "merged cleanly"}]}
+        f.subprocess = types.SimpleNamespace(run=self.spawn)
+        self.task = {"id": 8, "fields": {"chain": "chain/login"}}
+
+    def spawn(self, cmd, **k):
+        self.runs.append(cmd)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def test_the_chain_is_merged_with_a_merge_commit_and_its_branch_deleted(self):
+        self.assertIsNone(self.flow.merge_pr(self.task, Path("slot"), "https://x/pr/1"))
+        push, merge = self.runs
+        self.assertEqual(push, ["git", "push", "-q", "origin", "HEAD:refs/heads/chain/login"])
+        self.assertEqual(merge[:4], ["gh", "pr", "merge", "https://x/pr/1"])
+        self.assertIn("--merge", merge)
+        self.assertNotIn("--squash", merge)
+        self.assertEqual(merge[merge.index("--match-head-commit") + 1], "h1")  # only the commit tested lands
+        self.assertIn("--delete-branch", merge)
+        self.assertEqual(merge[merge.index("--body") + 1], "merged cleanly")  # merge-dev's result
+
+    def gh_fails(self, state: str) -> None:
+        """gh says what it says and exits 1 (a refusal, or only the local branch it could not delete); the push works."""
+        self.flow.pr_state = lambda url: state
+        def spawn(cmd, **k):
+            return types.SimpleNamespace(returncode=1 if cmd[0] == "gh" else 0, stdout="",
+                                         stderr="GraphQL: boom" if cmd[0] == "gh" else "")
+        self.flow.subprocess = types.SimpleNamespace(run=spawn)
+
+    def test_a_refused_merge_is_reported(self):
+        self.gh_fails("OPEN")
+        self.assertIn("GraphQL: boom", self.flow.merge_pr(self.task, Path("slot"), "https://x/pr/1"))
+
+    def test_gh_only_failing_on_the_branch_the_slot_holds_is_merged(self):
+        self.gh_fails("MERGED")  # --delete-branch: the slot still has the chain's branch checked out
+        self.assertIsNone(self.flow.merge_pr(self.task, Path("slot"), "https://x/pr/1"))
+
+
 class TestsRefreshTests(unittest.TestCase):
     """The tests-refresh task: what an echo:merged-dev drafts (a refresh, "make the tests faster"), and the refresh's
     run (only the filler, on dev's head, its runs handed to dev without decay)."""
@@ -2711,6 +2767,17 @@ class OwnerCheckWordTests(unittest.TestCase):
         left = [f for f in r.stdout.split() if not (
             released(f) or f in ("migrations/unreleased/task-42.md", "tests/test_mattflow.py"))]
         self.assertEqual(left, [])
+
+
+class NoSquashTests(unittest.TestCase):
+    """matt-flow merges every PR with a merge commit: no `--squash` left in the bundle, source or installed copy."""
+
+    def test_no_squash_is_left_in_matt_flow(self):
+        hits = []
+        for d in (SOURCE / "bundles" / "matt-flow", SOURCE / "_echo" / "bundles" / "matt-flow"):
+            hits += sorted(str(p.relative_to(SOURCE)) for p in d.rglob("*") if p.is_file() and p.suffix in (
+                ".py", ".md", ".json") and "--squash" in p.read_text(encoding="utf-8", errors="replace"))
+        self.assertEqual(hits, [])
 
 
 class MattFlowPlanTests(unittest.TestCase):

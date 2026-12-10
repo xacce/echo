@@ -74,9 +74,9 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   agent) and tested. The tests run when the merge moved the chain, under chain-end's rules (budget_end, too-slow
   alone, the rounds); the filler only when the agent changed something. They are `--task`: the tests the chain added
   or changed; a dev test over code the chain changed runs only when the filler picks it. Then the branch is pushed
-  and the PR merged with a merge commit (merge-dev's result as the body; `--match-head-commit`: only the commit
-  tested lands, and git then holds the chain's head as an ancestor of dev; dev moving after the last fetch is closed
-  only by branch protection, "require branches to be up to date"). Refused:
+  and the PR merged with a merge commit (`--merge`, `--match-head-commit`: only the commit tested lands,
+  `--delete-branch`; merge-dev's result as the body; git then holds the chain's head as an ancestor of dev; dev
+  moving after the last fetch is closed only by branch protection, "require branches to be up to date"). Refused:
   closed, or a permission or review a person gives: blocked; dev moved with conflicts: back to the agent; else (dev moved cleanly, a status check, git or gh failing): the finish runs
   again after a wait (merge_retry_seconds times the attempts) in a script session, no model; 5 attempts in all, then
   blocked. After the merge, each once: `run tests merged CHAIN --into DEV` (--conflicts when there were any), the
@@ -1436,9 +1436,10 @@ def merge_refused(task: dict, cwd: Path, url: str, why: str) -> None:
 def merge_pr(task: dict, cwd: Path, url: str) -> str | None:
     """Pushes the chain's branch and merges its PR into the dev branch with a merge commit, merge-dev's result as the
     message's body, only when the PR's head is the commit tested here: None when merged, else why not. The merge
-    commit keeps the chain's head as an ancestor of dev: git itself knows the chain is in. Dev moving after the last
-    fetch is closed only by branch protection ("require branches to be up to date"): the lock covers merge-dev
-    tasks, not a person merging into dev."""
+    commit keeps the chain's head as an ancestor of dev: git itself knows the chain is in. gh's `--delete-branch`
+    fails on the branch the slot still holds, which is not an error once the PR is merged (the merge's steps delete
+    the branch afterwards). Dev moving after the last fetch is closed only by branch protection ("require branches to
+    be up to date"): the lock covers merge-dev tasks, not a person merging into dev."""
     if has_origin(cwd):
         r = subprocess.run(["git", "push", "-q", "origin", f"HEAD:refs/heads/{task['fields']['chain']}"], cwd=cwd,
                            capture_output=True, text=True, encoding="utf-8", env={**os.environ, "ECHO_PR_PUSH": "1"})
@@ -1450,7 +1451,7 @@ def merge_pr(task: dict, cwd: Path, url: str) -> str | None:
         return str(e)
     body = section(tasks("show", str(task["id"])), "result")
     head = git("rev-parse", "HEAD", cwd=cwd)  # what lands is what was tested: a push to the chain meanwhile refuses
-    r = subprocess.run([*gh(), "pr", "merge", url, "--merge", "--match-head-commit", head,
+    r = subprocess.run([*gh(), "pr", "merge", url, "--merge", "--match-head-commit", head, "--delete-branch",
                         *(("--body", body) if body else ())], cwd=root(),
                        capture_output=True, text=True, encoding="utf-8", env=env)
     if r.returncode != 0 and pr_state(url) != "MERGED":

@@ -84,8 +84,8 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   `--task` (the chain's own); a dev test over code the chain changed runs only when the filler picks it, and the
   filler runs only when the agent changed something: the real net for "nothing lost" is the mechanical check (both
   sides) plus those tests. Then push and merge the PR, a merge commit so git holds the chain's head as an ancestor
-  of dev (merge-dev's result as the body, `--match-head-commit` HEAD: only the commit tested lands). The lock covers
-  merge-dev tasks only: a person merging into dev after the last fetch is closed by branch protection ("require
+  of dev (`--merge`, merge-dev's result as the body, `--match-head-commit` HEAD: only the commit tested lands,
+  `--delete-branch`). The lock covers merge-dev tasks only: a person merging into dev after the last fetch is closed by branch protection ("require
   branches to be up to date"). Refused:
   closed, or a permission, review or base branch policy: blocked; dev moved with conflicts: back to the agent; else retried later without the agent
   (a script session, `merge_retry_seconds` times the attempts); 5 attempts, then blocked. After, each step once:

@@ -64,7 +64,7 @@ class OwnersCatalogTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def tests(self, *args: str) -> types.SimpleNamespace:
+    def run_tests(self, *args: str) -> types.SimpleNamespace:
         """`tests ARGS` in-process: its exit code, stdout and stderr."""
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -91,7 +91,7 @@ class OwnersCatalogTests(unittest.TestCase):
 
     def seed_owners(self) -> None:
         """The catalog as it ships: every test there before it in base.json, committed."""
-        r = self.tests("owners", "base")
+        r = self.run_tests("owners", "base")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("owners: 1 test(s) into _echo/tests/owners/base.json", r.stdout)
         self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
@@ -99,17 +99,17 @@ class OwnersCatalogTests(unittest.TestCase):
         git(self.repo, "commit", "-q", "-m", "owners base")
 
     def record(self, task: str, *args: str) -> types.SimpleNamespace:
-        r = self.tests("owners", "record", "--task", task, *args)
+        r = self.run_tests("owners", "record", "--task", task, *args)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r
 
     def test_without_base_json_record_refuses_and_writes_nothing(self):
         """Every test would be the first task's: the catalog starts with base.json, on the dev branch."""
-        r = self.tests("owners", "record", "--task", "7")
+        r = self.run_tests("owners", "record", "--task", "7")
         self.assertEqual(r.returncode, 1)
         self.assertIn("owners base` on the dev branch", r.stderr)
         self.assertFalse((self.repo / "_echo/tests/owners").exists())
-        self.assertIn("no owner catalog in _echo/tests/owners/ yet", self.tests("owners").stderr)
+        self.assertIn("no owner catalog in _echo/tests/owners/ yet", self.run_tests("owners").stderr)
 
     def test_new_tests_go_to_the_task_s_file_committed_by_echo(self):
         self.seed_owners()
@@ -154,7 +154,7 @@ class OwnersCatalogTests(unittest.TestCase):
         self.assertEqual((self.owners_file("7")["tests"], self.owners_file("8")["tests"]),
                          (["fake:x1", "fake:x2"], ["fake:y1", "fake:y2"]))
         self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
-        self.assertEqual(self.tests("owners").stdout.splitlines()[-1], "5 tests")  # base's one and two of each task
+        self.assertEqual(self.run_tests("owners").stdout.splitlines()[-1], "5 tests")  # base's one and two of each task
 
     def test_an_adapter_that_only_lists_ids_and_files_is_enough(self):
         """Nothing is read from test code and nothing runs: `list` with an id and a file per test is all it takes."""
@@ -170,21 +170,21 @@ class OwnersCatalogTests(unittest.TestCase):
         self.record("7", "--chain", "chain/x", "--area", "api")
         self.commit("other.fake", "o1\n")
         self.record("8", "--chain", "chain/y")
-        out = self.tests("owners").stdout.splitlines()
+        out = self.run_tests("owners").stdout.splitlines()
         self.assertEqual(out, ["fake:b1  base", "fake:o1  #8  chain/y  -", "fake:t1  #7  chain/x  api", "3 tests"])
-        ids = lambda *a: [r["id"] for r in json.loads(self.tests("owners", "--json", *a).stdout)]  # noqa: E731
+        ids = lambda *a: [r["id"] for r in json.loads(self.run_tests("owners", "--json", *a).stdout)]  # noqa: E731
         self.assertEqual(ids("--task", "8"), ["fake:o1"])
         self.assertEqual(ids("--chain", "x"), ["fake:t1"])  # the short name too
         self.assertEqual(ids("--chain", "chain/y"), ["fake:o1"])
         self.assertEqual(ids("--area", "api"), ["fake:t1"])
         self.assertEqual(ids("--area", "api", "--task", "8"), [])
-        (base,) = [r for r in json.loads(self.tests("owners", "--json").stdout) if r["id"] == "fake:b1"]
+        (base,) = [r for r in json.loads(self.run_tests("owners", "--json").stdout) if r["id"] == "fake:b1"]
         self.assertEqual(base, {"id": "fake:b1", "task": None, "chain": None, "areas": []})
 
     def test_a_torn_catalog_file_is_named(self):
         self.seed_owners()
         self.write("_echo/tests/owners/9.json", "<<<<<<< HEAD\n")
-        r = self.tests("owners")
+        r = self.run_tests("owners")
         self.assertEqual(r.returncode, 1)
         self.assertIn("_echo/tests/owners/9.json: not JSON", r.stderr)
 

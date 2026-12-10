@@ -110,10 +110,10 @@ if t["type"] == "work":
     else:
         commit("task" + tid + ".txt", "changed after the notes")
     tasks("section", tid, "result", "made " + t["title"])
-elif t["type"] == "chain-end" and "took over" in prompt:
-    if os.path.exists(os.environ.get("FAKE_SLOW_CHAIN", "")):
+elif t["type"] == "chain-end" and os.environ.get("FAKE_SLOW_CHAIN"):
+    if "took over" in prompt and os.path.exists(os.environ["FAKE_SLOW_CHAIN"]):  # made its tests faster
         os.remove(os.environ["FAKE_SLOW_CHAIN"])
-    commit("end.txt", "faster")
+    commit("end.txt", "together")  # new code: the chain's tests run again on it
 elif t["type"] == "owner-check":
     first = t["fields"].get("rounds", 0) == 0 and "Login API" in t["title"]
     tasks("section", tid, "opinion", "CHANGES\\nI'd rather name the handler login." if first else "OK")

@@ -9,7 +9,7 @@ from echo_lib import history, versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
-from tests.helpers import make_git_dir
+from tests.helpers import git, make_git_dir
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -41,15 +41,19 @@ class SourceTests(unittest.TestCase):
                      "migrations/9.0.0: above VERSION 1.2.3", "migrations/junk: folder name"):
             self.assertIn(part, errs)
 
-    def test_release(self):
+    def test_release_takes_the_version_from_the_tags(self):
+        root = make_git_dir(self)
+        write(root / "VERSION", "1.0.0\n")  # VERSION is an output: a stale one does not matter
+        git(root, "tag", "v1.2.3")
         with self.assertRaisesRegex(EchoError, "nothing to release"):
-            versions.release(self.root)
-        write(self.root / "migrations/unreleased/a.md", "bump: patch\nRun bundle upgrade.\n")
-        write(self.root / "migrations/unreleased/b.md", "bump: minor\nRename x.\n")
-        self.assertEqual(versions.release(self.root), ("1.3.0", ["a.md", "b.md"]))
-        self.assertEqual((self.root / "VERSION").read_text(), "1.3.0\n")
-        self.assertEqual(sorted(p.name for p in (self.root / "migrations/1.3.0").iterdir()), ["a.md", "b.md"])
-        self.assertEqual(list((self.root / "migrations/unreleased").iterdir()), [])
+            versions.release(root, "1.3.0")
+        write(root / "migrations/unreleased/a.md", "bump: patch\nRun bundle upgrade.\n")
+        write(root / "migrations/unreleased/b.md", "bump: minor\nRename x.\n")
+        git(root, "tag", "v1.3.0")
+        self.assertEqual(versions.release(root, "1.3.0"), ["a.md", "b.md"])
+        self.assertEqual((root / "VERSION").read_text(), "1.3.0\n")
+        self.assertEqual(sorted(p.name for p in (root / "migrations/1.3.0").iterdir()), ["a.md", "b.md"])
+        self.assertEqual(list((root / "migrations/unreleased").iterdir()), [])
 
 
 class ProjectTests(unittest.TestCase):

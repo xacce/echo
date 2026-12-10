@@ -59,12 +59,15 @@ def main_checkout(cwd: Path) -> Path:
 
 class Workflow:
     """Statuses, allowed moves and task type scripts, merged from every `tasks.d/*.json`:
-    {"statuses": [...], "moves": [[from, to]], "types": {"TYPE": "scripts/x.py"}}; `*` as `from` means any status."""
+    {"statuses": [...], "moves": [[from, to]], "types": {"TYPE": "scripts/x.py"}, "own_model": ["TYPE"]}; `*` as `from`
+    means any status. A type in `own_model` brings its model itself (its `prepare` names the agent and model), so its
+    tasks need no tier."""
 
     def __init__(self, files: list[Path]):
         self.statuses: list[str] = []
         self.moves: set[tuple[str, str]] = set()
         self.types: dict[str, str] = {}
+        self.own_model: set[str] = set()
         for f in sorted(files):
             try:
                 d = json.loads(f.read_text(encoding="utf-8-sig"))
@@ -73,6 +76,7 @@ class Workflow:
                         self.statuses.append(s)
                 self.moves |= {(a, b) for a, b in d.get("moves", [])}
                 self.types.update(d.get("types", {}))
+                self.own_model |= set(d.get("own_model", []))
             except (ValueError, TypeError) as e:
                 raise TaskError(f"{f}: {e}")
         if START not in self.statuses or POOL not in self.statuses:

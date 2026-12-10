@@ -1,0 +1,15 @@
+{
+ "id": "20261210-042620-b631",
+ "kind": "hint",
+ "areas": [],
+ "tags": [
+  "release"
+ ],
+ "text": "Release is now core: on main `python _echo/echo.py new-version` (or `run release` = pull + new-version) makes the version from _echo/config.json versioning; echo's echo:new-version subscriber scripts/release.py new-version moves migrations, writes VERSION, refreshes _echo, commits, re-tags, pushes and publishes a GitHub release. Rerun after a failure skips done steps; a failed subscriber leaves the tag local.",
+ "name": null,
+ "sha": "a3a5b65d3f709b7d1a70d8551e629afc00f0eba1",
+ "uncommitted": [],
+ "created": "2026-12-10T04:26:20.239359+00:00",
+ "status": "open",
+ "resolution": null
+}

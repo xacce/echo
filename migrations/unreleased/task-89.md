@@ -1,6 +1,6 @@
 bump: minor
 
-Bundle `tests` 11, `tests-python` 6, `tests-dotnet` 4: each test has an actuality 0..1 per branch in
+Bundle `tests` 13, `tests-python` 6, `tests-dotnet` 4: each test has an actuality 0..1 per branch in
 `<git-common-dir>/echo-tests/actuality.json`. A recorded run that finished a test sets 1 on the current branch
 (`run --branch B` names another); a killed test changes nothing. `run tests merged BRANCH --into INTO
 [--conflicts]`: INTO takes the max per test; into the dev branch every test not run in BRANCH then loses 0.1 (0.2);

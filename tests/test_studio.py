@@ -85,12 +85,14 @@ class StudioServerTests(unittest.TestCase):
         repo.mkdir()
         git(repo, "init", "-q", "-b", "main")
         install(SOURCE, repo, ["tasks"])
+        tiers = {t: {"agent": "claude", "model": "m"} for t in ("junior", "middle", "senior")}
+        (repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers}), encoding="utf-8")
 
         def tasks(*args):
             subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", *args], cwd=repo, check=True,
                            capture_output=True)
-        tasks("add", "Design", "--label", "auth")
-        tasks("add", "Build", "--dep", "1", "--body", "What and why.")
+        tasks("add", "Design", "--tier", "middle", "--label", "auth")
+        tasks("add", "Build", "--tier", "middle", "--dep", "1", "--body", "What and why.")
         tasks("finding", "2", "A loose end.")
         root = str(repo)
         request(self.port, "POST", "/api/beat", {"root": root, "name": "repo", "python": sys.executable})
@@ -139,13 +141,15 @@ class StudioServerTests(unittest.TestCase):
         repo.mkdir()
         git(repo, "init", "-q", "-b", "main")
         install(SOURCE, repo, ["tasks"])
+        tiers = {t: {"agent": "claude", "model": "m"} for t in ("junior", "middle", "senior")}
+        (repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers}), encoding="utf-8")
 
         def tasks(*args):
             subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", *args], cwd=repo, check=True,
                            capture_output=True)
         tasks("backlog", "Idle runner", "--body", "It waits for nothing.")
         tasks("add", "Old one", "--label", "backlog")  # made before the backlog existed
-        tasks("add", "Plain")
+        tasks("add", "Plain", "--tier", "middle")
         root = str(repo)
         request(self.port, "POST", "/api/beat", {"root": root, "name": "repo", "python": sys.executable})
         d = request(self.port, "GET", "/api/tasks?root=" + quote(root))[1]
@@ -185,7 +189,9 @@ class StudioWithRunnerTests(unittest.TestCase):
         self.repo.mkdir()
         git(self.repo, "init", "-q", "-b", "main")
         install(SOURCE, self.repo, ["runner"])
-        (self.repo / "_echo/config.json").write_text(json.dumps({"runner": {"poll_seconds": 0.2}}), encoding="utf-8")
+        tiers = {t: {"agent": "claude", "model": "m"} for t in ("junior", "middle", "senior")}
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers, "runner": {"poll_seconds": 0.2}}),
+                                                     encoding="utf-8")
         self.port = free_port()
         self.studio_env = {"ECHO_STUDIO": "1", "ECHO_STUDIO_PORT": str(self.port),
                            "ECHO_STUDIO_HOME": str(self.tmp / "studio"), "ECHO_STUDIO_AUTOSTART": "0"}

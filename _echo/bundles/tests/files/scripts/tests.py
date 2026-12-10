@@ -165,6 +165,7 @@ FINISHED = ("passed", "failed", "skipped", TOO_SLOW)  # a run that ended with th
 FILL_MIN = 3  # the filler never runs fewer tests: the window grows for them
 GROUP_SHARE = 0.5  # a picked test's group gets at most this share of the time left
 DECAY, DECAY_CONFLICTS = 0.1, 0.2  # a merge into the dev branch: what each test not run in it loses
+FASTER_TIER = "middle"  # the draft task's model tier (`"tiers"` in _echo/config.json)
 
 
 class TestsError(Exception):
@@ -976,7 +977,7 @@ def draft_task(title: str, body: str, lock: Path) -> str | None:
             same = [x for x in tasks("list") if x["title"] == title and x["status"] not in ("done", "dropped")]
             if same:
                 return f"draft task #{same[0]['id']}: {title} (already open)"
-            made = tasks("add", title, "--label", "tests", "--body", body)
+            made = tasks("add", title, "--tier", FASTER_TIER, "--label", "tests", "--body", body)
             return f"draft task #{made['id']}: {title}"
     except (TestsError, ValueError, KeyError) as e:
         return f"no task made: {e}"
@@ -1004,7 +1005,7 @@ def report_moved(moved: list[tuple], runs: Runs, changed: list[str]) -> None:
                 if changed else "; " + faster_task(t, before, after, runs.head, runs.path.parent / "faster.lock"))
         if made.startswith("; no task made"):  # the move is recorded: no later run sees it again
             made += (f"; the move is recorded, so add the task yourself: `python _echo/echo.py run tasks add "
-                     f"\"{FASTER.format(t.id)}\" --label tests`")
+                     f"\"{FASTER.format(t.id)}\" --tier {FASTER_TIER} --label tests`")
         print(f"slower: {t.id} moved from {before.name} to {after.text()}{made}")
 
 

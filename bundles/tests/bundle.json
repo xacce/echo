@@ -1,6 +1,6 @@
 {
  "name": "tests",
- "version": "11",
+ "version": "13",
  "description": "A test's speed is measured from its runs, never tagged; load tags; limits scale with the machine's load; passed runs are kept per commit and not repeated; a PR needs its task's tests passed; each test's actuality per branch; a run's time left filled with the least actual tests.",
  "includes": ["pr"],
  "requires": {"core": "4"},

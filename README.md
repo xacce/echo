@@ -218,11 +218,21 @@ Nothing to release (the bump script printed nothing): exit code 3, apart from a 
 script path relative to `_echo/`. Triggers are git hooks (`git:pre-commit`, `git:commit-msg`, ...) and echo
 events run by echo scripts: `echo:pre-pr` (before `pr open` pushes; a failure stops it), `echo:post-pr`
 (after the PR is opened), `echo:dictionary-changed` (an area or tag was added, described or removed; args
-`KIND ACTION NAME [--ref=ID]`), `echo:bundles-changed` (after a bundle install, upgrade or remove) and
+`KIND ACTION NAME [--ref=ID]`), `echo:bundles-changed` (after a bundle install, upgrade or remove, and after git
+brought other bundles, see below) and
 `echo:knowledge-changed` (the catalog's `set`; args `AREA TAG PATH REF`, TAG and REF may be empty) and
 `echo:new-version` and `echo:version-published` (`version make`; args `VERSION COMMIT`, see Versions) and
 `echo:merged-dev` (matt-flow's merge-dev task merged a chain into the dev branch; args `CHAIN COMMIT`, COMMIT: the
 PR's merge commit, or the dev branch's head when gh cannot name it).
+
+A pull, merge, rebase pull, branch checkout or the commit that concludes a conflicted merge that changed
+`_echo/bundles.json` or `_echo/bundles/` fires `echo:bundles-changed` once, from echo's own `post-merge`,
+`post-checkout` and `post-commit` stubs (written whether bound or not; with no bundle change they start no Python).
+Its scripts must be idempotent: `commit --amend` of such a merge fires again. A rebase pull fires on the upstream's
+tree before the local commits are replayed, so a local commit's bundle change fires nothing. A squash merge, `reset`
+or a fresh clone fires nothing, and neither does a project whose `core.hooksPath` holds the team's tracked hooks
+(echo writes its own stubs there only for a hook a trigger binds): run
+`python _echo/echo.py trigger run echo:bundles-changed`.
 
 ```
 python _echo/echo.py trigger add git:pre-commit checks/max_file_lines.py 800

@@ -293,8 +293,11 @@ class Runs:
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
-                    rec = json.loads(line)
-                    self.by_test.setdefault(rec["test"], []).append(rec)
+                    try:
+                        rec = json.loads(line)
+                        self.by_test.setdefault(rec["test"], []).append(rec)
+                    except (ValueError, KeyError, TypeError):
+                        pass  # a line that is no test run (a record of another echo version sharing the journal)
 
     def same_code(self, commit: str) -> bool:
         if commit not in self._same:

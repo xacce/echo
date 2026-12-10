@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from tests.helpers import git, make_git_dir
+from tests.helpers import copy_of, git, make_git_dir, template_of
 
 BUNDLES = Path(__file__).resolve().parent.parent / "bundles"
 FILE_LINES = BUNDLES / "file-limits/files/checks/max_file_lines.py"
@@ -13,8 +13,12 @@ RUST = BUNDLES / "rust-limits/files/checks/max_crate_lines_rust.py"
 
 
 class ChecksTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.template = template_of(cls, make_git_dir)
+
     def setUp(self):
-        self.root = make_git_dir(self)
+        self.root = copy_of(self, self.template)
 
     def put(self, path: str, lines: int = 0, text: str | None = None, stage=True) -> None:
         p = self.root / path

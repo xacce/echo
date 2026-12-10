@@ -23,17 +23,22 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - **Group**: tests the framework runs together with one preparation (an NUnit fixture, a unittest class, a Rust
   test binary, a Unity assembly). The adapter reports it.
 - **Filler**: tests picked automatically into the time a run has left.
-- **Owner check**: the `human-check` stage renamed (see below).
+- **Owner check**: the stage is an agent that reads the work as its owner (see below).
 
 ## Decisions
 
-### Chain hand-in (chain-end)
+### Chain hand-in (chain-end; built, #57)
 
 - The chain's tests (`--task` against the dev branch), fast and medium only, budget 10 minutes. Over the budget:
   red, back to the chain-end agent (the chain owns its tests).
 - The `tests-slow` task leaves the chain. Slow tests run at release. very-slow ones run only as the own tests
   of the work task that wrote them, and later at a special time (its rules: to design).
 - Time left in the 10 minutes is filled (filler). Then the PR into the dev branch.
+- As built (#57): a run whose only failures are too-slow runs those again alone (other tasks load the machine
+  beside the hand-in; still too-slow alone, or no time left for that, goes back 3 times, then blocked: it may be
+  load); over the budget goes back 3 times, then the task is blocked for a person; the 10 minutes bound
+  the chain's tests, the filler's at least 3 tests may run past them; a filler that did not run is written into the
+  task. Slow tests run at release (built, #66).
 
 ### Filler
 
@@ -58,12 +63,33 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - Squash merges leave no ancestry, so the maximum is taken at merge time by the merger, not read from git.
 - Kept next to the runs journal (`<git-common-dir>/echo-tests/`), local to the clone.
 
-### Merge into dev (task type `merge-dev`)
+### Merge into dev (task type `merge-dev`; built, #60)
 
 - One per chain, after chain-end. An agent merges the chain's PR into dev, no person involved.
 - Conflicts: it resolves them; decay 0.2. When it changed anything, the tests of what it merged run again with
   the chain-end rules (10 minutes, fast and medium, filler).
 - Fires `echo:merged-dev`.
+- As built (#60): tier senior. The dev branch is merged into the chain's branch in a slot (a merge commit, never a
+  rebase); the agent resolves the conflicts. "Changed anything": the chain's branch moved from where it was before
+  that merge (dev had something new, or the agent committed), so a clean merge of new dev commits runs the tests
+  too: two chains green apart can break together. Not concluded (a merge under way, a marker left in a file that was
+  in conflict, dev's commit missing) or a change lost, the chain's or dev's side (a file one side changed ends as
+  the other's version, or a line one side added is gone; the same helper runs for each side): back to the agent. A
+  file the agent names in `changed_on_purpose` (saying why in its result) is spared both checks, e.g. a chain's fix
+  superseded by dev's. One merge-dev at a time (prepare waits while another holds a slot, unmerged; of two open ones
+  the earlier id goes first; the slot field goes when the slot is released): two chains tested against the same dev
+  must not land unseen by each other. Dev is fetched before the tests and after
+  them; what came in is merged and tested again (3 rounds, then later; conflicts: back to the agent). The tests are
+  `--task` (the chain's own); a dev test over code the chain changed runs only when the filler picks it, and the
+  filler runs only when the agent changed something: the real net for "nothing lost" is the mechanical check (both
+  sides) plus those tests. Then push and a squash merge of the PR (merge-dev's result as the body,
+  `--match-head-commit` HEAD: only the commit tested lands). The lock covers merge-dev tasks only: a person merging
+  into dev after the last fetch is closed by branch protection ("require branches to be up to date"). Refused:
+  closed, or a permission, review or base branch policy: blocked; dev moved with conflicts: back to the agent; else retried later without the agent
+  (a script session, `merge_retry_seconds` times the attempts); 5 attempts, then blocked. After, each step once:
+  `run tests merged CHAIN --into DEV [--conflicts]`, `echo:merged-dev CHAIN COMMIT` (the PR's merge commit from gh,
+  dev's head as the fallback; neither known: not fired, written down), the chain's branch deleted; each step is
+  written into the task and never undoes the merge. `run mattflow finish-merge TASK` reruns what a cut finish left.
 
 ### Release (task type `release`)
 
@@ -72,13 +98,37 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   budget 30 minutes. very-slow: not here.
 - Over 30 minutes: its job is to make the tests faster in its slot, commit, run again; 3 rounds, then blocked.
 - Green: dev is merged into staging; core makes the version and fires `echo:new-version`.
+- As built (#66): type `release` in matt-flow, tier senior by default (a type's `default_tier` in tasks.d: `run
+  tasks add "Release" --type release` needs no tier). One at a time (a blocked one holds too). The slot holds the
+  release's own branch release/<id> made from dev (dev may be checked out anywhere: the default dev == main); its
+  runs count for dev through `tests merged` once it is pushed as dev. A merge-dev waits from a release's prepare to
+  that push. The agent's first round: what came in, build, lint, the bump (field `bump`) when semver has no bump
+  script; finish checks `version next` before the tests. Three runs share the budget (`--unmeasured`, `--not
+  very-slow`, `--tag staging`: tests.py has no union; an unmeasured test would count as very-slow), so a very-slow
+  test tagged `staging` runs too. No tests bundle, no test run or a test left unmeasured blocks: the gate never
+  passes empty. Red goes back to the agent (5 rounds) and too-slow only runs again alone, as at the hand-in; the
+  budget running out there counts as over it. Staging not in dev is merged in first. Tests dev added or removed
+  while the release ran move the count it compares with. The agent's commits go unreviewed, so `git log --stat` of
+  them is written into the task, and fewer tests than at the start blocks. Origin's dev is merged into the slot
+  before the tests (conflicts: back to the agent); the agent's commits are pushed to dev after green (refused: dev
+  is merged in and tested again, 3 rounds, then blocked). The staging merge happens where git allows it: the folder
+  holding the staging branch (it must be clean; for echo the main checkout, as release.py did), else the slot; a
+  conflict aborts it and blocks. `version make` exit 3 (nothing to release): the merge is pushed, no version. Then
+  staging is merged back into dev (the version's commit and tag reach dev, so the next `version next` on dev and the
+  next merge agree); dev moving meanwhile is merged and pushed again (3 rounds); a failure there is written down,
+  never undoes the release. A block in the staging step leaves the slot on its branch; `mattflow finish-release
+  TASK` reruns the finish and, with the tested commit kept, goes straight to that step. `run release` stays a manual
+  bypass of the gate.
 - Versioning schemes are core's, chosen in `_echo/config.json`: `semver` (major/minor/patch: the release agent
   picks the bump from what came into dev, unless a project script gives it), `calver` (date, plus a counter
   within a day), `counter` (1, 2, 3...). The version is the tag `v<version>` on staging. echo: `semver`, the
   bump from its migrations, as `release.py` does now.
-- Projects subscribe to `echo:merged-dev` and `echo:new-version` with their scripts (triggers, like
-  `echo:pre-pr`). echo's own script: what `scripts/release.py` does today (migrations/unreleased -> the
-  version's folder, tag) plus a GitHub release with the migrations.
+- Projects subscribe to `echo:merged-dev`, `echo:new-version` and `echo:version-published` with their scripts
+  (triggers, like `echo:pre-pr`). Order (built, #63): `echo:new-version VERSION BASE` first (prepare, may
+  commit), then core tags the resulting HEAD and pushes, then `echo:version-published VERSION COMMIT` (publish).
+  The tag comes after the prepare step so it marks the release commit without subscribers moving it. echo's own
+  scripts: what `scripts/release.py` did (migrations/unreleased -> the version's folder, commit) on
+  new-version, a GitHub release with the migrations on version-published.
 
 ### Actuality tasks (task type `tests-refresh`)
 
@@ -87,6 +137,12 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   picked by the filler rules, budget 10 minutes, on dev's HEAD, shuffled order.
 - Drafts only: a person releases them.
 - Each failed test: a draft task to fix it, with the commit it ran on.
+- As built (#69): matt-flow's script `mattrefresh.py merged-dev CHAIN COMMIT` is bound to `echo:merged-dev` by
+  matt-flow. "Tests" are those the filler can pick (measured, not very-slow, classified); the refresh task has no
+  model and runs in a slot on its own branch `refresh/ID` at dev's head with `tests run --task --fill` (nothing of the
+  branch is its own, so only the filler runs). Its runs go to dev's actuality through `tests merged refresh/ID --into
+  DEV --no-decay` (a refresh merges no code: nothing decays). A filler that did not run, or a failing merge of its runs: blocked (slot and branch kept). A blocked refresh does not
+  hold back the next draft; a dropped one pauses drafts for `draft_pause_hours` (24). Settings: `budget_refresh` (600 s). Fix tasks: the hand-in's helper (tier middle, no chain label).
 
 ### Groups and keeping tests fast
 
@@ -98,8 +154,12 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   preparation, and that tests clean up after themselves.
 - The runner makes a draft "make the tests faster" when fast and medium take over 70% of the release budget, or
   when groups' overhead grows.
+- As built (#69): the draft "make the tests faster" (tier middle) is made on each merge into dev by the same hook,
+  when the load-adjusted medians of the fast and medium tests, summed and divided by `release_parallel` (1: a
+  sequential run), add up to over 70% of `budget_release` (1800 s until the release task exists), and none is open.
+  Groups' overhead is not looked at yet: not built, tracked as backlog task #360.
 
-### Owner check (was `human-check`)
+### Owner check
 
 The stage is an agent that reads the work as the person who will own the code and writes OK or CHANGES with
 notes. The notes reach the work agent as a teammate's words (the wording rule in tasks.md stays). No person is

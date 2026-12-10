@@ -1,0 +1,8 @@
+{
+ "time": "2026-12-10T05:55:26.172352+00:00",
+ "event": "bundle_upgraded",
+ "sha": "7299d6872df22f8203263b1cccc05b2efa6369f5",
+ "name": "tests",
+ "old": "11",
+ "new": "12"
+}

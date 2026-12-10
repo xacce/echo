@@ -17,8 +17,14 @@ the runner look gone. All its state is in the tasks database, so a restart conti
 `finish` it did not see to the end again.
 A suspended chain (`run tasks chain ID suspend`) is left alone: no task and no next step of it starts (a session
 running finishes its current step and its `finish`, then waits); `resume` continues. `status` lists suspended chains.
-- Agent: task fields `agent` (claude, codex, opencode, script), `model`, `effort`, `fallback` (list of "agent",
-  "agent:model" or {"agent", "model", "effort"}); `prepare` may override them. A failing agent: the next fallback.
+- Agent: the task's field `tier` (junior, middle, senior) gives the agent and model, from `"tiers"` in
+  _echo/config.json ({"junior": {"agent": "claude", "model": "haiku"}, ...}, all three needed); or the fields `agent`
+  (claude, codex, opencode, script) and `model` together, never a mix; `prepare` may name the pair itself. Also
+  `effort` and `fallback` (list of "agent:model" or {"agent", "model", "effort"}). A failing agent: the next fallback.
+  There is no default agent or model: without all three tiers in the config the runner does not start (the message
+  has the block to add, built from an old `runner.agent` and `runner.model` when there are any); a task with neither
+  a tier nor an agent and model, or with only an agent or only a model, waits in `open` with a problem
+  (`run problems list`) until it is given one. A fallback names its own agent and model, "agent:model".
 - Type scripts: `{"types": {"TYPE": "scripts/x.py"}}` in `_echo/scripts/tasks.d/*.json`. Called as
   `python x.py prepare|finish` with JSON on stdin: prepare gets {task, deps, message, attempt} and prints JSON
   {input?, agent?, model?, effort?, cwd?, env?, job?, wait?} (input default: the task itself; job: `tool` for a
@@ -42,7 +48,7 @@ running finishes its current step and its `finish`, then waits); `resume` contin
 - Log: events in the database and agents' output in _echo/tasks/runs/; older than `log_days` (30) are deleted.
 - Studio (bundle `studio`): the runner beats to the machine's Studio page (http://echo.localhost:4747) and
   installs or updates Studio when it does not answer; `run studio open`.
-Settings: "runner" in _echo/config.json: agent, model, threads, poll_seconds, stuck_minutes, command_hours,
+Settings: "runner" in _echo/config.json: threads, poll_seconds, stuck_minutes, command_hours,
 log_days, unfinished_limit, finish_minutes, limit_minutes, ttl, network_retries.
 """
 import argparse
@@ -60,6 +66,7 @@ from runner_lib.db import RunnerDB  # noqa: E402
 from runner_lib.loop import DEFAULTS, Runner, status  # noqa: E402
 from studio_lib.detach import start as start_detached  # noqa: E402
 from tasks_lib.store import Store, TaskError, main_checkout  # noqa: E402
+from tasks_lib.tiers import load as load_tiers  # noqa: E402
 
 
 def checkout() -> Path:
@@ -125,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         main_dir = main_checkout(root)
         store = Store(main_dir)
         if args.cmd == "start":
+            load_tiers(main_dir)  # no tiers, no runner: a refused start leaves every task open
             if args.detach:
                 return detach(main_dir, [a for a in argv if a != "--detach"])
             cfg = {**DEFAULTS, **config(main_dir)}

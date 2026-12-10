@@ -1,13 +1,20 @@
 {
  "name": "matt-flow",
- "version": "16",
- "description": "Workflow: plan with Matt's skills into a chain of tasks; work, test wishes, PR, human check.",
+ "version": "20",
+ "description": "Workflow: plan with Matt's skills into a chain of tasks; work, test wishes, PR, owner check; the chain's hand-in runs its tests and the filler; the last task merges the chain into dev, no person involved; after a merge, stale tests get a draft refresh task; a release task runs the tests at release and brings dev into staging as a version.",
  "includes": [
   "tasks",
   "slots",
   "mattpocock-skills",
   "catalog",
   "problems"
+ ],
+ "triggers": [
+  [
+   "echo:merged-dev",
+   "scripts/mattrefresh.py",
+   "merged-dev"
+  ]
  ],
  "skills": [
   [

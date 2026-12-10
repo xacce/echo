@@ -166,6 +166,52 @@ python _echo/echo.py skill bind review --area server --tag merge
 python _echo/echo.py skill list
 ```
 
+## Branches
+
+Two branches are core settings, `branches` in `_echo/config.json`: `{"branches": {"dev": "dev", "staging": "main"}}`.
+The dev branch is where development goes: `pr start`, slots, `tests --task` and matt-flow chains start from it, and
+PRs go into it. The staging branch is the publishing one: what lands in it is a release. Both default to the repo's
+main branch, so a project that sets nothing works as before. A branch must exist on origin (a missing one is
+reported with the `git push` that creates it), and `branches` takes only `dev` and `staging`. A version is made on
+the staging branch (see Versions); the release task (matt-flow) brings dev into staging; `run release` by hand
+publishes the staging branch as it is. Plain pushes (the
+pre-push check) are allowed to main and the dev branch, not to a staging branch other than main.
+
+## Versions
+
+A project's versions are the core's: `versioning` in `_echo/config.json`, `{"scheme": S, "bump": "SCRIPT [ARG ..]"}`.
+
+- `semver` (default): X.Y.Z. The bump (`patch|minor|major`) comes from the caller (`--bump`), else from the bump
+  script: a `.py` inside `_echo/` that prints the bump, or nothing when there is nothing to release.
+- `calver`: `YYYY.MM.DD.N`, N counts the versions of the day from 1.
+- `counter`: 1, 2, 3 ...
+
+A version is the tag `v<version>`; the last one is the highest tag of the scheme reachable from HEAD (a tag on a
+side branch does not count).
+
+```
+python _echo/echo.py version next [--bump B]   # print the next version
+python _echo/echo.py version make [--bump B]   # on the staging branch: make it
+```
+
+Nothing to release (the bump script printed nothing): exit code 3, apart from a failure (1). `make`:
+
+1. Refuses, touching nothing, off the staging branch, with uncommitted changes, when HEAD already has a version,
+   and (with an origin) when the staging branch is behind origin's after `git fetch --tags`.
+2. Fires `echo:new-version VERSION BASE` (BASE: HEAD now): subscribers prepare the version (a version file, a
+   changelog) and may commit on top, any number of them; what they write they commit. A failure, or uncommitted
+   changes or new files left: nothing is tagged or pushed, and the message gives the exact commands that drop what
+   they left (`git reset --hard BASE && git clean -fd -- PATHS`); after them `make` can run again.
+3. Tags the resulting HEAD `v<version>` and pushes the staging branch and the tag to origin. A failed push: the
+   message gives the push and publish commands to run by hand. Refused as non-fast-forward (another clone pushed
+   staging after the fetch): the version cannot go there; the message says how to drop it (`git tag -d`, reset to
+   BASE, pull) and make it again.
+4. Fires `echo:version-published VERSION COMMIT` (the tagged commit, on origin by now): subscribers publish (a
+   GitHub release, a package). A failure: the message gives the command that reruns them,
+   `python _echo/echo.py trigger run echo:version-published -- VERSION COMMIT`.
+
+`make` pushes with the environment it was started with: run it as the account that may push to staging.
+
 ## Triggers and checks
 
 `_echo/triggers.txt` binds scripts to triggers, one per line: `TRIGGER SCRIPT [ARG ...]` (shell-quoted), the
@@ -173,7 +219,10 @@ script path relative to `_echo/`. Triggers are git hooks (`git:pre-commit`, `git
 events run by echo scripts: `echo:pre-pr` (before `pr open` pushes; a failure stops it), `echo:post-pr`
 (after the PR is opened), `echo:dictionary-changed` (an area or tag was added, described or removed; args
 `KIND ACTION NAME [--ref=ID]`), `echo:bundles-changed` (after a bundle install, upgrade or remove) and
-`echo:knowledge-changed` (the catalog's `set`; args `AREA TAG PATH REF`, TAG and REF may be empty).
+`echo:knowledge-changed` (the catalog's `set`; args `AREA TAG PATH REF`, TAG and REF may be empty) and
+`echo:new-version` and `echo:version-published` (`version make`; args `VERSION COMMIT`, see Versions) and
+`echo:merged-dev` (matt-flow's merge-dev task merged a chain into the dev branch; args `CHAIN COMMIT`, COMMIT: the
+PR's merge commit, or the dev branch's head when gh cannot name it).
 
 ```
 python _echo/echo.py trigger add git:pre-commit checks/max_file_lines.py 800
@@ -220,14 +269,14 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `rust-limits` | (+file-limits) check: a touched crate has at most 10000 lines in `src/` |
 | `tests` | (+pr) tag `tests`; a test's speed is measured from its runs (never tagged), load tags, limits scale with the machine's load (psutil), passed runs are not repeated, a PR needs its task's tests passed |
 | `tests-dotnet` | (+tests) .NET tests (NUnit, xUnit, MSTest) from C# sources, run with `dotnet test` |
-| `tests-python` | (+tests) Python unittest tests from the sources, tags by `@tags(...)`, a class per process |
+| `tests-python` | (+tests) Python unittest tests from the sources, `@tags(...)`, a class per process (its group) |
 | `agents` | `run agents call|batch`: claude, codex, opencode (or a project script) agents by model and effort, alone or in parallel; session ids and resume for every backend; `ECHO_AGENT_JOB` (`task` or `tool`) for the agent's hooks; codex and opencode found outside PATH on Windows |
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
 | `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
 | `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
 | `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's tasks with filters and its task graph; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
-| `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, its tests run as a task (red: back to the agent), a PR into the chain's branch and a human check; slow tests on the whole chain; the chain ends with a PR into main |
+| `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, its tests run as a task (red: back to the agent), a PR into the chain's branch and an owner check. The chain starts from the dev branch and ends with a hand-in: its fast and medium tests, the filler, a PR into it |
 | `problems` | (+catalog) area `problems`: `run problems add|list|close|send`: red flags any script records (a session resumed past its cache TTL); Studio shows the open ones in red. `add --echo` marks a failure of echo itself (Studio shows "echo's"); every agent is told to record those; `send` previews one report per problem (project name, echo versions, text, task; own folders and tokens redacted, other paths and the project name go as they are) with its ids for echo's repository (`_echo/config.json` `problems.echo_repo`, default this one), and opens them with gh only with `--yes IDS`, the ids the owner read, from the owner's terminal (an agent needs `ECHO_OWNER=1`, set only when the owner said so); a sent record is never sent twice, a known issue gets a comment. The bundle's `link` tells every agent to record echo's failures |
 | `mattpocock-skills` | (+catalog) [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
@@ -247,8 +296,8 @@ Through `python _echo/echo.py run pr`:
 
 | Command | What |
 |---|---|
-| `start TASK [--branch B] [--base BASE]` | start `task/TASK` from the current main or BASE (with `slots`: reserve a slot); a branch already on origin is continued |
-| `open --title T [--body B] [--draft] [--base BASE]` | on a task branch: run `echo:pre-pr` checks, push, `gh pr create` into BASE (default: the base given to `start`, else main) with a hidden mark, run `echo:post-pr`; on an open PR only push |
+| `start TASK [--branch B] [--base BASE]` | start `task/TASK` from the current dev branch or BASE (with `slots`: reserve a slot); a branch already on origin is continued |
+| `open --title T [--body B] [--draft] [--base BASE]` | on a task branch: run `echo:pre-pr` checks, push, `gh pr create` into BASE (default: the base given to `start`, else the dev branch) with a hidden mark, run `echo:post-pr`; on an open PR only push |
 | `verify NUMBER` | for whoever merges: the PR was opened by `open` (its mark matches its branch) |
 
 A branch is pushed only by `open` (`pr_push_guard.py`, pre-push); the main branch, tags and deletions pass.
@@ -266,7 +315,7 @@ slot frees it (`echo:post-pr`). Through `python _echo/echo.py run slots`:
 | `init` | create the missing slots |
 | `status` | slots and who holds them |
 | `reserve TASK --detach COMMIT` | borrow a free prepared slot at COMMIT without a branch (the tests' parallel runs) |
-| `reserve TASK [--branch B] [--base BASE]` | take a free slot, start `task/TASK` from the current main or BASE (a branch on origin is continued); fails when all are taken; `pr open` with ECHO_PR_KEEP_SLOT=1 keeps the slot |
+| `reserve TASK [--branch B] [--base BASE]` | take a free slot, start `task/TASK` from the current dev branch or BASE (a branch on origin is continued); fails when all are taken; `pr open` with ECHO_PR_KEEP_SLOT=1 keeps the slot |
 | `release [--slot N] [--force]` | free a slot without a PR; the branch stays |
 | `count [N]` | print the slot count, or set it in `_echo/config.json` |
 
@@ -309,15 +358,23 @@ Through `python _echo/echo.py run tests`:
 
 | Command | What |
 |---|---|
-| `list [SELECT] [--json]` | tests, measured speed and the median it comes from, tags, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs |
-| `run [SELECT] [--force] [--budget S]` | run the selected tests not yet passed on this code; exclusive ones alone, one by one, last; over the budget (seconds) the run is killed, exit code 3 |
+| `list [SELECT] [--json] [--branch B]` | tests, measured speed and the median it comes from, group, tags, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs, actuality on branch B (default: the dev branch) |
+| `groups [SELECT] [--all]` | the last cost of the selected tests' groups (the costliest; `--all`: every one) |
+| `run [SELECT] [--force] [--budget S] [--fill]` | run the selected tests not yet passed on this code; exclusive ones alone, one by one, last; over the budget (seconds) the run is killed, exit code 3; `--fill`: the time the budget has left goes to the filler |
+| `merged BRANCH --into B [--conflicts] [--no-decay]` | BRANCH was merged into B: B takes each test's higher actuality; into the dev branch, every test that did not run on BRANCH then loses 0.1 (0.2 with conflicts; `--no-decay`: nothing, for a run on a side branch that merged no code) |
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
 | `lint [--staged]` | every test is classified and has no speed tag |
 
 SELECT: `--tag T` (has all), `--not T` (has none), `--task` (tests in files the branch changed since main),
 `--id ID` (only these). A run that would take over 30s on a clean tree borrows free prepared slots at the same
 commit (`slots reserve --detach`), splits the tests between them by their last times and gives them back after
-(`tests.parallel`, default 4, 0: off).
+(`tests.parallel`, default 4, 0: off). The split is by groups: tests that share their preparation (a unittest class,
+a .NET fixture; the adapter reports it, without one a test is its own group) go whole to one part, never divided
+(an `exclusive` test runs alone). After a run the costliest groups are printed with their cost: wall time against
+the sum of their tests' times and, where the adapter reports it, the setup of the group (what its fixtures take once
+for all its tests); only a group whose tests all passed has a cost. Costs come from the Python adapter only for now;
+`tests-dotnet` reports groups (a fixture class; the classes of an xUnit `[Collection]` are one) but no times. Write a
+new test into an existing group with the same preparation, and let tests clean up after themselves.
 `echo:pre-pr` runs `check --task`: `pr open` refuses while the task's tests have not passed. A project adds its
 own rules the same way, e.g. `trigger add echo:pre-pr scripts/tests.py check --not very-slow`.
 
@@ -326,12 +383,37 @@ Ignored files: `_echo/tests-ignore.txt`, one glob per line; default `*.md` and `
 uncommitted changes are not recorded. Runs are kept in `<git-common-dir>/echo-tests/runs.jsonl`: local to the
 clone, shared by its worktrees and slots.
 
-Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file and tags,
-`run IDS REPORT` runs them; contract in `run tests --help`). A project can write its own. `tests-dotnet` reads
-the C# sources and runs `dotnet build` + `dotnet test`; the target `.sln`/`.csproj` goes in
-`_echo/tests-dotnet.txt` (default: the one in the repo root). `tests-python` reads the Python sources (tags: a
-decorator named `tags`, `@tags("exclusive")`) and runs each test class in its own process, several at once; where to
-look and how goes in `_echo/tests-python.json` (`dirs`, `jobs`, `isolate`: `test` for a process per test).
+Every test has an actuality per branch, 0..1, kept in `actuality.json` next to the runs: local to the clone like
+them, so another clone (a colleague's, CI) has its own actuality and decay. A recorded run that finished a test
+(passed, failed or too-slow) sets it to 1 on the current branch; a test killed by the budget, a run with uncommitted
+changes and a detached HEAD change nothing. Whoever merges a branch calls `merged BRANCH --into B` (a squash merge
+leaves no ancestry to read it from): each test that ran on BRANCH since its last merge is at the higher of the two
+on B, and when B is the dev branch every other test then loses 0.1 (0.2 with `--conflicts`), floor 0, so a test no
+pipeline runs sinks by 0.1 a merge. Merges into other branches never decay; they hand the branch's runs on (a task's
+runs count for its chain's merge), except a merge out of the dev or staging branch, which only brings a branch up to
+date. After the merge BRANCH's record is dropped (dev and staging keep theirs), so its old values never come back
+and a reused branch name starts at 0. A BRANCH that is neither a branch nor in the file is refused (a typo).
+
+The filler (`run --budget S --fill`; then the budget bounds the selected tests and the filler may run past it)
+spends what the budget has left after the selected tests on the tests nobody ran for longest: the lowest actuality
+on the dev branch first, then other tests of its group (their preparation is paid already) up to half of the time
+left, then the next lowest outside that group, while the time lasts (a test's time: its last, else its speed's
+limit). At least 3 tests always run: the window grows for them. Never very-slow or unmeasured tests. The picks run
+shuffled (adapters run ids in the order given where the framework can and say so in their report: tests-python
+does, dotnet test does not) and are recorded like any run; killed by the window a test is not recorded and keeps
+its actuality. A failed or too-slow one runs again alone and that result is recorded, so a moment of load in the
+shuffled window is not what counts: a too-slow the window left no time to confirm alone is not recorded either. A
+failure stays a failure; failed and then passed alone is order-dependent, or flaky where the adapter ignores the
+order (.NET). Filler outcomes never change the exit code: the section starting with `filler at COMMIT:` lists the
+`failed`, `order-dependent`, `flaky` and `too-slow` ones for the caller to make draft tasks with the commit.
+
+Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and optional
+group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in `run tests --help`). A
+project can write its own. `tests-dotnet` reads the C# sources and runs `dotnet build` + `dotnet test`; the target
+`.sln`/`.csproj` goes in `_echo/tests-dotnet.txt` (default: the one in the repo root). `tests-python` reads the Python
+sources (tags: a decorator named `tags`, `@tags("exclusive")`) and runs each test class in its own process, several at
+once; where to look and how goes in `_echo/tests-python.json` (`dirs`, `jobs`, `isolate`: `test` for a process per
+test; then no test has a group).
 
 ### Tasks
 
@@ -340,7 +422,7 @@ echo's own task system; tag `tasks` and its skill tell agents how to use it. Thr
 
 | Command | What |
 |---|---|
-| `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]` | make a draft task, print its id |
+| `add TITLE --tier junior\|middle\|senior [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]` | make a draft task, print its id; refused without a tier or a direct `--field agent=A --field model=M` (a backlog item needs none) |
 | `backlog TITLE [--body TEXT]` / `backlog close ID --by CHAIN` / `backlog reopen ID` / `list --backlog` | write into the backlog; close an item into the chain made from it (status `closed`); undo that; the items still lying there, newest first |
 | `backlog adopt` | tasks labelled `backlog` before the backlog existed become items |
 | `release ID [--priority N]` | the task and every draft it depends on go to `open`, the runner's pool; `--priority`: set that priority on every unfinished task of the chain (replaces what they had) |
@@ -355,6 +437,16 @@ no chain, no dependencies and nothing depending on it, no test wishes, no model.
 spec and closes each with `backlog close ID --by CHAIN` (status `closed`, field `closed_by`; the chain is a task that is
 not an item and not dropped), or an item is dropped with a reason. A chain dropped later leaves its items closed: `backlog reopen ID` (`list --backlog --status closed` shows `(dropped)`). `import FILE` writes what the export holds; an old labelled task with dependencies comes in as it was and `backlog adopt` fixes it. What goes into the backlog and what is a finding is
 in the tasks knowledge.
+
+Model tiers: `tiers` in `_echo/config.json` defines the agent and model of `junior`, `middle` and `senior`, all three
+(`{"tiers": {"junior": {"agent": "claude", "model": "haiku"}, "middle": {...}, "senior": {...}}}`); a project without
+them gets a clear error. A task made for an agent has a tier (the field `tier`) or a direct `agent` and `model`;
+`run tasks add`, `run tasks release` and `mattflow plan` refuse otherwise, and the runner resolves the tier when it
+starts the task; it does not start without the three tiers, and a task with no model waits in `open` with a problem. The
+agent and the model come together from one place, the tier or the task's own pair, never mixed. Tasks made before tiers
+existed: `run tasks tier-missing middle`. A task type whose `prepare` names the model (`own_model` in `tasks.d`: compress
+and the matt-flow tests types) needs none; the make-it-faster and the chain-end task have tier `middle`, the
+merge-dev task `senior`, an owner check has its work's tier but at least `middle`.
 
 No epics: a chain of tasks ends with a task that depends on the rest. Statuses `draft`, `open`, `work`, `repeat`,
 `blocked`, `done`, `dropped`, `closed` (a backlog item that went into a chain);
@@ -384,21 +476,87 @@ dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding
 ### Matt's workflow
 
 `matt-flow` adds tag `plan`: grilling, domain-modeling, to-spec and `plan-tasks` lead from an idea to a spec and
-then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). Released and run by the runner:
+then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). `plan-tasks` first derives the
+unit of work (one result, one check, its reach) and shows it, merges before it splits, lets same-code-path tasks merge,
+puts `after` only between tasks on the same functions, gives each task a tier and makes nothing before the user's yes;
+the plan file needs `unit` and a `tier` (or `agent` and `model`) per task; the unit is written into each work task, where
+its agent and its owner check read it. Released and run by the runner:
 each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then uncommitted
 changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each work task runs
 the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow (measured) (5
 minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
-then on; `mattflow.budget`, `budget_pick`); red goes back to the same agent session and the task runs again (99
-rounds: blocked), green opens a PR into the chain's branch (5 refused PRs: blocked); a `human-check` task (cache TTL
-5m) reads the work and may send it back with notes up to 3 rounds (the tests run again), then merges the PR; a
-`tests-slow` task runs the chain's tests and every slow test, its failures go to the last task, which brings
-`chain/<name>` to main with a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in
-`_echo/config.json`: `findings_agent`, `findings_model`).
-A `sync` task (`run tasks chain ID sync`, by hand) waits until no step of the chain runs (and while the runner's
+then on; `mattflow.budget`, `budget_pick`); the work also gets the costliest groups of its tests as a note, section
+`group cost`, never red (the agent reads it when the work comes back, the owner check after green); red goes back to
+the same agent session and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch (5
+refused PRs: blocked); an `owner-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3
+rounds (the tests run again), then merges the PR. Findings of the chain reach the next tasks through a cheap model
+(the tier junior, or `findings_agent` and `findings_model` together in the `mattflow` settings of `_echo/config.json`).
+
+The chain's hand-in: the `chain-end` task (after every owner check, before `merge-dev`) makes it all work together. Then the
+chain's tests run, fast and medium only, against the dev branch, within 10 minutes (`mattflow.budget_end`). Tests
+that were only too-slow in that parallel run run again alone (with 15 s or more left); passed alone is green, still
+too-slow goes back to the agent (it may be the load), 3 times, then blocked for a person. Over the 10 minutes: back to the
+agent to make them faster, 3 times, then blocked for a person; red: back to it. Green: the filler takes the time
+left, at least 3 tests, so the hand-in may run past the 10 minutes by their time. Each test the filler lists becomes
+a draft task with the commit, the tier middle and the chain's label (a task already there for that test gets the
+commit added); the filler never blocks, and a filler that did not run says so in the section `filler`. Then a PR
+brings `chain/<name>` to the dev branch.
+
+The merge into dev: the chain's last task (`merge-dev`, tier senior, after `chain-end`; the one `run tasks release`
+takes) merges that PR with no person involved; one merge-dev task merges at a time, the others wait. In a slot on
+the chain's branch the dev branch is merged into it (a merge commit, never a rebase); its agent resolves the
+conflicts, keeping both sides, builds, lints and commits. The merge must be concluded (no conflict marker left, the
+dev commit inside) and lose nothing of either side, the chain's or the dev branch's (a file one side changed may not
+end as the other side's version; every line either side added stays; a file the agent names in the field
+`changed_on_purpose`, saying why in its result, is spared both), or it goes back. The dev branch is fetched again before and after the tests: what came in is merged and tested (conflicts:
+back to the agent). When the merge changed the chain, its tests run again on the merged code under the hand-in's
+rules (10 minutes, fast and medium, too-slow alone, the same rounds; the filler only when the agent changed
+something). Those are the chain's own tests (`--task`): a dev branch's test over code the chain changed runs only
+when the filler picks it. Then the branch is pushed and the PR squash-merged, merge-dev's result as the body,
+with `--match-head-commit` (only the commit tested lands). The lock covers merge-dev tasks, not a person merging
+into dev: branch protection's "require branches to be up to date" closes that. Refused: closed, or a permission, a
+review or a base branch policy a person gives: blocked; the dev branch moved with conflicts: back to the
+agent; else (dev moved cleanly, a status check, git or gh failing) the finish runs again after a wait
+(`merge_retry_seconds`, 60, times the attempts) in a session without a model; 5 attempts, then blocked. After the
+merge, each step once and written into the task: `run tests merged CHAIN --into DEV` (`--conflicts` when there were
+any), `echo:merged-dev CHAIN COMMIT` (the PR's merge commit), then the chain's branch is deleted; a failing step never
+undoes the merge. A finish cut short, or a blocked merge a person fixed: `python _echo/echo.py run mattflow
+finish-merge TASK`. Slow tests run in no chain; they run at release.
+
+The release: a person makes and releases it, `python _echo/echo.py run tasks add "Release" --type release` (tier
+senior unless another is named) and `run tasks release ID`; one release at a time. Its agent works in a slot on its
+own branch `release/<id>` made from dev: reads what came in since the last version, builds, lints and, for semver
+without a bump script, names the bump (`run tasks field ID bump minor`). After it hands in, every fast, medium and
+slow test and every test tagged `staging` (whatever its speed) run on its branch within 30 minutes together
+(`mattflow.budget_release`), the tests not measured yet first; very-slow tests not tagged `staging` never. No test
+run is never green. Over the budget its job is to make the tests faster in its slot and commit; 3 times, then
+blocked. Red goes back to it, 5 times; too-slow only runs again alone, as at the hand-in. Green: its commits
+(written into the task: nobody reviews them; fewer tests than at the start blocks) go to dev, the tested commit is
+merged into the staging branch (in the folder that holds it, which must be clean, else in the slot; a conflict there
+blocks for a person), and core makes the version (`version make`: `echo:new-version`, the tag, the push,
+`echo:version-published`). Then the staging branch is merged back into dev. A merge-dev waits while a release's gate
+runs; a blocked release holds the next one (its section `waits` says so). Blocked, or to run the finish again:
+`python _echo/echo.py run mattflow finish-release TASK`. `run release` stays as it was, a manual release that
+bypasses this gate.
+
+Stale tests: matt-flow binds `python _echo/echo.py run mattrefresh merged-dev CHAIN COMMIT` to `echo:merged-dev`. After
+each merge it reads dev's actuality (`run tests list --json`; a failing list or a tests bundle older than 12 is an error
+in the merge's section `merged-dev`): tests at or below 0.5 that the filler can pick (measured, not very-slow,
+classified) and no `tests-refresh` task in draft, open, work or repeat (a blocked one does not hold it back) and none
+dropped in the last `draft_pause_hours` (24): a draft of that type. It is never released automatically. Released, it
+runs without a model in a slot on its own branch `refresh/ID` at the dev branch's head: only the filler
+(`run tests run --task --fill`: the lowest actuality, shuffled, never very-slow, `budget_refresh`, 600 s). Each failing
+test becomes a draft fix task with the commit and tier `middle` (a `seen again` line on a task already there); the runs
+go to dev's actuality without decay (`run tests merged refresh/ID --into DEV --no-decay`: no code was merged); the slot
+goes back. A filler that did not run, or a merge of the runs that failed, blocks the task and keeps the slot and branch
+(the filler does not run again). The same hook drafts "make the tests faster" (tier `middle`, none not gone, none
+dropped lately) when the load-adjusted medians of the fast and medium tests, summed and divided by `release_parallel`
+(1), add up to over 70% of `budget_release` (1800 s, the release's tests budget).
+
+A `sync` task (`run tasks chain ID sync`, by hand; tier senior) waits until no step of the chain runs (and while the runner's
 status cannot be read; the runs a dead runner left open keep it waiting too, until the runner starts again and
-finishes them), refuses a local `chain/<name>` that has diverged from origin's, then its agent merges dev (`mattflow.dev`, else
-origin's HEAD, else main) into `chain/<name>` and into the branches of the chain's work tasks still in progress that
+finishes them), refuses a local `chain/<name>` that has diverged from origin's, then its agent merges the dev branch
+(`branches.dev`) into `chain/<name>` and into the branches of the chain's work tasks still in progress that
 a clean folder holds, resolves the conflicts and refreshes the installed echo copy (`python echo.py install .` +
 `bundle upgrade` in echo's own repo, `bundle upgrade` where the chain changes `_echo/`). The chain's branch gets its
 own slot, or a worktree in `<project>.sync/ID` when all slots are taken (prepared by the `echo:slot-created`
@@ -413,7 +571,7 @@ agent re-reads before going on) and the chain resumes.
 
 One runner per project runs the task graph: `python _echo/echo.py run runner start [--threads 8] [--detach]`,
 `stop`, `status [--json]`, `log [--task ID]`. It takes `open` tasks whose dependencies are done, calls the task
-type's `prepare` script, starts the agent (task fields `agent`, `model`, `effort`, `fallback`), and after the
+type's `prepare` script, starts the agent (task fields `tier`, `agent`, `model`, `effort`, `fallback`; there is no default model: a task with none is `blocked`), and after the
 session calls `finish` and looks at the status. No timeouts; all its state is in the tasks database, so a restart
 continues the same sessions. A task moved to `dropped` stops its agent. An agent whose chat has not grown for 30
 min (no command running), or whose one command runs over 4 h, is stopped and its session continued; twice in a
@@ -433,7 +591,8 @@ that starts makes sure Studio runs and is not older than its project's, and inst
 with autostart at logon (Windows `HKCU\...\Run`, Linux a systemd user unit or `crontab @reboot`, macOS a
 LaunchAgent). Runners beat to it every 10 s; the page lists them all, running or not, shows a project's runs in
 work and last events; its tasks as a filtered table and as a dependency graph, the backlog as a list of its own (newest first, closed items with their chain), each task's card with sections,
-fields, findings and log; open problems of the project in red on top; and starts, stops or forgets a runner. It listens on 127.0.0.1 only and
+fields, findings and log (draft tasks included); a tests tab (id, group, measured speed, state, actuality on dev, last run and
+its commit; sortable, by actuality first); open problems of the project in red on top; and starts, stops or forgets a runner. It listens on 127.0.0.1 only and
 refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details in `run studio --help`.
 
 ### Compress
@@ -444,8 +603,8 @@ refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details 
 with `{text}` = the compressed text (it is also the task's `result`). First user, hint review:
 `run compress hint ID --area A [--tag T] [--text TEXT]` compresses the area's text plus the hint (or TEXT, any
 language), `set`s it and resolves the hint; the skill `echo-hints` uses it. Every `set` also makes a `keys` task
-that writes the text's search keys. Model: `compress` in `_echo/config.json`: `agent` (claude), `model` (haiku),
-`effort`.
+that writes the text's search keys. Model: the tier `junior`; `compress` in `_echo/config.json` may name its own `agent` and `model`
+(both), and `effort`.
 
 ## Layout of `_echo/`
 
@@ -495,6 +654,7 @@ install it.
 | `layout` | move the old shared files of `_echo/` into files of their own; after a merge, resolve the conflicts they give |
 | `migrate` | list what the project must change; exit 1 if anything |
 | `version` | installed echo version and the version the project migrated to |
+| `version next\|make [--bump B]` | the project's next version; `make`: on the staging branch `echo:new-version`, tag, push, `echo:version-published`; nothing to release: exit 3 |
 | `migrations [done]` | print the pending echo migrations (exit 1 if any); `done` marks them applied |
 | `new AREA [--tag T ..] [--file NAME.md]` | create `knowledge/AREA/TAG.md` per tag (or NAME.md with them all) |
 | `set AREA [--tag T] TEXT [--ref ID] [--file NAME.md] [--local]` | replace a common/tag text in its own file (or NAME.md); AREA `*` = any area; `--local`: see "Developing echo" |
@@ -538,6 +698,12 @@ like in any project. Its own rules:
 - `checks/echo_pr.py` (`echo:pre-pr`): a PR that changes `echo.py`, `echo_lib/` or `bundles/` adds
   `migrations/unreleased/<name>.md` (first line `bump: patch|minor|major`, then steps); a changed bundle has a
   new version; released migrations and `VERSION` change only on release.
+- Versions: `versioning` semver, the bump from `_echo/scripts/release.py bump` (the biggest bump of
+  `migrations/unreleased/`: major beats minor beats patch). `python _echo/echo.py run release` on the staging
+  branch (main) pulls and runs `version make` as `pr.gh_user`. echo's `echo:new-version` subscriber
+  (`release.py new-version`) moves `unreleased/` to `migrations/<version>/`, writes `VERSION`, refreshes `_echo/`
+  and commits; the core tags that commit and pushes; the `echo:version-published` subscriber (`release.py
+  published`) makes a GitHub release with the version's migrations as notes. Nothing in `unreleased/`: exit 3.
 - Knowledge in echo's own repo: a rule for agents working on echo goes into `bundles/` (the owning bundle's knowledge,
   with a version bump and a migration), never only into this repo's `_echo/knowledge`. Here `set` refuses with a
   pointer to `bundles/` unless given `--local` (a fact about this repository only). A local text is stored with
@@ -547,7 +713,5 @@ like in any project. Its own rules:
   knowledge, and works as in any project. Echo's source is a repo with `echo.py`, `bundles/` and
   `_echo/checks/echo_source.py` (a project that vendors all three is treated as echo's source); in any other project
   `set` works as usual and `--local` changes nothing.
-- `python _echo/echo.py run release` on main: the biggest bump gives the version, `unreleased/` moves to
-  `migrations/<version>/`, commit, tag `v<version>`, push.
 
 Tests: `python -m tests` runs the suite in parallel (`python -m unittest` still works, one test at a time).

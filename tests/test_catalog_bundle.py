@@ -321,7 +321,8 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         rec = bundles.load_record(Project(root))
         self.assertEqual(rec["core"]["version"], "3")  # its old check imported what moved into the catalog
         self.assertIn(f"link:{index.LINK}", rec["catalog"]["items"])
-        self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 5"])
+        pr_version = json.loads((SOURCE / "bundles/pr/bundle.json").read_text(encoding="utf-8"))["version"]
+        self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], [f"upgraded pr 1 -> {pr_version}"])
         after = self.snapshot(root)
         self.assertEqual(after["knowledge"].pop("echo-failure.md"), rule)
         for f in (SOURCE / "bundles/pr/files/knowledge").iterdir():  # pr's own knowledge is the new version

@@ -1,0 +1,15 @@
+{
+ "id": "20261210-005834-c22a",
+ "kind": "hint",
+ "areas": [],
+ "tags": [
+  "release"
+ ],
+ "text": "Replaces hint 20261210-004437-fb95 (old contract). Since #63 `run release` on the staging branch (branches.staging = main) pulls and runs core `version make` as pr.gh_user: echo:new-version (release.py new-version: migrations -> migrations/<v>, VERSION, _echo refresh, commit), core tags that commit and pushes, echo:version-published (release.py published: GitHub release with the migrations). Nothing in unreleased/: exit 3. Every failure prints its exact recovery. The release tag text still says 'on main ... tags, pushes' and needs this.",
+ "name": null,
+ "sha": "9905b25e85d155e97542317e90722840de624537",
+ "uncommitted": [],
+ "created": "2026-12-10T00:58:34.453034+00:00",
+ "status": "open",
+ "resolution": null
+}

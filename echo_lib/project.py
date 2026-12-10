@@ -1,10 +1,13 @@
 import json
+import subprocess
 from pathlib import Path
 
+from . import gitinfo
 from .errors import EchoError, has_cyrillic
 
 ALL = "*"  # pseudo-area: tag texts that apply whatever the task's areas are
 DESC_LIMIT = 50
+BRANCH_ROLES = ("dev", "staging")  # `branches` in _echo/config.json
 
 
 def parent(area: str) -> str | None:
@@ -215,7 +218,8 @@ class Project:
 
     def config(self) -> dict:
         """`_echo/config.json`: `mode` (`private` = only one developer of the repo uses echo); bundles keep
-        their settings there too (`slots`)."""
+        their settings there too (`slots`). `branches`: `dev` (chains start from it and are merged into it) and
+        `staging` (what lands there is a release), both default to the repo's main branch."""
         if not self.config_path.exists():
             return {}
         try:
@@ -228,6 +232,27 @@ class Project:
 
     def save_config(self, cfg: dict) -> None:
         write_text(self.config_path, json.dumps(cfg, indent=1) + "\n")
+
+    def branch(self, which: str) -> str:
+        """The project's `dev` or `staging` branch: `branches.dev` / `branches.staging` in `_echo/config.json`, else
+        the repo's main branch. The name is checked: it goes into git commands and `origin/NAME`."""
+        if which not in BRANCH_ROLES:
+            raise EchoError(f"unknown branch role {which!r}")
+        branches = self.config().get("branches", {})
+        if not isinstance(branches, dict):
+            raise EchoError("_echo/config.json: branches must be an object")
+        unknown = sorted(set(branches) - set(BRANCH_ROLES))
+        if unknown:
+            raise EchoError(f"_echo/config.json: branches has unknown keys {unknown}; only {list(BRANCH_ROLES)}")
+        if which not in branches:
+            return gitinfo.main_branch(self.root)
+        name = branches[which]
+        if (not isinstance(name, str) or not name or name != name.strip() or name.startswith(("-", "refs/", "origin/"))
+                or "@{" in name or subprocess.run(["git", "check-ref-format", "--branch", name],
+                                                  capture_output=True).returncode != 0):
+            raise EchoError(f"_echo/config.json: branches.{which} must be a branch name (no leading -, no "
+                            f"refs/ or origin/ prefix), not {name!r}")
+        return name
 
     @property
     def private(self) -> bool:

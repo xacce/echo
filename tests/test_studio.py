@@ -1,6 +1,7 @@
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -75,7 +76,7 @@ class StudioServerTests(unittest.TestCase):
         status, page = request(self.port, "GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b"echo studio", page)
-        for name in ("studio.js", "studio.css"):
+        for name in ("studio.js", "tests_view.js", "studio.css"):
             self.assertEqual(request(self.port, "GET", "/" + name)[0], 200)
         for name in ("/server.py", "/../server.py", "/static/index.html"):
             self.assertEqual(request(self.port, "GET", name)[0], 404)
@@ -85,12 +86,14 @@ class StudioServerTests(unittest.TestCase):
         repo.mkdir()
         git(repo, "init", "-q", "-b", "main")
         install(SOURCE, repo, ["tasks"])
+        tiers = {t: {"agent": "claude", "model": "m"} for t in ("junior", "middle", "senior")}
+        (repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers}), encoding="utf-8")
 
         def tasks(*args):
             subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", *args], cwd=repo, check=True,
                            capture_output=True)
-        tasks("add", "Design", "--label", "auth")
-        tasks("add", "Build", "--dep", "1", "--body", "What and why.")
+        tasks("add", "Design", "--tier", "middle", "--label", "auth")
+        tasks("add", "Build", "--tier", "middle", "--dep", "1", "--body", "What and why.")
         tasks("finding", "2", "A loose end.")
         root = str(repo)
         request(self.port, "POST", "/api/beat", {"root": root, "name": "repo", "python": sys.executable})
@@ -104,6 +107,7 @@ class StudioServerTests(unittest.TestCase):
         log = request(self.port, "GET", "/api/tasks/log" + q + "&id=2")[1]
         self.assertEqual(log[0]["event"], "created")
         self.assertEqual(request(self.port, "GET", "/api/tasks/log" + q + "&id=x")[0], 400)
+        self.assertEqual(request(self.port, "GET", "/api/tests" + q), (200, {"tests": []}))  # no tests bundle: empty
         self.assertEqual(request(self.port, "GET", "/api/tasks?root=nowhere")[0], 404)
 
     def test_tests_of_a_project_with_their_measured_speed(self):
@@ -132,6 +136,9 @@ class StudioServerTests(unittest.TestCase):
                           "tags": ["perf"]})
         self.assertIn("speed tag fast", t1["problems"][0])
         self.assertEqual((t2["speed"], t2["median"], t2["state"]), (None, None, "never"))
+        self.assertEqual((t1["group"], t1["group_size"], t1["last"]["result"], t2["last"]),
+                         ("fake:t1", 1, "passed", None))  # the tab's columns
+        self.assertEqual((t1["actuality"], t1["branch"]), (0.0, "main"))
         self.assertEqual(request(self.port, "GET", "/api/tests?root=nowhere")[0], 404)
 
     def test_backlog_items_reach_the_page(self):
@@ -139,13 +146,15 @@ class StudioServerTests(unittest.TestCase):
         repo.mkdir()
         git(repo, "init", "-q", "-b", "main")
         install(SOURCE, repo, ["tasks"])
+        tiers = {t: {"agent": "claude", "model": "m"} for t in ("junior", "middle", "senior")}
+        (repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers}), encoding="utf-8")
 
         def tasks(*args):
             subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", *args], cwd=repo, check=True,
                            capture_output=True)
         tasks("backlog", "Idle runner", "--body", "It waits for nothing.")
         tasks("add", "Old one", "--label", "backlog")  # made before the backlog existed
-        tasks("add", "Plain")
+        tasks("add", "Plain", "--tier", "middle")
         root = str(repo)
         request(self.port, "POST", "/api/beat", {"root": root, "name": "repo", "python": sys.executable})
         d = request(self.port, "GET", "/api/tasks?root=" + quote(root))[1]
@@ -174,6 +183,79 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(server.serve(self.port, self.home), 1)
 
 
+@unittest.skipUnless(shutil.which("node"), "node runs the tests tab's pure functions")
+class TestsTabTests(unittest.TestCase):
+    """tests_view.js: the sorting and the cells of the tests tab, run by node."""
+    VIEW = SOURCE / "bundles/studio/files/scripts/studio_lib/static/tests_view.js"
+
+    def view(self, expr: str):
+        r = subprocess.run(["node", "-e", f"const v = require(process.argv[1]); console.log(JSON.stringify({expr}))",
+                            str(self.VIEW)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    OLD = '{id: "a", speed: "fast", median: 0.5, measured: 3, runs: 3, state: "passed", tags: [], problems: []}'
+    NEW = ('{id: "b", group: "py:G", group_size: 2, speed: "slow", median: 9, state: "stale", tags: ["perf"], '
+           'problems: [], actuality: 0.5, branch: "dev", last: null}')
+
+    def test_a_row_of_an_older_tests_bundle_is_unknown_never_run(self):
+        got = self.view(f"[v.testCells({self.OLD}), v.testCells({self.NEW}), v.testBranch([{self.OLD}]), "
+                        f"v.testBranch([{self.OLD}, {self.NEW}]), v.testsFromOlderBundle([{self.OLD}, {self.NEW}])]")
+        old, new, branch_old, branch_new, skewed = got
+        self.assertEqual((old["last"], old["actuality"], old["group"], old["speed"]),
+                         ({"kind": "unknown"}, None, "", "fast 0.50s"))  # not "never run", not "0.00"
+        self.assertEqual((new["last"], new["actuality"], new["group"], new["groupSize"], new["speed"]),
+                         ({"kind": "never"}, "0.50", "py:G", 2, "slow 9.00s"))
+        self.assertEqual((branch_old, branch_new, skewed), (None, "dev", 1))
+
+    def test_a_run_shows_its_short_commit_and_a_singleton_has_no_group(self):
+        t = ('{id: "c", group: "c", group_size: 1, speed: null, median: null, state: "never", tags: [], '
+             'actuality: 0, last: {result: "failed", commit: "0123456789abcdef", at: "2026-12-10T04:08:13"}}')
+        c = self.view(f"v.testCells({t})")
+        self.assertEqual((c["group"], c["groupSize"], c["speed"], c["last"]["commit"], c["last"]["result"]),
+                         ("", 0, "new", "0123456789", "failed"))
+
+    def test_sorting_keeps_the_order_of_ties_and_flips(self):
+        rows = ('[{id: "a", actuality: 0.5, last: null}, {id: "b", actuality: 0, last: {at: "2026-12-10T05:00:00"}}, '
+                '{id: "c", actuality: 0.5, last: {at: "2026-12-09T05:00:00"}}, {id: "d", actuality: 0, last: undefined}]')
+        ids = lambda expr: [t["id"] for t in self.view(expr)]  # noqa: E731
+        self.assertEqual(ids(f'v.sortTests({rows}, "actuality", 1)'), ["b", "d", "a", "c"])
+        self.assertEqual(ids(f'v.sortTests({rows}, "actuality", -1)'), ["a", "c", "b", "d"])
+        self.assertEqual(ids(f'v.sortTests({rows}, "last", 1)'), ["d", "a", "c", "b"])  # unknown, never, oldest...
+
+    def test_a_test_alone_sorts_as_its_blank_group_cell(self):
+        rows = ('[{id: "a", group: "a", group_size: 1}, {id: "b", group: "p:B", group_size: 2}, '
+                '{id: "c", group: "c", group_size: 1}, {id: "d", group: "p:A", group_size: 2}]')
+        ids = lambda expr: [t["id"] for t in self.view(expr)]  # noqa: E731
+        self.assertEqual(ids(f'v.sortTests({rows}, "group", 1)'), ["a", "c", "d", "b"])  # alone first, list order
+
+    def test_the_page_is_made_of_rows_with_a_colour_for_each_result(self):
+        rows = ('[{id: "a", group: "a", group_size: 1, speed: "fast", median: 0.5, state: "failed", tags: ["perf"], '
+                'problems: [], actuality: 0, branch: "dev", last: {result: "too-slow", commit: "0123456789abcdef", '
+                'at: "x"}}, {id: "b", speed: "slow", median: 9, state: "passed", tags: [], problems: []}]')
+        stubs = "{esc: (x) => `<${x}>`, pill: (x) => `[${x}]`, ago: () => 'ago'}"
+        html = self.view(f'v.testsPage({rows}, ["last", 1], {stubs})')
+        for part in ("2 tests", "fast 1 · slow 1", "[failed]", "[too-slow] <ago> <span class=\"mono\"><0123456789>",
+                     "actuality on <dev>", "this project's runs", "1 of the tests come from a tests bundle older",
+                     "unknown", "<th class=\"sort\" data-sort=\"last\">Last run ▲</th>"):
+            self.assertIn(part, html)
+        self.assertNotIn("Actuality ▲", html)
+        flipped = self.view(f'v.testsPage({rows}, ["last", -1], {stubs})')
+        self.assertIn("Last run ▼", flipped)
+
+    def test_every_result_the_tab_shows_has_a_colour(self):
+        text = (self.VIEW.parent / "studio.js").read_text(encoding="utf-8")
+        colors = text[text.index("const COLORS"):text.index("function color")]
+        for name in ("passed", "failed", "too-slow", "skipped", "missing", "stale", "never"):
+            self.assertRegex(colors, rf'(?<![\w-])"?{name}"?:', name)
+
+    def test_while_actuality_tells_nothing_the_tab_sorts_by_last_run(self):
+        flat = '[{id: "a", actuality: 0, last: null}, {id: "b", actuality: 0, last: {at: "2026-12-10T05:00:00"}}]'
+        varied = '[{id: "a", actuality: 0, last: null}, {id: "b", actuality: 0.1, last: null}]'
+        self.assertEqual(self.view(f"[v.autoSort({flat}), v.autoSort({varied}), v.sameValues({flat}, 'actuality')]"),
+                         [["last", 1], ["actuality", 1], True])
+
+
 class StudioWithRunnerTests(unittest.TestCase):
     """A project with the runner: the runner installs Studio, beats to it; the page starts and stops it."""
 
@@ -185,7 +267,9 @@ class StudioWithRunnerTests(unittest.TestCase):
         self.repo.mkdir()
         git(self.repo, "init", "-q", "-b", "main")
         install(SOURCE, self.repo, ["runner"])
-        (self.repo / "_echo/config.json").write_text(json.dumps({"runner": {"poll_seconds": 0.2}}), encoding="utf-8")
+        tiers = {t: {"agent": "claude", "model": "m"} for t in ("junior", "middle", "senior")}
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers, "runner": {"poll_seconds": 0.2}}),
+                                                     encoding="utf-8")
         self.port = free_port()
         self.studio_env = {"ECHO_STUDIO": "1", "ECHO_STUDIO_PORT": str(self.port),
                            "ECHO_STUDIO_HOME": str(self.tmp / "studio"), "ECHO_STUDIO_AUTOSTART": "0"}

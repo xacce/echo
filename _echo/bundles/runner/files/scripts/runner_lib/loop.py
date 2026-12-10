@@ -16,12 +16,14 @@ from studio_lib.client import Beacon
 from tasks_lib.hooks import move
 from tasks_lib import store as tasks_store
 from tasks_lib.store import POOL, SCOPE_ENV, Store, TaskError, now
+from tasks_lib.tiers import fallbacks, pair, resolve
 
 from .db import RunnerDB, ago
 
-DEFAULTS = {"agent": "claude", "model": "opus", "threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
+DEFAULTS = {"threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
             "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30, "finish_minutes": 120,
             "limit_minutes": 15, "ttl": "1h", "network_retries": 3}
+WAITS = "(the task waits"  # in the problem of a task that has no model: closed when it has one
 TTL_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"  # claude's prompt cache: 5m or 1h
 MESSAGES = {
     "restarted": "Your previous run stopped unfinished (the runner restarted). Look at what was done and continue "
@@ -56,21 +58,26 @@ class Finishing:
     began: float = field(default_factory=time.time)
 
 
-def agent_chain(task: dict, chosen: dict, cfg: dict) -> list[dict]:
-    """Preferred agent then fallbacks: [{"backend", "model", "effort"}]. Task fields `agent`, `model`, `effort`,
-    `fallback` (a list of "backend", "backend:model" or {"agent", "model", "effort"}); `prepare` overrides the first."""
+def agent_chain(task: dict, chosen: dict, root: Path) -> list[dict]:
+    """Preferred agent then fallbacks: [{"backend", "model", "effort"}]. The first agent and model: what `prepare`
+    names, else the task's fields `agent` and `model`, else the model of the task's `tier` (`"tiers"` in
+    _echo/config.json); an agent without a model, a model without an agent, or none of the three is an error: a pair
+    is never mixed from two places. Task fields `effort` and `fallback` (each "agent:model" or {"agent", "model",
+    "effort"}) as before."""
     f = task["fields"]
-    first = {"backend": chosen.get("agent") or f.get("agent") or cfg["agent"],
-             "model": chosen.get("model") or f.get("model") or cfg["model"],
-             "effort": chosen.get("effort") or f.get("effort")}
-    out = [first]
-    for fb in f.get("fallback") or []:
-        if isinstance(fb, str):
-            backend, _, model = fb.partition(":")
-            fb = {"agent": backend, "model": model or None}
-        out.append({"backend": fb.get("agent"), "model": fb.get("model") or first["model"],
-                    "effort": fb.get("effort")})
-    return out
+    try:
+        given = pair(chosen) or pair(f)
+        if given is None:
+            if not f.get("tier"):
+                raise TaskError(f"it has no tier and no agent and model: `python _echo/echo.py run tasks field "
+                                f"{task['id']} tier middle`")
+            tier = resolve(root, str(f["tier"]))
+            given = tier["agent"], tier["model"]
+        rest = fallbacks(f)
+    except TaskError as e:
+        raise TaskError(f"task #{task['id']}: {e}") from None
+    out = [{"backend": given[0], "model": given[1], "effort": chosen.get("effort") or f.get("effort")}]
+    return out + [{"backend": fb["agent"], "model": fb["model"], "effort": fb["effort"]} for fb in rest]
 
 
 def ttl_of(task: dict, chosen: dict, cfg: dict) -> str:
@@ -209,7 +216,16 @@ class Runner:
         chosen = json.loads(out) if out else {}
         if chosen.get("wait"):
             return self.wait(tid, chosen["wait"])
-        chain = agent_chain(task, chosen, self.cfg)
+        try:
+            chain = agent_chain(task, chosen, self.root)
+        except TaskError as e:  # nothing wrong with the task's work: it waits, open, until someone fixes the model
+            text = f"{e} {WAITS}; `python _echo/echo.py run tasks show {tid}`)"
+            if not any(p["task"] == tid and p["text"] == text for p in problems.items(root=self.root)):
+                problems.add(text, source="runner", task=tid, root=self.root)  # once, also across restarts
+            return self.wait(tid, str(e))
+        for p in problems.items(root=self.root):  # the task has its model now: its waiting problem is over
+            if p["task"] == tid and p["source"] == "runner" and WAITS in p["text"]:
+                problems.close([p["id"]], root=self.root)
         limits = self.db.limits()
         if resume and last and last["session"] and last["backend"] in agents.SESSION_BACKENDS \
                 and last["backend"] not in limits and (not last["chat"] or Path(last["chat"]).exists()):

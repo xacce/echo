@@ -10,3 +10,6 @@ git:pre-commit scripts/tests.py lint --staged
 echo:post-pr scripts/slots.py after-pr
 git:pre-commit checks/slot_guard.py
 echo:bundles-changed scripts/tests.py deps
+echo:new-version scripts/release.py new-version
+echo:version-published scripts/release.py published
+echo:merged-dev scripts/mattrefresh.py merged-dev

@@ -151,6 +151,21 @@ class SlotTests(unittest.TestCase):
         self.assertIn("branch task/t1 continued from origin/task/t1", r.stdout, r.stderr)
         self.assertEqual(out(slot1, "log", "-1", "--format=%s"), "a.txt")
 
+    def test_reserve_starts_from_the_dev_branch(self):
+        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop", "staging": "no-such-staging"}}', encoding="utf-8")
+        git(self.repo, "push", "-q", "origin", "main:refs/heads/develop")  # the guard knows develop is shared now
+        r = self.pr_cmd("start", "t1")
+        self.assertIn("reserved slot 1 for t1: branch task/t1 from origin/develop", r.stdout, r.stderr)
+        self.assertEqual(self.slots_cmd("release", "--force", "--slot", "1").returncode, 0)
+        r = self.pr_cmd("start", "t2", "--base", "main")  # an explicit base never reads the dev branch
+        self.assertIn("branch task/t2 from origin/main", r.stdout, r.stderr)
+
+    def test_missing_dev_branch_stops_the_start(self):
+        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop", "staging": "no-such-staging"}}', encoding="utf-8")
+        r = self.pr_cmd("start", "t1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) is not on origin", r.stderr)
+        self.assertIn("slot 1: free", self.slots_cmd("status").stdout)
     def test_without_origin_a_local_branch_is_continued(self):
         git(self.repo, "remote", "remove", "origin")
         git(self.repo, "branch", "chain/x")
@@ -253,7 +268,8 @@ class SlotTests(unittest.TestCase):
         install(SOURCE, self.repo, ["tasks"])
         tasks = lambda *a: self.script("tasks", *a, ECHO_TASK_SCOPE="")  # noqa: E731
         for title in ("API", "Login"):
-            tasks("add", title, *(["--dep", "1"] if title == "Login" else []))
+            tasks("add", title, "--field", "agent=claude", "--field", "model=m",
+                  *(["--dep", "1"] if title == "Login" else []))
         tasks("release", "2")
         self.assertEqual(self.slots_cmd("reserve", "t1").returncode, 0)
         self.assertNotIn("suspended", self.slots_cmd("status").stdout)

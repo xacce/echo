@@ -1,10 +1,17 @@
+import importlib.util
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+import unittest.mock
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from echo_lib.install import install
 from tests.helpers import git
@@ -26,7 +33,7 @@ def g(*a):
     subprocess.run(["git", "-C", os.environ["FAKE_GH_CLONE"], *a], check=True, capture_output=True)
 if args[:2] == ["pr", "view"] and args[2].startswith("https://"):
     pr = next(p for p in state.values() if p["url"] == args[2])
-    print(json.dumps({"state": pr["state"]}))
+    print(json.dumps({"state": pr["state"], "mergeCommit": {"oid": pr["merge"]} if pr.get("merge") else None}))
 elif args[:2] == ["pr", "view"]:
     pr = state.get(args[2])
     if not pr or pr["state"] != "OPEN":
@@ -40,11 +47,18 @@ elif args[:2] == ["pr", "merge"]:
     head = next(h for h, p in state.items() if p["url"] == args[2])
     base = state[head]["base"]
     g("fetch", "-q", "origin")
+    if "--match-head-commit" in args:  # as gh does: the PR's head must be the commit named
+        at = subprocess.run(["git", "-C", os.environ["FAKE_GH_CLONE"], "rev-parse", "origin/" + head],
+                            capture_output=True, text=True).stdout.strip()
+        if at != args[args.index("--match-head-commit") + 1]:
+            sys.exit("GraphQL: Head branch was modified. Review and try the merge again.")
     g("checkout", "-q", "-B", base, "origin/" + base)
     g("merge", "-q", "--squash", "origin/" + head)
     g("commit", "-q", "-m", "merge " + head)
     g("push", "-q", "origin", base)
     state[head]["state"] = "MERGED"
+    state[head]["merge"] = subprocess.run(["git", "-C", os.environ["FAKE_GH_CLONE"], "rev-parse", "HEAD"],
+                                          capture_output=True, text=True).stdout.strip()
     used = subprocess.run(["git", "worktree", "list", "--porcelain"], capture_output=True, text=True).stdout
     if "--delete-branch" in args and "branch refs/heads/" + head + "\\n" in used:  # as gh does
         json.dump(state, open(path, "w", encoding="utf-8"))
@@ -74,7 +88,7 @@ if t["type"] == "work":
     if not os.environ["ECHO_AGENT_RESUME"]:
         commit("task" + tid + ".txt", "work")
         if t["title"] == "Tested":
-            commit("t.fake", "t1\\nv1")  # no speed tags: v1's first run measures it very-slow
+            commit("t.fake", "t1 group=g1\\nv1")  # no speed tags: v1's first run measures it very-slow
         if t["title"] == "Login API":
             tasks("finding", tid, "the session cache is global")
         if t["title"] == "Login form":
@@ -89,10 +103,37 @@ if t["type"] == "work":
     else:
         commit("task" + tid + ".txt", "changed after the notes")
     tasks("section", tid, "result", "made " + t["title"])
-elif t["type"] == "human-check":
+elif t["type"] == "owner-check":
     first = t["fields"].get("rounds", 0) == 0 and "Login API" in t["title"]
     tasks("section", tid, "opinion", "CHANGES\\nI'd rather name the handler login." if first else "OK")
+elif t["type"] == "chain-end" and os.environ.get("FAKE_DEV_CONFLICT"):  # meanwhile dev gets its own task1.txt
+    clone = os.environ["FAKE_GH_CLONE"]
+    def g(*a):
+        subprocess.run(["git", "-C", clone, *a], check=True, capture_output=True)
+    g("fetch", "-q", "origin")
+    g("checkout", "-q", "-B", "main", "origin/main")
+    with open(os.path.join(clone, "task1.txt"), "w", encoding="utf-8") as f:
+        f.write("dev's line\\n")
+    g("add", "task1.txt")
+    g("commit", "-q", "-m", "dev's task1.txt")
+    g("push", "-q", "origin", "main")
+elif t["type"] == "merge-dev":
+    merging = subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], capture_output=True).returncode == 0
+    if merging:  # both sides kept
+        with open("task1.txt", "w", encoding="utf-8") as f:
+            f.write("work\\ndev's line\\n")
+        subprocess.run(["git", "add", "task1.txt"], check=True)
+        subprocess.run(["git", "commit", "-q", "--no-edit"], check=True)
+        if os.environ.get("FAKE_RED_AFTER_MERGE"):  # t1 fails once on the merged code
+            with open(os.environ["FAKE_FAIL_ONCE"], "w", encoding="utf-8") as f:
+                f.write("t1")
+    tasks("section", tid, "result", "resolved task1.txt, both sides" if merging else "merged cleanly")
 tasks("move", tid, "done")
+"""
+
+# An echo:merged-dev subscriber: writes its arguments.
+ON_MERGED = """import os, sys
+open(os.environ["MERGED_LOG"], "a", encoding="utf-8").write(" ".join(sys.argv[1:]) + "\\n")
 """
 
 # Cheap-model stand-in for choosing findings: keeps the first one.
@@ -104,6 +145,8 @@ print(sys.stdin.read().split("<notes>\\n")[1].split("- ")[1].splitlines()[0])
 
 
 class MattFlowTests(unittest.TestCase):
+    DEV = "main"  # the project's dev branch (`branches.dev`); chains start from it and end in it
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
@@ -118,15 +161,27 @@ class MattFlowTests(unittest.TestCase):
         install(SOURCE, self.repo, ["matt-flow", "runner"])
         (self.tmp / "agent.py").write_text(FAKE_AGENT, encoding="utf-8")
         (self.tmp / "pick.py").write_text(PICK, encoding="utf-8")
+        (self.repo / "_echo/scripts/on_merged.py").write_text(ON_MERGED, encoding="utf-8")
+        with (self.repo / "_echo/triggers.txt").open("a", encoding="utf-8") as f:
+            f.write("echo:merged-dev scripts/on_merged.py\n")
         (self.repo / "_echo/config.json").write_text(json.dumps({
             "slots": 3, "pr": {"gh_user": "owner"},
-            "runner": {"agent": "script", "model": str(self.tmp / "agent.py"), "poll_seconds": 0.2},
+            **({"branches": {"dev": self.DEV, "staging": "no-such-staging"}} if self.DEV != "main" else {}),
+            "tiers": {t: {"agent": "script", "model": str(self.tmp / "agent.py")} for t in ("junior", "middle", "senior")},
+            "runner": {"poll_seconds": 0.2},
             "mattflow": {"findings_agent": "script", "findings_model": str(self.tmp / "pick.py")}}), encoding="utf-8")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "echo")
         git(self.repo, "remote", "add", "origin", str(self.origin))
         git(self.repo, "push", "-q", "-u", "origin", "main")
         git(self.repo, "remote", "set-head", "origin", "main")
+        if self.DEV != "main":  # the dev branch is ahead of main: a chain made from main would miss its file
+            git(self.repo, "switch", "-q", "-c", self.DEV)
+            (self.repo / "dev-only.txt").write_text("x\n", encoding="utf-8")
+            git(self.repo, "add", "dev-only.txt")
+            git(self.repo, "commit", "-q", "-m", "dev")
+            git(self.repo, "push", "-q", "origin", self.DEV)
+            git(self.repo, "switch", "-q", "main")
         self.clone = self.tmp / "clone"
         subprocess.run(["git", "clone", "-q", str(self.origin), str(self.clone)], check=True)
         for k, v in (("user.email", "t@t"), ("user.name", "t")):
@@ -138,7 +193,7 @@ class MattFlowTests(unittest.TestCase):
     def env(self) -> dict:
         e = {**os.environ, "AGENT_LOG": str(self.agent_log), "ECHO_GH": str(self.tmp / "gh.py"),
              "FAKE_GH_LOG": str(self.gh_log), "FAKE_GH_STATE": str(self.tmp / "gh.json"),
-             "FAKE_GH_CLONE": str(self.clone)}
+             "FAKE_GH_CLONE": str(self.clone), "MERGED_LOG": str(self.tmp / "merged.log")}
         for k in ("ECHO_ROOT", "ECHO_TASK_SCOPE"):
             e.pop(k, None)
         return e
@@ -154,29 +209,44 @@ class MattFlowTests(unittest.TestCase):
 
     def test_chain_from_plan_to_main(self):
         plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "login", "title": "Login", "tasks": [
-            {"key": "form", "title": "Login form", "body": "A form that posts.", "after": ["api"]},
-            {"key": "api", "title": "Login API", "body": "POST /login.", "test_wishes": "An empty password."},
+        plan.write_text(json.dumps({"name": "login", "title": "Login", "unit": "one endpoint or form", "tasks": [
+            {"key": "form", "title": "Login form", "tier": "junior", "body": "A form that posts.", "after": ["api"]},
+            {"key": "api", "title": "Login API", "tier": "middle", "body": "POST /login.",
+             "test_wishes": "An empty password."},
         ]}), encoding="utf-8")
         made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
         self.assertEqual(made["tasks"], {"api": {"work": 1, "tests": 2, "check": 3},
                                          "form": {"work": 4, "tests": 5, "check": 6}})
-        self.assertEqual((made["chain"], made["slow"], made["end"]), ("chain/login", 7, 8))
+        self.assertEqual((made["chain"], made["end"], made["merge"]), ("chain/login", 7, 8))
+        self.assertEqual(made["release"], "python _echo/echo.py run tasks release 8")
+        self.assertNotIn("slow", made)  # no tests-slow task: the chain's end depends on every owner check
         self.assertEqual([self.task(t)["deps"] for t in (2, 3, 4, 7, 8)], [[1], [2], [3], [3, 6], [7]])
+        self.assertEqual((self.task(8)["type"], self.task(8)["fields"]["tier"]), ("merge-dev", "senior"))
         self.assertEqual(self.task(3)["fields"]["ttl"], "5m")
+        self.assertEqual([self.task(t)["fields"]["tier"] for t in (1, 3, 4, 6, 7)],
+                         ["middle", "middle", "junior", "middle", "middle"])  # a check: its work's tier, not below middle
+        self.assertEqual([k for k in ("tier", "agent", "model") if k in self.task(2)["fields"]],
+                         [])  # the tests task brings its own model: no faked fields
+        for t in (1, 4, 7):  # the unit goes into each work task and the chain's end
+            self.assertEqual([x["text"] for x in self.task(t)["sections"] if x["name"] == "unit"],
+                             ["one endpoint or form"])
+        self.assertEqual([self.task(t)["type"] for t in (3, 6)], ["owner-check", "owner-check"])
         self.run_echo("tasks", "release", "8")
         log = self.run_echo("runner", "start", "--once")
 
         statuses = {t: self.task(t)["status"] for t in range(1, 9)}
         self.assertEqual(statuses, dict.fromkeys(range(1, 9), "done"), log)
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
-        # the tests (2, 5) and the slow tests (7) run no model
+        # the tests (2, 5) run no model
         self.assertEqual([(c["task"], c["resume"]) for c in calls],
                          [(1, False), (1, True), (3, False), (1, True), (3, False), (4, False), (4, True),
-                          (6, False), (8, False)])
+                          (6, False), (7, False), (8, False)])
+        self.assertIn("is merged for you when you hand in", calls[-1]["prompt"])
+        self.assertIn("without conflicts (or it had nothing new)", calls[-1]["prompt"])
         w1 = [c for c in calls if c["task"] == 1]
         self.assertIn("An empty password.", w1[1]["prompt"])
         self.assertIn("I'd rather name the handler login.", w1[2]["prompt"])
+        self.assertIn("owner notes", [x["name"] for x in self.task(1)["sections"]])  # CHANGES went there
         self.assertEqual(len({c["cwd"] for c in w1}), 1)  # the same slot all along
         self.assertIn("the session cache is global", calls[5]["prompt"])
         self.assertIn(".gitignore", calls[6]["prompt"])  # the uncommitted file went back to the agent
@@ -189,15 +259,55 @@ class MattFlowTests(unittest.TestCase):
 
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
-        self.assertEqual(creates, [("task/1", "chain/login"), ("task/4", "chain/login"), ("chain/login", "main")])
-        self.assertEqual(len([a for a in gh if a[:2] == ["pr", "merge"]]), 2)
+        self.assertEqual(creates, [("task/1", "chain/login"), ("task/4", "chain/login"), ("chain/login", self.DEV)])
+        merges = [a for a in gh if a[:2] == ["pr", "merge"]]
+        self.assertEqual(len(merges), 3)
+        self.assertEqual(merges[-1][2:5], ["https://example.test/pr/chain/login", "--squash",  # the chain into dev
+                                           "--match-head-commit"])  # only the commit tested lands
+        self.assertEqual(merges[-1][6:], ["--body", "merged cleanly"])  # merge-dev's result in the squash message
         tokens = Path(str(self.gh_log) + ".tokens").read_text(encoding="utf-8").splitlines()
         self.assertEqual(set(map(json.loads, tokens)), {"tok-owner"})  # pr view, create, merge: as the project's account
-        files = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", "chain/login"],
+        files = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", self.DEV],
                                capture_output=True, text=True).stdout.split()
         self.assertTrue({"task1.txt", "test_task1.txt", "task4.txt"} <= set(files))
+        self.assertEqual("dev-only.txt" in files, self.DEV != "main")
         self.assertEqual(self.task(3)["fields"]["rounds"], 2)
         self.assertEqual(self.task(1)["fields"]["merged"], True)
+        heads = subprocess.run(["git", "-C", str(self.origin), "branch", "--list", "chain/*"], capture_output=True,
+                               text=True).stdout
+        self.assertEqual(heads.strip(), "")  # merged into dev: the chain's branch goes
+        dev = subprocess.run(["git", "-C", str(self.origin), "rev-parse", self.DEV], capture_output=True,
+                             text=True).stdout.strip()
+        self.assertEqual((self.tmp / "merged.log").read_text(encoding="utf-8").split(), ["chain/login", dev])
+        self.assertEqual(self.task(8)["fields"]["fired"], dev)
+
+    def test_a_human_check_from_before_is_retyped_and_still_finishes(self):
+        # the project's state before the upgrade: the check has the old type and the work its old section; then the
+        # steps of migrations/unreleased/task-42.md: retype, move the section, and the runner runs the chain to the end
+        plan = self.tmp / "plan.json"
+        plan.write_text(json.dumps({"name": "login", "title": "Login", "unit": "one endpoint", "tasks": [
+            {"key": "api", "title": "Login API", "tier": "middle", "body": "POST /login.",
+             "test_wishes": "An empty password."}]}),
+            encoding="utf-8")
+        made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
+        check, work = made["tasks"]["api"]["check"], made["tasks"]["api"]["work"]
+        self.run_echo("tasks", "edit", str(check), "--type", "human-check")
+        self.run_echo("tasks", "section", str(work), "human check", "I'd rather name the handler login.")
+        self.run_echo("tasks", "edit", str(check), "--type", "owner-check")
+        self.run_echo("tasks", "section", str(work), "owner notes", "I'd rather name the handler login.")
+        self.run_echo("tasks", "section", str(work), "human check", "--remove")
+        self.run_echo("tasks", "release", str(made["end"]))
+        self.run_echo("runner", "start", "--once")
+
+        self.assertEqual({t: self.task(t)["status"] for t in range(1, made["end"] + 1)},
+                         dict.fromkeys(range(1, made["end"] + 1), "done"))
+        self.assertEqual(self.task(check)["type"], "owner-check")
+        names = [s["name"] for s in self.task(work)["sections"]]
+        self.assertIn("owner notes", names)
+        self.assertNotIn("human check", names)
+        calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn(check, {c["task"] for c in calls if c["type"] == "owner-check"})  # ran as the owner check
+        self.assertEqual(json.loads((self.tmp / "gh.json").read_text(encoding="utf-8"))["task/1"]["state"], "MERGED")
 
     def step(self, step: str, tid: int, fails: bool = False):
         """The type's prepare or finish of task `tid`, as the runner calls it; fails: its error text."""
@@ -237,16 +347,17 @@ class MattFlowTests(unittest.TestCase):
 
     def test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress(self):
         plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "login", "tasks": [{"key": "api", "title": "Login API", "body": "x"}]}),
+        plan.write_text(json.dumps({"name": "login", "unit": "u", "tasks": [{"key": "api", "title": "Login API",
+                                                                         "tier": "middle", "body": "x"}]}),
                         encoding="utf-8")
-        self.run_echo("mattflow", "plan", str(plan))  # work 1, tests 2, check 3, slow 4, end 5
+        self.run_echo("mattflow", "plan", str(plan))  # work 1, tests 2, check 3, end 4, merge 5
         self.run_echo("tasks", "release", "5")
         mine = Path(self.step("prepare", 1)["cwd"])  # task 1 in progress: its slot on task/1
         (mine / "shared.txt").write_text("task\n", encoding="utf-8")
         git(mine, "add", "shared.txt")
         git(mine, "commit", "-q", "-m", "work")
         self.push_to("chain/login", "_echo/note.txt", "the chain changes the installed copy\n")
-        self.push_to("main", "shared.txt", "dev\n")  # dev moves on, against the task's change
+        self.push_to(self.DEV, "shared.txt", "dev\n")  # dev moves on, against the task's change
 
         self.runner_running(1, True)  # a step of the chain still runs: the sync waits for it
         self.assertIn("suspended for sync #6", self.run_echo("tasks", "chain", "1", "sync"))
@@ -255,17 +366,17 @@ class MattFlowTests(unittest.TestCase):
         self.runner_running(1, False)
         prep = self.step("prepare", 6)
         cwd = Path(prep["cwd"])
-        self.assertIn("with dev (origin/main)", prep["input"])  # no dev setting: main
+        self.assertIn(f"with dev (origin/{self.DEV})", prep["input"])
         self.assertIn(f"- chain/login in {cwd}", prep["input"])
         self.assertIn(f"- task/1 in {mine} (task #1, still in progress)", prep["input"])
         self.assertIn("the chain changes _echo/: `python _echo/echo.py bundle upgrade`", prep["input"])
-        git(cwd, "merge", "-q", "--no-edit", "origin/main")
+        git(cwd, "merge", "-q", "--no-edit", f"origin/{self.DEV}")
         self.hand_in(6)  # task/1 not merged yet: back to the agent
         sync = self.task(6)
         self.assertEqual(sync["status"], "repeat")
         self.assertIn("task/1", next(s["text"] for s in sync["sections"] if s["name"] == "sync"))
         self.assertEqual(self.task(1)["suspended"], [5])
-        merge = subprocess.run(["git", "-C", str(mine), "merge", "-q", "--no-edit", "origin/main"], capture_output=True)
+        merge = subprocess.run(["git", "-C", str(mine), "merge", "-q", "--no-edit", f"origin/{self.DEV}"], capture_output=True)
         self.assertNotEqual(merge.returncode, 0)  # a conflict in shared.txt
         self.hand_in(6)  # the merge half done: back again
         self.assertIn("the merge is not finished", next(s["text"] for s in self.task(6)["sections"]
@@ -288,20 +399,21 @@ class MattFlowTests(unittest.TestCase):
         self.assertNotIn("refs/heads/chain/login", worktrees)  # the slot the sync reserved is free again
         self.assertIn("refs/heads/task/1", worktrees)  # the task's stays for its agent
         note = next(s["text"] for s in self.task(1)["sections"] if s["name"] == "dev merged")  # its agent is told
-        self.assertIn("Sync #6 merged dev (origin/main) into your branch task/1", note)
+        self.assertIn(f"Sync #6 merged dev (origin/{self.DEV}) into your branch task/1", note)
 
     def test_sync_without_a_free_slot_skips_and_reports_what_it_cannot_merge(self):
         cfg_path = self.repo / "_echo/config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        cfg["slots"], cfg["mattflow"]["dev"] = 1, "develop"
+        cfg["slots"], cfg["branches"] = 1, {"dev": "develop"}
         cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
         git(self.repo, "commit", "-q", "-am", "one slot, a dev branch")
-        git(self.clone, "push", "-q", "origin", "origin/main:refs/heads/develop")
+        if self.DEV == "main":  # else develop is there already
+            git(self.clone, "push", "-q", "origin", "origin/main:refs/heads/develop")
         plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "login", "tasks": [{"key": "a", "title": "A", "body": "x"},
-                                                              {"key": "b", "title": "B", "body": "x"}]}),
+        plan.write_text(json.dumps({"name": "login", "unit": "u", "tasks": [
+            {"key": "a", "title": "A", "tier": "middle", "body": "x"}, {"key": "b", "title": "B", "tier": "middle", "body": "x"}]}),
                         encoding="utf-8")
-        self.run_echo("mattflow", "plan", str(plan))  # work 1 and 4, slow 7, end 8
+        self.run_echo("mattflow", "plan", str(plan))  # work 1 and 4, end 7, merge 8
         self.run_echo("tasks", "release", "8")
         mine = Path(self.step("prepare", 1)["cwd"])  # takes the one slot
         (mine / "left.txt").write_text("its agent's work, not committed\n", encoding="utf-8")
@@ -345,9 +457,10 @@ class MattFlowTests(unittest.TestCase):
         self.assertTrue({"dev.txt", "chain.txt"} <= set(pushed), pushed)
 
     def plan_one(self) -> None:
-        """A chain of one task: work 1, tests 2, check 3, slow 4, end 5; a sync is 6."""
+        """A chain of one task: work 1, tests 2, check 3, end 4, merge 5; a sync is 6."""
         plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "login", "tasks": [{"key": "api", "title": "Login API", "body": "x"}]}),
+        plan.write_text(json.dumps({"name": "login", "unit": "u", "tasks": [{"key": "api", "title": "Login API",
+                                                                         "tier": "middle", "body": "x"}]}),
                         encoding="utf-8")
         self.run_echo("mattflow", "plan", str(plan))
         self.run_echo("tasks", "release", "5")
@@ -371,18 +484,20 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual(second.resolve(), (self.tmp / "repo.sync" / "7").resolve())
         self.assertEqual((self.task(6)["fields"]["released"], self.task(7)["fields"]["own_worktree"]), (True, True))
 
-    def test_sync_without_origin_merges_the_local_main(self):
+    def test_sync_without_origin_merges_the_local_dev_branch(self):
         git(self.repo, "remote", "remove", "origin")
         self.plan_one()
         mine = Path(self.step("prepare", 1)["cwd"])
+        git(self.repo, "switch", "-q", self.DEV)
         (self.repo / "dev.txt").write_text("dev\n", encoding="utf-8")
         git(self.repo, "add", "dev.txt")
         git(self.repo, "commit", "-q", "-m", "dev")
+        git(self.repo, "switch", "-q", "main")
         self.run_echo("tasks", "chain", "1", "sync")
         prep = self.step("prepare", 6)
-        self.assertIn("with dev (main)", prep["input"])
+        self.assertIn(f"with dev ({self.DEV})", prep["input"])
         for folder in (Path(prep["cwd"]), mine):
-            git(folder, "merge", "-q", "--no-edit", "main")
+            git(folder, "merge", "-q", "--no-edit", self.DEV)
         self.hand_in(6)
         self.assertEqual((self.task(6)["status"], self.task(1)["suspended"]), ("done", []))
         files = subprocess.run(["git", "-C", str(self.repo), "ls-tree", "--name-only", "chain/login"],
@@ -391,7 +506,9 @@ class MattFlowTests(unittest.TestCase):
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
-# FAKE_SLEEP=id=N,... sleeps that long on them; each reports the seconds of SECONDS (its measured speed).
+# FAKE_SLEEP=id=N,... sleeps that long on them (not in a call that also runs FAKE_AWAKE); each reports the seconds
+# of SECONDS (its measured speed). A `group=G` word is the test's group; FAKE_GROUP_SECONDS=G=N,... is the wall time
+# of G.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
@@ -401,22 +518,33 @@ if sys.argv[1] == "list":
     for f in files:
         for line in Path(f).read_text().splitlines():
             if line.strip():
-                tid, *tags = line.split()
-                items.append({"id": tid, "file": f, "tags": tags})
+                tid, *words = line.split()
+                tags = [w for w in words if not w.startswith("group=")]
+                group = next((w[6:] for w in words if w.startswith("group=")), None)
+                items.append({"id": tid, "file": f, "tags": tags, **({"group": group} if group else {})})
     print(json.dumps(items))
 else:
     ids = Path(sys.argv[2]).read_text().split()
     with open(os.environ["FAKE_RUN_LOG"], "a") as f:
         f.write(" ".join(ids) + "\\n")
     for x in os.environ.get("FAKE_SLEEP", "").split(","):
-        if x and x.split("=")[0] in ids:
+        if x and x.split("=")[0] in ids and os.environ.get("FAKE_AWAKE") not in ids:
             time.sleep(float(x.split("=")[1]))
     fail = os.environ.get("FAKE_FAIL", "").split(",")
     once = Path(os.environ["FAKE_FAIL_ONCE"])
     if once.exists() and once.read_text().strip() in ids:
         fail.append(once.read_text().strip())
         once.unlink()
+    walls = dict(x.split("=") for x in os.environ.get("FAKE_GROUP_SECONDS", "").split(",") if x)
+    group_of = {}
+    for f in files:
+        for line in Path(f).read_text().splitlines():
+            tid, *words = line.split() or [""]
+            group_of[tid] = next((w[6:] for w in words if w.startswith("group=")), None)
     report = {i: {"result": "failed" if i in fail else "passed", "seconds": SECONDS.get(i, 0.1)} for i in ids}
+    ran = {group_of.get(i) for i in ids} & set(walls)
+    if ran:
+        report["$groups"] = {g: {"seconds": float(walls[g])} for g in ran}
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
 SECONDS = {"b1": 0.1, "t1": 0.1, "z1": 2.0, "s1": 10.0, "v1": 100.0}  # fast, fast, medium, slow, very-slow
@@ -432,6 +560,94 @@ def seed_runs(repo: Path, *ids: str) -> None:
         for i in ids:
             f.write(json.dumps({"test": f"fake:{i}", "commit": "seed", "result": "passed", "seconds": SECONDS[i],
                                 "load": None, "multiplier": 1.0}) + "\n")
+
+
+def load_flow():
+    """mattflow.py from the bundle's sources, with the scripts of the bundles it imports (pr, tasks)."""
+    scripts = [str(SOURCE / f"bundles/{b}/files/scripts") for b in ("pr", "tasks")]
+    sys.path[:0] = scripts
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "mattflow_unit", SOURCE / "bundles/matt-flow/files/scripts/mattflow.py")
+        flow = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(flow)
+    finally:
+        for d in scripts:
+            sys.path.remove(d)
+    return flow
+
+
+class GroupNoteTests(unittest.TestCase):
+    """The note about the work's groups: numbers when there are, none (and no stale note) when there are not."""
+
+    def setUp(self):
+        self.flow = load_flow()
+        self.asked, self.calls, self.sections = [], [], []
+        self.answer = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.flow.echo = lambda *a, **k: self.asked.append((a, k)) or self.answer
+        self.flow.tasks = self.tasks
+
+    def tasks(self, *a):
+        self.calls.append(a)
+        return {"sections": [{"name": n} for n in self.sections]} if a[0] == "show" else None
+
+    def note(self):
+        self.flow.group_note({"id": 7}, Path("slot"), "origin/chain/x")
+
+    def test_the_numbers_of_the_work_s_own_groups_become_a_note(self):
+        self.answer.stdout = "fake:g1: 3.0s wall, 1.0s in its 2 tests, 2.0s overhead\n"
+        self.note()
+        (args, kwargs), = self.asked
+        self.assertEqual(args, ("tests", "groups", "--task"))  # the groups of the tests of the work's files only
+        self.assertEqual((kwargs["cwd"], kwargs["env"]), (Path("slot"), {"ECHO_PR_BASE": "origin/chain/x"}))
+        (call,) = self.calls
+        self.assertEqual(call[:3], ("section", "7", "group cost"))
+        self.assertIn("A note, not a failure", call[3])
+        self.assertTrue(call[3].endswith("fake:g1: 3.0s wall, 1.0s in its 2 tests, 2.0s overhead"))
+
+    def test_no_numbers_no_note_and_no_error(self):
+        self.note()  # an adapter without group times: the command prints nothing
+        self.answer.returncode = 1  # an older tests bundle: no such command
+        self.note()
+        self.assertEqual([c for c in self.calls if c[0] == "section"], [])  # it only looked for a stale note
+
+    def test_a_note_of_an_earlier_round_goes_when_the_numbers_do(self):
+        self.sections = ["group cost", "other"]
+        self.note()
+        self.assertEqual(self.calls, [("show", "7"), ("section", "7", "group cost", "--remove")])
+
+
+class MattFlowDevBranchTests(MattFlowTests):
+    """branches.dev = develop: the chain starts from it and its last PR goes into it; staging is read, unused."""
+    DEV = "develop"
+
+
+class MattFlowLocalChainTests(unittest.TestCase):
+    """No origin: the chain's branch is made from the dev branch, not from what the main checkout has checked out."""
+
+    def test_chain_branch_starts_from_the_dev_branch(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name).resolve() / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        install(SOURCE, repo, ["matt-flow"])
+        (repo / "_echo/config.json").write_text('{"branches": {"dev": "develop"}}', encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "echo")
+        git(repo, "switch", "-q", "-c", "develop")
+        (repo / "dev-only.txt").write_text("x\n", encoding="utf-8")
+        git(repo, "add", "dev-only.txt")
+        git(repo, "commit", "-q", "-m", "dev")
+        git(repo, "switch", "-q", "-c", "elsewhere", "main")  # checked out: neither main nor develop
+        code = "import mattflow; mattflow.ensure_chain('chain/x')"
+        r = subprocess.run([sys.executable, "-c", code], cwd=repo / "_echo/scripts", capture_output=True, text=True,
+                           env={**os.environ, "ECHO_ROOT": str(repo), "PYTHONPATH": "."}, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        tip = lambda b: subprocess.run(["git", "-C", str(repo), "rev-parse", b], capture_output=True, text=True).stdout
+        self.assertEqual(tip("chain/x"), tip("develop"))
 
 
 class MattFlowTestsTests(MattFlowTests):
@@ -457,8 +673,10 @@ class MattFlowTestsTests(MattFlowTests):
         (self.tmp / "once").write_text("t1", encoding="utf-8")
 
     def env(self) -> dict:
+        # ECHO_PR_BASE: what a pipeline that runs these tests has around them; every --task names its own base
         return {**super().env(), "FAKE_RUN_LOG": str(self.run_log), "FAKE_FAIL": "s1",
-                "FAKE_FAIL_ONCE": str(self.tmp / "once"), **getattr(self, "extra_env", {})}
+                "FAKE_FAIL_ONCE": str(self.tmp / "once"), "FAKE_GROUP_SECONDS": "g1=3",
+                "ECHO_PR_BASE": "origin/no-such-branch", **getattr(self, "extra_env", {})}
 
     test_chain_from_plan_to_main = None  # covered without the tests bundle
     test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress = None
@@ -468,32 +686,104 @@ class MattFlowTestsTests(MattFlowTests):
 
     def test_tests_run_as_tasks(self):
         plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "t", "tasks": [{"key": "a", "title": "Tested", "body": "x"}]}),
+        plan.write_text(json.dumps({"name": "t", "unit": "u", "tasks": [{"key": "a", "title": "Tested", "tier": "middle",
+                                                                    "body": "x"}]}),
                         encoding="utf-8")
         made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
-        self.assertEqual((made["tasks"]["a"], made["slow"], made["end"]), ({"work": 1, "tests": 2, "check": 3}, 4, 5))
-        self.run_echo("tasks", "release", "5")
+        self.assertEqual((made["tasks"]["a"], made["end"]), ({"work": 1, "tests": 2, "check": 3}, 4))
+        self.run_echo("tasks", "release", "4")
         log = self.run_echo("runner", "start", "--once")
 
-        self.assertEqual({t: self.task(t)["status"] for t in range(1, 6)}, dict.fromkeys(range(1, 6), "done"), log)
+        self.assertEqual({t: self.task(t)["status"] for t in range(1, 5)}, dict.fromkeys(range(1, 5), "done"), log)
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([(c["task"], c["resume"]) for c in calls], [(1, False), (1, True), (3, False), (5, False)])
+        self.assertEqual([(c["task"], c["resume"]) for c in calls], [(1, False), (1, True), (3, False), (4, False)])
         self.assertIn("The tests of your task fail", calls[1]["prompt"])  # red: back to the same session
         self.assertIn("t1", calls[1]["prompt"])
-        self.assertIn("slow tests", calls[3]["prompt"])  # the slow failure went to the chain's last agent
-        self.assertIn("s1", calls[3]["prompt"])
-        # the task's tests twice (red, green; its very-slow one too), the project's but slow once, the chain's slow
-        self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "t1 v1", "b1", "s1"])
+        self.assertIn("(fast and medium) run, within 600s", calls[3]["prompt"])
+        self.assertNotIn("slow tests", calls[3]["prompt"])
+        # the task's tests twice (red, green; its very-slow one too), the project's but slow once; at the chain's
+        # end its tests but slow and very-slow (t1: passed on the same code, not run again), then the filler: the
+        # tests left but very-slow, shuffled, in one call; s1 failed there and ran again alone
+        runs = self.run_log.read_text(encoding="utf-8").split("\n")[:-1]
+        self.assertEqual(runs[:3], ["t1 v1", "t1 v1", "b1"])
+        self.assertEqual((sorted(runs[3].split()), runs[4:]), (["b1", "s1"], ["s1"]))
+        end = self.task(4)
+        head = subprocess.run(["git", "-C", str(self.origin), "rev-parse", "chain/t"], capture_output=True,
+                              text=True).stdout.strip()
+        (draft,) = [t for t in json.loads(self.run_echo("tasks", "list", "--json")) if t["id"] > 5]
+        self.assertEqual((draft["title"], draft["status"]), ("fix test fake:s1: it fails", "draft"))
+        draft = self.task(draft["id"])
+        self.assertEqual((draft["fields"]["tier"], sorted(draft["labels"])), ("middle", ["chain:t", "tests"]))
+        # the chain's label only: no dependency either way, so the chain ended without it and it stays a draft
+        self.assertEqual((draft["deps"], draft["dependents"], draft["status"]), ([], [], "draft"))
+        self.assertIn(f"at commit {head}", next(s["text"] for s in draft["sections"] if s["name"] == "description"))
+        filler = next(s["text"] for s in end["sections"] if s["name"] == "filler")
+        self.assertIn(f"failed: fake:s1: draft task #{draft['id']}", filler)
+        self.assertEqual(end["fields"]["filled"], head)
         self.assertEqual(self.task(2)["fields"]["rounds"], 1)
         self.assertNotIn("tests", [s["name"] for s in self.task(1)["sections"]])
+        note = next(s["text"] for s in self.task(1)["sections"] if s["name"] == "group cost")  # a note, no red
+        self.assertIn("A note, not a failure", note)
+        self.assertIn("fake:g1: 3.0s wall, 0.1s in its 1 test, 2.9s overhead", note)
+        self.assertNotIn("fake:b1", note)  # only the groups of the work's own tests
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
         self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])
         self.assertEqual(json.loads(self.run_echo("problems", "list", "--json")), [])
 
+    def merge_chain(self) -> str:
+        """Plans the one-task chain t, releases its merge-dev task and runs it all; a test on main that runs nowhere in
+        the chain (fake:old, at 1) shows the decay. -> the runner's log."""
+        (self.tmp / "once").unlink()
+        actuality = self.repo / ".git/echo-tests/actuality.json"
+        actuality.write_text(json.dumps({"main": {"tests": {"fake:old": 1.0}, "ran": []}}), encoding="utf-8")
+        plan = self.tmp / "plan.json"
+        plan.write_text(json.dumps({"name": "t", "unit": "u", "tasks": [{"key": "a", "title": "Tested", "tier": "middle",
+                                                                    "body": "x"}]}),
+                        encoding="utf-8")
+        self.assertEqual(json.loads(self.run_echo("mattflow", "plan", str(plan)))["merge"], 5)
+        self.run_echo("tasks", "release", "5")
+        log = self.run_echo("runner", "start", "--once")
+        self.assertEqual({t: self.task(t)["status"] for t in range(1, 6)}, dict.fromkeys(range(1, 6), "done"), log)
+        self.assertEqual(json.loads((self.tmp / "gh.json").read_text(encoding="utf-8"))["chain/t"]["state"], "MERGED")
+        dev = subprocess.run(["git", "-C", str(self.origin), "rev-parse", "main"], capture_output=True,
+                             text=True).stdout.strip()
+        # the event once, with the chain and dev's commit after the merge
+        self.assertEqual((self.tmp / "merged.log").read_text(encoding="utf-8").splitlines(), [f"chain/t {dev}"])
+        self.actuality = json.loads(actuality.read_text(encoding="utf-8"))
+        return log
+
+    def merge_calls(self) -> list[dict]:
+        return [c for c in map(json.loads, self.agent_log.read_text(encoding="utf-8").splitlines())
+                if c["type"] == "merge-dev"]
+
+    def test_a_clean_merge_into_dev_decays_a_tenth_and_fires_once(self):
+        self.extra_env = {"FAKE_FAIL": ""}
+        self.merge_chain()
+        self.assertEqual(self.actuality["main"]["tests"]["fake:old"], 0.9)
+        self.assertNotIn("chain/t", self.actuality)  # its runs handed in to main
+        self.assertEqual(self.task(5)["fields"].get("conflicts"), None)
+        self.assertEqual([c["resume"] for c in self.merge_calls()], [False])
+
+    def test_a_conflicted_merge_is_resolved_its_tests_rerun_red_goes_back_and_decays_a_fifth(self):
+        self.extra_env = {"FAKE_FAIL": "", "FAKE_DEV_CONFLICT": "1", "FAKE_RED_AFTER_MERGE": "1"}
+        self.merge_chain()
+        calls = self.merge_calls()
+        self.assertEqual([c["resume"] for c in calls], [False, True])
+        self.assertIn("with conflicts in:\n- task1.txt", calls[0]["prompt"])
+        self.assertIn("The chain's tests fail", calls[1]["prompt"])  # red after the conflict: back to the agent
+        self.assertIn("t1", calls[1]["prompt"])
+        runs = self.run_log.read_text(encoding="utf-8").split("\n")[:-1]
+        self.assertGreaterEqual([r.split() for r in runs].count(["t1"]), 2)  # on the merged code: red, then green
+        self.assertEqual(self.task(5)["fields"]["conflicts"], True)
+        self.assertEqual(self.actuality["main"]["tests"]["fake:old"], 0.8)
+        merged = subprocess.run(["git", "-C", str(self.origin), "show", "main:task1.txt"], capture_output=True,
+                                text=True).stdout
+        self.assertEqual(merged.splitlines(), ["work", "dev's line"])  # neither side lost
     def test_sync_red_goes_back_to_its_agent_and_a_chain_suspended_by_hand_stays_suspended(self):
         plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "t", "tasks": [{"key": "a", "title": "Tested", "body": "x"}]}),
+        plan.write_text(json.dumps({"name": "t", "unit": "u", "tasks": [{"key": "a", "title": "Tested", "tier": "middle",
+                                                                    "body": "x"}]}),
                         encoding="utf-8")
         self.run_echo("mattflow", "plan", str(plan))
         self.run_echo("tasks", "release", "5")
@@ -552,22 +842,1859 @@ class MattFlowTestsTests(MattFlowTests):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "budget")
         git(self.repo, "push", "-q", "origin", "main")
-        self.extra_env = {"FAKE_SLEEP": "z1=30", "FAKE_FAIL": ""}
+        # z1 sleeps in the project's tests (no slow s1 there), not in the hand-in's filler (with s1): no timing
+        self.extra_env = {"FAKE_SLEEP": "z1=30", "FAKE_AWAKE": "s1", "FAKE_FAIL": ""}
         plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "t", "tasks": [{"key": "a", "title": "Tested", "body": "x"}]}),
+        plan.write_text(json.dumps({"name": "t", "unit": "u", "tasks": [{"key": "a", "title": "Tested", "tier": "middle",
+                                                                    "body": "x"}]}),
                         encoding="utf-8")
         self.run_echo("mattflow", "plan", str(plan))
-        self.run_echo("tasks", "release", "5")
+        self.run_echo("tasks", "release", "4")
         log = self.run_echo("runner", "start", "--once")
 
-        self.assertEqual({t: self.task(t)["status"] for t in range(1, 6)}, dict.fromkeys(range(1, 6), "done"), log)
+        self.assertEqual({t: self.task(t)["status"] for t in range(1, 5)}, dict.fromkeys(range(1, 5), "done"), log)
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([(c["task"], c["resume"]) for c in calls], [(1, False), (1, True), (3, False), (5, False)])
+        self.assertEqual([(c["task"], c["resume"]) for c in calls], [(1, False), (1, True), (3, False), (4, False)])
         self.assertIn("took over 4s and were killed; that is not your fault", calls[1]["prompt"])
         self.assertEqual(self.task(1)["fields"]["tests_pick"], ["fake:b1"])
         self.assertNotIn("pick tests", [s["name"] for s in self.task(1)["sections"]])
-        # the task's tests; the project's (killed in z1); the picked one; the chain's slow ones
-        self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "b1 z1", "b1", "s1"])
+        # the task's tests; the project's (killed in z1); the picked one; the chain's filler (z1 awake there)
+        runs = self.run_log.read_text(encoding="utf-8").split("\n")[:-1]
+        self.assertEqual(runs[:3], ["t1 v1", "b1 z1", "b1"])
+        self.assertEqual((sorted(runs[3].split()), runs[4:]), (["b1", "s1", "z1"], []))
+        self.assertIn("nothing to fix", next(s["text"] for s in self.task(4)["sections"] if s["name"] == "filler"))
+        self.assertEqual([t["id"] for t in json.loads(self.run_echo("tasks", "list", "--json"))], [1, 2, 3, 4, 5])
+
+    def test_a_chain_planned_with_its_slow_tests_task_still_ends(self):
+        (self.tmp / "once").unlink()
+        plan = self.tmp / "plan.json"
+        plan.write_text(json.dumps({"name": "t", "unit": "u", "tasks": [{"key": "a", "title": "Tested", "tier": "middle",
+                                                                    "body": "x"}]}),
+                        encoding="utf-8")
+        self.run_echo("mattflow", "plan", str(plan))
+        # as the plan made it before: a tests-slow task after the owner check, the chain's end after it
+        slow = json.loads(self.run_echo("tasks", "add", "Slow tests: t", "--type", "tests-slow", "--label", "chain:t",
+                                        "--field", "chain=chain/t", "--dep", "3", "--json"))["id"]
+        self.run_echo("tasks", "dep", "4", str(slow))
+        self.run_echo("tasks", "release", "4")
+        log = self.run_echo("runner", "start", "--once")
+
+        self.assertEqual({t: self.task(t)["status"] for t in (1, 2, 3, 4, slow)}, dict.fromkeys((1, 2, 3, 4, slow),
+                                                                                             "done"), log)
+        end = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()][-1]
+        self.assertEqual(end["task"], 4)
+        self.assertIn("failures of the slow tests of this chain are in `slow tests` below", end["prompt"])
+        self.assertIn("fake:s1", end["prompt"])
+        gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn(["chain/t", "main"], [[a[a.index("--head") + 1], a[a.index("--base") + 1]] for a in gh
+                                            if a[:2] == ["pr", "create"]])
+
+
+class ChainEndTests(unittest.TestCase):
+    """chain-end's finish, on the real `tests run` command lines: the chain's fast and medium tests within budget_end;
+    too-slow only: run again alone; over it or red goes back to the agent; green: the filler, whose findings become
+    draft tasks, then the PR."""
+
+    SLOW = ("too-slow: py:a.T.test_z (6.2s > 5s x1 = 5.0s)\n"
+            "too-slow: over the limit of the speed after the test's measured one. ...\n"
+            "3 passed or skipped, 1 failed or not run\n")
+    FILLER = ("filler: 4 test(s) by the lowest actuality on main, shuffled\n"
+              "filler at abc123: 4 ran, 3 to fix (never red)\n"
+              "  failed: py:a.T.test_x\n"
+              "  order-dependent: py:a.T.test_y (failed in the shuffled order, passed alone)\n"
+              "  too-slow: py:a.T.test_z (2.0s > 1.5s)\n")
+
+    def setUp(self):
+        self.flow = load_flow()
+        self.calls, self.runs, self.prs, self.listed, self.answers = [], [], [], [], []
+        self.task = {"id": 9, "status": "done", "fields": {"slot": "slot", "chain": "chain/login"}, "sections": []}
+        self.other = {"id": 50, "sections": [{"name": "seen again", "text": "chain/old (task #3) at commit 0ld: x"}]}
+        f = self.flow
+        f.tasks = self.tasks
+        f.config = lambda: {}
+        f.uncommitted = lambda task, cwd: True
+        f.has_tests = lambda: True
+        f.echo = self.echo
+        f.git = lambda *a, **k: "abc123"
+        f.has_origin = lambda cwd: False
+        f.dev_branch = lambda: "develop"
+        f.open_pr = lambda task, cwd, keep_slot, never=("very-slow",): self.prs.append(never)
+
+    def echo(self, *a, **k):
+        self.runs.append((a, k))
+        code, out = self.answers.pop(0) if self.answers else (0, "")
+        return types.SimpleNamespace(returncode=code, stdout=out, stderr="")
+
+    def tasks(self, *a):
+        self.calls.append(a)
+        if a[0] == "show":
+            return self.task if a[1] == "9" else self.other
+        if a[0] == "list":
+            return self.listed
+        if a[0] == "add":
+            return {"id": 100 + len([c for c in self.calls if c[0] == "add"])}
+        return None
+
+    def finish(self):
+        self.flow.finish_end({"task": {"id": 9}})
+
+    def sent_back(self) -> str:
+        (section,) = [c for c in self.calls if c[:3] == ("section", "9", "tests")]
+        self.assertIn(("move", "9", "repeat"), self.calls)
+        return section[3]
+
+    def test_the_chain_s_fast_and_medium_tests_run_within_the_budget(self):
+        self.finish()
+        (args, kwargs), (fill, fill_kwargs) = self.runs
+        self.assertEqual(args, ("tests", "run", "--task", "--budget", "600"))  # no settings: 10 minutes
+        # neither slow nor very-slow at hand-in; --task against the dev branch, named; the filler the same
+        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "slow,very-slow", "ECHO_PR_BASE": "develop"})
+        self.assertEqual((fill[:3], fill[-1], fill_kwargs["env"]), (args[:3], "--fill", kwargs["env"]))
+        self.assertLessEqual(float(fill[fill.index("--budget") + 1]), 600)
+        self.assertEqual(self.prs, [("slow", "very-slow")])  # the PR's check skips what never ran here
+
+    def test_over_the_budget_goes_back_to_make_them_faster(self):
+        self.flow.config = lambda: {"budget_end": 120}
+        self.answers = [(self.flow.OVER, "over budget: the run took longer than 120s and was killed")]
+        self.finish()
+        text = self.sent_back()
+        self.assertIn("took over 120s together and were killed", text)
+        self.assertIn("faster", text)
+        self.assertEqual((len(self.runs), self.prs), (1, []))  # no filler, no PR
+        self.assertIn(("field", "9", "over_rounds", "1"), self.calls)
+
+    def test_the_third_time_over_the_budget_a_person_decides(self):
+        self.task["fields"]["over_rounds"] = 2
+        self.answers = [(self.flow.OVER, "over budget")]
+        self.finish()
+        (move,) = [c for c in self.calls if c[0] == "move"]
+        self.assertEqual(move[:3], ("move", "9", "blocked"))
+        self.assertIn("went over 600s 3 times: a person decides", move[4])
+
+    def test_red_goes_back_as_before_without_filler(self):
+        self.answers = [(1, "failed: py:a.T.test_x\n3 passed or skipped, 1 failed or not run\n")]
+        self.finish()
+        self.assertIn("The chain's tests fail", self.sent_back())
+        self.assertEqual((len(self.runs), self.prs), (1, []))
+        self.assertIn(("field", "9", "test_rounds", "1"), self.calls)
+
+    def test_too_slow_in_the_parallel_run_passed_alone_is_green(self):
+        self.answers = [(1, self.SLOW), (0, "1 passed or skipped, 0 failed or not run\n")]
+        self.finish()
+        (alone, kwargs) = self.runs[1]
+        self.assertEqual(alone[:4], ("tests", "run", "--id", "py:a.T.test_z"))
+        self.assertEqual(kwargs["env"]["ECHO_TESTS_NOT"], "slow,very-slow")
+        self.assertEqual(self.runs[2][0][-1], "--fill")  # green: the filler, then the PR
+        self.assertEqual((len(self.prs), [c for c in self.calls if c[0] == "move"]), (1, []))
+
+    def test_too_slow_again_alone_goes_back(self):
+        self.answers = [(1, self.SLOW), (1, "too-slow: py:a.T.test_z (6.0s > 5s x1 = 5.0s)\n")]
+        self.finish()
+        text = self.sent_back()
+        self.assertIn("run again alone, py:a.T.test_z", text)
+        self.assertIn("this can be load", text)
+        self.assertEqual((len(self.runs), self.prs), (2, []))
+        self.assertIn(("field", "9", "slow_rounds", "1"), self.calls)  # its own count, not the red rounds'
+        self.assertEqual([c for c in self.calls if c[2:3] in (("test_rounds",), ("over_rounds",))], [])
+
+    def test_the_third_time_only_too_slow_a_person_looks(self):
+        self.task["fields"]["slow_rounds"] = 2
+        self.answers = [(1, self.SLOW), (1, "too-slow: py:a.T.test_z (6.0s > 5s x1 = 5.0s)\n")]
+        self.finish()
+        (move,) = [c for c in self.calls if c[0] == "move"]
+        self.assertEqual(move[:3], ("move", "9", "blocked"))
+        self.assertIn("only too-slow 3 times", move[4])
+
+    def test_no_time_left_to_run_it_alone_keeps_the_red_never_over(self):
+        self.flow.config = lambda: {"budget_end": 10}  # below RERUN_FLOOR from the start
+        self.answers = [(1, self.SLOW)]
+        self.finish()
+        self.assertIn("py:a.T.test_z: too-slow, no time left in the budget to run it again alone", self.sent_back())
+        self.assertEqual(len(self.runs), 1)  # nothing run again
+        self.assertIn(("field", "9", "slow_rounds", "1"), self.calls)
+        self.assertNotIn("over_rounds", [c[2] for c in self.calls if c[0] == "field"])
+
+    def test_a_run_alone_cut_by_the_budget_is_not_over_budget(self):
+        self.answers = [(1, self.SLOW), (self.flow.OVER, "over budget: the run took longer than 590s and was killed")]
+        self.finish()
+        text = self.sent_back()
+        self.assertIn("py:a.T.test_z: its run alone was cut at the end of the budget", text)
+        self.assertNotIn("took over", text)  # the chain's run itself finished inside the budget
+        self.assertNotIn("over_rounds", [c[2] for c in self.calls if c[0] == "field"])
+
+    def test_a_failure_beside_a_too_slow_runs_nothing_again(self):
+        self.answers = [(1, "failed: py:a.T.test_x\n" + self.SLOW.replace("1 failed", "2 failed"))]
+        self.finish()
+        self.assertIn("The chain's tests fail", self.sent_back())
+        self.assertEqual(len(self.runs), 1)
+
+    def test_green_fills_the_time_left_and_makes_draft_tasks(self):
+        self.answers = [(0, ""), (0, self.FILLER)]
+        self.listed = [{"id": 50, "title": "make test py:a.T.test_z faster", "status": "draft"},
+                       {"id": 51, "title": "fix test py:a.T.test_x: it fails", "status": "closed"}]  # gone
+        self.finish()
+        adds = [c for c in self.calls if c[0] == "add"]
+        self.assertEqual([a[1] for a in adds], ["fix test py:a.T.test_x: it fails",
+                                                "fix test py:a.T.test_y: it leaks state"])  # test_z's is there
+        for a in adds:
+            self.assertEqual(a[a.index("--tier") + 1], "middle")
+            self.assertEqual([a[i + 1] for i, w in enumerate(a) if w == "--label"], ["chain:login", "tests"])
+            self.assertIn("at commit abc123", a[a.index("--body") + 1])
+            self.assertNotIn("--dep", a)  # nothing waits for it
+        (again,) = [c for c in self.calls if c[:3] == ("section", "50", "seen again")]
+        self.assertEqual(again[3].splitlines(), ["chain/old (task #3) at commit 0ld: x",
+                                                 "chain/login (task #9) at commit abc123: too-slow: py:a.T.test_z "
+                                                 "(2.0s > 1.5s)"])
+        (section,) = [c for c in self.calls if c[:3] == ("section", "9", "filler")]
+        self.assertEqual(section[3].splitlines(), [
+            "filler at abc123: 3 to fix", "failed: py:a.T.test_x: draft task #101",
+            "order-dependent: py:a.T.test_y (failed in the shuffled order, passed alone): draft task #102",
+            "too-slow: py:a.T.test_z (2.0s > 1.5s): task #50 is already there (this commit added to it)"])
+        self.assertIn(("field", "9", "filled", '"abc123"'), self.calls)
+        self.assertEqual(len(self.prs), 1)  # never blocking: the PR follows
+
+    def test_the_filler_runs_once_per_commit(self):
+        self.task["fields"]["filled"] = "abc123"  # a refused PR brought the task here again
+        self.finish()
+        self.assertEqual((len(self.runs), len(self.prs)), (1, 1))
+
+    def test_a_filler_that_did_not_run_says_so_and_the_hand_in_goes_on(self):
+        self.answers = [(0, ""), (2, "usage: tests run ... unrecognized arguments: --fill")]  # an older tests bundle
+        self.finish()
+        (section,) = [c for c in self.calls if c[:3] == ("section", "9", "filler")]
+        self.assertIn("The filler did not run (exit code 2: a tests bundle older than 9", section[3])
+        self.assertIn("unrecognized arguments: --fill", section[3])
+        self.assertEqual([c for c in self.calls if c[0] in ("add", "field")], [])  # not marked filled: tried again
+        self.assertEqual(len(self.prs), 1)
+
+
+class MergeDevGitTests(unittest.TestCase):
+    """merge-dev in a real folder: the dev branch is merged into the chain's branch (conflicts left to the agent),
+    and the agent's merge is checked before anything is pushed."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.repo = repo = Path(tmp.name).resolve()
+        git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        self.write("a.txt", "one\ntwo\nthree\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "base")
+        git(repo, "switch", "-q", "-c", "chain/x")
+        self.write("chain.txt", "chain\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "chain")
+        self.flow = f = load_flow()
+        self.calls = []
+        self.task = {"id": 8, "fields": {"chain": "chain/x"}, "sections": []}
+        f.tasks = lambda *a: self.calls.append(a)
+        f.dev_branch = lambda: "main"
+
+    def write(self, name, text):
+        (self.repo / name).write_text(text, encoding="utf-8")
+
+    def on_dev(self, name, text):
+        git(self.repo, "switch", "-q", "main")
+        self.write(name, text)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "dev")
+        git(self.repo, "switch", "-q", "chain/x")
+
+    def rev(self, ref):
+        return subprocess.run(["git", "-C", str(self.repo), "rev-parse", ref], capture_output=True,
+                              text=True).stdout.strip()
+
+    def sent_back(self) -> str:
+        (section,) = [c for c in self.calls if c[:3] == ("section", "8", "merge")]
+        self.assertIn(("move", "8", "repeat"), self.calls)
+        return section[3]
+
+    def test_dev_comes_in_with_a_merge_commit_and_its_commits_are_kept(self):
+        before = self.rev("HEAD")
+        self.on_dev("dev.txt", "dev\n")
+        self.assertEqual(self.flow.bring_dev(self.task, self.repo), [])
+        self.assertEqual(self.rev("HEAD^1"), before)  # the chain's history stays as it was: no rebase
+        self.assertEqual(self.rev("HEAD^2"), self.rev("main"))
+        self.assertEqual((self.task["fields"]["before"], self.task["fields"]["dev_at"]), (before, self.rev("main")))
+        self.assertNotIn("conflicts", self.task["fields"])
+
+    def test_nothing_new_on_dev_merges_nothing(self):
+        before = self.rev("HEAD")
+        self.assertEqual(self.flow.bring_dev(self.task, self.repo), [])
+        self.assertEqual(self.rev("HEAD"), before)
+
+    def test_conflicts_are_left_to_the_agent_and_never_merged_twice(self):
+        self.write("a.txt", "one\nchain's two\nthree\n")
+        git(self.repo, "commit", "-q", "-am", "chain's two")
+        self.on_dev("a.txt", "one\ndev's two\nthree\n")
+        self.assertEqual(self.flow.bring_dev(self.task, self.repo), ["a.txt"])
+        self.assertTrue(self.flow.merging(self.repo))
+        self.assertEqual((self.task["fields"]["conflicts"], self.task["fields"]["conflict_files"]), (True, ["a.txt"]))
+        self.assertIn(("field", "8", "conflicts", "true"), self.calls)
+        self.assertEqual(self.flow.bring_dev(self.task, self.repo), ["a.txt"])  # the agent's merge, under way
+
+    def conflict(self):
+        self.write("a.txt", "one\nchain's two\nthree\n")
+        git(self.repo, "commit", "-q", "-am", "chain's two")
+        self.on_dev("a.txt", "one\ndev's two\nthree\n")
+        self.flow.bring_dev(self.task, self.repo)
+
+    def test_a_merge_not_concluded_goes_back(self):
+        self.conflict()
+        self.assertFalse(self.flow.merge_ready(self.task, self.repo))
+        text = self.sent_back()
+        self.assertIn("The merge is not concluded", text)
+        self.assertIn("a.txt", text)
+        self.assertIn("Never take one side wholesale", text)
+
+    def test_conflict_markers_committed_go_back(self):
+        self.conflict()
+        git(self.repo, "commit", "-q", "-am", "merged, markers and all")
+        self.assertFalse(self.flow.merge_ready(self.task, self.repo))
+        self.assertIn("Conflict markers are left in files that were in conflict", self.sent_back())
+
+    def test_a_resolved_merge_is_ready(self):
+        self.conflict()
+        self.write("a.txt", "one\nchain's two\ndev's two\nthree\n")
+        git(self.repo, "commit", "-q", "-am", "both twos")
+        self.task["sections"] = [{"name": "merge", "text": "an earlier round"}]
+        self.assertTrue(self.flow.merge_ready(self.task, self.repo))
+        self.assertEqual(self.calls[-1], ("section", "8", "merge", "--remove"))  # its note settled
+
+    def test_dev_s_commit_lost_by_a_reset_goes_back(self):
+        self.on_dev("dev.txt", "dev\n")
+        self.flow.bring_dev(self.task, self.repo)
+        git(self.repo, "reset", "-q", "--hard", "HEAD^1")
+        self.assertFalse(self.flow.merge_ready(self.task, self.repo))
+        self.assertIn("is no longer in the chain's branch", self.sent_back())
+
+    def resolved(self, text):
+        self.write("a.txt", text)
+        git(self.repo, "commit", "-q", "-am", "resolved")
+        return self.flow.merge_ready(self.task, self.repo)
+
+    def test_taking_dev_s_side_of_a_file_goes_back(self):
+        self.conflict()
+        self.assertFalse(self.resolved("one\ndev's two\nthree\n"))
+        self.assertIn("a.txt: ends as the dev branch's version", self.sent_back())
+
+    def test_a_line_the_chain_added_gone_goes_back(self):
+        self.conflict()
+        self.assertFalse(self.resolved("one\ndev's two\nthree\nfour\n"))
+        self.assertIn("a.txt: lines the chain added are gone: chain's two", self.sent_back())
+
+    def test_the_chain_s_version_winning_goes_back(self):
+        self.conflict()
+        git(self.repo, "checkout", "--ours", "a.txt")  # dev's change dropped without a marker
+        git(self.repo, "commit", "-q", "-am", "ours")
+        self.assertFalse(self.flow.merge_ready(self.task, self.repo))
+        self.assertIn("a.txt: ends as the chain's version, the dev branch's change to it is gone", self.sent_back())
+
+    def test_a_line_dev_added_gone_goes_back(self):
+        self.conflict()
+        self.assertFalse(self.resolved("one\nchain's two\nthree\nfour\n"))
+        text = self.sent_back()
+        self.assertIn("a.txt: lines the dev branch added are gone: dev's two", text)
+        self.assertNotIn("lines the chain added", text)
+
+    def test_changed_on_purpose_spares_both_sides(self):
+        self.task["fields"]["changed_on_purpose"] = ["a.txt"]
+        self.conflict()
+        self.assertTrue(self.resolved("one\nboth twos, as one\nthree\n"))  # lines of both rewritten
+        self.write("a.txt", "one\ndev's two\nthree\n")  # the chain's fix superseded by dev's
+        git(self.repo, "commit", "-q", "-am", "dev's after all")
+        self.assertEqual(self.flow.lost_changes(self.task, self.repo), [])
+        del self.task["fields"]["changed_on_purpose"]
+        self.assertEqual(self.flow.lost_changes(self.task, self.repo),
+                         ["a.txt: ends as the dev branch's version, the chain's change to it is gone"])
+
+    def test_a_file_only_the_chain_changed_kept_as_it_was_is_fine(self):
+        self.on_dev("dev.txt", "dev\n")
+        self.flow.bring_dev(self.task, self.repo)
+        self.assertEqual(self.flow.lost_changes(self.task, self.repo), [])
+
+
+class MergeDevTests(unittest.TestCase):
+    """merge-dev's prepare, finish and what follows the merge, on stand-ins: one merge at a time; the tests run again
+    only when the merge changed the chain; dev moving during the finish comes in; a refusal goes back to the agent
+    only when the agent can fix it; after the merge the actuality, the event with the merge commit, the branch."""
+
+    def setUp(self):
+        self.flow = f = load_flow()
+        self.calls, self.runs, self.tested, self.triggered, self.gits = [], [], [], [], []
+        slot = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # a folder that exists: its slot is released
+        self.addCleanup(slot.cleanup)
+        self.slot = slot.name
+        self.task = {"id": 8, "type": "merge-dev", "status": "done", "deps": [7], "sections": [],
+                     "fields": {"slot": self.slot, "chain": "chain/login", "before": "aaa", "merge_head": "aaa"}}
+        self.end = {"id": 7, "type": "chain-end", "fields": {"pr": "https://x/pr/1"}}
+        self.others = []
+        self.head, self.states, self.green, self.why, self.files = "aaa", ["OPEN"], True, None, []
+        self.inside, self.brought, self.commit, self.trigger_code, self.fetch_code = [True], 0, "m1", 0, 0
+        f.tasks = self.tasks
+        f.config = lambda: {}
+        f.dev_branch = lambda: "develop"
+        f.has_tests = lambda: True
+        f.has_origin = lambda cwd: False
+        f.root = lambda: Path("main")
+        f.worktree_of = lambda branch: None
+        f.git = self.git
+        f.pr_state = lambda url: self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        f.merge_ready = lambda task, cwd: True
+        f.contains = lambda cwd, commit: self.inside.pop(0) if len(self.inside) > 1 else self.inside[0]
+        f.hand_in_tests = lambda task, cwd, fill=True: self.tested.append(fill) or self.green
+        f.merge_pr = self.merge_pr
+        f.merge_commit = lambda url: self.commit
+        f.bring_dev = self.bring_dev
+        f.slot_for = lambda *a: Path(self.slot)
+        f.echo = self.echo
+        f.subprocess = types.SimpleNamespace(run=self.subprocess_run)
+        f.time = types.SimpleNamespace(sleep=lambda s: self.calls.append(("sleep", s)))
+
+    def tasks(self, *a):
+        self.calls.append(a)
+        if a[0] == "show":
+            return self.task if a[1] == "8" else self.end
+        if a[0] == "list":
+            return [] if a[1:3] == ("--type", "release") else self.others  # no release under way
+        return None
+
+    def git(self, *a, **k):
+        self.gits.append(a)
+        return self.head if a[:1] == ("rev-parse",) else ""
+
+    def bring_dev(self, task, cwd):
+        self.brought += 1
+        return self.files
+
+    def merge_pr(self, task, cwd, url):
+        if isinstance(self.why, Exception):
+            raise self.why
+        return self.why
+
+    def echo(self, *a, **k):
+        self.runs.append(a)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def subprocess_run(self, cmd, **k):
+        if cmd[0] == "git":  # fetching dev
+            return types.SimpleNamespace(returncode=self.fetch_code, stdout="", stderr="fatal: no network")
+        self.triggered.append(cmd[2:])
+        return types.SimpleNamespace(returncode=self.trigger_code, stdout="", stderr="on_merged.py: boom")
+
+    def finish(self):
+        self.flow.finish_merge({"task": {"id": 8}})
+
+    def moves(self):
+        return [c for c in self.calls if c[0] == "move"]
+
+    def field(self, name):
+        return [json.loads(c[3]) for c in self.calls if c[:3] == ("field", "8", name)]
+
+    def merged(self):
+        return self.field("merged") == [True]
+
+    def later(self):
+        """The finish runs again later in a script session: retry set, moved to open, no agent round."""
+        self.assertEqual(self.moves(), [("move", "8", "open")])
+        self.assertEqual(len(self.field("retry")), 1)
+        self.assertNotIn("merge", [c[2] for c in self.calls if c[0] == "section"])
+        self.assertFalse(self.merged())
+
+    # --- finish ---
+
+    def test_a_merge_that_changed_nothing_merges_without_tests(self):
+        self.finish()
+        self.assertEqual(self.tested, [])
+        self.assertTrue(self.merged())
+        self.assertIn(("slots", "release", "--force"), self.runs)
+        self.assertIn(("field", "8", "slot", "--remove"), self.calls)  # it holds the lock no more
+        # the event carries the PR's merge commit, not whatever dev's head is now
+        self.assertEqual(self.triggered, [["trigger", "run", "echo:merged-dev", "--", "chain/login", "m1"]])
+
+    def test_a_clean_merge_of_new_dev_commits_runs_the_tests_without_filler(self):
+        self.head, self.task["fields"]["merge_head"] = "bbb", "bbb"  # the script's merge, the agent added nothing
+        self.finish()
+        self.assertEqual(self.tested, [False])  # chain-end filled already
+        self.assertEqual(self.field("tested"), ["bbb"])
+        self.assertTrue(self.merged())
+
+    def test_after_conflicts_the_tests_run_with_the_filler(self):
+        self.head, self.task["fields"]["conflicts"] = "ccc", True
+        self.finish()
+        self.assertEqual(self.tested, [True])
+
+    def test_a_head_tested_already_is_not_tested_again(self):
+        self.head, self.task["fields"]["tested"] = "bbb", "bbb"
+        self.finish()
+        self.assertEqual(self.tested, [])
+        self.assertTrue(self.merged())
+
+    def test_red_tests_merge_nothing(self):
+        self.head, self.green = "bbb", False  # hand_in_tests sent it back (or blocked it)
+        self.finish()
+        self.assertFalse(self.merged())
+        self.assertEqual((self.runs, self.triggered), ([], []))
+
+    def test_dev_moving_during_the_tests_comes_in_and_is_tested(self):
+        self.head, self.inside = "bbb", [False, True]
+        self.finish()
+        self.assertEqual(self.brought, 2)  # fetched and merged again after the first test run
+        self.assertTrue(self.merged())
+
+    def test_dev_moving_with_conflicts_during_the_finish_goes_back(self):
+        self.inside, self.files = [False], ["a.txt"]
+        self.flow.bring_dev = lambda task, cwd: self.files if self.brought else (setattr(self, "brought", 1) or [])
+        self.finish()
+        (section,) = [c for c in self.calls if c[:3] == ("section", "8", "merge")]
+        self.assertIn("develop moved on and is merged into the chain again, with conflicts in:\na.txt", section[3])
+        self.assertEqual(self.moves(), [("move", "8", "repeat")])
+        self.assertFalse(self.merged())
+
+    def test_dev_that_keeps_moving_is_tried_later(self):
+        self.inside = [False]
+        self.finish()
+        self.later()
+        self.assertEqual(self.brought, self.flow.MAX_DEV_ROUNDS)
+        self.assertIn("moved on 3 times", self.field("retry")[0]["why"])
+
+    def test_a_refusal_with_nothing_new_on_dev_is_tried_later_without_the_agent(self):
+        self.why = "gh pr merge: Required status check \"ci\" is expected"
+        self.finish()
+        self.later()
+        self.assertEqual(self.field("merge_attempts"), [1])
+        self.assertEqual(self.field("retry")[0]["wait"], 60.0)
+
+    def test_the_wait_grows_with_the_attempts(self):
+        self.why, self.task["fields"]["merge_attempts"] = "gh pr merge: status check", 2
+        self.finish()
+        self.assertEqual(self.field("retry")[0]["wait"], 180.0)
+
+    def test_a_refusal_after_dev_moved_with_conflicts_goes_back(self):
+        self.why, self.files = "gh pr merge: not mergeable", ["a.txt"]
+        self.flow.bring_dev = lambda task, cwd: self.files if self.brought else (setattr(self, "brought", 1) or [])
+        self.finish()
+        (section,) = [c for c in self.calls if c[:3] == ("section", "8", "merge")]
+        self.assertIn("not mergeable", section[3])
+        self.assertIn("with conflicts in:\na.txt", section[3])
+        self.assertEqual(self.moves(), [("move", "8", "repeat")])
+
+    def test_a_closed_pr_is_blocked_at_once(self):
+        self.why, self.states = "gh pr merge: Pull request is closed", ["OPEN", "CLOSED"]
+        self.finish()
+        (move,) = self.moves()
+        self.assertEqual(move[:3], ("move", "8", "blocked"))
+        self.assertIn("is closed", move[4])
+
+    def test_a_permission_refusal_is_blocked_at_once(self):
+        self.why = "gh pr merge: GraphQL: viewer does not have permission to merge (403)"
+        self.finish()
+        (move,) = self.moves()
+        self.assertEqual(move[:3], ("move", "8", "blocked"))
+        self.assertIn("a person fixes", move[4])
+        self.assertEqual(self.brought, 1)  # only the look at dev before the tests
+
+    def test_a_base_branch_policy_is_blocked_at_once(self):
+        self.why = "gh pr merge: the base branch policy prohibits the merge"
+        self.finish()
+        self.assertEqual(self.moves()[0][:3], ("move", "8", "blocked"))
+
+    def test_a_head_pushed_meanwhile_is_tried_later(self):
+        self.why = "gh pr merge: GraphQL: Head branch was modified. Review and try the merge again."
+        self.finish()
+        self.later()
+
+    def test_git_or_gh_failing_is_tried_later(self):
+        self.why = self.flow.FlowError("git push: could not resolve host")
+        self.finish()
+        self.later()
+        self.assertIn("could not resolve host", self.field("retry")[0]["why"])
+
+    def test_the_fifth_attempt_is_blocked(self):
+        self.why, self.task["fields"]["merge_attempts"] = "gh pr merge: status check", 4
+        self.finish()
+        (move,) = self.moves()
+        self.assertEqual(move[:3], ("move", "8", "blocked"))
+        self.assertIn("could not be merged 5 times", move[4])
+
+    def test_a_pr_merged_already_only_does_what_follows(self):
+        self.states = ["MERGED"]
+        self.flow.merge_ready = lambda task, cwd: self.fail("nothing to check: it is merged")
+        self.finish()
+        self.assertEqual(len(self.triggered), 1)
+
+    def test_a_closed_pr_found_at_finish_is_blocked(self):
+        self.states = ["CLOSED"]
+        self.finish()
+        self.assertEqual(self.moves()[0][:3], ("move", "8", "blocked"))
+
+    def test_no_pr_is_blocked(self):
+        self.end["fields"] = {}
+        self.finish()
+        (move,) = self.moves()
+        self.assertEqual(move[:3], ("move", "8", "blocked"))
+
+    # --- after the merge ---
+
+    def test_after_the_merge_the_actuality_merge_says_conflicts(self):
+        self.task["fields"]["conflicts"] = True
+        self.flow.after_merge(self.task, "https://x/pr/1")
+        self.assertEqual(self.runs, [("tests", "merged", "chain/login", "--into", "develop", "--conflicts")])
+        self.assertEqual(self.field("actuality"), [True])
+        self.assertEqual(self.field("fired"), ["m1"])
+
+    def test_without_conflicts_the_plain_decay(self):
+        self.flow.after_merge(self.task, "https://x/pr/1")
+        self.assertEqual(self.runs, [("tests", "merged", "chain/login", "--into", "develop")])
+
+    def test_the_event_is_written_down_before_the_branch_goes(self):
+        self.flow.after_merge(self.task, "https://x/pr/1")
+        sections = [c[3] for c in self.calls if c[:3] == ("section", "8", "merged-dev")]
+        self.assertEqual(sections, ["echo:merged-dev chain/login m1: firing", "echo:merged-dev chain/login m1: fired"])
+        self.assertIn(("branch", "-D", "chain/login"), self.gits)
+
+    def test_without_the_merge_commit_from_gh_dev_s_head_says_so(self):
+        self.commit, self.head = "", "d1"
+        self.flow.after_merge(self.task, "https://x/pr/1")
+        self.assertEqual(self.triggered[0][-1], "d1")
+        section = [c for c in self.calls if c[:3] == ("section", "8", "merged-dev")][-1]
+        self.assertIn("gh did not name the merge commit", section[3])
+
+    def test_no_merge_commit_and_no_fetch_fires_nothing_and_keeps_the_branch(self):
+        self.commit, self.fetch_code = "", 1
+        self.flow.has_origin = lambda cwd: True
+        self.flow.after_merge(self.task, "https://x/pr/1")
+        self.assertEqual(self.triggered, [])
+        (section,) = [c for c in self.calls if c[:3] == ("section", "8", "merged-dev")]
+        self.assertIn("not fired", section[3])
+        self.assertIn("run mattflow finish-merge 8", section[3])
+        self.assertEqual(self.field("fired"), [])
+        self.assertNotIn(("push", "-q", "origin", "--delete", "chain/login"), self.gits)
+
+    def test_a_failing_subscriber_is_written_down_and_the_merge_stands(self):
+        self.trigger_code = 1
+        self.flow.after_merge(self.task, "https://x/pr/1")
+        section = [c for c in self.calls if c[:3] == ("section", "8", "merged-dev")][-1]
+        self.assertIn("trigger run echo:merged-dev -- chain/login m1", section[3])
+        self.assertIn("boom", section[3])
+        self.assertEqual(self.field("fired"), ["m1"])
+        self.assertEqual(self.moves(), [])
+
+    def test_each_step_once(self):
+        self.task["fields"].update(actuality=True, fired="m1")
+        self.flow.after_merge(self.task, "https://x/pr/1")
+        self.assertEqual((self.runs, self.triggered), ([], []))
+
+    # --- prepare, the script session, finish-merge ---
+
+    def prepare(self, **data):
+        self.task["status"] = "work"
+        del self.task["fields"]["slot"]
+        return self.flow.prepare_merge({"task": self.task, **data})
+
+    def test_another_merge_under_way_makes_it_wait(self):
+        self.others = [{"id": 9, "status": "done", "fields": {"slot": "s9"}}]  # its finish runs
+        self.assertEqual(self.prepare(), {"wait": "merge-dev #9 is merging into the dev branch"})
+        self.assertEqual(self.brought, 0)
+
+    def test_a_blocked_merged_or_unprepared_one_holds_nothing(self):
+        self.others = [{"id": 9, "status": "blocked", "fields": {"slot": "s9"}},
+                       {"id": 10, "status": "done", "fields": {"slot": "s10", "merged": True}},
+                       {"id": 11, "status": "open", "fields": {}},
+                       {"id": 8, "status": "work", "fields": {"slot": self.slot}}]  # itself
+        out = self.prepare()
+        self.assertIn("is merged for you when you hand in", out["input"])
+        self.assertEqual(self.brought, 1)
+
+    def test_of_two_open_ones_with_slots_the_earlier_goes_first(self):
+        # both blocked once, then moved back to open: they must not wait for each other
+        self.others = [{"id": 7, "status": "open", "fields": {"slot": "s7"}}]
+        self.assertEqual(self.prepare(), {"wait": "merge-dev #7 is merging into the dev branch"})
+        self.task["fields"]["slot"] = self.slot
+        self.others = [{"id": 9, "status": "open", "fields": {"slot": "s9"}}]
+        self.assertIn("input", self.prepare())
+
+    def test_a_retry_is_a_script_session(self):
+        self.task["fields"]["retry"] = {"why": "status check", "wait": 120}
+        out = self.prepare()
+        self.assertEqual((out["agent"], Path(out["model"]).name, out["input"]), ("script", "mattflow_tests.py",
+                                                                                   "merge-dev"))
+        self.assertEqual(self.brought, 0)
+
+    def test_a_pr_merged_already_needs_no_agent(self):
+        self.states = ["MERGED"]
+        self.assertEqual(self.prepare()["agent"], "script")
+
+    def test_the_script_session_waits_then_hands_in(self):
+        self.task["fields"]["retry"] = {"why": "x", "wait": 120}
+        self.flow.retry_merge(8)
+        self.assertEqual(self.calls[1:], [("sleep", 120.0), ("field", "8", "retry", "--remove"),
+                                          ("move", "8", "done")])
+
+    def test_finish_merge_runs_a_done_or_blocked_finish_again(self):
+        self.flow.finish_again("8")
+        self.assertEqual(self.field("retry"), [{"why": "by hand", "wait": 0}])
+        self.assertEqual(self.moves(), [("move", "8", "open")])
+        self.task["status"] = "work"
+        with self.assertRaises(self.flow.FlowError):
+            self.flow.finish_again("8")
+
+
+def load_refresh():
+    """mattrefresh.py from the bundle's sources, over a fresh mattflow (the module it imports as `flow`)."""
+    flow = load_flow()
+    saved = sys.modules.get("mattflow")
+    sys.modules["mattflow"] = flow
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "mattrefresh_unit", SOURCE / "bundles/matt-flow/files/scripts/mattrefresh.py")
+        refresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(refresh)
+    finally:
+        if saved is None:
+            del sys.modules["mattflow"]
+        else:
+            sys.modules["mattflow"] = saved
+    return refresh
+
+
+class TestsRefreshTests(unittest.TestCase):
+    """The tests-refresh task: what an echo:merged-dev drafts (a refresh, "make the tests faster"), and the refresh's
+    run (only the filler, on dev's head, its runs handed to dev without decay)."""
+
+    FILLER = ("filler: 3 test(s) by the lowest actuality on develop, shuffled\n"
+              "filler at abc123: 3 ran, 2 to fix (never red)\n"
+              "  failed: py:a.T.test_x\n"
+              "  flaky: py:a.T.test_y (failed with the others, passed alone; its runner ignores the order)\n")
+
+    def setUp(self):
+        self.refresh = load_refresh()
+        self.flow = f = self.refresh.flow
+        self.calls, self.runs, self.answers, self.listed, self.rows, self.gits = [], [], [], [], [], []
+        self.git_fails = None
+        self.task = {"id": 12, "type": "tests-refresh", "status": "work", "fields": {"slot": "slot12"}, "sections": []}
+        f.tasks = self.tasks
+        f.config = lambda: {}
+        f.has_tests = lambda: True
+        f.echo = self.echo
+        f.git = self.git
+        f.has_origin = lambda cwd: True
+        f.dev_branch = lambda: "develop"
+        f.worktree_of = lambda branch: None
+        self.refresh.tests_version = lambda: 12
+
+    def git(self, *a, **k):
+        self.gits.append(a)
+        if self.git_fails and a[:1] == (self.git_fails,):
+            raise self.flow.FlowError("git " + " ".join(a) + ": fatal: Not possible to fast-forward")
+        return "abc123"
+
+    def echo(self, *a, **k):
+        self.runs.append((a, k))
+        if a[:2] == ("tests", "list"):
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(self.rows), stderr="")
+        code, out = self.answers.pop(0) if self.answers else (0, "")
+        return types.SimpleNamespace(returncode=code, stdout=out, stderr="")
+
+    def tasks(self, *a):
+        self.calls.append(a)
+        if a[0] == "show":
+            return self.task
+        if a[0] == "list":
+            return self.listed
+        if a[0] == "add":
+            return {"id": 100 + len([c for c in self.calls if c[0] == "add"])}
+        if a[0] == "section" and a[1] == "12" and len(a) == 4:  # the task's own sections are read back
+            self.task["sections"] = [s for s in self.task["sections"] if s["name"] != a[2]] + [
+                {"name": a[2], "text": a[3]}]
+        return None
+
+    def row(self, name, actuality=0.0, speed="fast", median=1.0, problems=()):
+        return {"id": f"py:{name}", "speed": speed, "median": median, "actuality": actuality,
+                "problems": list(problems)}
+
+    def other(self, title, status, kind="task", updated="2026-12-10T00:00:00+00:00"):
+        return {"id": 5, "title": title, "status": status, "type": kind, "updated": updated}
+
+    def adds(self):
+        return [c for c in self.calls if c[0] == "add"]
+
+    def moves(self):
+        return [c for c in self.calls if c[0] == "move"]
+
+    def filler_run(self):
+        return next(r for r in self.runs if r[0][:2] == ("tests", "run"))
+
+    def merged(self, chain="chain/login", commit="m1"):
+        self.refresh.merged_dev(chain, commit)
+
+    # --- what a merge into dev drafts ---
+
+    def test_stale_tests_make_a_draft_refresh_task_without_a_tier(self):
+        self.rows = [self.row("a", 0.5), self.row("b", 0.6), self.row("c", 0.0, "slow")]
+        self.merged()
+        (add,) = self.adds()
+        self.assertEqual(add[1], "tests refresh: 2 test(s) at or below 0.5 on develop")
+        self.assertEqual(add[add.index("--type") + 1], "tests-refresh")
+        self.assertNotIn("--tier", add)  # it brings its own model: none
+        self.assertIn("commit m1", add[add.index("--body") + 1])
+        self.assertEqual(self.runs[0][0], ("tests", "list", "--json"))  # actuality on dev: the list's default
+        self.assertEqual([c for c in self.calls if c[0] == "list"], [("list",)])  # the tasks are read once
+
+    def test_tests_the_filler_cannot_pick_do_not_count(self):
+        self.rows = [self.row("a", 0.0, "very-slow"), self.row("b", 0.0, None), self.row("c", 0.0, problems=["no tag"]),
+                     self.row("d", 0.9)]
+        self.merged()
+        self.assertEqual(self.adds(), [])
+
+    def test_a_refresh_task_in_the_pool_holds_the_next_one_back(self):
+        self.rows = [self.row("a", 0.1)]
+        for status in ("draft", "open", "work", "repeat"):
+            self.listed = [self.other("tests refresh", status, "tests-refresh")]
+            self.merged()
+        self.assertEqual(self.adds(), [])
+
+    def test_a_blocked_or_finished_refresh_does_not_hide_stale_tests(self):
+        self.rows = [self.row("a", 0.1)]
+        for status in ("blocked", "done"):  # blocked: a failed run, nobody's work in progress
+            self.listed = [self.other("tests refresh", status, "tests-refresh")]
+            self.merged()
+        self.assertEqual(len(self.adds()), 2)
+
+    def test_a_dropped_draft_is_not_made_again_for_a_while(self):
+        self.rows = [self.row("a", 0.1)]
+        lately = datetime.now(timezone.utc).isoformat()
+        self.listed = [self.other("tests refresh", "dropped", "tests-refresh", lately)]
+        self.merged()
+        self.assertEqual(self.adds(), [])  # "not now", not "ask again after the next merge"
+        self.listed = [self.other("tests refresh", "dropped", "tests-refresh", "2020-01-01T00:00:00+00:00")]
+        self.merged()
+        self.assertEqual(len(self.adds()), 1)  # long ago
+
+    def test_the_pause_is_a_setting(self):
+        self.rows = [self.row("a", 0.1)]
+        self.flow.config = lambda: {"draft_pause_hours": 0}
+        self.listed = [self.other("tests refresh", "dropped", "tests-refresh")]
+        self.merged()
+        self.assertEqual(len(self.adds()), 1)
+
+    def test_no_stale_tests_no_draft(self):
+        self.rows = [self.row("a", 0.6), self.row("b", 1.0)]
+        self.merged()
+        self.assertEqual(self.adds(), [])
+
+    def test_without_the_tests_bundle_nothing_is_asked(self):
+        self.flow.has_tests = lambda: False
+        self.merged()
+        self.assertEqual((self.runs, self.calls), ([], []))
+
+    def test_a_tests_bundle_older_than_12_is_an_error_not_a_draft(self):
+        self.rows = [self.row("a", 0.1)]
+        for version in (11, 0):  # 0: not installed / no record
+            self.refresh.tests_version = lambda: version
+            with self.assertRaises(self.flow.FlowError) as e:
+                self.merged()
+            self.assertIn("needs 12", str(e.exception))
+            self.assertIn("bundle upgrade", str(e.exception))
+        self.assertEqual((self.runs, self.adds()), ([], []))  # nothing asked, nothing drafted
+
+    def test_a_failing_test_list_says_why(self):
+        self.echo = lambda *a, **k: types.SimpleNamespace(returncode=2, stdout="", stderr="usage: tests list: boom")
+        self.flow.echo = self.echo
+        with self.assertRaises(self.flow.FlowError) as e:
+            self.merged()
+        self.assertIn("`run tests list --json` failed: usage: tests list: boom", str(e.exception))
+        self.assertEqual(self.adds(), [])
+
+    def test_output_that_is_no_json_says_why(self):
+        self.flow.echo = lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="Traceback ...", stderr="")
+        with self.assertRaises(self.flow.FlowError) as e:
+            self.merged()
+        self.assertIn("Traceback", str(e.exception))
+
+    def test_fast_and_medium_over_70_percent_of_the_release_budget_draft_make_them_faster(self):
+        self.rows = [self.row("a", 1.0, "fast", 700.0), self.row("b", 1.0, "medium", 561.0),
+                     self.row("c", 1.0, "slow", 900.0)]  # 1261s of 1800s (slow is not counted)
+        self.merged()
+        (add,) = self.adds()
+        self.assertEqual(add[1], "make the tests faster")
+        self.assertEqual(add[add.index("--tier") + 1], "middle")
+        self.assertNotIn("--type", add)
+        body = add[add.index("--body") + 1]
+        self.assertIn("1261s", body)
+        self.assertIn("- py:a: 700.0s", body)
+        self.assertNotIn("py:c", body)
+
+    def test_at_70_percent_it_is_still_fast_enough(self):
+        self.rows = [self.row("a", 1.0, "fast", 1000.0), self.row("b", 1.0, "medium", 260.0)]  # 1260s = 70%
+        self.merged()
+        self.assertEqual(self.adds(), [])
+
+    def test_the_release_budget_is_a_setting(self):
+        self.flow.config = lambda: {"budget_release": 100}
+        self.rows = [self.row("a", 1.0, "fast", 71.0)]
+        self.merged()
+        self.assertEqual([a[1] for a in self.adds()], ["make the tests faster"])
+
+    def test_the_release_runs_in_parallel_so_the_sum_is_divided(self):
+        self.rows = [self.row("a", 1.0, "fast", 1500.0)]
+        self.flow.config = lambda: {"release_parallel": 2}  # 750s of 1800s
+        self.merged()
+        self.assertEqual(self.adds(), [])
+        self.flow.config = lambda: {"release_parallel": 1}
+        self.merged()
+        self.assertEqual(len(self.adds()), 1)
+
+    def test_one_make_the_tests_faster_while_it_is_not_gone(self):
+        self.rows = [self.row("a", 1.0, "fast", 1500.0)]
+        for status in ("draft", "blocked"):
+            self.listed = [self.other("make the tests faster", status)]
+            self.merged()
+        self.assertEqual(self.adds(), [])
+        self.listed = [self.other("make the tests faster", "done")]
+        self.merged()
+        self.assertEqual(len(self.adds()), 1)
+
+    def test_a_dropped_make_the_tests_faster_is_not_made_again_at_once(self):
+        self.rows = [self.row("a", 1.0, "fast", 1500.0)]
+        self.listed = [self.other("make the tests faster", "dropped")]  # updated: at the start of the day
+        self.flow.config = lambda: {"draft_pause_hours": 1e6}
+        self.merged()
+        self.assertEqual(self.adds(), [])
+
+    def test_both_drafts_in_one_merge(self):
+        self.rows = [self.row("a", 0.0, "fast", 1500.0)]
+        self.merged()
+        self.assertEqual([a[1] for a in self.adds()],
+                         ["tests refresh: 1 test(s) at or below 0.5 on develop", "make the tests faster"])
+
+    def test_the_event_script_is_bound_by_the_bundle(self):
+        meta = json.loads((SOURCE / "bundles/matt-flow/bundle.json").read_text(encoding="utf-8"))
+        self.assertIn(["echo:merged-dev", "scripts/mattrefresh.py", "merged-dev"], meta["triggers"])
+        kinds = json.loads((SOURCE / "bundles/matt-flow/files/scripts/tasks.d/matt-flow.json")
+                           .read_text(encoding="utf-8"))
+        self.assertIn("tests-refresh", kinds["own_model"])  # no tier needed: it runs without a model
+        self.assertEqual(kinds["types"]["tests-refresh"], "scripts/mattrefresh.py")
+
+    # --- the refresh's run ---
+
+    def test_prepare_gives_a_slot_on_its_own_branch_at_dev(self):
+        got = []
+        self.flow.slot_for = lambda name, branch, base: got.append((name, branch, base)) or Path("slot12")
+        out = self.refresh.prepare_refresh({"task": {"id": 12}})
+        self.assertEqual(got, [("refresh12", "refresh/12", "develop")])
+        self.assertEqual((out["agent"], out["cwd"], out["input"]), ("script", str(Path("slot12")), "tests-refresh"))
+        self.assertTrue(out["model"].endswith("mattrefresh.py"))  # the session is the script itself
+        self.assertIn(("field", "12", "slot", json.dumps(str(Path("slot12")))), self.calls)
+
+    def test_prepare_waits_when_all_slots_are_taken(self):
+        self.flow.slot_for = lambda *a: "all slots are taken"
+        self.assertEqual(self.refresh.prepare_refresh({"task": {"id": 12}}), {"wait": "all slots are taken"})
+
+    def test_prepare_refuses_an_old_tests_bundle_before_taking_a_slot(self):
+        self.refresh.tests_version = lambda: 9
+        self.flow.slot_for = lambda *a: self.fail("a slot was taken")
+        with self.assertRaises(self.flow.FlowError):
+            self.refresh.prepare_refresh({"task": {"id": 12}})
+
+    def test_the_run_is_only_the_filler_on_dev_s_head_within_the_budget(self):
+        self.answers = [(0, self.FILLER)]
+        self.refresh.run_refresh(12)
+        args, kwargs = self.filler_run()
+        self.assertEqual(args, ("tests", "run", "--task", "--budget", "600", "--fill"))  # nothing its own: filler only
+        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "very-slow", "ECHO_PR_BASE": "origin/develop"})
+        self.assertEqual(Path(kwargs["cwd"]), Path("slot12"))
+        self.assertIn(("fetch", "-q", "origin", "develop"), self.gits)
+        self.assertIn(("merge", "-q", "--ff-only", "origin/develop"), self.gits)  # a slot kept from an earlier try
+
+    def test_the_budget_is_a_setting(self):
+        self.flow.config = lambda: {"budget_refresh": 90}
+        self.answers = [(0, self.FILLER)]
+        self.refresh.run_refresh(12)
+        self.assertEqual(self.filler_run()[0][3:5], ("--budget", "90"))
+
+    def test_each_failure_becomes_a_draft_fix_task_with_no_chain(self):
+        self.answers = [(0, self.FILLER)]
+        self.listed = [{"id": 50, "title": "fix test py:a.T.test_y: it is flaky", "status": "draft"}]
+        self.refresh.run_refresh(12)
+        (add,) = self.adds()
+        self.assertEqual(add[1], "fix test py:a.T.test_x: it fails")
+        self.assertEqual(add[add.index("--tier") + 1], "middle")
+        self.assertEqual([add[i + 1] for i, w in enumerate(add) if w == "--label"], ["tests"])  # no chain label
+        body = add[add.index("--body") + 1]
+        self.assertIn("The filler of the tests refresh (task #12)", body)
+        self.assertIn("at commit abc123", body)
+        (again,) = [c for c in self.calls if c[:3] == ("section", "50", "seen again")]
+        self.assertTrue(again[3].startswith("tests refresh (task #12) at commit abc123: flaky: py:a.T.test_y"))
+        (result,) = [c for c in self.calls if c[:3] == ("section", "12", "result")]
+        self.assertEqual(result[3].splitlines()[0], "filler at abc123: 2 to fix")
+        self.assertIn("failed: py:a.T.test_x: draft task #101", result[3])
+
+    def test_its_runs_go_to_dev_without_decay_then_the_slot_and_branch_go(self):
+        self.answers = [(0, self.FILLER)]
+        self.refresh.run_refresh(12)
+        self.assertIn(("tests", "merged", "refresh/12", "--into", "develop", "--no-decay"), [a for a, k in self.runs])
+        release = next(r for r in self.runs if r[0][:2] == ("slots", "release"))
+        self.assertEqual(release[0], ("slots", "release", "--force"))
+        self.assertIn(("branch", "-D", "refresh/12"), self.gits)
+        self.assertEqual(self.moves(), [("move", "12", "done")])
+
+    def test_the_branch_stays_when_a_folder_still_holds_it(self):
+        self.answers = [(0, self.FILLER)]
+        self.flow.worktree_of = lambda branch: Path("slot12")
+        self.refresh.run_refresh(12)
+        self.assertNotIn(("branch", "-D", "refresh/12"), self.gits)
+
+    def test_a_failing_actuality_merge_blocks_and_keeps_the_branch_and_the_slot(self):
+        self.answers = [(0, self.FILLER), (2, "unrecognized arguments: --no-decay")]  # an older tests bundle
+        self.refresh.run_refresh(12)
+        (move,) = self.moves()
+        self.assertEqual(move[:3], ("move", "12", "blocked"))
+        (merged,) = [c for c in self.calls if c[:3] == ("section", "12", "merged")]
+        self.assertIn("unrecognized arguments: --no-decay", merged[3])
+        self.assertEqual([r for r in self.runs if r[0][:2] == ("slots", "release")], [])  # the runs are on the branch
+        self.assertNotIn(("branch", "-D", "refresh/12"), self.gits)
+        self.assertEqual([c for c in self.calls if c[:3] == ("section", "12", "result")], [])
+
+    def test_the_merge_tried_again_does_not_run_the_filler_again(self):
+        self.answers = [(0, self.FILLER), (2, "boom")]
+        self.refresh.run_refresh(12)  # the merge fails: blocked
+        self.assertIn(("field", "12", "ran", "true"), self.calls)
+        self.task["fields"]["ran"] = True  # a person fixed the cause, the task runs again
+        self.runs.clear()
+        self.calls.clear()
+        self.answers = [(0, "")]
+        self.refresh.run_refresh(12)
+        self.assertEqual([r[0][:2] for r in self.runs if r[0][:2] == ("tests", "run")], [])
+        self.assertEqual(self.adds(), [])  # the fix tasks were made once
+        (result,) = [c for c in self.calls if c[:3] == ("section", "12", "result")]
+        self.assertEqual(result[3].splitlines()[0], "filler at abc123: 2 to fix")
+        self.assertEqual(self.moves(), [("move", "12", "done")])
+
+    def test_a_filler_that_did_not_run_blocks_the_task_and_hands_nothing_in(self):
+        self.answers = [(2, "usage: tests run ... unrecognized arguments: --fill")]
+        self.refresh.run_refresh(12)
+        (section,) = [c for c in self.calls if c[:3] == ("section", "12", "filler")]
+        self.assertIn("The filler did not run (exit code 2: a tests bundle older than 9", section[3])
+        (move,) = self.moves()
+        self.assertEqual(move[:3], ("move", "12", "blocked"))
+        self.assertEqual([r for r in self.runs if r[0][:2] in (("tests", "merged"), ("slots", "release"))], [])
+        self.assertEqual(self.adds(), [])
+
+    def test_nothing_to_fix_is_a_result_too(self):
+        self.answers = [(0, "filler at abc123: 3 ran, all passed (never red)\n")]
+        self.refresh.run_refresh(12)
+        (result,) = [c for c in self.calls if c[:3] == ("section", "12", "result")]
+        self.assertEqual(result[3], "filler at abc123: nothing to fix")
+        self.assertEqual(self.moves(), [("move", "12", "done")])
+
+    def test_a_slot_that_cannot_fast_forward_blocks_the_task_and_is_kept(self):
+        self.git_fails = "merge"  # a kept slot that diverged from dev
+        self.answers = [(0, self.FILLER)]
+        with mock.patch.dict(sys.modules, {"mattflow_tests": types.SimpleNamespace(beat=lambda stop: None)}), \
+                mock.patch.dict(os.environ, {"ECHO_TASK_SCOPE": "12"}), \
+                mock.patch.object(sys, "stdin", io.StringIO("")):
+            self.assertEqual(self.refresh.run_as_agent(), 0)
+        (move,) = self.moves()
+        self.assertEqual(move[:3], ("move", "12", "blocked"))
+        self.assertIn("fast-forward", move[4])
+        self.assertEqual([r for r in self.runs if r[0][:2] in (("tests", "run"), ("slots", "release"))], [])
+        self.assertNotIn(("branch", "-D", "refresh/12"), self.gits)
+
+    def test_the_session_is_the_script_itself(self):
+        got = []
+        self.refresh.run_refresh = got.append
+        with mock.patch.dict(sys.modules, {"mattflow_tests": types.SimpleNamespace(beat=lambda stop: None)}), \
+                mock.patch.dict(os.environ, {"ECHO_TASK_SCOPE": "12"}), \
+                mock.patch.object(sys, "stdin", io.StringIO("the prompt")):
+            self.assertEqual(self.refresh.run_as_agent(), 0)
+        self.assertEqual(got, [12])
+
+    def test_the_event_is_a_command_of_the_script(self):
+        got = []
+        self.refresh.merged_dev = lambda *a: got.append(a)
+        streams = (io.TextIOWrapper(io.BytesIO()), io.TextIOWrapper(io.BytesIO()))  # main() reconfigures them
+        with mock.patch.object(sys, "stdout", streams[0]), mock.patch.object(sys, "stderr", streams[1]):
+            self.assertEqual(self.refresh.main(["merged-dev", "chain/login", "m1"]), 0)
+        self.assertEqual(got, [("chain/login", "m1")])
+
+    def test_an_error_of_the_event_is_a_failed_script_with_its_cause(self):
+        def boom(*a):
+            raise self.flow.FlowError("the cause")
+        self.refresh.merged_dev = boom
+        streams = (io.TextIOWrapper(io.BytesIO()), io.TextIOWrapper(io.BytesIO()))
+        with mock.patch.object(sys, "stdout", streams[0]), mock.patch.object(sys, "stderr", streams[1]):
+            self.assertEqual(self.refresh.main(["merged-dev", "chain/login", "m1"]), 1)
+            streams[1].flush()
+            self.assertIn("mattrefresh: the cause", streams[1].buffer.getvalue().decode())
+
+
+class MergedDevEndToEndTests(unittest.TestCase):
+    """echo:merged-dev through the real trigger, `tests` and task store: a stale test makes one draft refresh without a
+    tier, the same merge again makes no second one."""
+
+    @classmethod
+    def setUpClass(cls):
+        from tests.test_tests import FAKE_ADAPTER
+        cls.template = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls.template.cleanup)
+        repo = Path(cls.template.name).resolve() / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        install(SOURCE, repo, ["matt-flow", "tests"])
+        (repo / "_echo/config.json").write_text(json.dumps(
+            {"tiers": {t: {"agent": "claude", "model": "m-" + t} for t in ("junior", "middle", "senior")}}),
+            encoding="utf-8")
+        adapters = repo / "_echo/scripts/test-adapters"
+        adapters.mkdir(exist_ok=True)
+        (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
+        (repo / "t.fake").write_text("t1\nt2\n", encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "--no-verify", "-m", "echo")
+        cls.installed = repo
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name).resolve() / "repo"
+        shutil.copytree(self.installed, self.repo)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("ECHO_")}
+        self.env["FAKE_RUN_LOG"] = str(Path(tmp.name).resolve() / "runs.log")  # the fake adapter logs each call there
+
+    def echo(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "_echo/echo.py", *args], cwd=self.repo, capture_output=True,
+                              text=True, encoding="utf-8", env=self.env, timeout=120)
+
+    def listed(self) -> list[dict]:
+        return json.loads(self.echo("run", "tasks", "list", "--json").stdout)
+
+    def test_a_merge_with_a_stale_test_drafts_one_refresh_and_not_a_second(self):
+        r = self.echo("run", "tests", "run")  # measures both: fast
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        actuality = self.repo / ".git/echo-tests/actuality.json"
+        actuality.write_text(json.dumps({"main": {"tests": {"fake:t1": 0.2, "fake:t2": 0.9}}}), encoding="utf-8")
+        r = self.echo("trigger", "run", "echo:merged-dev", "--", "chain/login", "abc123")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        (task,) = self.listed()
+        self.assertEqual((task["type"], task["status"]), ("tests-refresh", "draft"))  # never released by itself
+        self.assertEqual(task["title"], "tests refresh: 1 test(s) at or below 0.5 on main")
+        r = self.echo("trigger", "run", "echo:merged-dev", "--", "chain/other", "def456")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.listed()), 1)
+
+    def test_all_above_the_line_makes_no_draft(self):
+        r = self.echo("run", "tests", "run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        actuality = self.repo / ".git/echo-tests/actuality.json"
+        actuality.write_text(json.dumps({"main": {"tests": {"fake:t1": 0.6, "fake:t2": 0.9}}}), encoding="utf-8")
+        r = self.echo("trigger", "run", "echo:merged-dev", "--", "chain/login", "abc123")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.listed(), [])
+
+
+class PlanModelTests(unittest.TestCase):
+    """A plan names its unit and a model for every task; a project without the tiers cannot plan."""
+
+    @classmethod
+    def setUpClass(cls):  # the install is the same for every test: made once, copied into each test's folder
+        cls.template = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls.template.cleanup)
+        repo = Path(cls.template.name).resolve() / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        install(SOURCE, repo, ["matt-flow"])
+        cls.installed = repo
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.repo = self.tmp / "repo"
+        shutil.copytree(self.installed, self.repo)
+        self.config({t: {"agent": "claude", "model": "m-" + t} for t in ("junior", "middle", "senior")})
+
+    def config(self, tiers):
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers} if tiers else {}), encoding="utf-8")
+
+    def plan(self, **over) -> subprocess.CompletedProcess:
+        body = {"name": "p", "unit": "one result", "tasks": [{"key": "a", "title": "A", "tier": "junior", "body": "x"}]}
+        body.update(over)
+        (self.tmp / "plan.json").write_text(json.dumps(body), encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE")}
+        return subprocess.run([sys.executable, "_echo/echo.py", "run", "mattflow", "plan", str(self.tmp / "plan.json")],
+                              cwd=self.repo, capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
+
+    def tasks(self) -> list[dict]:
+        env = {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE")}
+        r = subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", "list", "--json"], cwd=self.repo,
+                           capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
+        return json.loads(r.stdout)
+
+    def refused(self, r, *words):
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        for w in words:
+            self.assertIn(w, r.stderr)
+        self.assertEqual(self.tasks(), [])  # nothing half made
+
+    def test_a_plan_without_a_unit_is_refused(self):
+        self.refused(self.plan(unit=""), "unit")
+        self.refused(self.plan(unit=None), "unit")
+
+    def test_a_task_without_a_tier_is_refused(self):
+        self.refused(self.plan(tasks=[{"key": "a", "title": "A"}]), "needs a", "tier")
+
+    def test_an_agent_without_a_model_is_no_model(self):
+        self.refused(self.plan(tasks=[{"key": "a", "title": "A", "agent": "codex"}]), "tier")
+
+    def test_an_unknown_tier_is_refused(self):
+        self.refused(self.plan(tasks=[{"key": "a", "title": "A", "tier": "genius"}]), "genius")
+
+    def test_a_config_without_tiers_is_refused_before_anything_is_made(self):
+        self.config(None)
+        self.refused(self.plan(), "no model tiers", "junior")
+
+    def test_a_config_missing_a_tier_names_it(self):
+        self.config({"junior": {"agent": "claude", "model": "haiku"}, "middle": {"agent": "claude"}})
+        self.refused(self.plan(), "middle")
+
+    def test_a_direct_agent_and_model_is_enough(self):
+        r = self.plan(tasks=[{"key": "a", "title": "A", "agent": "codex", "model": "gpt-5"}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        work = self.tasks()[0]
+        self.assertEqual(work["fields"]["agent"], "codex")
+        self.assertNotIn("tier", work["fields"])
+
+
+    def test_a_tier_with_an_agent_or_a_model_is_refused(self):
+        for extra in ({"agent": "codex"}, {"model": "gpt-5"}, {"agent": "codex", "model": "gpt-5"}):
+            self.refused(self.plan(tasks=[{"key": "a", "title": "A", "tier": "junior", **extra}]), "tier")
+
+    def test_a_direct_pair_is_for_the_work_only_its_check_is_middle(self):
+        r = self.plan(tasks=[{"key": "a", "title": "A", "agent": "codex", "model": "gpt-5"}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        work = next(t for t in self.tasks() if t["type"] == "work")
+        check = next(t for t in self.tasks() if t["type"] == "owner-check")
+        self.assertEqual((work["fields"]["agent"], work["fields"]["model"]), ("codex", "gpt-5"))
+        self.assertEqual([check["fields"].get(k) for k in ("tier", "agent", "model")], ["middle", None, None])
+
+    def test_the_owner_check_is_never_below_middle(self):
+        r = self.plan(tasks=[{"key": "a", "title": "A", "tier": "junior"}, {"key": "b", "title": "B", "tier": "senior"}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        by_type = {}
+        for t in self.tasks():
+            by_type.setdefault(t["type"], []).append(t["fields"].get("tier"))
+        self.assertEqual(by_type["work"], ["junior", "senior"])
+        self.assertEqual(by_type["owner-check"], ["middle", "senior"])
+
+    def test_the_unit_is_in_each_work_task(self):
+        r = self.plan(unit="one result, one check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        work = next(t for t in self.tasks() if t["type"] == "work")
+        self.assertEqual([s["text"] for s in self.show(work["id"])["sections"] if s["name"] == "unit"],
+                         ["one result, one check"])
+
+    def show(self, tid) -> dict:
+        env = {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE")}
+        r = subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", "show", str(tid), "--json"], cwd=self.repo,
+                           capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
+        return json.loads(r.stdout)
+
+
+class OwnerCheckTierTests(unittest.TestCase):
+    def setUp(self):
+        self.flow = load_flow()
+
+    def test_the_check_is_the_works_tier_but_at_least_middle(self):
+        self.assertEqual([self.flow.check_tier(t) for t in ("junior", "middle", "senior")],
+                         ["middle", "middle", "senior"])
+
+    def test_the_owner_check_reads_the_unit(self):
+        work = {"id": 1, "title": "W", "fields": {"chain": "chain/x", "slot": "s"},
+                "sections": [{"name": "unit", "text": "ONE-UNIT-TEXT"}]}
+        text = self.flow.check_input({"id": 2, "fields": {}}, work)
+        self.assertIn("ONE-UNIT-TEXT", text)
+        self.assertIn("one unit", text)
+
+
+class FindingsModelTests(unittest.TestCase):
+    """The model that filters the findings: the tier junior, or both of the two settings, never a hidden default."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.flow = load_flow()
+        self.flow.root = lambda: Path(tmp.name)
+        (Path(tmp.name) / "_echo").mkdir()
+        (Path(tmp.name) / "_echo/config.json").write_text(json.dumps({"tiers": {
+            "junior": {"agent": "codex", "model": "mini"}, "middle": {"agent": "claude", "model": "sonnet"},
+            "senior": {"agent": "claude", "model": "opus"}}}), encoding="utf-8")
+
+    def test_without_settings_the_tier_junior_filters(self):
+        self.assertEqual(self.flow.findings_model({}), {"backend": "codex", "model": "mini"})
+
+    def test_both_settings_override_the_tier(self):
+        got = self.flow.findings_model({"findings_agent": "script", "findings_model": "pick.py"})
+        self.assertEqual(got, {"backend": "script", "model": "pick.py"})
+
+    def test_one_setting_alone_is_refused(self):
+        for cfg in ({"findings_agent": "claude"}, {"findings_model": "haiku"}):
+            with self.assertRaisesRegex(self.flow.FlowError, "alone"):
+                self.flow.findings_model(cfg)
+
+
+class ReleaseTests(unittest.TestCase):
+    """release's prepare and finish on stand-ins: one at a time, only in a slot; the bump is checked before the tests;
+    the unmeasured tests, every test but very-slow, then the `staging` ones, in one budget; over it the agent makes them
+    faster (3 rounds, then blocked); red goes back (5 rounds); an empty gate never passes; green goes to staging; dev
+    moving keeps coming in; a rerun after a block goes straight to the staging step. The release works on its own
+    branch release/<id>; a blocked one holds the next; a merge-dev and a release's gate exclude each other."""
+
+    GREEN = "3 passed or skipped, 0 failed or not run"
+
+    def setUp(self):
+        self.flow = f = load_flow()
+        self.calls, self.runs, self.versions, self.staged, self.answers, self.other = [], [], [], [], [], []
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "repo"
+        self.slot = str(self.root.parent / "repo.slots" / "1")
+        self.task = {"id": 5, "type": "release", "status": "done", "deps": [], "sections": [],
+                     "fields": {"slot": self.slot, "tier": "senior"}}
+        self.others, self.version_code, self.conflicts, self.pushed = [], 0, [], [True]
+        self.branch, self.listed, self.head, self.settings = "release/5", ["[1, 2, 3]"], "h1", {}
+        f.tasks = self.tasks
+        f.config = lambda: self.settings
+        f.root = lambda: self.root
+        f.dev_branch = lambda: "develop"
+        f.staging_branch = lambda: "main"
+        f.has_tests = lambda: True
+        f.has_origin = lambda cwd: False
+        f.uncommitted = lambda task, cwd: True
+        f.echo = self.echo
+        f.version_cmd = self.version_cmd
+        f.release_dev = lambda cwd, dev: self.conflicts.pop(0) if self.conflicts else []
+        f.push_dev = lambda cwd, dev: self.pushed.pop(0) if len(self.pushed) > 1 else self.pushed[0]
+        f.to_staging = lambda task, cwd, dev, commit: self.staged.append((dev, commit))
+        f.slot_for = lambda *a: self.calls.append(("slot_for", *a)) or Path(self.slot)
+        f.git = self.git
+
+    def git(self, *a, **k):
+        if a[:2] == ("branch", "--show-current"):
+            return self.branch
+        if a[:2] == ("rev-parse", "HEAD"):
+            return self.head
+        return ""
+
+    def tasks(self, *a):
+        self.calls.append(a)
+        if a[0] == "show":
+            return self.task
+        if a[0] == "list":
+            return [t for t in self.others if t.get("type", "release") == a[2]]
+        return None
+
+    def echo(self, *a, **k):
+        if a[:2] == ("tests", "list"):
+            listed = "[]" if "--unmeasured" in a else self.listed.pop(0) if len(self.listed) > 1 else self.listed[0]
+            return types.SimpleNamespace(returncode=0, stdout=listed, stderr="")
+        if a[:2] != ("tests", "run"):
+            self.other.append(a)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.runs.append((a, k))
+        code, out = self.answers.pop(0) if self.answers else (0, self.GREEN)
+        return types.SimpleNamespace(returncode=code, stdout=out, stderr="")
+
+    def version_cmd(self, where, *args):
+        self.versions.append(args)
+        return types.SimpleNamespace(returncode=self.version_code, stdout="", stderr="semver needs a bump")
+
+    def finish(self):
+        self.flow.finish_release({"task": {"id": 5}})
+
+    def sent_back(self, name="tests") -> str:
+        (section,) = [c for c in self.calls if c[:3] == ("section", "5", name)]
+        self.assertIn(("move", "5", "repeat"), self.calls)
+        return section[3]
+
+    def blocked(self) -> str:
+        (move,) = [c for c in self.calls if c[:3] == ("move", "5", "blocked")]
+        return move[4]
+
+    def test_the_unmeasured_then_every_test_but_very_slow_then_the_staging_ones_in_one_budget(self):
+        self.finish()
+        (first, k1), (second, k2), (third, k3) = self.runs
+        self.assertEqual(first, ("tests", "run", "--unmeasured", "--budget", "1800"))  # no settings: 30 minutes
+        self.assertEqual(second[:4], ("tests", "run", "--not", "very-slow"))
+        self.assertEqual(third[:4], ("tests", "run", "--tag", "staging"))  # any speed: very-slow too
+        self.assertLessEqual(float(third[third.index("--budget") + 1]), 1800)
+        self.assertEqual((k1["env"], k2["env"], k3["env"]), ({}, {}, {}))  # no speed left out, no --task base
+        self.assertEqual(self.staged, [("develop", "h1")])
+        self.assertIn(("field", "5", "tested", '"h1"'), self.calls)  # a rerun goes straight to the staging step
+        self.assertIn(("tests", "merged", "release/5", "--into", "develop"), self.other)  # its runs count for dev
+        (gate,) = [c for c in self.calls if c[:3] == ("section", "5", "gate")]
+        self.assertIn("9 test(s) ran", gate[3])
+
+    def test_the_bump_is_checked_before_the_tests(self):
+        self.task["fields"]["bump"] = "minor"
+        self.version_code = 1
+        self.finish()
+        self.assertEqual(self.versions, [("next", "--bump", "minor")])
+        self.assertIn("semver needs a bump", self.sent_back("version"))
+        self.assertEqual((self.runs, self.staged), ([], []))
+
+    def test_nothing_to_release_still_runs_the_tests(self):
+        self.version_code = 3
+        self.finish()
+        self.assertEqual((len(self.runs), len(self.staged)), (3, 1))
+
+    def test_over_the_budget_the_agent_makes_the_tests_faster_or_says_it_is_load(self):
+        self.answers = [(3, "killed at 1800s")]
+        self.finish()
+        self.assertEqual(len(self.runs), 1)  # the others do not run after a kill
+        text = self.sent_back()
+        self.assertIn("faster in this folder", text)
+        self.assertIn("can be load", text)
+        self.assertIn("round 1 of 3", text)
+        self.assertEqual(self.staged, [])
+
+    def test_the_third_time_over_the_budget_is_blocked_and_its_count_starts_again(self):
+        self.task["fields"]["over_rounds"] = 2
+        self.answers = [(0, self.GREEN), (3, "killed")]
+        self.finish()
+        self.assertIn("went over 1800s 3 times", self.blocked())
+        self.assertNotIn(("move", "5", "repeat"), self.calls)
+        self.assertIn(("field", "5", "over_rounds", "0"), self.calls)  # reopened, it gets its rounds anew
+
+    def test_the_budget_running_out_while_too_slow_ones_run_alone_is_over_it(self):
+        self.settings = {"budget_release": 1}
+        self.answers = [(1, ChainEndTests.SLOW)]
+        self.finish()
+        self.assertEqual(len(self.runs), 1)  # less than RERUN_FLOOR left: nothing runs alone
+        self.assertIn("round 1 of 3", self.sent_back())
+        self.assertNotIn(("field", "5", "slow_rounds", "1"), self.calls)
+
+    def test_alone_cut_at_the_end_of_the_budget_is_over_it(self):
+        self.flow.suite = lambda *a, **k: (self.flow.OVER, "killed")
+        rc, out, slow_only = self.flow.alone(Path(self.slot), "", 1, ChainEndTests.SLOW, 600, never=(),
+                                             budget_is_over=True)
+        self.assertEqual((rc, slow_only), (self.flow.OVER, False))
+        self.assertIn("cut at the end of the budget", out)
+
+    def test_red_goes_back_five_times_then_blocks(self):
+        self.answers = [(1, "FAIL: test_x\n1 passed or skipped, 1 failed or not run")]
+        self.finish()
+        self.assertIn("FAIL: test_x", self.sent_back())
+        self.assertIn("round 1 of 5", self.sent_back())
+        self.assertEqual((self.staged, self.versions), ([], [("next",)]))  # no merge into staging, no version
+        self.calls.clear()
+        self.task["fields"]["test_rounds"] = 4
+        self.answers = [(1, "FAIL: test_x\n1 passed or skipped, 1 failed or not run")]
+        self.finish()
+        self.assertIn("failed 5 times", self.blocked())
+
+    def test_too_slow_only_runs_again_alone_with_no_speed_left_out(self):
+        self.answers = [(1, ChainEndTests.SLOW), (0, "1 passed")]
+        self.finish()
+        (alone, kwargs) = self.runs[1]
+        self.assertEqual(alone[:4], ("tests", "run", "--id", "py:a.T.test_z"))
+        self.assertEqual(kwargs["env"], {})  # a slow test is run alone too
+        self.assertEqual(len(self.staged), 1)
+
+    def test_no_tests_bundle_is_never_green(self):
+        self.flow.has_tests = lambda: False
+        self.finish()
+        self.assertIn("tests bundle is not installed", self.blocked())
+        self.assertEqual((self.runs, self.staged), ([], []))
+
+    def test_a_gate_that_ran_no_test_is_never_green(self):
+        self.answers = [(0, "0 passed or skipped, 0 failed or not run")] * 3
+        self.finish()
+        self.assertIn("ran no test", self.blocked())
+        self.assertEqual(self.staged, [])
+
+    def test_a_test_left_unmeasured_is_never_green(self):
+        self.answers = [(0, self.GREEN), (0, "1 unmeasured test(s) not selected (very-slow until ...)\n" + self.GREEN)]
+        self.finish()
+        self.assertIn("unmeasured", self.blocked())
+        self.assertEqual(self.staged, [])
+
+    def test_fewer_tests_than_at_the_start_blocks_and_the_commits_are_written_down(self):
+        self.task["fields"].update(test_count=5, start="h0")
+        self.finish()
+        self.assertIn("5 tests at the start of the release, 3 now", self.blocked())
+        self.assertTrue([c for c in self.calls if c[:3] == ("section", "5", "commits")])
+        self.assertEqual(self.staged, [])
+
+    def test_dev_moving_with_conflicts_goes_back(self):
+        self.conflicts = [["a.py"]]
+        self.finish()
+        self.assertIn("a.py", self.sent_back("merge"))
+        self.assertEqual(self.runs, [])
+
+    def test_dev_moved_before_the_push_is_tested_again(self):
+        self.pushed = [False, True]
+        self.finish()
+        self.assertEqual(len(self.runs), 6)
+        self.assertEqual(len(self.staged), 1)
+
+    def test_dev_that_keeps_moving_is_blocked(self):
+        self.pushed = [False]
+        self.finish()
+        self.assertIn("moved on 3 times", self.blocked())
+        self.assertEqual(self.staged, [])
+
+    def test_released_once(self):
+        self.task["fields"]["released"] = True
+        self.finish()
+        self.assertEqual((self.runs, self.versions), ([], []))
+
+    def test_a_folder_not_on_its_branch_blocks(self):
+        self.branch = "main"  # a block in the staging step left it there
+        self.finish()
+        self.assertIn("not release/5", self.blocked())
+        self.assertEqual((self.runs, self.staged), ([], []))
+
+    def test_a_rerun_with_the_tested_commit_goes_straight_to_the_staging_step(self):
+        self.task["fields"]["tested"] = "h1"
+        self.finish()
+        self.assertEqual((self.runs, self.versions, self.staged), ([], [], [("develop", "h1")]))
+
+    def test_a_tested_commit_the_folder_moved_from_blocks(self):
+        self.task["fields"]["tested"] = "h0"
+        self.finish()
+        self.assertIn("moved from the tested commit", self.blocked())
+        self.assertEqual(self.staged, [])
+
+    def test_finish_release_by_hand_reopens_a_blocked_release_for_a_script_session(self):
+        self.task["status"] = "blocked"
+        self.flow.finish_release_again("5")
+        self.assertIn(("field", "5", "retry", json.dumps({"why": "by hand", "wait": 0})), self.calls)
+        self.assertIn(("move", "5", "open"), self.calls)
+        self.task["fields"]["retry"] = {"why": "by hand", "wait": 0}
+        out = self.flow.prepare_release({"task": self.task})
+        self.assertEqual((out["agent"], out["cwd"]), ("script", self.slot))
+        self.task["fields"]["released"] = True
+        with self.assertRaises(self.flow.FlowError):
+            self.flow.finish_release_again("5")
+        self.task.update(type="work", fields={})
+        with self.assertRaises(self.flow.FlowError):
+            self.flow.finish_release_again("5")
+
+    def test_another_release_under_way_makes_it_wait(self):
+        self.others = [{"id": 4, "status": "work", "fields": {"slot": "x"}},
+                       {"id": 3, "status": "dropped", "fields": {"slot": "y"}}]
+        self.assertIn("#4", self.flow.prepare_release({"task": self.task})["wait"])
+        self.others = self.others[1:]
+        out = self.flow.prepare_release({"task": self.task})
+        self.assertIn(("slot_for", "release5", "release/5", "develop"), self.calls)  # its own branch from dev
+        self.assertEqual(out["cwd"], self.slot)
+        self.assertIn("bump patch", out["input"])
+        self.assertIn(("field", "5", "start", '"h1"'), self.calls)
+        self.assertIn(("field", "5", "test_count", "3"), self.calls)
+
+    def test_a_blocked_release_holds_the_next_and_the_next_says_so(self):
+        self.others = [{"id": 4, "status": "blocked", "fields": {"slot": "x"}}]
+        out = self.flow.prepare_release({"task": self.task})
+        self.assertIn("finish-release 4", out["wait"])
+        self.assertIn(("section", "5", "waits", out["wait"]), self.calls)  # the person sees it on the task
+        self.assertNotIn("slot_for", [c[0] for c in self.calls])
+        self.others = [{"id": 4, "status": "dropped", "fields": {"slot": "x"}}]
+        self.task["sections"] = [{"name": "waits", "text": out["wait"]}]
+        self.assertEqual(self.flow.prepare_release({"task": self.task})["cwd"], self.slot)
+        self.assertIn(("section", "5", "waits", "--remove"), self.calls)
+
+    def test_a_merge_into_dev_under_way_makes_the_release_wait(self):
+        self.others = [{"id": 7, "type": "merge-dev", "status": "work", "fields": {"slot": "x"}}]
+        self.assertIn("merge-dev #7", self.flow.prepare_release({"task": self.task})["wait"])
+
+    def test_a_merge_dev_waits_while_a_release_s_gate_runs(self):
+        merge = {"id": 9, "type": "merge-dev", "status": "open", "deps": [], "sections": [],
+                 "fields": {"chain": "chain/x"}}
+        self.others = [{"id": 4, "status": "done", "fields": {"slot": "x"}}]
+        self.assertIn("release #4", self.flow.prepare_merge({"task": merge})["wait"])
+        self.others[0]["fields"]["tested"] = "h1"  # pushed to dev: chains may land again
+        self.assertIsNone(self.flow.release_gate(merge))
+        self.others = [{"id": 4, "status": "blocked", "fields": {"slot": "x"}}]  # a blocked one holds no chain
+        self.assertIsNone(self.flow.release_gate(merge))
+
+    def test_tests_dev_removed_meanwhile_do_not_count_against_the_release(self):
+        self.task["fields"].update(test_count=5, start="h0")
+        self.listed = ["[1, 2, 3, 4, 5]", "[1, 2, 3]"]  # before and after dev came in: a teammate removed two
+
+        def bring(cwd, dev):
+            self.head = "h2"
+            return []
+        self.flow.release_dev = bring
+        self.finish()
+        self.assertIn(("field", "5", "test_count", "3"), self.calls)
+        self.assertNotIn("move", [c[0] for c in self.calls])
+        self.assertEqual(len(self.staged), 1)
+
+    def test_back_merges_dev_that_moved_and_pushes_again(self):
+        self.flow.contains = lambda cwd, ref: True
+        self.pushed = [False, True]
+        self.flow.back(self.task, Path(self.slot), "develop", "main", "h2")
+        self.assertEqual(self.pushed, [True])
+        self.assertFalse([c for c in self.calls if c[:3] == ("section", "5", "back")])
+
+    def test_back_written_down_when_dev_keeps_moving(self):
+        self.flow.contains = lambda cwd, ref: True
+        self.pushed = [False]
+        self.flow.back(self.task, Path(self.slot), "develop", "main", "h2")
+        (back,) = [c for c in self.calls if c[:3] == ("section", "5", "back")]
+        self.assertIn("kept moving", back[3])
+
+
+class ReleaseSelectionTests(unittest.TestCase):
+    """The release's tests on the real tests bundle: the unmeasured ones first (else they count as very-slow), fast,
+    medium and slow ones and every `staging` one, a very-slow one too; a very-slow one without the tag never; a red
+    test stops the release before anything else runs."""
+
+    @classmethod
+    def setUpClass(cls):  # the install is the same for every test: made once, copied into each test's folder
+        cls.template = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls.template.cleanup)
+        repo = Path(cls.template.name).resolve() / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        install(SOURCE, repo, ["tests"])
+        adapters = repo / "_echo/scripts/test-adapters"
+        adapters.mkdir(exist_ok=True)
+        (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
+        (repo / "_echo/config.json").write_text(json.dumps({"tests": {"parallel": 0}}), encoding="utf-8")
+        (repo / "base.fake").write_text("b1\nz1\ns1\nv1\nv2 staging\n", encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "tests")
+        cls.installed = repo
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.repo = repo = self.tmp / "repo"
+        shutil.copytree(self.installed, repo)
+        seed_runs(repo, "b1", "z1", "s1", "v1")
+        with (repo / ".git/echo-tests/runs.jsonl").open("a", encoding="utf-8") as f:  # v2 is very-slow as well
+            f.write(json.dumps({"test": "fake:v2", "commit": "seed", "result": "passed", "seconds": 100.0,
+                                "load": None, "multiplier": 1.0}) + "\n")
+        self.run_log = self.tmp / "runs.log"
+        self.environ = {"FAKE_RUN_LOG": str(self.run_log), "FAKE_FAIL_ONCE": str(self.tmp / "once")}
+        self.flow = f = load_flow()
+        self.calls = []
+        f.root = lambda: repo
+        f.config = lambda: {}
+        f.tasks = lambda *a: self.calls.append(a)
+        self.task = {"id": 5, "fields": {}, "sections": []}
+
+    def release_tests(self) -> bool:
+        env = {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE", "ECHO_TESTS_NOT")}
+        with unittest.mock.patch.dict(os.environ, {**env, **self.environ}, clear=True):
+            return self.flow.release_tests(self.task, self.repo)
+
+    def ran(self) -> list[list[str]]:
+        return [sorted(l.split()) for l in self.run_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    def test_staging_tests_run_at_any_speed_untagged_very_slow_never(self):
+        self.assertTrue(self.release_tests())
+        self.assertEqual(self.ran(), [["b1", "s1", "z1"], ["v2"]])
+        (gate,) = self.calls  # green: nothing sent back, what ran written down
+        self.assertEqual(gate[:3], ("section", "5", "gate"))
+        self.assertIn("4 test(s) ran", gate[3])
+
+    def test_an_unmeasured_test_runs_first_and_is_not_left_out_as_very_slow(self):
+        with (self.repo / "base.fake").open("a", encoding="utf-8") as f:
+            f.write("n1\n")
+        git(self.repo, "commit", "-q", "-am", "n1")
+        self.assertTrue(self.release_tests())
+        self.assertEqual(self.ran()[0], ["n1"])
+        self.assertNotIn(["n1"], self.ran()[1:])
+        self.assertEqual([c[2] for c in self.calls], ["gate"])
+
+    def test_a_red_test_stops_the_release(self):
+        self.environ["FAKE_FAIL"] = "s1"
+        self.assertFalse(self.release_tests())
+        self.assertEqual(self.ran(), [["b1", "s1", "z1"]])  # the staging ones wait for the red one's fix
+        (section,) = [c for c in self.calls if c[:3] == ("section", "5", "tests")]
+        self.assertIn("s1", section[3])
+        self.assertIn(("move", "5", "repeat"), self.calls)
+
+
+class ReleaseGitTests(unittest.TestCase):
+    """release's staging step in real folders: the tested dev commit is merged into the staging branch where git
+    allows it (the folder holding it, else the slot), the version made there, staging merged back into dev. The slot
+    holds the release's branch release/5 made from dev; without origin dev is the local branch."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.main = main = Path(tmp.name).resolve() / "main"
+        self.slot = Path(tmp.name).resolve() / "slot"
+        main.mkdir()
+        git(main, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(main, "config", k, v)
+        self.commit(main, "a.txt", "one\n")
+        git(main, "branch", "dev")
+        git(main, "worktree", "add", "-q", "-b", "release/5", str(self.slot), "dev")
+        self.commit(self.slot, "dev.txt", "dev\n")
+        self.flow = f = load_flow()
+        self.calls, self.made, self.make_code = [], [], 0
+        self.task = {"id": 5, "fields": {"slot": str(self.slot)}, "sections": []}
+        f.tasks = lambda *a: self.calls.append(a)
+        f.root = lambda: main
+        f.dev_branch = lambda: "dev"
+        f.staging_branch = lambda: "main"
+        f.echo = lambda *a, **k: self.calls.append(("echo", *a))
+        f.version_cmd = self.version_make
+
+    def commit(self, where, name, text):
+        (where / name).write_text(text, encoding="utf-8")
+        git(where, "add", "-A")
+        git(where, "commit", "-q", "-m", name)
+
+    def version_make(self, where, *args):
+        """Core's `version make` as echo's own new-version does it: a commit on the staging branch."""
+        self.made.append((where, args))
+        if self.make_code == 0:
+            self.commit(where, "VERSION", "1.1.0\n")
+            git(where, "tag", "v1.1.0")
+        return types.SimpleNamespace(returncode=self.make_code, stdout="made 1.1.0" if not self.make_code else "",
+                                     stderr="" if not self.make_code else "nothing to release")
+
+    def stage(self):
+        self.flow.to_staging(self.task, self.slot, "dev", self.rev(self.slot, "HEAD"))
+
+    def branch(self, where):
+        return subprocess.run(["git", "-C", str(where), "branch", "--show-current"], capture_output=True,
+                              text=True).stdout.strip()
+
+    def rev(self, where, ref):
+        return subprocess.run(["git", "-C", str(where), "rev-parse", ref], capture_output=True,
+                              text=True).stdout.strip()
+
+    def contains(self, where, ref, commit):
+        return subprocess.run(["git", "-C", str(where), "merge-base", "--is-ancestor", commit, ref]).returncode == 0
+
+    def test_in_the_folder_holding_staging_dev_goes_in_the_version_is_made_and_comes_back(self):
+        tested = self.rev(self.slot, "HEAD")
+        self.stage()
+        self.assertEqual(self.made, [(self.main, ("make",))])
+        self.assertTrue(self.contains(self.main, "main", tested))
+        self.assertTrue(self.contains(self.main, "dev", self.rev(self.main, "main")))  # merged back
+        self.assertEqual((self.main / "VERSION").read_text(encoding="utf-8"), "1.1.0\n")
+        self.assertIn(("field", "5", "released", "true"), self.calls)
+        self.assertIn(("field", "5", "version", '"v1.1.0"'), self.calls)  # the tag's, not what core printed
+        self.assertIn(("echo", "slots", "release", "--force"), self.calls)
+
+    def test_the_bump_named_goes_to_version_make(self):
+        self.task["fields"]["bump"] = "major"
+        self.stage()
+        self.assertEqual(self.made[0][1], ("make", "--bump", "major"))
+
+    def test_with_no_folder_holding_staging_the_slot_does_it_and_returns_to_its_branch(self):
+        git(self.main, "switch", "-q", "--detach")
+        tested = self.rev(self.slot, "HEAD")
+        self.stage()
+        self.assertEqual(self.made[0][0], self.slot)
+        self.assertTrue(self.contains(self.main, "main", tested))
+        self.assertEqual(self.branch(self.slot), "release/5")
+        self.assertTrue(self.contains(self.main, "dev", self.rev(self.main, "main")))
+
+    def test_a_conflict_with_staging_is_aborted_and_blocks(self):
+        self.commit(self.main, "dev.txt", "a hotfix on main\n")
+        before = self.rev(self.main, "main")
+        with self.assertRaises(self.flow.FlowError) as e:
+            self.stage()
+        self.assertIn("a person merges", str(e.exception))
+        self.assertEqual(self.rev(self.main, "main"), before)
+        self.assertFalse((self.main / ".git/MERGE_HEAD").exists())
+        self.assertEqual(self.made, [])
+
+    def test_a_dirty_folder_holding_staging_is_not_touched(self):
+        (self.main / "a.txt").write_text("edited\n", encoding="utf-8")
+        with self.assertRaises(self.flow.FlowError) as e:
+            self.stage()
+        self.assertIn("uncommitted changes", str(e.exception))
+        self.assertEqual(self.made, [])
+
+    def test_nothing_to_release_keeps_the_merge_and_makes_no_version(self):
+        self.make_code = 3
+        tested = self.rev(self.slot, "HEAD")
+        self.stage()
+        self.assertTrue(self.contains(self.main, "main", tested))
+        (note,) = [c for c in self.calls if c[:3] == ("section", "5", "release")]
+        self.assertIn("no version", note[3])
+        self.assertNotIn("version", [c[2] for c in self.calls if c[0] == "field"])
+
+    def test_a_failing_version_make_blocks_and_says_where_the_merge_is(self):
+        self.make_code = 1
+        with self.assertRaises(self.flow.FlowError) as e:
+            self.stage()
+        self.assertIn("version make", str(e.exception))
+        self.assertNotIn(("field", "5", "released", "true"), self.calls)
+
+    def test_a_failure_in_the_slot_leaves_it_on_its_branch_with_no_merge_under_way(self):
+        self.commit(self.main, "dev.txt", "a hotfix on main\n")
+        git(self.main, "switch", "-q", "--detach")  # no folder holds main: the slot does the staging step
+        with self.assertRaises(self.flow.FlowError):
+            self.stage()  # dev.txt in conflict, in the slot
+        self.assertEqual(self.branch(self.slot), "release/5")
+        self.assertFalse(self.flow.merging(self.slot))
+
+    def test_a_failing_version_make_in_the_slot_leaves_it_on_its_branch(self):
+        git(self.main, "switch", "-q", "--detach")
+        self.make_code = 1
+        with self.assertRaises(self.flow.FlowError):
+            self.stage()
+        self.assertEqual(self.branch(self.slot), "release/5")
+
+    def test_staging_not_in_dev_is_merged_in_first(self):
+        self.commit(self.main, "hotfix.txt", "fix\n")
+        fixed = self.rev(self.main, "main")
+        self.flow.has_origin = lambda cwd: False
+        self.assertEqual(self.flow.heal(self.slot, "dev", "main"), [])
+        self.assertTrue(self.contains(self.slot, "HEAD", fixed))
+        self.assertEqual(self.flow.heal(self.slot, "dev", "main"), [])  # nothing more to merge
+
+    def test_without_origin_the_local_dev_moves_on_unless_it_moved_itself(self):
+        head = self.rev(self.slot, "HEAD")
+        self.assertTrue(self.flow.push_dev(self.slot, "dev"))
+        self.assertEqual(self.rev(self.main, "dev"), head)
+        git(self.main, "switch", "-q", "dev")  # dev in a person's checkout, and moved there
+        self.commit(self.main, "other.txt", "x\n")
+        self.commit(self.slot, "more.txt", "y\n")
+        self.assertFalse(self.flow.push_dev(self.slot, "dev"))
+        self.assertEqual(self.flow.release_dev(self.slot, "dev"), [])  # merged in, then it moves that folder on
+        self.assertTrue(self.flow.push_dev(self.slot, "dev"))
+        self.assertEqual(self.rev(self.main, "HEAD"), self.rev(self.slot, "HEAD"))
+        self.assertTrue((self.main / "more.txt").exists())
+
+    def test_the_release_s_branch_is_deleted_after_the_release(self):
+        self.flow.echo = lambda *a, **k: git(self.slot, "switch", "-q", "--detach")  # slots release
+        self.stage()
+        self.assertEqual(subprocess.run(["git", "-C", str(self.main), "branch", "--list", "release/5"],
+                                        capture_output=True, text=True).stdout.strip(), "")
+
+
+class OwnerCheckWordTests(unittest.TestCase):
+    def test_no_human_check_is_left_outside_the_released_migrations(self):
+        # allowed: released migrations (their own text), this task's migration (it retypes the old names) and this
+        # file (the retype test names them)
+        r = subprocess.run(["git", "grep", "-l", "-i", "-E", "human[ -]check", "--", "."], cwd=SOURCE,
+                           capture_output=True, text=True, encoding="utf-8")
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        def released(f: str) -> bool:
+            parts = f.removeprefix("_echo/").split("/")
+            return parts[0] == "migrations" and parts[1][:1].isdigit()
+        left = [f for f in r.stdout.split() if not (
+            released(f) or f in ("migrations/unreleased/task-42.md", "tests/test_mattflow.py"))]
+        self.assertEqual(left, [])
 
 
 class MattFlowPlanTests(unittest.TestCase):
@@ -580,6 +2707,8 @@ class MattFlowPlanTests(unittest.TestCase):
         cls.repo = Path(tmp.name).resolve()
         git(cls.repo, "init", "-q", "-b", "main")
         install(SOURCE, cls.repo, ["matt-flow"])
+        (cls.repo / "_echo/config.json").write_text(json.dumps({"tiers": {
+            t: {"agent": "claude", "model": "m-" + t} for t in ("junior", "middle", "senior")}}), encoding="utf-8")
 
     def env(self) -> dict:
         return {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE")}
@@ -612,14 +2741,16 @@ class MattFlowPlanTests(unittest.TestCase):
         return r.returncode, r.stderr, json.loads(r.stdout) if r.returncode == 0 else []
 
     def test_plan_makes_tasks_with_the_priority(self):
-        plan = {"name": "p", "priority": 2, "tasks": [{"key": "a", "title": "A", "body": "x", "priority": 5}]}
+        plan = {"name": "p", "unit": "u", "priority": 2,
+                "tasks": [{"key": "a", "title": "A", "tier": "middle", "body": "x", "priority": 5}]}
         (self.repo / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
         made = json.loads(self.run_echo("mattflow", "plan", "plan.json").stdout)
         prio = {t["id"]: t["priority"] for t in json.loads(self.run_echo("tasks", "list", "--json").stdout)}
-        self.assertEqual(prio, {1: 5, 2: 5, 3: 5, made["slow"]: 5, made["end"]: 5})  # the chain's last two: the highest
+        self.assertEqual(prio, {1: 5, 2: 5, 3: 5, made["end"]: 5, made["merge"]: 5})  # the chain's last two: the highest
 
     def priorities(self, plan: dict) -> dict:
         """title -> the priority field the plan gives it (None: no field), without making any task."""
+        plan = {"unit": "u", **plan, "tasks": [{"tier": "middle", **t} for t in plan["tasks"]]}
         code, err, calls = self.plan_calls(plan)
         self.assertEqual(code, 0, err)
         out = {}
@@ -633,26 +2764,27 @@ class MattFlowPlanTests(unittest.TestCase):
         got = self.priorities({"name": "p", "priority": 2, "tasks": [
             {"key": "a", "title": "A", "priority": 5}, {"key": "b", "title": "B", "after": ["a"]},
             {"key": "c", "title": "C", "priority": 0, "after": ["a"]}]})
-        self.assertEqual({t: got[t] for t in ("A", "Tests: A", "Human check: A")}, dict.fromkeys(
-            ("A", "Tests: A", "Human check: A"), 5))
-        self.assertEqual({got[t] for t in ("B", "Tests: B", "Human check: B")}, {2})
-        self.assertEqual({got[t] for t in ("C", "Tests: C", "Human check: C")}, {None})  # its own 0 beats the plan's 2
-        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (5, 5))  # the highest of the plan and its tasks
+        self.assertEqual({t: got[t] for t in ("A", "Tests: A", "Owner check: A")}, dict.fromkeys(
+            ("A", "Tests: A", "Owner check: A"), 5))
+        self.assertEqual({got[t] for t in ("B", "Tests: B", "Owner check: B")}, {2})
+        self.assertEqual({got[t] for t in ("C", "Tests: C", "Owner check: C")}, {None})  # its own 0 beats the plan's 2
+        self.assertEqual((got["Finish: p"], got["Merge into dev: p"]), (5, 5))  # the highest of the plan and its tasks
 
     def test_the_chains_last_tasks_get_the_highest_priority_even_with_only_per_task_ones(self):
         got = self.priorities({"name": "p", "tasks": [
             {"key": "a", "title": "A", "priority": 5}, {"key": "b", "title": "B", "priority": 3, "after": ["a"]}]})
-        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (5, 5))
+        self.assertEqual((got["Finish: p"], got["Merge into dev: p"]), (5, 5))
         got = self.priorities({"name": "p", "tasks": [{"key": "a", "title": "A", "priority": -4}]})
-        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (-4, -4))
+        self.assertEqual((got["Finish: p"], got["Merge into dev: p"]), (-4, -4))
         got = self.priorities({"name": "p", "priority": 2, "tasks": [{"key": "a", "title": "A", "priority": 1}]})
-        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (2, 2))  # the plan's own is the highest here
+        self.assertEqual((got["Finish: p"], got["Merge into dev: p"]), (2, 2))  # the plan's own is the highest here
         got = self.priorities({"name": "p", "tasks": [{"key": "a", "title": "A"}]})
-        self.assertEqual((got["Slow tests: p"], got["Finish: p"]), (None, None))  # no priority anywhere: none written
+        self.assertEqual((got["Finish: p"], got["Merge into dev: p"]), (None, None))  # no priority anywhere: none written
 
     def test_plan_priority_is_checked_before_any_task_is_made(self):
         for bad in ("high", 11, True):
-            code, err, calls = self.plan_calls({"name": "q", "tasks": [{"key": "a", "title": "A", "priority": bad}]})
+            code, err, calls = self.plan_calls({"name": "q", "unit": "u", "tasks": [
+                {"key": "a", "title": "A", "tier": "middle", "priority": bad}]})
             self.assertEqual(code, 1)
             self.assertIn("priority must be an integer from -10 to 10", err)
             self.assertEqual(calls, [])  # refused before any task is made

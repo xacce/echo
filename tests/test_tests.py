@@ -997,9 +997,11 @@ class TestsBundleTests(unittest.TestCase):
         self.assertIn("no new test on this branch", self.run_tests("owners", "record", "--task", "7").stdout)
         self.commit("more.fake", "t1\nt2\nt3\n")  # the work came back and added one
         self.write("half.txt", "not the agent's commit to make\n")
-        self.run_tests("owners", "record", "--task", "7", "--chain", "chain/x", "--area", "api", "--area", "db")
+        r = self.run_tests("owners", "record", "--task", "7", "--chain", "chain/x", "--area", "api", "--area", "db")
+        self.assertIn("owners: 1 new test(s) of #7 in _echo/tests/owners/7.json, committed: fake:t3", r.stdout)
         self.assertEqual(self.owners_file("7")["tests"], ["fake:t1", "fake:t2", "fake:t3"])
-        self.assertEqual(self.head()[1], ["_echo/tests/owners/7.json"])  # only the catalog's file
+        self.assertEqual(self.head(), ("#7 tests: owner of 1 new test(s)",  # only the newer id
+                                       ["_echo/tests/owners/7.json"]))  # only the catalog's file
         self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
 
     def test_another_task_writes_its_own_file_and_a_renamed_test_is_new(self):
@@ -1012,6 +1014,33 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.owners_file("8")["tests"], ["fake:o1", "fake:t1b"])
         self.assertEqual(self.owners_file("7")["tests"], ["fake:t1"])  # the old id stays where it was
+
+    def test_two_tasks_in_parallel_merge_without_a_conflict(self):
+        """Each task writes only its own file: two branches from the same dev both record, both merge cleanly."""
+        self.seed_owners()
+        for task, branch, name in (("7", "task/7", "x.fake"), ("8", "task/8", "y.fake")):
+            git(self.repo, "switch", "-q", "-c", branch, "main")
+            self.commit(name, f"{name[0]}1\n{name[0]}2\n")
+            r = self.run_tests("owners", "record", "--task", task, "--chain", f"chain/{name[0]}")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "switch", "-q", "main")
+        for branch in ("task/7", "task/8"):
+            r = subprocess.run(["git", "-C", str(self.repo), "merge", "-q", "--no-edit", branch], capture_output=True,
+                               text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.owners_file("7")["tests"], self.owners_file("8")["tests"]),
+                         (["fake:x1", "fake:x2"], ["fake:y1", "fake:y2"]))
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
+        self.assertEqual(self.run_tests("owners").stdout.splitlines()[-1], "5 tests")  # base's one and two of each task
+
+    def test_an_adapter_that_only_lists_ids_and_files_is_enough(self):
+        """Nothing is read from test code and nothing runs: `list` with an id and a file per test is all it takes."""
+        self.seed_owners()
+        self.commit("echo-adapters/bare.py", adapter_source(GOOD_LIST))
+        r = self.run_tests("owners", "record", "--task", "9")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("9")["tests"], ["bare:d"])
+        self.assertEqual(self.ran(), [])
 
     def test_owners_reads_by_task_chain_and_area(self):
         self.seed_owners()

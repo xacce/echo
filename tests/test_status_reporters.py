@@ -11,7 +11,7 @@ from pathlib import Path
 
 from echo_lib.install import install
 from echo_lib import versions
-from tests.helpers import copy_of, git
+from tests.helpers import copy_of, git, template_of
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -69,7 +69,7 @@ def config() -> dict:
     return {"branches": {"dev": "dev", "staging": "main"}, "tiers": tiers}
 
 
-def template(case: unittest.TestCase) -> Path:
+def build(case: unittest.TestCase) -> Path:
     """main (staging) and dev ahead of it by two first-parent commits, one a chain's PR title and one a direct fix;
     core, matt-flow and tests installed, the release task made later by each test."""
     tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -89,7 +89,7 @@ def template(case: unittest.TestCase) -> Path:
 class StatusReporterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.repo = template(cls)
+        cls.repo = template_of(cls, build)  # built once; each test copies it
 
     def dev_tests(self, data: dict) -> dict:
         return next(i for i in data["in_dev"]["items"] if i["id"] == "tests" and i["title"].startswith("dev @"))

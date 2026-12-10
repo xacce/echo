@@ -54,3 +54,34 @@ def uncommitted_files(root: Path) -> list[str]:
         if e[0] in "RC":
             i += 1  # rename/copy: the next entry is the source path
     return sorted(f for f in files if not f.startswith("_echo/"))
+
+
+def _quiet(root: Path, *args: str) -> str:
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def origin_default(root: Path) -> str:
+    """The branch origin's HEAD points at; empty when there is no such ref."""
+    head = _quiet(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    return head.split("/", 1)[1] if head else ""
+
+
+def main_branch(root: Path) -> str:
+    """The repo's default branch: origin's HEAD, else `main` / `master` when it exists, else the checked out one."""
+    if origin_default(root):
+        return origin_default(root)
+    for name in ("main", "master"):
+        if _quiet(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}"):
+            return name
+    return _quiet(root, "branch", "--show-current")
+
+
+def fetch_branch(root: Path, branch: str, role: str = "dev") -> str:
+    """Fetches `branch` from origin and returns `origin/BRANCH`; says what to do when origin lacks it."""
+    if not _quiet(root, "ls-remote", "--heads", "origin", branch):
+        start = f"origin/{origin_default(root) or '<the main branch>'}"
+        raise EchoError(f"the {role} branch '{branch}' (`branches.{role}` in _echo/config.json) is not on origin: "
+                        f"`git fetch origin && git push origin {start}:refs/heads/{branch}` creates it")
+    _git(root, "fetch", "-q", "origin", branch)
+    return f"origin/{branch}"

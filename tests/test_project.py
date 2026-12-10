@@ -58,6 +58,25 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaises(EchoError):
             head_sha(make_git_dir(self, commit=False))
 
+    def test_branches_default_to_the_main_branch(self):
+        from echo_lib import gitinfo
+        p = Project(self.root)
+        main = gitinfo.main_branch(self.root)
+        self.assertEqual((p.branch("dev"), p.branch("staging")), (main, main))
+        p.save_config({"branches": {"dev": "develop"}})
+        self.assertEqual((p.branch("dev"), p.branch("staging")), ("develop", main))
+        p.save_config({"branches": {"dev": "develop", "staging": "release/next"}})
+        self.assertEqual(p.branch("staging"), "release/next")
+
+    def test_bad_branches_setting_fails(self):
+        p = Project(self.root)
+        for bad in ("dev", {"stagin": "x"}, {"dev": ""}, {"dev": 3}, {"dev": None}, {"dev": " dev"}, {"dev": "-x"},
+                    {"dev": "a b"}, {"dev": "origin/dev"}, {"dev": "refs/heads/dev"}, {"dev": "@{-1}"},
+                    {"dev": "a..b"}):
+            p.save_config({"branches": bad})
+            with self.assertRaisesRegex(EchoError, "branches", msg=repr(bad)):
+                p.branch("dev")
+
 
 if __name__ == "__main__":
     unittest.main()

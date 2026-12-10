@@ -134,6 +134,63 @@ class PrTests(unittest.TestCase):
         self.assertIn("no commits on task/t1 since origin/main", self.echo("run", "pr", "open", "--title", "F").stderr)
         self.assertIn("bad task name", self.echo("run", "pr", "start", "a b").stderr)
 
+    def make_dev(self) -> None:
+        (self.repo / "_echo/config.json").write_text(
+            json.dumps({"branches": {"dev": "develop", "staging": "no-such-staging"}}), encoding="utf-8")
+        git(self.repo, "push", "-q", "origin", "main:refs/heads/develop")
+
+    def push(self, branch: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", branch], capture_output=True,
+                              text=True)
+
+    def test_start_and_open_use_the_dev_branch(self):
+        self.make_dev()
+        self.commit("on-main.txt")  # main moves on: a branch from dev must not carry it
+        r = self.echo("run", "pr", "start", "t1")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "branch task/t1 from origin/develop"), r.stderr)
+        self.assertFalse((self.repo / "on-main.txt").exists())
+        self.commit("NOTE.md")
+        r = self.echo("run", "pr", "open", "--title", "F")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        create = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(create[create.index("--base") + 1], "develop")
+
+    def test_dev_may_be_pushed_but_staging_apart_from_main_may_not(self):
+        self.make_dev()
+        git(self.repo, "switch", "-q", "-c", "develop", "origin/develop")
+        self.assertIn("not on a task branch (on develop)", self.echo("run", "pr", "open", "--title", "F").stderr)
+        self.commit("d.txt")
+        r = self.push("develop")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "switch", "-q", "-c", "no-such-staging")
+        r = self.push("no-such-staging")
+        self.assertIn("push of no-such-staging only through", r.stdout + r.stderr)
+
+    def test_a_broken_branches_setting_never_blocks_a_push_to_main(self):
+        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "-x"}}', encoding="utf-8")
+        self.commit("m.txt")
+        r = self.push("main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_core_the_guard_cannot_read_lets_every_push_through(self):
+        gitinfo = self.repo / "_echo/echo_lib/gitinfo.py"  # a half-upgraded project: the core lacks main_branch
+        gitinfo.write_text(gitinfo.read_text(encoding="utf-8").replace("def main_branch(", "def was_main_branch("),
+                           encoding="utf-8")
+        self.commit("m.txt")
+        r = self.push("main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "switch", "-q", "-c", "task/free")
+        self.commit("f.txt")
+        r = self.push("task/free")  # nothing is guarded when the guard cannot tell what main is
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_missing_dev_branch_says_how_to_create_it(self):
+        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop"}}', encoding="utf-8")
+        r = self.echo("run", "pr", "start", "t1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) is not on origin: "
+                      "`git fetch origin && git push origin origin/main:refs/heads/develop` creates it", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

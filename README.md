@@ -24,8 +24,10 @@ python echo/echo.py install <path-to-your-repo> [--bundle NAME ...]
 This copies `_echo/` into your repo: the tool (`echo.py`, `echo_lib/`, bundle sources in `bundles/`), the
 project's data and the `core` bundle. `--bundle catalog` (or `bundle install catalog` later) adds:
 
-- one line in `CLAUDE.md` and `AGENTS.md` that tells agents to run `python _echo/echo.py index` (files are created
-  if missing);
+- one line in `CLAUDE.md` and `AGENTS.md` for an agent without a hook: run `python _echo/echo.py index` if the index
+  is not in its context (files are created if missing);
+- agent hooks in `.claude/settings.json` (Claude Code) and, where the project has `.codex/`, `.codex/hooks.json`
+  (Codex) that put the index into the agent's context themselves (see [Index](#index-what-agents-read-first)); your own hooks and settings there stay;
 - `.claude/skills/echo/` and `.claude/skills/echo-hints/` — skills for Claude Code agents;
 - `_echo/base.json` (the built base) in your `.gitignore`.
 
@@ -33,7 +35,9 @@ Your data (areas, tags, knowledge, hints, history, checks) is kept on every inst
 has `_echo/index.md` from an echo before the catalog bundle gets the catalog installed by `install`, with all
 its knowledge.
 
-Commit everything under `_echo/`, `.claude/skills/echo*`, `CLAUDE.md`, `AGENTS.md` to your repo.
+Commit everything under `_echo/`, `.claude/skills/echo*`, `.claude/settings.json`, `.codex/hooks.json`,
+`CLAUDE.md`, `AGENTS.md` to your repo. Codex runs a project's hooks once a person trusts them (`/hooks` in Codex).
+`install` names a hook file it skipped and why (no `.codex/`, a file the team tracks in private mode).
 Git hooks are local to each clone: after cloning run `python _echo/echo.py trigger install`
 (`prompt` warns when they are missing).
 
@@ -53,9 +57,11 @@ python echo/echo.py install <path-to-your-repo> --private [--bundle NAME ...]
 - With the catalog, the link to the index goes to `CLAUDE.local.md` (with `@AGENTS.md` first in an `AGENTS.md`-only repo:
   Claude Code skips `AGENTS.md` once `CLAUDE.local.md` exists), the skills to `.claude/skills/echo*`. Both are
   ignored in `.git/info/exclude`, per clone, on every branch; the team's `.gitignore` is not touched.
-  `CLAUDE.md` / `AGENTS.md` carry no link, so neither the team's agents nor Codex see echo.
-- On top of a shared install, `--private` removes the link from `CLAUDE.md` / `AGENTS.md` (an emptied file is
-  deleted) and untracks `.claude/skills/echo*`; commit that.
+  `CLAUDE.md` / `AGENTS.md` carry no link, so neither the team's agents nor Codex see echo. The agent hooks go to
+  `.claude/settings.local.json` and `.codex/hooks.json` (not when the team tracks it), ignored the same way.
+- On top of a shared install, `--private` removes the link from `CLAUDE.md` / `AGENTS.md` and echo's hooks from
+  `.claude/settings.json` / `.codex/hooks.json` (an emptied file is deleted) and untracks `.claude/skills/echo*`;
+  commit that.
 - `migrate` and the catalog check leave nested `CLAUDE.md` / `AGENTS.md` alone: they are the team's.
 - Each worktree gets its local files from `python _echo/echo.py local`, bound to `git:post-checkout`; slots write
   them on creation. A failing `post-*` hook never fails the git command. On a new clone: `python _echo/echo.py
@@ -92,6 +98,7 @@ python _echo/echo.py set server "Relay server, authoritative state."            
 python _echo/echo.py set server --tag tests "Use EditMode tests; no sleeps."     # text of a tag in the area
 python _echo/echo.py set server --tag tests "No mocks." --file team.md          # another author's file
 python _echo/echo.py set '*' --tag tests "Name tests after the behavior."       # tag text for any area
+python _echo/echo.py set '*' "Ask before deleting files."                        # common text for any area: every prompt serves it
 python _echo/echo.py prompt --area server --tag tests
 ```
 
@@ -122,6 +129,28 @@ shows what agents searched for and what found nothing.
 Catalog bundle. `python _echo/echo.py index` prints every tag and top-level area with its description and says how
 to call `prompt`. It is made from the dictionaries each time, no file is kept: branches that add areas or tags never
 conflict over it. `CLAUDE.md` and `AGENTS.md` only tell agents to run it, so they stay small.
+
+An agent can skip that line (after a compaction, or for a new task in the same session), so the catalog also
+installs agent hooks and the tool, not the agent, brings the index. Claude Code (`.claude/settings.json`) and
+Codex (`.codex/hooks.json`, only where the project has `.codex/`): on session start, resume, clear and compaction
+`echo.py hook session` prints the index into the context; on a person's prompt of four words or more `hook prompt`
+adds one line (a new task: pick tags and areas, run `prompt`). The hook is one `python -c` line that finds
+`_echo/echo.py` from `CLAUDE_PROJECT_DIR` or any folder below the root; it never fails: no echo (a branch without
+it) or any error is silence and exit 0, never a blocked prompt.
+
+Runs that echo starts itself (the `agents` bundle) say what they are in `ECHO_AGENT_JOB`: `tool` for a helper call
+(compress, `"tools": false`, one-shot calls), when the hooks print nothing; `task` for a runner task session, which
+gets the index like a person's session, but no prompt line and not again when the runner resumes it for a
+repeat message (its transcript has it; after a compaction it comes again). A script of yours that calls an agent as a helper sets
+`ECHO_AGENT_JOB=tool` too. A new `task` on codex or opencode gets the index on top of its prompt
+(`ECHO_AGENT_INDEX=prompt` keeps Codex's start hook from printing it twice): Codex runs untrusted project hooks
+not at all, and opencode has no command hooks, so an opencode session gets the index only at its start, not after a
+compaction. When the index cannot be made, the job's log says why and the task runs without it.
+
+`bundle upgrade` puts missing hooks back, even with `--keep`, like the links: echo's hook leaves only through
+`bundle remove catalog`, which takes only echo's out; echo's hook is known by its
+event and command, so a matcher you changed stays yours. The files keep their indent, line ends and BOM. A hook file that is
+not valid JSON stops a bundle operation before it changes anything; a checkout (`local`) skips it and says so.
 
 ## Skills
 
@@ -182,7 +211,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | Bundle | What |
 |---|---|
 | `core` | tags `code`, `feature`; check: areas and tags described, echo migrations applied |
-| `catalog` | knowledge by area and tag in place of `CLAUDE.md`: index, `prompt`, hints, stats, catalog skills, skills `echo` / `echo-hints`; check: links, layout of `_echo/`, knowledge, no nested CLAUDE.md / AGENTS.md |
+| `catalog` | knowledge by area and tag in place of `CLAUDE.md`: index, `prompt`, hints, stats, catalog skills, skills `echo` / `echo-hints`; agent hooks that print the index (Claude Code, Codex); knowledge `echo-failure.md`, served with every `prompt` (an echo failure is a defect of echo for every consumer: problems, cause in echo, design agreed with the owner, a local patch only unblocks); check: links, layout of `_echo/`, knowledge, no nested CLAUDE.md / AGENTS.md |
 | `pr` | (+core, catalog) tags `pr`, `merge`; tasks run on a branch and end with a PR opened by `run pr open` |
 | `slots` | (+pr) tasks work in reserved worktree slots; a PR frees the slot |
 | `file-limits` | check: a staged source file has at most 800 lines |
@@ -192,18 +221,20 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `tests` | (+pr) tag `tests`; a test's speed is measured from its runs (never tagged), load tags, limits scale with the machine's load (psutil), passed runs are not repeated, a PR needs its task's tests passed |
 | `tests-dotnet` | (+tests) .NET tests (NUnit, xUnit, MSTest) from C# sources, run with `dotnet test` |
 | `tests-python` | (+tests) Python unittest tests from the sources, tags by `@tags(...)`, a class per process |
-| `agents` | `run agents call|batch`: claude, codex, opencode (or a project script) agents by model and effort, alone or in parallel; session ids and resume for every backend; codex and opencode found outside PATH on Windows |
+| `agents` | `run agents call|batch`: claude, codex, opencode (or a project script) agents by model and effort, alone or in parallel; session ids and resume for every backend; `ECHO_AGENT_JOB` (`task` or `tool`) for the agent's hooks; codex and opencode found outside PATH on Windows |
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
 | `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
 | `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
 | `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's tasks with filters and its task graph; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
 | `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, its tests run as a task (red: back to the agent), a PR into the chain's branch and a human check; slow tests on the whole chain; the chain ends with a PR into main |
-| `problems` | (+catalog) area `problems`: `run problems add|list|close`: red flags any script records (a session resumed past its cache TTL); Studio shows the open ones in red |
+| `problems` | (+catalog) area `problems`: `run problems add|list|close|send`: red flags any script records (a session resumed past its cache TTL); Studio shows the open ones in red. `add --echo` marks a failure of echo itself (Studio shows "echo's"); every agent is told to record those; `send` previews one report per problem (project name, echo versions, text, task; own folders and tokens redacted, other paths and the project name go as they are) with its ids for echo's repository (`_echo/config.json` `problems.echo_repo`, default this one), and opens them with gh only with `--yes IDS`, the ids the owner read, from the owner's terminal (an agent needs `ECHO_OWNER=1`, set only when the owner said so); a sent record is never sent twice, a known issue gets a comment. The bundle's `link` tells every agent to record echo's failures |
 | `mattpocock-skills` | (+catalog) [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
 Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `includes`, `tags`, `areas`,
-`triggers`, `skills`: `[NAME, AREA, TAG]` bindings, `link`: a line for `CLAUDE.md` / `AGENTS.md`, `generated`:
+`triggers`, `skills`: `[NAME, AREA, TAG]` bindings, `link`: a line for `CLAUDE.md` / `AGENTS.md`, `hooks`:
+`[EVENT, MATCHER, ARGS]` agent hooks for `.claude/settings.json` and `.codex/hooks.json`, ARGS = `echo.py`'s
+arguments, `generated`:
 files under `_echo/` the bundle's scripts write, deleted on remove) and
 `bundles/<name>/files/{checks,scripts,knowledge,skills,claude-skills}/` copied into `_echo/`;
 `claude-skills/` also goes to `.claude/skills/`. Bundle knowledge is area `*` or an area the bundle or its
@@ -441,7 +472,7 @@ Knowledge file format:
 
 ```
 server.net                  <- first line: the area (full dotted path), or * for any area
-Relay networking.           <- text before any header: the area's common text (not for *)
+Relay networking.           <- text before any header: the area's common text (of *: served with every prompt)
 ## tests                    <- header: a tag
 Use EditMode tests.         <- text of the tag in this area; common + tag <= 200 lines
 ```
@@ -460,12 +491,13 @@ install it.
 | `keys [--all] [--backend B --model M] [--parallel N]` | write search keys for changed knowledge with a cheap model (`agents` bundle) |
 | `validate [files]`, `build` | check knowledge files, rebuild the base |
 | `index` | print the index of tags and areas, add the links to `CLAUDE.md` / `AGENTS.md` |
+| `hook session|prompt` | what the agent's hooks print: the index, or one line on a prompt; nothing when `ECHO_AGENT_JOB=tool` |
 | `layout` | move the old shared files of `_echo/` into files of their own; after a merge, resolve the conflicts they give |
 | `migrate` | list what the project must change; exit 1 if anything |
 | `version` | installed echo version and the version the project migrated to |
 | `migrations [done]` | print the pending echo migrations (exit 1 if any); `done` marks them applied |
 | `new AREA [--tag T ..] [--file NAME.md]` | create `knowledge/AREA/TAG.md` per tag (or NAME.md with them all) |
-| `set AREA [--tag T] TEXT [--ref ID] [--file NAME.md]` | replace a common/tag text in its own file (or NAME.md); AREA `*` = any area |
+| `set AREA [--tag T] TEXT [--ref ID] [--file NAME.md] [--local]` | replace a common/tag text in its own file (or NAME.md); AREA `*` = any area; `--local`: see "Developing echo" |
 | `unset AREA --tag T [--ref ID] [--file NAME.md]` | remove a tag text |
 | `area\|tag add NAME DESC`, `area\|tag describe NAME DESC`, `area\|tag remove NAME` | core: dictionaries; with the catalog remove also deletes its knowledge |
 | `hint add [--area A] [--tag T] [--sha SHA] TEXT` | agent: leave a hint |
@@ -502,10 +534,19 @@ Echo is installed into this repo itself (`_echo/`, bundles `core`, `catalog`, `p
 like in any project. Its own rules:
 
 - `checks/echo_source.py` (pre-commit): `VERSION` and `migrations/` are valid; the copy in `_echo/` matches the
-  source (else `python echo.py install .`); installed bundles are at the source versions.
+  source (else `python echo.py install .`); installed bundles are at the source versions; knowledge text is marked local (below).
 - `checks/echo_pr.py` (`echo:pre-pr`): a PR that changes `echo.py`, `echo_lib/` or `bundles/` adds
   `migrations/unreleased/<name>.md` (first line `bump: patch|minor|major`, then steps); a changed bundle has a
   new version; released migrations and `VERSION` change only on release.
+- Knowledge in echo's own repo: a rule for agents working on echo goes into `bundles/` (the owning bundle's knowledge,
+  with a version bump and a migration), never only into this repo's `_echo/knowledge`. Here `set` refuses with a
+  pointer to `bundles/` unless given `--local` (a fact about this repository only). A local text is stored with
+  `[local]` at the start of every line (the line's indentation stays; the mark does not count toward the 500-char line limit); `prompt` and `search` serve it without the mark. `checks/echo_source.py`
+  judges the lines a commit adds to `_echo/knowledge` one by one: each must start with `[local]`, unless the staged
+  file is exactly what an installed bundle delivers. A hint (`hint add`) is a proposal for the owner to review, not
+  knowledge, and works as in any project. Echo's source is a repo with `echo.py`, `bundles/` and
+  `_echo/checks/echo_source.py` (a project that vendors all three is treated as echo's source); in any other project
+  `set` works as usual and `--local` changes nothing.
 - `python _echo/echo.py run release` on main: the biggest bump gives the version, `unreleased/` moves to
   `migrations/<version>/`, commit, tag `v<version>`, push.
 

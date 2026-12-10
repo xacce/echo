@@ -19,10 +19,7 @@ def _where(project, path: Path, line: int) -> str:
 
 def check_file(project, kf: KnowledgeFile, areas, tags) -> list[str]:
     errs = []
-    if kf.area == ALL:
-        if kf.common:
-            errs.append(f"{_where(project, kf.path, kf.area_line)}: area {ALL!r} has tag texts only")
-    elif not areas.is_active(kf.area):
+    if kf.area != ALL and not areas.is_active(kf.area):
         errs.append(f"{_where(project, kf.path, kf.area_line)}: unknown area {kf.area!r}")
     seen = set()
     for s in kf.sections:

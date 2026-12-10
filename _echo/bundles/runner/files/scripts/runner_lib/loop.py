@@ -166,6 +166,20 @@ class Runner:
                            capture_output=True, text=True, encoding="utf-8", cwd=self.root, env=self.script_env())
         return r.returncode, (r.stdout if r.returncode == 0 else r.stdout + r.stderr).strip()
 
+    def step_failed(self, task: dict, step: str, out: str) -> None:
+        """A `prepare` / `finish` step of a task type that a bundle delivers failed: echo's failure, recorded as such
+        (a type of the project's own is the project's business)."""
+        script = self.store.workflow.types.get(task["type"])
+        try:
+            bundles = json.loads((self.store.echo / "bundles.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return
+        if script and any(f"file:{script}" in (b.get("items") or {}) for b in bundles.values() if isinstance(b, dict)):
+            first = (out.strip().splitlines() or ["no output"])[0][:200]  # tells echo's bug from the environment's
+            problems.add(f"task #{task['id']} ({task['type']}): the {step} step {script} failed ({first}): {out[-500:]}",
+                         source="runner", task=task["id"], root=self.root, echo=True,
+                         kind=f"step-failed:{step}:{script}")
+
     def busy_tasks(self) -> set[int]:
         """Tasks with a session or a `finish` running."""
         return {a.task for a in self.active.values()} | {f.task for f in self.finishing.values()}
@@ -189,6 +203,7 @@ class Runner:
         code, out = self.type_script(task, "prepare", {"task": task, "deps": deps, "message": message,
                                                        "resume": resume, "attempt": self.db.count(tid, "ended") + 1})
         if code != 0:
+            self.step_failed(task, "prepare", out)
             self.block(tid, f"prepare failed: {out[-500:]}")
             return True
         chosen = json.loads(out) if out else {}
@@ -226,7 +241,7 @@ class Runner:
         if gap > seconds(ttl):
             text = (f"task #{task['id']} ({task['type']}) resumed {gap / 60:.0f} min after its session went quiet, "
                     f"past its cache TTL {ttl}: the whole context is paid again")
-            problems.add(text, source="runner", task=task["id"], root=self.root)
+            problems.add(text, source="runner", task=task["id"], root=self.root, echo=True, kind="ttl-missed")
             self.event("ttl-missed", task["id"], gap_min=round(gap / 60), ttl=ttl)
 
     def wait(self, tid: int, why: str) -> bool:
@@ -247,7 +262,8 @@ class Runner:
         prompt_file.write_text(prompt or message, encoding="utf-8")
         job = {"backend": a["backend"], "model": a["model"], "effort": a["effort"], "prompt_file": str(prompt_file),
                "message": message if resume_session else "", "cwd": cwd, "log": str(log), "session": session,
-               "resume": resume_session, "env": {**chosen.get("env", {}), SCOPE_ENV: str(tid), "ECHO_ROOT": str(self.root)}}
+               "resume": resume_session, "job": chosen.get("job") or "task",
+               "env": {**chosen.get("env", {}), SCOPE_ENV: str(tid), "ECHO_ROOT": str(self.root)}}
         if a["backend"] == "claude":
             job["env"].setdefault(TTL_ENV, ttl_of(task, chosen, self.cfg))
         out = open(log, "w", encoding="utf-8", errors="replace")
@@ -495,6 +511,7 @@ class Runner:
         if self.db.run(rid)["finish"]:
             self.db.update_run(rid, finish="ok" if rc == 0 else "failed")
         if rc != 0:
+            self.step_failed(self.store.get(tid), "finish", out)
             self.event("finish-failed", tid, rid, error=out[-500:])
         status = self.store.get(tid)["status"]
         self.event("ended", tid, rid, status=status)

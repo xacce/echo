@@ -24,8 +24,9 @@ class CliTests(unittest.TestCase):
         self.run_echo("area", "add", "server", "Some description.")
         self.run_echo("tag", "add", "tests", "Some description.")
         self.run_echo("set", "server", "--tag", "tests", "Use EditMode.")
-        self.assertEqual(self.run_echo("prompt", "--area", "server", "--tag", "tests").stdout,
-                         "# area: server\n\n## tag: tests\nUse EditMode.\n")
+        out = self.run_echo("prompt", "--area", "server", "--tag", "tests").stdout
+        self.assertTrue(out.endswith("# area: server\n\n## tag: tests\nUse EditMode.\n"), out)
+        self.assertTrue(out.startswith("# any area\necho is a product with consumers."), out)  # the catalog's rule
 
     def test_cli_stats(self):
         self.run_echo("area", "add", "server", "Some description.")
@@ -36,7 +37,7 @@ class CliTests(unittest.TestCase):
         self.run_echo("prompt", "--area", "server", "--tag", "tests", "--tag", "perf")
         self.assertEqual(self.run_echo("stats").stdout,
                          "calls: 1\n"
-                         "sections (hits ascending):\n  0  server/dots  never\n  1  server/tests\n"
+                         "sections (hits ascending):\n  0  server/dots  never\n  1  *\n  1  server/tests\n"
                          "requested, no text:\n  1  server/perf\n")
         self.assertEqual(self.run_echo("stats", "--low", "0").stdout,
                          "calls: 1\n"

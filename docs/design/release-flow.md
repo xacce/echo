@@ -35,7 +35,8 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   of the work task that wrote them, and later at a special time (its rules: to design).
 - Time left in the 10 minutes is filled (filler). Then the PR into the dev branch.
 - As built (#57): a run whose only failures are too-slow runs those again alone (other tasks load the machine
-  beside the hand-in); over the budget goes back 3 times, then the task is blocked for a person; the 10 minutes bound
+  beside the hand-in; still too-slow alone, or no time left for that, goes back 3 times, then blocked: it may be
+  load); over the budget goes back 3 times, then the task is blocked for a person; the 10 minutes bound
   the chain's tests, the filler's at least 3 tests may run past them; a filler that did not run is written into the
   task. Until the release task is built, slow tests run nowhere between a chain and dev (a known gap).
 

@@ -44,7 +44,8 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
 - chain-end: in a slot on the chain's branch the agent makes sure everything works together. finish: the chain's
   tests (`--task` against the dev branch, named as the base), fast and medium only, within budget_end (600 s). A run
   whose only failures are too-slow runs those again alone, one by one (other tasks run beside the hand-in: a time
-  under that load is no verdict); passed alone counts as green. Over budget_end: back to the agent to make them faster
+  under that load is no verdict), while at least RERUN_FLOOR of budget_end is left; passed alone counts as green.
+  Too-slow alone too, or no time left for it: back to the agent (it may be load), 3 times, then blocked. Over budget_end: back to the agent to make them faster
   (the chain owns its tests), 3 times, then blocked for a person. Red: back to it (99 rounds, as before: blocked).
   Green: the filler (`run tests run --fill`, the same selection) gets the time left, but at least 3 tests, so the
   hand-in may run past budget_end by their time; each test it lists to fix (failed, order-dependent, flaky, too-slow)
@@ -85,6 +86,8 @@ MAX_ROUNDS = 3
 MAX_PR = 5
 MAX_TEST_ROUNDS = 99  # red tests: the agent fixes them round by round (as it always was)
 MAX_OVER_ROUNDS = 3  # the chain's tests over budget_end this often: blocked, a person decides
+MAX_SLOW_ROUNDS = 3  # chain-end red only for too-slow, too-slow alone as well, this often: blocked (it may be load)
+RERUN_FLOOR = 15.0  # seconds: less left in budget_end and a too-slow test is not run again alone (the slow limit)
 TAIL = 3000  # of a tests run's output, what goes back to an agent
 NEVER = "very-slow"  # tests of this speed run here only as a work task's own tests
 TESTS_AGENT = HERE / "mattflow_tests.py"
@@ -779,8 +782,9 @@ def finish_end(data: dict) -> None:
     base = chain_base(cwd, dev_branch()) if has_tests() else ""  # named: an ECHO_PR_BASE around must not move --task
     # passed ones are not run again: only what the agent changed, or still fails
     rc, out = suite(cwd, "--task", base=base, budget=budget, never=END_NOT, whole=True)
+    slow_only = False
     if rc and rc != OVER:
-        rc, out = alone(cwd, base, rc, out, left())
+        rc, out, slow_only = alone(cwd, base, rc, out, left())
     if rc == OVER:
         rounds = task["fields"].get("over_rounds", 0) + 1
         tasks("field", tid, "over_rounds", str(rounds))
@@ -792,6 +796,19 @@ def finish_end(data: dict) -> None:
             send_back(task["id"], "tests", f"The chain's tests (fast and medium) took over {budget:g}s together and "
                       "were killed. The chain owns its tests: make them (or the code they run) faster, never skip or "
                       "loosen one, commit, then move the task to done again:\n" + out[-TAIL:])
+        return
+    if rc and slow_only:  # the machine's load can do this as well as the test: a person looks on the third time
+        rounds = task["fields"].get("slow_rounds", 0) + 1
+        tasks("field", tid, "slow_rounds", str(rounds))
+        if rounds >= MAX_SLOW_ROUNDS:
+            tasks("section", tid, "tests", out[-TAIL:])
+            tasks("move", tid, "blocked", "--reason", f"the chain's tests came back only too-slow {rounds} times, "
+                  "also run alone: other tasks loading the machine can do that; a person looks first")
+        else:
+            send_back(task["id"], "tests", "The chain's tests are too-slow, also when run again alone (what each run "
+                      "gave is below). Other tasks run on this machine beside the hand-in, so this can be load: when "
+                      "the test is not slow by its code, say so in your result; it goes to a person when it comes "
+                      "back again. " + FIX + out[-TAIL:])
         return
     if rc:
         rounds = task["fields"].get("test_rounds", 0) + 1
@@ -816,23 +833,29 @@ SLOW_LINE = re.compile(r"^too-slow: (\S*:\S+)", re.M)  # tests.py: `too-slow: ID
 BAD_COUNT = re.compile(r"^\d+ passed or skipped, (\d+) failed or not run$", re.M)  # tests.py's summary
 
 
-def alone(cwd: Path, base: str, rc: int, out: str, left: float) -> tuple[int, str]:
-    """A run whose only failures are too-slow: each of those runs again alone, one by one. The hand-in runs while the
-    runner runs other tasks, so a time in the parallel run says more about the load than about the test. All pass
-    alone: green (their passed runs are recorded on this code). Anything else: the first run's red stands."""
+def alone(cwd: Path, base: str, rc: int, out: str, left: float) -> tuple[int, str, bool]:
+    """A run whose only failures are too-slow: each of those runs again alone, one by one, in the time budget_end has
+    left. The hand-in runs while the runner runs other tasks, so a time in the parallel run says more about the load
+    than about the test. -> (exit code, output, only too-slow). All pass alone: green (their passed runs are recorded
+    on this code). Less than RERUN_FLOOR left, or a rerun cut by the end of the budget: the first run's red stands, as
+    too-slow (the main run finished inside the budget: never OVER). Any other failure: the first run's red, as is."""
     slow = SLOW_LINE.findall(out)
     bad = BAD_COUNT.findall(out)
     if not slow or not bad or int(bad[-1]) != len(slow):
-        return rc, out
+        return rc, out, False
     notes = []
     for test in slow:
+        if left < RERUN_FLOOR:
+            return rc, out + f"\n\n{test}: too-slow, no time left in the budget to run it again alone", True
         began = time.monotonic()
-        code, again = suite(cwd, "--id", test, base=base, budget=max(left, 1.0), never=END_NOT, whole=True)
+        code, again = suite(cwd, "--id", test, base=base, budget=left, never=END_NOT, whole=True)
         left -= time.monotonic() - began
+        if code == OVER:
+            return rc, out + f"\n\n{test}: its run alone was cut at the end of the budget:\n" + again, True
         if code:
-            return (OVER if code == OVER else rc), out + f"\n\nrun again alone, {test}:\n" + again
+            return rc, out + f"\n\nrun again alone, {test}:\n" + again, bool(SLOW_LINE.search(again))
         notes.append(test)
-    return 0, f"too-slow in the parallel run, passed alone: {', '.join(notes)}"
+    return 0, f"too-slow in the parallel run, passed alone: {', '.join(notes)}", False
 
 
 def fill_end(task: dict, cwd: Path, base: str, left: float) -> None:
@@ -849,8 +872,9 @@ def fill_end(task: dict, cwd: Path, base: str, left: float) -> None:
     rc, out = suite(cwd, "--task", base=base, budget=max(left, 1.0), never=END_NOT, fill=True, whole=True)
     found = filler_found(out)
     if found is None:  # not marked filled: the next hand-in tries again
-        tasks("section", str(task["id"]), "filler", f"The filler did not run (exit code {rc}); the hand-in went on. "
-              "Its output:\n" + out[-TAIL:])
+        cause = ": a tests bundle older than 9, without --fill? `bundle upgrade`" if rc == 2 else ""
+        tasks("section", str(task["id"]), "filler", f"The filler did not run (exit code {rc}{cause}); the hand-in went "
+              "on. Its output:\n" + out[-TAIL:])
         return
     tasks("field", str(task["id"]), "filled", json.dumps(head))
     commit, lines = found
@@ -884,7 +908,7 @@ def filler_task(end: dict, commit: str, line: str) -> str:
     title = FILLER_TITLES.get(kind, "fix test {}").format(test)
     chain = end["fields"]["chain"]
     seen = f"{chain} (task #{end['id']}) at commit {commit}: {line}"
-    try:
+    try:  # read, then add: two hand-ins finishing at once can both make the task (a rare duplicate, accepted)
         same = [t for t in tasks("list") or [] if t["title"] == title and t["status"] not in GONE]
         if same:
             sid = str(same[0]["id"])
@@ -894,6 +918,7 @@ def filler_task(end: dict, commit: str, line: str) -> str:
         body = (f"The filler of {chain}'s hand-in (task #{end['id']}) ran test {test} at commit {commit}: {line}. Find "
                 "out whether the code or the test is wrong and fix that cause; never loosen or skip a test, never tag "
                 f"a speed. Run it: `python _echo/echo.py run tests run --id {test}`.")
+        # `tests`: as tests.py's "make test ID faster" drafts; `run tasks list --label tests` lists every test to fix
         made = tasks("add", title, "--tier", FILLER_TIER, "--label", f"chain:{chain.split('/', 1)[1]}",
                      "--label", "tests", "--body", body)
     except FlowError as e:  # the filler never blocks the hand-in

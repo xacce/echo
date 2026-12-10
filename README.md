@@ -445,7 +445,8 @@ rounds (the tests run again), then merges the PR. Findings of the chain reach th
 
 The chain's hand-in: the last task (`chain-end`, after every owner check) makes it all work together. Then the
 chain's tests run, fast and medium only, against the dev branch, within 10 minutes (`mattflow.budget_end`). Tests
-that were only too-slow in that parallel run run again alone; passed alone is green. Over the 10 minutes: back to the
+that were only too-slow in that parallel run run again alone (with 15 s or more left); passed alone is green, still
+too-slow goes back to the agent (it may be the load), 3 times, then blocked for a person. Over the 10 minutes: back to the
 agent to make them faster, 3 times, then blocked for a person; red: back to it. Green: the filler takes the time
 left, at least 3 tests, so the hand-in may run past the 10 minutes by their time. Each test the filler lists becomes
 a draft task with the commit, the tier middle and the chain's label (a task already there for that test gets the

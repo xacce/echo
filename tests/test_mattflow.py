@@ -634,8 +634,37 @@ class ChainEndTests(unittest.TestCase):
     def test_too_slow_again_alone_goes_back(self):
         self.answers = [(1, self.SLOW), (1, "too-slow: py:a.T.test_z (6.0s > 5s x1 = 5.0s)\n")]
         self.finish()
-        self.assertIn("run again alone, py:a.T.test_z", self.sent_back())
+        text = self.sent_back()
+        self.assertIn("run again alone, py:a.T.test_z", text)
+        self.assertIn("this can be load", text)
         self.assertEqual((len(self.runs), self.prs), (2, []))
+        self.assertIn(("field", "9", "slow_rounds", "1"), self.calls)  # its own count, not the red rounds'
+        self.assertEqual([c for c in self.calls if c[2:3] in (("test_rounds",), ("over_rounds",))], [])
+
+    def test_the_third_time_only_too_slow_a_person_looks(self):
+        self.task["fields"]["slow_rounds"] = 2
+        self.answers = [(1, self.SLOW), (1, "too-slow: py:a.T.test_z (6.0s > 5s x1 = 5.0s)\n")]
+        self.finish()
+        (move,) = [c for c in self.calls if c[0] == "move"]
+        self.assertEqual(move[:3], ("move", "9", "blocked"))
+        self.assertIn("only too-slow 3 times", move[4])
+
+    def test_no_time_left_to_run_it_alone_keeps_the_red_never_over(self):
+        self.flow.config = lambda: {"budget_end": 10}  # below RERUN_FLOOR from the start
+        self.answers = [(1, self.SLOW)]
+        self.finish()
+        self.assertIn("py:a.T.test_z: too-slow, no time left in the budget to run it again alone", self.sent_back())
+        self.assertEqual(len(self.runs), 1)  # nothing run again
+        self.assertIn(("field", "9", "slow_rounds", "1"), self.calls)
+        self.assertNotIn("over_rounds", [c[2] for c in self.calls if c[0] == "field"])
+
+    def test_a_run_alone_cut_by_the_budget_is_not_over_budget(self):
+        self.answers = [(1, self.SLOW), (self.flow.OVER, "over budget: the run took longer than 590s and was killed")]
+        self.finish()
+        text = self.sent_back()
+        self.assertIn("py:a.T.test_z: its run alone was cut at the end of the budget", text)
+        self.assertNotIn("took over", text)  # the chain's run itself finished inside the budget
+        self.assertNotIn("over_rounds", [c[2] for c in self.calls if c[0] == "field"])
 
     def test_a_failure_beside_a_too_slow_runs_nothing_again(self):
         self.answers = [(1, "failed: py:a.T.test_x\n" + self.SLOW.replace("1 failed", "2 failed"))]
@@ -677,7 +706,7 @@ class ChainEndTests(unittest.TestCase):
         self.answers = [(0, ""), (2, "usage: tests run ... unrecognized arguments: --fill")]  # an older tests bundle
         self.finish()
         (section,) = [c for c in self.calls if c[:3] == ("section", "9", "filler")]
-        self.assertIn("The filler did not run (exit code 2)", section[3])
+        self.assertIn("The filler did not run (exit code 2: a tests bundle older than 9", section[3])
         self.assertIn("unrecognized arguments: --fill", section[3])
         self.assertEqual([c for c in self.calls if c[0] in ("add", "field")], [])  # not marked filled: tried again
         self.assertEqual(len(self.prs), 1)

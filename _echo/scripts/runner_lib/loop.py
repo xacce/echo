@@ -154,8 +154,10 @@ class Runner:
         except (OSError, ValueError):
             return
         if script and any(f"file:{script}" in (b.get("items") or {}) for b in bundles.values() if isinstance(b, dict)):
-            problems.add(f"task #{task['id']} ({task['type']}): the {step} step {script} failed: {out[-500:]}",
-                         source="runner", task=task["id"], root=self.root, echo=True)
+            first = (out.strip().splitlines() or ["no output"])[0][:200]  # tells echo's bug from the environment's
+            problems.add(f"task #{task['id']} ({task['type']}): the {step} step {script} failed ({first}): {out[-500:]}",
+                         source="runner", task=task["id"], root=self.root, echo=True,
+                         kind=f"step-failed:{step}:{script}")
 
     def busy_tasks(self) -> set[int]:
         """Tasks with a session or a `finish` running."""
@@ -218,7 +220,7 @@ class Runner:
         if gap > seconds(ttl):
             text = (f"task #{task['id']} ({task['type']}) resumed {gap / 60:.0f} min after its session went quiet, "
                     f"past its cache TTL {ttl}: the whole context is paid again")
-            problems.add(text, source="runner", task=task["id"], root=self.root, echo=True)
+            problems.add(text, source="runner", task=task["id"], root=self.root, echo=True, kind="ttl-missed")
             self.event("ttl-missed", task["id"], gap_min=round(gap / 60), ttl=ttl)
 
     def wait(self, tid: int, why: str) -> bool:

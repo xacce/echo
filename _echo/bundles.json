@@ -180,8 +180,8 @@
   ],
   "items": {
    "area:problems": "Red flags of echo's machinery for a person.",
-   "file:knowledge/problems.md": "edb7f2a5dacec79e",
-   "file:scripts/problems.py": "ab28f690233206ff",
+   "file:knowledge/problems.md": "29cabbeb7365a2de",
+   "file:scripts/problems.py": "3a45454ae8dfd7da",
    "link:echo itself failed (its runner, a pipeline step, a skill, a default; not the project's own code): record it as echo's, never work around it silently: `python _echo/echo.py run problems add \"what failed, the command, the output\" --source S --echo` (no secrets, paths or project data in the text); never send records on your own, only the owner sends them.": "present"
   },
   "version": "2"
@@ -199,7 +199,7 @@
    "file:knowledge/runner.md": "63a398fc7fee732b",
    "file:scripts/runner.py": "78db45b77ddf2b76",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "414dc3c58d82d5f7"
+   "file:scripts/runner_lib/loop.py": "ec9b6dcabfd50a17"
   },
   "version": "12"
  },
@@ -257,7 +257,7 @@
   "items": {
    "file:knowledge/tests.md": "6ffe58c7c2538f3c",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "b3317b73425ad86e",
+   "file:scripts/tests.py": "b6594213281a254a",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",

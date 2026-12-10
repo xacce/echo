@@ -207,8 +207,8 @@ class UnscaledTests(unittest.TestCase):
     def setUp(self):
         self.records = []
         self.problems = types.SimpleNamespace(items=lambda: list(self.records),
-                                              add=lambda text, source, echo=False: self.records.append(
-                                                  {"text": text, "source": source, "echo": echo}))
+                                              add=lambda text, source, echo=False, kind=None: self.records.append(
+                                                  {"text": text, "source": source, "echo": echo, "kind": kind}))
         self.run_ = tests_script.Run(None, dict(tests_script.LIMITS))
         self.tests = {"python": tests_script.Test("python:t1", "python", "a.py", frozenset(), FAST),
                       "dotnet": tests_script.Test("dotnet:t2", "dotnet", "B.cs", frozenset(), FAST)}
@@ -242,6 +242,7 @@ class UnscaledTests(unittest.TestCase):
         self.assertEqual(len(self.records), 1)
         self.assertTrue(self.records[0]["text"].startswith("tests: psutil is missing"))
         self.assertTrue(self.records[0]["echo"])  # echo's own failure
+        self.assertEqual(self.records[0]["kind"], tests_script.NO_PSUTIL)  # one report title for every consumer
 
     def test_only_passed_tests_count(self):
         # a group that died in setUpClass: failed, seconds 0, no load; a limit does not apply to it
@@ -264,8 +265,8 @@ class DepsTests(unittest.TestCase):
     def setUp(self):
         self.records = []
         self.problems = types.SimpleNamespace(items=lambda: list(self.records),
-                                              add=lambda text, source, echo=False: self.records.append(
-                                                  {"text": text, "source": source, "echo": echo}))
+                                              add=lambda text, source, echo=False, kind=None: self.records.append(
+                                                  {"text": text, "source": source, "echo": echo, "kind": kind}))
 
     def deps(self, found: bool, pip_code: int):
         pip = subprocess.CompletedProcess([], pip_code, "", "ERROR: no network\n")

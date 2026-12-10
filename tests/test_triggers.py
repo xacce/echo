@@ -90,7 +90,8 @@ class HookTests(unittest.TestCase):
                            "import pathlib, sys\nif pathlib.Path('block').exists():\n    print('blocked by gate'); sys.exit(1)")
         triggers.add(self.proj, Binding("git:pre-commit", gate))
         self.assertEqual(triggers.missing_hooks(self.proj), ["pre-commit"])  # echo's own came with the install
-        self.assertEqual(triggers.install_hooks(self.proj), ["post-checkout", "post-merge", "pre-commit"])
+        self.assertEqual(triggers.install_hooks(self.proj),
+                         ["post-checkout", "post-commit", "post-merge", "pre-commit"])
         self.assertEqual(triggers.missing_hooks(self.proj), [])
         self.assertTrue((hooks / "pre-commit.local").exists())
 
@@ -109,32 +110,36 @@ class HookTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r
 
-    def branch_with(self, branch: str, path: str) -> None:
-        """Branch `branch` from HEAD with one commit that writes `path`; HEAD stays where it was."""
+    def branch_with(self, branch: str, *paths: str) -> None:
+        """Branch `branch` from HEAD with one commit that writes `paths`; HEAD stays where it was."""
         here = self.run_git("branch", "--show-current").stdout.strip()
         self.run_git("checkout", "-q", "-b", branch)
-        (self.root / path).parent.mkdir(parents=True, exist_ok=True)
-        (self.root / path).write_text(f"{branch}\n", encoding="utf-8")
-        self.run_git("add", path)
+        for path in paths:
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(f"{branch}\n", encoding="utf-8")
+        self.run_git("add", *paths)
         self.run_git("commit", "-q", "--no-verify", "-m", branch)
         self.run_git("checkout", "-q", here)
+
+    def bind_fired(self):
+        """Binds echo:bundles-changed to a script that counts its runs and fails; returns the count.
+        The binding is not committed: it rides every checkout, merge and rebase."""
+        log = self.root / ".git" / "fired.log"
+        s = write_check(self.root, "fired.py", "import sys\nopen(sys.argv[1], 'a').write('fired\n')\nsys.exit('boom')")
+        triggers.add(self.proj, Binding("echo:bundles-changed", s, (log.as_posix(),)))
+        return lambda: log.read_text(encoding="utf-8").count("fired") if log.exists() else 0
 
     def test_pull_or_checkout_of_other_bundles_fires_bundles_changed_once(self):
         self.branch_with("record", "_echo/bundles.json")
         self.branch_with("sources", "_echo/bundles/new/bundle.json")
         self.branch_with("plain", "a.txt")
-        log = (self.root / ".git" / "fired.log").as_posix()
-        s = write_check(self.root, "fired.py", "import sys\nopen(sys.argv[1], 'a').write('fired\\n')\nsys.exit('boom')")
-        triggers.add(self.proj, Binding("echo:bundles-changed", s, (log,)))  # uncommitted: it rides every checkout
+        fired = self.bind_fired()
         hooks = triggers.hooks_dir(self.proj)
         own = (self.root / ".git" / "own.log").as_posix()
         (hooks / "post-merge").write_text(f"#!/bin/sh\necho own >> '{own}'\n", encoding="utf-8", newline="\n")
         (hooks / "post-merge").chmod(0o755)
         self.assertIn("post-merge", triggers.install_hooks(self.proj))
         self.assertTrue((hooks / "post-merge.local").exists())  # a foreign hook is kept and runs first
-
-        def fired() -> int:
-            return Path(log).read_text(encoding="utf-8").count("fired") if Path(log).exists() else 0
 
         err = self.run_git("checkout", "-q", "record").stderr
         self.assertEqual(fired(), 1)
@@ -150,6 +155,35 @@ class HookTests(unittest.TestCase):
         self.assertEqual(fired(), 3)
         self.assertEqual(Path(own).read_text(encoding="utf-8"), "own\nown\n")  # both pulls ran the foreign hook
 
+    def test_rebase_pull_of_other_bundles_fires_once_each(self):
+        main = self.run_git("branch", "--show-current").stdout.strip()
+        self.branch_with("sources", "_echo/bundles/new/bundle.json")
+        self.run_git("checkout", "-q", "sources")
+        self.branch_with("more", "_echo/bundles/more/bundle.json")
+        self.run_git("checkout", "-q", main)
+        fired = self.bind_fired()
+        self.run_git("pull", "-q", "--rebase", ".", "sources")  # a fast-forward: post-merge
+        self.assertEqual(fired(), 1)
+        self.assertEqual(self.commit("a.txt").returncode, 0)  # a local commit: the next rebase replays it
+        self.run_git("pull", "-q", "--rebase", ".", "more")  # post-checkout onto `more`, flag 1
+        self.assertEqual(fired(), 2)
+        self.assertTrue((self.root / "a.txt").exists())
+
+    def test_conflicted_pull_fires_on_the_commit_that_concludes_it(self):
+        self.branch_with("upstream", "a.txt", "_echo/bundles.json")
+        self.assertEqual(self.commit("a.txt").returncode, 0)  # the same file, other text: a conflict
+        fired = self.bind_fired()
+        r = subprocess.run(["git", "-C", str(self.root), "pull", "-q", "--no-rebase", ".", "upstream"],
+                           capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(fired(), 0)  # git runs no post-merge for a merge that stopped
+        (self.root / "a.txt").write_text("both\n", encoding="utf-8")
+        self.run_git("add", "a.txt")
+        self.run_git("commit", "-q", "--no-verify", "--no-edit")
+        self.assertEqual(fired(), 1)
+        self.assertEqual(self.commit("b.txt").returncode, 0)  # a commit that is no merge
+        self.assertEqual(fired(), 1)
+
     def test_no_bundle_change_starts_no_python(self):
         self.branch_with("plain", "a.txt")
         self.branch_with("sources", "_echo/bundles/new/bundle.json")
@@ -158,6 +192,7 @@ class HookTests(unittest.TestCase):
         self.run_git("checkout", "-q", "plain")
         self.run_git("checkout", "-q", "-")
         self.run_git("merge", "-q", "plain")
+        self.assertEqual(self.commit("c.txt").returncode, 0)
         self.assertFalse(Path(started).exists())
         self.run_git("checkout", "-q", "sources")
         self.assertTrue(Path(started).exists())

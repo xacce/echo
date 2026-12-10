@@ -27,10 +27,16 @@ ECHO_EVENTS = ("pre-pr", "post-pr", "slot-created", "slot-reserved", "slot-relea
                # run by the core; never by git
                "dictionary-changed", "bundles-changed", "new-version", "version-published")
 STUB_MARK = "# echo: trigger stub"
-# echo's own hooks, stubbed whether bound or not: a pull or checkout that brings another bundle record or other bundle
-# sources fires echo:bundles-changed once, as `bundle install|upgrade|remove` does. Value: the range git moved through.
-CORE_HOOKS = {"post-merge": "ORIG_HEAD HEAD", "post-checkout": '"$1" "$2"'}
-BUNDLE_PATHS = "_echo/bundles.json _echo/bundles"
+# echo's own hooks, stubbed whether bound or not: HEAD moved across a change of the bundle record or the bundle sources
+# (`bundle_paths`) -> echo:bundles-changed once, as `bundle install|upgrade|remove` fires it. Value: when the hook
+# looks (shell) and the range HEAD moved through. Not seen: a squash merge, `reset`, a fresh clone (no old HEAD).
+CORE_HOOKS = {
+    "post-merge": ("", "ORIG_HEAD HEAD"),  # a pull or merge; a rebase pull that fast-forwards
+    "post-checkout": ('[ "$3" = 1 ]', '"$1" "$2"'),  # a branch checkout, a rebase pull's onto; a file one (0) is not
+    # the commit that concludes a conflicted merge: git runs no post-merge for it, and a merge that commits by
+    # itself runs no post-commit, so neither fires twice
+    "post-commit": ('git -C "$top" rev-parse -q --verify HEAD^2 >/dev/null', "HEAD^1 HEAD"),
+}
 
 
 @dataclass(frozen=True)
@@ -131,7 +137,12 @@ def hooks_dir(project) -> Path:
     return p if p.is_absolute() else project.root / p
 
 
-def _stub(hook: str) -> str:
+def bundle_paths(project) -> list[str]:
+    """What a pull must change for echo:bundles-changed: the bundle record and the bundle sources `install` copies."""
+    return [p.relative_to(project.root).as_posix() for p in (project.bundles_path, project.echo_dir / "bundles")]
+
+
+def _stub(project, hook: str) -> str:
     python = Path(sys.executable).as_posix()
     # a post- hook cannot undo what git did; its failure would only fail the command (checkout, worktree add)
     rc = "0" if hook.startswith("post-") else "$rc"
@@ -145,10 +156,13 @@ def _stub(hook: str) -> str:
     elif hook in CORE_HOOKS:
         local = '  "$here/$hook.local" "$@" || exit $?\n'
         # the no-change path is shell only: python starts for a binding of this hook or a range that changed bundles
-        changed = f'git -C "$top" diff --quiet {CORE_HOOKS[hook]} -- {BUNDLE_PATHS} 2>/dev/null; [ $? -eq 1 ]'
-        if hook == "post-checkout":
-            changed = f'[ "$3" = 1 ] && {{ {changed}; }}'  # a file checkout (flag 0) moves no branch
-        tail = (f'if grep -Eq "^[[:space:]]*git:$hook([[:space:]]|$)" "$top/_echo/triggers.txt" 2>/dev/null; then\n'
+        # diff-tree: plumbing, so no diff.external or textconv of the user's decides the exit code
+        when, moved = CORE_HOOKS[hook]
+        paths = shlex.join(bundle_paths(project))
+        changed = f'git -C "$top" diff-tree -r --quiet {moved} -- {paths} 2>/dev/null; [ $? -eq 1 ]'
+        if when:
+            changed = f'{when} && {{ {changed}; }}'
+        tail =(f'if grep -Eq "^[[:space:]]*git:$hook([[:space:]]|$)" "$top/_echo/triggers.txt" 2>/dev/null; then\n'
                 f'  {cmd} || echo "echo: git:$hook failed (ignored)" >&2\nfi\n'
                 f'if {changed}; then\n'
                 f'  {echo} echo:bundles-changed || echo "echo: echo:bundles-changed failed (ignored)" >&2\nfi\n'
@@ -216,7 +230,7 @@ def install_hooks(project) -> list[str]:
             if local.exists():
                 raise EchoError(f"{path} is not an echo stub and {local.name} already exists; merge them by hand")
             path.rename(local)
-        path.write_text(_stub(hook), encoding="utf-8", newline="\n")
+        path.write_text(_stub(project, hook), encoding="utf-8", newline="\n")
         path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         done.append(hook)
     return done

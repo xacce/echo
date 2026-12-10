@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -7,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git, tags
+from tests.helpers import git
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -63,7 +64,6 @@ class TaskTests(unittest.TestCase):
             subprocess.run([sys.executable, "_echo/echo.py", "trigger", "add", f"echo:{ev}", "scripts/hook_log.py"],
                            cwd=self.repo, check=True, capture_output=True)
 
-    @tags("slow")
     def test_graph_ready_and_moves(self):
         self.assertEqual(self.out("add", "Form", "--label", "ui", "--body", "Posts to /login."), "1")
         self.out("add", "API", "--field", "agent=codex", "--field", 'fallback=["claude"]')
@@ -88,7 +88,6 @@ class TaskTests(unittest.TestCase):
         self.assertEqual([e["event"] for e in self.js("log", "2")], ["created", "moved", "moved", "moved"])
         self.assertEqual(set(self.js("show", "2")["times"]), {"draft", "open", "work", "done"})
 
-    @tags("slow")
     def test_sections_open_at_a_status(self):
         self.out("add", "API")
         self.out("section", "1", "wishes", "Try an empty password.", "--opens-at", "done")
@@ -103,7 +102,6 @@ class TaskTests(unittest.TestCase):
         self.out("section", "1", "wishes", "And a long one.", "--append")
         self.assertIn("\n\nAnd a long one.", self.js("show", "1")["sections"][0]["text"])
 
-    @tags("slow")
     def test_scope(self):
         self.out("add", "base")
         self.out("add", "mine", "--dep", "1")
@@ -116,7 +114,6 @@ class TaskTests(unittest.TestCase):
         self.out("field", "4", "k", "v", scope=2)
         self.assertEqual([t["id"] for t in self.js("list", scope=2)], [1, 2, 4])
 
-    @tags("slow")
     def test_static_chain_takes_no_new_tasks(self):
         self.out("add", "API")
         self.out("add", "Login", "--dep", "1")
@@ -128,7 +125,7 @@ class TaskTests(unittest.TestCase):
             r = self.run_tasks(*args, scope=scope, check=False)
             self.assertEqual(r.returncode, 1, args)
             self.assertIn("released as static", r.stderr)
-        self.assertIn('run tasks finding 1 "..."', self.run_tasks("add", "Sub", scope=1, check=False).stderr)
+        self.assertIn('run tasks backlog "title"', self.run_tasks("add", "Sub", scope=1, check=False).stderr)
         self.assertEqual(self.out("add", "Unrelated"), "4")
         self.out("finding", "1", "the token is stored in plain text", scope=1)
         self.assertIn("user's call", self.run_tasks("chain", "2", "dynamic", scope=2, check=False).stderr)
@@ -138,7 +135,133 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("show", self.out("add", "Sub", scope=1))["status"], "open")
         self.out("dep", "3", "1")
 
-    @tags("medium")
+    def test_backlog_items_lie_there_until_sorted_out(self):
+        self.assertEqual(self.out("backlog", "Runner waits for nothing", "--body", "It idles after a retry."), "1")
+        self.assertEqual(self.out("backlog", "add", "close"), "2")  # a title is never taken for a subcommand
+        self.assertEqual(self.out("add", "Flaky test", "--backlog"), "3")
+        t = self.js("show", "1")
+        self.assertEqual((t["status"], t["labels"], t["deps"], t["backlog"]), ("draft", ["backlog"], [], True))
+        self.assertEqual(t["sections"][0]["text"], "It idles after a retry.")
+        self.out("add", "Not backlog")
+        self.assertFalse(self.js("show", "4")["backlog"])
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog")], [3, 2, 1])  # newest first
+        self.assertEqual(self.out("list", "--backlog", "--text", "idles").count("#"), 1)
+
+        r = self.run_tasks("release", "1", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not runnable as it is", r.stderr)
+        self.assertIn("not runnable as it is", self.run_tasks("move", "1", "open", check=False).stderr)
+        self.assertEqual(self.js("show", "1")["status"], "draft")
+        self.assertEqual(self.js("list", "--ready"), [])
+
+        self.out("add", "Chain end", "--dep", "4")
+        self.assertIn("is not a backlog item", self.run_tasks("backlog", "close", "4", "--by", "5", check=False).stderr)
+        self.assertIn("no task 9", self.run_tasks("backlog", "close", "1", "--by", "9", check=False).stderr)
+        self.assertIn("not a chain", self.run_tasks("backlog", "close", "1", "--by", "2", check=False).stderr)
+        self.assertEqual(self.run_tasks("backlog", "close", "1", check=False).returncode, 2)  # --by is required
+        self.assertIn("only a backlog item", self.run_tasks("move", "4", "closed", check=False).stderr)
+        self.assertEqual(self.out("backlog", "close", "1", "--by", "5"), "#1: closed into chain #5")
+        t = self.js("show", "1")
+        self.assertEqual((t["status"], t["fields"]), ("closed", {"closed_by": 5}))
+        self.assertEqual(self.js("log", "1")[-1]["reason"], "planned in chain #5")  # the link was set before the move
+        self.assertIn("not lying there any more", self.run_tasks("backlog", "close", "1", "--by", "5", check=False).stderr)
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog")], [3, 2])
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog", "--status", "closed")], [1])
+        self.assertEqual(self.js("list", "--status", "done"), [])  # a closed item is no done work
+        self.assertIn("-> chain #5", self.out("list", "--backlog", "--status", "closed"))
+
+        self.out("move", "5", "dropped")  # the chain it went into is gone: the list says so
+        self.assertIn("-> chain #5 (dropped)", self.out("list", "--backlog", "--status", "closed"))
+        self.out("backlog", "reopen", "1")
+        t = self.js("show", "1")
+        self.assertEqual((t["status"], t["fields"]), ("draft", {}))
+        self.assertIn("is not a closed backlog item", self.run_tasks("backlog", "reopen", "1", check=False).stderr)
+        self.assertIn("is dropped", self.run_tasks("backlog", "close", "1", "--by", "5", check=False).stderr)
+
+        self.out("move", "2", "dropped", "--reason", "not worth it")
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog")], [3, 1])
+
+    def test_the_backlog_label_has_one_rule_wherever_it_comes_from(self):
+        self.out("add", "A")
+        self.out("add", "B", "--dep", "1")
+        self.out("add", "C")
+        for args in (("add", "x", "--label", "backlog", "--dep", "1"), ("add", "x", "--backlog", "--dep", "1"),
+                     ("label", "1", "backlog"), ("label", "2", "backlog")):
+            r = self.run_tasks(*args, check=False)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertRegex(r.stderr, "takes no dependencies|cannot go to the backlog")
+        self.assertEqual(self.js("list", "--backlog"), [])  # nothing half made
+        self.out("label", "3", "backlog")
+        self.assertIn("backlog item", self.run_tasks("dep", "3", "1", check=False).stderr)
+        self.assertIn("backlog item", self.run_tasks("dep", "1", "3", check=False).stderr)
+        self.assertEqual(self.out("add", "L", "--label", "backlog"), "4")  # the same as `add --backlog`
+        self.assertEqual(self.js("show", "4")["labels"], ["backlog"])
+        self.assertIn("not runnable as it is", self.run_tasks("release", "4", check=False).stderr)
+        self.out("release", "2")
+        self.out("move", "1", "work")
+        self.assertIn("cannot go to the backlog", self.run_tasks("label", "1", "backlog", check=False).stderr)
+        self.out("label", "3", "backlog", "--remove")  # out of the backlog: a task again
+        self.assertEqual(self.js("release", "3"), [3])
+
+    def test_closed_holds_only_for_a_proper_item_in_a_proper_chain(self):
+        self.out("backlog", "Item")
+        self.out("backlog", "Other item")
+        self.out("add", "Chain")
+        self.out("add", "Dropped chain")
+        self.out("move", "4", "dropped")
+        self.out("add", "Plain")
+        self.out("field", "5", "closed_by", "3")
+        self.assertIn("only a backlog item", self.run_tasks("move", "5", "closed", check=False).stderr)
+        for chain, why in (("2", "not a chain"), ("4", "is dropped"), ("99", "no task 99")):  # forged by hand
+            self.out("field", "1", "closed_by", chain)
+            self.assertIn(why, self.run_tasks("move", "1", "closed", check=False).stderr)
+            self.assertEqual(self.js("show", "1")["status"], "draft")
+        self.out("field", "1", "closed_by", "3")
+        self.out("move", "1", "closed")  # a proper chain: the same as `backlog close`
+
+        r = self.run_tasks("label", "1", "backlog", "--remove", check=False)
+        self.assertIn("backlog reopen 1", r.stderr)
+        self.assertEqual(self.js("show", "1")["labels"], ["backlog"])
+        self.out("backlog", "reopen", "1")
+        self.out("label", "1", "backlog", "--remove")
+        self.assertEqual(self.js("show", "1")["labels"], [])
+
+    def test_a_dynamic_chain_leaves_no_half_made_item(self):
+        self.out("add", "API")
+        self.out("release", "1", "--dynamic")
+        new = self.out("add", "L", "--label", "backlog", scope=1)
+        self.assertEqual(self.js("show", new)["status"], "draft")  # it did not join the chain's pool
+        self.assertEqual(self.js("show", "1")["dependents"], [])
+
+    def test_adopt_makes_old_labelled_tasks_items(self):
+        for title in ("Old open", "Old with dep", "Needed", "Needs it", "Working", "Fine"):
+            self.out("add", title)
+        c = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")  # what an old project holds: labels from before
+        c.executemany("INSERT INTO labels VALUES (?, 'backlog')", [(1,), (2,), (3,), (5,)])
+        c.executemany("INSERT INTO deps VALUES (?, ?)", [(2, 6), (4, 3)])
+        c.executemany("UPDATE tasks SET status=? WHERE id=?", [("open", 1), ("open", 2), ("work", 5)])
+        c.commit()
+        c.close()
+        self.assertEqual(self.js("list", "--ready"), [])  # not runnable even before adopting
+        r = self.js("backlog", "adopt")
+        self.assertEqual(r["adopted"], [1, 2])
+        self.assertEqual([(k["id"], "depend" in k["why"] or "work" in k["why"]) for k in r["kept"]],
+                         [(3, True), (5, True)])
+        self.assertEqual([(t["id"], t["status"], t["deps"]) for t in self.js("list", "--backlog")],
+                         [(5, "work", []), (3, "draft", []), (2, "draft", []), (1, "draft", [])])
+        self.assertEqual(self.js("show", "4")["deps"], [3])  # what depends on an item is left to the person
+        self.assertIn("is not done from inside", self.run_tasks("backlog", "adopt", scope=1, check=False).stderr)
+
+    def test_backlog_is_written_from_a_task_run_in_a_static_chain(self):
+        self.out("add", "API")
+        self.out("release", "1")
+        self.assertIn("released as static", self.run_tasks("add", "Sub", scope=1, check=False).stderr)
+        self.assertEqual(self.out("backlog", "A bug on the side", scope=1), "2")
+        self.out("section", "2", "description", "Seen in the form.", scope=1)
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog")], [2])
+        self.assertEqual(self.js("show", "2")["status"], "draft")
+        self.assertEqual(self.js("show", "1")["dependents"], [])  # the chain is untouched
+
     def test_a_finished_chain_is_not_held(self):
         self.out("add", "API")
         self.out("release", "1")
@@ -146,7 +269,6 @@ class TaskTests(unittest.TestCase):
         self.out("move", "1", "done")
         self.assertEqual(self.js("show", self.out("add", "Next", "--dep", "1"))["status"], "draft")
 
-    @tags("medium")
     def test_triggers(self):
         self.bind("task-created", "task-changed", "finding-added", "task-pre-move", "task-moved")
         self.out("add", "A")
@@ -166,7 +288,6 @@ class TaskTests(unittest.TestCase):
         ])
         self.assertEqual(self.js("show", "1")["findings"][0]["text"], "the cache is never cleared")
 
-    @tags("medium")
     def test_bundle_statuses(self):
         (self.repo / "_echo/scripts/tasks.d/review.json").write_text(
             json.dumps({"statuses": ["check"], "moves": [["work", "check"], ["check", "done"]]}), encoding="utf-8")
@@ -178,7 +299,6 @@ class TaskTests(unittest.TestCase):
         self.assertIn("check: -> done, dropped", self.out("statuses"))
         self.assertIn("types: task (default", self.out("statuses"))
 
-    @tags("very-slow")
     def test_worktree_uses_the_main_database(self):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "echo")
@@ -191,12 +311,10 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=self.repo, capture_output=True,
                                         text=True).stdout, "")
 
-    @tags("medium")
     def test_any_language_on_any_console(self):
         self.out("add", "Задача ë 🤖", env={"PYTHONIOENCODING": ""})
         self.assertIn("Задача ë 🤖", self.out("show", "1", env={"PYTHONIOENCODING": ""}))
 
-    @tags("medium")
     def test_export_import(self):
         self.out("add", "A", "--label", "x")
         self.out("add", "B", "--dep", "1")

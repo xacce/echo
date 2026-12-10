@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git, tags
+from tests.helpers import git
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -87,7 +87,6 @@ class SlotTests(unittest.TestCase):
         git(where, "add", name)
         return subprocess.run(["git", "-C", str(where), "commit", "-q", "-m", name], capture_output=True, text=True)
 
-    @tags("very-slow")
     def test_full_cycle(self):
         r = self.pr_cmd("start", "t1")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -124,7 +123,6 @@ class SlotTests(unittest.TestCase):
         self.assertIn("reserved slot 1 for t3", r.stdout)
         self.assertEqual(out(slot1, "log", "-1", "--format=%s"), "echo")  # fresh branch from main
 
-    @tags("very-slow")
     def test_base_branch_keep_slot_and_continue(self):
         subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "main:refs/heads/chain/x"], check=True,
                        env={**os.environ, "ECHO_PR_PUSH": "1"})
@@ -141,7 +139,6 @@ class SlotTests(unittest.TestCase):
         self.assertIn("branch task/t1 continued from origin/task/t1", r.stdout, r.stderr)
         self.assertEqual(out(slot1, "log", "-1", "--format=%s"), "a.txt")
 
-    @tags("very-slow")
     def test_reserve_starts_from_the_dev_branch(self):
         (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop", "staging": "no-such-staging"}}', encoding="utf-8")
         git(self.repo, "push", "-q", "origin", "main:refs/heads/develop")  # the guard knows develop is shared now
@@ -151,7 +148,6 @@ class SlotTests(unittest.TestCase):
         r = self.pr_cmd("start", "t2", "--base", "main")  # an explicit base never reads the dev branch
         self.assertIn("branch task/t2 from origin/main", r.stdout, r.stderr)
 
-    @tags("very-slow")
     def test_missing_dev_branch_stops_the_start(self):
         (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop", "staging": "no-such-staging"}}', encoding="utf-8")
         r = self.pr_cmd("start", "t1")
@@ -159,7 +155,6 @@ class SlotTests(unittest.TestCase):
         self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) is not on origin", r.stderr)
         self.assertIn("slot 1: free", self.slots_cmd("status").stdout)
 
-    @tags("very-slow")
     def test_guard_and_release(self):
         self.slots_cmd("reserve", "t1")
         slot1 = self.slots / "1"
@@ -193,7 +188,6 @@ class SlotTests(unittest.TestCase):
         self.assertEqual(self.slots_cmd("release", "--force", cwd=slot1).returncode, 0)
         self.assertFalse((slot1 / "dirty.txt").exists())
 
-    @tags("very-slow")
     def test_main_checkout_commits_pass_and_count_default(self):
         self.assertEqual(self.commit(self.repo, "direct.txt").returncode, 0)
         (self.repo / "CLAUDE.md").write_text("Before any task, read `_echo/index.md` and follow it.\n", encoding="utf-8")
@@ -217,7 +211,6 @@ class SlotTests(unittest.TestCase):
         p = self.tmp / "slot.log"
         return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
 
-    @tags("very-slow")
     def test_slot_scripts(self):
         self.assertIn("slot scripts: none; add one with", self.slots_cmd("status").stdout)
         self.bind_slot_script()
@@ -252,7 +245,6 @@ class SlotTests(unittest.TestCase):
         self.assertIn("warning: echo:slot-released failed (the slot is free)", r.stderr)
         self.assertIn("slot 1: free", self.slots_cmd("status").stdout)
 
-    @tags("slow")
     def test_failed_preparation_keeps_the_slot(self):
         self.bind_slot_script()
         env = {"SLOT_LOG": str(self.tmp / "slot.log")}
@@ -272,7 +264,6 @@ class SlotTests(unittest.TestCase):
         r = self.slots_cmd("prepare", **env)
         self.assertIn("slot 1: reserved, skipped\nslot 2: prepared", r.stdout)
 
-    @tags("slow")
     def test_verify(self):
         def verify(body: str, head: str = "task/t1") -> subprocess.CompletedProcess:
             return self.pr_cmd("verify", "7", FAKE_GH_VIEW=json.dumps({"body": body, "headRefName": head}))

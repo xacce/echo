@@ -1,11 +1,12 @@
 {
  "name": "problems",
- "version": "1",
- "description": "Problems: red flags any script records (a session resumed past its cache TTL...); Studio shows them in red.",
+ "version": "2",
+ "description": "Problems: red flags any script records (a session resumed past its cache TTL...); Studio shows them in red. `--echo` marks echo's own failures; the owner may send them to echo's repository.",
  "includes": [
   "catalog"
  ],
  "areas": {
   "problems": "Red flags of echo's machinery for a person."
- }
+ },
+ "link": "echo itself failed (its runner, a pipeline step, a skill, a default; not the project's own code): record it as echo's, never work around it silently: `python _echo/echo.py run problems add \"what failed, the command, the output\" --source S --echo` (no secrets, paths or project data in the text); never send records on your own, only the owner sends them."
 }

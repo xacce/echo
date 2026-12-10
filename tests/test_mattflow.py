@@ -359,8 +359,9 @@ def seed_runs(repo: Path, *ids: str) -> None:
                                 "load": None, "multiplier": 1.0}) + "\n")
 
 
-class MattFlowTestsTests(MattFlowTests):
-    """The chain with the tests bundle: the tests run as tasks, never in the agents' sessions."""
+class TestsBundleChain(MattFlowTests):
+    """The chain with the tests bundle: the tests run as tasks, never in the agents' sessions. No tests of its own:
+    each chain below is its own class, so its own group (a long one each; groups run in parallel)."""
 
     def setUp(self):
         super().setUp()
@@ -385,7 +386,9 @@ class MattFlowTestsTests(MattFlowTests):
         return {**super().env(), "FAKE_RUN_LOG": str(self.run_log), "FAKE_FAIL": "s1",
                 "FAKE_FAIL_ONCE": str(self.tmp / "once"), **getattr(self, "extra_env", {})}
 
-    test_chain_from_plan_to_main = None  # covered without the tests bundle
+    # covered without the tests bundle
+    test_chain_from_plan_to_main = test_migration_retypes_an_open_check_task = None
+    test_an_old_check_runs_through_the_alias = None
 
     def plan_one(self) -> dict:
         plan = self.tmp / "plan.json"
@@ -394,6 +397,9 @@ class MattFlowTestsTests(MattFlowTests):
                         encoding="utf-8")
         return json.loads(self.run_echo("mattflow", "plan", str(plan)))
 
+
+
+class MattFlowTestsTests(TestsBundleChain):
     def test_tests_run_as_tasks(self):
         """A chain planned before the hand-in: its tests-slow task still runs, its failures reach the chain-end."""
         made = self.plan_one()
@@ -425,6 +431,9 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])
         self.assertEqual(json.loads(self.run_echo("problems", "list", "--json")), [])
 
+
+
+class PickTests(TestsBundleChain):
     def test_project_tests_over_the_budget_the_agent_picks(self):
         (self.tmp / "once").unlink()
         (self.repo / "base.fake").write_text("b1\nz1\ns1\n", encoding="utf-8")
@@ -453,6 +462,9 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual(runs[:3], ["t1 v1", "b1 z1", "b1"])
         self.assertNotIn("s1", " ".join(runs))
 
+
+
+class HandInTests(TestsBundleChain):
     def test_chain_end_runs_fast_and_medium_then_the_filler(self):
         """The hand-in into dev: the chain's tests but slow within budget_end (over it: back to the agent), then the
         filler; a filler failure is a draft labelled with the chain, never red, and the PR into dev opens."""

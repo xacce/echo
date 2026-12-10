@@ -1,6 +1,6 @@
 bump: minor
 
-Bundles `problems` 2, `studio` 7, `runner` 12, `tests` 7: an echo failure reaches echo.
+Bundles `problems` 2, `studio` 10, `runner` 15, `tests` 7: an echo failure reaches echo.
 `run problems add --echo [--kind K]` marks a problem as echo's own (its runner, a pipeline step, a skill, a default;
 not the project's code); `list --echo` shows only those; Studio marks them "echo's" (dim once sent). The runner and
 `tests` record their own failures that way (a missed cache TTL, a failed `prepare`/`finish` step of a bundle's

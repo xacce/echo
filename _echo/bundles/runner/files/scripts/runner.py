@@ -21,8 +21,9 @@ running finishes its current step and its `finish`, then waits); `resume` contin
   "agent:model" or {"agent", "model", "effort"}); `prepare` may override them. A failing agent: the next fallback.
 - Type scripts: `{"types": {"TYPE": "scripts/x.py"}}` in `_echo/scripts/tasks.d/*.json`. Called as
   `python x.py prepare|finish` with JSON on stdin: prepare gets {task, deps, message, attempt} and prints JSON
-  {input?, agent?, model?, effort?, cwd?, env?, wait?} (input default: the task itself; wait: ask again
-  later); a failure blocks the task. finish gets
+  {input?, agent?, model?, effort?, cwd?, env?, job?, wait?} (input default: the task itself; job: `tool` for a
+  helper run the agent's hooks leave without echo's index, default `task`; wait: ask again later); a failure
+  blocks the task. finish gets
   {task, run} and may change any task through `run tasks`; its output goes to _echo/tasks/runs/<run>.finish.log;
   over `finish_minutes` (120) it is stopped. A finish must bear a second run (after a restart).
 - `repeat`: the same session continues with the task's new notes; the session ended with the task still in

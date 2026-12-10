@@ -1,5 +1,6 @@
 import json
 
+from echo_lib import source
 from echo_lib.errors import EchoError
 from .knowledge import knowledge_files, merged, parse_md
 from echo_lib.project import ALL, write_text
@@ -12,6 +13,9 @@ def build(project) -> None:
     if errs:
         raise EchoError("\n".join(errs))
     m = merged(files)
+    if source.is_source(project.root):  # the mark of a local text is for the commit check, not for the agents
+        m = {a: {"common": source.unmark(v["common"]), "tags": {t: source.unmark(x) for t, x in v["tags"].items()}}
+             for a, v in m.items()}
     areas = {a: m.get(a, {"common": "", "tags": {}}) for a in [ALL, *project.areas().active]}
     write_text(project.base_path, json.dumps({"areas": areas}, ensure_ascii=False, indent=1) + "\n")
 
@@ -51,10 +55,12 @@ def prompt(project, areas: list[str], tags: list[str], count: bool = True) -> st
             raise EchoError(f"unknown area {a!r}")
     blocks, served, missing = [], [], []
     tree = project.areas()
+    common = base[ALL]["common"]
     general = [(t, base[ALL]["tags"][t]) for t in tags if base[ALL]["tags"].get(t)]
-    if general:
-        blocks.append("# any area\n" + "".join(f"\n## tag: {t}\n{text}\n" for t, text in general))
-        served += [[ALL, t] for t, _ in general]
+    if common or general:  # area `*`: its common text goes to every task, a tag text to the tasks with that tag
+        blocks.append("# any area\n" + (common + "\n" if common else "")
+                      + "".join(f"\n## tag: {t}\n{text}\n" for t, text in general))
+        served += ([[ALL, None]] if common else []) + [[ALL, t] for t, _ in general]
     for a in areas:
         out = f"# area: {a}\n"
         if base[a]["common"]:

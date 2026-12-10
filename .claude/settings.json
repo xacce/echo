@@ -1,0 +1,25 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -c \"import os,sys,pathlib as p,subprocess as s;g=lambda d:next((q for q in (d,*d.parents) if (q/'.git').exists()),d)/'_echo'/'echo.py';f=[x for x in (g(p.Path(d).resolve()) for d in (os.environ.get('CLAUDE_PROJECT_DIR'),os.getcwd()) if d) if x.is_file()];f and s.run([sys.executable,str(f[0]),'--root',str(f[0].parent.parent),'hook','session'])\""
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -c \"import os,sys,pathlib as p,subprocess as s;g=lambda d:next((q for q in (d,*d.parents) if (q/'.git').exists()),d)/'_echo'/'echo.py';f=[x for x in (g(p.Path(d).resolve()) for d in (os.environ.get('CLAUDE_PROJECT_DIR'),os.getcwd()) if d) if x.is_file()];f and s.run([sys.executable,str(f[0]),'--root',str(f[0].parent.parent),'hook','prompt'])\""
+          }
+        ]
+      }
+    ]
+  }
+}

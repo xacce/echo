@@ -43,6 +43,18 @@ class TriggerTests(unittest.TestCase):
             with self.assertRaises(EchoError, msg=(trigger, script)):
                 triggers.add(self.proj, Binding(trigger, script))
 
+    def test_a_newer_echos_trigger_is_kept_and_never_fired(self):
+        s = write_check(self.root, "a.py", ECHO_ARGS.format(rc=1))
+        (self.root / "_echo/triggers.txt").write_text(f"echo:from-a-newer-echo {s}\n", encoding="utf-8")
+        self.assertEqual(triggers.load(self.proj), [Binding("echo:from-a-newer-echo", s)])
+        self.assertEqual(triggers.run(self.proj, "echo:slot-reserved", []), [])
+        b = write_check(self.root, "b.py", "pass")
+        triggers.add(self.proj, Binding("git:pre-commit", b))
+        self.assertIn(f"echo:from-a-newer-echo {s}", (self.root / "_echo/triggers.txt").read_text(encoding="utf-8"))
+        (self.root / "_echo/triggers.txt").write_text(f"svn:pre-commit {s}\n", encoding="utf-8")
+        with self.assertRaises(EchoError):
+            triggers.load(self.proj)
+
     def test_run_collects_every_failure(self):
         ok = write_check(self.root, "ok.py", ECHO_ARGS.format(rc=0))
         bad = write_check(self.root, "bad.py", ECHO_ARGS.format(rc=1))

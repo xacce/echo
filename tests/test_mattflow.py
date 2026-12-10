@@ -1341,7 +1341,7 @@ class TestsRefreshTests(unittest.TestCase):
     def moves(self):
         return [c for c in self.calls if c[0] == "move"]
 
-    def tests_run(self):
+    def filler_run(self):
         return next(r for r in self.runs if r[0][:2] == ("tests", "run"))
 
     # --- what a merge into dev drafts ---
@@ -1450,7 +1450,7 @@ class TestsRefreshTests(unittest.TestCase):
     def test_the_run_is_only_the_filler_on_dev_s_head_within_the_budget(self):
         self.answers = [(0, self.FILLER)]
         self.flow.run_refresh(12)
-        args, kwargs = self.tests_run()
+        args, kwargs = self.filler_run()
         self.assertEqual(args, ("tests", "run", "--task", "--budget", "600", "--fill"))  # nothing its own: filler only
         self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "very-slow", "ECHO_PR_BASE": "origin/develop"})
         self.assertEqual(Path(kwargs["cwd"]), Path("slot12"))
@@ -1461,7 +1461,7 @@ class TestsRefreshTests(unittest.TestCase):
         self.flow.config = lambda: {"budget_refresh": 90}
         self.answers = [(0, self.FILLER)]
         self.flow.run_refresh(12)
-        self.assertEqual(self.tests_run()[0][3:5], ("--budget", "90"))
+        self.assertEqual(self.filler_run()[0][3:5], ("--budget", "90"))
 
     def test_each_failure_becomes_a_draft_fix_task_with_no_chain(self):
         self.answers = [(0, self.FILLER)]

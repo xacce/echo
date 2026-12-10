@@ -656,7 +656,7 @@ class TestsBundleTests(unittest.TestCase):
         git(self.repo, "checkout", "-q", "-b", "refresh/1")
         self.actuality({"t1": 0.1, "t2": 0.2, "t3": 0.0, "b1": 0.9})
         before = len(self.ran())
-        r = self.run_tests("run", "--task", "--budget", "20", "--fill", FAKE_SECONDS=seconds)
+        r = self.run_tests("run", "--task", "--budget", "20", "--fill", FAKE_SECONDS=seconds, ECHO_PR_BASE="main")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         head = out(self.repo, "rev-parse", "HEAD")
         self.assertIn(f"filler at {head}: 3 ran, all passed (never red)", r.stdout)

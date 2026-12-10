@@ -89,7 +89,9 @@ if (root / "fail.flag").exists():
 
 
 def bare_origin(case: unittest.TestCase, repo: Path) -> Path:
-    bare = make_git_dir(case, commit=False)
+    tmp = tempfile.TemporaryDirectory()
+    case.addCleanup(tmp.cleanup)
+    bare = Path(tmp.name)
     git(bare, "init", "-q", "--bare")
     git(repo, "remote", "add", "origin", str(bare))
     return bare
@@ -206,6 +208,7 @@ class EchoReleaseTests(unittest.TestCase):
         write(repo / "migrations/unreleased/a.md", "bump: patch\nRun bundle upgrade.\n")
         write(repo / "migrations/unreleased/b.md", "bump: minor\nRename x.\n")
         install(repo, repo)
+        (repo / "_echo/scripts").mkdir(exist_ok=True)
         for f in ("release.py", "gh_account.py"):
             shutil.copy2(SOURCE / "_echo/scripts" / f, repo / "_echo/scripts" / f)
         branch = out("git", "-C", repo, "branch", "--show-current").stdout.strip()
@@ -216,6 +219,7 @@ class EchoReleaseTests(unittest.TestCase):
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "-m", "echo source")
         git(repo, "tag", f"v{old}")
+        git(repo, "push", "-q", "origin", branch, f"v{old}")
         tools = make_git_dir(self, commit=False)
         write(tools / "gh.py", FAKE_GH)
         env = {**os.environ, "ECHO_GH": str(tools / "gh.py"), "FAKE_GH_LOG": str(tools / "gh.log")}

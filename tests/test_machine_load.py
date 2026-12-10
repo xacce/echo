@@ -259,6 +259,45 @@ class UnscaledTests(unittest.TestCase):
         self.assertEqual(tests_script.load_cap({}), machine_load.CAP)
 
 
+class CloseTests(unittest.TestCase):
+    """An open 'psutil is missing' problem closes once psutil is importable again."""
+
+    def setUp(self):
+        self.closed = []
+        self.open = [{"id": 7, "text": f"{tests_script.NO_PSUTIL} for python (adapter python); ..."},
+                     {"id": 8, "text": "another open problem"}]
+        self.problems = types.SimpleNamespace(
+            items=lambda: [dict(p) for p in self.open],
+            close=lambda ids, root=None: self.closed.extend(ids))
+
+    def test_closes_the_open_psutil_problem_only(self):
+        with mock.patch.dict(sys.modules, {"problems": self.problems}):
+            self.assertTrue(tests_script.close(tests_script.NO_PSUTIL))
+        self.assertEqual(self.closed, [7])
+
+    def test_without_a_matching_problem_nothing_closes(self):
+        self.open = [self.open[1]]
+        with mock.patch.dict(sys.modules, {"problems": self.problems}):
+            tests_script.close(tests_script.NO_PSUTIL)
+        self.assertEqual(self.closed, [])
+
+    def test_without_the_problems_bundle_it_is_a_noop(self):
+        with mock.patch.dict(sys.modules, {"problems": None}):
+            self.assertFalse(tests_script.close(tests_script.NO_PSUTIL))
+
+    def test_a_run_closes_it_when_psutil_is_importable(self):
+        with mock.patch.object(tests_script.importlib.util, "find_spec", return_value=object()), \
+                mock.patch.object(tests_script, "close") as closed:
+            self.assertEqual(tests_script.cmd_run([], None, False), 0)
+        closed.assert_called_once_with(tests_script.NO_PSUTIL)
+
+    def test_a_run_without_psutil_keeps_the_problem_open(self):
+        with mock.patch.object(tests_script.importlib.util, "find_spec", return_value=None), \
+                mock.patch.object(tests_script, "close") as closed:
+            self.assertEqual(tests_script.cmd_run([], None, False), 0)
+        closed.assert_not_called()
+
+
 class DepsTests(unittest.TestCase):
     """`tests.py deps` on echo:bundles-changed: psutil by pip, else one open record in problems."""
 
@@ -306,6 +345,19 @@ class DepsTests(unittest.TestCase):
                     mock.patch.object(tests_script.subprocess, "run", return_value=pip), \
                     mock.patch("sys.stderr"):
                 self.assertEqual(tests_script.cmd_deps(), 1)
+
+
+class MigrationNoteTests(unittest.TestCase):
+    """The unreleased migration note names the fix and its bump."""
+
+    def test_the_psutil_migration_note(self):
+        note = Path(__file__).resolve().parent.parent / "migrations/unreleased/task-7.md"
+        text = note.read_text(encoding="utf-8-sig")
+        self.assertTrue(text.startswith("bump: patch\n"), text[:30])
+        self.assertIn("tests` 15", text)
+        self.assertIn("bundle upgrade", text)
+        self.assertIn("psutil is missing", text)
+        self.assertIn("importable", text)
 
 
 if __name__ == "__main__":

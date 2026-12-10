@@ -73,10 +73,19 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   rebase); the agent resolves the conflicts. "Changed anything": the chain's branch moved from where it was before
   that merge (dev had something new, or the agent committed), so a clean merge of new dev commits runs the tests
   too: two chains green apart can break together. Not concluded (a merge under way, a marker left in a file that was
-  in conflict, dev's commit missing): back to the agent. Then push and a squash merge of the PR; refused (dev moved
-  on): dev comes in again, back to the agent, 5 times, then blocked. After: `run tests merged CHAIN --into DEV
-  [--conflicts]`, the chain's branch deleted, `echo:merged-dev CHAIN COMMIT` (dev's head); a failing step is
-  written into the task and never undoes the merge.
+  in conflict, dev's commit missing) or a change of the chain lost (a file the chain changed ends as dev's version,
+  or a line it added is gone, unless the agent names the file in `changed_on_purpose`; dev's version is never
+  accepted): back to the agent. One merge-dev at a time (prepare waits while another holds a slot, unmerged): two
+  chains tested against the same dev must not land unseen by each other. Dev is fetched before the tests and after
+  them; what came in is merged and tested again (3 rounds, then later; conflicts: back to the agent). The tests are
+  `--task` (the chain's own); a dev test over code the chain changed runs only when the filler picks it, and the
+  filler runs only when the agent changed something: the real net for "nothing lost" is the mechanical check plus
+  those tests. Then push and a squash merge of the PR (merge-dev's result as the body). Refused: closed, or a
+  permission or review: blocked; dev moved with conflicts: back to the agent; else retried later without the agent
+  (a script session, `merge_retry_seconds` times the attempts); 5 attempts, then blocked. After, each step once:
+  `run tests merged CHAIN --into DEV [--conflicts]`, `echo:merged-dev CHAIN COMMIT` (the PR's merge commit from gh,
+  dev's head as the fallback; neither known: not fired, written down), the chain's branch deleted; each step is
+  written into the task and never undoes the merge. `run mattflow finish-merge TASK` reruns what a cut finish left.
 
 ### Release (task type `release`)
 

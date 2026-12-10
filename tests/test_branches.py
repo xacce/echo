@@ -319,6 +319,14 @@ class TestsTaskBranchTests(unittest.TestCase):
         git(self.repo, "add", name)
         git(self.repo, "commit", "-q", "-m", name)
 
+    def test_the_run_journal_tolerates_a_group_record(self):
+        runs = self.repo / ".git/echo-tests/runs.jsonl"
+        runs.parent.mkdir(parents=True, exist_ok=True)
+        runs.write_text(json.dumps({"adapter": "python", "group": "tests.x", "commit": "0" * 40, "wall": 1.0,
+                                    "tests": 0.5}) + "\n", encoding="utf-8")
+        r = self.run_echo("tests", "list")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_task_uses_dev_and_refuses_a_base_it_cannot_resolve(self):
         self.commit("_echo/config.json", '{"branches": {"dev": "develop"}}')
         git(self.repo, "switch", "-q", "-c", "develop")

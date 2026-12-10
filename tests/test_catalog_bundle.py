@@ -305,7 +305,7 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         self.assertEqual(rec["core"]["version"], "3")  # its old check imported what moved into the catalog
         self.assertIn("link:Before any task, run `python _echo/echo.py index` and follow what it prints.",
                       rec["catalog"]["items"])
-        self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 5"])
+        self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 6"])
         after = self.snapshot(root)
         for f in (SOURCE / "bundles/pr/files/knowledge").iterdir():  # pr's own knowledge is the new version
             self.assertEqual(after["knowledge"].pop(f.name), f.read_text(encoding="utf-8"))

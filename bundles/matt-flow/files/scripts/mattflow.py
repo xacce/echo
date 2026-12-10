@@ -25,8 +25,11 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   (`tests` / `other tests`), the work repeats in its session, this task reopens and runs again when the work is
   done; 99 rounds: blocked. The work's own tests over the budget: red (make them
   faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
-  (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
-  back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR.
+  (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the
+  groups of the work's own tests and their costs (wall time and the sum of their tests' times) are read from the
+  run's group records in runs.jsonl and go into the work task as the section `group cost`, a note and not red; the
+  PR into the chain's branch (`pr open`, the slot kept; refused: back to the work, 5 times: blocked), then done.
+  Without the tests bundle: only the PR.
 - owner-check: an agent reads the work and writes its opinion (OK or CHANGES and the notes). CHANGES: the notes
   go into the work task as `owner notes` in a person's words, the work task repeats, the tests and the check
   reopen; at most 3 rounds. Then the work task's PR is merged into the chain's branch and its slot freed. Cache
@@ -337,6 +340,44 @@ def has_tests() -> bool:
     return (root() / "_echo" / "scripts" / "tests.py").exists()
 
 
+def group_costs(cwd: Path, base: str) -> list[str]:
+    """The work's own groups' costs from the journal the run just wrote at HEAD (a machine form, not the output's
+    prose): its group records, filtered by the groups `tests list --json --task` reports for the work's tests."""
+    r = echo("tests", "list", "--json", "--task", cwd=cwd, env={"ECHO_PR_BASE": base}, check=False)
+    if r.returncode != 0:
+        return []
+    try:
+        own = {t["group"] for t in json.loads(r.stdout) if t.get("group")}
+    except (ValueError, KeyError, TypeError):
+        return []
+    try:
+        common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd))
+        head = git("rev-parse", "HEAD", cwd=cwd)
+        lines = (common / "echo-tests" / "runs.jsonl").read_text(encoding="utf-8").splitlines()
+    except (FlowError, OSError):
+        return []
+    latest: dict[str, dict] = {}
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if rec.get("test") or rec.get("commit") != head or rec.get("group") not in own:
+            continue
+        latest[rec["group"]] = rec
+    out = []
+    for group, rec in sorted(latest.items()):
+        wall, tests = rec.get("wall"), rec.get("tests")
+        if not isinstance(wall, (int, float)):
+            continue
+        if isinstance(tests, (int, float)):
+            ratio = f", {wall / tests:.1f}x" if tests >= 0.5 else ""  # too little to divide, as `run` prints it
+            out.append(f"group {group}: {wall:.1f}s wall, {tests:.1f}s tests{ratio}")
+        else:
+            out.append(f"group {group}: {wall:.1f}s wall, one of its tests reported no time")
+    return out
+
+
 def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None = None,
           never: bool = True) -> tuple[int, str]:
     """`run tests run SELECT` in the folder (never very-slow unless never=False): (its exit code: 0 passed, OVER over
@@ -446,7 +487,8 @@ def run_tests(tid: int) -> None:
     if has_tests():
         cfg = config()
         budget, budget_pick = float(cfg.get("budget", BUDGET)), float(cfg.get("budget_pick", BUDGET_PICK))
-        rc, out = suite(cwd, "--task", base=chain_base(cwd, work["fields"]["chain"]), budget=budget, never=False)
+        base = chain_base(cwd, work["fields"]["chain"])
+        rc, out = suite(cwd, "--task", base=base, budget=budget, never=False)
         if rc == OVER:
             red(task, work, "tests", f"The tests of your task took over {budget:g}s together and were killed. Make "
                 "them faster (each test also stays within the limit of its measured speed), commit, then move the "
@@ -455,6 +497,14 @@ def run_tests(tid: int) -> None:
         if rc:
             red(task, work, "tests", "The tests of your task fail (they ran after you handed in). " + FIX + out)
             return
+        costs = group_costs(cwd, base)
+        if costs:
+            # a note, not red: the work's own groups' numbers, for the next look at this task
+            tasks("section", str(work["id"]), "group cost",
+                  "Your tests' groups: their wall time and the sum of their tests' times, from the run that just "
+                  "made them green (the ratio when the tests took 0.5s or more; wall times share the run's own load, "
+                  "so compare them within one quiet run). Put a new test into the group whose preparation it uses; "
+                  "tests clean up after themselves:\n" + "\n".join(costs))
         settled(work, "tests")
         picked = work["fields"].get("tests_pick") or []
         if picked:

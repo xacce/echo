@@ -1,10 +1,10 @@
 bump: minor
 
-Bundle `matt-flow` 12: the task type `human-check` is `owner-check`, and the notes a check sends back live in the
+Bundle `matt-flow` 14: the task type `human-check` is `owner-check`, and the notes a check sends back live in the
 work task's section `owner notes` instead of `human check`. The stage reads the work as the person who will own the
 code; no person is involved, and the name now says so. Behaviour is unchanged. This version keeps `human-check` as
 an alias, so a check planned before the rename still prepares and finishes until it is retyped; the alias goes away
-after 0.13.0 (backlog #259). Bundle `tests` 7:
+after 0.13.0 (backlog #259). Bundle `tests` 9:
 `runs.jsonl` may hold records of another kind (a newer echo's group costs in the same clone); the reader skips them
 instead of failing the run.
 

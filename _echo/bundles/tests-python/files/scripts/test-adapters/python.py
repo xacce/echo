@@ -9,7 +9,9 @@ on its class. Id: the unittest name, module.Class.method; the group (tests shari
 run: each group in its own `python` process (several at once: "jobs", default the CPU count up to 16), or each
 test ("isolate": "test"). Seconds per test: from setUp to tearDown; setUpClass is the group's. Load per test: the
 machine's CPU and disk load by others than the test over the same span (scripts/machine_load.py of bundle tests),
-by which the runner scales the speed limit. The output of a group with failures is printed.
+by which the runner scales the speed limit. The report adds "_groups": {GROUP: SECONDS}, each group process's wall
+time (under "isolate" the key is a test's id: no group process to time). The output of a group with failures is
+printed.
 """
 import ast
 import importlib.util
@@ -199,6 +201,15 @@ def run_part(ids: list[str]) -> tuple[dict, str]:
     return got, (r.stdout + r.stderr) if bad else ""
 
 
+def run_part_timed(item: tuple[str, list[str]]) -> tuple[str, float, dict, str]:
+    """One part's process: its wall time is the group's cost against the sum of its tests' times. The key is the
+    part's own: a class, or under "isolate" a test's id (no class process to time: the runner prints no cost)."""
+    key, ids = item
+    began = time.perf_counter()
+    got, out = run_part(ids)
+    return key, round(time.perf_counter() - began, 3), got, out
+
+
 def cmd_run(ids_file: str, report: str) -> int:
     ids = [l.strip() for l in Path(ids_file).read_text(encoding="utf-8").splitlines() if l.strip()]
     cfg = config()
@@ -206,13 +217,16 @@ def cmd_run(ids_file: str, report: str) -> int:
     for i in ids:
         parts.setdefault(i if cfg.get("isolate") == "test" else i.rsplit(".", 1)[0], []).append(i)
     jobs = int(cfg.get("jobs") or min(os.cpu_count() or 4, 16))
-    results = {}
+    results, groups = {}, {}
     with ThreadPoolExecutor(max(1, jobs)) as pool:
-        for got, out in pool.map(run_part, parts.values()):
+        for group, seconds, got, out in pool.map(run_part_timed, parts.items()):
             results.update(got)
+            groups[group] = round(groups.get(group, 0.0) + seconds, 3)
             if out:
                 print(out, flush=True)
-    Path(report).write_text(json.dumps({i: results[i] for i in ids if i in results}), encoding="utf-8")
+    out = {i: results[i] for i in ids if i in results}
+    out["_groups"] = groups
+    Path(report).write_text(json.dumps(out), encoding="utf-8")
     return 0
 
 

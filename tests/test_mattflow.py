@@ -163,6 +163,7 @@ def installed(*bundles: str) -> Path:
 
 class MattFlowTests(unittest.TestCase):
     DEV = "main"  # the project's dev branch (`branches.dev`); chains start from it and end in it
+    BUNDLES = ("matt-flow", "runner")  # installed before the first commit
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -171,7 +172,7 @@ class MattFlowTests(unittest.TestCase):
         self.origin = self.tmp / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
         self.repo = self.tmp / "repo"
-        shutil.copytree(installed("matt-flow", "runner"), self.repo)
+        shutil.copytree(installed(*self.BUNDLES), self.repo)
         (self.tmp / "agent.py").write_text(FAKE_AGENT, encoding="utf-8")
         (self.tmp / "pick.py").write_text(PICK, encoding="utf-8")
         (self.repo / "_echo/scripts/on_merged.py").write_text(ON_MERGED, encoding="utf-8")
@@ -661,10 +662,10 @@ class MattFlowLocalChainTests(unittest.TestCase):
 
 class MattFlowTestsTests(MattFlowTests):
     """The chain with the tests bundle: the tests run as tasks, never in the agents' sessions."""
+    BUNDLES = ("matt-flow", "runner", "tests")
 
     def setUp(self):
         super().setUp()
-        install(SOURCE, self.repo, ["tests"])
         adapters = self.repo / "_echo/scripts/test-adapters"
         adapters.mkdir(exist_ok=True)
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")

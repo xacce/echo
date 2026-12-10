@@ -250,7 +250,7 @@ class RunnerTests(RunnerRepo, unittest.TestCase):
         t = listed[0]
         self.assertEqual(t["fields"]["session"], self.calls()[0]["session"])
         self.assertEqual(t["sections"][0]["text"], "done by the fake agent")
-        self.assertEqual(self.events(1), ["took", "started", "ended"])
+        self.assertEqual(self.events(1), ["took", "started", "handed-in", "done", "ended"])  # done after the finish
         self.assertFalse(json.loads(self.echo("runner", "status", "--json").stdout)["alive"])
 
     def test_a_tier_gives_the_agent_and_model(self):

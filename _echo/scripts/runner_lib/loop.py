@@ -466,7 +466,8 @@ class Runner:
         if task["status"] == "dropped":
             self.db.end_run(a.rid, "cancelled", code)
             return
-        failed = code != 0 and task["status"] == "work" and not self.handed(a)  # handed in: its exit is no failure
+        handed = self.handed(a)  # first: logged also when the agent ended before a poll saw its hand-in
+        failed = code != 0 and task["status"] == "work" and not handed  # handed in: its exit is no failure
         if failed and (self.limited(a, task, code) or self.retried(a, code)):
             return
         if failed:

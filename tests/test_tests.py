@@ -151,6 +151,17 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(self.ran()[-1], "t1 t2")  # b1 passed already
         self.assertEqual(self.run_tests("check").returncode, 0)
 
+    def test_records_of_other_versions_in_the_journal_are_skipped(self):
+        """The journal is shared by the clone's worktrees: another branch's tests.py may write other records."""
+        self.assertEqual(self.run_tests("run").returncode, 0)
+        journal = self.repo / ".git/echo-tests/runs.jsonl"
+        with journal.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"adapter": "fake", "group": "g", "commit": "0" * 40, "wall": 1.2, "tests": 1.1}) + "\n")
+            f.write('{"test": "fake:b1", "comm\n')
+        r = self.run_tests("check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("fake:b1  fast", self.run_tests("list").stdout)
+
     def test_uncommitted_changes_are_not_recorded(self):
         self.write("wip.txt", "x\n")
         r = self.run_tests("run")

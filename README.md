@@ -364,6 +364,12 @@ reached that status. The database is `_echo/tasks/tasks.db` in the main checkout
 starts no task and no next step of it, a task running finishes its current step and waits, statuses stay, slots stay
 reserved (`run slots status`: held by a suspended chain); `list`, `show`, `chains`, `run runner status` and Studio mark it.
 `release ID --suspended` releases a chain that stays out until `chain ID resume`.
+`chain ID sync` pulls dev into a running chain on request (the exception: normally a chain meets dev when it is
+merged): the chain is suspended for a new open task of the type `sync` (priority 10, outside the chain), which a
+workflow bundle gives its steps (matt-flow); when that workflow calls `chain ID synced` the chain resumes by itself,
+unless it was suspended by hand before (or with `suspend` during the sync): then it stays suspended, synced. `list`,
+`show`, `chains`, `run runner status` and Studio show it suspended for sync #N; the sync task dropped leaves the chain
+suspended.
 The field `priority` (an integer from -10 to 10, 0 by default; `field ID priority N`, `release ID --priority N` for
 every unfinished task of the chain, `priority` per task or per plan in `mattflow plan`) makes a task more likely to be
 taken: among the ready open tasks the runner draws a priority level at random, each level weighing 1.5 ** priority
@@ -389,6 +395,19 @@ rounds: blocked), green opens a PR into the chain's branch (5 refused PRs: block
 `tests-slow` task runs the chain's tests and every slow test, its failures go to the last task, which brings
 `chain/<name>` to main with a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in
 `_echo/config.json`: `findings_agent`, `findings_model`).
+A `sync` task (`run tasks chain ID sync`, by hand) waits until no step of the chain runs (and while the runner's
+status cannot be read; the runs a dead runner left open keep it waiting too, until the runner starts again and
+finishes them), refuses a local `chain/<name>` that has diverged from origin's, then its agent merges dev (`mattflow.dev`, else
+origin's HEAD, else main) into `chain/<name>` and into the branches of the chain's work tasks still in progress that
+a clean folder holds, resolves the conflicts and refreshes the installed echo copy (`python echo.py install .` +
+`bundle upgrade` in echo's own repo, `bundle upgrade` where the chain changes `_echo/`). The chain's branch gets its
+own slot, or a worktree in `<project>.sync/ID` when all slots are taken (prepared by the `echo:slot-created`
+scripts); a dropped sync's folder is freed by the next matt-flow step that takes one. Task branches with uncommitted changes or
+no folder (slot given back) are not merged: their tasks get a section `dev not merged`, the sync's result lists
+them. After hand-in every branch must hold dev with nothing left uncommitted, the tests of each merged branch run
+against dev (red: back to the agent; in a task's branch only the tests that passed before the merge, measured at
+prepare: the rest is that task's unfinished work and the result lists it), the branches are pushed, each merged task gets a section `dev merged` (its
+agent re-reads before going on) and the chain resumes.
 
 ### Runner
 
@@ -401,7 +420,10 @@ min (no command running), or whose one command runs over 4 h, is stopped and its
 row: `blocked`. `status --json` is for outside software: alive or not, the runs with their session ids and chat
 files. Events are kept 30 days. Claude's prompt-cache TTL per session: `prepare`'s `ttl`, the task field `ttl`, or
 `runner.ttl` (default `1h`; `5m` for one-prompt tasks); a session resumed after its TTL ran out is recorded as a
-problem. Settings: `runner` in `_echo/config.json`; details in `run runner --help`.
+problem. A session queued to continue gets the task's notes set since its last run. Settings: `runner` in
+`_echo/config.json`; details in `run runner --help`. A chain suspended for a sync
+shows as such (`until sync #N pulled dev into it`) with the tasks bundle 11 or newer; with an older one the runner
+shows it plainly suspended.
 
 ### Studio
 

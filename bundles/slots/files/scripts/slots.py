@@ -7,7 +7,7 @@
   prepare [--slot N]           run the `echo:slot-created` scripts again on free slots (after adding a script)
   reserve TASK [--branch B] [--base BASE]
                                take a free slot, start branch B (default task/TASK) from the current main (or
-                               BASE); a branch B that exists on origin is continued
+                               BASE); a branch B that exists on origin (without one: locally) is continued
   reserve TASK --detach COMMIT take a free slot that is made and prepared already, at COMMIT without a branch
                                (borrowed for a while, e.g. to run tests in parallel)
   release [--slot N] [--force] free a slot without a PR; the branch stays
@@ -281,6 +281,7 @@ def reserve(repo: Repo, task: str, branch: str | None, base_branch: str | None =
     remote = repo.has_origin() and git("ls-remote", "--heads", "origin", branch, cwd=repo.main, check=False)
     if remote:
         git("fetch", "-q", "origin", branch, cwd=repo.main)
+    local = not remote and bool(git("branch", "--list", branch, cwd=repo.main))  # no origin: the local one goes on
     repo.state.mkdir(parents=True, exist_ok=True)
     skipped = []
     for n in range(1, repo.count() + 1):
@@ -294,6 +295,8 @@ def reserve(repo: Repo, task: str, branch: str | None, base_branch: str | None =
                 raise Unprepared(f"slot {n} has uncommitted changes")
             if remote:
                 git("switch", "-q", "-C", branch, f"origin/{branch}", cwd=path)
+            elif local:
+                git("switch", "-q", branch, cwd=path)
             else:
                 git("switch", "-q", "-c", branch, base, cwd=path)
             if base_branch:
@@ -311,11 +314,12 @@ def reserve(repo: Repo, task: str, branch: str | None, base_branch: str | None =
         errors = repo.run_trigger(n, "echo:slot-reserved", task, branch)
         if errors:
             git("switch", "-q", "--detach", cwd=path)
-            git("branch", "-q", "-D", branch, cwd=path)
+            if not local:
+                git("branch", "-q", "-D", branch, cwd=path)
             repo.lock(n).unlink()
             raise SlotError(f"slot {n} not reserved, echo:slot-reserved failed:\n" + "\n".join(errors))
         print(f"reserved slot {n} for {task}: branch {branch} "
-              + (f"continued from origin/{branch}" if remote else f"from {base}"))
+              + (f"continued from origin/{branch}" if remote else "continued" if local else f"from {base}"))
         print(f"work only in: {path}")
         return
     taken = ", ".join(f"{n}: {repo.holder(n)['task']}" for n in range(1, repo.count() + 1) if repo.holder(n))

@@ -1,6 +1,6 @@
 {
  "name": "tasks",
- "version": "12",
+ "version": "13",
  "description": "Task system: tasks with dependencies, extensible statuses, findings, log and triggers.",
  "includes": [
   "core",

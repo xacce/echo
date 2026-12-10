@@ -300,6 +300,20 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("previous run stopped unfinished", calls[1]["prompt"])
         self.assertEqual(self.task(1)["status"], "done")
 
+    def test_a_queued_session_gets_the_notes_set_after_its_run(self):
+        self.add("A", "--field", "mode=silent")
+        self.tasks("release", "1")
+        p = self.runner_bg()
+        self.wait(lambda: self.calls(), "the agent to start")
+        self.echo("runner", "stop")
+        p.wait(timeout=60)
+        self.tasks("field", "1", "mode", "ok")
+        self.tasks("section", "1", "dev merged", "Sync #9 merged dev into your branch.")  # its message predates it
+        self.run_once()
+        prompt = self.calls()[1]["prompt"]
+        self.assertIn("previous run stopped unfinished", prompt)
+        self.assertIn("## dev merged\nSync #9 merged dev into your branch.", prompt)
+
     def test_type_script_repeats_the_task_it_checks(self):
         (self.repo / "_echo/scripts/check_type.py").write_text(CHECK_TYPE, encoding="utf-8")
         (self.repo / "_echo/scripts/tasks.d/check.json").write_text(

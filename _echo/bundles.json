@@ -61,17 +61,17 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "1ef11b94a79eea74",
-   "file:scripts/mattflow.py": "c70485f29592b31f",
+   "file:knowledge/matt-flow.md": "55457526aea0d9ea",
+   "file:scripts/mattflow.py": "d1b042923c0d9d8b",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
-   "file:scripts/tasks.d/matt-flow.json": "586a24fc6b178bb8",
+   "file:scripts/tasks.d/matt-flow.json": "576efbb3248c20e8",
    "file:skills/plan-tasks/SKILL.md": "0b425ba2ce870f1e",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound"
   },
-  "version": "15"
+  "version": "16"
  },
  "mattpocock-skills": {
   "includes": [
@@ -199,12 +199,12 @@
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "ce58296386b6f204",
-   "file:scripts/runner.py": "030c7820912714c6",
+   "file:knowledge/runner.md": "271f93b55ab52074",
+   "file:scripts/runner.py": "f53401b864982964",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "6d7369c643ffc6fe"
+   "file:scripts/runner_lib/loop.py": "8013c9335580f379"
   },
-  "version": "15"
+  "version": "16"
  },
  "slots": {
   "includes": [
@@ -213,11 +213,11 @@
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
    "file:knowledge/slots.md": "d46b05eeccd9bc89",
-   "file:scripts/slots.py": "e3d274b283d0f1bd",
+   "file:scripts/slots.py": "24e4d895e140fcf4",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "12"
+  "version": "13"
  },
  "studio": {
   "includes": [],
@@ -231,9 +231,9 @@
    "file:scripts/studio_lib/server.py": "def2f0268ddaf3a3",
    "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
    "file:scripts/studio_lib/static/studio.css": "7a32b4244d7b9947",
-   "file:scripts/studio_lib/static/studio.js": "1851df3cf6cc108d"
+   "file:scripts/studio_lib/static/studio.js": "a5d3be78966fb773"
   },
-  "version": "10"
+  "version": "11"
  },
  "tasks": {
   "includes": [
@@ -242,16 +242,16 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "9ca14384d7e11795",
+   "file:knowledge/tasks.md": "4b28eca950f56848",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "2e56552288fc2f66",
+   "file:scripts/tasks.py": "99a03a61758acd91",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "73d1d15e325a85fc",
-   "file:skills/tasks/SKILL.md": "3ea45154f35aaf52",
+   "file:scripts/tasks_lib/store.py": "3e9efa0f2c0a0aa6",
+   "file:skills/tasks/SKILL.md": "c37e1a425c917e0c",
    "skill:tasks tasks *": "bound"
   },
-  "version": "12"
+  "version": "13"
  },
  "tests": {
   "includes": [

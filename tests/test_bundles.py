@@ -191,7 +191,7 @@ class ProjectInstallTests(unittest.TestCase):
         repo = make_git_dir(self)
         out = install(SOURCE, repo, ["slots", "unity-limits"])
         self.assertEqual([l for l in out if l.startswith("installed ")][:6], [
-            "installed core 3", "installed catalog 8", "installed pr 5", "installed slots 12",
+            "installed core 3", "installed catalog 8", "installed pr 5", "installed slots 13",
             "installed file-limits 2", "installed unity-limits 2"])
         self.assertEqual(out.count("no agent hook in .codex/hooks.json: no .codex/ in the project"), 1)
         for p in ("_echo/bundles/slots/bundle.json", "_echo/scripts/slots.py", "_echo/checks/slot_guard.py",

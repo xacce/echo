@@ -88,8 +88,10 @@ def detach(main: Path, argv: list[str]) -> int:
 
 def show_status(s: dict) -> str:
     limits = [f"  {b}: usage limit until {until}, its tasks wait" for b, until in s["limits"].items()]
-    limits += [f"  chain #{root} suspended: its {len(held)} tasks start nothing (`run tasks chain {root} resume`)"
-               for root, held in s["suspended"].items()]
+    syncs = s.get("syncs", {})
+    limits += [f"  chain #{root} suspended: its {len(held)} tasks start nothing " +
+               (f"until sync #{syncs[root]} pulled dev into it" if root in syncs else
+                f"(`run tasks chain {root} resume`)") for root, held in s["suspended"].items()]
     if not s["alive"]:
         return "\n".join(["runner: not running" + (f" (last heartbeat {s['heartbeat']})" if s["heartbeat"] else "")]
                          + limits)

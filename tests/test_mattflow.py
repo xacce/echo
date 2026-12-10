@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -211,6 +212,28 @@ class MattFlowTests(unittest.TestCase):
             self.run_echo("tasks", "move", str(tid), status)
         self.step("finish", tid)
 
+    def push_to(self, branch: str, name: str, text: str) -> None:
+        """A commit on origin's `branch` (through the clone): dev moving on, or the chain's branch."""
+        git(self.clone, "fetch", "-q", "origin")
+        git(self.clone, "checkout", "-q", "-B", branch, f"origin/{branch}")
+        (self.clone / name).parent.mkdir(parents=True, exist_ok=True)
+        (self.clone / name).write_text(text, encoding="utf-8")
+        git(self.clone, "add", name)
+        git(self.clone, "commit", "-q", "-m", name)
+        git(self.clone, "push", "-q", "origin", branch)
+
+    def runner_running(self, tid: int, on: bool) -> None:
+        """A session of task `tid` running in the runner (its runs table), or ended."""
+        self.run_echo("runner", "status")  # makes the runner's tables
+        db = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")
+        with db:
+            if on:
+                db.execute("INSERT INTO runs (task, started, state) VALUES (?, '2026-01-01T00:00:00+00:00', "
+                           "'running')", (tid,))
+            else:
+                db.execute("UPDATE runs SET ended='2026-01-01T00:01:00+00:00', state='ended' WHERE task=?", (tid,))
+        db.close()
+
     def test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "login", "tasks": [{"key": "api", "title": "Login API", "body": "x"}]}),
@@ -218,37 +241,47 @@ class MattFlowTests(unittest.TestCase):
         self.run_echo("mattflow", "plan", str(plan))  # work 1, tests 2, check 3, slow 4, end 5
         self.run_echo("tasks", "release", "5")
         mine = Path(self.step("prepare", 1)["cwd"])  # task 1 in progress: its slot on task/1
-        (mine / "task1.txt").write_text("work\n", encoding="utf-8")
-        git(mine, "add", "task1.txt")
+        (mine / "shared.txt").write_text("task\n", encoding="utf-8")
+        git(mine, "add", "shared.txt")
         git(mine, "commit", "-q", "-m", "work")
-        (self.clone / "dev.txt").write_text("dev\n", encoding="utf-8")  # dev moves on
-        git(self.clone, "add", "dev.txt")
-        git(self.clone, "commit", "-q", "-m", "dev")
-        git(self.clone, "push", "-q", "origin", "main")
+        self.push_to("chain/login", "_echo/note.txt", "the chain changes the installed copy\n")
+        self.push_to("main", "shared.txt", "dev\n")  # dev moves on, against the task's change
 
+        self.runner_running(1, True)  # a step of the chain still runs: the sync waits for it
         self.assertIn("suspended for sync #6", self.run_echo("tasks", "chain", "1", "sync"))
+        self.assertEqual(self.task(1)["suspended"], [5])
+        self.assertEqual(self.step("prepare", 6), {"wait": "chain #5: #1 still running its step"})
+        self.runner_running(1, False)
         prep = self.step("prepare", 6)
         cwd = Path(prep["cwd"])
-        self.assertIn("with dev (origin/main)", prep["input"])
+        self.assertIn("with dev (origin/main)", prep["input"])  # no dev setting: main
         self.assertIn(f"- chain/login in {cwd}", prep["input"])
         self.assertIn(f"- task/1 in {mine} (task #1, still in progress)", prep["input"])
-        self.assertIn("nothing to do: the chain does not change _echo/", prep["input"])
+        self.assertIn("the chain changes _echo/: `python _echo/echo.py bundle upgrade`", prep["input"])
         git(cwd, "merge", "-q", "--no-edit", "origin/main")
         self.hand_in(6)  # task/1 not merged yet: back to the agent
         sync = self.task(6)
         self.assertEqual(sync["status"], "repeat")
         self.assertIn("task/1", next(s["text"] for s in sync["sections"] if s["name"] == "sync"))
         self.assertEqual(self.task(1)["suspended"], [5])
-        git(mine, "merge", "-q", "--no-edit", "origin/main")
+        merge = subprocess.run(["git", "-C", str(mine), "merge", "-q", "--no-edit", "origin/main"], capture_output=True)
+        self.assertNotEqual(merge.returncode, 0)  # a conflict in shared.txt
+        self.hand_in(6)  # the merge half done: back again
+        self.assertIn("the merge is not finished", next(s["text"] for s in self.task(6)["sections"]
+                                                        if s["name"] == "sync"))
+        (mine / "shared.txt").write_text("task\ndev\n", encoding="utf-8")  # the agent resolves it
+        git(mine, "add", "shared.txt")
+        git(mine, "commit", "-q", "--no-edit")
         self.hand_in(6)
 
         self.assertEqual(self.task(6)["status"], "done")
         self.assertNotIn("sync", [s["name"] for s in self.task(6)["sections"]])
         self.assertEqual([self.task(t)["suspended"] for t in (1, 5)], [[], []])  # the chain resumed by itself
-        for branch, files in (("chain/login", {"dev.txt"}), ("task/1", {"dev.txt", "task1.txt"})):
-            pushed = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", branch],
-                                    capture_output=True, text=True).stdout.split()
-            self.assertTrue(files <= set(pushed), (branch, pushed))
+        show = lambda ref: subprocess.run(["git", "-C", str(self.origin), "show", ref],  # noqa: E731
+                                          capture_output=True, text=True).stdout
+        self.assertEqual(show("chain/login:shared.txt"), "dev\n")
+        self.assertEqual(show("chain/login:_echo/note.txt"), "the chain changes the installed copy\n")
+        self.assertEqual(show("task/1:shared.txt"), "task\ndev\n")
         worktrees = subprocess.run(["git", "-C", str(self.repo), "worktree", "list", "--porcelain"],
                                    capture_output=True, text=True).stdout
         self.assertNotIn("refs/heads/chain/login", worktrees)  # the slot the sync reserved is free again
@@ -352,6 +385,31 @@ class MattFlowTestsTests(MattFlowTests):
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
         self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])
         self.assertEqual(json.loads(self.run_echo("problems", "list", "--json")), [])
+
+    def test_sync_red_goes_back_to_its_agent_and_a_chain_suspended_by_hand_stays_suspended(self):
+        plan = self.tmp / "plan.json"
+        plan.write_text(json.dumps({"name": "t", "tasks": [{"key": "a", "title": "Tested", "body": "x"}]}),
+                        encoding="utf-8")
+        self.run_echo("mattflow", "plan", str(plan))
+        self.run_echo("tasks", "release", "5")
+        self.run_echo("tasks", "chain", "5", "suspend")  # by hand, before the sync
+        self.step("prepare", 1)  # task/1 and chain/t exist
+        self.push_to("chain/t", "t.fake", "t1\n")  # the chain's test; it fails once (FAKE_FAIL_ONCE)
+        self.push_to("main", "dev.txt", "dev\n")
+        self.assertIn("stays suspended after it", self.run_echo("tasks", "chain", "5", "sync"))
+        cwd = Path(self.step("prepare", 6)["cwd"])
+        mine = Path(self.task(1)["fields"]["slot"])
+        for folder in (cwd, mine):
+            git(folder, "merge", "-q", "--no-edit", "origin/main")
+        self.hand_in(6)
+        sync = self.task(6)
+        self.assertEqual(sync["status"], "repeat")  # red: back to the sync's agent
+        self.assertIn("t1", next(s["text"] for s in sync["sections"] if s["name"] == "tests"))
+        self.assertEqual(self.task(1)["sync"], {"5": 6})
+        self.hand_in(6)
+        self.assertEqual(self.task(6)["status"], "done")
+        self.assertEqual((self.task(1)["suspended"], self.task(1)["sync"]), ([5], {}))  # synced, still suspended
+        self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1", "t1"])
 
     def test_project_tests_over_the_budget_the_agent_picks(self):
         (self.tmp / "once").unlink()

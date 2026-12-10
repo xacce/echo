@@ -294,6 +294,9 @@ class TaskTests(unittest.TestCase):
         self.out("move", "1", "done")  # the chain is over: nothing held, nothing to sync
         self.assertEqual(self.js("show", "3")["fields"]["sync_of"], 1)
         self.assertIn("nothing to mark synced", self.run_tasks("chain", "1", "synced", check=False).stderr)
+        r = self.run_tasks("chain", "1", "sync", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("chain #1 is finished (its root is done): nothing to sync", r.stderr)
 
     def test_suspend_names_one_chain(self):
         self.out("add", "API")

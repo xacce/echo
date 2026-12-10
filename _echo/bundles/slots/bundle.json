@@ -1,6 +1,6 @@
 {
  "name": "slots",
- "version": "10",
+ "version": "11",
  "description": "Tasks that change files work in reserved worktree slots; a PR frees the slot.",
  "includes": ["pr"],
  "triggers": [

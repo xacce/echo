@@ -12,6 +12,9 @@
                                     replaces a priority set on a task before; 0 removes the field
   chain ID [static|dynamic]         the mode of the chain released with ID; sets it (not from a task run)
   chain ID suspend | resume         ID: the chain's root or any task in it; put the whole chain out / continue it
+  chain ID sync                     pull dev into the chain: suspend it and open a task of the type `sync` (a workflow
+                                    bundle's, matt-flow) that does it; the chain resumes when it is synced
+  chain ID synced                   the sync is over (its workflow says so): resume, unless suspended by hand
   chains [--suspended]              the chains going: root, mode, suspended or not, their tasks
   show ID [--all]                   the task: fields, sections, findings, time per status
   list [--status S] [--label L] [--type T] [--area A] [--dep-of ID] [--text X] [--ready] [--backlog]
@@ -53,6 +56,11 @@ waits); statuses stay as they are. `list` and `show` mark its tasks `suspended`.
 waits for all of them to resume; with its id given, suspend and resume refuse when it sits in more than one chain.
 A task that joins a dynamic chain (added with a dependency on a member, or by a member's run) is of the chain, so a
 suspension holds it too. `show` says when a task waits for a task of a suspended chain.
+Sync (by hand, the exception: in the normal flow a chain meets dev when it is merged): `chain ID sync` suspends the
+chain for a new open task of the type `sync`, outside the chain, field `sync_of` = the chain's root, priority 10.
+`list`, `show` and `chains` mark the chain suspended for sync #N. When the sync's workflow calls `chain ID synced` the
+chain resumes by itself; one suspended by hand before (or with `suspend` during the sync) stays suspended, synced;
+`resume` during the sync lets it go on after. The sync task dropped: the chain stays suspended (resume it by hand).
 Triggers (bind with `python _echo/echo.py trigger add`); scripts get ECHO_TASK_ID:
   echo:task-created    after `add`
   echo:task-changed    after edit, label, area, dep, field, section; ECHO_TASK_CHANGE names the command
@@ -74,8 +82,8 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 from tasks_lib.hooks import fire, move, warn  # noqa: E402
-from tasks_lib.store import (BACKLOG, CLOSED, CLOSED_BY, FINISHED, GONE, POOL, START, Store, TaskError,  # noqa: E402
-                             main_checkout, priority_problem)
+from tasks_lib.store import (BACKLOG, CLOSED, CLOSED_BY, FINISHED, GONE, POOL, PRIORITY_LIMIT, START, SYNC,  # noqa: E402
+                             SYNC_OF, Store, TaskError, main_checkout, priority_problem)
 
 
 def checkout() -> Path:
@@ -108,7 +116,7 @@ def show(t: dict) -> str:
     if t["waits_for_suspended"] and not t["suspended"]:
         out.append(f"waits for suspended chain {', '.join('#' + str(r) for r in t['waits_for_suspended'])}")
     if t["suspended"]:
-        out.append(f"suspended: chain {', '.join('#' + str(r) for r in t['suspended'])} (the runner starts nothing of it)")
+        out.append(f"suspended: chain {', '.join(held(t))} (the runner starts nothing of it)")
     for k in ("labels", "areas"):
         if t[k]:
             out.append(f"{k}: {', '.join(t[k])}")
@@ -129,6 +137,11 @@ def show(t: dict) -> str:
     return "\n".join(out)
 
 
+def held(t: dict) -> list[str]:
+    """The suspended chains of the task, `#ROOT` or `#ROOT for sync #N`."""
+    return [f"#{r}" + (f" for sync #{t['sync'][str(r)]}" if str(r) in t.get("sync", {}) else "") for r in t["suspended"]]
+
+
 def line(t: dict) -> str:
     deps = f"  <- {' '.join('#' + str(d) for d in t['deps'])}" if t["deps"] else ""
     if CLOSED_BY in t["fields"]:
@@ -137,8 +150,8 @@ def line(t: dict) -> str:
     prio = f"  p{t['priority']}" if t["priority"] else ""
     if "priority" in t["fields"] and priority_problem(t["fields"]["priority"]):
         prio = f"  [priority {json.dumps(t['fields']['priority'], ensure_ascii=False)} ignored: counts as 0]"
-    held = f"  [suspended {' '.join('#' + str(r) for r in t['suspended'])}]" if t["suspended"] else ""
-    return f"#{t['id']:<4} {t['status']:<8} {t['type']:<12} {t['title']}{labels}{prio}{deps}{held}"
+    hold = f"  [suspended {', '.join(held(t))}]" if t["suspended"] else ""
+    return f"#{t['id']:<4} {t['status']:<8} {t['type']:<12} {t['title']}{labels}{prio}{deps}{hold}"
 
 
 def emit(args, data, text: str) -> None:
@@ -204,6 +217,20 @@ def adopt(args, root: Path, store: Store) -> None:
     text += [f"kept #{k['id']}: {k['why']}; remove the link (`dep ID ON --remove`) or the label "
              f"(`label {k['id']} {BACKLOG} --remove`)" for k in kept]
     emit(args, {"adopted": done, "kept": kept}, "\n".join(text))
+
+
+def sync_chain(args, root: Path, store: Store) -> None:
+    """`chain ID sync`: the chain is suspended for a new open task of the type sync, outside the chain."""
+    chain = store.check_sync(args.id)
+    tid = make(store, root, f"Sync: chain #{chain} with dev", type_=SYNC,
+               fields={SYNC_OF: chain, "priority": PRIORITY_LIMIT},
+               body=f"Pull dev into chain #{chain} and the branches of its tasks still in progress, resolve the "
+                    "conflicts, run the chain's tests. The chain is suspended meanwhile and resumes when it is synced.")
+    held = store.start_sync(chain, tid)  # before the move: the runner must not take the sync while the chain still runs
+    move(store, root, tid, POOL, f"sync of chain #{chain}")
+    emit(args, {"root": chain, "sync": tid, "held": held},
+         f"chain #{chain}: suspended for sync #{tid}; " +
+         ("it stays suspended after it (suspended by hand before)" if held else "it resumes by itself when synced"))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -320,8 +347,20 @@ def run(args, root: Path, store: Store) -> int:
             root, changed = store.suspend(args.id, args.mode == "suspend")
             on = args.mode == "suspend"
             state = "suspended" if on else "resumed"
-            emit(args, {"root": root, "suspended": on, "changed": changed},
-                 f"chain #{root}: {state}" if changed else f"chain #{root}: already {state if on else 'running'}")
+            sync = store.syncs().get(root)
+            if sync is not None:
+                text = (f"chain #{root}: suspended for sync #{sync}; " +
+                        ("it stays suspended after the sync" if on else "it resumes when the sync is done"))
+            else:
+                text = f"chain #{root}: {state}" if changed else f"chain #{root}: already {state if on else 'running'}"
+            emit(args, {"root": root, "suspended": on or sync is not None, "changed": changed,
+                        **({"sync": sync} if sync is not None else {})}, text)
+        elif args.mode == "sync":
+            sync_chain(args, root, store)
+        elif args.mode == "synced":
+            r, stays = store.synced(args.id)
+            emit(args, {"root": r, "suspended": stays},
+                 f"chain #{r}: synced, " + (f"stays suspended (`chain {r} resume` continues it)" if stays else "resumed"))
         else:
             mode = store.chain(args.id, args.mode)
             held = args.id in store.suspended()
@@ -330,7 +369,8 @@ def run(args, root: Path, store: Store) -> int:
     elif c == "chains":
         chains = store.chains(args.suspended)
         emit(args, chains, "\n".join(
-            f"#{c['root']} {c['mode']}{', suspended' if c['suspended'] else ''}: " + " ".join("#" + str(t) for t in c["tasks"])
+            f"#{c['root']} {c['mode']}{', suspended' if c['suspended'] else ''}"
+            f"{' for sync #' + str(c['sync']) if c['sync'] else ''}: " + " ".join("#" + str(t) for t in c["tasks"])
             for c in chains) or "no chains")
     elif c == "finding":
         fid = store.finding(args.id, args.text)

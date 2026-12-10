@@ -151,6 +151,14 @@ class SlotTests(unittest.TestCase):
         self.assertIn("branch task/t1 continued from origin/task/t1", r.stdout, r.stderr)
         self.assertEqual(out(slot1, "log", "-1", "--format=%s"), "a.txt")
 
+    def test_without_origin_a_local_branch_is_continued(self):
+        git(self.repo, "remote", "remove", "origin")
+        git(self.repo, "branch", "chain/x")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "main moves on")
+        r = self.slots_cmd("reserve", "t1", "--branch", "chain/x")
+        self.assertIn("reserved slot 1 for t1: branch chain/x continued", r.stdout, r.stderr)
+        self.assertEqual(out(self.slots / "1", "log", "-1", "--format=%s"), "echo")  # its own commit, not main's
+
     def test_guard_and_release(self):
         self.slots_cmd("reserve", "t1")
         slot1 = self.slots / "1"

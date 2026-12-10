@@ -27,14 +27,17 @@ ECHO_EVENTS = ("pre-pr", "post-pr", "slot-created", "slot-reserved", "slot-relea
                # run by the core; never by git
                "dictionary-changed", "bundles-changed", "new-version", "version-published")
 STUB_MARK = "# echo: trigger stub"
-# echo's own hooks, stubbed whether bound or not: HEAD moved across a change of the bundle record or the bundle sources
-# (`bundle_paths`) -> echo:bundles-changed once, as `bundle install|upgrade|remove` fires it. Value: when the hook
+# echo's own hooks, stubbed whether bound or not (not into the team's tracked hooks: `wanted_hooks`): HEAD moved
+# across a change of the bundle record or the bundle sources (`bundle_paths`) -> echo:bundles-changed once, as
+# `bundle install|upgrade|remove` fires it; its scripts must be idempotent (see `--amend` below). Value: when the hook
 # looks (shell) and the range HEAD moved through. Not seen: a squash merge, `reset`, a fresh clone (no old HEAD).
 CORE_HOOKS = {
     "post-merge": ("", "ORIG_HEAD HEAD"),  # a pull or merge; a rebase pull that fast-forwards
-    "post-checkout": ('[ "$3" = 1 ]', '"$1" "$2"'),  # a branch checkout, a rebase pull's onto; a file one (0) is not
+    # a branch checkout, a file one (0) is not; a rebase pull's onto: it fires before the local commits are replayed,
+    # so it sees the upstream's bundles, and a local commit's bundle change fires nothing after the replay
+    "post-checkout": ('[ "$3" = 1 ]', '"$1" "$2"'),
     # the commit that concludes a conflicted merge: git runs no post-merge for it, and a merge that commits by
-    # itself runs no post-commit, so neither fires twice
+    # itself runs no post-commit, so neither fires twice. `commit --amend` of such a merge fires again (harmless)
     "post-commit": ('git -C "$top" rev-parse -q --verify HEAD^2 >/dev/null', "HEAD^1 HEAD"),
 }
 
@@ -183,7 +186,9 @@ def _is_stub(path: Path) -> bool:
 
 
 def wanted_hooks(project) -> list[str]:
-    return sorted({*CORE_HOOKS, *(b.trigger.split(":", 1)[1] for b in load(project) if b.trigger.startswith("git:"))})
+    bound = {b.trigger.split(":", 1)[1] for b in load(project) if b.trigger.startswith("git:")}
+    # the team's tracked hooks (core.hooksPath) get a stub only for a hook a trigger binds, never echo's own unasked
+    return sorted(bound if team_hooks(project) else {*CORE_HOOKS, *bound})
 
 
 def missing_hooks(project) -> list[str]:

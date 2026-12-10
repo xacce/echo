@@ -146,6 +146,18 @@ class PrivateModeTests(unittest.TestCase):
         self.assertIn("slot 2", r.stdout)
         self.assertNotIn("slot 3", r.stdout)
 
+    def test_shared_install_leaves_team_hooks_path_alone(self):
+        hooks = self.repo / ".githooks"
+        hooks.mkdir()
+        (hooks / "post-merge").write_text("#!/bin/sh\necho team\n", encoding="utf-8", newline="\n")
+        git(self.repo, "add", ".githooks")
+        git(self.repo, "commit", "-q", "--no-verify", "-m", "team hooks")
+        git(self.repo, "config", "core.hooksPath", ".githooks")
+        install(SOURCE, self.repo)  # shared, no git: binding: echo's own hooks stay out of the team's
+        self.assertEqual(sorted(p.name for p in hooks.iterdir()), ["post-merge"])
+        self.assertEqual((hooks / "post-merge").read_text(encoding="utf-8"), "#!/bin/sh\necho team\n")
+        self.assertEqual(triggers.missing_hooks(Project(self.repo)), [])  # and prompt does not ask for them
+
     def test_team_hooks_path_gets_no_stubs(self):
         hooks = self.repo / ".githooks"
         hooks.mkdir()

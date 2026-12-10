@@ -131,16 +131,15 @@ to call `prompt`. It is made from the dictionaries each time, no file is kept: b
 conflict over it. `CLAUDE.md` and `AGENTS.md` only tell agents to run it, so they stay small.
 
 An agent can skip that line (after a compaction, or for a new task in the same session), so the catalog also
-installs agent hooks and the tool, not the agent, brings the index. Claude Code (`.claude/settings.json`) and
+installs an agent hook and the tool, not the agent, brings the index. Claude Code (`.claude/settings.json`) and
 Codex (`.codex/hooks.json`, only where the project has `.codex/`): on session start, resume, clear and compaction
-`echo.py hook session` prints the index into the context; on a person's prompt of four words or more `hook prompt`
-adds one line (a new task: pick tags and areas, run `prompt`). The hook is one `python -c` line that finds
+`echo.py hook session` prints the index into the context. The hook is one `python -c` line that finds
 `_echo/echo.py` from `CLAUDE_PROJECT_DIR` or any folder below the root; it never fails: no echo (a branch without
 it) or any error is silence and exit 0, never a blocked prompt.
 
 Runs that echo starts itself (the `agents` bundle) say what they are in `ECHO_AGENT_JOB`: `tool` for a helper call
-(compress, `"tools": false`, one-shot calls), when the hooks print nothing; `task` for a runner task session, which
-gets the index like a person's session, but no prompt line and not again when the runner resumes it for a
+(compress, `"tools": false`, one-shot calls), when the hook prints nothing; `task` for a runner task session, which
+gets the index like a person's session, but not again when the runner resumes it for a
 repeat message (its transcript has it; after a compaction it comes again). A script of yours that calls an agent as a helper sets
 `ECHO_AGENT_JOB=tool` too. A new `task` on codex or opencode gets the index on top of its prompt
 (`ECHO_AGENT_INDEX=prompt` keeps Codex's start hook from printing it twice): Codex runs untrusted project hooks
@@ -218,11 +217,21 @@ Nothing to release (the bump script printed nothing): exit code 3, apart from a 
 script path relative to `_echo/`. Triggers are git hooks (`git:pre-commit`, `git:commit-msg`, ...) and echo
 events run by echo scripts: `echo:pre-pr` (before `pr open` pushes; a failure stops it), `echo:post-pr`
 (after the PR is opened), `echo:dictionary-changed` (an area or tag was added, described or removed; args
-`KIND ACTION NAME [--ref=ID]`), `echo:bundles-changed` (after a bundle install, upgrade or remove) and
+`KIND ACTION NAME [--ref=ID]`), `echo:bundles-changed` (after a bundle install, upgrade or remove, and after git
+brought other bundles, see below) and
 `echo:knowledge-changed` (the catalog's `set`; args `AREA TAG PATH REF`, TAG and REF may be empty) and
 `echo:new-version` and `echo:version-published` (`version make`; args `VERSION COMMIT`, see Versions) and
 `echo:merged-dev` (matt-flow's merge-dev task merged a chain into the dev branch; args `CHAIN COMMIT`, COMMIT: the
 PR's merge commit, or the dev branch's head when gh cannot name it).
+
+A pull, merge, rebase pull, branch checkout or the commit that concludes a conflicted merge that changed
+`_echo/bundles.json` or `_echo/bundles/` fires `echo:bundles-changed` once, from echo's own `post-merge`,
+`post-checkout` and `post-commit` stubs (written whether bound or not; with no bundle change they start no Python).
+Its scripts must be idempotent: `commit --amend` of such a merge fires again. A rebase pull fires on the upstream's
+tree before the local commits are replayed, so a local commit's bundle change fires nothing. A squash merge, `reset`
+or a fresh clone fires nothing, and neither does a project whose `core.hooksPath` holds the team's tracked hooks
+(echo writes its own stubs there only for a hook a trigger binds): run
+`python _echo/echo.py trigger run echo:bundles-changed`.
 
 ```
 python _echo/echo.py trigger add git:pre-commit checks/max_file_lines.py 800
@@ -650,7 +659,7 @@ install it.
 | `keys [--all] [--backend B --model M] [--parallel N]` | write search keys for changed knowledge with a cheap model (`agents` bundle) |
 | `validate [files]`, `build` | check knowledge files, rebuild the base |
 | `index` | print the index of tags and areas, add the links to `CLAUDE.md` / `AGENTS.md` |
-| `hook session|prompt` | what the agent's hooks print: the index, or one line on a prompt; nothing when `ECHO_AGENT_JOB=tool` |
+| `hook session` | what the agent's hook prints: the index; nothing when `ECHO_AGENT_JOB=tool` |
 | `layout` | move the old shared files of `_echo/` into files of their own; after a merge, resolve the conflicts they give |
 | `migrate` | list what the project must change; exit 1 if anything |
 | `version` | installed echo version and the version the project migrated to |

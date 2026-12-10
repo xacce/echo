@@ -306,7 +306,7 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         before = self.snapshot(root)
         history = (root / "_echo/history.jsonl").read_text(encoding="utf-8")
         out = install(SOURCE, root)
-        self.assertIn("installed catalog 8", out)
+        self.assertIn("installed catalog 9", out)
         # the catalog brings one file of its own: the rule on echo failures, a common text of area `*` that every
         # prompt serves; nothing else changes
         rule = (SOURCE / "bundles/catalog/files/knowledge/echo-failure.md").read_text(encoding="utf-8")

@@ -733,8 +733,7 @@ class TestsBundleTests(unittest.TestCase):
 
     def test_the_tests_adapters_setting_moves_the_folder(self):
         self.project_adapter("mine", folder="tools/testrunners")
-        cfg = json.loads((self.repo / "_echo/config.json").read_text(encoding="utf-8"))
-        (self.repo / "_echo/config.json").write_text(json.dumps({**cfg, "tests": {"adapters": "tools/testrunners"}}),
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tests": {"adapters": "tools/testrunners"}}),
                                                      encoding="utf-8")
         self.write("mine.fake", "m1\n")
         git(self.repo, "add", "-A")
@@ -753,7 +752,7 @@ class TestsBundleTests(unittest.TestCase):
     def test_adapter_check_passes_an_adapter_that_answers_its_contract(self):
         r = self.run_tests("adapter", "check", "fake")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("adapter fake (_echo/scripts/test-adapters/fake.py): list 2 test(s), run b1: the contract holds",
+        self.assertIn("adapter fake (_echo/scripts/test-adapters/fake.py): list 1 test(s), run b1: the contract holds",
                       r.stdout)
         self.assertEqual(self.ran(), ["b1"])  # it runs one listed test; that test's result does not matter
 

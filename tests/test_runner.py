@@ -26,7 +26,8 @@ t = json.loads(tasks("show", tid, "--json").stdout)
 mode = "fail" if __file__.endswith("fail.py") else t["fields"].get("mode", "ok")
 with open(os.environ["AGENT_LOG"], "a", encoding="utf-8") as f:
     f.write(json.dumps({"task": int(tid), "mode": mode, "session": os.environ["ECHO_AGENT_SESSION"],
-                        "resume": os.environ["ECHO_AGENT_RESUME"], "prompt": prompt}) + "\\n")
+                        "resume": os.environ["ECHO_AGENT_RESUME"], "job": os.environ["ECHO_AGENT_JOB"],
+                        "prompt": prompt}) + "\\n")
 if mode == "fail":
     sys.exit(3)
 if mode == "limit" and not os.path.exists(os.environ["AGENT_LOG"] + ".limited"):
@@ -167,6 +168,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual([c["task"] for c in self.calls()], [1, 2])
         self.assertEqual([self.task(t)["status"] for t in (1, 2, 3)], ["done", "done", "draft"])
         self.assertIn("You work on task #1", self.calls()[0]["prompt"])
+        self.assertEqual(self.calls()[0]["job"], "task")  # the agent's hooks give a task session echo's index
         t = self.task(1)
         self.assertEqual(t["fields"]["session"], self.calls()[0]["session"])
         self.assertEqual(t["sections"][0]["text"], "done by the fake agent")

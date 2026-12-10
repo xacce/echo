@@ -209,11 +209,11 @@
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
    "file:knowledge/slots.md": "d46b05eeccd9bc89",
-   "file:scripts/slots.py": "e3d274b283d0f1bd",
+   "file:scripts/slots.py": "24e4d895e140fcf4",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "10"
+  "version": "11"
  },
  "studio": {
   "includes": [],

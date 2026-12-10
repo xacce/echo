@@ -35,9 +35,11 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # _echo/: echo_lib
 import agents  # noqa: E402
+from echo_lib import gitinfo  # noqa: E402
 
-ROOT = Path(os.environ.get("ECHO_ROOT") or Path(__file__).resolve().parents[2])
+ROOT = gitinfo.worktree()  # the checkout this run analyses, never a caller's ECHO_ROOT
 CONFIG = "_echo/analysis.json"
 PROFILE_DIRS = ("_echo/analysis/profiles", "_echo/scripts/analysis_profiles")
 DEFAULT_MODELS = [{"backend": "claude", "model": "haiku"},

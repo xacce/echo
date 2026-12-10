@@ -17,10 +17,17 @@ from echo_lib.project import Project  # noqa: E402
 
 
 def _git_root() -> Path:
-    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    if r.returncode != 0:
+    """The project of the cwd, by the one resolver every script uses (`gitinfo.worktree`)."""
+    root = gitinfo.worktree()
+    if not (root / ".git").exists():  # outside a git worktree: worktree() fell back to the cwd
         raise EchoError("not inside a git repository (use --root)")
-    return Path(r.stdout.strip())
+    return root
+
+
+def _project(root: Path | None) -> Project:
+    """`--root` or the git toplevel of the cwd, absolute: the project's scripts are started in it, so a relative
+    `--root` names the same files for them."""
+    return Project((root or _git_root()).resolve())
 
 
 def _mode_flags(s) -> None:
@@ -93,7 +100,7 @@ def _catalog_alias(argv: list[str]) -> tuple[Path | None, list[str]] | None:
 
 
 def _run_catalog(root: Path | None, args: list[str]) -> int:
-    proj = Project(root or _git_root())
+    proj = _project(root)
     script = proj.scripts_dir / "catalog.py"
     if not script.exists():
         raise EchoError(f"`{args[0]}` is a command of the catalog bundle, which is not installed: "
@@ -108,7 +115,7 @@ def _hook(root: Path | None, args: list[str]) -> int:
     """An agent's hook (`hook session`): whatever goes wrong, nothing printed and exit 0. A hook that fails
     shows the person an error, and exit 2 on a prompt hook blocks their prompt."""
     try:
-        proj = Project(root or _git_root())
+        proj = _project(root)
         script = proj.scripts_dir / "catalog.py"
         if script.exists():
             sys.stdout.flush()
@@ -230,7 +237,7 @@ def run(args) -> int:
                             bundles.parse_mapping(args.area)):
             print(line)
         return 0
-    proj = Project(args.root or _git_root())
+    proj = _project(args.root)
     if args.cmd == "migrations":
         return _migrations(proj, args)
     if args.cmd == "trigger":

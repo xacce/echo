@@ -9,6 +9,11 @@ from echo_lib import changes, gitinfo, versions  # noqa: E402
 from echo_lib.errors import EchoError  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
 
+if not hasattr(gitinfo, "worktree"):  # a bundle newer than the core: say what to do, never a traceback
+    print("echo's core is older than this bundle: `python echo.py install <project>` first, then "
+          "`python _echo/echo.py bundle upgrade`")
+    sys.exit(1)
+
 try:
     project = Project(gitinfo.worktree())  # the worktree this check runs in, never a runner's ECHO_ROOT
     problems = changes.problems(project) + versions.problems(project)

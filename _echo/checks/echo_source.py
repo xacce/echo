@@ -11,6 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from echo_lib import bundles, gitinfo, source, versions  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
 
+if not hasattr(gitinfo, "worktree"):  # a bundle newer than the core: say what to do, never a traceback
+    print("echo's core is older than this bundle: `python echo.py install <project>` first, then "
+          "`python _echo/echo.py bundle upgrade`")
+    sys.exit(1)
+
 root = gitinfo.worktree()  # the worktree this check runs in, never the runner's ECHO_ROOT of the main checkout
 proj = Project(root)
 problems = versions.source_problems(root)

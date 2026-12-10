@@ -289,6 +289,18 @@ class CommitCheckTests(FromTemplate, unittest.TestCase):
         self.put(text + f"Extra rule.{NL}", rel)
         self.refused("echo-failure.md", "Extra rule.")
 
+    def test_a_bundle_with_an_older_core_says_how_to_update_it(self):
+        """The checks need echo_lib.gitinfo.worktree; an older core must say so, never show a traceback."""
+        git_info = self.root / "_echo/echo_lib/gitinfo.py"
+        git_info.write_text(git_info.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("),
+                            encoding="utf-8")
+        for script in ("_echo/checks/echo_source.py", "_echo/checks/core_validation.py", "_echo/checks/catalog_check.py"):
+            r = subprocess.run([sys.executable, script], cwd=self.root, capture_output=True, text=True,
+                               encoding="utf-8", env=env_of(self.root))
+            self.assertEqual(r.returncode, 1, script)
+            self.assertIn("python echo.py install <project>", r.stdout, script)
+            self.assertNotIn("Traceback", r.stdout + r.stderr, script)
+
     def test_the_staged_text_is_judged_not_the_working_tree(self):
         rel = "_echo/knowledge/echo-failure.md"
         text = (self.root / rel).read_text(encoding="utf-8")

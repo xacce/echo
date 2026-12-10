@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 import unittest
@@ -20,13 +21,39 @@ class CliTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
         return r
 
+    def test_a_relative_root_and_the_run_cwd(self):
+        """`--root rel` from the parent, and `run NAME` started in the project root: one project, absolute."""
+        (self.root / "_echo/scripts/where.py").write_text("import os\nprint(os.getcwd())\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_AGENT_JOB", "ECHO_AGENT_INDEX")}
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(ECHO), "--root", self.root.name, *args], cwd=self.root.parent,
+                                  capture_output=True, text=True, encoding="utf-8", env=env)
+
+        r = run("tag", "add", "zone", "Some place.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = run("prompt", "--no-count", "--tag", "zone")
+        self.assertEqual(r.returncode, 0, r.stderr)  # the alias starts catalog.py in the project, so rel resolves
+        self.assertIn("echo is a product with consumers", r.stdout)
+        self.assertIn("It judges the worktree", r.stdout)  # the catalog's new rule, served with no tags
+        r = run("run", "where")  # the script is started in the project root, not the caller's folder
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Path(r.stdout.strip()).resolve(), self.root.resolve())
+        r = run("hook", "session")  # a relative root costs the agent nothing: the hook still prints the index
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("# echo: project knowledge", r.stdout)
+
     def test_cli_flow(self):
         self.run_echo("area", "add", "server", "Some description.")
         self.run_echo("tag", "add", "tests", "Some description.")
         self.run_echo("set", "server", "--tag", "tests", "Use EditMode.")
         out = self.run_echo("prompt", "--area", "server", "--tag", "tests").stdout
         self.assertTrue(out.endswith("# area: server\n\n## tag: tests\nUse EditMode.\n"), out)
-        self.assertTrue(out.startswith("# any area\necho is a product with consumers."), out)  # the catalog's rule
+        self.assertTrue(out.startswith("# any area\n"), out)
+        for rule in ("A check is a script run from the repo root",  # the catalog's rules: any area's common text
+                     "echo is a product with consumers"):
+            self.assertIn(rule, out)
 
     def test_cli_stats(self):
         self.run_echo("area", "add", "server", "Some description.")

@@ -15,6 +15,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # _echo/: echo_lib of the checkout the check is in
 from echo_lib import gitinfo  # noqa: E402
 
+if not hasattr(gitinfo, "worktree"):  # a bundle newer than the core: say what to do, never a traceback
+    print("echo's core is older than this bundle: `python echo.py install <project>` first, then "
+          "`python _echo/echo.py bundle upgrade`")
+    sys.exit(1)
+
 ROOT = gitinfo.worktree()  # the worktree this check runs in, never a runner's ECHO_ROOT of the main checkout
 sys.path.insert(0, str(ROOT / "_echo" / "scripts"))
 import analysis  # noqa: E402

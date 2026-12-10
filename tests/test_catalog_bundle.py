@@ -306,26 +306,28 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         before = self.snapshot(root)
         history = (root / "_echo/history.jsonl").read_text(encoding="utf-8")
         out = install(SOURCE, root)
-        self.assertIn("installed catalog 10", out)
-        # the catalog brings one file of its own: the rule on echo failures, a common text of area `*` that every
-        # prompt serves; nothing else changes
-        rule = (SOURCE / "bundles/catalog/files/knowledge/echo-failure.md").read_text(encoding="utf-8")
+        self.assertIn("installed catalog 11", out)
+        # the catalog brings its rules on `*`, the common text every prompt serves; nothing else changes
         installed = self.snapshot(root)
-        self.assertEqual(installed["knowledge"].pop("echo-failure.md"), rule)
+        for name in ("checks.md", "echo-failure.md"):
+            self.assertEqual(installed["knowledge"].pop(name),
+                             (SOURCE / "bundles/catalog/files/knowledge" / name).read_text(encoding="utf-8"))
         served_before = before.pop("prompt")
         served = installed.pop("prompt")
         self.assertTrue(set(served_before) < set(served), served)
         self.assertIn("An echo failure is a defect of echo for every consumer", "\n".join(served))
+        self.assertIn("A check is a script run from the repo root", "\n".join(served))
         self.assertEqual(installed, before)
         self.assertTrue((root / "_echo/history.jsonl").read_text(encoding="utf-8").startswith(history))
         rec = bundles.load_record(Project(root))
-        # its old check imported what moved into the catalog: install brings the core to the shipped version
-        self.assertEqual(rec["core"]["version"], bundles.catalog(SOURCE / "bundles")["core"].version)
+        self.assertEqual(rec["core"]["version"], "4")  # its old check imported what moved into the catalog
         self.assertIn(f"link:{index.LINK}", rec["catalog"]["items"])
         pr_version = json.loads((SOURCE / "bundles/pr/bundle.json").read_text(encoding="utf-8"))["version"]
         self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], [f"upgraded pr 1 -> {pr_version}"])
         after = self.snapshot(root)
-        self.assertEqual(after["knowledge"].pop("echo-failure.md"), rule)
+        for name in ("checks.md", "echo-failure.md"):
+            self.assertEqual(after["knowledge"].pop(name),
+                             (SOURCE / "bundles/catalog/files/knowledge" / name).read_text(encoding="utf-8"))
         for f in (SOURCE / "bundles/pr/files/knowledge").iterdir():  # pr's own knowledge is the new version
             self.assertEqual(after["knowledge"].pop(f.name), f.read_text(encoding="utf-8"))
             before["knowledge"].pop(f.name, None)

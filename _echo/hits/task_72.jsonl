@@ -5,3 +5,7 @@
 {"time": "2026-12-10T12:34:32+00:00", "sha": "959029d18b05ae6bf1a7fb830e9e4dac894b4501", "query": ["echo_root"], "found": []}
 {"time": "2026-12-10T12:34:36+00:00", "sha": "959029d18b05ae6bf1a7fb830e9e4dac894b4501", "areas": ["triggers"], "tags": ["code"], "served": [["*", null], ["*", "code"], ["triggers", null], ["triggers", "code"]], "missing": []}
 {"time": "2026-12-10T12:34:36+00:00", "sha": "959029d18b05ae6bf1a7fb830e9e4dac894b4501", "areas": ["bundles"], "tags": ["code"], "served": [["*", null], ["*", "code"], ["bundles", null], ["bundles", "code"]], "missing": []}
+{"time": "2026-12-10T13:36:48+00:00", "sha": "b63b93ce1e3fc6c47ac1723037bc153396160071", "areas": ["tasks"], "tags": ["code", "design"], "served": [["*", null], ["*", "code"], ["*", "design"], ["tasks", null]], "missing": []}
+{"time": "2026-12-10T13:38:53+00:00", "sha": "b63b93ce1e3fc6c47ac1723037bc153396160071", "query": ["tags", "tests"], "found": [["*", "code"], ["*", "tests"], ["tasks.plan", null]]}
+{"time": "2026-12-10T13:40:45+00:00", "sha": "b63b93ce1e3fc6c47ac1723037bc153396160071", "query": ["upgrade", "bundle"], "found": [["bundles", null], ["bundles", "code"], ["knowledge", "code"], ["tasks.plan", null]]}
+{"time": "2026-12-10T13:40:50+00:00", "sha": "b63b93ce1e3fc6c47ac1723037bc153396160071", "areas": ["install"], "tags": [], "served": [["*", null], ["install", null]], "missing": []}

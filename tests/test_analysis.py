@@ -328,6 +328,16 @@ class GateTest(unittest.TestCase):
                            cwd=self.root, env=env, capture_output=True, text=True)
         self.assertEqual(0, r.returncode, r.stdout + r.stderr)
 
+    def test_a_bundle_with_an_older_core_says_how_to_update_it(self):
+        git_info = self.root / "_echo/echo_lib/gitinfo.py"
+        git_info.write_text(git_info.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("),
+                            encoding="utf-8")
+        r = subprocess.run([sys.executable, str(self.root / "_echo/checks/analysis_gate.py")], cwd=self.root,
+                           env={**os.environ, "ECHO_ROOT": str(self.root)}, capture_output=True, text=True)
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertIn("python echo.py install <project>", r.stdout)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+
     def commit(self, text):
         (self.root / "src" / "a.cs").write_text(text, encoding="utf-8")
         git(self.root, "commit", "-q", "-am", "change")

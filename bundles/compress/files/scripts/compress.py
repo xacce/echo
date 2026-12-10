@@ -31,6 +31,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]  # _echo/ for echo_lib, scripts/ fo
 
 from catalog_lib import changes, search  # noqa: E402
 from catalog_lib.knowledge import parse_md  # noqa: E402
+from echo_lib import gitinfo  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
 from tasks_lib.store import TaskError  # noqa: E402  (bundle tasks, through runner)
 from tasks_lib.tiers import resolve  # noqa: E402
@@ -45,7 +46,7 @@ class Failed(Exception):
 
 
 def project() -> Project:
-    return Project(Path(os.environ.get("ECHO_ROOT") or HERE.parent.parent))
+    return Project(gitinfo.worktree())  # the worktree this script serves: a slot's knowledge is the slot's
 
 
 def echo(*args: str, compressed: bool = False) -> str:

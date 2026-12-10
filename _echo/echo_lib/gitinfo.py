@@ -57,7 +57,10 @@ def uncommitted_files(root: Path) -> list[str]:
 
 
 def _quiet(root: Path, *args: str) -> str:
-    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    except FileNotFoundError:  # no git: an optional query has no answer (the callers that need it use _git)
+        return ""
     return r.stdout.strip() if r.returncode == 0 else ""
 
 

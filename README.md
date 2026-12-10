@@ -477,19 +477,20 @@ undoes the merge. A finish cut short, or a blocked merge a person fixed: `python
 finish-merge TASK`. Slow tests run in no chain; they run at release.
 
 The release: a person makes and releases it, `python _echo/echo.py run tasks add "Release" --type release` (tier
-senior unless another is named) and `run tasks release ID`; one release at a time. Its agent works in a slot on the
-dev branch: reads what came in since the last version, builds, lints and, for semver without a bump script, names
-the bump (`run tasks field ID bump minor`). After it hands in, every fast, medium and slow test and every test tagged
-`staging` (whatever its speed) run on dev within 30 minutes together (`mattflow.budget_release`), the tests not
-measured yet first; very-slow tests not tagged `staging` never. No test run is never green. Over the budget its job
-is to make the tests faster in its slot and commit; 3 times, then blocked. Red goes back to it, 5 times; too-slow
-only runs again alone, as at the hand-in. Green: its commits (written into the task: nobody reviews them; fewer
-tests than at the start blocks) go to dev,
-the tested commit is merged into the staging branch (in the folder that holds it, which must be clean, else in the
-slot; a conflict there blocks for a person), and core makes the version (`version make`: `echo:new-version`, the
-tag, the push, `echo:version-published`). Then the staging branch is merged back into dev. Dev checked out outside
-a slot makes it wait. Blocked, or to run the finish again: `python _echo/echo.py run mattflow finish-release TASK`.
-`run release` stays as it was, a manual release that bypasses this gate.
+senior unless another is named) and `run tasks release ID`; one release at a time. Its agent works in a slot on its
+own branch `release/<id>` made from dev: reads what came in since the last version, builds, lints and, for semver
+without a bump script, names the bump (`run tasks field ID bump minor`). After it hands in, every fast, medium and
+slow test and every test tagged `staging` (whatever its speed) run on its branch within 30 minutes together
+(`mattflow.budget_release`), the tests not measured yet first; very-slow tests not tagged `staging` never. No test
+run is never green. Over the budget its job is to make the tests faster in its slot and commit; 3 times, then
+blocked. Red goes back to it, 5 times; too-slow only runs again alone, as at the hand-in. Green: its commits
+(written into the task: nobody reviews them; fewer tests than at the start blocks) go to dev, the tested commit is
+merged into the staging branch (in the folder that holds it, which must be clean, else in the slot; a conflict there
+blocks for a person), and core makes the version (`version make`: `echo:new-version`, the tag, the push,
+`echo:version-published`). Then the staging branch is merged back into dev. A merge-dev waits while a release's gate
+runs; a blocked release holds the next one (its section `waits` says so). Blocked, or to run the finish again:
+`python _echo/echo.py run mattflow finish-release TASK`. `run release` stays as it was, a manual release that
+bypasses this gate.
 
 ### Runner
 

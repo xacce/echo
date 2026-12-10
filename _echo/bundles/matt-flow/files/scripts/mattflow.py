@@ -80,28 +80,32 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   already, or a finish cut short: `mattflow finish-merge TASK` (done or blocked) runs the finish again, only what is
   left.
 - release: made and released by a person (`run tasks add "Release" --type release`, tier senior by default:
-  `default_tier` in tasks.d); one at a time. prepare: a slot on the dev branch itself (its runs count for dev's
-  actuality); dev checked out in a folder that is not a slot (a person's checkout): it waits. Staging not in dev (a
-  merge back that failed): merged into dev first, conflicts to the agent. The commit and the number of tests at the
-  start are kept (fields start, test_count). The agent reads what came into dev since the last version, builds and
-  lints, names the bump when the versioning needs one (semver without a bump script: the field `bump`) and hands in.
-  finish: the slot on dev (else blocked), nothing uncommitted, `version next` works (else back to the agent); dev as
-  origin has it merged in (conflicts: back to the agent); then the tests not measured yet (`--unmeasured`), every
-  fast, medium and slow test and every test tagged `staging` (any speed, very-slow too: three runs, one
-  budget_release, 1800 s); a very-slow test not tagged `staging` never. No tests bundle, no test run, a test left
-  unmeasured: blocked, never green; what ran goes into the section `gate`. Only too-slow: each runs again alone (as at
-  the hand-in; the budget running out meanwhile is over it); still too-slow: back, 3 times, then blocked. Over
-  budget_release: back to the agent (maybe load: it says so; the costliest groups shown) to make the tests faster in
-  its slot and commit, 3 times, then blocked. Red: back, 5 times, then blocked (a blocked count starts again). Green:
-  the commits the release adds to dev go into the section `commits` (nobody reviews them); fewer tests than at the
-  start: blocked; else pushed to dev (dev moved meanwhile: merged in and tested again, MAX_DEV_ROUNDS, then blocked)
-  and the commit kept (field tested); the tested commit merged into the staging branch in the folder that holds it
-  (clean, e.g. the main checkout), else in the slot (a failure there leaves the slot on dev again); a conflict there
-  aborts that merge and blocks (a person merges); then `version make` there (core: echo:new-version, the tag, the
-  push, echo:version-published; the version is the tag's; nothing to release: the merge is pushed, no version). Then
-  staging is merged back into dev and pushed (dev moved: merged and pushed again, 3 rounds; a failure is only
-  written down, the next release merges it first). The slot is released. Blocked, or done again:
-  `mattflow finish-release TASK` runs the finish again with no agent; with the tested commit, only the staging step.
+  `default_tier` in tasks.d); one at a time: another with a slot holds it, a blocked one too (the waiting task says
+  so in its section `waits`: finish that one or drop it). prepare: a slot on its own branch release/<id> made from
+  dev (dev itself may be checked out anywhere, e.g. main in the person's checkout). Staging not in dev (a merge back
+  that failed): merged in first, conflicts to the agent. The commit and the number of tests at the start are kept
+  (fields start, test_count). The agent reads what came into dev since the last version, builds and lints, names the
+  bump when the versioning needs one (semver without a bump script: the field `bump`) and hands in. finish: the slot
+  on its branch (else blocked), nothing uncommitted, `version next` works (else back to the agent); dev as it is now
+  merged in (conflicts: back to the agent; the tests dev added or removed move test_count); then the tests not
+  measured yet (`--unmeasured`), every fast, medium and slow test and every test tagged `staging` (any speed,
+  very-slow too: three runs, one budget_release, 1800 s); a very-slow test not tagged `staging` never. No tests
+  bundle, no test run, a test left unmeasured: blocked, never green; what ran goes into the section `gate`. Only
+  too-slow: each runs again alone (as at the hand-in; the budget running out meanwhile is over it); still too-slow:
+  back, 3 times, then blocked. Over budget_release: back to the agent (maybe load: it says so; tests never measured
+  before named; the costliest groups shown) to make the tests faster in its slot and commit, 3 times, then blocked.
+  Red: back, 5 times, then blocked (a blocked count starts again). Green: the commits the release adds to dev go into
+  the section `commits` (nobody reviews them); fewer tests than at the start: blocked; else the branch becomes dev
+  (pushed to origin's dev; no origin: the local dev moves on; dev moved meanwhile: merged in and tested again,
+  MAX_DEV_ROUNDS, then blocked), its runs count for dev (`tests merged`) and the commit is kept (field tested). A
+  merge-dev waits from a release's prepare to that push. The tested commit is merged into the staging branch in the
+  folder that holds it (clean, e.g. the main checkout), else in the slot (a failure there leaves the slot on its
+  branch again); a conflict there aborts that merge and blocks (a person merges); then `version make` there (core:
+  echo:new-version, the tag, the push, echo:version-published; the version is the tag's; nothing to release: the
+  merge is pushed, no version). Then staging is merged back into dev (dev moved: merged and pushed again, 3 rounds;
+  a failure is only written down, the next release merges it first). The slot and the branch are released. Blocked,
+  or done again: `mattflow finish-release TASK` runs the finish again with no agent; with the tested commit, only the
+  staging step.
 - tests-slow: only in chains planned before (plan no longer makes it): no model; in a slot on the chain's branch the
   chain's tests (but very-slow) and every slow test; failures go to the chain-end task as the section `slow tests`;
   done either way.
@@ -1127,6 +1131,9 @@ def prepare_merge(data: dict) -> dict:
     holder = merge_holder(task)
     if holder:
         return {"wait": f"merge-dev #{holder['id']} is merging into the dev branch"}
+    release = None if task["fields"].get("merged") else release_gate(task)
+    if release:
+        return {"wait": f"release #{release['id']} tests the dev branch for staging"}
     end, url = chain_pr(task)
     if not url:
         raise FlowError(f"no PR of {chain} into the dev branch to merge (the chain-end task"
@@ -1463,6 +1470,7 @@ MAX_RELEASE_TEST_ROUNDS = 5  # red at release this often: blocked, a person look
 RAN = re.compile(r"^(\d+) passed or skipped, \d+ failed or not run$", re.M)  # tests.py's summary
 SKIPPED = re.compile(r"^(\d+) test\(s\) already passed on this code", re.M)  # tests.py: not run again
 UNMEASURED = "unmeasured test(s) not selected"  # tests.py: a selection left tests out as very-slow
+FINISH = "python _echo/echo.py run mattflow finish-release"
 
 
 def staging_branch() -> str:
@@ -1473,37 +1481,80 @@ def staging_branch() -> str:
         raise FlowError(str(e))
 
 
-def is_slot(path: Path) -> bool:
-    """The folder is one of the project's slots (<repo>/../<repo-name>.slots/<n>), not a person's checkout."""
-    main = root().resolve()
-    return Path(path).resolve().parent == main.parent / f"{main.name}.slots"
+def release_branch(task: dict) -> str:
+    """The release's own branch, made from dev in its slot: dev itself may be checked out anywhere (a person's
+    checkout on main when dev is main), and a release blocked or dropped never leaves its commits in another's folder."""
+    return f"release/{task['id']}"
 
 
 def release_holder(task: dict) -> dict | None:
-    """Another release under way (it has a slot and is not blocked or finished): one release at a time."""
+    """Another release with a slot, not finished: one release at a time. A blocked one holds too: its commits and
+    its tested commit wait for `mattflow finish-release`, and two releases must never both reach staging."""
     for t in tasks("list", "--type", "release") or []:
-        if t["id"] != task["id"] and t["fields"].get("slot") and t["status"] in (*HOLDING, "open"):
+        if t["id"] != task["id"] and t["fields"].get("slot") and t["status"] in (*HOLDING, "open", "blocked"):
             return t
     return None
+
+
+def release_gate(task: dict) -> dict | None:
+    """A release between its prepare and the push of its tested commit to dev: a merge into dev meanwhile would make
+    it merge dev and run its whole gate again (MAX_DEV_ROUNDS, then blocked). An open one holds only against a later
+    id, as merge_holder; a blocked one does not hold chains back."""
+    for t in tasks("list", "--type", "release") or []:
+        f = t["fields"]
+        if f.get("slot") and not f.get("tested") and \
+                (t["status"] in HOLDING or t["status"] == "open" and int(t["id"]) < int(task["id"])):
+            return t
+    return None
+
+
+def waiting(task: dict, why: str) -> dict:
+    """A wait a person must end: written into the task (section `waits`) as well as the runner's log."""
+    if section(task, "waits") != why:
+        tasks("section", str(task["id"]), "waits", why)
+    return {"wait": why}
 
 
 def branch_of(cwd: Path) -> str:
     return git("branch", "--show-current", cwd=cwd)
 
 
-def count_tests(cwd: Path) -> int | None:
-    """How many tests the folder has (`tests list`); None when it cannot say."""
+def count_tests(cwd: Path, *select: str) -> int | None:
+    """How many tests the folder has (`tests list SELECT`); None when it cannot say."""
     if not has_tests():
         return None
-    r = echo("tests", "list", "--json", cwd=cwd, check=False)
+    r = echo("tests", "list", *select, "--json", cwd=cwd, check=False)
     try:
         return len(json.loads(r.stdout)) if r.returncode == 0 else None
     except ValueError:
         return None
 
 
+def dev_ref(cwd: Path, dev: str) -> str:
+    """Dev as it is now: origin's (fetched), else the local branch."""
+    if has_origin(cwd):
+        git("fetch", "-q", "origin", dev, cwd=cwd)
+        return git("rev-parse", f"origin/{dev}", cwd=cwd)
+    return git("rev-parse", f"refs/heads/{dev}", cwd=cwd)
+
+
+def merge_in(cwd: Path, at: str, message: str) -> list[str]:
+    """`at` merged into the folder: -> the files in conflict (the merge left under way, for the agent). A merge that
+    stops without a conflict (a hook, a file in the way) raises."""
+    if contains(cwd, at):
+        return []
+    r = subprocess.run(["git", "merge", "--no-edit", "-m", message, at], cwd=cwd, capture_output=True, text=True,
+                       encoding="utf-8")
+    files = unmerged(cwd)
+    if not files and not contains(cwd, at):
+        if merging(cwd):
+            git("merge", "--abort", cwd=cwd, check=False)
+        raise FlowError(f"{message} stopped in {cwd}: {(r.stderr or r.stdout).strip()}")
+    return files
+
+
 def heal(cwd: Path, dev: str, staging: str) -> list[str]:
-    """The staging branch merged into dev in the folder when dev lacks it (a merge back after an earlier release
+    """The staging branch merged into the release's branch when dev lacks it (a merge back after an earlier release
     failed): the last version's commit and tag must be in dev. -> the files in conflict, left to the agent."""
     if dev == staging:
         return []
@@ -1516,23 +1567,18 @@ def heal(cwd: Path, dev: str, staging: str) -> list[str]:
         ref = staging
     else:
         return []
-    at = git("rev-parse", ref, cwd=cwd)
-    if contains(cwd, at):
-        return []
-    subprocess.run(["git", "merge", "--no-edit", "-m", f"Merge {staging} into {dev}", at], cwd=cwd,
-                   capture_output=True, text=True, encoding="utf-8")
-    return unmerged(cwd)
+    return merge_in(cwd, git("rev-parse", ref, cwd=cwd), f"Merge {staging} into {dev}")
 
 
 def release_input(task: dict, cwd: Path, dev: str, staging: str, conflicts: list[str]) -> str:
-    tid, run = task["id"], "python _echo/echo.py run tasks"
+    tid, run, branch = task["id"], "python _echo/echo.py run tasks", release_branch(task)
     budget = float(config().get("budget_release", BUDGET_RELEASE))
-    text = (f"You release {dev} into {staging}. Work only in the folder {cwd} (branch {dev}); commit there, but do "
-            "not push, merge, rebase or reset: that is done for you after you hand in. Every commit of yours goes to "
-            f"{dev} and {staging} with no other review: change only what the release needs.\n")
+    text = (f"You release {dev} into {staging}. Work only in the folder {cwd} (branch {branch}, made from {dev}); "
+            "commit there, but do not push, merge, rebase or reset: that is done for you after you hand in. Every "
+            f"commit of yours goes to {dev} and {staging} with no other review: change only what the release needs.\n")
     if conflicts:
-        text += (f"{staging} had commits {dev} lacked (the last version's, most likely) and is merged into {dev} "
-                 "here, with conflicts in:\n" + "\n".join(f"- {f}" for f in conflicts) + "\n" + RESOLVE +
+        text += (f"{staging} had commits {dev} lacked (the last version's, most likely) and is merged in here, with "
+                 "conflicts in:\n" + "\n".join(f"- {f}" for f in conflicts) + "\n" + RESOLVE +
                  "Then conclude the merge with a commit.\n")
     return text + (
         f"Read what came into {dev} since the last version (`git log` from the last `v*` tag, the migrations or "
@@ -1543,40 +1589,43 @@ def release_input(task: dict, cwd: Path, dev: str, staging: str, conflicts: list
         f"slow test and every test tagged `staging` run, within {budget:g}s together, and what fails or is too slow "
         "comes back to you here. Then your job is to fix the cause or to make the tests (or the code they run) "
         "faster in this folder, never to skip, loosen, delete or move a test (fewer tests at the end than at the "
-        f"start blocks the release). Green: {dev} is merged into {staging} and the version is made. First write "
-        f"what came in and what you did, `{run} section {tid} result \"...\"`, then `{run} move {tid} done`. When "
-        f"you cannot go on: `{run} move {tid} blocked --reason \"...\"`.\n")
+        f"start blocks the release). Green: your branch goes to {dev}, {dev} is merged into {staging} and the version "
+        f"is made. First write what came in and what you did, `{run} section {tid} result \"...\"`, then "
+        f"`{run} move {tid} done`. When you cannot go on: `{run} move {tid} blocked --reason \"...\"`.\n")
 
 
 def prepare_release(data: dict) -> dict:
     task = data["task"]
     holder = release_holder(task)
+    if holder and holder["status"] == "blocked":
+        return waiting(task, f"release #{holder['id']} is blocked and holds its slot: finish it (`{FINISH} "
+                             f"{holder['id']}`) or drop it (`python _echo/echo.py run tasks move {holder['id']} "
+                             "dropped --reason ...`)")
     if holder:
         return {"wait": f"release #{holder['id']} is under way"}
+    merging_dev = merge_holder(task)
+    if merging_dev:
+        return {"wait": f"merge-dev #{merging_dev['id']} is merging into the dev branch"}
     dev = dev_branch()
-    held = worktree_of(dev)
-    if held is not None and not is_slot(held):
-        return {"wait": f"{dev} is checked out in {held}, which is not a slot: the release works on {dev} only in a "
-                        f"slot (switch that folder to another branch; `branches.dev` in _echo/config.json names "
-                        "the dev branch)"}
-    cwd = slot_for(f"release{task['id']}", dev, dev)
+    cwd = slot_for(f"release{task['id']}", release_branch(task), dev)
     if isinstance(cwd, str):
         return {"wait": cwd}
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
+    if section(task, "waits"):
+        tasks("section", str(task["id"]), "waits", "--remove")
     retry = task["fields"].get("retry")
     if retry:  # `mattflow finish-release`: the finish again, no agent
         return script_session(task, cwd, retry.get("why", "by hand"), 0)
     if data.get("resume"):
         return {"cwd": str(cwd), "env": KEEP}
-    if has_origin(cwd) and not dirty(cwd):
-        git("pull", "-q", "--ff-only", "origin", dev, cwd=cwd, check=False)  # a reused folder may lag behind
+    conflicts = heal(cwd, dev, staging_branch())
     set_field(task, "start", git("rev-parse", "HEAD", cwd=cwd))
     count = count_tests(cwd)
     if count is not None:
         set_field(task, "test_count", count)
-    text = release_input(task, cwd, dev, staging_branch(), heal(cwd, dev, staging_branch()))
+    text = release_input(task, cwd, dev, staging_branch(), conflicts)
     for s in task["sections"]:
-        if s["name"] != "description":
+        if s["name"] not in ("description", "waits"):
             text += f"\n## {s['name']}\n{s['text'].rstrip()}\n"
     return {"cwd": str(cwd), "env": KEEP, "input": text}
 
@@ -1624,11 +1673,11 @@ def finish_release(data: dict) -> None:
     slot = task["fields"].get("slot")
     if task["status"] != "done" or not slot or task["fields"].get("released"):
         return
-    tid, cwd, dev = str(task["id"]), Path(slot), dev_branch()
+    tid, cwd, dev, branch = str(task["id"]), Path(slot), dev_branch(), release_branch(task)
     on = branch_of(cwd)
-    if on != dev:
-        block(task, f"the release's folder {cwd} is on {on or 'a detached HEAD'!r}, not {dev}: switch it back "
-                    f"(`git -C {cwd} switch {dev}`), then `python _echo/echo.py run mattflow finish-release {tid}`")
+    if on != branch:
+        block(task, f"the release's folder {cwd} is on {on or 'a detached HEAD'!r}, not {branch}: switch it back "
+                    f"(`git -C {cwd} switch {branch}`), then `{FINISH} {tid}`")
         return
     if not uncommitted(task, cwd):
         return
@@ -1648,7 +1697,7 @@ def finish_release(data: dict) -> None:
             return
         settled(task, "version")
         for _ in range(MAX_DEV_ROUNDS):
-            files = release_dev(cwd, dev)
+            files = release_bring(task, cwd, dev)
             if files:
                 send_back(task["id"], "merge", f"{dev} moved on and is merged into this folder, with conflicts in:\n"
                           + "\n".join(files) + "\n" + RESOLVE + "Build, lint, commit, then move the task to done "
@@ -1659,56 +1708,80 @@ def finish_release(data: dict) -> None:
             if push_dev(cwd, dev):
                 break
         else:
-            block(task, f"{dev} moved on {MAX_DEV_ROUNDS} times while the release's tests ran: `python _echo/echo.py "
-                        f"run mattflow finish-release {tid}` when it is calmer")
+            block(task, f"{dev} moved on {MAX_DEV_ROUNDS} times while the release's tests ran: `{FINISH} {tid}` when "
+                        "it is calmer")
             return
         settled(task, "merge")
         head = git("rev-parse", "HEAD", cwd=cwd)
         set_field(task, "tested", head)
+        if has_tests():  # the gate's runs count for dev, as a chain's do when it is merged
+            r = echo("tests", "merged", branch, "--into", dev, cwd=cwd, check=False)
+            if r.returncode != 0:
+                tasks("section", tid, "actuality", "`run tests merged` failed; the release goes on:\n"
+                      + (r.stdout + r.stderr).strip()[-TAIL:])
         to_staging(task, cwd, dev, head)
     except FlowError as e:
         block(task, str(e))
 
 
+def release_bring(task: dict, cwd: Path, dev: str) -> list[str]:
+    """Dev as it is now merged into the release's branch (release_dev). What dev brought changes the number of tests
+    the release compares with (test_count): only the release's own commits may lower it."""
+    before = git("rev-parse", "HEAD", cwd=cwd)
+    count = count_tests(cwd) if task["fields"].get("test_count") is not None and not merging(cwd) else None
+    files = release_dev(cwd, dev)
+    if not files and count is not None and git("rev-parse", "HEAD", cwd=cwd) != before:
+        now = count_tests(cwd)
+        if now is not None and now != count:
+            set_field(task, "test_count", task["fields"]["test_count"] + now - count)
+    return files
+
+
 def kept_tests(task: dict, cwd: Path, dev: str) -> bool:
     """The commits the release adds to dev (the agent's, merges) are written into the section `commits`: nobody
-    reviews them. Fewer tests than at the start: blocked, a person looks. True when the release goes on."""
+    reviews them. Fewer tests than at the start (dev's own changes counted in): blocked, a person looks. True when the
+    release goes on."""
     tid = str(task["id"])
-    since = f"origin/{dev}" if has_origin(cwd) else task["fields"].get("start")
-    if since:
-        log = git("log", "--stat", "--format=%h %s", f"{since}..HEAD", cwd=cwd, check=False)
-        tasks("section", tid, "commits", log[-TAIL:] if log else f"none: {dev} goes to staging as it was")
+    since = f"origin/{dev}" if has_origin(cwd) else dev
+    log = git("log", "--stat", "--format=%h %s", f"{since}..HEAD", cwd=cwd, check=False)
+    tasks("section", tid, "commits", log[-TAIL:] if log else f"none: {dev} goes to staging as it was")
     before, now = task["fields"].get("test_count"), count_tests(cwd)
     if before is not None and now is not None and now < before:
         block(task, f"{before} tests at the start of the release, {now} now (the commits: section `commits`): a "
                     f"person looks. When that is right: `python _echo/echo.py run tasks field {tid} test_count {now}`, "
-                    f"then `python _echo/echo.py run mattflow finish-release {tid}`")
+                    f"then `{FINISH} {tid}`")
         return False
     return True
 
 
 def release_dev(cwd: Path, dev: str) -> list[str]:
-    """Dev as origin has it now, merged into the folder (a fast-forward when the agent committed nothing): -> the
-    files in conflict, left to the agent. Without origin the folder's branch is dev itself: nothing to bring."""
+    """Dev as it is now (origin's, else the local branch) merged into the release's branch (nothing when the branch
+    has it): -> the files in conflict, left to the agent."""
     if merging(cwd):
         return unmerged(cwd)
-    if not has_origin(cwd):
-        return []
-    git("fetch", "-q", "origin", dev, cwd=cwd)
-    at = git("rev-parse", f"origin/{dev}", cwd=cwd)
-    if contains(cwd, at):
-        return []
-    r = subprocess.run(["git", "merge", "--no-edit", "-m", f"Merge origin/{dev} into {dev}", at], cwd=cwd,
-                       capture_output=True, text=True, encoding="utf-8")
-    files = unmerged(cwd)
-    if not files and not contains(cwd, at):
-        raise FlowError(f"merging origin/{dev} into the release's folder stopped: {(r.stderr or r.stdout).strip()}")
-    return files
+    return merge_in(cwd, dev_ref(cwd, dev), f"Merge {dev} into {branch_of(cwd) or 'the release'}")
 
 
 def push_dev(cwd: Path, dev: str) -> bool:
-    """The folder's commits (the agent's, a merge of dev) go to origin's dev; False when dev moved meanwhile."""
-    if not has_origin(cwd) or git("rev-parse", "HEAD", cwd=cwd) == git("rev-parse", f"origin/{dev}", cwd=cwd):
+    """The folder's HEAD becomes dev: pushed to origin's dev; without origin the local branch moves on (in the folder
+    that holds it, which must be clean, else the ref). False when dev moved meanwhile (not in HEAD)."""
+    head = git("rev-parse", "HEAD", cwd=cwd)
+    if not has_origin(cwd):
+        at = git("rev-parse", f"refs/heads/{dev}", cwd=cwd)
+        if at == head:
+            return True
+        if not contains(cwd, at):
+            return False
+        holder = worktree_of(dev)
+        if holder is None:
+            git("update-ref", f"refs/heads/{dev}", head, at, cwd=cwd)
+        elif dirty(holder):
+            raise FlowError(f"{holder} holds {dev} and has uncommitted changes: commit or clean them, then run "
+                             "`mattflow finish-release` on the release")
+        else:
+            git("merge", "-q", "--ff-only", head, cwd=holder)
+        return True
+    if head == git("rev-parse", f"origin/{dev}", cwd=cwd):
         return True
     r = subprocess.run(["git", "push", "-q", "origin", f"HEAD:refs/heads/{dev}"], cwd=cwd, capture_output=True,
                        text=True, encoding="utf-8", env={**os.environ, "ECHO_PR_PUSH": "1"})
@@ -1732,14 +1805,15 @@ def release_tests(task: dict, cwd: Path) -> bool:
     """The release's gate: the tests not measured yet (`--unmeasured`, each once: else they count as very-slow and
     no selection runs them), every test but very-slow, every one tagged `staging` (any speed): three runs in one
     budget_release. Only too-slow: each runs again alone; the budget running out meanwhile is over the budget. Over
-    it: back to the agent to make them faster (MAX_OVER_ROUNDS, then blocked); too-slow alone too: back
-    (MAX_SLOW_ROUNDS); red: back (MAX_RELEASE_TEST_ROUNDS). Green only with tests run or passed on this code, none left
-    unmeasured; what ran goes into the section `gate`. True when green."""
+    it: back to the agent to make them faster (MAX_OVER_ROUNDS, then blocked; tests never measured before are named
+    as a cause); too-slow alone too: back (MAX_SLOW_ROUNDS); red: back (MAX_RELEASE_TEST_ROUNDS). Green only with
+    tests run or passed on this code, none left unmeasured; what ran goes into the section `gate`. True when green."""
     tid = str(task["id"])
     if not has_tests():
         block(task, "the release's gate is the tests, and the tests bundle is not installed: nothing would run")
         return False
     budget = float(config().get("budget_release", BUDGET_RELEASE))
+    fresh = count_tests(cwd, "--unmeasured") or 0
     began = time.monotonic()
     left = lambda: budget - (time.monotonic() - began)  # noqa: E731
     rc, outs, raw, slow_only = 0, [], [], False
@@ -1759,16 +1833,19 @@ def release_tests(task: dict, cwd: Path) -> bool:
     if rc == OVER:
         rounds, last = round_up(task, "over_rounds", MAX_OVER_ROUNDS)
         groups = echo("tests", "groups", cwd=cwd, check=False).stdout.strip()
+        new = (f"{fresh} test(s) had never run in this clone and ran first, each with the very-slow limit: they may "
+               "have filled the budget, and they are measured now (the next round does not run them first). "
+               if fresh else "")
         if last:
             tasks("section", tid, "tests", out)
             block(task, f"the release's tests went over {budget:g}s {rounds} times: a person decides (faster tests, "
                         "a larger budget_release, or the machine's load)")
         else:
             send_back(task["id"], "tests", f"The release's tests (unmeasured, fast, medium, slow and `staging`) took "
-                      f"over {budget:g}s together and were killed. Other tasks run on this machine beside the release, "
-                      "so this can be load: when the tests are not slow by their code, say so in your result. Else "
-                      "make the tests (or the code they run) faster in this folder, never skip, loosen or move one; "
-                      f"commit, then move the task to done again (round {rounds} of {MAX_OVER_ROUNDS}).\n"
+                      f"over {budget:g}s together and were killed. {new}Other tasks run on this machine beside the "
+                      "release, so this can be load: when the tests are not slow by their code, say so in your "
+                      "result. Else make the tests (or the code they run) faster in this folder, never skip, loosen or "
+                      f"move one; commit, then move the task to done again (round {rounds} of {MAX_OVER_ROUNDS}).\n"
                       + (f"The costliest groups of tests:\n{groups[-1500:]}\n" if groups else "")
                       + "What ran before the kill:\n" + out)
         return False
@@ -1808,9 +1885,10 @@ def release_tests(task: dict, cwd: Path) -> bool:
 def to_staging(task: dict, cwd: Path, dev: str, commit: str) -> None:
     """The tested commit merged into the staging branch and the version made (core: echo:new-version, the tag, the
     push, echo:version-published), in the folder that holds the staging branch (it must be clean), else in the slot;
-    then staging merged back into dev. Each step is written into the task; then the slot is released. A failure in the
-    slot leaves it on dev again, no merge under way: `mattflow finish-release` comes back here."""
-    staging = staging_branch()
+    then staging merged back into dev. Each step is written into the task; then the slot and the release's branch are
+    released. A failure in the slot leaves it on the release's branch again, no merge under way: `mattflow
+    finish-release` comes back here."""
+    staging, branch = staging_branch(), release_branch(task)
     where = worktree_of(staging)
     if where is None:
         if git("rev-parse", "--verify", "--quiet", f"refs/heads/{staging}", cwd=cwd, check=False):
@@ -1822,18 +1900,19 @@ def to_staging(task: dict, cwd: Path, dev: str, commit: str) -> None:
             raise FlowError(f"the staging branch '{staging}' (`branches.staging` in _echo/config.json) does not exist")
         where = cwd
     elif dirty(where):
-        raise FlowError(f"{where} holds {staging} and has uncommitted changes: commit or clean them, then `python "
-                        f"_echo/echo.py run mattflow finish-release {task['id']}`")
+        raise FlowError(f"{where} holds {staging} and has uncommitted changes: commit or clean them, then `{FINISH} "
+                        f"{task['id']}`")
     try:
         head = into_staging(task, where, dev, staging, commit)
     finally:
-        if where == cwd and dev != staging:
+        if where == cwd:
             if merging(cwd):
                 git("merge", "--abort", cwd=cwd, check=False)
-            git("switch", "-q", dev, cwd=cwd)
+            git("switch", "-q", branch, cwd=cwd)
     back(task, cwd, dev, staging, head)
     if cwd.exists():
         echo("slots", "release", "--force", cwd=cwd, check=False)
+    git("branch", "-q", "-D", branch, cwd=root(), check=False)  # in dev and staging now
     tasks("field", str(task["id"]), "slot", "--remove")
 
 
@@ -1850,7 +1929,7 @@ def into_staging(task: dict, where: Path, dev: str, staging: str, commit: str) -
             files = unmerged(where)
             git("merge", "--abort", cwd=where, check=False)
             raise FlowError(f"{dev} does not merge into {staging} cleanly ({', '.join(files) or r.stderr.strip()}): "
-                            f"a person merges it, then `python _echo/echo.py run mattflow finish-release {tid}`")
+                            f"a person merges it, then `{FINISH} {tid}`")
     r = version_cmd(where, "make", *bump_args(task))
     out = (r.stdout + r.stderr).strip()
     if r.returncode == NOTHING:
@@ -1871,9 +1950,10 @@ def into_staging(task: dict, where: Path, dev: str, staging: str, commit: str) -
 
 
 def back(task: dict, cwd: Path, dev: str, staging: str, head: str) -> None:
-    """Staging's head merged back into dev in the slot and pushed: the version's commit and its tag reach dev. Dev
-    moved meanwhile: it is merged in and pushed again (MAX_DEV_ROUNDS). A conflict or rounds used up are written into
-    the section `back`; the next release merges staging into dev first (heal). It never undoes the release."""
+    """Staging's head merged into the release's branch in the slot and that made dev: the version's commit and its
+    tag reach dev. Dev moved meanwhile: it is merged in and pushed again (MAX_DEV_ROUNDS). A conflict or rounds used
+    up are written into the section `back`; the next release merges staging into dev first (heal). It never undoes
+    the release."""
     if dev == staging:
         return
     tid = str(task["id"])

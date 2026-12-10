@@ -99,14 +99,15 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - Over 30 minutes: its job is to make the tests faster in its slot, commit, run again; 3 rounds, then blocked.
 - Green: dev is merged into staging; core makes the version and fires `echo:new-version`.
 - As built (#66): type `release` in matt-flow, tier senior by default (a type's `default_tier` in tasks.d: `run
-  tasks add "Release" --type release` needs no tier). One at a time. The slot holds the dev branch itself, so its runs
-  count for dev's actuality. The agent's first round: what came in, build, lint, the bump (field `bump`) when
+  tasks add "Release" --type release` needs no tier). One at a time (a blocked one holds too). The slot holds the release's own branch
+  release/<id> made from dev (dev may be checked out anywhere: the default dev == main); its runs count for dev
+  through `tests merged` once it is pushed as dev. A merge-dev waits from a release's prepare to that push. The agent's first round: what came in, build, lint, the bump (field `bump`) when
   semver has no bump script; finish checks `version next` before the tests. Three runs share the budget
   (`--unmeasured`, `--not very-slow`, `--tag staging`: tests.py has no union; an unmeasured test would count as
   very-slow), so a very-slow test tagged `staging` runs too. No tests bundle, no test run or a test left unmeasured
   blocks: the gate never passes empty. Red goes back to the agent (5 rounds) and too-slow only runs again alone, as
-  at the hand-in; the budget running out there counts as over it. Dev held by a folder that is not a slot (a
-  person's checkout) makes the release wait; staging not in dev is merged into dev first. The agent's commits go
+  at the hand-in; the budget running out there counts as over it. Staging not in dev is merged in first. Tests
+  dev added or removed while the release ran move the count it compares with. The agent's commits go
   unreviewed, so `git log --stat` of them is written into the task, and fewer tests than at the start blocks. Origin's dev is
   merged into the slot before the tests (conflicts: back to the agent); the agent's commits are pushed to dev after
   green (refused: dev is merged in and tested again, 3 rounds, then blocked). The staging merge happens where git

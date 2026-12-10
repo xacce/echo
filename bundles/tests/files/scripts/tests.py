@@ -294,7 +294,8 @@ class Runs:
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     rec = json.loads(line)
-                    self.by_test.setdefault(rec["test"], []).append(rec)
+                    if "test" in rec:  # the journal is shared by the clone's worktrees: a newer echo's records stay
+                        self.by_test.setdefault(rec["test"], []).append(rec)
 
     def same_code(self, commit: str) -> bool:
         if commit not in self._same:

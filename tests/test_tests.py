@@ -137,6 +137,14 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(self.ran()[-1], "b1 t1")
         self.assertIn("fake:t1  fast (0.10s, median of 2)  []  passed, 2 runs", self.run_tests("list").stdout)
 
+    def test_a_newer_echos_records_in_the_shared_journal_are_skipped(self):
+        self.assertEqual(self.run_tests("run").returncode, 0)
+        journal = self.repo / ".git/echo-tests/runs.jsonl"
+        with journal.open("a", encoding="utf-8") as f:  # another worktree's echo writes what this one does not know
+            f.write(json.dumps({"adapter": "fake", "group": "g", "commit": "0" * 40, "wall": 1.0}) + "\n")
+        r = self.run_tests("check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_failed_and_missing_are_not_proven(self):
         self.commit("more.fake", "t1\nt2\n")
         r = self.run_tests("run", FAKE_FAIL="t1", FAKE_DROP="t2")

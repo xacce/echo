@@ -22,9 +22,10 @@ SELECT: --tag T (the test has every one), --not T (has none of them), --task (te
 changed since it left its base, the dev branch by default: the task's tests), --id ID (only these tests, NAME:ID as
 `list` prints them).
 ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs some speed, e.g. very-slow, sets it for the PR
-check). A speed selects by the measured speed below. --unmeasured: only the tests without a measured run, each with
-the very-slow limit (a fresh clone measures them once); a selection that leaves unmeasured tests out (they count as
-very-slow) says how many.
+check). ECHO_TESTS_LABEL=L,L: more labels on the draft tasks the run makes (a chain's label, so its drafts are found
+with it). A speed selects by the measured speed below. --unmeasured: only the tests without a measured run, each
+with the very-slow limit (a fresh clone measures them once); a selection that leaves unmeasured tests out (they
+count as very-slow) says how many.
 
 Tags are the test framework's categories. Speed is measured, never tagged: fast, medium, slow, very-slow, each a
 limit on one test's time: fast 1.5s, medium 5s, slow 15s, very-slow 150s ("tests": {"limits": {...}} in
@@ -958,8 +959,19 @@ def faster_task(t: Test, before: Speed, after: Speed, commit: str, lock: Path) -
     return "make it faster (no tasks bundle for a task)" if made is None else made
 
 
+def draft_labels() -> list[str]:
+    """The labels of a draft task the run makes: tests, and those ECHO_TESTS_LABEL adds."""
+    return ["tests"] + [x.strip() for x in os.environ.get("ECHO_TESTS_LABEL", "").split(",") if x.strip()]
+
+
+def by_hand(title: str) -> str:
+    """The command that adds a draft by hand, when echo could not."""
+    return (f"python _echo/echo.py run tasks add \"{title}\" --tier {FASTER_TIER}"
+            + "".join(f" --label {x}" for x in draft_labels()))
+
+
 def draft_task(title: str, body: str, lock: Path) -> str | None:
-    """A draft task (bundle tasks, label tests), unless one with its title is not finished yet: what was done; None
+    """A draft task (bundle tasks, label tests and ECHO_TESTS_LABEL), unless one with its title is not finished yet: what was done; None
     without the tasks bundle. Under `lock`: runs in several slots of one clone see the same thing."""
     if not (HERE / "tasks.py").exists():
         return None
@@ -977,7 +989,8 @@ def draft_task(title: str, body: str, lock: Path) -> str | None:
             same = [x for x in tasks("list") if x["title"] == title and x["status"] not in ("done", "dropped")]
             if same:
                 return f"draft task #{same[0]['id']}: {title} (already open)"
-            made = tasks("add", title, "--tier", FASTER_TIER, "--label", "tests", "--body", body)
+            made = tasks("add", title, "--tier", FASTER_TIER, *(a for x in draft_labels() for a in ("--label", x)),
+                         "--body", body)
             return f"draft task #{made['id']}: {title}"
     except (TestsError, ValueError, KeyError) as e:
         return f"no task made: {e}"
@@ -1004,8 +1017,7 @@ def report_moved(moved: list[tuple], runs: Runs, changed: list[str]) -> None:
         made = ("; no draft task: this run is not recorded (uncommitted changes), the draft comes with the recorded run"
                 if changed else "; " + faster_task(t, before, after, runs.head, runs.path.parent / "faster.lock"))
         if made.startswith("; no task made"):  # the move is recorded: no later run sees it again
-            made += (f"; the move is recorded, so add the task yourself: `python _echo/echo.py run tasks add "
-                     f"\"{FASTER.format(t.id)}\" --tier {FASTER_TIER} --label tests`")
+            made += f"; the move is recorded, so add the task yourself: `{by_hand(FASTER.format(t.id))}`"
         print(f"slower: {t.id} moved from {before.name} to {after.text()}{made}")
 
 
@@ -1152,8 +1164,7 @@ def drafted(made: str | None, title: str) -> str:
     how to add it by hand."""
     if made is None or made.startswith("no task made"):
         why = made[len("no task made: "):] if made else "no tasks bundle"
-        return (f"; no draft task ({why}): add it by hand, `python _echo/echo.py run tasks add \"{title}\" "
-                f"--tier {FASTER_TIER} --label tests`")
+        return f"; no draft task ({why}): add it by hand, `{by_hand(title)}`"
     return f"; {made}"
 
 

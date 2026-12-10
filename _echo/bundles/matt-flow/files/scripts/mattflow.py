@@ -1,7 +1,7 @@
 """Matt's workflow: a plan becomes a chain of tasks; each task is worked, gets its test wishes, its tests run, goes
-to a PR into the chain's branch and through an owner check; the slow tests run on the whole chain; the chain's last
-task brings the branch to the dev branch. Agents never run tests: they build and lint; the tests run here and what
-fails goes back to the agent's session.
+to a PR into the chain's branch and through an owner check; the chain's last task brings the branch to the dev
+branch after the chain's tests (fast and medium) and the filler. Agents never run tests: they build and lint; the
+tests run here and what fails goes back to the agent's session.
 
     python _echo/echo.py run mattflow plan FILE.json      make the chain's draft tasks; prints their ids as JSON
     python _echo/echo.py run mattflow pick TASK ID ...    the tests a work task's agent chose to run instead of the
@@ -15,11 +15,11 @@ plan is refused: a `tier` (junior, middle or senior: `"tiers"` in _echo/config.j
 (default senior) is the chain-end task's, never below the highest task's. The unit goes into every work task and the
 last task as the section `unit`; the owner check reads it too.
 Every task becomes a `work` task, a `tests` task after it and an `owner-check` task after that (both with the field
-`work`); a task with `after` depends on the owner checks of those tasks; a `tests-slow` task depends on every owner
-check and the last `chain-end` task on it. Branch: chain/<name>. The owner check has its work's tier, at least middle
-(a junior's work is not checked by a junior; a direct agent and model apply to the work only, its check is
-tier middle); the chain-end task has the plan's `tier` (default senior) and never less than any task's;
-tests and tests-slow bring their own model (`own_model` in tasks.d).
+`work`); a task with `after` depends on the owner checks of those tasks; the last `chain-end` task depends on every
+owner check (no `tests-slow` task any more: slow tests run at release). Branch: chain/<name>. The owner check has
+its work's tier, at least middle (a junior's work is not checked by a junior; a direct agent and model apply to the
+work only, its check is tier middle); the chain-end task has the plan's `tier` (default senior) and never less than
+any task's; tests (and an older chain's tests-slow) bring their own model (`own_model` in tasks.d).
 
 Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepare|finish` with JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -42,15 +42,19 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   go into the work task as `owner notes` in a person's words, the work task repeats, the tests and the check
   reopen; at most 3 rounds. Then the work task's PR is merged into the chain's branch and its slot freed. Cache
   TTL 5m (one prompt). `human-check` is the old name of `owner-check`, kept one version so such tasks still run.
-- tests-slow: no model; in a slot on the chain's branch: the chain's tests (but very-slow) and every slow test.
-  Failures go to the chain-end task as the section `slow tests`; done either way.
-- chain-end: in the same slot the agent makes sure everything works together and fixes what `slow tests` says;
-  then the chain's tests run again if it changed anything (red: back to it) and the PR of the chain's branch into
-  the dev branch. very-slow tests never run here.
+- tests-slow: only in chains planned before it left them (they still run it): no model; in a slot on the chain's
+  branch: the chain's tests (but very-slow) and every slow test. Failures go to the chain-end task as the section
+  `slow tests`; done either way.
+- chain-end: in a slot on the chain's branch the agent makes sure everything works together (and fixes what an
+  older chain's `slow tests` says). After it hands in, the chain's tests (`--task` against the dev branch, fast and
+  medium only: slow ones run at release, very-slow never here) run within budget_end (10 minutes); over it: red,
+  back to the agent to make them faster (the chain owns its tests); red: back to it. Green: the filler fills the
+  time left (`--fill`): its failures become draft tasks (with the commit and a tier) labelled with the chain,
+  listed in the section `filler`, never blocking. Then the PR of the chain's branch into the dev branch.
 The dev branch is `branches.dev` in _echo/config.json (default: the main branch): chains start from it and their
 last PR goes into it.
 Settings: "mattflow" in _echo/config.json: findings_agent and findings_model (both, or neither: the tier junior
-filters the findings), budget (300 seconds), budget_pick (180 seconds).
+filters the findings), budget (300 seconds), budget_pick (180 seconds), budget_end (600 seconds).
 """
 import json
 import os
@@ -76,7 +80,8 @@ MAX_PR = 5
 MAX_TEST_ROUNDS = 99
 NEVER = "very-slow"  # tests of this speed run here only as a work task's own tests
 TESTS_AGENT = HERE / "mattflow_tests.py"
-BUDGET, BUDGET_PICK = 300, 180  # seconds: a tests run over it is killed
+BUDGET, BUDGET_PICK, BUDGET_END = 300, 180, 600  # seconds: a tests run over it is killed
+END_NOT = ("slow", NEVER)  # the chain-end's run: fast and medium only
 OVER = 3  # `tests run` exit code: over the budget
 END_TIER = "senior"  # the chain-end task's tier, at least the highest of the plan; the plan may set "tier"
 CHECK_MIN = "middle"  # the owner check is the one who catches weak work: never weaker than this
@@ -217,16 +222,13 @@ def plan(path: Path) -> dict:
                   "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
                   "--tier", check_tier(t.get("tier") or CHECK_MIN), "--dep", str(ts))["id"]
         made[k] = {"work": w, "tests": ts, "check": h}
-    slow_args = ["add", f"Slow tests: {p.get('title') or name}", "--type", "tests-slow", "--label", label,
-                 "--field", f"chain={chain}"]
+    end_args = ["add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
+                "--field", f"chain={chain}", "--tier", end_tier, "--body", f"Bring {chain} to the dev branch."]
     for m in made.values():
-        slow_args += ["--dep", str(m["check"])]
-    slow = tasks(*slow_args)["id"]
-    end = tasks("add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
-                "--field", f"chain={chain}", "--tier", end_tier, "--body", f"Bring {chain} to the dev branch.",
-                "--dep", str(slow))["id"]
+        end_args += ["--dep", str(m["check"])]
+    end = tasks(*end_args)["id"]
     tasks("section", str(end), "unit", unit)
-    return {"chain": chain, "slow": slow, "end": end, "tasks": made,
+    return {"chain": chain, "end": end, "tasks": made,
             "release": f"python _echo/echo.py run tasks release {end}"}
 
 
@@ -458,22 +460,26 @@ def group_costs(cwd: Path, base: str) -> list[str]:
 
 
 def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None = None,
-          never: bool = True) -> tuple[int, str]:
+          never: bool = True, full: bool = False, env: dict | None = None) -> tuple[int, str]:
     """`run tests run SELECT` in the folder (never very-slow unless never=False): (its exit code: 0 passed, OVER over
-    the budget; the output's tail). base: what --task compares with (default: the dev branch)."""
+    the budget; the output's tail, or all of it with full). base: what --task compares with (default: the dev
+    branch); env: more for the run (it may name its own ECHO_TESTS_NOT)."""
     if not has_tests():
         return 0, ""
-    env = {**({"ECHO_TESTS_NOT": NEVER} if never else {}), **({"ECHO_PR_BASE": base} if base else {})}
+    # named either way: never what the runner's own environment carries
+    env = {"ECHO_TESTS_NOT": NEVER if never else "", **({"ECHO_PR_BASE": base} if base else {}), **(env or {})}
     args = (*select, *(("--budget", f"{budget:g}") if budget else ()))
     r = echo("tests", "run", *args, cwd=cwd, env=env, check=False)
-    return r.returncode, (r.stdout + r.stderr).strip()[-3000:]
+    out = (r.stdout + r.stderr).strip()
+    return r.returncode, out if full else out[-3000:]
 
 
-def open_pr(task: dict, cwd: Path, keep_slot: bool) -> str | None:
-    """The PR of the folder's branch: None when it is open (its url in the task's fields), else why not."""
+def open_pr(task: dict, cwd: Path, keep_slot: bool, nots: tuple[str, ...] = (NEVER,)) -> str | None:
+    """The PR of the folder's branch: None when it is open (its url in the task's fields), else why not. nots: the
+    speeds the pre-pr check skips (they never run in this step)."""
     tid = task["id"]
     body = section(task, "result") or task["title"]
-    env = {"ECHO_TESTS_NOT": NEVER, **(KEEP if keep_slot else {})}  # the pre-pr check skips what never runs here
+    env = {"ECHO_TESTS_NOT": ",".join(nots), **(KEEP if keep_slot else {})}
     r = echo("pr", "open", "--title", f"#{tid} {task['title']}", "--body", body, cwd=cwd, env=env, check=False)
     if r.returncode != 0:
         return (r.stdout + r.stderr).strip()[-3000:]
@@ -532,6 +538,16 @@ def prepare_tests(data: dict) -> dict:
     if work is None or not work["fields"].get("slot"):
         raise FlowError("the tests task has no work task with a slot")
     return {"agent": "script", "model": str(TESTS_AGENT), "cwd": work["fields"]["slot"], "input": "tests"}
+
+
+def dev_base(cwd: Path) -> str:
+    """The dev branch as --task compares with it: named, never left to an ECHO_PR_BASE the runner's own
+    environment may carry."""
+    dev = dev_branch()
+    if has_origin(cwd):
+        git("fetch", "-q", "origin", dev, cwd=cwd)
+        return f"origin/{dev}"
+    return dev
 
 
 def chain_base(cwd: Path, chain: str) -> str:
@@ -762,7 +778,7 @@ def prepare_end(data: dict) -> dict:
         return {}
     ensure_chain(chain)
     dev = dev_branch()
-    cwd = slot_for(f"end{task['id']}", chain, dev)  # the folder the slow tests ran in
+    cwd = slot_for(f"end{task['id']}", chain, dev)  # an older chain: the folder its slow tests ran in
     if isinstance(cwd, str):
         return {"wait": cwd}
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
@@ -771,16 +787,25 @@ def prepare_end(data: dict) -> dict:
     tid, run = task["id"], "python _echo/echo.py run tasks"
     text = (f"Every task of this feature is merged into {chain}. Work only in the folder {cwd} (branch {chain}).\n"
             "Make sure everything works together: build the project, run its checks and "
-            "`python _echo/echo.py run tests lint`, fix what is broken and commit. Do not run the tests: the "
-            "chain's tests and the slow ones already ran (failures, if any, are in `slow tests` below: fix their "
-            "cause, never loosen or skip a test); after you hand in they run again on what you changed and what "
-            f"fails comes back to you. The PR into {dev} is opened for you after that. Then write what you found and "
+            "`python _echo/echo.py run tests lint`, fix what is broken and commit. Do not run the tests: after you "
+            f"hand in the chain's tests (fast and medium) run, within {end_budget():g}s together; what fails or does "
+            "not fit comes back to you (fix the cause, never loosen or skip a test; too slow: make them faster)"
+            + ("; failures of the slow tests that already ran are in `slow tests` below: fix their cause too"
+               if section(task, "slow tests") else "") +
+            f". The PR into {dev} is opened for you after that. Then write what you found and "
             f"did, `{run} section {tid} result \"...\"`, and "
             f"`{run} move {tid} done`. When you cannot go on: `{run} move {tid} blocked --reason \"...\"`.\n")
     for s in task["sections"]:
         if s["name"] != "description":
             text += f"\n## {s['name']}\n{s['text'].rstrip()}\n"
     return {"cwd": str(cwd), "env": KEEP, "input": text}
+
+
+FILLER = ("filler failed", "filler missing", "filler order-dependent", "filler too-slow")  # outcome lines kept
+
+
+def end_budget() -> float:
+    return float(config().get("budget_end", BUDGET_END))
 
 
 def finish_end(data: dict) -> None:
@@ -791,19 +816,33 @@ def finish_end(data: dict) -> None:
     cwd = Path(slot)
     if not uncommitted(task, cwd):
         return
-    rc, out = suite(cwd, "--task")  # passed ones are not run again: only what the agent changed, or still fails
+    budget = end_budget()
+    label = f"chain:{task['fields']['chain'].split('/', 1)[1]}"
+    # the chain's tests, fast and medium, against the dev branch; passed ones are not run again; green: the filler
+    rc, out = suite(cwd, "--task", "--fill", base=dev_base(cwd), budget=budget, full=True,
+                    env={"ECHO_TESTS_NOT": ",".join(END_NOT), "ECHO_TESTS_LABEL": label})
     if rc:
         rounds = task["fields"].get("test_rounds", 0) + 1
         tasks("field", str(task["id"]), "test_rounds", str(rounds))
         if rounds >= MAX_TEST_ROUNDS:
             tasks("move", str(task["id"]), "blocked", "--reason", f"the tests failed {rounds} times")
+        elif rc == OVER:
+            send_back(task["id"], "tests", f"The chain's tests (fast and medium) took over {budget:g}s together and "
+                      "were killed. The chain owns its tests: make them (or the code they run) faster, each within "
+                      "the limit of its measured speed too; never tag a speed, never skip a test. Commit, then move "
+                      "the task to done again:\n" + out[-3000:])
         else:
             send_back(task["id"], "tests", "The chain's tests fail. For each failure find out whether the code or "
                       "the test is wrong and fix that cause (never loosen or skip a test), commit, then move the task "
-                      "to done again:\n" + out)
+                      "to done again:\n" + out[-3000:])
         return
     settled(task, "tests")
-    why = open_pr(task, cwd, keep_slot=True)
+    filled = [l for l in out.splitlines() if l.startswith(FILLER)]
+    if filled:  # a note, never red: the drafts wait for a person
+        tasks("section", str(task["id"]), "filler", "Tests the filler ran in the time left failed or were too slow "
+              f"(never red here; draft tasks labelled {label} were made for the failures):\n"
+              + "\n".join(filled))
+    why = open_pr(task, cwd, keep_slot=True, nots=END_NOT)
     if why:
         if refused(task, why):
             tasks("move", str(task["id"]), "blocked", "--reason", f"the PR was refused {MAX_PR} times")

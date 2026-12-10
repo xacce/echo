@@ -1,6 +1,7 @@
 # From a task to a version: dev, staging, test actuality
 
-Status: design, in discussion. Built: groups, owner check, dev and staging branches, versions (`new-version`).
+Status: design, in discussion. Built: groups, owner check, dev and staging branches, versions (`new-version`), actuality and filler, chain
+hand-in.
 
 ## Why
 

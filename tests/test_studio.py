@@ -77,6 +77,8 @@ class StudioServerTests(unittest.TestCase):
         self.assertIn(b"echo studio", page)
         for name in ("studio.js", "studio.css"):
             self.assertEqual(request(self.port, "GET", "/" + name)[0], 200)
+        self.assertIn(b"Actuality on dev", request(self.port, "GET", "/studio.js")[1])
+        self.assertIn(b"data-tsort", request(self.port, "GET", "/studio.js")[1])  # sortable
         for name in ("/server.py", "/../server.py", "/static/index.html"):
             self.assertEqual(request(self.port, "GET", name)[0], 404)
 
@@ -122,9 +124,12 @@ class StudioServerTests(unittest.TestCase):
         git(repo, "commit", "-q", "--allow-empty", "--no-verify", "-m", "echo")  # a HEAD; adding _echo is slow
         runs = repo / ".git/echo-tests/runs.jsonl"
         runs.parent.mkdir(exist_ok=True)
-        runs.write_text("".join(json.dumps({"test": "fake:t1", "commit": "x", "result": "passed", "seconds": s,
-                                            "load": None, "multiplier": m}) + "\n"
-                                for s, m in ((4.0, 2.0), (3.0, 1.0), (9.0, 1.0))), encoding="utf-8")
+        runs.write_text("".join(json.dumps({"test": "fake:t1", "commit": c, "result": "passed", "seconds": s,
+                                            "at": f"2026-12-0{i}T10:00:00", "load": None, "multiplier": m}) + "\n"
+                                for i, (c, s, m) in enumerate((("c1", 4.0, 2.0), ("c2", 3.0, 1.0), ("c3", 9.0, 1.0)), 1)),
+                       encoding="utf-8")
+        (repo / ".git/echo-tests/actuality.json").write_text(
+            json.dumps({"main": {"tests": {"fake:t1": 0.7}, "ran": ["fake:t1"]}}), encoding="utf-8")
         request(self.port, "POST", "/api/beat", {"root": str(repo), "name": "repo", "python": sys.executable})
         with mock.patch.dict(os.environ, {"ECHO_TESTS_NOT": "very-slow"}):  # started by a pipeline: t2 still shows
             d = request(self.port, "GET", "/api/tests?root=" + quote(str(repo)))[1]
@@ -132,8 +137,13 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual({k: t1[k] for k in ("id", "group", "speed", "median", "measured", "runs", "tags")},
                          {"id": "fake:t1", "group": "t1", "speed": "medium", "median": 3.0, "measured": 3,
                           "runs": 3, "tags": ["perf"]})
+        self.assertEqual({k: t1[k] for k in ("actuality", "last_run", "last_commit", "last_result")},
+                         {"actuality": 0.7, "last_run": "2026-12-03T10:00:00", "last_commit": "c3",
+                          "last_result": "passed"})
         self.assertIn("speed tag fast", t1["problems"][0])
-        self.assertEqual((t2["speed"], t2["median"], t2["state"]), (None, None, "never"))
+        self.assertEqual({k: t2[k] for k in ("speed", "median", "state", "actuality", "last_run", "last_commit")},
+                         {"speed": None, "median": None, "state": "never", "actuality": 0.0, "last_run": None,
+                          "last_commit": None})
         self.assertEqual(request(self.port, "GET", "/api/tests?root=nowhere")[0], 404)
 
     def test_backlog_items_reach_the_page(self):

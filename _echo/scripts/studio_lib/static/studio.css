@@ -69,6 +69,8 @@ button.chip.on { border-color: var(--accent); background: color-mix(in srgb, var
 .tasks tr.t:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 .tasks td:first-child { padding-left: 18px; width: 56px; color: var(--dim); font-variant-numeric: tabular-nums; }
 .tasks th:first-child { padding-left: 18px; }
+.tasks th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+.tasks th.sortable:hover, .tasks th.sortable.on { color: var(--fg); }
 .count { padding: 8px 18px; font-size: 12px; }
 
 /* graph */

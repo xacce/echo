@@ -421,6 +421,20 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(self.ran()[-1], "t1 t2")  # b1 passed already
         self.assertEqual(self.run_tests("check").returncode, 0)
 
+    def test_list_says_the_last_run_and_its_commit(self):
+        self.commit("more.fake", "t1\n")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)
+        self.commit("code.txt")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)
+        records = [json.loads(line) for line in (self.repo / ".git/echo-tests/runs.jsonl").read_text().splitlines()]
+        last = [r for r in records if r.get("test") == "fake:t1"][-1]
+        got = json.loads(self.run_tests("list", "--json", "--id", "fake:t1").stdout)[0]
+        self.assertEqual((got["last_run"], got["last_commit"], got["last_result"]),
+                         (last["at"], last["commit"], "passed"))
+        self.assertIn(f"last {last['at']} (passed) at {last['commit'][:10]}", self.run_tests("list").stdout)
+        never = json.loads(self.run_tests("list", "--json", "--id", "fake:b1").stdout)[0]
+        self.assertEqual((never["last_run"], never["last_commit"], never["last_result"]), (None, None, None))
+
     def test_a_journal_of_other_record_kinds_does_not_break_the_run(self):
         journal = self.repo / ".git/echo-tests/runs.jsonl"
         journal.parent.mkdir(parents=True, exist_ok=True)

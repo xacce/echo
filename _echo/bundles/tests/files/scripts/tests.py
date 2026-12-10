@@ -2,7 +2,8 @@
 
   list  [SELECT] [--json] [--branch B]
                             tests, their measured speed and its median, tags, group, state on HEAD, number of runs
-                            (of them filler: N) and actuality on B (default: the dev branch)
+                            (of them filler: N), actuality on B (default: the dev branch), and their last run with
+                            its commit (--json: last_run, last_commit, last_result)
   run   [SELECT] [--force] [--budget SECONDS] [--fill] [--seed N] [--branch B]
                             run the selected tests not yet passed on HEAD; the exclusive pass last, a whole group
                             together when a member is exclusive. --budget: the whole run's wall clock; over it the
@@ -592,6 +593,12 @@ class Runs:
     def proven(self, test_id: str) -> bool:
         return self.state(test_id) in OK
 
+    def last(self, test_id: str) -> dict | None:
+        """The newest recorded run of the test (a filler run too: it is a real run): its time, commit and result;
+        None without runs."""
+        runs = self.by_test.get(test_id) or []
+        return runs[-1] if runs else None
+
     def measure(self, tests: list[Test], limits: dict[str, float]) -> list[Test]:
         """The tests with their speed measured from their runs."""
         for t in tests:
@@ -847,11 +854,17 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str =
     """With each test its actuality on `branch` (the dev branch by default; no value: 0)."""
     actuality = actuality or {}
     if as_json:
-        print(json.dumps([{"id": t.id, "file": t.file, "tags": sorted(t.tags), "group": t.group_name,
-                           "speed": t.speed.name, "median": t.speed.median, "measured": t.speed.runs,
-                           "state": runs.state(t.id), "runs": len(runs.by_test.get(t.id, [])),
-                           "filler_runs": sum(1 for r in runs.by_test.get(t.id, []) if r.get("filler")),
-                           "actuality": actuality.get(t.id, 0.0), "problems": t.lint()} for t in tests]))
+        out = []
+        for t in tests:
+            last = runs.last(t.id) or {}
+            out.append({"id": t.id, "file": t.file, "tags": sorted(t.tags), "group": t.group_name,
+                        "speed": t.speed.name, "median": t.speed.median, "measured": t.speed.runs,
+                        "state": runs.state(t.id), "runs": len(runs.by_test.get(t.id, [])),
+                        "filler_runs": sum(1 for r in runs.by_test.get(t.id, []) if r.get("filler")),
+                        "actuality": actuality.get(t.id, 0.0), "last_run": last.get("at"),
+                        "last_commit": last.get("commit"), "last_result": last.get("result"),
+                        "problems": t.lint()})
+        print(json.dumps(out))
         return 0
     for t in tests:
         n = len(runs.by_test.get(t.id, []))
@@ -859,9 +872,14 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str =
         problems = t.lint()  # once per test: it sorts and joins
         mark = f"  UNCLASSIFIED: {'; '.join(problems)}" if problems else ""
         filler = f" ({nf} filler)" if nf else ""
+        last = runs.last(t.id)
+        ran = ""
+        if last:
+            ran = (f"  last {last.get('at') or '?'} ({last.get('result') or '?'}) "
+                   f"at {str(last.get('commit') or '?')[:10]}")
         print(f"{t.id}  {t.speed.text()}  [{' '.join(sorted(t.tags))}]  group {t.group_name}  "
               f"{runs.state(t.id)}, {n} run{'s' * (n != 1)}{filler}  actuality {actuality.get(t.id, 0.0):g} on "
-              f"{branch}{mark}")
+              f"{branch}{ran}{mark}")
     print(f"{len(tests)} test{'s' * (len(tests) != 1)}")
     return 0
 

@@ -8,6 +8,7 @@ const S = {
   runners: [], selected: url.get("root") || localStorage.getItem("runner"), tab: url.get("tab") || "overview",
   task: Number(url.get("task")) || null, busy: false, output: "",
   detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null, tests: null,
+  testsSort: {key: "actuality", dir: 1},
   f: {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false},
 };
 
@@ -70,6 +71,7 @@ function select(root) {
   if (root === S.selected && $("head")) return;
   Object.assign(S, {selected: root, output: "", detail: null, data: null, dataKey: "", task: null, log: null, scale: null,
                     tests: null});
+  S.testsSort = {key: "actuality", dir: 1};
   S.f = {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false};
   root ? localStorage.setItem("runner", root) : localStorage.removeItem("runner");
   closeTask();
@@ -507,22 +509,65 @@ async function loadTests() {
   if (S.tab === "tests") renderBody(false);
 }
 
+const SPEED_RANK = {fast: 0, medium: 1, slow: 2, "very-slow": 3};
+const TESTS_COLUMNS = [["id", "Test"], ["group", "Group"], ["speed", "Speed"], ["actuality", "Actuality on dev"],
+                       ["last_run", "Last run"], ["commit", "Commit"], ["state", "State"], ["median", "Median"],
+                       ["measured", "Of runs"], ["tags", "Tags"]];
+
+function testsValue(t, key) {
+  if (key === "actuality") return t.actuality ?? 0;
+  if (key === "speed") return SPEED_RANK[t.speed] ?? 4;  // new: after very-slow
+  if (key === "last_run") return t.last_run ? Date.parse(t.last_run) : 0;  // never first
+  if (key === "median") return t.median ?? 0;
+  if (key === "measured") return t.measured ?? 0;
+  if (key === "commit") return String(t.last_commit || "");
+  if (key === "tags") return t.tags.join(" ");
+  return String(t[key] ?? "");
+}
+
+function sortedTests(list) {
+  const {key, dir} = S.testsSort;
+  return list.slice().sort((a, b) => {
+    const x = testsValue(a, key), y = testsValue(b, key);
+    return (x < y ? -1 : x > y ? 1 : 0) * dir || String(a.id).localeCompare(String(b.id));
+  });
+}
+
 function renderTests(body) {
   const d = S.tests;
   if (!d) { body.innerHTML = `<div class="empty dim">Loading…</div>`; loadTests(); return; }
   if (d.missing) { body.innerHTML = `<div class="empty dim">No tests bundle in this project.</div>`; return; }
   if (d.tests && d.tests.error) { body.innerHTML = `<section class="part err">${esc(d.tests.error)}</section>`; return; }
-  const list = Array.isArray(d.tests) ? d.tests : [], counts = {};
+  const list = Array.isArray(d.tests) ? sortedTests(d.tests) : [], counts = {};
   for (const t of list) counts[t.speed || "new"] = (counts[t.speed || "new"] || 0) + 1;
+  const head = ([key, label]) => {
+    const {key: on, dir} = S.testsSort;
+    return `<th class="sortable ${on === key ? "on" : ""}" data-tsort="${key}" title="Sort by ${esc(label.toLowerCase())}">${label}${on === key ? (dir > 0 ? " ▲" : " ▼") : ""}</th>`;
+  };
+  const sortName = (TESTS_COLUMNS.find(([k]) => k === S.testsSort.key) || [, S.testsSort.key])[1].toLowerCase();
   body.innerHTML = `<div class="count dim">${list.length} tests · ${["fast", "medium", "slow", "very-slow", "new"]
       .filter((s) => counts[s]).map((s) => `${s} ${counts[s]}`).join(" · ")}
+    · sorted by ${esc(sortName)}, ${S.testsSort.dir > 0 ? "lowest first" : "highest first"}
     · speed: the median of the last load-adjusted times</div>
-    <table class="tasks"><tr><th>Test</th><th>Speed</th><th>Median</th><th>Of runs</th><th>State</th><th>Group</th><th>Tags</th></tr>
-    ${list.map((t) => `<tr><td class="mono">${esc(t.id)}${t.problems.length ? `<div class="dim" style="color:#ef4444">${esc(t.problems.join("; "))}</div>` : ""}</td>
-      <td>${esc(t.speed || "new")}</td><td class="dim">${t.median === null ? "" : `${t.median.toFixed(2)}s`}</td>
-      <td class="dim">${t.measured} of ${t.runs}</td><td class="dim">${esc(t.state)}</td>
-      <td class="dim mono">${esc(t.group || "")}</td>
-      <td>${t.tags.map((x) => `<span class="tag">${esc(x)}</span>`).join("")}</td></tr>`).join("")}</table>`;
+    <table class="tasks"><tr>${TESTS_COLUMNS.map(head).join("")}</tr>
+    ${list.map((t) => {
+      const last = t.last_run ? `${t.last_result ? `<span class="tag">${esc(t.last_result)}</span>` : ""}
+        <span class="dim" title="${esc(t.last_run)}">${esc(ago(t.last_run))}</span>` : `<span class="dim">never</span>`;
+      const commit = t.last_commit ? `<span class="mono" title="${esc(t.last_commit)}">${esc(String(t.last_commit).slice(0, 10))}</span>`
+                                    : `<span class="dim">—</span>`;
+      return `<tr><td class="mono">${esc(t.id)}${t.problems.length ? `<div class="dim" style="color:#ef4444">${esc(t.problems.join("; "))}</div>` : ""}</td>
+        <td class="dim mono">${esc(t.group || "")}</td><td>${esc(t.speed || "new")}</td>
+        <td style="white-space:nowrap" title="actuality on the dev branch">${(t.actuality ?? 0).toFixed(2)}</td>
+        <td style="white-space:nowrap">${last}</td><td>${commit}</td>
+        <td class="dim">${esc(t.state)}</td><td class="dim">${t.median === null || t.median === undefined ? "" : `${t.median.toFixed(2)}s`}</td>
+        <td class="dim">${esc(t.measured)} of ${esc(t.runs)}</td>
+        <td>${t.tags.map((x) => `<span class="tag">${esc(x)}</span>`).join("")}</td></tr>`;
+    }).join("")}</table>`;
+  for (const th of body.querySelectorAll("[data-tsort]")) th.onclick = () => {
+    const key = th.dataset.tsort;
+    S.testsSort = {key, dir: S.testsSort.key === key ? -S.testsSort.dir : 1};
+    renderTests(body);
+  };
 }
 
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.task) closeTask(); });

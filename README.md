@@ -252,7 +252,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
 | `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
 | `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
-| `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's tasks with filters and its task graph; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
+| `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's tasks (drafts included) with filters and its task graph, and its tests with group, speed, actuality on dev and last run, sortable; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
 | `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, its tests run as a task (red: back to the agent), a PR into the chain's branch and an owner check; slow tests on the whole chain; the chain starts from the dev branch and ends with a PR into it |
 | `problems` | (+catalog) area `problems`: `run problems add|list|close`: red flags any script records (a session resumed past its cache TTL); Studio shows the open ones in red |
 | `mattpocock-skills` | (+catalog) [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
@@ -333,7 +333,7 @@ Through `python _echo/echo.py run tests`:
 
 | Command | What |
 |---|---|
-| `list [SELECT] [--json] [--branch B]` | tests, measured speed and the median it comes from, tags, group, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs, actuality on B (default: the dev branch) |
+| `list [SELECT] [--json] [--branch B]` | tests, measured speed and the median it comes from, tags, group, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs, actuality on B (default: the dev branch), the last run and its commit (`--json`: `last_run`, `last_commit`, `last_result`) |
 | `run [SELECT] [--force] [--budget S] [--fill] [--seed N] [--branch B]` | run the selected tests not yet passed on this code; the exclusive pass last (a whole group together when a member is exclusive); over the budget (seconds) the run is killed, exit code 3; `--fill`: the time the budget left is filled (below); `--seed N` repeats the filler's order; the run sets the actuality of B (default: the current branch) and says so |
 | `merged BRANCH --into INTO [--conflicts]` | the merger says BRANCH was merged: INTO takes each test's highest actuality; into the dev branch, the tests not run in BRANCH lose 0.1 (0.2 with conflicts); run in the clone where BRANCH's tests ran; the same merge again changes nothing |
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
@@ -480,7 +480,8 @@ http://echo.localhost:4747 (http://echo.localhost too where port 80 is free). No
 that starts makes sure Studio runs and is not older than its project's, and installs it into the user's folder
 with autostart at logon (Windows `HKCU\...\Run`, Linux a systemd user unit or `crontab @reboot`, macOS a
 LaunchAgent). Runners beat to it every 10 s; the page lists them all, running or not, shows a project's runs in
-work and last events; its tasks as a filtered table and as a dependency graph, the backlog as a list of its own (newest first, closed items with their chain), each task's card with sections,
+work and last events; its tasks (drafts included) as a filtered table and as a dependency graph, the backlog as a list of its own (newest first, closed items with their chain), its tests with group, speed,
+actuality on dev, last run and its commit (sortable by any column, actuality first), each task's card with sections,
 fields, findings and log; open problems of the project in red on top; and starts, stops or forgets a runner. It listens on 127.0.0.1 only and
 refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details in `run studio --help`.
 

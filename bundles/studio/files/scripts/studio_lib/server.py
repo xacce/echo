@@ -120,7 +120,8 @@ def tasks(r: dict) -> dict:
 
 
 def tests(r: dict) -> dict:
-    """Every test with its measured speed and the median it comes from (bundle tests)."""
+    """Every test with its measured speed and median, group, actuality on dev, and its last run with the commit
+    (bundle tests)."""
     if not (Path(r["root"]) / "_echo" / "scripts" / "tests.py").exists():
         return {"missing": True}
     return {"tests": cli_json(r, "tests", "list", timeout=60)}

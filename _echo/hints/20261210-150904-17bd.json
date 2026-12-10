@@ -1,0 +1,20 @@
+{
+ "id": "20261210-150904-17bd",
+ "kind": "hint",
+ "areas": [
+  "bundles"
+ ],
+ "tags": [],
+ "text": "after editing bundles/FOO,  compares against _echo/bundles (the installed sources): run bundles (install with `python _echo/echo.py bundle install NAME`):\r\n  agentic-code-analysis 6  not installed  LLM code analysis by profile: scripts split the code into units, agents return strict JSONL, a script validates and merges it.\r\n  agents 11  installed  One script to run claude, codex or opencode agents by model and effort, alone or as a parallel batch.\r\n  analysis-gate 5  not installed  pr open runs the project's agentic code analyses on the PR's changed files and refuses while a blocking problem sits on a changed line.\r\n  catalog 9  installed  Knowledge by area and tag in place of CLAUDE.md: index, prompt, hints, stats, catalog skills.\r\n  compress 7  not installed  A cheap model compresses texts and writes search keys of changed knowledge: runner tasks.\r\n  core 3  installed  Base tags and the check that areas and tags are described and echo's migrations applied.\r\n  dotnet-limits 2  not installed  File limits plus: a .csproj has at most 10000 lines of C#.\r\n  file-limits 2  not installed  A source file has at most 800 lines (checked on commit).\r\n  matt-flow 21  installed  Workflow: plan with Matt's skills into a chain of tasks; work, test wishes, PR, owner check; the chain's hand-in runs its tests and the filler; the last task merges the chain into dev, no person involved; after a merge, stale tests get a draft refresh task; a release task runs the tests at release and brings dev into staging as a version.\r\n  mattpocock-skills 3  installed  Matt Pocock's agent skills (grilling, spec, tickets, TDD, code review, ...) in the catalog, not bound.\r\n  pr 6  installed  Tasks that change files run on a branch and end with a PR opened by a script.\r\n  problems 2  installed  Problems: red flags any script records (a session resumed past its cache TTL...); Studio shows them in red. `--echo` marks echo's own failures; the owner may send them to echo's repository.\r\n  runner 18  installed  Runs the tasks of the task system with agents: one runner per project, long sessions.\r\n  rust-limits 2  not installed  File limits plus: a Rust crate has at most 10000 lines in src/.\r\n  slots 14  installed  Tasks that change files work in reserved worktree slots; a PR frees the slot.\r\n  studio 12  installed  Studio: one local web page per machine with every runner, alive or not; runners install and start it.\r\n  tasks 15  installed  Task system: tasks with dependencies, extensible statuses, findings, log and triggers.\r\n  tests 15  installed  A test's speed is measured from its runs, never tagged; load tags; limits scale with the machine's load; passed runs are kept per commit and not repeated; a PR needs its task's tests passed; each test's actuality per branch, decayed by merges into dev; a filler spends a run's spare budget on the least actual tests.\r\n  tests-dotnet 3  not installed  Tests plus: .NET tests (NUnit, xUnit, MSTest) found in C# sources and run with dotnet test.\r\n  tests-python 5  installed  Tests plus: Python unittest tests found in the sources, tagged with @tags(...), run a group per process.\r\n  unity-limits 2  not installed  File limits plus: a Unity assembly has at most 10000 lines of C#. first or it says 'everything is up to date'",
+ "name": null,
+ "sha": "fc1d6069319b691e7735780a35029a09dc3fec72",
+ "uncommitted": [],
+ "created": "2026-12-10T15:09:04.315056+00:00",
+ "status": "rejected",
+ "resolution": {
+  "decision": "rejected",
+  "comment": "the shell ran the backticked commands and stored their output; re-added without backticks",
+  "sha": "fc1d6069319b691e7735780a35029a09dc3fec72",
+  "time": "2026-12-10T15:09:18+00:00"
+ }
+}

@@ -1,0 +1,8 @@
+{
+ "time": "2026-12-10T15:09:18.206837+00:00",
+ "event": "resolved",
+ "sha": "fc1d6069319b691e7735780a35029a09dc3fec72",
+ "id": "20261210-150904-17bd",
+ "decision": "rejected",
+ "comment": "the shell ran the backticked commands and stored their output; re-added without backticks"
+}

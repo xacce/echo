@@ -292,8 +292,8 @@ Through `python _echo/echo.py run tests`:
 | Command | What |
 |---|---|
 | `list [SELECT] [--json] [--branch B]` | tests, measured speed and the median it comes from, tags, group, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs, actuality on B (default: the dev branch) |
-| `run [SELECT] [--force] [--budget S] [--fill [--seed N]] [--branch B]` | run the selected tests not yet passed on this code; the exclusive pass last (a whole group together when a member is exclusive); over the budget (seconds) the run is killed, exit code 3; `--fill`: the time the budget left is filled (below); the run sets the actuality of B (default: the current branch) |
-| `merged BRANCH --into INTO [--conflicts]` | the merger says BRANCH was merged: INTO takes each test's highest actuality; into the dev branch, the tests not run in BRANCH lose 0.1 (0.2 with conflicts) |
+| `run [SELECT] [--force] [--budget S] [--fill] [--seed N] [--branch B]` | run the selected tests not yet passed on this code; the exclusive pass last (a whole group together when a member is exclusive); over the budget (seconds) the run is killed, exit code 3; `--fill`: the time the budget left is filled (below); `--seed N` repeats the filler's order; the run sets the actuality of B (default: the current branch) and says so |
+| `merged BRANCH --into INTO [--conflicts]` | the merger says BRANCH was merged: INTO takes each test's highest actuality; into the dev branch, the tests not run in BRANCH lose 0.1 (0.2 with conflicts); run in the clone where BRANCH's tests ran; the same merge again changes nothing |
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
 | `lint [--staged]` | every test is classified and has no speed tag |
 
@@ -313,19 +313,27 @@ times share the load of the run itself (its parallel parts included): compare th
 A project adds its own rules the same way, e.g. `trigger add echo:pre-pr scripts/tests.py check --not very-slow`.
 
 Actuality says how recently a test ran on a branch: a number 0..1 per test and branch, kept in
-`<git-common-dir>/echo-tests/actuality.json` next to the runs (local to the clone). A recorded run that finished a
-test (passed, failed, too-slow, skipped) sets it to 1 on the current branch, as does a selected test not run again
-because it passed on this code; a test the budget killed, uncommitted changes and a detached HEAD (without
-`--branch`) change nothing. Squash merges leave no ancestry, so whoever merges calls `run tests merged BRANCH --into
-INTO`: INTO takes the highest value of each test; only a merge into the dev branch decays, every test not run in
-BRANCH (on it or on branches merged into it since its last merge into dev) losing 0.1, 0.2 with `--conflicts`,
-floor 0. `run --fill --budget S` fills the time the selected tests leave: the lowest actuality on the dev branch
-first, then other tests of its group up to 50% of the time left, then the next lowest outside that group, and so on
-(times: last run, else the limit); never very-slow or unmeasured tests; never fewer than 3 (the window grows for
-them). The filler runs shuffled, whole groups in random order (`--seed` repeats an order; adapters run the ids in the
-order given where the framework allows: tests-python does, dotnet test cannot). Its outcomes never change the exit
-code: lines `filler failed|order-dependent|too-slow: ID at COMMIT` are for the caller (order-dependent: failed in
-the shuffle, passed alone right after); a filler test the window kills is not recorded.
+`<git-common-dir>/echo-tests/actuality.json` next to the runs (local to the clone; disposable: without it every test
+has 0). A recorded run that finished a test (passed, failed, too-slow, skipped) sets it to 1 on the current branch
+and says so, as does a selected test not run again because it passed on this code; a test the budget killed,
+uncommitted changes and a detached HEAD (without `--branch`) change nothing. Squash merges leave no ancestry, so
+whoever merges calls `run tests merged BRANCH --into INTO`, in the clone where BRANCH's tests ran (another clone has
+not seen them, and every test would decay): INTO takes the highest value of each test; only a merge into the dev
+branch decays, every test not run in BRANCH (on it or on branches merged into it) losing 0.1, 0.2 with
+`--conflicts`, floor 0. BRANCH then hands over its values and keeps only the mark of the merge and its tip, so the
+same merge again (a retry) changes nothing.
+
+`run --fill --budget S` fills the time the selected tests leave, on a clean tree after they passed within the budget
+(else it says why it skipped): the lowest actuality on the dev branch first, then other tests of its group up to 50%
+of the time left, then the next lowest outside that group, and so on (times: last run, else the limit); never
+very-slow or unmeasured tests, nor what the run's `--not` (and `ECHO_TESTS_NOT`) excludes; never fewer than 3 (the
+window grows for them). The filler runs shuffled, whole groups in random order (`--seed` repeats an order; adapters
+run the ids in the order given where the framework allows: tests-python does, dotnet test cannot). Its outcomes
+never change the exit code, and its records (key `filler` in `runs.jsonl`) prove nothing and fail nothing for
+`check`: they give times and actuality. A failed filler test gets a draft task `fix test ID`, one that failed in the
+shuffle but passed run alone right after a draft `test ID leaks state`, each with the commit (bundle tasks; one
+while it is open); the lines `filler failed|order-dependent|too-slow: ID at COMMIT[; draft task #N: TITLE]` say
+it. A filler test the window kills is not recorded.
 
 A test passed on this code when its latest run on a commit that differs from HEAD only in ignored files passed.
 Ignored files: `_echo/tests-ignore.txt`, one glob per line; default `*.md` and `_echo/*`. Runs with other

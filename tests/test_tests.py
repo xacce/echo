@@ -25,9 +25,9 @@ spec.loader.exec_module(tests_script)
 # Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_LEAK fails ids run with any other,
 # FAKE_DROP leaves one out of the report, FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that
 # long on them, FAKE_LOAD=id=U,... reports that CPU load by others over them, the test using the rest of the cores
-# (else an idle machine; FAKE_NO_LOAD: no load at all). FAKE_GROUPS=id=group,... makes each test's group and reports every group's wall
-# time plus FAKE_OVERHEAD. The run log gets the ids of each call and the folder it ran in: a file per call
-# (calls in parallel folders appending to one file clobber each other on Windows), read back in time order.
+# (else an idle machine; FAKE_NO_LOAD: no load at all). FAKE_GROUPS=id=group,... makes each test's group and
+# reports every group's wall time plus FAKE_OVERHEAD. The run log gets the ids
+# of each call and the folder it ran in: a file per call (calls in parallel folders appending to one file clobber each other on Windows), read back in time order.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
@@ -205,6 +205,18 @@ class PickFillerTests(unittest.TestCase):
         self.assertEqual(self.pick(tests, {"a": 0.4, "b": 0.3, "c": 0.2, "d": 0.1}, {}, 0), ["d", "c", "b"])
         self.assertEqual(sorted(self.pick(tests[:2], {}, {}, 0)), ["a", "b"])  # fewer in the pool: all of them
 
+    def test_an_unusable_test_is_passed_over_and_only_reached_ones_are_asked(self):
+        tests = [unit(f"t{i}") for i in range(10)]
+        asked = []
+
+        def usable(t):
+            asked.append(t.local_id)
+            return t.local_id != "t0"
+        got = tests_script.pick_filler(tests, {f"fake:t{i}": i / 10 for i in range(10)}, lambda t: 1.0, 3,
+                                       random.Random(0), usable)
+        self.assertEqual([t.local_id for t in got], ["t1", "t2", "t3"])
+        self.assertEqual(asked, ["t0", "t1", "t2", "t3"])  # once each, never the whole suite
+
     def test_one_group_alone_still_fills_the_window(self):
         tests = [unit(f"t{i}", "g") for i in range(6)]
         self.assertEqual(len(self.pick(tests, {}, {}, 4)), 4)
@@ -230,16 +242,40 @@ class ActualityTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.store = tests_script.Actuality(Path(tmp.name))
 
+    def put(self, branch: str, values: dict[str, float]) -> None:
+        data = self.store.read()
+        data[branch] = {"tests": values, "ran": []}
+        self.store.write(data)
+
     def test_a_merge_into_dev_takes_the_max_then_decays_what_did_not_run(self):
         self.store.finished("dev", ["a", "b", "c"])
         self.store.finished("task", ["a"])
         self.assertEqual(self.store.merged("task", "dev", 0.1, from_dev=False), 2)
         self.assertEqual(self.store.of("dev"), {"a": 1.0, "b": 0.9, "c": 0.9})
-        self.assertEqual(self.store.merged("task", "dev", 0.2, from_dev=False), 3)  # its runs count once
+        self.assertEqual(self.store.merged("other", "dev", 0.2, from_dev=False), 3)  # conflicts: 0.2
         self.assertEqual(self.store.of("dev"), {"a": 0.8, "b": 0.7, "c": 0.7})
-        for _ in range(5):
-            self.store.merged("other", "dev", 0.2, from_dev=False)
+        for i in range(5):
+            self.store.merged(f"other{i}", "dev", 0.2, from_dev=False)
         self.assertEqual(self.store.of("dev"), {"a": 0.0, "b": 0.0, "c": 0.0})  # floor 0
+
+    def test_the_merge_takes_the_higher_value_of_each_side(self):
+        self.put("dev", {"a": 0.6, "b": 0.9})
+        self.put("chain", {"a": 0.9, "b": 0.2})
+        self.store.merged("chain", "dev", None, from_dev=False)  # no decay: the max alone
+        self.assertEqual(self.store.of("dev"), {"a": 0.9, "b": 0.9})
+
+    def test_the_same_merge_again_changes_nothing(self):
+        self.store.finished("dev", ["a", "b"])
+        self.store.finished("task", ["a"])
+        self.assertEqual(self.store.merged("task", "dev", 0.1, from_dev=False, tip="c1"), 1)
+        self.assertIsNone(self.store.merged("task", "dev", 0.2, from_dev=False, tip="c1"))  # a retry
+        self.assertIsNone(self.store.merged("task", "dev", 0.1, from_dev=False))  # its tip unknown now (deleted)
+        self.assertEqual(self.store.of("dev"), {"a": 1.0, "b": 0.9})
+        self.assertEqual(self.store.of("task"), {})  # handed over: only the mark is left
+        self.assertEqual(self.store.merged("task", "dev", 0.1, from_dev=False, tip="c2"), 2)  # a new tip: a merge
+        self.store.finished("task", ["b"])  # a run after the merge: a new PR
+        self.assertEqual(self.store.merged("task", "dev", 0.1, from_dev=False, tip="c2"), 1)
+        self.assertEqual(self.store.of("dev"), {"a": 0.8, "b": 1.0})
 
     def test_a_merge_elsewhere_carries_runs_and_never_decays(self):
         self.store.finished("dev", ["a", "b"])
@@ -258,7 +294,7 @@ class ActualityTests(unittest.TestCase):
         self.assertEqual(self.store.of("dev"), {})
         self.store.merged("a", "b", None, from_dev=False)
         self.assertEqual(self.store.of("b"), {"x": 1.0, "y": 1.0})
-        self.assertEqual(self.store.of("a"), {"x": 1.0})  # the merged branch keeps its own
+        self.assertEqual(self.store.of("dev"), {})
 
     def test_a_broken_file_reads_as_empty(self):
         self.store.path.write_text("{not json", encoding="utf-8")
@@ -622,7 +658,9 @@ class TestsBundleTests(unittest.TestCase):
 
     def test_actuality_per_branch_and_merges(self):
         self.commit("more.fake", "t1\nt2\n")
-        self.assertEqual(self.run_tests("run").returncode, 0)  # on main, the dev branch here
+        r = self.run_tests("run")  # on main, the dev branch here
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("actuality set on main: 3 test(s)", r.stdout)
         self.assertEqual(self.actuality(), {"fake:b1": 1.0, "fake:t1": 1.0, "fake:t2": 1.0})
         git(self.repo, "checkout", "-q", "-b", "feat")
         self.commit("code.txt")
@@ -631,20 +669,31 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertEqual(self.actuality("--branch", "feat"), {"fake:b1": 0, "fake:t1": 1.0, "fake:t2": 0})  # killed
         self.assertIn("passed, 2 runs  actuality 1 on feat", self.run_tests("list", "--branch", "feat").stdout)
+        # passed on this code, so not run again: as good as a run on the branch it is set on
+        r = self.run_tests("run", "--id", "fake:t1", "--branch", "named")
+        self.assertIn("1 test(s) already passed on this code", r.stdout)
+        self.assertIn("actuality set on named: 1 test(s)", r.stdout)
+        self.assertEqual(self.actuality("--branch", "named"), {"fake:b1": 0, "fake:t1": 1.0, "fake:t2": 0})
 
-        r = self.run_tests("merged", "feat", "--into", "origin/main")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("main took the highest actuality of each test from feat; 2 test(s) not run in feat lost 0.1",
-                      r.stdout)
-        self.assertEqual(self.actuality(), {"fake:b1": 0.9, "fake:t1": 1.0, "fake:t2": 0.9})
-        self.run_tests("merged", "other", "--into", "main", "--conflicts")
-        self.assertEqual(self.actuality(), {"fake:b1": 0.7, "fake:t1": 0.8, "fake:t2": 0.7})
         r = self.run_tests("merged", "feat", "--into", "chain")
         self.assertIn("(not the dev branch: nothing decays)", r.stdout)
         self.assertEqual(self.actuality("--branch", "chain"), {"fake:b1": 0, "fake:t1": 1.0, "fake:t2": 0})
+        r = self.run_tests("merged", "chain", "--into", "origin/main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("main took the highest actuality of each test from chain; 2 test(s) not run in chain lost 0.1",
+                      r.stdout)  # t1 ran in feat, merged into the chain: it ran in the chain's PR
+        self.assertEqual(self.actuality(), {"fake:b1": 0.9, "fake:t1": 1.0, "fake:t2": 0.9})
+        r = self.run_tests("merged", "chain", "--into", "main", "--conflicts")  # a retry
+        self.assertIn("chain was already merged into main: nothing changes", r.stdout)
+        self.assertEqual(self.actuality(), {"fake:b1": 0.9, "fake:t1": 1.0, "fake:t2": 0.9})
+        self.run_tests("merged", "other", "--into", "main", "--conflicts")
+        self.assertEqual(self.actuality(), {"fake:b1": 0.7, "fake:t1": 0.8, "fake:t2": 0.7})
 
     def test_the_filler_fills_the_time_left_and_never_turns_the_run_red(self):
-        self.commit("more.fake", "t1\nt2\nt3\nt4\nslow1\n")
+        install(SOURCE, self.repo, ["tasks"])
+        self.write("more.fake", "t1\nt2\nt3\nt4\nslow1\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "tasks")
         self.assertEqual(self.run_tests("run", FAKE_SECONDS="slow1=20").returncode, 0)  # measured; slow1 very-slow
         self.commit("code.txt")  # new code: nothing passed on it yet
         r = self.run_tests("run", "--id", "fake:b1", "--fill")
@@ -655,10 +704,20 @@ class TestsBundleTests(unittest.TestCase):
                            FAKE_FAIL="t3", FAKE_LEAK="t2", FAKE_SECONDS="t4=9")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # failures in the filler: never red
         self.assertIn(f"filler at {head}: 4 test(s), lowest actuality on main first, shuffled (seed 7)", r.stdout)
-        self.assertIn(f"filler failed: fake:t3 at {head}", r.stdout)
-        self.assertIn(f"filler order-dependent: fake:t2 at {head} (failed in the shuffled order, passed alone",
-                      r.stdout)
+        self.assertRegex(r.stdout, f"filler failed: fake:t3 at {head}; draft task #\\d+: fix test fake:t3\n")
+        self.assertRegex(r.stdout, f"filler order-dependent: fake:t2 at {head}; draft task #\\d+: test fake:t2 "
+                                   "leaks state\n")
         self.assertIn(f"filler too-slow: fake:t4 at {head}", r.stdout)
+        drafts = {t["title"]: t for t in json.loads(self.echo("run", "tasks", "list", "--json").stdout)}
+        self.assertEqual(set(drafts), {"fix test fake:t3", "test fake:t2 leaks state"})
+        self.assertEqual({t["status"] for t in drafts.values()}, {"draft"})
+        body = json.loads(self.echo("run", "tasks", "show", str(drafts["test fake:t2 leaks state"]["id"]),
+                                    "--json").stdout)
+        self.assertIn(f"failed at commit {head} in the filler's shuffled order (seed 7",
+                      next(x["text"] for x in body["sections"] if x["name"] == "description"))
+        # a filler record proves nothing and fails nothing: check reads the tests as if the filler never ran
+        self.assertIn("fake:t3: stale", self.run_tests("check", "--id", "fake:t3").stdout)
+        self.assertEqual(self.run_tests("check", "--id", "fake:b1").returncode, 0)
         calls = self.ran()
         self.assertEqual(calls[1], "b1")
         self.assertEqual(sorted(calls[2].split()), ["t1", "t2", "t3", "t4"])  # never the very-slow one
@@ -669,6 +728,23 @@ class TestsBundleTests(unittest.TestCase):
         self.commit("code2.txt")
         self.run_tests("run", "--id", "fake:b1", "--budget", "60", "--fill", "--seed", "7")
         self.assertEqual(self.ran()[-1], calls[2])
+
+    def test_the_filler_runs_after_a_green_pass_and_keeps_the_runs_nots(self):
+        self.commit("more.fake", "t1\nt2\nt3\nslow1\n")
+        self.assertEqual(self.run_tests("run", FAKE_SECONDS="slow1=10").returncode, 0)  # slow1: slow
+        self.commit("code.txt")
+        r = self.run_tests("run", "--id", "fake:b1", "--budget", "60", "--fill", FAKE_FAIL="b1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("filler skipped: the selected tests did not pass", r.stdout)
+        self.assertEqual(self.ran()[-1], "b1")  # nothing after the red pass
+        self.write("wip.txt", "x\n")
+        r = self.run_tests("run", "--id", "fake:b1", "--budget", "60", "--fill")
+        self.assertIn("filler skipped: uncommitted changes", r.stdout)
+        self.assertEqual(self.ran()[-1], "b1")
+        (self.repo / "wip.txt").unlink()
+        r = self.run_tests("run", "--id", "fake:b1", "--budget", "60", "--fill", "--not", "slow")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(self.ran()[-1].split()), ["t1", "t2", "t3"])  # never slow1: the run said --not slow
 
     def test_a_filler_test_the_window_kills_is_not_recorded(self):
         self.commit("more.fake", "t1\nt2\nt3\n")

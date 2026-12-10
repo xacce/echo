@@ -3,14 +3,16 @@
   list  [SELECT] [--json] [--branch B]
                             tests, their measured speed and its median, tags, group, state on HEAD, number of runs
                             and actuality on B (default: the dev branch)
-  run   [SELECT] [--force] [--budget SECONDS] [--fill [--seed N]] [--branch B]
+  run   [SELECT] [--force] [--budget SECONDS] [--fill] [--seed N] [--branch B]
                             run the selected tests not yet passed on HEAD; the exclusive pass last, a whole group
                             together when a member is exclusive. --budget: the whole run's wall clock; over it the
-                            run is killed (exit code 3). --fill: the time left after them is filled (Filler below).
+                            run is killed (exit code 3). --fill: the time left after them is filled (Filler below;
+                            --seed N repeats its order).
                             --branch: whose actuality the run sets (default: the current branch)
   merged BRANCH --into INTO [--conflicts]
                             BRANCH was merged into INTO: INTO takes each test's highest actuality; into the dev
-                            branch every test not run in BRANCH then loses 0.1 (0.2 --conflicts), floor 0
+                            branch every test not run in BRANCH then loses 0.1 (0.2 --conflicts), floor 0; run it
+                            in the clone where BRANCH's tests ran; again for the same merge: nothing changes
   check [SELECT]            every selected test is classified and passed on HEAD
   lint  [--staged]          every test is classified and has no speed tag (only tests in staged files with --staged)
   deps                      install psutil for the load below (pip, user site), run on echo:bundles-changed;
@@ -70,24 +72,34 @@ them and this folder and gives the slots back after. "tests": {"parallel": N} ca
 A killed run (budget) kills the adapters' whole process trees.
 
 Actuality: a number 0..1 per test and branch (no value: 0), in actuality.json next to runs.jsonl, local to the
-clone. A recorded run that finished a test (passed, failed, too-slow, skipped by the framework) sets it to 1 on the
-current branch; so does a selected test not run again because it passed on this code. A test the budget killed,
-a run not recorded (uncommitted changes) and a run on a detached HEAD without --branch change nothing. `merged` is
-called by whoever merges (a squash merge leaves no ancestry to read): INTO takes the max per test. Only a merge into
-the dev branch decays: every test of the dev branch not run in BRANCH (finished on it, or on a branch merged into
-it, since its last merge into the dev branch; a merge of the dev branch itself brings values, not runs) loses 0.1,
-0.2 when the merge had conflicts.
+clone (disposable: without it every test has 0). A recorded run that finished a test (passed, failed, too-slow,
+skipped by the framework) sets it to 1 on the current branch, and says so; so does a selected test not run again
+because it passed on this code. A test the budget killed, a run not recorded (uncommitted changes) and a run on a
+detached HEAD without --branch change nothing. `merged` is called by whoever merges (a squash merge leaves no
+ancestry to read), in the clone where BRANCH's tests ran: another clone has not seen them, so every test would
+decay. INTO takes the max per test. Only a merge into the dev branch decays: every test of the dev branch not run in
+BRANCH (finished on it, or on a branch merged into it; a merge of the dev branch itself brings values, not runs)
+loses 0.1, 0.2 when the merge had conflicts. BRANCH (but the dev branch) then hands over its values and runs and
+keeps only the mark of the merge, with its tip: the same merge again (a retry) changes nothing; a run on BRANCH
+after it starts anew.
 
-Filler (`run --fill`, needs --budget): after the selected tests the time the budget left is filled. Pool: every
-test but the selected ones, the very-slow and unmeasured ones, and those passed on this code. Pick: the lowest
-actuality on the dev branch that fits (ties at random); then other tests of its group, lowest first, while the group
-takes at most 50% of the time left when it was picked; then the lowest that fits outside the groups picked so far,
-and so on; when no other group fits, the rest takes the lowest left, whatever their group (times: their last, else
-their limits). Never fewer than 3: when they do not fit, the window grows for them (to the sum of the picks' allowed
-times). They run shuffled (the groups, whole, in random order, the tests inside too; --seed repeats an order). A filler test over its limit is too-slow, as anywhere; one the window kills is not recorded. Filler
-outcomes never change the exit code: lines starting `filler ` name each test that failed, depends on the order
-(failed in the shuffle, passed run alone right after; that rerun is not recorded) or was too-slow, with the commit,
-for the caller to act on.
+Filler (`run --fill`, needs --budget): after the selected tests the time the budget left is filled, but only on a
+clean tree, when the selected tests passed within the budget (else `filler skipped: WHY`). Pool: every test but the
+selected ones, the very-slow and unmeasured ones, those --not (and ECHO_TESTS_NOT) excludes, and those passed on
+this code. Pick: the lowest actuality on the dev branch that fits (ties at random); then other tests of its group,
+lowest first, while the group takes at most 50% of the time left when it was picked; then the lowest that fits
+outside the groups picked so far, and so on; when no other group fits, the rest takes the lowest left, whatever
+their group (times: their last, else their limits). Never fewer than 3: when they do not fit, the window grows for
+them (to the sum of the picks' allowed times). They run shuffled (the groups, whole, in random order, the tests
+inside too; --seed repeats an order). A filler test over its limit is too-slow, as anywhere; one the window kills is
+not recorded. Filler outcomes never change the exit code, and a filler record (key "filler") proves nothing and
+fails nothing for `check`: it gives the test's time and actuality only. Each outcome is one line:
+  filler failed: ID at COMMIT; draft task #N: fix test ID
+  filler order-dependent: ID at COMMIT; draft task #N: test ID leaks state
+                            (failed in the shuffle, passed run alone right after; that rerun is not recorded)
+  filler too-slow: ID at COMMIT (...)
+  filler killed by the window, not recorded: ID
+A draft is not made twice while one with its title is open; without the tasks bundle the line says how to add it.
 
 Adapters run the tests of one language or runner: `_echo/scripts/test-adapters/NAME.py`, from the repo root:
   NAME.py list              stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": GROUP}, ...]
@@ -145,6 +157,8 @@ PIP_FAILED = "tests: pip could not install psutil"
 NO_PSUTIL = "tests: psutil is missing"
 DEPS = "python _echo/echo.py run tests deps"
 FASTER = "make test {} faster"
+FIX = "fix test {}"  # a filler test failed: its draft
+LEAKS = "test {} leaks state"  # a filler test failed in the shuffle and passed alone: its draft
 FINISHED = ("passed", "failed", "skipped", TOO_SLOW)  # a run that ended with these sets the test's actuality to 1
 FILL_MIN = 3  # the filler never runs fewer tests: the window grows for them
 GROUP_SHARE = 0.5  # a picked test's group gets at most this share of the time left
@@ -383,9 +397,11 @@ def branch_name(name: str) -> str:
 
 class Actuality:
     """Each test's actuality per branch, 0..1 (no value: 0), in actuality.json next to runs.jsonl:
-    {BRANCH: {"tests": {ID: N}, "ran": [ID, ...]}}. "ran": the tests that finished a run on the branch, or on a branch
-    merged into it, since it was last merged into the dev branch: what ran in its PR. A merge of the dev branch
-    itself brings values, not runs. Changed under an OS lock: runs in several slots of the clone write it."""
+    {BRANCH: {"tests": {ID: N}, "ran": [ID, ...], "merged": {"into": B, "tip": COMMIT}}}. "ran": the tests that
+    finished a run on the branch, or on a branch merged into it: what ran in its PR. A merge of the dev branch itself
+    brings values, not runs. A merged branch hands its values and runs to INTO and keeps only "merged", so the same
+    merge again (a retry) changes nothing; a new run on it starts a new PR. Disposable: without the file every test
+    has 0. Changed under an OS lock: runs in several slots of the clone write it."""
 
     def __init__(self, folder: Path):
         self.path, self.lock = folder / "actuality.json", folder / "actuality.lock"
@@ -403,8 +419,10 @@ class Actuality:
         e = data.get(branch) if isinstance(data.get(branch), dict) else {}
         tests = e.get("tests") if isinstance(e.get("tests"), dict) else {}
         ran = e.get("ran") if isinstance(e.get("ran"), list) else []
+        mark = e.get("merged") if isinstance(e.get("merged"), dict) and isinstance(e["merged"].get("into"), str) \
+            else None
         data[branch] = e = {"tests": {k: min(1.0, max(0.0, v)) for k, v in tests.items() if number(v) is not None},
-                            "ran": [x for x in ran if isinstance(x, str)]}
+                            "ran": [x for x in ran if isinstance(x, str)], **({"merged": mark} if mark else {})}
         return e
 
     def of(self, branch: str) -> dict[str, float]:
@@ -425,14 +443,20 @@ class Actuality:
             e = self.entry(data, branch)
             e["tests"].update({i: 1.0 for i in ids})
             e["ran"] = sorted({*e["ran"], *ids})
+            e.pop("merged", None)  # runs after a merge: a new PR
             self.write(data)
 
-    def merged(self, branch: str, into: str, decay: float | None, from_dev: bool) -> int:
+    def merged(self, branch: str, into: str, decay: float | None, from_dev: bool, tip: str | None = None) -> int | None:
         """`into` takes the max of each test; then, decay given (a merge into the dev branch), each test of `into`
-        not run in `branch` loses it (floor 0) and the branch's runs are used up. How many tests lost."""
+        not run in `branch` loses it (floor 0). The branch (not the dev branch: it merges into many) then keeps only
+        the mark of this merge. How many tests lost; None: this merge was already counted (same into, same tip or
+        one of them unknown), nothing changed."""
         with locked(self.lock):
             data = self.read()
             src, dst = self.entry(data, branch), self.entry(data, into)
+            mark = src.get("merged")
+            if not from_dev and mark and mark["into"] == into and (tip is None or mark.get("tip") in (None, tip)):
+                return None
             for t, v in src["tests"].items():
                 dst["tests"][t] = max(dst["tests"].get(t, 0.0), v)
             lost = 0
@@ -442,20 +466,30 @@ class Actuality:
                     if t not in ran and v > 0:
                         dst["tests"][t] = round(max(0.0, v - decay), 3)
                         lost += 1
-                src["ran"] = []
             elif not from_dev:
                 dst["ran"] = sorted({*dst["ran"], *src["ran"]})
+            if not from_dev:
+                data[branch] = {"tests": {}, "ran": [], "merged": {"into": into, "tip": tip}}
             self.write(data)
             return lost
 
 
-def pick_filler(pool: list[Test], actuality: dict[str, float], cost, window: float, rng: random.Random) -> list[Test]:
+def pick_filler(pool: list[Test], actuality: dict[str, float], cost, window: float, rng: random.Random,
+                usable=lambda t: True) -> list[Test]:
     """The filler's tests, in pick order: the lowest actuality that fits the window (ties in random order); then
     other tests of its group, lowest first, while the group takes at most GROUP_SHARE of the time left when it was
     picked; then the lowest that fits outside the groups picked so far, and so on. When no other group fits, the
     rest of the window takes the lowest tests left, whatever their group. Never fewer than FILL_MIN: when nothing
-    fits, the lowest are taken anyway (the caller grows the window)."""
+    fits, the lowest are taken anyway (the caller grows the window). usable: asked once per test, only of tests
+    the pick reaches (a costly check, e.g. passed on this code, stays off the rest of a big suite)."""
     order = list(pool)
+    known: dict[str, bool] = {}
+
+    def ok(t: Test) -> bool:
+        if t.id not in known:
+            known[t.id] = bool(usable(t))
+        return known[t.id]
+
     rng.shuffle(order)
     order.sort(key=lambda t: actuality.get(t.id, 0.0))
     picked: list[Test] = []
@@ -473,19 +507,20 @@ def pick_filler(pool: list[Test], actuality: dict[str, float], cost, window: flo
 
     while True:
         fresh = [t for t in order if t.group_key not in groups]
-        first = next((t for t in fresh if fits(t)), None) or \
-            (fresh[0] if fresh and len(picked) < FILL_MIN else None)
+        first = next((t for t in fresh if fits(t) and ok(t)), None) or \
+            (next((t for t in fresh if ok(t)), None) if len(picked) < FILL_MIN else None)
         if first is None:
             break
         groups.add(first.group_key)
         share, used = GROUP_SHARE * max(0.0, window - spent), cost(first)
         take(first)
         for t in order:
-            if t.group_key == first.group_key and t.id not in ids and used + cost(t) <= share and fits(t):
+            if t.group_key == first.group_key and t.id not in ids and used + cost(t) <= share and fits(t) \
+                    and ok(t):
                 used += cost(t)
                 take(t)
     for t in order:
-        if t.id not in ids and (fits(t) or len(picked) < FILL_MIN):
+        if t.id not in ids and (fits(t) or len(picked) < FILL_MIN) and ok(t):
             take(t)
     return picked
 
@@ -542,8 +577,9 @@ class Runs:
         return self._same[commit]
 
     def state(self, test_id: str) -> str:
-        """passed / skipped / failed / missing on HEAD; stale: runs only on other code; never: no runs."""
-        runs = self.by_test.get(test_id, [])
+        """passed / skipped / failed / missing on HEAD; stale: runs only on other code; never: no runs. A filler
+        run (its record has "filler") proves nothing and fails nothing: only its time and actuality count."""
+        runs = [rec for rec in self.by_test.get(test_id, []) if not rec.get("filler")]
         for rec in reversed(runs):
             if self.same_code(rec["commit"]):
                 return rec["result"]
@@ -558,9 +594,10 @@ class Runs:
             t.speed = measure(self.by_test.get(t.id, []), limits)
         return tests
 
-    def append(self, results: dict[str, dict], groups: list[tuple[str, str, float, float | None]] = ()) -> None:
+    def append(self, results: dict[str, dict], groups: list[tuple[str, str, float, float | None]] = (),
+               filler: bool = False) -> None:
         """The run's test results, then its groups' records: (adapter, group, wall, the tests' sum or None when a
-        member reported no time)."""
+        member reported no time). filler: the tests' records say so (see state)."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         at = time.strftime("%Y-%m-%dT%H:%M:%S")
         with self.path.open("a", encoding="utf-8") as f:
@@ -570,6 +607,8 @@ class Runs:
                     rec.update(load=r["load"], multiplier=r["multiplier"])
                 if r.get("moved"):
                     rec.update(moved=r["moved"], speed=r["speed"])
+                if filler:
+                    rec["filler"] = True
                 f.write(json.dumps(rec) + "\n")
             for adapter, group, wall, tests in groups:
                 f.write(json.dumps({"adapter": adapter, "group": group, "commit": self.head, "wall": wall,
@@ -906,10 +945,16 @@ def lock_file(f, on: bool) -> None:
 
 
 def faster_task(t: Test, before: Speed, after: Speed, commit: str, lock: Path) -> str:
-    """A draft task to make the moved test faster (bundle tasks), unless one with its title is not finished yet:
-    what was done. Under `lock`: runs in several slots of one clone see the same move."""
+    """A draft task to make the moved test faster: what was done (draft_task)."""
+    made = draft_task(FASTER.format(t.id), faster_body(t, before, after, commit), lock)
+    return "make it faster (no tasks bundle for a task)" if made is None else made
+
+
+def draft_task(title: str, body: str, lock: Path) -> str | None:
+    """A draft task (bundle tasks, label tests), unless one with its title is not finished yet: what was done; None
+    without the tasks bundle. Under `lock`: runs in several slots of one clone see the same thing."""
     if not (HERE / "tasks.py").exists():
-        return "make it faster (no tasks bundle for a task)"
+        return None
     env = {k: v for k, v in os.environ.items() if k != "ECHO_TASK_SCOPE"}  # echo makes it, outside any agent's chain
 
     def tasks(*args: str):
@@ -919,13 +964,12 @@ def faster_task(t: Test, before: Speed, after: Speed, commit: str, lock: Path) -
             raise TestsError(f"tasks {args[0]}: {(r.stderr or r.stdout).strip()}")
         return json.loads(r.stdout)
 
-    title = FASTER.format(t.id)
     try:
         with locked(lock):
             same = [x for x in tasks("list") if x["title"] == title and x["status"] not in ("done", "dropped")]
             if same:
                 return f"task #{same[0]['id']} is already there"
-            made = tasks("add", title, "--label", "tests", "--body", faster_body(t, before, after, commit))
+            made = tasks("add", title, "--label", "tests", "--body", body)
             return f"draft task #{made['id']}: {title}"
     except (TestsError, ValueError, KeyError) as e:
         return f"no task made: {e}"
@@ -940,9 +984,11 @@ def faster_body(t: Test, before: Speed, after: Speed, commit: str) -> str:
 
 @dataclass
 class Fill:
-    """`run --fill`: every test (measured), the filler's pool; the seed of its shuffles."""
+    """`run --fill`: every test (measured), the filler's pool; the seed of its shuffles; the run's --not (and
+    ECHO_TESTS_NOT): the filler never runs what the selection may not."""
     tests: list[Test]
     seed: int
+    nots: tuple[str, ...] = ()
 
 
 def report_moved(moved: list[tuple], runs: Runs, changed: list[str]) -> None:
@@ -955,12 +1001,19 @@ def report_moved(moved: list[tuple], runs: Runs, changed: list[str]) -> None:
         print(f"slower: {t.id} moved from {before.name} to {after.text()}{made}")
 
 
-def keep(runs: Runs, results: dict[str, dict], costs: list[GroupCost], branch: str | None) -> None:
+def keep(runs: Runs, results: dict[str, dict], costs: list[GroupCost], branch: str | None,
+         filler: bool = False) -> None:
     """A recorded run: its results but the killed ones, its groups' costs, and the actuality of what finished."""
     runs.append({tid: r for tid, r in results.items() if r["result"] != TIMEOUT},
-                [(a, g, w, s if c else None) for a, g, w, s, c in costs])
-    if branch:
-        Actuality(runs.path.parent).finished(branch, [tid for tid, r in results.items() if r["result"] in FINISHED])
+                [(a, g, w, s if c else None) for a, g, w, s, c in costs], filler)
+    actual(runs, branch, [tid for tid, r in results.items() if r["result"] in FINISHED])
+
+
+def actual(runs: Runs, branch: str | None, ids: list[str]) -> None:
+    """These tests finished on the branch: actuality 1 there, said (`list` shows the dev branch by default)."""
+    if branch and ids:
+        Actuality(runs.path.parent).finished(branch, ids)
+        print(f"actuality set on {branch}: {len(ids)} test(s)")
 
 
 def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = None, branch: str | None = None,
@@ -978,13 +1031,18 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     cfg = settings()
     run = Run(budget, limits_of(cfg), load_cap(cfg))
     code = selected(todo, runs, run, changed, budget, branch) if todo else 0
-    if branch and not changed:  # passed on this very code: as good as a run here
+    if not changed:  # passed on this very code: as good as a run here
         ran = {t.id for t in todo}
-        Actuality(runs.path.parent).finished(branch, [t.id for t in tests if t.id not in ran])
+        actual(runs, branch, [t.id for t in tests if t.id not in ran])
     if not branch and not changed and (todo or fill):
         print("actuality not recorded: a detached HEAD has no branch (--branch names one)")
     if fill:
-        filler(fill, tests, runs, run, changed, branch)
+        why = "uncommitted changes (its results would not be recorded)" if changed else \
+            "the budget is spent" if run.over.is_set() else "the selected tests did not pass" if code else ""
+        if why:
+            print(f"filler skipped: {why}")
+        else:
+            filler(fill, tests, runs, run, branch)
     return code
 
 
@@ -1023,22 +1081,24 @@ def selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], budget:
     return 3 if run.over.is_set() else 1 if bad else 0
 
 
-def filler(fill: Fill, chosen: list[Test], runs: Runs, run: Run, changed: list[str], branch: str | None) -> None:
-    """The time the run has left, filled: tests by lowest actuality on the dev branch (pick_filler), very-slow and
-    unmeasured ones never, in a shuffled order. Its outcomes never change the exit code: lines starting `filler `
-    name what failed, depends on the order (failed in the shuffle, passed alone right after) or was too-slow, with
-    the commit. A test the window killed is not recorded."""
+def filler(fill: Fill, chosen: list[Test], runs: Runs, run: Run, branch: str | None) -> None:
+    """The time the run has left (a clean tree, the selected pass green), filled: tests by lowest actuality on the
+    dev branch (pick_filler), very-slow, unmeasured and --not ones never, in a shuffled order. Its outcomes never
+    change the exit code, and its records prove nothing and fail nothing (Runs.state): lines starting `filler ` name
+    what failed, depends on the order (failed in the shuffle, passed alone right after) or was too-slow, with the
+    commit, and a failure gets a draft task. A test the window killed is not recorded."""
     taken = {t.id for t in chosen}
     pool = [t for t in fill.tests if t.id not in taken and t.speed.name not in (None, SPEED[-1])
-            and not t.problems() and not runs.proven(t.id)]
+            and not t.problems() and not set(fill.nots) & t.effective_tags()]
     dev = branch_name(dev_branch())
     rng = random.Random(fill.seed)
     cost = lambda t: estimate(t, runs, run.limits)  # noqa: E731
     left = run.left() or 0.0
-    picks = pick_filler(pool, Actuality(runs.path.parent).of(dev), cost, left, rng)
+    picks = pick_filler(pool, Actuality(runs.path.parent).of(dev), cost, left, rng,
+                        usable=lambda t: not runs.proven(t.id))
     if not picks:
-        print(f"filler at {runs.head}: no test to pick (every one is selected, passed on this code, very-slow or "
-              "unmeasured)")
+        print(f"filler at {runs.head}: no test to pick (every one is selected, passed on this code, very-slow, "
+              "unmeasured or excluded by --not)")
         return
     planned = sum(map(cost, picks))
     window = left if planned <= left else max(left, sum(t.allowed(run.limits) for t in picks))
@@ -1047,9 +1107,9 @@ def filler(fill: Fill, chosen: list[Test], runs: Runs, run: Run, changed: list[s
           f"{fill.seed}), window {window:.1f}s{grown}; its outcomes never change the exit code", flush=True)
     frun = Run(window, run.limits, run.cap)
     order = shuffled(picks, rng)
-    results = execute(order, runs, frun, clean=not changed)
+    results = execute(order, runs, frun, clean=True)
     costs = group_costs(order, results, frun)
-    report_moved(settle(order, runs, frun.limits, results), runs, changed)
+    report_moved(settle(order, runs, frun.limits, results), runs, [])
     for t in order:
         r = results[t.id]
         if r["result"] == "failed" and not frun.over.is_set():
@@ -1057,21 +1117,45 @@ def filler(fill: Fill, chosen: list[Test], runs: Runs, run: Run, changed: list[s
             if alone["result"] in OK:
                 r["order"] = True
     lines = []
+    lock = runs.path.parent / "faster.lock"
     for t in order:
         r = results[t.id]
         if r.get("order"):
-            lines.append(f"filler order-dependent: {t.id} at {runs.head} (failed in the shuffled order, passed alone: "
-                         "it leaks state or needs another test's)")
+            lines.append(f"filler order-dependent: {t.id} at {runs.head}" + drafted(draft_task(
+                LEAKS.format(t.id), leaks_body(t, runs.head, fill.seed), lock), LEAKS.format(t.id)))
         elif r["result"] in ("failed", "missing"):
-            lines.append(f"filler {r['result']}: {t.id} at {runs.head}")
+            lines.append(f"filler {r['result']}: {t.id} at {runs.head}" + drafted(draft_task(
+                FIX.format(t.id), fix_body(t, runs.head, r["result"], fill.seed), lock), FIX.format(t.id)))
         elif r["result"] == TOO_SLOW:
             lines.append(f"filler too-slow: {t.id} at {runs.head}{why_slow(r)}")
         elif r["result"] == TIMEOUT:
             lines.append(f"filler killed by the window, not recorded: {t.id}")
     ok = sum(1 for r in results.values() if r["result"] in OK)
     print("\n".join(lines + [f"filler: {ok} passed or skipped, {len(results) - ok} not"]))
-    if not changed:
-        keep(runs, results, costs, branch)
+    keep(runs, results, costs, branch, filler=True)
+    print_group_costs(costs)
+
+
+def drafted(made: str | None, title: str) -> str:
+    """`; draft task #N: ...` after a filler line; without a task, how to add it by hand."""
+    if made is None or made.startswith("no task made"):
+        return (f"; {made or 'no tasks bundle'}: add it by hand, `python _echo/echo.py run tasks add \"{title}\" "
+                "--label tests`")
+    return f"; {made}"
+
+
+def fix_body(t: Test, commit: str, result: str, seed: int) -> str:
+    return (f"Test {t.id} ({t.file}) {result} at commit {commit}, run by the filler (tests picked into a run's time "
+            f"left; shuffled with seed {seed}) and again alone right after. Find out whether the code or the test is "
+            "wrong and fix that cause; never loosen or skip the test.")
+
+
+def leaks_body(t: Test, commit: str, seed: int) -> str:
+    return (f"Test {t.id} ({t.file}) failed at commit {commit} in the filler's shuffled order (seed {seed}; `python "
+            f"_echo/echo.py run tests run --fill --seed {seed}` with the same picks repeats it) and passed run alone "
+            "right after: its result depends on the order. It leaks state to the tests after it, or needs state a "
+            "test before it left. Make it (and the tests it meets) clean up after themselves and set up what they "
+            "need.")
 
 
 def cmd_merged(branch: str, into: str, conflicts: bool) -> int:
@@ -1081,7 +1165,12 @@ def cmd_merged(branch: str, into: str, conflicts: bool) -> int:
     if branch == into:
         raise TestsError(f"{branch} merged into itself")
     decay = (DECAY_CONFLICTS if conflicts else DECAY) if into == dev else None
-    lost = Actuality(journal()).merged(branch, into, decay, from_dev=branch == dev)
+    tip = next((c for c in (git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}", check=False)
+                            for ref in (branch, f"origin/{branch}")) if c), None)
+    lost = Actuality(journal()).merged(branch, into, decay, from_dev=branch == dev, tip=tip)
+    if lost is None:
+        print(f"{branch}{f' at {tip[:10]}' if tip else ''} was already merged into {into}: nothing changes")
+        return 0
     what = f"; {lost} test(s) not run in {branch} lost {decay:g}" if decay else \
         " (not the dev branch: nothing decays)"
     print(f"{into} took the highest actuality of each test from {branch}{what}")
@@ -1243,7 +1332,7 @@ def main(argv: list[str] | None = None) -> int:
             branch = branch_name(args.branch or dev_branch())
             return cmd_list(tests, runs, args.json, branch, Actuality(runs.path.parent).of(branch))
         if args.cmd == "run":
-            fill = Fill(everything, random.randrange(10 ** 6) if args.seed is None else args.seed) \
+            fill = Fill(everything, random.randrange(10 ** 6) if args.seed is None else args.seed, tuple(nots)) \
                 if args.fill else None
             branch = branch_name(args.branch) if args.branch else current_branch()
             return cmd_run(tests, runs, args.force, args.budget, branch, fill)

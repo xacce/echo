@@ -12,11 +12,11 @@ perf: proves performance
 exclusive: its group runs in the exclusive pass, after the parallel parts (alone, not in a shared part)
 group: tests prepared together (a unittest class, an NUnit/xUnit fixture) are one group; a parallel run never splits one (an exclusive member takes the whole group to the exclusive pass); a new test goes into the group whose preparation it uses; tests clean up after themselves
 group cost: printed after a run: wall time and the sum of its tests' times, ratio only when the tests took >=0.5s (interpreter startup is not "preparation"); runs.jsonl keeps a group record (adapter, group, wall, sum) -> the next split weighs a group by max(sum, last wall); wall times share the run's load, compare within one quiet run; adapter reports no wall time -> no line
-run: python _echo/echo.py run tests run [--tag T] [--not T] [--task] [--id ID] [--budget S] [--fill]; same-code passed tests !rerun
+run: python _echo/echo.py run tests run [--tag T] [--not T] [--task] [--id ID] [--budget S] [--fill] [--seed N] [--branch B]; same-code passed tests !rerun; prints `actuality set on BRANCH`
 actuality: 0..1 per test per branch (actuality.json next to runs.jsonl); recorded finished run (passed|failed|too-slow|skipped) -> 1 on current branch; killed, uncommitted, detached HEAD (no --branch) -> no change
-merged: python _echo/echo.py run tests merged BRANCH --into INTO [--conflicts]; the merger calls it (squash = no ancestry); INTO = max per test; into dev only: each test not run in BRANCH -0.1 (-0.2 conflicts), floor 0
-fill: run --fill (needs --budget) fills time left after selection: lowest actuality on dev first, its group up to 50% of time left, then next group; never very-slow/unmeasured; min 3 (window grows); shuffled (--seed N repeats)
-filler outcomes !change exit code: read lines `filler failed|order-dependent|too-slow: ID at COMMIT`; killed by window = not recorded
+merged: python _echo/echo.py run tests merged BRANCH --into INTO [--conflicts]; the merger calls it (squash = no ancestry), in the clone where BRANCH's tests ran; INTO = max per test; into dev only: each test not run in BRANCH -0.1 (-0.2 conflicts), floor 0; same merge again = no change
+fill: run --fill (needs --budget) fills time left after selection, only on clean tree after green pass in budget: lowest actuality on dev first, its group up to 50% of time left, then next group; never very-slow/unmeasured/--not; min 3 (window grows); shuffled (--seed N repeats)
+filler outcomes !change exit code; filler records !prove, !fail check; failed -> draft `fix test ID`, order-dependent -> draft `test ID leaks state`, with commit; lines `filler failed|order-dependent|too-slow: ID at COMMIT`; killed by window = not recorded
 budget: run over S seconds -> killed, exit 3; long runs borrow free slots in parallel by themselves
 run list: python _echo/echo.py run tests list [--json] [--branch B]; shows measured speed + median/tags/group/state/runs/actuality on B (default dev); --json has id/file/tags/group/speed/median/measured/state/runs/actuality/problems
 help: run tests --help

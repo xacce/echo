@@ -71,14 +71,18 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - Tests: every fast, medium and slow test, and every test tagged `staging` (a new tag: required at release),
   budget 30 minutes. very-slow: not here.
 - Over 30 minutes: its job is to make the tests faster in its slot, commit, run again; 3 rounds, then blocked.
-- Green: dev is merged into staging; core makes the version and fires `echo:new-version`.
+- Green: dev is merged into staging; core makes the version (`echo.py new-version`, built): tag `v<version>` on
+  HEAD, fire `echo:new-version` (subscribers may commit and move the tag, never push), push staging and the tag
+  (the core is the only one that pushes), fire `echo:version-published`. A failed subscriber or push leaves the
+  version pending until `new-version --resume`; README, section Versions, is the full flow.
 - Versioning schemes are core's, chosen in `_echo/config.json`: `semver` (major/minor/patch: the release agent
   picks the bump from what came into dev, unless a project script gives it), `calver` (date, plus a counter
   within a day), `counter` (1, 2, 3...). The version is the tag `v<version>` on staging. echo: `semver`, the
   bump from its migrations, as `release.py` does now.
-- Projects subscribe to `echo:merged-dev` and `echo:new-version` with their scripts (triggers, like
-  `echo:pre-pr`). echo's own script: what `scripts/release.py` does today (migrations/unreleased -> the
-  version's folder, tag) plus a GitHub release with the migrations.
+- Projects subscribe to `echo:merged-dev`, `echo:new-version` and `echo:version-published` with their scripts
+  (triggers, like `echo:pre-pr`). echo's own script `scripts/release.py`: on `echo:new-version` migrations/unreleased
+  -> the version's folder, VERSION (an output of the tags), commit, tag moved onto it; on `echo:version-published`
+  a GitHub release with the migrations.
 
 ### Actuality tasks (task type `tests-refresh`)
 

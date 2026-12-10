@@ -145,10 +145,9 @@ PRs go into it. The staging branch is the publishing one: what lands in it is a 
 main branch, so a project that sets nothing works as before. A branch must exist on origin (a missing one is
 reported with the `git push` that creates it, an unreachable origin as itself). `dev` and `staging` are read; a role
 a newer config adds is ignored by an older core. The setting lives in the main checkout's `_echo/config.json`, like
-`pr.gh_user`, not in a slot's older copy. For now only the dev branch is used; staging is read and validated (a PR
-may not be opened from it either) but nothing moves work from dev to staging yet (that is the release step, built
-next), so with dev apart from main a release still publishes main as it was. Plain pushes (the pre-push check) are
-allowed to main and the dev branch, not to a staging branch other than main.
+`pr.gh_user`, not in a slot's older copy. A PR may not be opened from the staging branch; `new-version` makes a
+version there (see Versions). Plain pushes (the pre-push check) are allowed to main, the dev branch and the staging
+branch (`new-version` pushes it), not to task branches.
 
 ## Versions
 
@@ -178,12 +177,15 @@ prints. On the staging branch it makes it, in this order, and the core is the on
    unpushed, HEAD not a version yet (of any scheme).
 2. The tag `v<version>` on HEAD, then `echo:new-version VERSION COMMIT`. A subscriber may commit on top (a changelog,
    a version file) and move the tag onto its commit; it never pushes.
-3. The staging branch and the tag pushed to origin (past the pre-push check).
+3. The staging branch and the tag pushed to origin. A rejected push leaves the version pending, as below.
 4. `echo:version-published VERSION COMMIT` (COMMIT: where the tag is now): what goes out after the push, e.g. a
    GitHub release.
 
-A failed `echo:new-version` subscriber leaves the version made here and unpushed: every later `new-version` on staging
-says so, until `new-version --resume VERSION` fires `echo:new-version` again, pushes and publishes. A failed
+A failed `echo:new-version` subscriber or a rejected push leaves the version made here and not on origin (pending):
+every later `new-version` on staging refuses and names it (`--dry-run` prints the number and names it on stderr;
+offline it reads no origin), until `new-version --resume VERSION` fires `echo:new-version` again, pushes and
+publishes. `--resume` takes only that pending version (without origin: the newest one), never one origin has. A
+version tag that sits on another commit here than on origin stops `new-version` until it agrees. A failed
 `echo:version-published` subscriber happens after the push: the version is out, and the command prints the
 `trigger run echo:version-published -- VERSION COMMIT` that publishes again. A rerun fires every subscriber of the
 event, not only the failed one, so each must skip what it has already done.

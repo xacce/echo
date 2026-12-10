@@ -8,3 +8,7 @@ version only); on the staging branch it tags HEAD `v<version>`, fires `echo:new-
 move the tag, never push), pushes the branch and the tag, then fires `echo:version-published`. Subscribers may run
 again after a failure and must skip what they did. Nothing changes until a project sets `versioning`; to use it, add
 the key and bind scripts with `python _echo/echo.py trigger add echo:new-version scripts/NAME.py`.
+
+Bundle pr 7: the pre-push check also lets the staging branch through (`new-version` pushes it). Update it:
+
+    python _echo/echo.py bundle upgrade pr

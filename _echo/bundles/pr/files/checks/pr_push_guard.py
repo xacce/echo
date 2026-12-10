@@ -1,4 +1,5 @@
-"""Branches are pushed only by `pr open` (it sets ECHO_PR_PUSH=1). The main and dev branches, tags and deletions pass."""
+"""Branches are pushed only by `pr open` (it sets ECHO_PR_PUSH=1). The main, dev and staging branches (`new-version`
+pushes a version with staging), tags and deletions pass."""
 import os
 import sys
 from pathlib import Path
@@ -16,7 +17,8 @@ if os.environ.get(PUSH_ENV) == "1":
 # A guard that cannot read its settings guards nothing: a broken branches setting or an unreadable main lets every
 # push through, as documented.
 try:
-    shared = {f"refs/heads/{main_branch(Path.cwd())}", f"refs/heads/{project_branch(Path.cwd(), 'dev')}"}
+    shared = {f"refs/heads/{main_branch(Path.cwd())}",
+              *(f"refs/heads/{project_branch(Path.cwd(), role)}" for role in ("dev", "staging"))}
 except Exception as e:
     print(f"echo pr_push_guard: skipped, {e}", file=sys.stderr)
     sys.exit(0)

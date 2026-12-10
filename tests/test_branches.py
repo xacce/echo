@@ -133,7 +133,7 @@ class PrBranchTests(unittest.TestCase):
         r = self.echo("run", "pr", "open", "--title", "F")
         self.assertIn("not on a task branch (on release/next)", r.stderr)
 
-    def test_push_guard_allows_main_and_dev_only(self):
+    def test_push_guard_allows_main_dev_and_staging_only(self):
         self.config("develop", "release/next")
         git(self.repo, "switch", "-q", "-c", "develop")
         self.commit("d.txt")
@@ -143,7 +143,11 @@ class PrBranchTests(unittest.TestCase):
         git(self.repo, "switch", "-q", "-c", "release/next")
         r = subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "release/next"],
                            capture_output=True, text=True)
-        self.assertIn("push of release/next only through", r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # staging: `new-version` pushes a version there
+        git(self.repo, "switch", "-q", "-c", "task/held")
+        r = subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "task/held"],
+                           capture_output=True, text=True)
+        self.assertIn("push of task/held only through", r.stdout + r.stderr)
         (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "-x"}}', encoding="utf-8")
         git(self.repo, "switch", "-q", "-c", "task/free")
         r = subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "task/free"],

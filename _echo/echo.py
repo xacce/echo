@@ -189,31 +189,39 @@ def _new_version(proj, args) -> int:
     here = gitinfo.git(proj.root, "branch", "--show-current")
     if args.resume:
         versions.staging_here(proj)
-        versions.prepare(proj, staging, strict=False, resume=args.resume)  # a failed subscriber may leave changes
+        pending = versions.prepare(proj, staging, strict=False)  # a failed subscriber may leave changes
         v = args.resume
-        commit, errors = versions.resume(proj, v)
+        commit, errors = versions.resume(proj, v, pending)
     elif args.dry_run or here != staging:
-        if here == staging:
-            versions.prepare(proj, staging, strict=False)
-        print(versions.next_of(proj, args.bump))
+        print(versions.next_of(proj, args.bump))  # read-only: the local tags, no network
         if here != staging:
             print(f"echo: only printed: versions are made on the staging branch {staging}", file=sys.stderr)
+        else:
+            try:
+                pending = versions.pending_version(proj)
+            except EchoError as e:
+                print(f"echo: origin not read: {e}", file=sys.stderr)
+            else:
+                if pending:
+                    print(f"echo: {versions.pending_message(pending)}", file=sys.stderr)
         return 0
     else:
-        versions.prepare(proj, staging)
+        pending = versions.prepare(proj, staging)
+        if pending:
+            raise EchoError(versions.pending_message(pending))
         versions.check_head(proj)
         v = versions.next_of(proj, args.bump)
         commit, errors = versions.make(proj, v)
     print(v, flush=True)
-    print(f"echo: v{v} at {commit[:12]}", file=sys.stderr)
     if errors:
         for e in errors:
             print(f"FAIL {e}\n", file=sys.stderr)
-        print(f"echo: {versions.pending_message(v)}", file=sys.stderr)
+        now = gitinfo.verify_sha(proj.root, f"v{v}")
+        print(f"echo: v{v} is at {now[:12]}; {versions.pending_message(v)}", file=sys.stderr)
         return 1
     pushed, commit, errors = versions.publish(proj, v)
-    if pushed:
-        print(f"echo: pushed {staging} and v{v}", file=sys.stderr)
+    print(f"echo: v{v} at {commit[:12]}" + (f", pushed with {staging}" if pushed else ", no origin: not pushed"),
+          file=sys.stderr)
     if errors:
         for e in errors:
             print(f"FAIL {e}\n", file=sys.stderr)

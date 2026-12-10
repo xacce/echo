@@ -23,6 +23,19 @@ with open(os.path.join(os.environ["ECHO_ROOT"], "fired.txt"), "a", encoding="utf
 sys.exit(1 if os.environ.get("FAIL_ON") == os.environ["ECHO_TRIGGER"] else 0)
 """
 
+# a subscriber that does what a changelog step would: commits on top and moves the tag onto its commit
+MOVING_SUBSCRIBER = """import os, subprocess, sys
+root = os.environ["ECHO_ROOT"]
+with open(os.path.join(root, "fired.txt"), "a", encoding="utf-8") as f:
+    f.write(" ".join([os.environ["ECHO_TRIGGER"], *sys.argv[1:]]) + "\\n")
+if os.environ["ECHO_TRIGGER"] == "echo:new-version":
+    v = sys.argv[1]
+    with open(os.path.join(root, "CHANGELOG"), "a", encoding="utf-8") as f:
+        f.write(v + "\\n")
+    for args in (["add", "CHANGELOG"], ["commit", "-q", "-m", "release v" + v], ["tag", "-f", "v" + v, "HEAD"]):
+        subprocess.run(["git", "-C", root, *args], check=True, capture_output=True)
+"""
+
 # gh: logs every call; keeps the releases it made next to the log; FAKE_GH_FAIL_ONCE fails one create
 FAKE_GH = """import json, os, sys
 args = sys.argv[1:]
@@ -160,28 +173,107 @@ class NewVersionTests(unittest.TestCase):
         head = self.work()
         r = self.cli()
         self.assertEqual((r.returncode, r.stdout), (0, "1.3.0\n"), r.stderr)
-        self.assertIn("pushed main and v1.3.0", r.stderr)
+        self.assertIn(f"v1.3.0 at {head[:12]}, pushed with main", r.stderr)
         self.assertEqual(self.fired(), f"echo:new-version 1.3.0 {head}\necho:version-published 1.3.0 {head}\n")
         self.assertEqual(out(bare, "rev-parse", "v1.3.0^{commit}"), head)
         self.assertEqual(out(bare, "rev-parse", "main"), head)
         r = self.cli()
         self.assertEqual((r.returncode, r.stdout), (1, ""))
-        self.assertIn("HEAD is already v1.3.0", r.stderr)
+        self.assertIn("HEAD is already v1.3.0: nothing new to version", r.stderr)
+        self.assertNotIn("--resume", r.stderr)
+
+    def test_the_success_line_names_the_commit_a_subscriber_moved_the_tag_to(self):
+        bare = with_origin(self, self.root)
+        self.work()
+        write(self.root / "_echo/scripts/sub.py", MOVING_SUBSCRIBER)
+        git(self.root, "commit", "-qam", "a subscriber that commits")
+        r = self.cli()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        moved = out(self.root, "rev-parse", "v1.3.0^{commit}")
+        self.assertEqual(out(self.root, "log", "-1", "--format=%s"), "release v1.3.0")
+        self.assertEqual(out(self.root, "rev-parse", "HEAD"), moved)
+        self.assertIn(f"v1.3.0 at {moved[:12]}, pushed with main", r.stderr)
+        self.assertEqual(out(bare, "rev-parse", "v1.3.0^{commit}"), moved)
+
+    def test_resume_takes_only_the_pending_version(self):
+        bare = with_origin(self, self.root)
+        released = self.work()
+        self.assertEqual(self.cli().returncode, 0)
+        self.work()
+        for v, why in (("1.3.0", "v1.3.0 is on origin already: nothing to resume"),
+                       ("1.2.3", "v1.2.3 is on origin already"), ("9.9.9", "no tag v9.9.9 here")):
+            r = self.cli("--resume", v)
+            self.assertEqual((r.returncode, r.stdout), (1, ""), v)
+            self.assertIn(why, r.stderr)
+        self.assertEqual(out(self.root, "rev-parse", "v1.3.0^{commit}"), released)
+        self.assertEqual(out(bare, "rev-parse", "v1.3.0^{commit}"), released)
+        self.assertEqual(self.fired().count("echo:new-version"), 1)
+
+    def test_a_tag_that_differs_from_origin_stops_new_version(self):
+        with_origin(self, self.root)
+        head = self.work()
+        git(self.root, "tag", "-f", "v1.2.3", head)
+        r = self.cli()
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn(f"v1.2.3 is at {head[:12]} here but at", r.stderr)
+        self.assertEqual(self.fired(), "")
+
+    def test_a_rejected_push_leaves_the_version_pending_and_resume_pushes_it(self):
+        bare = with_origin(self, self.root)
+        hook = bare / "hooks/pre-receive"
+        hook.write_text('#!/bin/sh\n[ -f "$GIT_DIR/rejected" ] && exit 0\ntouch "$GIT_DIR/rejected"\n'
+                        'echo "origin says no"\nexit 1\n', encoding="utf-8", newline="\n")
+        hook.chmod(0o755)
+        head = self.work()
+        r = self.cli()
+        self.assertEqual((r.returncode, r.stdout), (1, "1.3.0\n"))
+        self.assertIn("origin says no", r.stderr)
+        self.assertIn("v1.3.0 was made here and is not on origin", r.stderr)
+        self.assertEqual(out(bare, "tag", "-l"), "v1.2.3")
+        self.assertNotIn("version-published", self.fired())
+        r = self.cli()
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("new-version --resume 1.3.0", r.stderr)
+        r = self.cli("--resume", "1.3.0")
+        self.assertEqual((r.returncode, r.stdout), (0, "1.3.0\n"), r.stderr)
+        self.assertEqual(out(bare, "rev-parse", "v1.3.0^{commit}"), head)
+        self.assertEqual(self.fired().splitlines()[-1], f"echo:version-published 1.3.0 {head}")
+
+    def test_without_origin_the_version_is_made_and_published_here(self):
+        head = self.work()
+        r = self.cli(FAIL_ON="echo:new-version")
+        self.assertEqual((r.returncode, r.stdout), (1, "1.3.0\n"))
+        self.assertIn("--resume 1.3.0", r.stderr)
+        r = self.cli("--resume", "1.2.3")
+        self.assertIn("v1.2.3 is not the newest version here (v1.3.0)", r.stderr)
+        r = self.cli("--resume", "1.3.0")
+        self.assertEqual((r.returncode, r.stdout), (0, "1.3.0\n"), r.stderr)
+        self.assertIn("no origin: not pushed", r.stderr)
+        self.assertEqual(self.fired().splitlines()[-2:], [f"echo:new-version 1.3.0 {head}",
+                                                          f"echo:version-published 1.3.0 {head}"])
+
+    def test_dry_run_on_staging_reads_no_network_and_names_a_pending_version(self):
+        git(self.root, "remote", "add", "origin", str(self.root.parent / f"{self.root.name}-gone.git"))
+        r = self.cli("--dry-run")
+        self.assertEqual((r.returncode, r.stdout), (0, "1.3.0\n"), r.stderr)
+        self.assertIn("origin not read", r.stderr)
 
     def test_a_failed_subscriber_leaves_the_version_pending_until_resumed(self):
         bare = with_origin(self, self.root)
         head = self.work()
         r = self.cli("--bump", "major", FAIL_ON="echo:new-version")
         self.assertEqual((r.returncode, r.stdout), (1, "2.0.0\n"))
-        self.assertIn("v2.0.0 was made here and is not pushed", r.stderr)
+        self.assertIn(f"v2.0.0 is at {head[:12]}; v2.0.0 was made here and is not on origin", r.stderr)
         self.assertIn("new-version --resume 2.0.0", r.stderr)
         self.assertEqual(out(self.root, "tag", "-l", "v2*"), "v2.0.0")
         self.assertEqual(out(bare, "tag", "-l", "v2*"), "")
         self.assertNotIn("version-published", self.fired())
-        for args in (["--dry-run"], []):
-            r = self.cli(*args)
-            self.assertEqual((r.returncode, r.stdout), (1, ""), args)
-            self.assertIn("v2.0.0 was made here and is not pushed", r.stderr)
+        r = self.cli("--dry-run", "--bump", "patch")
+        self.assertEqual((r.returncode, r.stdout), (0, "2.0.1\n"), r.stderr)
+        self.assertIn("v2.0.0 was made here and is not on origin", r.stderr)
+        r = self.cli()
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("v2.0.0 was made here and is not on origin", r.stderr)
         r = self.cli("--resume", "2.0.0")
         self.assertEqual((r.returncode, r.stdout), (0, "2.0.0\n"), r.stderr)
         self.assertEqual(out(bare, "rev-parse", "v2.0.0^{commit}"), head)
@@ -334,6 +426,14 @@ class EchoReleaseTests(unittest.TestCase):
         r = self.run_release()
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertIn("HEAD is already v1.3.0", r.stderr)
+        # the subscriber run again on a released version, after a later commit: the tag stays where it was released
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "later")
+        r = subprocess.run([sys.executable, "_echo/echo.py", "trigger", "run", "echo:new-version", "--", "1.3.0", head],
+                           cwd=self.root, capture_output=True, text=True, env=self.gh_env())
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("v1.3.0 is on origin already: it is released, not moved onto HEAD", r.stdout)
+        self.assertEqual(out(self.root, "rev-parse", "v1.3.0^{commit}"), head)
+        self.assertEqual(out(self.root, "log", "-1", "--format=%s"), "later")
 
     def test_a_failed_github_release_is_reported_apart_and_its_rerun_publishes_once(self):
         r = self.run_release(FAKE_GH_FAIL_ONCE=str(self.gh_dir / "failed-once"))

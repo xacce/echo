@@ -72,11 +72,14 @@ def new_version(version: str, commit: str) -> None:
         except EchoError as e:
             sys.exit(f"release: {e}")
     echo("echo.py", "install", ".")
-    echo("_echo/echo.py", "migrations", "done")
+    if versions.migrated(Project(root)) != version:  # `done` journals an event: a rerun would commit again
+        echo("_echo/echo.py", "migrations", "done")
     git("add", "-A", *[p for p in ADD if (root / p).exists()])
     if git("diff", "--cached", "--name-only"):
         git("commit", "-q", "-m", f"release {tag}")
     if git("rev-parse", f"{tag}^{{commit}}") != git("rev-parse", "HEAD"):
+        if versions.has_origin(root) and git("ls-remote", "--tags", "origin", f"refs/tags/{tag}"):
+            sys.exit(f"release: {tag} is on origin already: it is released, not moved onto HEAD")
         git("merge-base", "--is-ancestor", tag, "HEAD")
         git("tag", "-f", tag, "HEAD")
 

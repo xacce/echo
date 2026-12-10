@@ -114,26 +114,21 @@ def unreleased_bump(root: Path) -> str:
     return max((check_migration(f)[0] for f in _unreleased(root)), key=BUMPS.index)
 
 
-def release(root: Path, version: str | None = None) -> tuple[str, list[str]]:
-    """Moves migrations/unreleased/* to migrations/<new version>/ and writes VERSION. Returns (version, files).
-    `version`: the version the core made from the `v*` tags; it must be the highest other tag with the bump, and
-    VERSION becomes it (VERSION is an output, never the base). Without it: VERSION with the bump."""
+def release(root: Path, version: str) -> list[str]:
+    """Moves migrations/unreleased/* to migrations/<version>/ and writes VERSION. Returns the files. `version`: the
+    one the core made from the `v*` tags; it must be the highest other tag with the bump. VERSION is an output, never
+    the base."""
     files = _unreleased(root)
     bump = unreleased_bump(root)
-    if version is None:
-        new = bumped(read_version(root / "VERSION"), bump)
-    else:
-        prev = show(max((parse(t) for t in version_tags(root) if t != version and VERSION_RE.match(t)),
-                        default=(0, 0, 0)))
-        if bumped(prev, bump) != version:
-            raise EchoError(f"the highest tag v{prev} with the bump {bump} gives {bumped(prev, bump)}, not {version}")
-        new = version
-    dst = root / "migrations" / new
+    prev = show(max((parse(t) for t in version_tags(root) if t != version and VERSION_RE.match(t)), default=(0, 0, 0)))
+    if bumped(prev, bump) != version:
+        raise EchoError(f"the highest tag v{prev} with the bump {bump} gives {bumped(prev, bump)}, not {version}")
+    dst = root / "migrations" / version
     dst.mkdir(parents=True)
     for f in files:
         f.rename(dst / f.name)
-    write_text(root / "VERSION", new + "\n")
-    return new, [f.name for f in files]
+    write_text(root / "VERSION", version + "\n")
+    return [f.name for f in files]
 
 
 # --- installed project ----------------------------------------------------------------------------------------
@@ -175,7 +170,6 @@ SCHEME_RES = {"semver": VERSION_RE, "calver": re.compile(r"^(\d{4})\.(\d{2})\.(\
               "counter": re.compile(r"^([1-9]\d*)$")}
 NEW_VERSION = "echo:new-version"
 VERSION_PUBLISHED = "echo:version-published"
-PUSH_ENV = "ECHO_PR_PUSH"  # the pre-push check lets a push with it through (the pr bundle's `pr open` sets it too)
 
 
 def versioning(project) -> tuple[str, list[str] | None]:
@@ -255,37 +249,64 @@ def staging_here(project) -> str:
 
 
 def pending_message(version: str) -> str:
-    return (f"v{version} was made here and is not pushed: its {NEW_VERSION} subscribers failed. Fix them, then "
-            f"`python _echo/echo.py new-version --resume {version}`")
+    return (f"v{version} was made here and is not on origin: fix what failed, then "
+            f"`python _echo/echo.py new-version --resume {version}` (if origin dropped it on purpose: "
+            f"`git tag -d v{version}`)")
 
 
-def prepare(project, staging: str, strict: bool = True, resume: str | None = None) -> None:
-    """On the staging branch: origin's tags known, the branch not behind origin, no version made here and left
-    unpushed (but `resume`); `strict` (a version is made): nothing uncommitted."""
+def origin_tags(root: Path) -> dict[str, str]:
+    """Origin's `v*` tags: version -> commit (an annotated tag's peeled commit)."""
+    out = {}
+    for line in gitinfo.git(root, "ls-remote", "--tags", "origin", "v*").splitlines():
+        sha, _, ref = line.partition("\t")
+        name = ref.removeprefix("refs/tags/")
+        if name.endswith("^{}"):
+            out[name[1:-3]] = sha
+        else:
+            out.setdefault(name[1:], sha)
+    return out
+
+
+def pending_version(project) -> str | None:
+    """With origin: the highest version tag here, when origin lacks it (made here, not pushed); refused when a
+    version tag sits on another commit here than on origin. Without origin: None (nothing is pushed)."""
+    root = project.root
+    if not has_origin(root):
+        return None
+    scheme, _ = versioning(project)
+    remote = origin_tags(root)
+    local = {v: gitinfo.verify_sha(root, f"v{v}") for v in version_tags(root) if scheme_key(scheme, v)}
+    for v, commit in local.items():
+        if v in remote and remote[v] != commit:
+            raise EchoError(f"v{v} is at {commit[:12]} here but at {remote[v][:12]} on origin: "
+                            f"`git fetch -f origin tag v{v}` takes origin's")
+    top = max(local, key=lambda v: scheme_key(scheme, v), default=None)
+    return top if top is not None and top not in remote else None
+
+
+def prepare(project, staging: str, strict: bool = True) -> str | None:
+    """On the staging branch, before a version is made or resumed: (`strict`) nothing uncommitted; with origin:
+    version tags agree with origin's, origin's tags fetched, the branch not behind origin. Returns the pending
+    version (`pending_version`)."""
     root = project.root
     if strict and gitinfo.git(root, "status", "--porcelain", "--untracked-files=no"):
         raise EchoError("uncommitted changes: commit them first")
     if not has_origin(root):
-        return
+        return None
+    pending = pending_version(project)
     gitinfo.git(root, "fetch", "-q", "--tags", "origin")
     ref = gitinfo.fetch_branch(root, staging, "staging")
     if subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ref, "HEAD"]).returncode != 0:
         raise EchoError(f"{staging} is behind {ref}: pull first")
-    scheme, _ = versioning(project)
-    remote = {line.rsplit("/", 1)[-1].removesuffix("^{}")[1:]
-              for line in gitinfo.git(root, "ls-remote", "--tags", "origin", "v*").splitlines()}
-    unpushed = sorted((v for v in version_tags(root) if scheme_key(scheme, v) and v not in remote and v != resume),
-                      key=lambda v: scheme_key(scheme, v))
-    if unpushed:
-        raise EchoError(pending_message(unpushed[-1]))
+    return pending
 
 
-def check_head(project) -> None:
+def check_head(project, pending: str | None = None) -> None:
     """HEAD carries no version tag yet (of any scheme: a scheme switch does not version a commit twice)."""
     on_head = version_tags(project.root, "HEAD")
     if on_head:
-        raise EchoError(f"HEAD is already v{on_head[0]}: nothing new to version (if its {NEW_VERSION} subscribers "
-                        f"failed: `python _echo/echo.py new-version --resume {on_head[0]}`)")
+        raise EchoError(pending_message(on_head[0]) if on_head[0] == pending else
+                        f"HEAD is already v{on_head[0]}: nothing new to version")
 
 
 def next_of(project, bump: str | None = None) -> str:
@@ -308,13 +329,25 @@ def make(project, version: str) -> tuple[str, list[str]]:
     return commit, triggers.run(project, NEW_VERSION, [version, commit])
 
 
-def resume(project, version: str) -> tuple[str, list[str]]:
-    """Fires `echo:new-version` again for `v<version>` made here (its subscribers failed): VERSION and the commit
-    the tag is on. Every subscriber runs again, so each must skip what it has done."""
+def resume(project, version: str, pending: str | None) -> tuple[str, list[str]]:
+    """Fires `echo:new-version` again for the version made here and not pushed (`pending`, from `prepare`); without
+    origin, for the highest version here. Every subscriber runs again, so each must skip what it has done."""
+    root = project.root
     staging_here(project)
-    if version not in version_tags(project.root):
-        raise EchoError(f"no tag v{version} here to resume")
-    commit = gitinfo.verify_sha(project.root, f"v{version}")
+    if version not in version_tags(root):
+        raise EchoError(f"no tag v{version} here: nothing to resume")
+    if has_origin(root):
+        if version in origin_tags(root):
+            raise EchoError(f"v{version} is on origin already: nothing to resume")
+        if version != pending:
+            raise EchoError(f"v{version} is not the version made here and left unpushed"
+                            f"{f' (that is v{pending})' if pending else ''}: nothing to resume")
+    else:
+        scheme, _ = versioning(project)
+        top = max((v for v in version_tags(root) if scheme_key(scheme, v)), key=lambda v: scheme_key(scheme, v))
+        if version != top:
+            raise EchoError(f"v{version} is not the newest version here (v{top}): nothing to resume")
+    commit = gitinfo.verify_sha(root, f"v{version}")
     return commit, triggers.run(project, NEW_VERSION, [version, commit])
 
 
@@ -327,9 +360,8 @@ def publish(project, version: str) -> tuple[bool, str, list[str]]:
     pushed = has_origin(root)
     if pushed:
         r = subprocess.run(["git", "-C", str(root), "push", "-q", "origin", staging, f"refs/tags/v{version}"],
-                           capture_output=True, text=True, env={**os.environ, PUSH_ENV: "1"})
+                           capture_output=True, text=True)
         if r.returncode != 0:
             raise EchoError(f"git push origin {staging} v{version}: {(r.stderr or r.stdout).strip()}\n"
-                            f"v{version} is made here, not pushed: push them, then "
-                            f"`python _echo/echo.py trigger run {VERSION_PUBLISHED} -- {version} {commit}`")
+                            + pending_message(version))
     return pushed, commit, triggers.run(project, VERSION_PUBLISHED, [version, commit])

@@ -159,6 +159,16 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("release", "1"), [1])
         self.assertIn("a task needs a model", self.run_tasks("add", "Plain", check=False, model=False).stderr)
 
+    def test_a_type_s_default_tier_is_given_when_no_model_is_named(self):
+        (self.repo / "_echo/scripts/tasks.d/own.json").write_text(
+            json.dumps({"default_tier": {"release": "senior"}}), encoding="utf-8")
+        self.out("add", "Release", "--type", "release", model=False)
+        self.out("add", "Cheap release", "--type", "release", "--tier", "middle", model=False)
+        self.out("add", "Direct", "--type", "release", "--field", "agent=codex", "--field", "model=gpt-5", model=False)
+        self.assertEqual([self.js("show", str(i))["fields"] for i in (1, 2, 3)],
+                         [{"tier": "senior"}, {"tier": "middle"}, {"agent": "codex", "model": "gpt-5"}])
+        self.assertIn("a task needs a model", self.run_tasks("add", "Plain", check=False, model=False).stderr)
+
     def test_tier_missing_gives_a_tier_to_old_tasks_only(self):
         (self.repo / "_echo/scripts/tasks.d/own.json").write_text(json.dumps({"own_model": ["tests"]}), encoding="utf-8")
         self.out("add", "Old", "--tier", "senior")

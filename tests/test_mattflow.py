@@ -705,7 +705,6 @@ class MattFlowLocalChainTests(unittest.TestCase):
 
 class MattFlowBundleFixtures(MattFlowFixtures):
     """The same project with the tests bundle: the tests run as tasks, never in the agents' sessions."""
-    """The chain with the tests bundle: the tests run as tasks, never in the agents' sessions."""
 
     @classmethod
     def setUpClass(cls):
@@ -735,12 +734,6 @@ class MattFlowBundleFixtures(MattFlowFixtures):
         return {**super().env(), "FAKE_RUN_LOG": str(self.run_log), "FAKE_FAIL": "s1",
                 "FAKE_FAIL_ONCE": str(self.tmp / "once"), "FAKE_GROUP_SECONDS": "g1=3",
                 "ECHO_PR_BASE": "origin/no-such-branch", **getattr(self, "extra_env", {})}
-
-    test_chain_from_plan_to_main = None  # covered without the tests bundle
-    test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress = None
-    test_sync_without_a_free_slot_skips_and_reports_what_it_cannot_merge = None
-    test_a_dropped_sync_leaves_no_folder_behind = None
-    test_sync_without_origin_merges_the_local_main = None
     def merge_chain(self) -> str:
         """Plans the one-task chain t, releases its merge-dev task and runs it all; a test on main that runs nowhere in
         the chain (fake:old, at 1) shows the decay. -> the runner's log."""
@@ -956,8 +949,8 @@ class BundleBudgetFlow:
                                             if a[:2] == ["pr", "create"]])
 
 
-class MattFlowTestsTests(MattFlowBundleFixtures, ChainFlow):
-    """The chain with the tests bundle, end to end."""
+class MattFlowTestsTestsCheck(MattFlowBundleFixtures, OwnerCheckFlow):
+    """An owner check with the tests bundle (its chain, sync and merge are the classes below)."""
 
 
 class MattFlowBundleTests(MattFlowBundleFixtures, BundleChainFlow):

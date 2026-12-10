@@ -950,7 +950,7 @@ r.check_ttl(t, {{}}, {{**last, "backend": "script"}})  # no cache: no problem
         self.assertEqual([(x["source"], x["task"], x["echo"], x["kind"]) for x in got],
                          [("runner", 1, 1, "ttl-missed")])  # echo's own, and named: one report title for all
         self.assertIn("past its cache TTL 1m", got[0]["text"])
-        self.assertIn("ttl-missed", self.events(1))
+        self.assertIn("ttl-missed", self.events_now(1))
 
 
 class ProblemsTests(RunnerRepo, unittest.TestCase):

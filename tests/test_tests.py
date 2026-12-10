@@ -702,6 +702,8 @@ class TestsBundleTests(unittest.TestCase):
 
     def test_the_filler_fills_the_time_left_and_never_turns_the_run_red(self):
         install(SOURCE, self.repo, ["tasks"])
+        tiers = {t: {"agent": "claude", "model": "m"} for t in ("junior", "middle", "senior")}
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers}), encoding="utf-8")
         self.write("more.fake", "t1\nt2\nt3\nt4\nslow1\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "tasks")

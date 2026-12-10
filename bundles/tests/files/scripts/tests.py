@@ -1153,7 +1153,7 @@ def drafted(made: str | None, title: str) -> str:
     if made is None or made.startswith("no task made"):
         why = made[len("no task made: "):] if made else "no tasks bundle"
         return (f"; no draft task ({why}): add it by hand, `python _echo/echo.py run tasks add \"{title}\" "
-                "--label tests`")
+                f"--tier {FASTER_TIER} --label tests`")
     return f"; {made}"
 
 

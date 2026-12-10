@@ -10,6 +10,10 @@ runner: does work after release; !by hand
 task: own slot + branch; test wishes; `tests` task runs its tests (any speed, 5 min total) + project's but slow/very-slow (5 min) (red -> back to same agent, 99 rounds); green -> PR -> chain branch; owner check merges
 project tests over budget: agent picks `run mattflow pick ID ...` (ids from `run tests list`); picked run in 3 min from then on
 agents !run tests: build + `run tests lint`; very-slow (measured) runs only as the task's own tests
-slow: `tests-slow` task before last; failures -> section `slow tests` of chain-end task
-last task: fixes slow failures; tests rerun on its changes; chain PR -> dev branch (`branches.dev` in _echo/config.json, default main); user merges
+last task (chain-end): after every owner check; agent makes it work together; then chain's tests (`--task` vs dev branch) fast+medium only, 10 min (`budget_end`)
+only too-slow -> each rerun alone (>=15 s left); passed alone = green; still too-slow / no time -> back to agent (may be load); 3x -> blocked
+over 10 min -> back to agent, make faster; 3x -> blocked (person); red -> back to agent (99 rounds)
+green -> filler in time left (>=3 tests, may pass 10 min): each test it lists -> draft task (commit, tier middle, chain label, !dep); existing task for test -> commit added; never blocks; section `filler` (also when filler did not run)
+then chain PR -> dev branch (`branches.dev` in _echo/config.json, default main); user merges
+slow tests: !in chain; release task (not built yet) -> known gap: run nowhere chain->dev; `tests-slow` task only in chains planned before
 needs: runner running (area `tasks.runner`); free slots (`run slots status`); `gh` logged in

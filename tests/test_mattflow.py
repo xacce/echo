@@ -1698,7 +1698,7 @@ class ReleaseGitTests(unittest.TestCase):
     def test_in_the_folder_holding_staging_dev_goes_in_the_version_is_made_and_comes_back(self):
         tested = self.rev(self.slot, "HEAD")
         self.flow.to_staging(self.task, self.slot, "dev")
-        self.assertEqual(self.made, [(self.main, ())])
+        self.assertEqual(self.made, [(self.main, ("make",))])
         self.assertTrue(self.contains(self.main, "main", tested))
         self.assertTrue(self.contains(self.main, "dev", self.rev(self.main, "main")))  # merged back
         self.assertEqual((self.main / "VERSION").read_text(encoding="utf-8"), "1.1.0\n")
@@ -1709,7 +1709,7 @@ class ReleaseGitTests(unittest.TestCase):
     def test_the_bump_named_goes_to_version_make(self):
         self.task["fields"]["bump"] = "major"
         self.flow.to_staging(self.task, self.slot, "dev")
-        self.assertEqual(self.made[0][1], ("--bump", "major"))
+        self.assertEqual(self.made[0][1], ("make", "--bump", "major"))
 
     def test_with_no_folder_holding_staging_the_slot_does_it_and_returns_to_dev(self):
         git(self.main, "switch", "-q", "--detach")

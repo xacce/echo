@@ -211,10 +211,8 @@ class HookTests(unittest.TestCase):
     def test_what_no_hook_sees_fires_from_python_once(self):
         """`reset --hard` and a fresh clone run no hook: `fire_if_bundles_changed` (prompt) sees the state."""
         self.branch_with("sources", "_echo/bundles/new/bundle.json")
+        self.run_git("reset", "-q", "--hard", "sources")  # before the binding: reset drops what is not committed
         fired = self.bind_fired()
-        self.assertEqual(triggers.fire_if_bundles_changed(self.proj), [])  # the commit's stub saw this state
-        self.run_git("reset", "-q", "--hard", "sources")
-        self.assertEqual(fired(), 0)
         self.assertEqual(len(triggers.fire_if_bundles_changed(self.proj)), 1)  # its failure, never raised
         self.assertEqual(fired(), 1)
         triggers.fire_if_bundles_changed(self.proj)

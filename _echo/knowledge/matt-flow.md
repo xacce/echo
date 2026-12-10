@@ -10,6 +10,7 @@ release: only when user says; `run tasks release <merge-dev id>` (the command `r
 runner: does work after release; !by hand
 task: own slot + branch; test wishes; `tests` task runs its tests (any speed, 5 min total) + project's but slow/very-slow (5 min) (red -> back to same agent, 99 rounds); green -> PR -> chain branch; owner check merges
 project tests over budget: agent picks `run mattflow pick ID ...` (ids from `run tests list`); picked run in 3 min from then on
+budgets (budget 300 s, budget_pick 180, budget_end 600, budget_release 1800, budget_refresh 600): clean seconds, spent at the machine's load (tests bundle: wall second costs 1/multiplier); one budget over several runs (hand-in + reruns alone, release's 3 runs): each spends what its `budget:` line says (none: wall time)
 agents !run tests: build + `run tests lint`; very-slow (measured) runs only as the task's own tests
 hand-in (chain-end, before merge-dev): after every owner check; agent makes it work together; then chain's tests (`--task` vs dev branch) fast+medium only, 10 min (`budget_end`)
 only too-slow -> each rerun alone (>=15 s left); passed alone = green; still too-slow / no time -> back to agent (may be load); 3x -> blocked

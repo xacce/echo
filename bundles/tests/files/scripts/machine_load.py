@@ -19,7 +19,15 @@ physical) slowed 2-4x at 20-60% CPU by others (shared physical cores, caches, cl
 (cpu_times cannot see how many more wait for a core; #42 was x4.7), so too-slow there catches only tests over
 limit x cap. Without
 psutil there is no snapshot, the load is None and the multiplier 1: limits work as without this module.
+
+`Budget`: a run's budget in clean seconds. Here the load is sampled (every TICK seconds, in the run's process): each
+wall second spends 1 / multiplier(the load by others over it) of the budget, so a run is killed only when the clean
+seconds are spent, never for the time the machine's load took. Others: everything but the run's process and its
+live descendants (its adapters, in every slot it borrowed), whose CPU is the run's own work; a descendant that ends
+between two samples loses its last interval to the others (at most TICK of its CPU). Disk is not split, as per test.
+Without psutil every sample is no load: clean seconds are wall seconds.
 """
+import threading
 import time
 
 try:
@@ -28,6 +36,7 @@ except ImportError:  # the tests bundle installs it (tests.py deps); limits are 
     psutil = None
 
 CAP = 5.0  # the most a limit grows under load
+TICK = 1.0  # seconds between a budget's load samples
 _process = None
 
 
@@ -42,8 +51,28 @@ def _own_seconds() -> float | None:
     return t.user + t.system + getattr(t, "children_user", 0.0) + getattr(t, "children_system", 0.0)
 
 
-def snapshot():
-    """(seconds, cpu times, disk counters, own cpu seconds) now, or None without psutil."""
+def _tree_seconds() -> dict | None:
+    """CPU seconds of this process and each of its live descendants, by (pid, start time): a pid used again is
+    another process."""
+    global _process
+    try:
+        _process = _process or psutil.Process()
+        procs = [_process, *_process.children(recursive=True)]
+    except (OSError, RuntimeError, AttributeError):
+        return None
+    out = {}
+    for p in procs:
+        try:
+            t = p.cpu_times()
+            out[(p.pid, p.create_time())] = t.user + t.system
+        except (OSError, RuntimeError, AttributeError):  # ended meanwhile, or not ours to read
+            continue
+    return out
+
+
+def snapshot(tree: bool = False):
+    """(seconds, cpu times, disk counters, own cpu seconds) now, or None without psutil. tree: own is this process's
+    tree, {(pid, start): cpu seconds} (a budget's run), else this process and its waited children (a test)."""
     if psutil is None:
         return None
     try:
@@ -51,9 +80,19 @@ def snapshot():
     except (OSError, RuntimeError, AttributeError):
         disk = None
     try:
-        return time.monotonic(), psutil.cpu_times(), disk, _own_seconds()
+        return time.monotonic(), psutil.cpu_times(), disk, _tree_seconds() if tree else _own_seconds()
     except (OSError, RuntimeError):
         return None
+
+
+def _own_between(a, b) -> float:
+    """Own CPU seconds from a to b: seconds, or a tree's per process (one that started meanwhile: all of its own;
+    one that ended meanwhile: nothing)."""
+    if a is None or b is None:
+        return 0.0
+    if isinstance(b, dict):
+        return sum(sec - a.get(k, 0.0) for k, sec in b.items()) if isinstance(a, dict) else 0.0
+    return b - a
 
 
 def _cpu_split(t) -> tuple[float, float]:
@@ -81,7 +120,7 @@ def between(a, b) -> dict | None:
     busy0, total0 = _cpu_split(a[1])
     busy1, total1 = _cpu_split(b[1])
     total, busy = total1 - total0, busy1 - busy0
-    own = b[3] - a[3] if a[3] is not None and b[3] is not None else 0.0
+    own = _own_between(a[3], b[3])
     cpu = (busy - own) / total if total > 0 else 0.0
     own = own / total if total > 0 else 0.0
     d0, d1 = _disk_ms(a[2]), _disk_ms(b[2])
@@ -96,3 +135,61 @@ def multiplier(load: dict | None, cap: float = CAP) -> float:
         return 1.0
     u = max(float(load.get("cpu") or 0), float(load.get("disk") or 0))
     return round(cap if u >= 1 - 1 / cap else max(1.0, 1 / (1 - u)), 2)
+
+
+class Meter:
+    """The load by others than this process's tree since the previous call (the first: since it was made)."""
+
+    def __init__(self):
+        self.last = snapshot(tree=True)
+
+    def __call__(self) -> dict | None:
+        now = snapshot(tree=True)
+        load, self.last = between(self.last, now), now
+        return load
+
+
+class Budget:
+    """A budget of clean seconds: tick() spends the wall seconds since the last tick at 1 / multiplier(the load the
+    meter saw over them). Also what the verdict says: the wall time, the clean time spent and the load seen
+    (time-weighted mean and peak per resource, and of the multiplier)."""
+
+    def __init__(self, seconds: float, cap: float = CAP, meter=None, now=time.monotonic):
+        self.seconds, self.cap, self.now = float(seconds), cap, now
+        self.meter = meter if meter is not None else Meter()
+        self.began = self.at = now()
+        self.spent = 0.0
+        self.seen = {"cpu": [0.0, 0.0], "disk": [0.0, 0.0], "x": [0.0, 1.0]}  # time-weighted sum, peak
+        self.read = False  # a sample had a load (psutil)
+        self.lock = threading.Lock()
+
+    def tick(self) -> float:
+        """Spends the time since the last tick; the clean seconds left."""
+        with self.lock:
+            t, load = self.now(), self.meter()
+            dt, m = max(0.0, t - self.at), multiplier(load, self.cap)
+            self.spent += dt / m
+            self.at = t
+            self.read = self.read or load is not None
+            for k, v in (("cpu", (load or {}).get("cpu") or 0.0), ("disk", (load or {}).get("disk") or 0.0),
+                         ("x", m)):
+                self.seen[k][0] += v * dt
+                self.seen[k][1] = max(self.seen[k][1], v)
+            return self.left()
+
+    def left(self) -> float:
+        return max(0.0, self.seconds - self.spent)
+
+    def wall(self) -> float:
+        return self.at - self.began
+
+    def verdict(self) -> str:
+        """`budget: CLEANs clean of BUDGETs spent in WALLs wall; load by others ...` (one line, read by matt-flow)."""
+        wall = self.wall()
+        mean = lambda k: self.seen[k][0] / wall if wall > 0 else 0.0  # noqa: E731
+        head = f"budget: {self.spent:.1f}s clean of {self.seconds:g}s spent in {wall:.1f}s wall"
+        if not self.read:
+            return head + "; no load read (psutil missing): clean seconds are wall seconds"
+        return (f"{head}; load by others: cpu {mean('cpu'):.0%} (peak {self.seen['cpu'][1]:.0%}), disk "
+                f"{mean('disk'):.0%} (peak {self.seen['disk'][1]:.0%}), x{mean('x'):.2f} (peak "
+                f"x{self.seen['x'][1]:g}, cap {self.cap:g})")

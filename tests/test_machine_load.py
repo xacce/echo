@@ -2,6 +2,7 @@ import importlib.util
 import io
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from collections import namedtuple
@@ -357,8 +358,129 @@ class DepsTests(unittest.TestCase):
                 self.assertEqual(tests_script.cmd_deps(), 1)
 
 
+class Clock:
+    """A fake monotonic clock: now() reads it, the test moves it."""
+
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class BudgetTests(unittest.TestCase):
+    """A budget of clean seconds: each wall second spends 1 / multiplier(the load by others over it)."""
+
+    def budget(self, seconds: float, *loads: dict | None) -> tuple["machine_load.Budget", Clock]:
+        """loads: what the meter sees on each tick, in turn."""
+        clock, seen = Clock(), list(loads)
+        return machine_load.Budget(seconds, meter=lambda: seen.pop(0), now=clock), clock
+
+    def test_an_idle_machine_spends_it_at_wall_speed(self):
+        b, clock = self.budget(10, {"cpu": 0.0, "own": 0.5, "disk": 0.0})
+        clock.t += 4
+        self.assertEqual(b.tick(), 6.0)
+        self.assertEqual((b.spent, b.wall()), (4.0, 4.0))
+
+    def test_a_loaded_second_spends_less_and_the_load_changes_as_it_goes(self):
+        b, clock = self.budget(10, {"cpu": 0.8, "own": 0.1, "disk": 0.0}, {"cpu": 0.5, "own": 0.1, "disk": 0.0},
+                               {"cpu": 0.0, "own": 0.1, "disk": 0.75}, {"cpu": 0.0, "own": 0.1, "disk": 0.0})
+        for wall in (5, 4, 8):  # x5, x2, x4
+            clock.t += wall
+            b.tick()
+        self.assertAlmostEqual(b.spent, 1 + 2 + 2)
+        self.assertEqual(b.left(), 5.0)
+        clock.t += 5  # idle again
+        self.assertEqual(b.tick(), 0.0)  # spent only now, after 22s wall
+        line = b.verdict()
+        self.assertTrue(line.startswith("budget: 10.0s clean of 10s spent in 22.0s wall; load by others: "), line)
+        self.assertIn("cpu 27% (peak 80%), disk 27% (peak 75%), x3.18 (peak x5, cap 5)", line)
+
+    def test_the_run_s_own_work_is_no_load(self):
+        b, clock = self.budget(10, {"cpu": 0.0, "own": 1.0, "disk": 0.0})
+        clock.t += 3
+        self.assertEqual(b.tick(), 7.0)
+
+    def test_without_psutil_clean_seconds_are_wall_seconds(self):
+        b, clock = self.budget(10, None)
+        clock.t += 3
+        self.assertEqual(b.tick(), 7.0)
+        self.assertEqual(b.verdict(), "budget: 3.0s clean of 10s spent in 3.0s wall; no load read (psutil missing): "
+                                      "clean seconds are wall seconds")
+
+    def test_the_run_s_process_tree_is_its_own_cpu(self):
+        cpu = WinCpu(0, 0, 0, 0, 0)
+        a = (0.0, cpu, None, {(1, 1.0): 5.0, (2, 2.0): 1.0, (3, 3.0): 2.0})
+        b = (1.0, WinCpu(3, 0, 1, 0, 0), None, {(1, 1.0): 5.5, (3, 3.0): 2.5, (4, 9.0): 1.0})  # 2 ended, 4 is new
+        self.assertEqual(machine_load.between(a, b), {"cpu": 0.25, "own": 0.5, "disk": 0.0})
+
+    def test_a_real_tree_sample(self):
+        if machine_load.psutil is None:
+            self.skipTest("no psutil")
+        meter = machine_load.Meter()
+        load = meter()
+        self.assertTrue(all(0 <= load[k] <= 1 for k in ("cpu", "own", "disk")), load)
+
+
+SLEEPER = """import json, sys, time
+from pathlib import Path
+ids = Path(sys.argv[2]).read_text().split()
+time.sleep(0.6)
+Path(sys.argv[3]).write_text(json.dumps({i: {"result": "passed", "seconds": 0.6} for i in ids}))
+"""
+
+
+class BudgetRunTests(unittest.TestCase):
+    """A run with a budget, on a fixture adapter that takes 0.6s: killed only when the clean seconds are spent."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.folder = Path(tmp.name)
+        adapters = cls.folder / tests_script.ADAPTERS.relative_to(tests_script.ROOT)
+        adapters.mkdir(parents=True)
+        (adapters / "sleeper.py").write_text(SLEEPER, encoding="utf-8")
+        cls.test = tests_script.Test("sleeper:t1", "sleeper", "a.sleep", frozenset(), FAST)
+
+    def call(self, budget: float, load: dict) -> "tests_script.Run":
+        clock = machine_load.Budget(budget, meter=lambda: load)
+        run = tests_script.Run(budget, dict(tests_script.LIMITS), clock=clock, tick=0.02)
+        self.result = run.call(self.folder, "sleeper", [self.test])[0][self.test.id]
+        run.finish()
+        return run
+
+    def test_an_idle_machine_kills_it_when_the_wall_clock_spends_the_budget(self):
+        run = self.call(0.3, {"cpu": 0.0, "own": 0.1, "disk": 0.0})
+        self.assertTrue(run.over.is_set())
+        self.assertEqual(self.result["result"], tests_script.TIMEOUT)
+        self.assertLess(run.clock.wall(), 0.6)
+        self.assertRegex(run.clock.verdict(), r"^budget: 0\.3s clean of 0\.3s spent in [\d.]+s wall; ")
+
+    def test_under_load_the_same_run_is_not_killed_for_the_load_s_time(self):
+        run = self.call(0.3, {"cpu": 0.8, "own": 0.1, "disk": 0.0})  # x5: 0.6s and the start cost ~0.15s clean
+        self.assertFalse(run.over.is_set(), run.clock.verdict())
+        self.assertEqual(self.result["result"], "passed")
+        self.assertGreater(run.clock.wall(), run.budget)  # past the budget's seconds on the wall clock
+        self.assertIn("x5 (peak x5, cap 5)", run.clock.verdict())
+
+    def test_no_adapter_starts_after_the_budget_is_spent(self):
+        run = self.call(0.3, {"cpu": 0.0, "own": 0.1, "disk": 0.0})
+        again = run.call(self.folder, "sleeper", [self.test])[0][self.test.id]
+        self.assertEqual(again["result"], tests_script.TIMEOUT)
+
+
 class MigrationNoteTests(unittest.TestCase):
     """The unreleased migration note names the fix and its bump."""
+
+    def test_the_clean_budget_migration_note(self):
+        note = Path(__file__).resolve().parent.parent / "migrations/unreleased/task-201.md"
+        text = note.read_text(encoding="utf-8-sig")
+        self.assertTrue(text.startswith("bump: minor\n"), text[:30])
+        self.assertIn("tests` 16", text)
+        self.assertIn("matt-flow` 22", text)
+        self.assertIn("bundle upgrade", text)
+        self.assertIn("clean seconds", text)
 
     def test_the_psutil_migration_note(self):
         note = Path(__file__).resolve().parent.parent / "migrations/unreleased/task-7.md"

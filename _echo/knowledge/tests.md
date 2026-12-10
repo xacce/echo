@@ -12,7 +12,7 @@ perf: proves performance
 exclusive: runs alone
 staging: must pass before dev goes into staging; release runs it at any speed (very-slow too)
 run: python _echo/echo.py run tests run [--tag T] [--not T] [--task] [--id ID] [--budget S]; same-code passed tests !rerun
-budget: run over S seconds -> killed, exit 3; long runs borrow free slots in parallel by themselves
+budget: S clean seconds: load sampled while it runs, each wall second spends 1/multiplier (limits' min(5, 1/(1-u)), u = others' CPU|disk); spent -> killed, exit 3; !killed for the load's time; last line `budget: C clean of S spent in W wall; load ...`; long runs borrow free slots in parallel by themselves
 run list: python _echo/echo.py run tests list [--branch B]; shows measured speed + median/group/tags/state/runs/actuality (default: on dev); `--json` adds group (NAME:GROUP, own id when none) + group_size and the last run in the journal (result, commit, time; any branch of the clone; Studio's tests tab reads it)
 actuality: 0..1 per test + branch (actuality.json next to runs.jsonl, local to the clone); recorded run that finished it (passed|failed|too-slow) -> 1 on current branch; killed/skipped/not recorded -> unchanged
 merge: after merging run `python _echo/echo.py run tests merged BRANCH --into B [--conflicts]`; B = max over tests run on BRANCH; into dev only: other tests -0.1 (conflicts -0.2), floor 0 (`--no-decay`: none, for a run on a side branch that merged no code); BRANCH's record dropped after (!dev/staging); unknown BRANCH refused

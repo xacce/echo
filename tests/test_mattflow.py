@@ -855,7 +855,7 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual({t: self.task(t)["status"] for t in range(1, 5)}, dict.fromkeys(range(1, 5), "done"), log)
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([(c["task"], c["resume"]) for c in calls], [(1, False), (1, True), (3, False), (4, False)])
-        self.assertIn("took over 4s and were killed; that is not your fault", calls[1]["prompt"])
+        self.assertIn("took over 4s of clean time and were killed; that is not your fault", calls[1]["prompt"])
         self.assertEqual(self.task(1)["fields"]["tests_pick"], ["fake:b1"])
         self.assertNotIn("pick tests", [s["name"] for s in self.task(1)["sections"]])
         # the task's tests; the project's (killed in z1); the picked one; the chain's filler (z1 awake there)
@@ -955,10 +955,11 @@ class ChainEndTests(unittest.TestCase):
 
     def test_over_the_budget_goes_back_to_make_them_faster(self):
         self.flow.config = lambda: {"budget_end": 120}
-        self.answers = [(self.flow.OVER, "over budget: the run took longer than 120s and was killed")]
+        self.answers = [(self.flow.OVER, "over budget: the run spent its 120s of clean time and was killed")]
         self.finish()
         text = self.sent_back()
-        self.assertIn("took over 120s together and were killed", text)
+        self.assertIn("took over 120s of clean time together (wall time less what the machine's load took) and were "
+                      "killed", text)
         self.assertIn("faster", text)
         self.assertEqual((len(self.runs), self.prs), (1, []))  # no filler, no PR
         self.assertIn(("field", "9", "over_rounds", "1"), self.calls)
@@ -1015,12 +1016,29 @@ class ChainEndTests(unittest.TestCase):
         self.assertNotIn("over_rounds", [c[2] for c in self.calls if c[0] == "field"])
 
     def test_a_run_alone_cut_by_the_budget_is_not_over_budget(self):
-        self.answers = [(1, self.SLOW), (self.flow.OVER, "over budget: the run took longer than 590s and was killed")]
+        self.answers = [(1, self.SLOW), (self.flow.OVER, "over budget: the run spent its 590s of clean time and was killed")]
         self.finish()
         text = self.sent_back()
         self.assertIn("py:a.T.test_z: its run alone was cut at the end of the budget", text)
         self.assertNotIn("took over", text)  # the chain's run itself finished inside the budget
         self.assertNotIn("over_rounds", [c[2] for c in self.calls if c[0] == "field"])
+
+    def test_one_budget_of_clean_seconds_over_the_run_and_its_rerun_alone(self):
+        """The run's verdict says what it spent of the budget in clean seconds: the rerun alone gets the rest, not
+        what the wall clock left (the machine's load took the difference)."""
+        spent = "budget: 100.0s clean of 600s spent in 450.0s wall; load by others: cpu 70% (peak 90%)\n"
+        self.answers = [(1, self.SLOW + spent), (0, "1 passed or skipped, 0 failed or not run\n")]
+        self.finish()
+        (first, _), (again, _), (fill, _) = self.runs
+        self.assertEqual(first[3:5], ("--budget", "600"))
+        self.assertEqual(again[2:], ("--id", "py:a.T.test_z", "--budget", "500"))
+        self.assertLessEqual(float(fill[fill.index("--budget") + 1]), 500)
+        self.assertGreater(float(fill[fill.index("--budget") + 1]), 499)  # this test's wall time is no clean time
+
+    def test_a_run_without_a_verdict_spends_its_wall_time(self):
+        self.assertEqual(self.flow.spent("3 passed or skipped, 0 failed or not run", 7.5), 7.5)
+        self.assertEqual(self.flow.spent("budget: 2.5s clean of 9s spent in 7.5s wall; load by others: ...", 7.5),
+                         2.5)
 
     def test_a_failure_beside_a_too_slow_runs_nothing_again(self):
         self.answers = [(1, "failed: py:a.T.test_x\n" + self.SLOW.replace("1 failed", "2 failed"))]

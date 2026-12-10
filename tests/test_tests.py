@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -429,7 +430,11 @@ class TestsBundleTests(unittest.TestCase):
         r = self.run_tests("run", "--budget", "2", FAKE_SLEEP="t1=60")
         self.assertLess(time.monotonic() - start, 40)
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("over budget: the run took longer than 2s and was killed", r.stdout)
+        self.assertIn("over budget: the run spent its 2s of clean time and was killed", r.stdout)
+        verdict = re.search(r"^budget: ([\d.]+)s clean of 2s spent in ([\d.]+)s wall; ", r.stdout, re.M)
+        self.assertIsNotNone(verdict, r.stdout)
+        self.assertGreaterEqual(float(verdict[1]), 2.0)  # spent: killed only then
+        self.assertGreaterEqual(float(verdict[2]), float(verdict[1]))  # a loaded wall second spends less
         self.assertIn("timeout: fake:t1", r.stdout)
         self.assertIn("fake:t1  new (no time yet)  []  never, 0 runs", self.run_tests("list").stdout)  # not a run
         self.assertFalse((self.repo / ".git/echo-tests/actuality.json").exists())  # killed: actuality untouched

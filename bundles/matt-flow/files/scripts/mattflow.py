@@ -133,7 +133,10 @@ The dev branch is `branches.dev` in _echo/config.json (default: the main branch)
 last PR goes into it; a sync pulls it.
 Settings: "mattflow" in _echo/config.json: findings_agent and findings_model (both, or neither: the tier junior
 filters the findings), budget (300 seconds), budget_pick (180 seconds), budget_end (600 seconds),
-merge_retry_seconds (60), budget_release (1800 seconds); mattrefresh.py has its own.
+merge_retry_seconds (60), budget_release (1800 seconds); mattrefresh.py has its own. A budget is clean seconds: the
+tests bundle spends it at the machine's load (a wall second costs 1 / the load's multiplier), so a run is never killed
+for the time the load took; one budget over several runs (the hand-in and its reruns alone, the release's three runs)
+spends what each run's `budget:` line says.
 """
 import json
 import os
@@ -164,7 +167,7 @@ RERUN_FLOOR = 15.0  # seconds: less left in budget_end and a too-slow test is no
 TAIL = 3000  # of a tests run's output, what goes back to an agent
 NEVER = "very-slow"  # tests of this speed run here only as a work task's own tests
 TESTS_AGENT = HERE / "mattflow_tests.py"
-BUDGET, BUDGET_PICK, BUDGET_END = 300, 180, 600  # seconds: a tests run over it is killed
+BUDGET, BUDGET_PICK, BUDGET_END = 300, 180, 600  # clean seconds (spent at the machine's load): a run over it is killed
 BUDGET_RELEASE = 1800  # seconds: the release's tests together
 RELEASE_SELECT = (("--unmeasured",), ("--not", "very-slow"), ("--tag", "staging"))  # 3 runs, 1 budget: no union
 NOTHING = 3  # `version next|make` exit code: nothing to release
@@ -534,6 +537,34 @@ def has_tests() -> bool:
     return (root() / "_echo" / "scripts" / "tests.py").exists()
 
 
+SPENT = re.compile(r"^budget: ([\d.]+)s clean of ", re.M)  # tests.py's verdict on a run with a budget
+
+
+def spent(out: str, wall: float) -> float:
+    """The clean seconds a `tests run` spent of its budget, by its verdict line; its wall time without one (no tests,
+    a tests bundle older than 16)."""
+    found = SPENT.findall(out)
+    return float(found[-1]) if found else wall
+
+
+class Clean:
+    """One budget of clean seconds over several `tests run` calls (tests.py spends a run's budget at the machine's
+    load: a wall second costs 1 / the load's multiplier): each call gets what is left and spends what it says."""
+
+    def __init__(self, seconds: float):
+        self.seconds, self.spent = float(seconds), 0.0
+
+    def left(self) -> float:
+        return self.seconds - self.spent
+
+    def run(self, cwd: Path, *select: str, **kw) -> tuple[int, str]:
+        """suite() within what is left."""
+        began = time.monotonic()
+        rc, out = suite(cwd, *select, budget=self.left(), **kw)
+        self.spent += spent(out, time.monotonic() - began)
+        return rc, out
+
+
 def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None = None,
           never: tuple[str, ...] = (NEVER,), fill: bool = False, whole: bool = False) -> tuple[int, str]:
     """`run tests run SELECT` in the folder, never the speeds in `never` (ECHO_TESTS_NOT, which the pre-pr check reads
@@ -666,7 +697,8 @@ def run_tests(tid: int) -> None:
         base = chain_base(cwd, work["fields"]["chain"])
         rc, out = suite(cwd, "--task", base=base, budget=budget, never=())
         if rc == OVER:  # killed: no new numbers for the note
-            red(task, work, "tests", f"The tests of your task took over {budget:g}s together and were killed. Make "
+            red(task, work, "tests", f"The tests of your task took over {budget:g}s of clean time together (wall time "
+                "less what the machine's load took) and were killed. Make "
                 "them faster (each test also stays within the limit of its measured speed), commit, then move the "
                 "task to done again:\n" + out)
             return
@@ -682,8 +714,9 @@ def run_tests(tid: int) -> None:
             rc, out = suite(cwd, "--not", "slow", "--not", "very-slow", budget=budget)
         if rc == OVER:
             red(task, work, "pick tests", (
-                f"The tests you chose took over {budget_pick:g}s and were killed: choose fewer"
-                if picked else f"The project's tests (but slow and very-slow) took over {budget:g}s and were killed; "
+                f"The tests you chose took over {budget_pick:g}s of clean time and were killed: choose fewer"
+                if picked else f"The project's tests (but slow and very-slow) took over {budget:g}s of clean time "
+                "and were killed; "
                 "that is not your fault. Choose the tests that matter for your change") +
                 f" (`python _echo/echo.py run tests list` shows them; do not run them) and give them: "
                 f"`python _echo/echo.py run mattflow pick {work['id']} ID ID ...`; they must run within "
@@ -901,14 +934,13 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True) -> bool:
     the time left (fill=False: none). True when green."""
     tid = str(task["id"])
     budget = float(config().get("budget_end", BUDGET_END))
-    began = time.monotonic()
-    left = lambda: budget - (time.monotonic() - began)  # noqa: E731
+    clock = Clean(budget)
     base = chain_base(cwd, dev_branch()) if has_tests() else ""  # named: an ECHO_PR_BASE around must not move --task
     # passed ones are not run again: only what the agent changed, or still fails
-    rc, out = suite(cwd, "--task", base=base, budget=budget, never=END_NOT, whole=True)
+    rc, out = clock.run(cwd, "--task", base=base, never=END_NOT, whole=True)
     slow_only = False
     if rc and rc != OVER:
-        rc, out, slow_only = alone(cwd, base, rc, out, left())
+        rc, out, slow_only = alone(cwd, base, rc, out, clock)
     if rc == OVER:
         rounds = task["fields"].get("over_rounds", 0) + 1
         tasks("field", tid, "over_rounds", str(rounds))
@@ -917,8 +949,9 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True) -> bool:
             tasks("move", tid, "blocked", "--reason", f"the chain's tests went over {budget:g}s {rounds} times: a "
                   "person decides (faster tests, a larger budget_end, or fewer tests in the chain)")
         else:
-            send_back(task["id"], "tests", f"The chain's tests (fast and medium) took over {budget:g}s together and "
-                      "were killed. The chain owns its tests: make them (or the code they run) faster, never skip or "
+            send_back(task["id"], "tests", f"The chain's tests (fast and medium) took over {budget:g}s of clean time "
+                      "together (wall time less what the machine's load took) and were killed. The chain owns its "
+                      "tests: make them (or the code they run) faster, never skip or "
                       "loosen one, commit, then move the task to done again:\n" + out[-TAIL:])
         return False
     if rc and slow_only:  # the machine's load can do this as well as the test: a person looks on the third time
@@ -944,7 +977,7 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True) -> bool:
         return False
     settled(task, "tests")
     if fill:
-        fill_end(task, cwd, base, left())
+        fill_end(task, cwd, base, clock.left())
     return True
 
 
@@ -952,10 +985,11 @@ SLOW_LINE = re.compile(r"^too-slow: (\S*:\S+)", re.M)  # tests.py: `too-slow: ID
 BAD_COUNT = re.compile(r"^\d+ passed or skipped, (\d+) failed or not run$", re.M)  # tests.py's summary
 
 
-def alone(cwd: Path, base: str, rc: int, out: str, left: float,
+def alone(cwd: Path, base: str, rc: int, out: str, left: "Clean | float",
           never: tuple[str, ...] = END_NOT, budget_is_over: bool = False) -> tuple[int, str, bool]:
-    """A run whose only failures are too-slow: each of those runs again alone, one by one, in the time budget_end has
-    left. The hand-in runs while the runner runs other tasks, so a time in the parallel run says more about the load
+    """A run whose only failures are too-slow: each of those runs again alone, one by one, in the clean seconds
+    budget_end has left (left: that budget, or the seconds). The hand-in runs while the runner runs other tasks, so a
+    time in the parallel run says more about the load
     than about the test. -> (exit code, output, only too-slow). All pass alone: green (their passed runs are recorded
     on this code). Less than RERUN_FLOOR left, or a rerun cut by the end of the budget: the first run's red stands, as
     too-slow (the main run finished inside the budget: never OVER), or with budget_is_over (the release: the budget
@@ -964,14 +998,13 @@ def alone(cwd: Path, base: str, rc: int, out: str, left: float,
     bad = BAD_COUNT.findall(out)
     if not slow or not bad or int(bad[-1]) != len(slow):
         return rc, out, False
+    clock = left if isinstance(left, Clean) else Clean(left)
     notes = []
     for test in slow:
-        if left < RERUN_FLOOR:
+        if clock.left() < RERUN_FLOOR:
             out += f"\n\n{test}: too-slow, no time left in the budget to run it again alone"
             return (OVER, out, False) if budget_is_over else (rc, out, True)
-        began = time.monotonic()
-        code, again = suite(cwd, "--id", test, base=base, budget=left, never=never, whole=True)
-        left -= time.monotonic() - began
+        code, again = clock.run(cwd, "--id", test, base=base, never=never, whole=True)
         if code == OVER:
             out += f"\n\n{test}: its run alone was cut at the end of the budget:\n" + again
             return (OVER, out, False) if budget_is_over else (rc, out, True)
@@ -1864,17 +1897,16 @@ def release_tests(task: dict, cwd: Path) -> bool:
         return False
     budget = float(config().get("budget_release", BUDGET_RELEASE))
     fresh = count_tests(cwd, "--unmeasured") or 0
-    began = time.monotonic()
-    left = lambda: budget - (time.monotonic() - began)  # noqa: E731
+    clock = Clean(budget)
     rc, outs, raw, slow_only = 0, [], [], False
     for select in RELEASE_SELECT:
-        if left() <= 0:
+        if clock.left() <= 0:
             rc = OVER
             break
-        rc, out = suite(cwd, *select, budget=left(), never=(), whole=True)
+        rc, out = clock.run(cwd, *select, never=(), whole=True)
         raw.append(out)  # its counts: alone's green replaces the output
         if rc and rc != OVER:
-            rc, out, slow_only = alone(cwd, "", rc, out, left(), never=(), budget_is_over=True)
+            rc, out, slow_only = alone(cwd, "", rc, out, clock, never=(), budget_is_over=True)
         outs.append(out)
         if rc:
             break
@@ -1892,7 +1924,8 @@ def release_tests(task: dict, cwd: Path) -> bool:
                         "a larger budget_release, or the machine's load)")
         else:
             send_back(task["id"], "tests", f"The release's tests (unmeasured, fast, medium, slow and `staging`) took "
-                      f"over {budget:g}s together and were killed. {new}Other tasks run on this machine beside the "
+                      f"over {budget:g}s of clean time together (wall time less what the machine's load took) and were "
+                      f"killed. {new}Other tasks run on this machine beside the "
                       "release, so this can be load: when the tests are not slow by their code, say so in your "
                       "result. Else make the tests (or the code they run) faster in this folder, never skip, loosen or "
                       f"move one; commit, then move the task to done again (round {rounds} of {MAX_OVER_ROUNDS}).\n"

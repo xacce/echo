@@ -81,6 +81,14 @@ class AreaMappingTests(unittest.TestCase):
         self.assertEqual(self.proj.areas().active, [])
         self.assertFalse((self.root / "_echo/knowledge/kit.md").exists())
 
+    def test_an_area_with_a_common_text_maps_onto_any_area(self):
+        bundles.install(self.proj, self.src, "kit", areas={"tests": "*"})
+        self.assertEqual(self.proj.areas().active, [])
+        self.assertEqual((self.root / "_echo/knowledge/kit.md").read_text(encoding="utf-8").splitlines()[0], "*")
+        self.assertIn("# any area\nTests live in tests/.\n\n## tag: code\nName tests after the behavior.\n",
+                      self.prompt("--tag", "code"))
+        self.assertEqual(echo(self.root, "validate").returncode, 0)
+
     def test_no_mapping_keeps_the_bundle_name(self):
         bundles.install(self.proj, self.src, "kit")
         self.assertEqual(self.proj.areas().active, ["tests"])
@@ -123,8 +131,6 @@ class AreaMappingTests(unittest.TestCase):
     def test_bad_mappings(self):
         with self.assertRaisesRegex(EchoError, "has no area 'nope'"):
             bundles.install(self.proj, self.src, "kit", areas={"nope": "qa"})
-        with self.assertRaisesRegex(EchoError, "common text"):
-            bundles.install(self.proj, self.src, "kit", areas={"tests": "*"})
         with self.assertRaisesRegex(EchoError, "FROM=TO"):
             bundles.parse_mapping(["tests"])
         with self.assertRaisesRegex(EchoError, "'qa' is not an area"):
@@ -210,7 +216,7 @@ class CatalogBundleTests(unittest.TestCase):
         self.proj = Project(self.root)
 
     def test_without_catalog_echo_stays_out_of_agent_files(self):
-        install(SOURCE, self.root, ["file-limits"])  # core delivers knowledge: it brings the catalog
+        install(SOURCE, self.root, ["core", "file-limits"])
         self.assertEqual((self.root / "CLAUDE.md").read_text(encoding="utf-8"), "team rules\n")
         self.assertFalse((self.root / "AGENTS.md").exists())
         self.assertFalse((self.root / "_echo/index.md").exists())
@@ -237,7 +243,7 @@ class CatalogBundleTests(unittest.TestCase):
 
     def test_pr_needs_the_catalog(self):
         install(SOURCE, self.root, ["pr"])
-        with self.assertRaisesRegex(EchoError, "included by .*pr"):
+        with self.assertRaisesRegex(EchoError, "included by pr"):
             bundles.remove(self.proj, "catalog")
 
 
@@ -300,14 +306,11 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         history = (root / "_echo/history.jsonl").read_text(encoding="utf-8")
         out = install(SOURCE, root)
         self.assertIn("installed catalog 7", out)
-        # install upgrades core 3 -> 4: it brings the tag `design` (the first tag written folds the old tags.txt
-        # into tags/) and its rule as knowledge of its own, served with the code tag; nothing else changes
-        core_rule = (SOURCE / "bundles/core/files/knowledge/echo-failure.md").read_text(encoding="utf-8")
+        # the catalog brings one file of its own: the rule on echo failures, a common text of area `*` that every
+        # prompt serves; nothing else changes
+        rule = (SOURCE / "bundles/catalog/files/knowledge/echo-failure.md").read_text(encoding="utf-8")
         installed = self.snapshot(root)
-        self.assertEqual(installed["knowledge"].pop("echo-failure.md"), core_rule)
-        self.assertFalse((root / "_echo/tags.txt").exists())
-        old_tags = {l.split()[0] for l in before.pop("_echo/tags.txt").splitlines() if l.strip() and l[0] != "!"}
-        self.assertEqual(set(Project(root).tags().active), old_tags | {"design"})
+        self.assertEqual(installed["knowledge"].pop("echo-failure.md"), rule)
         served_before = before.pop("prompt")
         served = installed.pop("prompt")
         self.assertTrue(set(served_before) < set(served), served)
@@ -315,12 +318,12 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         self.assertEqual(installed, before)
         self.assertTrue((root / "_echo/history.jsonl").read_text(encoding="utf-8").startswith(history))
         rec = bundles.load_record(Project(root))
-        self.assertEqual(rec["core"]["version"], "4")  # its old check imported what moved into the catalog
+        self.assertEqual(rec["core"]["version"], "3")  # its old check imported what moved into the catalog
         self.assertIn("link:Before any task, run `python _echo/echo.py index` and follow what it prints.",
                       rec["catalog"]["items"])
         self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 5"])
         after = self.snapshot(root)
-        self.assertEqual(after["knowledge"].pop("echo-failure.md"), core_rule)
+        self.assertEqual(after["knowledge"].pop("echo-failure.md"), rule)
         for f in (SOURCE / "bundles/pr/files/knowledge").iterdir():  # pr's own knowledge is the new version
             self.assertEqual(after["knowledge"].pop(f.name), f.read_text(encoding="utf-8"))
             before["knowledge"].pop(f.name, None)

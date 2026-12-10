@@ -37,7 +37,7 @@ class CatalogTests(unittest.TestCase):
     def test_shipped_bundles_are_valid(self):
         self.assertEqual(bundles.validate(SOURCE / "bundles"), [])
         cat = bundles.catalog(SOURCE / "bundles")
-        self.assertEqual(bundles.closure(cat, "slots"), ["catalog", "core", "pr", "slots"])
+        self.assertEqual(bundles.closure(cat, "slots"), ["core", "catalog", "pr", "slots"])
         self.assertEqual(bundles.closure(cat, "unity-limits"), ["file-limits", "unity-limits"])
 
     def test_validate_reports(self):
@@ -60,7 +60,9 @@ def own_triggers(proj) -> list[str]:
 
 
 def with_catalog(src: Path) -> None:
-    shutil.copytree(SOURCE / "bundles" / "catalog", src / "catalog", ignore=shutil.ignore_patterns("__pycache__"))
+    """The shipped catalog without its knowledge: what a test serves is its own text."""
+    shutil.copytree(SOURCE / "bundles" / "catalog", src / "catalog",
+                    ignore=shutil.ignore_patterns("__pycache__", "knowledge"))
 
 
 class InstallTests(unittest.TestCase):
@@ -187,15 +189,16 @@ class ProjectInstallTests(unittest.TestCase):
     def test_install_with_bundles(self):
         repo = make_git_dir(self)
         out = install(SOURCE, repo, ["slots", "unity-limits"])
-        self.assertEqual(out[:6], ["installed catalog 7", "installed core 4", "installed pr 5", "installed slots 9",
+        self.assertEqual(out[:6], ["installed core 3", "installed catalog 7", "installed pr 5", "installed slots 9",
                                    "installed file-limits 2", "installed unity-limits 2"])
         for p in ("_echo/bundles/slots/bundle.json", "_echo/scripts/slots.py", "_echo/checks/slot_guard.py",
                   "_echo/checks/core_validation.py", "_echo/checks/max_assembly_lines_unity.py", "_echo/knowledge/slots.md",
                   "_echo/scripts/pr.py", "_echo/knowledge/pull-requests.md", "_echo/knowledge/merging.md",
-                  "_echo/knowledge/branches.md", "_echo/checks/pr_push_guard.py", "_echo/knowledge/echo-failure.md"):
+                  "_echo/knowledge/branches.md", "_echo/checks/pr_push_guard.py",
+                  "_echo/knowledge/echo-failure.md"):
             self.assertTrue((repo / p).exists(), p)
         proj = Project(repo)
-        self.assertEqual(proj.tags().active, ["code", "design", "feature", "merge", "pr"])
+        self.assertEqual(proj.tags().active, ["code", "feature", "merge", "pr"])
         self.assertEqual(len(triggers.load(proj)), 9)
         self.assertEqual(triggers.run(proj, "git:pre-commit", []), [])
 

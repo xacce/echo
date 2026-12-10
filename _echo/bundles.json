@@ -15,20 +15,21 @@
    "file:checks/catalog_check.py": "92313bb9a9d854ea",
    "file:claude-skills/echo-hints/SKILL.md": "db6389e526f20a07",
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
-   "file:scripts/catalog.py": "a238f3557fb99404",
+   "file:knowledge/echo-failure.md": "93239048ffabaca1",
+   "file:scripts/catalog.py": "a4f018b995cd7c75",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
-   "file:scripts/catalog_lib/base.py": "d3b0dfda0ce819cf",
-   "file:scripts/catalog_lib/changes.py": "191f513be59448fb",
+   "file:scripts/catalog_lib/base.py": "0bc3a76cb74c409f",
+   "file:scripts/catalog_lib/changes.py": "4fdac61743a9c6fe",
    "file:scripts/catalog_lib/index.py": "af2b9d664ccc87a3",
    "file:scripts/catalog_lib/knowledge.py": "c5a31c0ac6c8b99c",
    "file:scripts/catalog_lib/layout.py": "6161afe1c984e594",
-   "file:scripts/catalog_lib/limits.py": "c2a1502a47508ad5",
+   "file:scripts/catalog_lib/limits.py": "ea32c6aed323a5f3",
    "file:scripts/catalog_lib/migrate.py": "c98a6eacb1f349e0",
    "file:scripts/catalog_lib/records.py": "ad6e6af26d59047e",
-   "file:scripts/catalog_lib/search.py": "c031aa03b1904808",
+   "file:scripts/catalog_lib/search.py": "2fcbb8d28c53e71a",
    "file:scripts/catalog_lib/skills.py": "8bd1e1302ffda959",
    "file:scripts/catalog_lib/stats.py": "c9bbbfa739c03e01",
-   "file:scripts/catalog_lib/validate.py": "21e369f407f82c4b",
+   "file:scripts/catalog_lib/validate.py": "42a04ee87fa6872d",
    "file:scripts/prompts/compress.md": "a8993b7f6bb020ae",
    "file:scripts/prompts/keys.md": "92f7fa54b66bd9b3",
    "link:Before any task, run `python _echo/echo.py index` and follow what it prints.": "present",
@@ -39,18 +40,14 @@
   "version": "7"
  },
  "core": {
-  "includes": [
-   "catalog"
-  ],
+  "includes": [],
   "items": {
    "file:checks/core_validation.py": "ffbf0df51ae0c99e",
-   "file:knowledge/echo-failure.md": "d019ed6519679d72",
    "tag:code": "Task writes or changes code.",
-   "tag:design": "Task shapes a plan, design or spec; no code.",
    "tag:feature": "Task implements a concrete feature or ticket.",
    "trigger:git:pre-commit checks/core_validation.py": "bound"
   },
-  "version": "4"
+  "version": "3"
  },
  "matt-flow": {
   "includes": [

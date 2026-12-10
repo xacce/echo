@@ -50,57 +50,64 @@ if old:
                     "run `python _echo/echo.py bundle upgrade`")
 
 
-def git(*args: str) -> str:
-    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, encoding="utf-8")
-    return r.stdout if r.returncode == 0 else ""
+HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
+HEADER = re.compile(r"^#{1,6}\s+\S")
 
 
-def lines_of(text: str) -> list[str]:
-    return text.replace("\r\n", "\n").split("\n")
+def git(*args: str) -> bytes:
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+    return r.stdout if r.returncode == 0 else b""
 
 
-def sections(text: str) -> dict[str, list[str]]:
-    """A knowledge file's texts by tag ('' = the common text)."""
-    out: dict[str, list[str]] = {"": []}
-    cur = ""
-    for line in lines_of(text)[1:]:
-        m = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
-        if m:
-            cur = m.group(1)
-            out.setdefault(cur, [])
-        else:
-            out[cur].append(line)
+def added_lines(*against: str) -> set[tuple[str, str]]:
+    """(file, text) of every line the commit adds to _echo/knowledge, against HEAD or `against`. A file's first line
+    (the area) and header lines (`## tag`) carry no text."""
+    out, path, n, in_hunk = set(), None, 0, False
+    diff = git("-c", "core.quotepath=off", "diff", "--cached", "-U0", "--no-renames", "--no-color", *against, "--",
+               "_echo/knowledge").decode("utf-8", "replace")
+    for line in diff.replace("\r\n", "\n").split("\n"):
+        if line.startswith("diff --git "):
+            path, in_hunk = None, False
+        elif not in_hunk and line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") and line.endswith(".md") else None
+        elif m := HUNK.match(line):
+            n, in_hunk = int(m.group(1)), True
+        elif in_hunk and line.startswith("+"):
+            text = line[1:].strip()
+            if path and n != 1 and text and not HEADER.match(text):
+                out.add((path, text))
+            n += 1
     return out
 
 
 def delivered(path: str) -> bool:
-    """The file is what an installed bundle delivers: its text lives in bundles/."""
+    """The staged file is exactly what an installed bundle delivers: its text lives in bundles/."""
     key = f"file:{path[len('_echo/'):]}"
-    return any(bundles.desired(cat[n], rec[n].get("areas")).get(key) == bundles.current(proj, key)
-               for n in rec if n in cat)
+    staged = bundles._hash(git("show", f":{path}"))
+    return any(bundles.desired(cat[n], rec[n].get("areas")).get(key) == staged for n in rec if n in cat)
 
 
 def unmarked_knowledge() -> list[str]:
+    """Every line the commit adds to the knowledge, unless a bundle delivers its file, starts with the local mark.
+    A merge commit is judged by what is new against both parents."""
     if not source.is_source(root):
         return []
-    head = git("ls-tree", "-r", "--name-only", "HEAD", "--", "_echo/knowledge").split()
-    old = {line.strip() for f in head for line in lines_of(git("show", f"HEAD:{f}"))}
-    out = []
-    for f in git("diff", "--cached", "--name-only", "--diff-filter=AM", "--", "_echo/knowledge").split():
-        if not f.endswith(".md") or delivered(f):
-            continue
-        for tag, body in sections(git("show", f":{f}")).items():
-            text = "\n".join(body)
-            if any(l.strip() and l.strip() not in old for l in body) and not source.is_local(text):
-                out.append(f"{f}: {('section ' + tag) if tag else 'common text'}")
-    return out
+    new = added_lines()
+    if git("rev-parse", "-q", "--verify", "MERGE_HEAD").strip():
+        new &= added_lines("MERGE_HEAD")
+    bad: dict[str, list[str]] = {}
+    for path, text in sorted(new):
+        if not source.is_local(text) and not delivered(path):
+            bad.setdefault(path, []).append(text)
+    return [f"{path}: {len(lines)} unmarked line(s), e.g. {lines[0][:60]}" for path, lines in bad.items()]
 
 
-added = unmarked_knowledge()
-if added:
-    problems.append("knowledge text added to _echo/knowledge that is not marked local (" + "; ".join(added) + "): "
+unmarked = unmarked_knowledge()
+if unmarked:
+    problems.append("knowledge text added to _echo/knowledge that is not marked local (" + "; ".join(unmarked) + "): "
                     "a rule for agents working on echo goes into bundles/ (the owning bundle's knowledge, with a "
-                    f"version bump and a migration); a fact about this repository only: `set --local` ({source.LOCAL})")
+                    "version bump and a migration); a fact about this repository only: `set --local` (every line "
+                    f"starts with {source.LOCAL})")
 for p in problems:
     print(p)
 sys.exit(1 if problems else 0)

@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .errors import EchoError
 
-LOCAL = "[local]"  # the first words of a knowledge text that is a fact about this repository only
+LOCAL = "[local]"  # starts every line of a knowledge text that is a fact about this repository only
 
 
 def is_source(root: Path) -> bool:
@@ -12,17 +12,22 @@ def is_source(root: Path) -> bool:
             and (root / "_echo" / "checks" / "echo_source.py").is_file())
 
 
-def is_local(text: str) -> bool:
-    return text.lstrip().startswith(LOCAL)
+def is_local(line: str) -> bool:
+    return line.lstrip().startswith(LOCAL)
 
 
 def mark_local(text: str) -> str:
-    text = text.strip()
-    return text if is_local(text) else f"{LOCAL} {text}"
+    """Every non-empty line carries the mark: the check judges the added lines one by one."""
+    return "\n".join(l if not l.strip() or is_local(l) else f"{LOCAL} {l.strip()}" for l in text.strip().split("\n"))
+
+
+def unmark(text: str) -> str:
+    """The text as agents read it: the mark is a flag for the check, not part of the knowledge."""
+    return "\n".join(l.lstrip()[len(LOCAL):].lstrip() if is_local(l) else l for l in text.split("\n"))
 
 
 def text_for(root: Path, text: str, local: bool) -> str:
-    """The text to store. In echo's source repo only a local one (`--local`, marked) is allowed; elsewhere the
+    """The text `set` stores. In echo's source repo only a local one (`--local`, marked) is allowed; elsewhere the
     flag changes nothing."""
     if not is_source(root):
         return text

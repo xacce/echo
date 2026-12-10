@@ -150,7 +150,7 @@ class PrivateModeTests(unittest.TestCase):
         hooks.mkdir()
         (hooks / "README").write_text("team hooks\n", encoding="utf-8")
         git(self.repo, "config", "core.hooksPath", ".githooks")
-        out = install(SOURCE, self.repo, ["file-limits"], private=True)
+        out = install(SOURCE, self.repo, ["core"], private=True)
         self.assertTrue(any("holds the team's hooks" in l for l in out), out)
         self.assertIn("git:post-checkout echo.py local", (self.repo / "_echo/triggers.txt").read_text(encoding="utf-8"))
         self.assertTrue((self.repo / "_echo/bundles.json").exists())  # the install went on

@@ -92,6 +92,7 @@ python _echo/echo.py set server "Relay server, authoritative state."            
 python _echo/echo.py set server --tag tests "Use EditMode tests; no sleeps."     # text of a tag in the area
 python _echo/echo.py set server --tag tests "No mocks." --file team.md          # another author's file
 python _echo/echo.py set '*' --tag tests "Name tests after the behavior."       # tag text for any area
+python _echo/echo.py set '*' "Ask before deleting files."                        # common text for any area: every prompt serves it
 python _echo/echo.py prompt --area server --tag tests
 ```
 
@@ -181,8 +182,8 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 
 | Bundle | What |
 |---|---|
-| `core` | tags `code`, `design`, `feature`; knowledge: an echo failure is a defect of echo for every consumer (problems, cause in echo, design agreed with the owner, a local patch only unblocks); check: areas and tags described, echo migrations applied |
-| `catalog` | knowledge by area and tag in place of `CLAUDE.md`: index, `prompt`, hints, stats, catalog skills, skills `echo` / `echo-hints`; check: links, layout of `_echo/`, knowledge, no nested CLAUDE.md / AGENTS.md |
+| `core` | tags `code`, `feature`; check: areas and tags described, echo migrations applied |
+| `catalog` | knowledge by area and tag in place of `CLAUDE.md`: index, `prompt`, hints, stats, catalog skills, skills `echo` / `echo-hints`; knowledge `echo-failure.md`, served with every `prompt` (an echo failure is a defect of echo for every consumer: problems, cause in echo, design agreed with the owner, a local patch only unblocks); check: links, layout of `_echo/`, knowledge, no nested CLAUDE.md / AGENTS.md |
 | `pr` | (+core, catalog) tags `pr`, `merge`; tasks run on a branch and end with a PR opened by `run pr open` |
 | `slots` | (+pr) tasks work in reserved worktree slots; a PR frees the slot |
 | `file-limits` | check: a staged source file has at most 800 lines |
@@ -409,7 +410,7 @@ Knowledge file format:
 
 ```
 server.net                  <- first line: the area (full dotted path), or * for any area
-Relay networking.           <- text before any header: the area's common text (not for *)
+Relay networking.           <- text before any header: the area's common text (of *: served with every prompt)
 ## tests                    <- header: a tag
 Use EditMode tests.         <- text of the tag in this area; common + tag <= 200 lines
 ```
@@ -436,7 +437,7 @@ install it.
 | `set AREA [--tag T] TEXT [--ref ID] [--file NAME.md] [--local]` | replace a common/tag text in its own file (or NAME.md); AREA `*` = any area; `--local`: see "Developing echo" |
 | `unset AREA --tag T [--ref ID] [--file NAME.md]` | remove a tag text |
 | `area\|tag add NAME DESC`, `area\|tag describe NAME DESC`, `area\|tag remove NAME` | core: dictionaries; with the catalog remove also deletes its knowledge |
-| `hint add [--area A] [--tag T] [--sha SHA] [--local] TEXT` | agent: leave a hint |
+| `hint add [--area A] [--tag T] [--sha SHA] TEXT` | agent: leave a hint |
 | `request area\|tag NAME REASON [--sha SHA]` | agent: ask for a new area/tag |
 | `hint list [--all]`, `hint resolve ID applied\|rejected COMMENT` | review |
 | `stats [--low N]` | hits per section, lowest first; requested sections with no text; searches, searches that found nothing, sections no search found |
@@ -475,11 +476,14 @@ like in any project. Its own rules:
   `migrations/unreleased/<name>.md` (first line `bump: patch|minor|major`, then steps); a changed bundle has a
   new version; released migrations and `VERSION` change only on release.
 - Knowledge in echo's own repo: a rule for agents working on echo goes into `bundles/` (the owning bundle's knowledge,
-  with a version bump and a migration), never only into this repo's `_echo/knowledge`. Here `set` and `hint add` refuse
-  with a pointer to `bundles/` unless given `--local` (a fact about this repository only; the text is stored with a
-  `[local]` mark), and `checks/echo_source.py` refuses a commit that adds knowledge text to `_echo/knowledge` without
-  the mark (text a bundle delivers is exempt). Echo's source is the repo with `echo.py`, `bundles/` and
-  `_echo/checks/echo_source.py`; in any other project both commands work as usual.
+  with a version bump and a migration), never only into this repo's `_echo/knowledge`. Here `set` refuses with a
+  pointer to `bundles/` unless given `--local` (a fact about this repository only). A local text is stored with
+  `[local]` at the start of every line; `prompt` and `search` serve it without the mark. `checks/echo_source.py`
+  judges the lines a commit adds to `_echo/knowledge` one by one: each must start with `[local]`, unless the staged
+  file is exactly what an installed bundle delivers. A hint (`hint add`) is a proposal for the owner to review, not
+  knowledge, and works as in any project. Echo's source is a repo with `echo.py`, `bundles/` and
+  `_echo/checks/echo_source.py` (a project that vendors all three is treated as echo's source); in any other project
+  `set` works as usual and `--local` changes nothing.
 - `python _echo/echo.py run release` on main: the biggest bump gives the version, `unreleased/` moves to
   `migrations/<version>/`, commit, tag `v<version>`, push.
 

@@ -67,7 +67,7 @@ def sections(project) -> list[tuple[str, str | None, str]]:
     out = []
     for a in [ALL, *project.areas().active]:
         v = base.get(a, {"common": "", "tags": {}})
-        if v["common"] and a != ALL:
+        if v["common"]:
             out.append((a, None, v["common"]))
         out += [(a, t, v["tags"][t]) for t in tags if v["tags"].get(t)]
     return out

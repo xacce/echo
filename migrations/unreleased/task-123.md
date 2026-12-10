@@ -1,7 +1,18 @@
 bump: minor
 
-An echo failure is a defect of echo for every consumer: the `core` bundle now delivers that rule as knowledge (tags `code`, `design`, `feature`; the tag `design` joins `core`, an existing project's own `design` tag with the same description is kept) and includes `catalog`. In echo's own source repo `set` and `hint add` refuse unless given `--local` (a fact about this repository only; the text is stored with a `[local]` mark), and the pre-commit check `checks/echo_source.py` refuses knowledge text added to `_echo/knowledge` without the mark. Elsewhere both commands behave as before; `--local` changes nothing there.
+Bundle `catalog` 7 delivers the knowledge `echo-failure.md`: an echo failure is a defect of echo for every consumer
+(record it in problems, name the cause in echo, agree the fix's design with the owner, a local patch only unblocks).
+Area `*` now takes a common text (until now only tag texts), and every `prompt` serves it whatever the task's tags
+and areas are: the rule reaches every task once. Only projects with the catalog get it; `core` is unchanged. A
+bundle's area with a common text can now be mapped onto `*` (`--area FROM=*`).
 
-    python _echo/echo.py bundle upgrade
+In echo's own source repo `set` refuses unless given `--local` (every line of the text starts with `[local]`, which
+`prompt` and `search` leave out), and the pre-commit check `checks/echo_source.py` judges each line added to
+`_echo/knowledge`: it starts with `[local]`, or the staged file is what a bundle delivers. `hint add` is unchanged.
+Elsewhere `set` behaves as before.
 
-A project that keeps its own copy of this rule in its knowledge may remove it.
+1. `python _echo/echo.py bundle upgrade`
+2. `_echo/knowledge/echo-failure.md` is the delivered file (under `catalog` in `_echo/bundles.json`); do not edit it.
+   Your own copy of the rule, in any other file (`python _echo/echo.py search echo failure` finds it), may go
+   (`unset AREA --tag T`, or `set` the text again without it).
+3. An own file called `echo-failure.md` is a conflict: rerun `upgrade` with `--keep` or `--take`.

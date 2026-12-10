@@ -21,7 +21,7 @@ def problems(merged_areas: dict, only: set[str] | None = None) -> list[str]:
     for area, v in merged_areas.items():
         if only is not None and area not in only:
             continue
-        common = count(v["common"]) if area != ALL else 0
+        common = count(v["common"])
         if common > LINES:
             errs.append(_over(f"area {area}, common text", common))
         for tag, text in v["tags"].items():

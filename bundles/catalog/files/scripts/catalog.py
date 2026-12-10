@@ -16,7 +16,7 @@ from echo_lib.errors import EchoError  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
 
 
-LOCAL_HELP = "in echo's own source repo: a fact about this repository only (a rule for echo goes into bundles/)"
+LOCAL_HELP = "in echo's own source repo: a fact about this repository only (a rule for agents working on echo goes into bundles/)"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -39,7 +39,7 @@ def _parser() -> argparse.ArgumentParser:
 
     h = sub.add_parser("hint").add_subparsers(dest="hint_cmd", required=True)
     s = h.add_parser("add"); s.add_argument("--area", action="append", default=[]); s.add_argument("--tag", action="append", default=[])
-    s.add_argument("--sha"); s.add_argument("text"); s.add_argument("--local", action="store_true", help=LOCAL_HELP)
+    s.add_argument("--sha"); s.add_argument("text")
     s = h.add_parser("list"); s.add_argument("--all", action="store_true")
     s = h.add_parser("resolve"); s.add_argument("id"); s.add_argument("decision", choices=list(records.DECISIONS)); s.add_argument("comment")
 
@@ -165,8 +165,7 @@ def run(proj, args) -> int:
         _skill(proj, args)
     elif args.cmd == "hint":
         if args.hint_cmd == "add":
-            text = source.text_for(proj.root, args.text, args.local)
-            print(records.add_hint(proj, args.area, args.tag, text, sha=args.sha)["id"])
+            print(records.add_hint(proj, args.area, args.tag, args.text, sha=args.sha)["id"])
         elif args.hint_cmd == "list":
             for r in records.list_records(proj, all_=args.all):
                 print(_format_record(r))

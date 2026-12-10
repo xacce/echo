@@ -334,7 +334,7 @@ class SlotCheckTests(FromTemplate, unittest.TestCase):
         return subprocess.run(["git", "-C", str(cwd), *args], env=self.env(), capture_output=True, text=True,
                               encoding="utf-8")
 
-    def run(self, root: Path, script: str, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    def run_script(self, root: Path, script: str, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
         """`script` of the checkout's `_echo`, run where it lives (or in `cwd`): ECHO_ROOT is the main checkout."""
         return subprocess.run([sys.executable, str(root / "_echo" / script), *args], cwd=cwd or root, env=self.env(),
                               capture_output=True, text=True, encoding="utf-8")
@@ -354,19 +354,19 @@ class SlotCheckTests(FromTemplate, unittest.TestCase):
         for script, planted in (("checks/echo_source.py", "installed bundles differ from the source"),
                                 ("checks/core_validation.py", "area 'ghost' has no description"),
                                 ("checks/catalog_check.py", "nested")):
-            broken = self.run(self.main, script)
+            broken = self.run_script(self.main, script)
             self.assertEqual(broken.returncode, 1, f"{script}: {broken.stdout}{broken.stderr}")
             self.assertIn(planted, broken.stdout, script)  # the main checkout is broken in the check's own way
-            clean = self.run(self.slot, script)  # ECHO_ROOT is the main checkout: the slot passes
+            clean = self.run_script(self.slot, script)  # ECHO_ROOT is the main checkout: the slot passes
             self.assertEqual(clean.returncode, 0, f"{script}: {clean.stdout}{clean.stderr}")
         (self.slot / "src").mkdir()  # the git toplevel of the cwd, not the cwd itself
-        deep = self.run(self.slot, "checks/core_validation.py", cwd=self.slot / "src")
+        deep = self.run_script(self.slot, "checks/core_validation.py", cwd=self.slot / "src")
         self.assertEqual(deep.returncode, 0, deep.stdout + deep.stderr)
         # the catalog script reads the slot's knowledge: main's bad file is not the slot's
-        broken = self.run(self.main, "scripts/catalog.py", "validate")
+        broken = self.run_script(self.main, "scripts/catalog.py", "validate")
         self.assertEqual(broken.returncode, 1, broken.stdout + broken.stderr)
         self.assertIn("nowhere", broken.stdout)
-        clean = self.run(self.slot, "scripts/catalog.py", "validate")
+        clean = self.run_script(self.slot, "scripts/catalog.py", "validate")
         self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
 
     def test_the_pre_commit_of_a_slot_commit_judges_the_slot(self):
@@ -385,7 +385,7 @@ class SlotCheckTests(FromTemplate, unittest.TestCase):
     def test_the_stores_stay_in_the_main_checkout(self):
         for args in (("run", "tasks", "add", "From the slot", "--field", "agent=claude", "--field", "model=haiku"),
                      ("run", "problems", "add", "a slot note", "--source", "test")):
-            r = self.run(self.slot, "echo.py", *args)
+            r = self.run_script(self.slot, "echo.py", *args)
             self.assertEqual(r.returncode, 0, f"{args}: {r.stdout}{r.stderr}")
         self.assertTrue((self.main / "_echo/tasks/tasks.db").exists())
         self.assertTrue((self.main / "_echo/problems/problems.db").exists())

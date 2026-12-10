@@ -146,6 +146,22 @@ class StudioServerTests(unittest.TestCase):
                           "last_commit": None})
         self.assertEqual(request(self.port, "GET", "/api/tests?root=nowhere")[0], 404)
 
+    def test_a_project_without_tests_has_an_empty_list_and_its_drafts_are_listed(self):
+        repo = self.home / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        install(SOURCE, repo, ["tasks"])
+        tiers = {t: {"agent": "claude", "model": "m"} for t in ("junior", "middle", "senior")}
+        (repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers}), encoding="utf-8")
+        subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", "add", "Fix the test", "--tier", "middle"],
+                       cwd=repo, check=True, capture_output=True)
+        root = str(repo)
+        request(self.port, "POST", "/api/beat", {"root": root, "name": "repo", "python": sys.executable})
+        self.assertEqual(request(self.port, "GET", "/api/tests?root=" + quote(root))[1], {"tests": []})
+        d = request(self.port, "GET", "/api/tasks?root=" + quote(root))[1]
+        self.assertEqual([(t["id"], t["status"], t["title"]) for t in d["tasks"]],
+                         [(1, "draft", "Fix the test")])
+
     def test_backlog_items_reach_the_page(self):
         repo = self.home / "repo"
         repo.mkdir()

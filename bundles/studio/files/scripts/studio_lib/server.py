@@ -121,9 +121,9 @@ def tasks(r: dict) -> dict:
 
 def tests(r: dict) -> dict:
     """Every test with its measured speed and median, group, actuality on dev, and its last run with the commit
-    (bundle tests)."""
+    (bundle tests). A project without the bundle has no tests: an empty list, not an error."""
     if not (Path(r["root"]) / "_echo" / "scripts" / "tests.py").exists():
-        return {"missing": True}
+        return {"tests": []}
     return {"tests": cli_json(r, "tests", "list", timeout=60)}
 
 

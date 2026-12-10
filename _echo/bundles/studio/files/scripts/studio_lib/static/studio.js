@@ -536,9 +536,9 @@ function sortedTests(list) {
 function renderTests(body) {
   const d = S.tests;
   if (!d) { body.innerHTML = `<div class="empty dim">Loading…</div>`; loadTests(); return; }
-  if (d.missing) { body.innerHTML = `<div class="empty dim">No tests bundle in this project.</div>`; return; }
   if (d.tests && d.tests.error) { body.innerHTML = `<section class="part err">${esc(d.tests.error)}</section>`; return; }
   const list = Array.isArray(d.tests) ? sortedTests(d.tests) : [], counts = {};
+  if (!list.length) { body.innerHTML = `<div class="empty dim">No tests in this project.</div>`; return; }
   for (const t of list) counts[t.speed || "new"] = (counts[t.speed || "new"] || 0) + 1;
   const head = ([key, label]) => {
     const {key: on, dir} = S.testsSort;

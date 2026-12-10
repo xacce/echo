@@ -80,7 +80,7 @@ first_seen, forgotten)`. Forget sets `forgotten`; a new beat from that root clea
 | `GET /api/runners/details?root=` | the runner's status and last events (the project's CLI) |
 | `GET /api/tasks?root=` | every task in full and the statuses in order (`tasks list --json`, `tasks statuses --json`) |
 | `GET /api/tasks/log?root=&id=` | one task's log |
-| `GET /api/tests?root=` | every test with group, speed, actuality on the dev branch, and its last run and commit (`tests list --json`) |
+| `GET /api/tests?root=` | every test with group, speed, actuality on the dev branch, and its last run and commit (`tests list --json`); a project without the tests bundle: an empty list, not an error |
 | `GET /studio.js`, `/studio.css` | the page's script and style |
 | `POST /api/runners/start` / `stop` / `forget` | `{root}` |
 | `POST /api/exit` | Studio exits (an update) |

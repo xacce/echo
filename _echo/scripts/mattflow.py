@@ -253,6 +253,8 @@ def plan_priority(item: dict, what: str, default: int = 0) -> int:
 
 
 def plan(path: Path) -> dict:
+    if not path.is_file():
+        raise FlowError(f"plan file not found: {path}")
     p = json.loads(path.read_text(encoding="utf-8-sig"))
     items = p.get("tasks") or []
     keys = [t["key"] for t in items]
@@ -2360,10 +2362,30 @@ def pick(tid: str, ids: list[str]) -> None:
     print(f"#{tid}: {len(ids)} test(s) chosen; they run after you hand in")
 
 
+COMMANDS = {  # the commands a person runs: usage line, what it does
+    "plan": ("plan FILE.json", "make the chain's draft tasks from a plan file; prints their ids as JSON"),
+    "pick": ("pick TASK ID ...", "the tests a work task's agent chose to run instead of the project's"),
+    "finish-merge": ("finish-merge TASK", "a merge-dev task (done or blocked) runs its finish again"),
+    "finish-release": ("finish-release TASK", "a release (done or blocked) runs its finish again"),
+}
+HELP = ("-h", "--help")
+
+
+def command_help(name: str) -> str:
+    usage, what = COMMANDS[name]
+    return f"usage: mattflow.py {usage}\n\n{what}"
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
+    if argv[:1] and argv[0] in HELP:
+        print(__doc__)
+        return 0
+    if argv[:1] and argv[0] in COMMANDS and any(a in HELP for a in argv[1:]):
+        print(command_help(argv[0]))
+        return 0
     try:
         if argv[:1] == ["pick"] and len(argv) >= 3:
             pick(argv[1], argv[2:])

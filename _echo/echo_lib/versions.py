@@ -7,9 +7,15 @@ updates a project to this change. A release takes the biggest bump, moves `unrel
 In a project: `_echo/VERSION` and `_echo/migrations/` are copied by install; `_echo/migrated` is the version
 whose migrations the project has applied. Migrations above it and up to `_echo/VERSION` are pending.
 """
+import os
 import re
+import shlex
+import subprocess
+import sys
+from datetime import date, datetime, timezone
 from pathlib import Path
 
+from . import gitinfo, triggers
 from .errors import EchoError, has_cyrillic
 from .project import write_text
 
@@ -92,8 +98,7 @@ def source_problems(root: Path) -> list[str]:
     return errs
 
 
-def release(root: Path) -> tuple[str, list[str]]:
-    """Moves migrations/unreleased/* to migrations/<new version>/ and writes VERSION. Returns (version, files)."""
+def _unreleased(root: Path) -> list[Path]:
     errs = source_problems(root)
     if errs:
         raise EchoError("fix first:\n" + "\n".join(errs))
@@ -101,8 +106,23 @@ def release(root: Path) -> tuple[str, list[str]]:
     files = sorted(src.glob("*.md")) if src.exists() else []
     if not files:
         raise EchoError(f"nothing to release: migrations/{UNRELEASED}/ is empty")
-    bump = max((check_migration(f)[0] for f in files), key=BUMPS.index)
-    new = bumped(read_version(root / "VERSION"), bump)
+    return files
+
+
+def unreleased_bump(root: Path) -> str:
+    """The biggest bump of migrations/unreleased/ (major beats minor beats patch)."""
+    return max((check_migration(f)[0] for f in _unreleased(root)), key=BUMPS.index)
+
+
+def release(root: Path, version: str | None = None) -> tuple[str, list[str]]:
+    """Moves migrations/unreleased/* to migrations/<new version>/ and writes VERSION. Returns (version, files).
+    `version`: the version the caller made; refused when VERSION and the bump give another one."""
+    files = _unreleased(root)
+    bump = unreleased_bump(root)
+    cur = read_version(root / "VERSION")
+    new = bumped(cur, bump)
+    if version is not None and version != new:
+        raise EchoError(f"VERSION {cur} with the bump {bump} gives {new}, not {version}")
     dst = root / "migrations" / new
     dst.mkdir(parents=True)
     for f in files:
@@ -141,3 +161,118 @@ def problems(project) -> list[str]:
         return []
     return [f"echo was updated to {installed(project)}; {len(files)} migration(s) since {migrated(project) or '0.0.0'} "
             "are not applied: run `python _echo/echo.py migrations`"]
+
+
+# --- the project's versions -----------------------------------------------------------------------------------
+
+SCHEMES = ("semver", "calver", "counter")
+SCHEME_RES = {"semver": VERSION_RE, "calver": re.compile(r"^(\d{4})\.(\d{2})\.(\d{2})\.([1-9]\d*)$"),
+              "counter": re.compile(r"^([1-9]\d*)$")}
+NEW_VERSION = "echo:new-version"
+
+
+def versioning(project) -> tuple[str, list[str] | None]:
+    """`versioning` in _echo/config.json: a scheme, or `{"scheme": S, "bump": "SCRIPT [ARG ...]"}`. semver: X.Y.Z,
+    the bump from the caller, else the script (inside _echo/) prints patch|minor|major. calver: YYYY.MM.DD.N, N
+    counts the versions within the day (UTC). counter: 1, 2, 3..."""
+    v = project.config().get("versioning")
+    if v is None:
+        raise EchoError(f"no versioning scheme: set `versioning` in _echo/config.json to {', '.join(SCHEMES)}")
+    if isinstance(v, str):
+        v = {"scheme": v}
+    if not isinstance(v, dict) or v.get("scheme") not in SCHEMES:
+        raise EchoError(f"_echo/config.json: versioning.scheme must be one of {', '.join(SCHEMES)}")
+    bump = v.get("bump")
+    if bump is None:
+        return v["scheme"], None
+    if v["scheme"] != "semver" or not isinstance(bump, str) or not bump.strip():
+        raise EchoError("_echo/config.json: versioning.bump is a script line, and only semver takes a bump")
+    return v["scheme"], shlex.split(bump)
+
+
+def scheme_key(scheme: str, v: str) -> tuple[int, ...] | None:
+    m = SCHEME_RES[scheme].match(v)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def next_version(scheme: str, existing: list[str], bump: str | None = None, today: date | None = None) -> str:
+    """The version after the highest of `existing` (versions without `v`; those of other schemes are ignored)."""
+    keys = [k for k in (scheme_key(scheme, v) for v in existing) if k]
+    if scheme == "semver":
+        if bump not in BUMPS:
+            raise EchoError(f"semver needs a bump ({'|'.join(BUMPS)}): pass --bump or set versioning.bump")
+        return bumped(show(max(keys, default=(0, 0, 0))), bump)
+    if bump:
+        raise EchoError(f"{scheme} takes no bump")
+    if scheme == "counter":
+        return str(max(keys, default=(0,))[0] + 1)
+    d = today or datetime.now(timezone.utc).date()
+    n = max((k[3] for k in keys if k[:3] == (d.year, d.month, d.day)), default=0)
+    return f"{d.year:04}.{d.month:02}.{d.day:02}.{n + 1}"
+
+
+def version_tags(root: Path, at: str | None = None) -> list[str]:
+    """The versions of the `v<version>` tags (only those on commit `at` when given)."""
+    out = gitinfo._git(root, "tag", "-l", "v*", *(["--points-at", at] if at else []))
+    return [t[1:] for t in out.split()]
+
+
+def _bump(project, cmd: list[str]) -> str:
+    path = triggers.script_path(project, cmd[0])
+    r = subprocess.run([sys.executable, str(path), *cmd[1:]], cwd=project.root, capture_output=True,
+                       env={**os.environ, "ECHO_ROOT": str(project.root), "PYTHONIOENCODING": "utf-8"})
+    out = r.stdout.decode("utf-8", "replace").strip()
+    if r.returncode != 0:
+        err = (out + "\n" + r.stderr.decode("utf-8", "replace")).strip()
+        raise EchoError(f"versioning.bump {shlex.join(cmd)}: {err or f'exit code {r.returncode}'}")
+    if out not in BUMPS:
+        raise EchoError(f"versioning.bump {shlex.join(cmd)} printed {out!r}, not {'|'.join(BUMPS)}")
+    return out
+
+
+def has_origin(root: Path) -> bool:
+    return "origin" in gitinfo._git(root, "remote").split()
+
+
+def prepare(project, staging: str) -> None:
+    """Before a version is made on the staging branch: nothing uncommitted, origin's tags known, the branch not
+    behind origin."""
+    root = project.root
+    if gitinfo._git(root, "status", "--porcelain", "--untracked-files=no"):
+        raise EchoError("uncommitted changes: commit them first")
+    if has_origin(root):
+        gitinfo._git(root, "fetch", "-q", "--tags", "origin")
+        ref = gitinfo.fetch_branch(root, staging, "staging")
+        if subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ref, "HEAD"]).returncode != 0:
+            raise EchoError(f"{staging} is behind {ref}: pull first")
+
+
+def next_of(project, bump: str | None = None) -> str:
+    """The project's next version: its scheme over the `v*` tags; semver's bump from `bump`, else the script."""
+    scheme, script = versioning(project)
+    if scheme == "semver" and bump is None and script:
+        bump = _bump(project, script)
+    return next_version(scheme, version_tags(project.root), bump)
+
+
+def make(project, version: str) -> tuple[str, list[str]]:
+    """Tags HEAD `v<version>` and fires `echo:new-version VERSION COMMIT`. Returns (commit, the subscribers'
+    errors). A subscriber may commit on top of it and move the tag onto its own commit before the push."""
+    root = project.root
+    scheme, _ = versioning(project)
+    on_head = [v for v in version_tags(root, "HEAD") if scheme_key(scheme, v)]
+    if on_head:
+        raise EchoError(f"HEAD is already v{on_head[0]}: nothing new to version")
+    if version in version_tags(root):
+        raise EchoError(f"tag v{version} exists")
+    commit = gitinfo.head_sha(root)
+    gitinfo._git(root, "tag", f"v{version}", commit)
+    return commit, triggers.run(project, NEW_VERSION, [version, commit])
+
+
+def push_tag(project, version: str) -> bool:
+    """Pushes `v<version>` to origin; False without origin."""
+    if not has_origin(project.root):
+        return False
+    gitinfo._git(project.root, "push", "-q", "origin", f"refs/tags/v{version}")
+    return True

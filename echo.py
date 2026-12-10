@@ -36,6 +36,10 @@ def _parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("version", help="installed echo version and the version the project has migrated to")
+    s = sub.add_parser("new-version", help="print the project's next version; on the staging branch make it: tag "
+                       "v<version>, fire echo:new-version VERSION COMMIT, push the tag")
+    s.add_argument("--bump", choices=versions.BUMPS, help="semver: the bump (else versioning.bump's script gives it)")
+    s.add_argument("--dry-run", action="store_true", help="only print it, on the staging branch too")
     s = sub.add_parser("migrations", help="print the pending echo migrations; exit 1 if any")
     s.add_argument("action", nargs="?", choices=["done"], help="mark them applied")
     for kind in ("area", "tag"):
@@ -177,6 +181,29 @@ def _migrations(proj, args) -> int:
     return 1
 
 
+def _new_version(proj, args) -> int:
+    staging = proj.branch("staging")
+    make = not args.dry_run and gitinfo._git(proj.root, "branch", "--show-current") == staging
+    if make:
+        versions.prepare(proj, staging)
+    v = versions.next_of(proj, args.bump)
+    print(v)
+    if not make:
+        return 0
+    commit, errors = versions.make(proj, v)
+    print(f"tagged v{v} at {commit[:12]}")
+    for e in errors:
+        print(f"FAIL {e}\n")
+    if errors:
+        print(f"echo: {len(errors)} subscriber(s) of {versions.NEW_VERSION} failed; v{v} is tagged here, not pushed. "
+              f"Fix, then `python _echo/echo.py trigger run {versions.NEW_VERSION} -- {v} {commit}` and "
+              f"`git push origin v{v}`")
+        return 1
+    if versions.push_tag(proj, v):
+        print(f"pushed v{v}")
+    return 0
+
+
 def _run_script(proj, args) -> int:
     path = proj.scripts_dir / f"{args.name}.py"
     if not path.exists():
@@ -201,6 +228,8 @@ def run(args) -> int:
         return _bundle(proj, args)
     if args.cmd == "run":
         return _run_script(proj, args)
+    if args.cmd == "new-version":
+        return _new_version(proj, args)
     if args.cmd == "local":
         if _rest(args.args)[2:3] == ["0"]:
             return 0

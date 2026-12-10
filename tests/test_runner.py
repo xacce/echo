@@ -159,6 +159,8 @@ class RunnerTests(unittest.TestCase):
         c = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")
         try:
             return [r[0] for r in c.execute("SELECT event FROM runner_events WHERE task=? ORDER BY id", (tid,))]
+        except sqlite3.OperationalError:  # the runner has not made its tables yet
+            return []
         finally:
             c.close()
 

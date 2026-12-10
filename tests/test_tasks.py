@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -23,6 +24,16 @@ with open(os.environ["HOOK_LOG"], "a", encoding="utf-8") as f:
 
 
 class TaskTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        """echo installed once: every test copies it (an install per test is ~1.4s of the file's time)."""
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.installed = Path(tmp.name).resolve() / "repo"
+        cls.installed.mkdir()
+        git(cls.installed, "init", "-q", "-b", "main")
+        install(SOURCE, cls.installed, ["tasks"])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
@@ -32,7 +43,8 @@ class TaskTests(unittest.TestCase):
         git(self.repo, "init", "-q", "-b", "main")
         for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
             git(self.repo, "config", k, v)
-        install(SOURCE, self.repo, ["tasks"])
+        shutil.copytree(self.installed / "_echo", self.repo / "_echo")
+        shutil.copy2(self.installed / ".gitignore", self.repo / ".gitignore")
         self.set_tiers({t: {"agent": "claude", "model": "m-" + t} for t in ("junior", "middle", "senior")})
         self.hook_log = self.tmp / "hooks.jsonl"
 
@@ -51,7 +63,8 @@ class TaskTests(unittest.TestCase):
         e.pop("ECHO_TASK_SCOPE", None)
         if scope is not None:
             e["ECHO_TASK_SCOPE"] = str(scope)
-        r = subprocess.run([sys.executable, str((cwd or self.repo) / "_echo/echo.py"), "run", "tasks", *args],
+        # the script `run tasks` starts, without the second Python `run` would pay for: this file's ~450 calls
+        r = subprocess.run([sys.executable, str((cwd or self.repo) / "_echo/scripts/tasks.py"), *args],
                            cwd=cwd or self.repo, capture_output=True, text=True, encoding="utf-8", env=e)
         if check and r.returncode != 0:
             self.fail(f"tasks {args}: {r.stdout}{r.stderr}")

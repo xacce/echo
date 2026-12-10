@@ -114,6 +114,13 @@ class SourceRepoTests(FromTemplate, unittest.TestCase):
         self.assertIn(f"Slots live in C:/Projects.{NL}And more.", served)
         self.assertNotIn(source.LOCAL, served)
 
+    def test_a_local_text_keeps_its_indentation_and_the_mark_is_not_counted_in_the_line_width(self):
+        long = "x" * 495  # 495 + the mark is over the width of 500 that the unmarked text is within
+        r = echo(self.root, "set", "*", "--tag", "code", "--local", f"List:{NL}  - nested{NL}{long}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(echo(self.root, "validate").returncode, 0, echo(self.root, "validate").stdout)
+        self.assertIn(f"List:{NL}  - nested{NL}{long}", self.knowledge("code"))
+
     def test_a_hint_is_a_proposal_and_is_not_refused(self):
         r = echo(self.root, "hint", "add", "--tag", "code", "Always rebase.")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -153,9 +160,11 @@ class OutsideSourceTests(FromTemplate, unittest.TestCase):
 
 class SourceModuleTests(unittest.TestCase):
     def test_mark_and_unmark(self):
-        self.assertEqual(source.mark_local(f" a{NL}{NL}b "), f"{source.LOCAL} a{NL}{NL}{source.LOCAL} b")
+        self.assertEqual(source.mark_local(f"a{NL}{NL}b "), f"{source.LOCAL} a{NL}{NL}{source.LOCAL} b")
+        self.assertEqual(source.mark_local(f"a{NL}  - b"), f"{source.LOCAL} a{NL}{source.LOCAL}   - b")  # indentation stays
+        self.assertEqual(source.unmark(f"{source.LOCAL} a{NL}{source.LOCAL}   - b"), f"a{NL}  - b")
         self.assertEqual(source.mark_local(f"{source.LOCAL} a{NL}b"), f"{source.LOCAL} a{NL}{source.LOCAL} b")
-        self.assertEqual(source.unmark(f"{source.LOCAL} a{NL}b{NL}{source.LOCAL}  c"), f"a{NL}b{NL}c")
+        self.assertEqual(source.unmark(f"{source.LOCAL} a{NL}b{NL}{source.LOCAL}  c"), f"a{NL}b{NL} c")
 
     def test_text_for(self):
         with self.assertRaises(EchoError):
@@ -208,6 +217,13 @@ class CommitCheckTests(FromTemplate, unittest.TestCase):
         self.put(f"*{NL}{NL}## code{NL}{source.LOCAL} One.{NL}Two, unmarked.{NL}{source.LOCAL} Three.{NL}")
         text = self.refused("1 unmarked line(s), e.g. Two, unmarked.")
         self.assertNotIn("One.", text)
+
+    def test_a_file_name_with_a_space_hides_nothing(self):
+        name = "_echo/knowledge/_all/my rules.md"
+        self.put(f"*{NL}{NL}## code{NL}Unmarked rule.{NL}", name)
+        self.refused("my rules.md", "Unmarked rule.")
+        self.put(f"*{NL}{NL}## code{NL}{source.LOCAL} Marked rule.{NL}", name)
+        self.assertEqual(self.check(), (0, ""))
 
     def test_the_common_text_is_judged_too(self):
         self.put(f"*{NL}{NL}Common, unmarked.{NL}")

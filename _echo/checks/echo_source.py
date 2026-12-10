@@ -61,22 +61,28 @@ def git(*args: str) -> bytes:
 
 def added_lines(*against: str) -> set[tuple[str, str]]:
     """(file, text) of every line the commit adds to _echo/knowledge, against HEAD or `against`. A file's first line
-    (the area) and header lines (`## tag`) carry no text."""
-    out, path, n, in_hunk = set(), None, 0, False
-    diff = git("-c", "core.quotepath=off", "diff", "--cached", "-U0", "--no-renames", "--no-color", *against, "--",
-               "_echo/knowledge").decode("utf-8", "replace")
-    for line in diff.replace("\r\n", "\n").split("\n"):
-        if line.startswith("diff --git "):
-            path, in_hunk = None, False
-        elif not in_hunk and line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") and line.endswith(".md") else None
-        elif m := HUNK.match(line):
-            n, in_hunk = int(m.group(1)), True
-        elif in_hunk and line.startswith("+"):
-            text = line[1:].strip()
-            if path and n != 1 and text and not HEADER.match(text):
-                out.add((path, text))
-            n += 1
+    (the area) and header lines (`## tag`) carry no text. The files come from `--name-only -z` and each is diffed
+    on its own, so no file name (a space, a quote) can hide its lines; a name that is not readable is itself
+    reported, as `(unreadable name)`."""
+    out = set()
+    names = git("diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=AM", *against, "--",
+                "_echo/knowledge").decode("utf-8", "replace").split("\0")
+    for path in filter(None, names):
+        if "\ufffd" in path:
+            out.add((path, "(unreadable name)"))
+            continue
+        if not path.endswith(".md"):
+            continue
+        diff = git("diff", "--cached", "-U0", "--no-renames", "--no-color", *against, "--", f":(literal){path}")
+        n, in_hunk = 0, False
+        for line in diff.decode("utf-8", "replace").replace("\r\n", "\n").split("\n"):
+            if m := HUNK.match(line):
+                n, in_hunk = int(m.group(1)), True
+            elif in_hunk and line.startswith("+"):
+                text = line[1:].strip()
+                if n != 1 and text and not HEADER.match(text):
+                    out.add((path, text))
+                n += 1
     return out
 
 

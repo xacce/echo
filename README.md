@@ -519,7 +519,7 @@ like in any project. Its own rules:
 - Knowledge in echo's own repo: a rule for agents working on echo goes into `bundles/` (the owning bundle's knowledge,
   with a version bump and a migration), never only into this repo's `_echo/knowledge`. Here `set` refuses with a
   pointer to `bundles/` unless given `--local` (a fact about this repository only). A local text is stored with
-  `[local]` at the start of every line; `prompt` and `search` serve it without the mark. `checks/echo_source.py`
+  `[local]` at the start of every line (the line's indentation stays; the mark does not count toward the 500-char line limit); `prompt` and `search` serve it without the mark. `checks/echo_source.py`
   judges the lines a commit adds to `_echo/knowledge` one by one: each must start with `[local]`, unless the staged
   file is exactly what an installed bundle delivers. A hint (`hint add`) is a proposal for the owner to review, not
   knowledge, and works as in any project. Echo's source is a repo with `echo.py`, `bundles/` and

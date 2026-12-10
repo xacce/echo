@@ -1,6 +1,7 @@
 """How much knowledge one agent may get: what `prompt` serves for one (area, tag), the area's common text plus
 the tag's text from every file of the area, is at most LINES non-blank lines of at most WIDTH chars each.
 More is not cut or refused silently: it needs the user's decision."""
+from echo_lib import source
 from echo_lib.project import ALL
 
 LINES = 200
@@ -32,5 +33,7 @@ def problems(merged_areas: dict, only: set[str] | None = None) -> list[str]:
 
 
 def line_problems(where: str, lines: list[str], first: int = 1) -> list[str]:
-    """Lines longer than WIDTH; `where` is the file, `first` the number of `lines[0]`."""
-    return [f"{where}:{n}: {len(line)} chars > {WIDTH}" for n, line in enumerate(lines, first) if len(line) > WIDTH]
+    """Lines longer than WIDTH (a local mark, `[local]`, does not count); `where` is the file, `first` the number
+    of `lines[0]`."""
+    return [f"{where}:{n}: {len(source.unmarked_line(line))} chars > {WIDTH}" for n, line in enumerate(lines, first)
+            if len(source.unmarked_line(line)) > WIDTH]

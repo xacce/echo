@@ -1,6 +1,5 @@
 import json
 import os
-import shutil
 import sqlite3
 import shutil
 import subprocess
@@ -77,7 +76,7 @@ if step == data["task"]["fields"].get("hold", "finish"):
     with open(os.environ["FINISH_LOG"], "a", encoding="utf-8") as f:
         f.write(json.dumps({"task": int(tid), "step": step, "pid": os.getpid()}) + "\\n")
     while not os.path.exists(os.environ["FINISH_GATE"]):
-        time.sleep(0.02)
+        time.sleep(0.1)
 if step == "finish":
     subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", "field", tid, "finished",
                     str(data["task"]["fields"].get("finished", 0) + 1)], check=True, capture_output=True)
@@ -108,7 +107,7 @@ class RunnerTests(unittest.TestCase):
         self.configure()
 
     def configure(self, **cfg):
-        settings = {"agent": "script", "model": str(self.agent), "poll_seconds": 0.1, "stuck_minutes": 10, **cfg}
+        settings = {"agent": "script", "model": str(self.agent), "poll_seconds": 0.2, "stuck_minutes": 10, **cfg}
         (self.repo / "_echo/config.json").write_text(json.dumps({"runner": settings}), encoding="utf-8")
 
     def env(self) -> dict:

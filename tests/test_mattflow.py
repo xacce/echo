@@ -18,7 +18,7 @@ from tests.helpers import git
 
 SOURCE = Path(__file__).resolve().parent.parent
 
-# gh stand-in: keeps PRs in a state file; `pr merge` really squashes the branch into its base on origin.
+# gh stand-in: keeps PRs in a state file; `pr merge` really merges the branch into its base on origin (a merge commit).
 FAKE_GH = """import json, os, subprocess, sys
 args = sys.argv[1:]
 path = os.environ["FAKE_GH_STATE"]
@@ -52,9 +52,13 @@ elif args[:2] == ["pr", "merge"]:
                             capture_output=True, text=True).stdout.strip()
         if at != args[args.index("--match-head-commit") + 1]:
             sys.exit("GraphQL: Head branch was modified. Review and try the merge again.")
+    if "--merge" not in args:
+        sys.exit("the stand-in merges with a merge commit only: --merge expected")
     g("checkout", "-q", "-B", base, "origin/" + base)
-    g("merge", "-q", "--squash", "origin/" + head)
-    g("commit", "-q", "-m", "merge " + head)
+    message = "Merge " + head + " into " + base
+    if "--body" in args:
+        message += "\\n\\n" + args[args.index("--body") + 1]
+    g("merge", "-q", "--no-ff", "-m", message, "origin/" + head)
     g("push", "-q", "origin", base)
     state[head]["state"] = "MERGED"
     state[head]["merge"] = subprocess.run(["git", "-C", os.environ["FAKE_GH_CLONE"], "rev-parse", "HEAD"],
@@ -207,6 +211,14 @@ class MattFlowTests(unittest.TestCase):
     def task(self, tid: int) -> dict:
         return json.loads(self.run_echo("tasks", "show", str(tid), "--json"))
 
+    def ancestor(self, where: Path, ref: str, commit: str) -> bool:
+        return subprocess.run(["git", "-C", str(where), "merge-base", "--is-ancestor", commit, ref]).returncode == 0
+
+    def merge_count(self, where: Path, ref: str) -> int:
+        out = subprocess.run(["git", "-C", str(where), "rev-list", "--merges", "--count", ref], capture_output=True,
+                             text=True).stdout
+        return int(out or 0)
+
     def test_chain_from_plan_to_main(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "login", "title": "Login", "unit": "one endpoint or form", "tasks": [
@@ -262,9 +274,13 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual(creates, [("task/1", "chain/login"), ("task/4", "chain/login"), ("chain/login", self.DEV)])
         merges = [a for a in gh if a[:2] == ["pr", "merge"]]
         self.assertEqual(len(merges), 3)
-        self.assertEqual(merges[-1][2:5], ["https://example.test/pr/chain/login", "--squash",  # the chain into dev
+        self.assertEqual([m[3] for m in merges], ["--merge"] * 3)  # no squash, a work PR and the chain one alike
+        self.assertEqual(merges[-1][2:5], ["https://example.test/pr/chain/login", "--merge",  # the chain into dev
                                            "--match-head-commit"])  # only the commit tested lands
-        self.assertEqual(merges[-1][6:], ["--body", "merged cleanly"])  # merge-dev's result in the squash message
+        self.assertEqual(merges[-1][6:], ["--body", "merged cleanly"])  # merge-dev's result in the merge commit
+        chain_head = merges[-1][merges[-1].index("--match-head-commit") + 1]
+        self.assertTrue(self.ancestor(self.origin, self.DEV, chain_head))  # git knows the chain is in dev
+        self.assertEqual(self.merge_count(self.origin, self.DEV), 3)  # each PR left a merge commit behind
         tokens = Path(str(self.gh_log) + ".tokens").read_text(encoding="utf-8").splitlines()
         self.assertEqual(set(map(json.loads, tokens)), {"tok-owner"})  # pr view, create, merge: as the project's account
         files = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", self.DEV],

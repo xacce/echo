@@ -60,7 +60,8 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - Merge of a branch into dev: for each test dev takes the maximum of the two; then every test that did not run
   in that PR's pipeline loses 0.1 (0.2 when the merge had conflicts). Floor 0.
 - Only merges into dev decay. Merges into a chain branch and into staging do not.
-- Squash merges leave no ancestry, so the maximum is taken at merge time by the merger, not read from git.
+- Merges are merge commits: git tells that a merged branch is in the branch it went into (its head is an ancestor).
+  The per-test maximum is still taken at merge time by the merger from the runs journal, which git does not hold.
 - Kept next to the runs journal (`<git-common-dir>/echo-tests/`), local to the clone.
 
 ### Merge into dev (task type `merge-dev`; built, #60)
@@ -82,9 +83,10 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   them; what came in is merged and tested again (3 rounds, then later; conflicts: back to the agent). The tests are
   `--task` (the chain's own); a dev test over code the chain changed runs only when the filler picks it, and the
   filler runs only when the agent changed something: the real net for "nothing lost" is the mechanical check (both
-  sides) plus those tests. Then push and a squash merge of the PR (merge-dev's result as the body,
-  `--match-head-commit` HEAD: only the commit tested lands). The lock covers merge-dev tasks only: a person merging
-  into dev after the last fetch is closed by branch protection ("require branches to be up to date"). Refused:
+  sides) plus those tests. Then push and merge the PR, a merge commit so git holds the chain's head as an ancestor
+  of dev (merge-dev's result as the body, `--match-head-commit` HEAD: only the commit tested lands). The lock covers
+  merge-dev tasks only: a person merging into dev after the last fetch is closed by branch protection ("require
+  branches to be up to date"). Refused:
   closed, or a permission, review or base branch policy: blocked; dev moved with conflicts: back to the agent; else retried later without the agent
   (a script session, `merge_retry_seconds` times the attempts); 5 attempts, then blocked. After, each step once:
   `run tests merged CHAIN --into DEV [--conflicts]`, `echo:merged-dev CHAIN COMMIT` (the PR's merge commit from gh,

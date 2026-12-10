@@ -43,6 +43,11 @@ elif args[:2] == ["pr", "merge"]:
     head = next(h for h, p in state.items() if p["url"] == args[2])
     base = state[head]["base"]
     g("fetch", "-q", "origin")
+    if "--match-head-commit" in args:  # as gh does: the PR's head must be the commit named
+        at = subprocess.run(["git", "-C", os.environ["FAKE_GH_CLONE"], "rev-parse", "origin/" + head],
+                            capture_output=True, text=True).stdout.strip()
+        if at != args[args.index("--match-head-commit") + 1]:
+            sys.exit("GraphQL: Head branch was modified. Review and try the merge again.")
     g("checkout", "-q", "-B", base, "origin/" + base)
     g("merge", "-q", "--squash", "origin/" + head)
     g("commit", "-q", "-m", "merge " + head)
@@ -253,8 +258,9 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual(creates, [("task/1", "chain/login"), ("task/4", "chain/login"), ("chain/login", self.DEV)])
         merges = [a for a in gh if a[:2] == ["pr", "merge"]]
         self.assertEqual(len(merges), 3)
-        self.assertEqual(merges[-1][2:4], ["https://example.test/pr/chain/login", "--squash"])  # the chain into dev
-        self.assertEqual(merges[-1][4:], ["--body", "merged cleanly"])  # merge-dev's result in the squash message
+        self.assertEqual(merges[-1][2:5], ["https://example.test/pr/chain/login", "--squash",  # the chain into dev
+                                           "--match-head-commit"])  # only the commit tested lands
+        self.assertEqual(merges[-1][6:], ["--body", "merged cleanly"])  # merge-dev's result in the squash message
         tokens = Path(str(self.gh_log) + ".tokens").read_text(encoding="utf-8").splitlines()
         self.assertEqual(set(map(json.loads, tokens)), {"tok-owner"})  # pr view, create, merge: as the project's account
         files = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", self.DEV],
@@ -926,15 +932,30 @@ class MergeDevGitTests(unittest.TestCase):
         self.assertFalse(self.resolved("one\ndev's two\nthree\nfour\n"))
         self.assertIn("a.txt: lines the chain added are gone: chain's two", self.sent_back())
 
-    def test_changed_on_purpose_spares_the_lines_not_dev_s_version(self):
+    def test_the_chain_s_version_winning_goes_back(self):
+        self.conflict()
+        git(self.repo, "checkout", "--ours", "a.txt")  # dev's change dropped without a marker
+        git(self.repo, "commit", "-q", "-am", "ours")
+        self.assertFalse(self.flow.merge_ready(self.task, self.repo))
+        self.assertIn("a.txt: ends as the chain's version, the dev branch's change to it is gone", self.sent_back())
+
+    def test_a_line_dev_added_gone_goes_back(self):
+        self.conflict()
+        self.assertFalse(self.resolved("one\nchain's two\nthree\nfour\n"))
+        text = self.sent_back()
+        self.assertIn("a.txt: lines the dev branch added are gone: dev's two", text)
+        self.assertNotIn("lines the chain added", text)
+
+    def test_changed_on_purpose_spares_both_sides(self):
         self.task["fields"]["changed_on_purpose"] = ["a.txt"]
         self.conflict()
-        self.assertTrue(self.resolved("one\nboth twos, as one\nthree\n"))
-        self.assertEqual(self.flow.lost_changes(self.task, self.repo), [])
-        self.write("a.txt", "one\ndev's two\nthree\n")
+        self.assertTrue(self.resolved("one\nboth twos, as one\nthree\n"))  # lines of both rewritten
+        self.write("a.txt", "one\ndev's two\nthree\n")  # the chain's fix superseded by dev's
         git(self.repo, "commit", "-q", "-am", "dev's after all")
-        self.assertIn("a.txt: ends as the dev branch's version, the chain's change to it is gone",
-                      self.flow.lost_changes(self.task, self.repo)[0])
+        self.assertEqual(self.flow.lost_changes(self.task, self.repo), [])
+        del self.task["fields"]["changed_on_purpose"]
+        self.assertEqual(self.flow.lost_changes(self.task, self.repo),
+                         ["a.txt: ends as the dev branch's version, the chain's change to it is gone"])
 
     def test_a_file_only_the_chain_changed_kept_as_it_was_is_fine(self):
         self.on_dev("dev.txt", "dev\n")
@@ -1036,6 +1057,7 @@ class MergeDevTests(unittest.TestCase):
         self.assertEqual(self.tested, [])
         self.assertTrue(self.merged())
         self.assertIn(("slots", "release", "--force"), self.runs)
+        self.assertIn(("field", "8", "slot", "--remove"), self.calls)  # it holds the lock no more
         # the event carries the PR's merge commit, not whatever dev's head is now
         self.assertEqual(self.triggered, [["trigger", "run", "echo:merged-dev", "--", "chain/login", "m1"]])
 
@@ -1120,6 +1142,16 @@ class MergeDevTests(unittest.TestCase):
         self.assertEqual(move[:3], ("move", "8", "blocked"))
         self.assertIn("a person fixes", move[4])
         self.assertEqual(self.brought, 1)  # only the look at dev before the tests
+
+    def test_a_base_branch_policy_is_blocked_at_once(self):
+        self.why = "gh pr merge: the base branch policy prohibits the merge"
+        self.finish()
+        self.assertEqual(self.moves()[0][:3], ("move", "8", "blocked"))
+
+    def test_a_head_pushed_meanwhile_is_tried_later(self):
+        self.why = "gh pr merge: GraphQL: Head branch was modified. Review and try the merge again."
+        self.finish()
+        self.later()
 
     def test_git_or_gh_failing_is_tried_later(self):
         self.why = self.flow.FlowError("git push: could not resolve host")
@@ -1222,6 +1254,14 @@ class MergeDevTests(unittest.TestCase):
         out = self.prepare()
         self.assertIn("is merged for you when you hand in", out["input"])
         self.assertEqual(self.brought, 1)
+
+    def test_of_two_open_ones_with_slots_the_earlier_goes_first(self):
+        # both blocked once, then moved back to open: they must not wait for each other
+        self.others = [{"id": 7, "status": "open", "fields": {"slot": "s7"}}]
+        self.assertEqual(self.prepare(), {"wait": "merge-dev #7 is merging into the dev branch"})
+        self.task["fields"]["slot"] = self.slot
+        self.others = [{"id": 9, "status": "open", "fields": {"slot": "s9"}}]
+        self.assertIn("input", self.prepare())
 
     def test_a_retry_is_a_script_session(self):
         self.task["fields"]["retry"] = {"why": "status check", "wait": 120}

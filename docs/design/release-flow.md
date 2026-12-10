@@ -73,15 +73,19 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   rebase); the agent resolves the conflicts. "Changed anything": the chain's branch moved from where it was before
   that merge (dev had something new, or the agent committed), so a clean merge of new dev commits runs the tests
   too: two chains green apart can break together. Not concluded (a merge under way, a marker left in a file that was
-  in conflict, dev's commit missing) or a change of the chain lost (a file the chain changed ends as dev's version,
-  or a line it added is gone, unless the agent names the file in `changed_on_purpose`; dev's version is never
-  accepted): back to the agent. One merge-dev at a time (prepare waits while another holds a slot, unmerged): two
-  chains tested against the same dev must not land unseen by each other. Dev is fetched before the tests and after
+  in conflict, dev's commit missing) or a change lost, the chain's or dev's side (a file one side changed ends as
+  the other's version, or a line one side added is gone; the same helper runs for each side): back to the agent. A
+  file the agent names in `changed_on_purpose` (saying why in its result) is spared both checks, e.g. a chain's fix
+  superseded by dev's. One merge-dev at a time (prepare waits while another holds a slot, unmerged; of two open ones
+  the earlier id goes first; the slot field goes when the slot is released): two chains tested against the same dev
+  must not land unseen by each other. Dev is fetched before the tests and after
   them; what came in is merged and tested again (3 rounds, then later; conflicts: back to the agent). The tests are
   `--task` (the chain's own); a dev test over code the chain changed runs only when the filler picks it, and the
-  filler runs only when the agent changed something: the real net for "nothing lost" is the mechanical check plus
-  those tests. Then push and a squash merge of the PR (merge-dev's result as the body). Refused: closed, or a
-  permission or review: blocked; dev moved with conflicts: back to the agent; else retried later without the agent
+  filler runs only when the agent changed something: the real net for "nothing lost" is the mechanical check (both
+  sides) plus those tests. Then push and a squash merge of the PR (merge-dev's result as the body,
+  `--match-head-commit` HEAD: only the commit tested lands). The lock covers merge-dev tasks only: a person merging
+  into dev after the last fetch is closed by branch protection ("require branches to be up to date"). Refused:
+  closed, or a permission, review or base branch policy: blocked; dev moved with conflicts: back to the agent; else retried later without the agent
   (a script session, `merge_retry_seconds` times the attempts); 5 attempts, then blocked. After, each step once:
   `run tests merged CHAIN --into DEV [--conflicts]`, `echo:merged-dev CHAIN COMMIT` (the PR's merge commit from gh,
   dev's head as the fallback; neither known: not fired, written down), the chain's branch deleted; each step is

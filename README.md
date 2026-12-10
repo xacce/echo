@@ -459,14 +459,16 @@ The merge into dev: the chain's last task (`merge-dev`, tier senior, after `chai
 takes) merges that PR with no person involved; one merge-dev task merges at a time, the others wait. In a slot on
 the chain's branch the dev branch is merged into it (a merge commit, never a rebase); its agent resolves the
 conflicts, keeping both sides, builds, lints and commits. The merge must be concluded (no conflict marker left, the
-dev commit inside) and lose nothing of the chain (a file the chain changed may not end as the dev branch's version;
-every line the chain added stays, unless the agent names the file in the field `changed_on_purpose`), or it goes
-back. The dev branch is fetched again before and after the tests: what came in is merged and tested (conflicts:
+dev commit inside) and lose nothing of either side, the chain's or the dev branch's (a file one side changed may not
+end as the other side's version; every line either side added stays; a file the agent names in the field
+`changed_on_purpose`, saying why in its result, is spared both), or it goes back. The dev branch is fetched again before and after the tests: what came in is merged and tested (conflicts:
 back to the agent). When the merge changed the chain, its tests run again on the merged code under the hand-in's
 rules (10 minutes, fast and medium, too-slow alone, the same rounds; the filler only when the agent changed
 something). Those are the chain's own tests (`--task`): a dev branch's test over code the chain changed runs only
-when the filler picks it. Then the branch is pushed and the PR squash-merged, merge-dev's result as the body.
-Refused: closed, or a permission or review a person gives: blocked; the dev branch moved with conflicts: back to the
+when the filler picks it. Then the branch is pushed and the PR squash-merged, merge-dev's result as the body,
+with `--match-head-commit` (only the commit tested lands). The lock covers merge-dev tasks, not a person merging
+into dev: branch protection's "require branches to be up to date" closes that. Refused: closed, or a permission, a
+review or a base branch policy a person gives: blocked; the dev branch moved with conflicts: back to the
 agent; else (dev moved cleanly, a status check, git or gh failing) the finish runs again after a wait
 (`merge_retry_seconds`, 60, times the attempts) in a session without a model; 5 attempts, then blocked. After the
 merge, each step once and written into the task: `run tests merged CHAIN --into DEV` (`--conflicts` when there were

@@ -61,14 +61,15 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   waits. prepare: a slot on the chain's branch; the dev branch is merged into it there (a merge commit, never a
   rebase); conflicts are left for the agent to resolve, keeping both sides. finish: the merge concluded (no merge
   under way, nothing uncommitted, dev's commit inside, no conflict marker in the files that were in conflict) and no
-  change of the chain lost (a file the chain changed may not end as dev's version, every line it added must still
-  be there unless the agent names the file in `changed_on_purpose`), or back to the agent. Dev is fetched again
-  before the tests and after them: what came in meanwhile is merged (conflicts: back to the agent) and tested. The
-  tests run when the merge moved the chain, under chain-end's rules (budget_end, too-slow alone, the rounds); the
-  filler only when the agent changed something. They are `--task`: the tests the chain added or changed; a dev test
-  over code the chain changed runs only when the filler picks it. Then the branch is pushed and the PR squash-merged
-  (merge-dev's result as the body). Refused: closed, or a permission or review a person gives: blocked; dev moved
-  with conflicts: back to the agent; else (dev moved cleanly, a status check, git or gh failing): the finish runs
+  change lost, the chain's or dev's (a file one side changed may not end as the other's version, every line either
+  side added must still be there; a file the agent names in `changed_on_purpose` is spared), or back to the agent.
+  Dev is fetched again before the tests and after them: what came in meanwhile is merged (conflicts: back to the
+  agent) and tested. The tests run when the merge moved the chain, under chain-end's rules (budget_end, too-slow
+  alone, the rounds); the filler only when the agent changed something. They are `--task`: the tests the chain added
+  or changed; a dev test over code the chain changed runs only when the filler picks it. Then the branch is pushed
+  and the PR squash-merged (merge-dev's result as the body; `--match-head-commit`: only the commit tested lands; dev
+  moving after the last fetch is closed only by branch protection, "require branches to be up to date"). Refused:
+  closed, or a permission or review a person gives: blocked; dev moved with conflicts: back to the agent; else (dev moved cleanly, a status check, git or gh failing): the finish runs
   again after a wait (merge_retry_seconds times the attempts) in a script session, no model; 5 attempts in all, then
   blocked. After the merge, each once: `run tests merged CHAIN --into DEV` (--conflicts when there were any), the
   event `echo:merged-dev CHAIN COMMIT` (the PR's merge commit, from gh; dev's head when gh cannot name it), then the
@@ -1034,7 +1035,8 @@ def set_field(task: dict, name: str, value) -> None:
 RESOLVE = ("Resolve each conflict by reading both sides and keeping what each side meant: the chain's change and the "
            "dev branch's both stay unless one truly replaces the other. Never take one side wholesale to make it "
            "merge (no `-X ours`/`-X theirs`, no `checkout --ours/--theirs` of a whole file, no deleting a file the "
-           "other side changed), never drop a test. ")
+           "other side changed): the dev branch's side too, other people's work that nobody reviews in this merge. "
+           "Never drop a test. ")
 
 
 def merge_input(task: dict, cwd: Path, url: str, files: list[str]) -> str:
@@ -1052,25 +1054,27 @@ def merge_input(task: dict, cwd: Path, url: str, files: list[str]) -> str:
             "and commit. Do not push, do not merge the PR, do not rebase or reset, and do not run the tests: when the "
             f"merge changed the chain, its tests (fast and medium) run after you hand in, within {budget:g}s, and "
             "what fails comes back to you. Fix the cause, never loosen or skip a test. After you hand in, every line "
-            "the chain added must still be there and no file the chain changed may end as the dev branch's version; "
-            "when the merge truly needs a line of the chain changed (both sides changed it), say which and why in "
-            f"your result and name the file: `{run} field {tid} changed_on_purpose '[\"PATH\", ...]'`. First write "
+            "either side added (the chain's and the dev branch's) must still be there and no file one side changed "
+            "may end as the other side's version; when the merge truly has to drop or rewrite a change (both sides "
+            "changed the same lines, or one side's fix superseded the other's), say which and why in your result "
+            f"and name the file: `{run} field {tid} changed_on_purpose '[\"PATH\", ...]'`. First write "
             f"what you found and did (each conflict and how you resolved it), `{run} section {tid} result \"...\"`, "
             f"then `{run} move {tid} done`. When you cannot resolve it without losing a side's change: "
             f"`{run} move {tid} blocked --reason \"...\"` (a person decides).\n")
 
 
-HOLDING = ("open", "work", "repeat")  # with a slot: a merge-dev task between its prepare and its merge
+HOLDING = ("work", "repeat", "done")  # with a slot: a merge-dev task between its prepare and its merge
 
 
 def merge_holder(task: dict) -> dict | None:
     """Another merge-dev task merging into dev now: prepared (it has a slot), not merged yet, not blocked or dropped
     (done but not merged: its finish runs, or was cut short: `mattflow finish-merge`). One at a time: two chains
-    tested against the same dev must not both land unseen by each other."""
+    tested against the same dev must not both land unseen by each other. An open one (a retry waiting, or one moved
+    back from blocked) holds only against a later id: two of them never wait for each other."""
     for t in tasks("list", "--type", "merge-dev") or []:
         f = t["fields"]
         if t["id"] != task["id"] and f.get("slot") and not f.get("merged") and \
-                (t["status"] in HOLDING or t["status"] == "done"):
+                (t["status"] in HOLDING or t["status"] == "open" and int(t["id"]) < int(task["id"])):
             return t
     return None
 
@@ -1163,11 +1167,11 @@ def merge_ready(task: dict, cwd: Path) -> bool:
         return False
     lost = lost_changes(task, cwd)
     if lost:
-        send_back(tid, "merge", "Changes of the chain are gone after the merge. " + RESOLVE + "Bring them back, "
-                  "commit, then move the task to done again. A line the merge truly had to change (both sides "
-                  "changed it): say which and why in your result and name its file in the field "
-                  f"`changed_on_purpose` (`python _echo/echo.py run tasks field {tid} changed_on_purpose "
-                  "'[\"PATH\"]'`); a file that ends as the dev branch's version is never accepted:\n" + "\n".join(lost))
+        send_back(tid, "merge", "Changes are gone after the merge (the chain's or the dev branch's). " + RESOLVE +
+                  "Bring them back, commit, then move the task to done again. A change the merge truly had to drop "
+                  "or rewrite (both sides changed the same lines, or one side's change superseded the other's): say "
+                  "which and why in your result and name its file in the field `changed_on_purpose` (`python "
+                  f"_echo/echo.py run tasks field {tid} changed_on_purpose '[\"PATH\"]'`):\n" + "\n".join(lost))
         return False
     settled(task, "merge")
     return True
@@ -1184,10 +1188,9 @@ def tree(cwd: Path, ref: str) -> dict[str, str]:
 
 
 def lost_changes(task: dict, cwd: Path) -> list[str]:
-    """A mechanical net under the agent's resolution, for each file the chain changed (merge base -> `before`): it
-    may not end as the dev branch's version when the two differed (or gone, when the chain had it), and every line the
-    chain added must still be in it (a file named in `changed_on_purpose` is spared this second check). -> what is
-    lost, a line per file."""
+    """A mechanical net under the agent's resolution, both ways: what the chain changed (merge base -> `before`) and
+    what the dev branch changed (merge base -> `dev_at`: other people's work, landed, that nobody reviews here). ->
+    what is lost, a line per file (lost_side)."""
     before, at = task["fields"].get("before"), task["fields"].get("dev_at")
     if not before or not at:
         return []
@@ -1196,29 +1199,38 @@ def lost_changes(task: dict, cwd: Path) -> list[str]:
         return []
     mine, dev, now = tree(cwd, before), tree(cwd, at), tree(cwd, "HEAD")
     spared = set(task["fields"].get("changed_on_purpose") or [])
+    return (lost_side(cwd, base, before, "the chain", mine, "the dev branch", dev, now, spared)
+            + lost_side(cwd, base, at, "the dev branch", dev, "the chain", mine, now, spared))
+
+
+def lost_side(cwd: Path, base: str, ref: str, side: str, own: dict, other_name: str, other: dict, now: dict,
+              spared: set) -> list[str]:
+    """For each file `side` changed (base -> ref): it may not end as the other side's version when the two differed
+    (or gone, when `side` had it), and every line `side` added must still be in it. A file named in
+    `changed_on_purpose` is spared both (the agent says why in its result: a change superseded by the other side's)."""
     out = []
-    for f in git("diff", "--name-only", "-z", "--no-renames", base, before, cwd=cwd).split("\0"):
-        if not f or mine.get(f) == dev.get(f) or now.get(f) == mine.get(f):
-            continue  # nothing of the chain's own here, or the chain's version as it was
-        if now.get(f) == dev.get(f):
-            out.append(f"{f}: " + ("deleted, " if f not in now else "ends as the dev branch's version, ")
-                       + "the chain's change to it is gone")
+    for f in git("diff", "--name-only", "-z", "--no-renames", base, ref, cwd=cwd).split("\0"):
+        if not f or f in spared or now.get(f) == own.get(f):
+            continue  # this side's version as it was
+        if own.get(f) != other.get(f) and now.get(f) == other.get(f):
+            out.append(f"{f}: " + ("deleted, " if f not in now else f"ends as {other_name}'s version, ")
+                       + f"{side}'s change to it is gone")
             continue
-        if f in spared or f not in now:
+        if f not in now:
             continue
-        diff = git("diff", "-U0", "--no-renames", base, before, "--", f, cwd=cwd)
+        diff = git("diff", "-U0", "--no-renames", base, ref, "--", f, cwd=cwd)
         added = [l[1:].strip() for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]
         lines = {l.strip() for l in git("show", f"HEAD:{f}", cwd=cwd, check=False).splitlines()}
         missing = [l for l in added if l and l not in lines]
         if missing:
-            out.append(f"{f}: lines the chain added are gone: " + " | ".join(missing[:5])
+            out.append(f"{f}: lines {side} added are gone: " + " | ".join(missing[:5])
                        + (f" (and {len(missing) - 5} more)" if len(missing) > 5 else ""))
     return out
 
 
 MAX_DEV_ROUNDS = 3  # the dev branch moved during the tests this often in one finish: try again later
 NO_AGENT = re.compile(r"(?i)\b(401|403|forbidden|permission|not authori[sz]ed|authentication|gh auth login|"
-                      r"review is required|approving review|must be reviewed)")  # refusals a person fixes, not the agent
+                      r"review is required|approving review|must be reviewed|base branch policy prohibits)")  # refusals a person fixes, not the agent
 
 
 def finish_merge(data: dict) -> None:
@@ -1254,6 +1266,8 @@ def finish_merge(data: dict) -> None:
         slot = task["fields"].get("slot")
         if slot and Path(slot).exists():
             echo("slots", "release", "--force", cwd=Path(slot), check=False)
+        if slot:
+            tasks("field", tid, "slot", "--remove")
     after_merge(task, url)
 
 
@@ -1329,7 +1343,9 @@ def refused(task: dict, cwd: Path, url: str, why: str) -> None:
 
 def merge_pr(task: dict, cwd: Path, url: str) -> str | None:
     """Pushes the chain's branch and squash-merges its PR into the dev branch, merge-dev's result as the message's
-    body: None when merged, else why not."""
+    body, only when the PR's head is the commit tested here: None when merged, else why not. Dev moving after the
+    last fetch is closed only by branch protection ("require branches to be up to date"): the lock covers merge-dev
+    tasks, not a person merging into dev."""
     if has_origin(cwd):
         r = subprocess.run(["git", "push", "-q", "origin", f"HEAD:refs/heads/{task['fields']['chain']}"], cwd=cwd,
                            capture_output=True, text=True, encoding="utf-8", env={**os.environ, "ECHO_PR_PUSH": "1"})
@@ -1340,7 +1356,9 @@ def merge_pr(task: dict, cwd: Path, url: str) -> str | None:
     except gh_account.GhError as e:
         return str(e)
     body = section(tasks("show", str(task["id"])), "result")
-    r = subprocess.run([*gh(), "pr", "merge", url, "--squash", *(("--body", body) if body else ())], cwd=root(),
+    head = git("rev-parse", "HEAD", cwd=cwd)  # what lands is what was tested: a push to the chain meanwhile refuses
+    r = subprocess.run([*gh(), "pr", "merge", url, "--squash", "--match-head-commit", head,
+                        *(("--body", body) if body else ())], cwd=root(),
                        capture_output=True, text=True, encoding="utf-8", env=env)
     if r.returncode != 0 and pr_state(url) != "MERGED":
         return f"gh pr merge: {(r.stderr or r.stdout).strip()}"

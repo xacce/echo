@@ -191,7 +191,9 @@ events run by echo scripts: `echo:pre-pr` (before `pr open` pushes; a failure st
 (after the PR is opened), `echo:dictionary-changed` (an area or tag was added, described or removed; args
 `KIND ACTION NAME [--ref=ID]`), `echo:bundles-changed` (after a bundle install, upgrade or remove) and
 `echo:knowledge-changed` (the catalog's `set`; args `AREA TAG PATH REF`, TAG and REF may be empty) and
-`echo:new-version` and `echo:version-published` (`version make`; args `VERSION COMMIT`, see Versions).
+`echo:new-version` and `echo:version-published` (`version make`; args `VERSION COMMIT`, see Versions) and
+`echo:merged-dev` (matt-flow's merge-dev task merged a chain into the dev branch; args `CHAIN COMMIT`, COMMIT: the
+PR's merge commit, or the dev branch's head when gh cannot name it).
 
 ```
 python _echo/echo.py trigger add git:pre-commit checks/max_file_lines.py 800
@@ -412,8 +414,8 @@ them gets a clear error. A task made for an agent has a tier (the field `tier`) 
 starts the task; it does not start without the three tiers, and a task with no model waits in `open` with a problem. The
 agent and the model come together from one place, the tier or the task's own pair, never mixed. Tasks made before tiers
 existed: `run tasks tier-missing middle`. A task type whose `prepare` names the model (`own_model` in `tasks.d`: compress
-and the matt-flow tests types) needs none; the make-it-faster and the chain-end task have tier `middle`, an owner check
-has its work's tier but at least `middle`.
+and the matt-flow tests types) needs none; the make-it-faster and the chain-end task have tier `middle`, the
+merge-dev task `senior`, an owner check has its work's tier but at least `middle`.
 
 No epics: a chain of tasks ends with a task that depends on the rest. Statuses `draft`, `open`, `work`, `repeat`,
 `blocked`, `done`, `dropped`, `closed` (a backlog item that went into a chain);
@@ -443,7 +445,7 @@ refused PRs: blocked); an `owner-check` task (cache TTL 5m) reads the work and m
 rounds (the tests run again), then merges the PR. Findings of the chain reach the next tasks through a cheap model
 (the tier junior, or `findings_agent` and `findings_model` together in the `mattflow` settings of `_echo/config.json`).
 
-The chain's hand-in: the last task (`chain-end`, after every owner check) makes it all work together. Then the
+The chain's hand-in: the `chain-end` task (after every owner check, before `merge-dev`) makes it all work together. Then the
 chain's tests run, fast and medium only, against the dev branch, within 10 minutes (`mattflow.budget_end`). Tests
 that were only too-slow in that parallel run run again alone (with 15 s or more left); passed alone is green, still
 too-slow goes back to the agent (it may be the load), 3 times, then blocked for a person. Over the 10 minutes: back to the
@@ -451,7 +453,28 @@ agent to make them faster, 3 times, then blocked for a person; red: back to it. 
 left, at least 3 tests, so the hand-in may run past the 10 minutes by their time. Each test the filler lists becomes
 a draft task with the commit, the tier middle and the chain's label (a task already there for that test gets the
 commit added); the filler never blocks, and a filler that did not run says so in the section `filler`. Then a PR
-brings `chain/<name>` to the dev branch. Known gap: slow tests run in no chain; they belong to the release task
+brings `chain/<name>` to the dev branch.
+
+The merge into dev: the chain's last task (`merge-dev`, tier senior, after `chain-end`; the one `run tasks release`
+takes) merges that PR with no person involved; one merge-dev task merges at a time, the others wait. In a slot on
+the chain's branch the dev branch is merged into it (a merge commit, never a rebase); its agent resolves the
+conflicts, keeping both sides, builds, lints and commits. The merge must be concluded (no conflict marker left, the
+dev commit inside) and lose nothing of either side, the chain's or the dev branch's (a file one side changed may not
+end as the other side's version; every line either side added stays; a file the agent names in the field
+`changed_on_purpose`, saying why in its result, is spared both), or it goes back. The dev branch is fetched again before and after the tests: what came in is merged and tested (conflicts:
+back to the agent). When the merge changed the chain, its tests run again on the merged code under the hand-in's
+rules (10 minutes, fast and medium, too-slow alone, the same rounds; the filler only when the agent changed
+something). Those are the chain's own tests (`--task`): a dev branch's test over code the chain changed runs only
+when the filler picks it. Then the branch is pushed and the PR squash-merged, merge-dev's result as the body,
+with `--match-head-commit` (only the commit tested lands). The lock covers merge-dev tasks, not a person merging
+into dev: branch protection's "require branches to be up to date" closes that. Refused: closed, or a permission, a
+review or a base branch policy a person gives: blocked; the dev branch moved with conflicts: back to the
+agent; else (dev moved cleanly, a status check, git or gh failing) the finish runs again after a wait
+(`merge_retry_seconds`, 60, times the attempts) in a session without a model; 5 attempts, then blocked. After the
+merge, each step once and written into the task: `run tests merged CHAIN --into DEV` (`--conflicts` when there were
+any), `echo:merged-dev CHAIN COMMIT` (the PR's merge commit), then the chain's branch is deleted; a failing step never
+undoes the merge. A finish cut short, or a blocked merge a person fixed: `python _echo/echo.py run mattflow
+finish-merge TASK`. Known gap: slow tests run in no chain; they belong to the release task
 (`docs/design/release-flow.md`), and until it is built they run nowhere between a chain and the dev branch.
 
 ### Runner

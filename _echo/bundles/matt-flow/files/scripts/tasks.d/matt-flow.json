@@ -5,6 +5,7 @@
   "tests": "scripts/mattflow.py",
   "owner-check": "scripts/mattflow.py",
   "tests-slow": "scripts/mattflow.py",
-  "chain-end": "scripts/mattflow.py"
+  "chain-end": "scripts/mattflow.py",
+  "merge-dev": "scripts/mattflow.py"
  }
 }

@@ -98,15 +98,17 @@ and the user agreed with; every task has a `tier`:
 
 A plan without `unit`, a task without a tier (or a direct agent and model), and a config without the three tiers are
 refused with the reason. The unit is written into every work task and read by its owner check, who judges whether
-the work is one such unit. It prints the ids and the release command. The tasks are drafts: nothing runs yet. Run
-the release command only when the user says to start.
+the work is one such unit. It prints JSON: `chain` (the branch name, not an id), `tasks` (the ids per key), `end`
+(the chain-end task, the hand-in), `merge` (the merge-dev task: the chain's last task, the chain's id) and `release`
+(the command, with the `merge` id). The tasks are drafts: nothing runs yet. Run the release command only when the user
+says to start.
 
 ## 8. Close the backlog items
 
 When the spec came from backlog items, close each of them as soon as the tasks are made: the chain's last task
-is the chain,
+is the chain, the `merge` id `plan` printed (never `end`, never the `chain` branch name),
 
-    python _echo/echo.py run tasks backlog close ID --by CHAIN
+    python _echo/echo.py run tasks backlog close ID --by MERGE_ID
 
 An item the plan leaves out on purpose is dropped with the reason:
 `python _echo/echo.py run tasks move ID dropped --reason "..."`.

@@ -477,16 +477,19 @@ undoes the merge. A finish cut short, or a blocked merge a person fixed: `python
 finish-merge TASK`. Known gap: slow tests run in no chain; they belong to the release task
 (`docs/design/release-flow.md`), and until it is built they run nowhere between a chain and the dev branch.
 
-Stale tests: matt-flow binds `python _echo/echo.py run mattflow merged-dev CHAIN COMMIT` to `echo:merged-dev`. After
-each merge it reads dev's actuality (`run tests list --json`): tests at or below 0.5 that the filler can pick (measured,
-not very-slow, classified) and no `tests-refresh` task that is not gone: a draft of that type. It is never released
-automatically. Released, it runs without a model in a slot on its own branch `refresh/ID` at the dev branch's head: only
-the filler (`run tests run --task --fill`: the lowest actuality, shuffled, never very-slow, `budget_refresh`, 600 s).
-Each failing test becomes a draft fix task with the commit and tier `middle` (a `seen again` line on a task already
-there); the runs go to dev's actuality without decay (`run tests merged refresh/ID --into DEV --no-decay`: no code was
-merged); the slot goes back. A filler that did not run blocks the task. The same hook drafts "make the tests faster"
-(tier `middle`, one at a time) when the measured times of the fast and medium tests add up to over 70% of
-`budget_release` (1800 s, the release's tests budget).
+Stale tests: matt-flow binds `python _echo/echo.py run mattrefresh merged-dev CHAIN COMMIT` to `echo:merged-dev`. After
+each merge it reads dev's actuality (`run tests list --json`; a failing list or a tests bundle older than 12 is an error
+in the merge's section `merged-dev`): tests at or below 0.5 that the filler can pick (measured, not very-slow,
+classified) and no `tests-refresh` task in draft, open, work or repeat (a blocked one does not hold it back) and none
+dropped in the last `draft_pause_hours` (24): a draft of that type. It is never released automatically. Released, it
+runs without a model in a slot on its own branch `refresh/ID` at the dev branch's head: only the filler
+(`run tests run --task --fill`: the lowest actuality, shuffled, never very-slow, `budget_refresh`, 600 s). Each failing
+test becomes a draft fix task with the commit and tier `middle` (a `seen again` line on a task already there); the runs
+go to dev's actuality without decay (`run tests merged refresh/ID --into DEV --no-decay`: no code was merged); the slot
+goes back. A filler that did not run, or a merge of the runs that failed, blocks the task and keeps the slot and branch
+(the filler does not run again). The same hook drafts "make the tests faster" (tier `middle`, none not gone, none
+dropped lately) when the load-adjusted medians of the fast and medium tests, summed and divided by `release_parallel`
+(1), add up to over 70% of `budget_release` (1800 s, the release's tests budget).
 
 ### Runner
 

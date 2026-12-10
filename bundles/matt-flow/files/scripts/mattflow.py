@@ -7,8 +7,6 @@ Agents never run tests: they build and lint; the tests run here and what fails g
     python _echo/echo.py run mattflow pick TASK ID ...    the tests a work task's agent chose to run instead of the
                                                           project's (when those did not fit the budget)
     python _echo/echo.py run mattflow finish-merge TASK   a merge-dev task (done or blocked) runs its finish again
-    python _echo/echo.py run mattflow merged-dev CHAIN COMMIT   bound to `echo:merged-dev` by the bundle: drafts
-                                                          tests-refresh and "make the tests faster" (see below)
 
 Plan file: {"name": "login", "title": "Login", "unit": "the unit of work the user agreed on", "tasks": [{"key":
 "api", "title": "...", "tier": "middle", "body": "what to build, how we know it is done", "test_wishes": "...",
@@ -81,21 +79,12 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
 - tests-slow: only in chains planned before (plan no longer makes it): no model; in a slot on the chain's branch the
   chain's tests (but very-slow) and every slow test; failures go to the chain-end task as the section `slow tests`;
   done either way.
-- tests-refresh: no model; only ever a draft that a person releases. `merged-dev` (the bundle binds it to
-  `echo:merged-dev`) looks at dev's actuality after each merge: tests at or below 0.5 that the filler can pick
-  (measured, not very-slow, classified) and no refresh task that is not gone: a draft of this type. prepare: a slot on
-  its own branch refresh/<id> at dev's head. The agent (`mattflow_tests.py`) runs `run tests run --task --fill` there:
-  nothing of the branch is its own, so only the filler runs, within budget_refresh (600 s): lowest actuality first,
-  shuffled, never very-slow. Each test it lists to fix becomes a draft task with the commit (tier middle, no chain
-  label), as for a hand-in. Its runs go to dev (`run tests merged refresh/<id> --into DEV --no-decay`: no code was
-  merged, so no test decays); the slot and branch go; done (result: the filler's lines). A filler that did not run:
-  blocked. Also on each merge: fast and medium tests whose measured times add up to over 70% of budget_release
-  (1800 s, the release's tests) and no such task not gone: a draft "make the tests faster" (tier middle).
+- tests-refresh: stale tests (see mattrefresh.py): a draft after a merge into dev, a script session, no model.
 The dev branch is `branches.dev` in _echo/config.json (default: the main branch): chains start from it and their
 last PR goes into it.
 Settings: "mattflow" in _echo/config.json: findings_agent and findings_model (both, or neither: the tier junior
 filters the findings), budget (300 seconds), budget_pick (180 seconds), budget_end (600 seconds),
-budget_refresh (600 seconds), budget_release (1800 seconds), merge_retry_seconds (60).
+merge_retry_seconds (60); mattrefresh.py has its own.
 """
 import json
 import os
@@ -134,12 +123,6 @@ FILLER_TITLES = {"failed": "fix test {}: it fails", "order-dependent": "fix test
                  "flaky": "fix test {}: it is flaky", "too-slow": "make test {} faster"}  # the last as tests.py's
 OVER = 3  # `tests run` exit code: over the budget
 END_TIER = "middle"  # the chain-end task: no plan task to take a model from
-REFRESH = "tests-refresh"  # task type: the filler over dev's stale tests, a script session (no model)
-REFRESH_AT = 0.5  # a test at or below this actuality on dev is stale
-REFRESH_BUDGET = 600  # seconds (`budget_refresh`): the refresh's run
-RELEASE_BUDGET = 1800  # seconds (`budget_release`): the release's tests; the release task is not built yet
-FASTER_SHARE = 0.7  # fast and medium tests over this share of the release budget: a draft to make them faster
-FASTER_TITLE = "make the tests faster"
 MERGE_TIER = "senior"  # merge-dev: merges into a shared branch alone, resolves conflicts, must not lose a change
 MERGED_DEV = "echo:merged-dev"  # fired after the merge into the dev branch: CHAIN COMMIT
 MERGE_RETRY = 60.0  # seconds, times the attempts so far: a merge-dev finish tried again without the agent
@@ -685,7 +668,7 @@ def run_as_agent() -> int:
     tid = int(os.environ["ECHO_TASK_SCOPE"])
     kind = tasks("show", str(tid))["type"]
     try:
-        {"tests": run_tests, "merge-dev": retry_merge, REFRESH: run_refresh}.get(kind, run_slow)(tid)
+        {"tests": run_tests, "merge-dev": retry_merge}.get(kind, run_slow)(tid)
     except FlowError as e:
         tasks("move", str(tid), "blocked", "--reason", str(e)[-500:])
     return 0
@@ -1447,90 +1430,10 @@ def after_merge(task: dict, url: str) -> None:
         git("branch", "-D", chain, cwd=main, check=False)
 
 
-# --- type: tests-refresh (mattflow_tests.py runs it as the agent, no model) ---
-
-def merged_dev(chain: str, commit: str) -> None:
-    """Bound to `echo:merged-dev` (bundle trigger): looks at dev's tests after a merge. Tests at or below REFRESH_AT on
-    dev that a refresh could pick (measured, not very-slow, classified) and no refresh task that is not gone: a draft
-    `tests-refresh`. Fast and medium tests whose times take over FASTER_SHARE of `budget_release`: a draft "make the
-    tests faster" unless one is not gone. Drafts only: a person releases them."""
-    if not has_tests():
-        return
-    r = echo("tests", "list", "--json")
-    rows = json.loads(r.stdout)
-    pool = [t for t in rows if t["speed"] not in (None, NEVER) and not t["problems"]]
-    stale = [t for t in pool if t["actuality"] <= REFRESH_AT]
-    live = {t["title"] for t in tasks("list") or [] if t["status"] not in GONE}
-    if stale and not any(t["status"] not in GONE for t in tasks("list", "--type", REFRESH) or []):
-        budget = float(config().get("budget_refresh", REFRESH_BUDGET))
-        tasks("add", f"tests refresh: {len(stale)} test(s) at or below {REFRESH_AT:g} on {dev_branch()}",
-              "--type", REFRESH, "--label", "tests", "--body",
-              f"After {chain} was merged into {dev_branch()} (commit {commit}), {len(stale)} of {len(pool)} tests "
-              f"that a refresh can pick (measured, not {NEVER}) are at or below actuality {REFRESH_AT:g} on "
-              f"{dev_branch()}. Released, this task runs, without a model, the filler over them on {dev_branch()}'s "
-              f"head: the lowest actuality first, shuffled, within {budget:g}s. Each test it finds failing becomes a "
-              "draft task to fix it, with the commit. Never released automatically.")
-    budget = float(config().get("budget_release", RELEASE_BUDGET))
-    quick = [t for t in rows if t["speed"] in ("fast", "medium") and t.get("median")]
-    total = sum(t["median"] for t in quick)
-    if total > FASTER_SHARE * budget and FASTER_TITLE not in live:
-        worst = sorted(quick, key=lambda t: -t["median"])[:5]
-        tasks("add", FASTER_TITLE, "--tier", FILLER_TIER, "--label", "tests", "--body",
-              f"After {chain} was merged into {dev_branch()} (commit {commit}): the {len(quick)} fast and medium "
-              f"tests take {total:.0f}s together by their measured times, over {FASTER_SHARE:.0%} of the release "
-              f"budget ({budget:g}s, `budget_release`). The release runs them within it, so make the tests (or the "
-              "code they run) faster: never skip or loosen a test, never tag a speed. A test over its group's setup: "
-              "put new tests into an existing group with the same preparation (`python _echo/echo.py run tests "
-              "groups --all` shows the costs). The slowest by their medians:\n"
-              + "\n".join(f"- {t['id']}: {t['median']:.1f}s" for t in worst))
-
-
-def refresh_branch(tid: int | str) -> str:
-    return f"refresh/{tid}"
-
-
-def prepare_refresh(data: dict) -> dict:
-    task = data["task"]
-    cwd = slot_for(f"refresh{task['id']}", refresh_branch(task["id"]), dev_branch())  # a branch of its own at dev
-    if isinstance(cwd, str):
-        return {"wait": cwd}
-    tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
-    return {"agent": "script", "model": str(TESTS_AGENT), "cwd": str(cwd), "input": REFRESH}
-
-
-def run_refresh(tid: int) -> None:
-    """The refresh: dev's head in the task's slot, `tests run --task --fill` (nothing of the branch is its own, so only
-    the filler runs: the lowest actuality on dev but very-slow, shuffled) within `budget_refresh`. Each test it lists
-    to fix becomes a draft task (commit, tier middle). Its runs go to dev's actuality without decay (no code was
-    merged). Then the slot goes back. A filler that did not run: blocked."""
-    task = tasks("show", str(tid))
-    cwd, dev, branch = Path(task["fields"]["slot"]), dev_branch(), refresh_branch(tid)
-    base = chain_base(cwd, dev)  # fetches origin/<dev>
-    git("merge", "-q", "--ff-only", base, cwd=cwd)  # a slot kept from an earlier try: dev's head now
-    budget = float(config().get("budget_refresh", REFRESH_BUDGET))
-    rc, out = suite(cwd, "--task", base=base, budget=budget, fill=True, whole=True)
-    found = filler_found(out)
-    if found is None:
-        cause = ": a tests bundle older than 9, without --fill? `bundle upgrade`" if rc == 2 else ""
-        tasks("section", str(tid), "filler", f"The filler did not run (exit code {rc}{cause}). Its output:\n"
-              + out[-TAIL:])
-        tasks("move", str(tid), "blocked", "--reason", "the filler did not run: see the section filler")
-        return
-    report = filler_report(task, *found)
-    r = echo("tests", "merged", branch, "--into", dev, "--no-decay", check=False)
-    if r.returncode != 0:
-        report += "\n`run tests merged` failed; the runs stand on the branch:\n" + (r.stdout + r.stderr).strip()[-TAIL:]
-    tasks("section", str(tid), "result", report)
-    echo("slots", "release", "--force", cwd=cwd, check=False)
-    if not worktree_of(branch):
-        git("branch", "-D", branch, cwd=root(), check=False)
-    tasks("move", str(tid), "done")
-
-
 STEPS = {("work", "prepare"): prepare_work, ("work", "finish"): finish_work,
          ("tests", "prepare"): prepare_tests,
          ("owner-check", "prepare"): prepare_check, ("owner-check", "finish"): finish_check,
-         ("tests-slow", "prepare"): prepare_slow, (REFRESH, "prepare"): prepare_refresh,
+         ("tests-slow", "prepare"): prepare_slow,
          ("chain-end", "prepare"): prepare_end, ("chain-end", "finish"): finish_end,
          ("merge-dev", "prepare"): prepare_merge, ("merge-dev", "finish"): finish_merge}
 
@@ -1554,9 +1457,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if argv[:1] == ["pick"] and len(argv) >= 3:
             pick(argv[1], argv[2:])
-            return 0
-        if argv[:1] == ["merged-dev"] and len(argv) == 3:
-            merged_dev(argv[1], argv[2])
             return 0
         if argv[:1] == ["finish-merge"] and len(argv) == 2:
             finish_again(argv[1])

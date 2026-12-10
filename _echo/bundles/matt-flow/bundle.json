@@ -12,7 +12,7 @@
  "triggers": [
   [
    "echo:merged-dev",
-   "scripts/mattflow.py",
+   "scripts/mattrefresh.py",
    "merged-dev"
   ]
  ],

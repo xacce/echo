@@ -58,16 +58,17 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "ef0b211c57cfec75",
-   "file:scripts/mattflow.py": "be76ce54030c7439",
+   "file:knowledge/matt-flow.md": "f2f81d2cac1c8643",
+   "file:scripts/mattflow.py": "c30a40c6697fee0a",
    "file:scripts/mattflow_tests.py": "a5a8a882c268690a",
-   "file:scripts/tasks.d/matt-flow.json": "740b42fbdc2b5529",
+   "file:scripts/mattrefresh.py": "0efa49c837cac59e",
+   "file:scripts/tasks.d/matt-flow.json": "a9a5254b48cf4b48",
    "file:skills/plan-tasks/SKILL.md": "17e6ce83d662e991",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound",
-   "trigger:echo:merged-dev scripts/mattflow.py merged-dev": "bound"
+   "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
   "version": "18"
  },

@@ -116,12 +116,12 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   picked by the filler rules, budget 10 minutes, on dev's HEAD, shuffled order.
 - Drafts only: a person releases them.
 - Each failed test: a draft task to fix it, with the commit it ran on.
-- As built (#69): the project's script `mattflow.py merged-dev CHAIN COMMIT` is bound to `echo:merged-dev` by
+- As built (#69): matt-flow's script `mattrefresh.py merged-dev CHAIN COMMIT` is bound to `echo:merged-dev` by
   matt-flow. "Tests" are those the filler can pick (measured, not very-slow, classified); the refresh task has no
   model and runs in a slot on its own branch `refresh/ID` at dev's head with `tests run --task --fill` (nothing of the
   branch is its own, so only the filler runs). Its runs go to dev's actuality through `tests merged refresh/ID --into
-  DEV --no-decay` (a refresh merges no code: nothing decays). A filler that did not run: blocked. Settings:
-  `budget_refresh` (600 s). Fix tasks: the hand-in's helper (tier middle, no chain label).
+  DEV --no-decay` (a refresh merges no code: nothing decays). A filler that did not run, or a failing merge of its runs: blocked (slot and branch kept). A blocked refresh does not
+  hold back the next draft; a dropped one pauses drafts for `draft_pause_hours` (24). Settings: `budget_refresh` (600 s). Fix tasks: the hand-in's helper (tier middle, no chain label).
 
 ### Groups and keeping tests fast
 
@@ -134,8 +134,9 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - The runner makes a draft "make the tests faster" when fast and medium take over 70% of the release budget, or
   when groups' overhead grows.
 - As built (#69): the draft "make the tests faster" (tier middle) is made on each merge into dev by the same hook,
-  when the measured times of the fast and medium tests add up (one after another) to over 70% of `budget_release`
-  (1800 s until the release task exists), and none is open. Groups' overhead is not looked at yet.
+  when the load-adjusted medians of the fast and medium tests, summed and divided by `release_parallel` (1: a
+  sequential run), add up to over 70% of `budget_release` (1800 s until the release task exists), and none is open.
+  Groups' overhead is not looked at yet (a backlog item).
 
 ### Owner check
 

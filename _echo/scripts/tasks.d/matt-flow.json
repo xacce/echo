@@ -7,6 +7,6 @@
   "tests-slow": "scripts/mattflow.py",
   "chain-end": "scripts/mattflow.py",
   "merge-dev": "scripts/mattflow.py",
-  "tests-refresh": "scripts/mattflow.py"
+  "tests-refresh": "scripts/mattrefresh.py"
  }
 }

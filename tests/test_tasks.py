@@ -260,7 +260,11 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("show", "6", scope=3)["title"], "an idea from the run")
         self.assertEqual(self.js("show", "7", scope=3)["title"], "made by the run")  # made by a dependency
         self.assertEqual(self.js("show", "4", scope=3)["title"], "made by the dep's dep")  # two hops deep
-        self.assertEqual([t["id"] for t in self.js("list", scope=3)], [1, 2, 3, 4, 7])  # the backlog is not noise
+        self.assertEqual([t["id"] for t in self.js("list", scope=3)], [1, 2, 3, 4, 5, 6, 7])  # what the run works with
+        self.assertEqual(self.out("backlog", "someone else's item"), "8")
+        self.assertEqual([t["id"] for t in self.js("list", scope=3)], [1, 2, 3, 4, 5, 6, 7])  # but not the backlog
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog", scope=3)], [8, 6, 5])  # asked for, it is there
+        self.assertEqual(self.js("show", "8", scope=3)["title"], "someone else's item")
 
     def test_run_tasks_through_echo(self):
         """The entry a person and the runner use: `echo.py run tasks` (the file otherwise starts the script)."""

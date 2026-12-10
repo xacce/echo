@@ -542,6 +542,7 @@ class ChainEndTests(unittest.TestCase):
         self.task = {"id": 9, "status": "done", "fields": {"slot": "slot", "chain": "chain/login"}, "sections": []}
         self.rc, self.filler_out = 0, ""
         f = self.flow
+        self.real_suite = f.suite
         f.tasks = self.tasks
         f.config = lambda: {"budget_end": 120}
         f.uncommitted = lambda task, cwd: True
@@ -571,10 +572,13 @@ class ChainEndTests(unittest.TestCase):
         return section[3]
 
     def test_the_chain_s_fast_and_medium_tests_run_within_the_budget(self):
+        self.flow.suite = self.real_suite  # the real command line, without settings: 10 minutes
+        self.flow.config = lambda: {}
         self.finish()
-        ((select, kwargs),) = self.suites
-        self.assertEqual(select, ("--task", "--not", "slow"))  # suite() adds very-slow; --task: against dev
-        self.assertEqual(kwargs, {"budget": 120.0})
+        (args, kwargs), (fill, _) = self.echoes
+        self.assertEqual(args, ("tests", "run", "--task", "--not", "slow", "--budget", "600"))  # --task: against dev
+        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "very-slow"})  # neither slow nor very-slow at hand-in
+        self.assertEqual(fill[-1], "--fill")
         self.assertEqual(self.prs, [("slow", "very-slow")])  # the PR's check skips what never ran here
 
     def test_over_the_budget_goes_back_to_make_them_faster(self):

@@ -250,6 +250,16 @@ class ActualityTests(unittest.TestCase):
         self.store.merged("chain", "dev", 0.1, from_dev=False)
         self.assertEqual(self.store.of("dev"), {"a": 1.0, "b": 0.9})  # b came from dev, did not run in the chain
 
+    def test_branches_do_not_see_each_other_until_merged(self):
+        self.store.finished("a", ["x"])
+        self.store.finished("b", ["y"])
+        self.assertEqual(self.store.of("a"), {"x": 1.0})
+        self.assertEqual(self.store.of("b"), {"y": 1.0})
+        self.assertEqual(self.store.of("dev"), {})
+        self.store.merged("a", "b", None, from_dev=False)
+        self.assertEqual(self.store.of("b"), {"x": 1.0, "y": 1.0})
+        self.assertEqual(self.store.of("a"), {"x": 1.0})  # the merged branch keeps its own
+
     def test_a_broken_file_reads_as_empty(self):
         self.store.path.write_text("{not json", encoding="utf-8")
         self.assertEqual(self.store.of("dev"), {})
@@ -658,6 +668,21 @@ class TestsBundleTests(unittest.TestCase):
         self.commit("code2.txt")
         self.run_tests("run", "--id", "fake:b1", "--budget", "60", "--fill", "--seed", "7")
         self.assertEqual(self.ran()[-1], calls[2])
+
+    def test_a_filler_test_the_window_kills_is_not_recorded(self):
+        self.commit("more.fake", "t1\nt2\nt3\n")
+        self.assertEqual(self.run_tests("run").returncode, 0)
+        self.run_tests("merged", "other", "--into", "main")  # every test 0.9 on main
+        self.commit("code.txt")
+        journal = self.repo / ".git/echo-tests/runs.jsonl"
+        before = journal.read_text(encoding="utf-8")
+        r = self.run_tests("run", "--id", "fake:b1", "--budget", "4", "--fill", FAKE_SLEEP="t1=60")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # the selected b1 passed; the filler never turns it red
+        for t in ("t1", "t2", "t3"):  # one call for the filler: the sleep holds back its whole report
+            self.assertIn(f"filler killed by the window, not recorded: fake:{t}", r.stdout)
+        recorded = journal.read_text(encoding="utf-8")[len(before):]
+        self.assertEqual([json.loads(l)["test"] for l in recorded.splitlines() if '"test"' in l], ["fake:b1"])
+        self.assertEqual(self.actuality(), {"fake:b1": 1.0, "fake:t1": 0.9, "fake:t2": 0.9, "fake:t3": 0.9})
 
     def test_pr_needs_the_task_tests(self):
         self.assertEqual(self.echo("run", "pr", "start", "t1").returncode, 0)

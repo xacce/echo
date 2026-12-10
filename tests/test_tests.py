@@ -278,6 +278,15 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(self.ran()[-1], "t1 t2")  # b1 passed already
         self.assertEqual(self.run_tests("check").returncode, 0)
 
+    def test_a_journal_of_other_record_kinds_does_not_break_the_run(self):
+        journal = self.repo / ".git/echo-tests/runs.jsonl"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_text(json.dumps({"adapter": "python", "group": "tests.X", "commit": "0", "wall": 1,
+                                       "tests": 0.5}) + "\n{not json\n", encoding="utf-8")
+        r = self.run_tests("run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran()[-1], "b1")
+
     def test_uncommitted_changes_are_not_recorded(self):
         self.write("wip.txt", "x\n")
         r = self.run_tests("run")

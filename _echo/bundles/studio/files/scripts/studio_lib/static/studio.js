@@ -509,40 +509,50 @@ async function loadTests() {
   if (S.tab === "tests") renderBody(false);
 }
 
+// --- tests tab sorting ---
+// pure functions; tests/test_studio.py runs this block in node
 const SPEED_RANK = {fast: 0, medium: 1, slow: 2, "very-slow": 3};
-const TESTS_COLUMNS = [["id", "Test"], ["group", "Group"], ["speed", "Speed"], ["actuality", "Actuality on dev"],
-                       ["last_run", "Last run"], ["commit", "Commit"], ["state", "State"], ["median", "Median"],
-                       ["measured", "Of runs"], ["tags", "Tags"]];
 
 function testsValue(t, key) {
   if (key === "actuality") return t.actuality ?? 0;
-  if (key === "speed") return SPEED_RANK[t.speed] ?? 4;  // new: after very-slow
+  if (key === "speed") return SPEED_RANK[t.speed] ?? 4;  // null (unmeasured) and unknown: after every speed
   if (key === "last_run") return t.last_run ? Date.parse(t.last_run) : 0;  // never first
-  if (key === "median") return t.median ?? 0;
+  if (key === "median") return t.median === null || t.median === undefined ? Infinity : t.median;  // unmeasured last
   if (key === "measured") return t.measured ?? 0;
-  if (key === "commit") return String(t.last_commit || "");
   if (key === "tags") return t.tags.join(" ");
   return String(t[key] ?? "");
 }
 
-function sortedTests(list) {
-  const {key, dir} = S.testsSort;
+function sortedTests(list, sort) {
   return list.slice().sort((a, b) => {
-    const x = testsValue(a, key), y = testsValue(b, key);
-    return (x < y ? -1 : x > y ? 1 : 0) * dir || String(a.id).localeCompare(String(b.id));
+    const x = testsValue(a, sort.key), y = testsValue(b, sort.key);
+    return (x < y ? -1 : x > y ? 1 : 0) * sort.dir || String(a.id).localeCompare(String(b.id));
   });
 }
+
+function nextSort(sort, key) {
+  return {key, dir: sort.key === key ? -sort.dir : 1};
+}
+// --- end tests tab sorting ---
+
+const TESTS_COLUMNS = [["id", "Test", true], ["group", "Group", true], ["speed", "Speed", true],
+                       ["actuality", "Actuality on dev", true], ["last_run", "Last run", true],
+                       ["commit", "Commit", false], ["state", "State", true], ["median", "Median", true],
+                       ["measured", "Of runs", true], ["tags", "Tags", true]];
 
 function renderTests(body) {
   const d = S.tests;
   if (!d) { body.innerHTML = `<div class="empty dim">Loading…</div>`; loadTests(); return; }
+  if (d.missing) { body.innerHTML = `<div class="empty dim">The project folder is gone.</div>`; return; }
   if (d.tests && d.tests.error) { body.innerHTML = `<section class="part err">${esc(d.tests.error)}</section>`; return; }
-  const list = Array.isArray(d.tests) ? sortedTests(d.tests) : [], counts = {};
+  const list = Array.isArray(d.tests) ? sortedTests(d.tests, S.testsSort) : [], counts = {};
   if (!list.length) { body.innerHTML = `<div class="empty dim">No tests in this project.</div>`; return; }
   for (const t of list) counts[t.speed || "new"] = (counts[t.speed || "new"] || 0) + 1;
-  const head = ([key, label]) => {
+  const head = ([key, label, sortable]) => {
     const {key: on, dir} = S.testsSort;
-    return `<th class="sortable ${on === key ? "on" : ""}" data-tsort="${key}" title="Sort by ${esc(label.toLowerCase())}">${label}${on === key ? (dir > 0 ? " ▲" : " ▼") : ""}</th>`;
+    return sortable
+      ? `<th class="sortable ${on === key ? "on" : ""}" data-tsort="${key}" title="Sort by ${esc(label.toLowerCase())}">${label}${on === key ? (dir > 0 ? " ▲" : " ▼") : ""}</th>`
+      : `<th>${label}</th>`;
   };
   const sortName = (TESTS_COLUMNS.find(([k]) => k === S.testsSort.key) || [, S.testsSort.key])[1].toLowerCase();
   body.innerHTML = `<div class="count dim">${list.length} tests · ${["fast", "medium", "slow", "very-slow", "new"]
@@ -552,6 +562,7 @@ function renderTests(body) {
     <table class="tasks"><tr>${TESTS_COLUMNS.map(head).join("")}</tr>
     ${list.map((t) => {
       const last = t.last_run ? `${t.last_result ? `<span class="tag">${esc(t.last_result)}</span>` : ""}
+        ${t.last_filler ? `<span class="tag" title="a filler run: it proves nothing and fails nothing">filler</span>` : ""}
         <span class="dim" title="${esc(t.last_run)}">${esc(ago(t.last_run))}</span>` : `<span class="dim">never</span>`;
       const commit = t.last_commit ? `<span class="mono" title="${esc(t.last_commit)}">${esc(String(t.last_commit).slice(0, 10))}</span>`
                                     : `<span class="dim">—</span>`;
@@ -564,8 +575,7 @@ function renderTests(body) {
         <td>${t.tags.map((x) => `<span class="tag">${esc(x)}</span>`).join("")}</td></tr>`;
     }).join("")}</table>`;
   for (const th of body.querySelectorAll("[data-tsort]")) th.onclick = () => {
-    const key = th.dataset.tsort;
-    S.testsSort = {key, dir: S.testsSort.key === key ? -S.testsSort.dir : 1};
+    S.testsSort = nextSort(S.testsSort, th.dataset.tsort);
     renderTests(body);
   };
 }

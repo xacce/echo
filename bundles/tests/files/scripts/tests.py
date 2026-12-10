@@ -3,7 +3,7 @@
   list  [SELECT] [--json] [--branch B]
                             tests, their measured speed and its median, tags, group, state on HEAD, number of runs
                             (of them filler: N), actuality on B (default: the dev branch), and their last run with
-                            its commit (--json: last_run, last_commit, last_result)
+                            its commit (--json: last_run, last_commit, last_result, last_filler)
   run   [SELECT] [--force] [--budget SECONDS] [--fill] [--seed N] [--branch B]
                             run the selected tests not yet passed on HEAD; the exclusive pass last, a whole group
                             together when a member is exclusive. --budget: the whole run's wall clock; over it the
@@ -863,7 +863,7 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str =
                         "filler_runs": sum(1 for r in runs.by_test.get(t.id, []) if r.get("filler")),
                         "actuality": actuality.get(t.id, 0.0), "last_run": last.get("at"),
                         "last_commit": last.get("commit"), "last_result": last.get("result"),
-                        "problems": t.lint()})
+                        "last_filler": bool(last.get("filler")), "problems": t.lint()})
         print(json.dumps(out))
         return 0
     for t in tests:
@@ -875,8 +875,10 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str =
         last = runs.last(t.id)
         ran = ""
         if last:
-            ran = (f"  last {last.get('at') or '?'} ({last.get('result') or '?'}) "
-                   f"at {str(last.get('commit') or '?')[:10]}")
+            result = last.get("result") or "?"
+            if last.get("filler"):
+                result += ", filler"
+            ran = f"  last {last.get('at') or '?'} ({result}) at {str(last.get('commit') or '?')[:10]}"
         print(f"{t.id}  {t.speed.text()}  [{' '.join(sorted(t.tags))}]  group {t.group_name}  "
               f"{runs.state(t.id)}, {n} run{'s' * (n != 1)}{filler}  actuality {actuality.get(t.id, 0.0):g} on "
               f"{branch}{ran}{mark}")

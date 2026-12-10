@@ -97,5 +97,6 @@ first_seen, forgotten)`. Forget sets `forgotten`; a new beat from that root clea
    done; same filters; zoom. A task's card (from both): status, labels, areas, depends on / needed by, sections,
    fields, findings, time per status, the log on demand. Running tasks pulse. Read only. `?root=&tab=&task=` in
    the address opens a project, a tab, a task.
-6. Tests (task 3): a Tests tab with each test's id, group, speed, actuality on the dev branch, last run and its
-   commit, sortable by any column (actuality first: the least actual on top). Draft tasks stay in the task list.
+6. Tests (task 3): a Tests tab with each test's id, group, speed, actuality on the dev branch, last run (a filler
+   run is marked) and its commit, sortable by every column but Commit (actuality first: the least actual on top).
+   Draft tasks stay in the task list.

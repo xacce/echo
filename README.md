@@ -333,7 +333,7 @@ Through `python _echo/echo.py run tests`:
 
 | Command | What |
 |---|---|
-| `list [SELECT] [--json] [--branch B]` | tests, measured speed and the median it comes from, tags, group, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs, actuality on B (default: the dev branch), the last run and its commit (`--json`: `last_run`, `last_commit`, `last_result`) |
+| `list [SELECT] [--json] [--branch B]` | tests, measured speed and the median it comes from, tags, group, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs, actuality on B (default: the dev branch), the last run and its commit (`--json`: `last_run`, `last_commit`, `last_result`, `last_filler`) |
 | `run [SELECT] [--force] [--budget S] [--fill] [--seed N] [--branch B]` | run the selected tests not yet passed on this code; the exclusive pass last (a whole group together when a member is exclusive); over the budget (seconds) the run is killed, exit code 3; `--fill`: the time the budget left is filled (below); `--seed N` repeats the filler's order; the run sets the actuality of B (default: the current branch) and says so |
 | `merged BRANCH --into INTO [--conflicts]` | the merger says BRANCH was merged: INTO takes each test's highest actuality; into the dev branch, the tests not run in BRANCH lose 0.1 (0.2 with conflicts); run in the clone where BRANCH's tests ran; the same merge again changes nothing |
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
@@ -481,7 +481,7 @@ that starts makes sure Studio runs and is not older than its project's, and inst
 with autostart at logon (Windows `HKCU\...\Run`, Linux a systemd user unit or `crontab @reboot`, macOS a
 LaunchAgent). Runners beat to it every 10 s; the page lists them all, running or not, shows a project's runs in
 work and last events; its tasks (drafts included) as a filtered table and as a dependency graph, the backlog as a list of its own (newest first, closed items with their chain), its tests with group, speed,
-actuality on dev, last run and its commit (sortable by any column, actuality first), each task's card with sections,
+actuality on dev, last run (a filler run is marked) and its commit (sortable by every column but Commit, actuality first), each task's card with sections,
 fields, findings and log; open problems of the project in red on top; and starts, stops or forgets a runner. It listens on 127.0.0.1 only and
 refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details in `run studio --help`.
 

@@ -18,7 +18,9 @@ merged: python _echo/echo.py run tests merged BRANCH --into INTO [--conflicts]; 
 fill: run --fill (needs --budget) fills time left after selection, only on clean tree after green pass in budget: lowest actuality on dev first, its group up to 50% of time left, then next group; never very-slow/unmeasured/--not; min 3 (window grows); shuffled (--seed N repeats)
 filler outcomes !change exit code; filler records !prove, !fail check; failed -> draft `fix test ID`, order-dependent -> draft `test ID leaks state`, with commit; lines `filler failed|missing|order-dependent: ID at COMMIT; draft task #N: TITLE[ (already open)]` or `; no draft task (WHY): ...`, `filler too-slow: ID at COMMIT (...)`; killed by window = not recorded
 budget: run over S seconds -> killed, exit 3; long runs borrow free slots in parallel by themselves
-run list: python _echo/echo.py run tests list [--json] [--branch B]; shows measured speed + median/tags/group/state/runs (filler apart)/actuality on B (default dev) and the last run (`last AT (RESULT) at COMMIT`); --json has id/file/tags/group/speed/median/measured/state/runs/filler_runs/actuality/last_run/last_commit/last_result/problems
+run list: python _echo/echo.py run tests list [--json] [--branch B]; shows measured speed + median/tags/group/state/runs (filler apart)/actuality on B (default dev) and the last run (`last AT (RESULT) at COMMIT`)
+last run: `RESULT, filler` when it was a filler; a filler run is real for its time/actuality but proves nothing for state, so last_result + last_filler say why state can still be never/stale
+--json keys: id/file/tags/group/speed/median/measured/state/runs/filler_runs/actuality/last_run/last_commit/last_result/last_filler/problems
 help: run tests --help
 
 ## code

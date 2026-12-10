@@ -1,6 +1,7 @@
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -82,6 +83,33 @@ class StudioServerTests(unittest.TestCase):
         for name in ("/server.py", "/../server.py", "/static/index.html"):
             self.assertEqual(request(self.port, "GET", name)[0], 404)
 
+    def test_the_tests_tab_sorts_by_actuality_and_toggles(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        source = (SOURCE / "bundles/studio/files/scripts/studio_lib/static/studio.js").read_text(encoding="utf-8")
+        block = source.split("// --- tests tab sorting ---", 1)[1].split("// --- end tests tab sorting ---", 1)[0]
+        tests = [{"id": "b", "actuality": 0.8, "speed": "fast", "median": 1.0, "last_run": "2026-12-02T00:00:00",
+                  "last_commit": "ff", "tags": []},
+                 {"id": "a", "actuality": 0.0, "speed": None, "median": None, "last_run": None, "last_commit": None,
+                  "tags": []},
+                 {"id": "c", "actuality": 0.5, "speed": "slow", "median": 2.0, "last_run": "2026-12-01T00:00:00",
+                  "last_commit": "aa", "tags": []}]
+        script = block + "\nconst tests = " + json.dumps(tests) + """
+;
+const ids = (sort) => sortedTests(tests, sort).map((t) => t.id);
+console.log(JSON.stringify({
+  actuality: ids({key: "actuality", dir: 1}),
+  toggled: ids(nextSort({key: "actuality", dir: 1}, "actuality")),
+  median: ids({key: "median", dir: 1}),
+  speed: ids({key: "speed", dir: 1}),
+}));
+"""
+        r = subprocess.run([node, "-e", script], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"actuality": ["a", "c", "b"], "toggled": ["b", "c", "a"],
+                                                "median": ["b", "c", "a"], "speed": ["b", "c", "a"]})
+
     def test_tasks_of_a_project(self):
         repo = self.home / "repo"
         repo.mkdir()
@@ -124,10 +152,11 @@ class StudioServerTests(unittest.TestCase):
         git(repo, "commit", "-q", "--allow-empty", "--no-verify", "-m", "echo")  # a HEAD; adding _echo is slow
         runs = repo / ".git/echo-tests/runs.jsonl"
         runs.parent.mkdir(exist_ok=True)
-        runs.write_text("".join(json.dumps({"test": "fake:t1", "commit": c, "result": "passed", "seconds": s,
-                                            "at": f"2026-12-0{i}T10:00:00", "load": None, "multiplier": m}) + "\n"
-                                for i, (c, s, m) in enumerate((("c1", 4.0, 2.0), ("c2", 3.0, 1.0), ("c3", 9.0, 1.0)), 1)),
-                       encoding="utf-8")
+        runs.write_text("".join(
+            json.dumps({"test": "fake:t1", "commit": c, "result": "passed", "seconds": s,
+                        "at": f"2026-12-0{i}T10:00:00", "load": None, "multiplier": m}) + "\n"
+            for i, (c, s, m) in enumerate((("c1", 4.0, 2.0), ("c2", 3.0, 1.0), ("c3", 9.0, 1.0)), 1)),
+            encoding="utf-8")
         (repo / ".git/echo-tests/actuality.json").write_text(
             json.dumps({"main": {"tests": {"fake:t1": 0.7}, "ran": ["fake:t1"]}}), encoding="utf-8")
         request(self.port, "POST", "/api/beat", {"root": str(repo), "name": "repo", "python": sys.executable})
@@ -137,13 +166,14 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual({k: t1[k] for k in ("id", "group", "speed", "median", "measured", "runs", "tags")},
                          {"id": "fake:t1", "group": "t1", "speed": "medium", "median": 3.0, "measured": 3,
                           "runs": 3, "tags": ["perf"]})
-        self.assertEqual({k: t1[k] for k in ("actuality", "last_run", "last_commit", "last_result")},
+        self.assertEqual({k: t1[k] for k in ("actuality", "last_run", "last_commit", "last_result", "last_filler")},
                          {"actuality": 0.7, "last_run": "2026-12-03T10:00:00", "last_commit": "c3",
-                          "last_result": "passed"})
+                          "last_result": "passed", "last_filler": False})
         self.assertIn("speed tag fast", t1["problems"][0])
-        self.assertEqual({k: t2[k] for k in ("speed", "median", "state", "actuality", "last_run", "last_commit")},
+        self.assertEqual({k: t2[k] for k in ("speed", "median", "state", "actuality", "last_run", "last_commit",
+                                             "last_filler")},
                          {"speed": None, "median": None, "state": "never", "actuality": 0.0, "last_run": None,
-                          "last_commit": None})
+                          "last_commit": None, "last_filler": False})
         self.assertEqual(request(self.port, "GET", "/api/tests?root=nowhere")[0], 404)
 
     def test_a_project_without_tests_has_an_empty_list_and_its_drafts_are_listed(self):
@@ -161,6 +191,9 @@ class StudioServerTests(unittest.TestCase):
         d = request(self.port, "GET", "/api/tasks?root=" + quote(root))[1]
         self.assertEqual([(t["id"], t["status"], t["title"]) for t in d["tasks"]],
                          [(1, "draft", "Fix the test")])
+        gone = str(self.home / "gone")  # a runner whose project folder is gone is not "no tests"
+        request(self.port, "POST", "/api/beat", {"root": gone, "name": "gone", "python": sys.executable})
+        self.assertEqual(request(self.port, "GET", "/api/tests?root=" + quote(gone))[1], {"missing": True})
 
     def test_backlog_items_reach_the_page(self):
         repo = self.home / "repo"

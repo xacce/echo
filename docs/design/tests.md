@@ -27,22 +27,28 @@ a run journal and a check.
   Reviewers and CI do not see them.
 - Runs on a tree with uncommitted non-ignored changes are not recorded: their commit would not be the code.
 - One core bundle `tests` (journal, selection, checks) and one bundle per language with an adapter script.
-  Adapters are found by folder: echo's own `_echo/scripts/test-adapters/*.py` (from a bundle, a file changed by
-  hand is overwritten by the next install) and the project's own `echo-tests/adapters/*.py` (`tests.adapters` in
-  `_echo/config.json` changes the folder; install and upgrade never touch it, so a project writes its runner
-  there). The same adapter name in both folders is an error naming both files: a name runs one adapter. A test id
+  Adapters are found by folder: echo's own `_echo/scripts/test-adapters/*.py`, where only a bundle may write - a
+  file no installed bundle delivered (`file:scripts/test-adapters/NAME.py` in `_echo/bundles.json`) is refused by
+  name with the move that fixes it, because a copy beside the new one would stop every tests command, the
+  pre-commit lint too. The project's own live in `echo-adapters/*.py` (`tests.adapters` in `_echo/config.json`
+  changes the folder; install and upgrade never touch it, so a project writes its runner there), and a
+  `_`-prefixed file or `__init__.py` there is a helper the adapter imports, not an adapter. A name belongs to
+  echo: the same name in both folders is an error naming both files, and the way out is another name, whose ids
+  (`NAME:ID`) differ, so the journal, the actuality and the proof start over - never a silent shadow. A test id
   is `NAME:ID`.
 - The adapter's contract, and `tests adapter check NAME` to prove it: `NAME.py list` prints JSON, one object per
-  test with `id` (unique in the adapter) and `file` (from the repo root), optional `tags` and `group`;
-  `NAME.py run IDS REPORT` runs the ids of the IDS file in that order and writes REPORT, `{ID: {"result":
-  "passed" | "failed" | "skipped", "seconds": N}}`, optional per test `load`, plus `"$ordered": true` when that
-  order was kept and `"$groups": {GROUP: {"seconds": N, "setup": N}}`. `adapter check` runs `list`, then `run`
-  on one test, and says what is wrong: the JSON, a test without id or file, a repeated id, a missing result or
+  test with `id` (unique in the adapter) and `file` (the test's file from the repo root, forward slashes, since
+  `--task` and `lint` match it against `git diff --name-only`), optional `tags` and `group`; an adapter with no
+  test yet prints `[]` and is fine. `NAME.py run IDS REPORT` runs the ids of the IDS file in that order and writes
+  REPORT, `{ID: {"result": "passed" | "failed" | "skipped", "seconds": N}}`, optional per test `load`, plus
+  `"$ordered": true` when that order was kept and `"$groups": {GROUP: {"seconds": N, "setup": N}}`. `adapter
+  check` runs `list`, then `run` on one test, both bounded (10s and 120s; a timeout is the problem it names - a
+  list or a test waits on stdin, on a lock or on a build), and says what is wrong: the JSON, a test without id or
+  file, a path that is absolute or uses backslashes, a file that is not there, a repeated id, a missing result or
   seconds, a malformed `$ordered` or `$groups`. A test may fail there: the format is checked, not the test.
-  First language: .NET (`tests-dotnet`), tests found by reading the C# sources (no
-  build needed for `list` and the pre-commit lint), run with `dotnet test --filter FullyQualifiedName~ID`,
-  results from TRX. `~` is a substring match: a test whose name starts with another's may run too; only the
-  requested ids are recorded.
+- First language: .NET (`tests-dotnet`), tests found by reading the C# sources (no build needed for `list` and
+  the pre-commit lint), run with `dotnet test --filter FullyQualifiedName~ID`, results from TRX. `~` is a
+  substring match: a test whose name starts with another's may run too; only the requested ids are recorded.
 
 ## Not done
 

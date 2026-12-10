@@ -418,10 +418,13 @@ order (.NET). Filler outcomes never change the exit code: the section starting w
 `failed`, `order-dependent`, `flaky` and `too-slow` ones for the caller to make draft tasks with the commit.
 
 Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and optional
-group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in `run tests --help`). A
-project can write its own, outside `_echo`: `echo-tests/adapters/NAME.py` (`tests.adapters` in `_echo/config.json`
-changes the folder; install and upgrade never touch it), and `run tests adapter check NAME` runs its `list` and one
-`run` and says what breaks the contract. `tests-dotnet` reads the C# sources and runs `dotnet build` + `dotnet test`; the target
+group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in `run tests --help`).
+Only a bundle writes there: a file no bundle delivered is refused by name, so a project's own adapter is moved out,
+never copied. A project writes its own outside `_echo`, in `echo-adapters/NAME.py` (`tests.adapters` in
+`_echo/config.json` changes the folder; install and upgrade never touch it; a `_`-prefixed file there is a helper the
+adapter imports, not an adapter). A name belongs to echo — pick another and your ids (`NAME:ID`) change with it, so the
+journal and the proof start over. `run tests adapter check NAME` runs the adapter's `list` and one `run` (bounded: 10s
+and 120s) and says what breaks the contract. `tests-dotnet` reads the C# sources and runs `dotnet build` + `dotnet test`; the target
 `.sln`/`.csproj` goes in `_echo/tests-dotnet.txt` (default: the one in the repo root). `tests-python` reads the Python
 sources (tags: a decorator named `tags`, `@tags("exclusive")`) and runs each test class in its own process, several at
 once; where to look and how goes in `_echo/tests-python.json` (`dirs`, `jobs`, `isolate`: `test` for a process per

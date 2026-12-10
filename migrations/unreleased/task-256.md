@@ -1,9 +1,12 @@
 bump: minor
 
-tests: a project's own test adapters live outside `_echo/` now, in `echo-tests/adapters/NAME.py` (`tests.adapters` in `_echo/config.json` sets another folder). Echo reads both folders; install and upgrade never touch the project's one, while a file written by hand into `_echo/scripts/test-adapters/` is replaced by the next bundle upgrade. The same adapter name in both folders is an error naming both files. `python _echo/echo.py run tests adapter check NAME` runs the adapter's `list` and one `run` and says what breaks the contract (JSON, an id and a file per test, the ids unique, a result and seconds in the report).
+tests: a project's own test adapters live outside `_echo/` now, in `echo-adapters/NAME.py` (`tests.adapters` in `_echo/config.json` sets another folder). Echo reads both folders; install and upgrade never touch the project's one. A `_`-prefixed file or `__init__.py` there is a helper, not an adapter. `_echo/scripts/test-adapters/` is echo's: a file no installed bundle delivered is refused by name, and a name in both folders is an error naming both - a name belongs to echo, and another name changes the ids (`NAME:ID`), so the journal and the proof start over. An adapter with no test yet is fine. `python _echo/echo.py run tests adapter check NAME` runs the adapter's `list` and one `run` (bounded: 10s and 120s) and says what breaks the contract (JSON, an id and a repo-relative file per test, the ids unique, a result and seconds in the report).
 
 Update the bundle:
 
     python _echo/echo.py bundle upgrade
 
-A project that added its own adapter to `_echo/scripts/test-adapters/` moves it to `echo-tests/adapters/`; the ids do not change.
+An adapter of your own written into `_echo/scripts/test-adapters/` is not replaced by the upgrade: move it and delete the old copy, nothing removes it for you (while it lies there, echo refuses every tests command, the pre-commit lint too, until it is gone):
+
+    mkdir -p echo-adapters
+    git mv _echo/scripts/test-adapters/NAME.py echo-adapters/NAME.py   # `mv` if it was never committed

@@ -95,12 +95,48 @@ def adapter_source(listing: str, report: str = GOOD_REPORT) -> str:
             f"    Path(sys.argv[3]).write_text({report})\n")
 
 
+def adapter_printing(text: str) -> str:
+    """An adapter whose `list` writes TEXT as it is: JSON, or exactly what is not JSON."""
+    return f"import sys\nsys.stdout.write({text!r})\n"
+
+
+class AdapterCheckTests(unittest.TestCase):
+    def test_a_list_that_never_answers_is_named(self):
+        """`adapter check` is bounded: the command whose job is a broken adapter may not hang on it."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "echo-adapters").mkdir()
+            (root / "echo-adapters/slow.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.multiple(script, ROOT=root, ADAPTERS=root / "_echo/scripts/test-adapters",
+                                     LIST_TIMEOUT=0.5), contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = script.cmd_adapter_check("slow")
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn("list: no answer in 0.5s", err.getvalue())
+
+
 class AdapterFoldersTests(unittest.TestCase):
     def test_a_bad_tests_adapters_setting_is_an_error(self):
         with mock.patch.object(script, "settings", lambda: {"adapters": 5}):
             with self.assertRaises(script.TestsError) as e:
                 script.project_adapters()
         self.assertIn("tests.adapters", str(e.exception))
+
+    def test_a_call_runs_the_tests_own_adapter_file(self):
+        """`Run.call` builds the script from the test's path, not its adapter's name: in a borrowed slot a project's
+        adapter is under echo-adapters/, where echo's own folder is not."""
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            (folder / "echo-adapters").mkdir()
+            (folder / "echo-adapters/own.py").write_text(
+                "import json, sys\nfrom pathlib import Path\n"
+                "ids = Path(sys.argv[2]).read_text().split()\n"
+                "Path(sys.argv[3]).write_text(json.dumps({i: {\"result\": \"passed\", \"seconds\": 0.1} for i in ids}))\n",
+                encoding="utf-8")
+            t = script.Test("own:o1", "own", "f.own", frozenset(), path="echo-adapters/own.py")
+            results, _ = script.Run(None, script.LIMITS).call(folder, "own", [t])
+        self.assertEqual(results[t.id]["result"], "passed")
 
 
 class GroupTests(unittest.TestCase):
@@ -284,7 +320,7 @@ class TestsBundleTests(unittest.TestCase):
         git(cls.template, "init", "-q", "-b", "main")
         configure(cls.template)
         install(SOURCE, cls.template, ["tests"])
-        adapters = cls.template / "_echo/scripts/test-adapters"
+        adapters = cls.template / "echo-adapters"
         adapters.mkdir()
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
         (cls.template / "base.fake").write_text("b1\n", encoding="utf-8")
@@ -712,14 +748,14 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.actual(), {"t1": 1.0, "t2": 1.0, "b1": 1.0, "t3": 0.0})  # what it ran is up, nothing lost
 
-    def project_adapter(self, name: str, text: str = FAKE_ADAPTER, folder: str = "echo-tests/adapters") -> Path:
+    def project_adapter(self, name: str, text: str = FAKE_ADAPTER, folder: str = "echo-adapters") -> Path:
         d = self.repo / folder
         d.mkdir(parents=True, exist_ok=True)
         (d / f"{name}.py").write_text(text, encoding="utf-8")
         return d / f"{name}.py"
 
     def own_adapter(self) -> Path:
-        """`echo-tests/adapters/own.py`: echo's fake adapter over `*.own` files, so its tests are its own; committed."""
+        """`echo-adapters/own.py`: echo's fake adapter over `*.own` files, so its tests are its own; committed."""
         path = self.project_adapter("own", FAKE_ADAPTER.replace("*.fake", "*.own"))
         self.write("own.own", "o1\n")
         git(self.repo, "add", "-A")
@@ -736,11 +772,12 @@ class TestsBundleTests(unittest.TestCase):
     def test_install_and_bundle_upgrade_leave_the_projects_adapters_alone(self):
         path = self.own_adapter()
         before = path.read_text(encoding="utf-8")
+        before_names = sorted(p.name for p in path.parent.iterdir())
         for args in (("install", "."), ("bundle", "upgrade")):
             r = self.echo(*args)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(path.read_text(encoding="utf-8"), before)
-        self.assertEqual([p.name for p in path.parent.iterdir()], ["own.py"])
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), before_names)
 
     def test_the_tests_adapters_setting_moves_the_folder(self):
         self.project_adapter("mine", folder="tools/testrunners")
@@ -754,18 +791,47 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(self.ran(), ["m1"])
 
     def test_a_name_in_both_folders_is_an_error_naming_both(self):
-        self.project_adapter("fake", "print('[]')")
+        r = self.echo("bundle", "install", "tests-python")  # echo's own python adapter
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.project_adapter("python", "print('[]')")
         r = self.run_tests("list")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("adapter fake: _echo/scripts/test-adapters/fake.py and echo-tests/adapters/fake.py",
-                      r.stderr)
+        self.assertIn("adapter python: _echo/scripts/test-adapters/python.py and echo-adapters/python.py", r.stderr)
+        self.assertIn("a name belongs to echo", r.stderr)
+
+    def test_a_hand_written_adapter_in_echos_folder_is_refused(self):
+        """Nothing removes it: echo says so before it collides with a bundle's adapter of the same name."""
+        d = self.repo / "_echo/scripts/test-adapters"
+        d.mkdir(parents=True)
+        (d / "mine.py").write_text("print('[]')\n", encoding="utf-8")
+        r = self.run_tests("list")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("adapter mine: _echo/scripts/test-adapters/mine.py is not echo's (no bundle wrote it)", r.stderr)
+        self.assertIn("move it to echo-adapters/mine.py - nothing removes the old copy for you", r.stderr)
+
+    def test_a_helper_in_the_project_folder_is_no_adapter(self):
+        self.project_adapter("_lib", "def shared():\n    return 1\n")
+        r = self.run_tests("list")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("_lib", r.stdout)
 
     def test_adapter_check_passes_an_adapter_that_answers_its_contract(self):
         r = self.run_tests("adapter", "check", "fake")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("adapter fake (_echo/scripts/test-adapters/fake.py): list 1 test(s), run b1: the contract holds",
-                      r.stdout)
+        self.assertIn("adapter fake (echo-adapters/fake.py): list 1 test(s), run b1: the contract holds", r.stdout)
         self.assertEqual(self.ran(), ["b1"])  # it runs one listed test; that test's result does not matter
+
+    def test_adapter_check_passes_an_adapter_with_no_test_yet(self):
+        self.project_adapter("empty", adapter_source("json.dumps([])"))
+        r = self.run_tests("adapter", "check", "empty")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("list 0 test(s): the contract holds", r.stdout)
+
+    def test_adapter_check_names_a_path_that_is_not_repo_relative(self):
+        for bad in ("C:/a/b.py", "tests\\sub\\test_x.py"):
+            r = self.check_of(adapter_printing(json.dumps([{"id": "d", "file": bad}])))
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertIn("is not repo-relative with forward slashes", r.stderr)
 
     def check_of(self, source: str) -> subprocess.CompletedProcess:
         self.project_adapter("bad", source)

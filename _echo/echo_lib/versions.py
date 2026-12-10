@@ -249,7 +249,8 @@ def make(project, bump: str | None = None, today: date | None = None) -> tuple[s
     gitinfo._git(root, "tag", tag, commit)
     errors = triggers.run(project, NEW_VERSION, [version, commit])
     if errors:
-        if gitinfo.head_sha(root) == commit and gitinfo.verify_sha(root, tag) == commit and not _on_origin(root, tag):
+        at = gitinfo._git(root, "tag", "--points-at", commit).split()
+        if gitinfo.head_sha(root) == commit and tag in at and not _on_origin(root, tag):
             gitinfo._git(root, "tag", "-d", tag)
         return version, commit, errors
     if _has_origin(root):

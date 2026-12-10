@@ -10,6 +10,7 @@ under load: limit x min(5, 1/(1-u)), u = CPU|disk busy share by others while the
 load: optional; cpu-|gpu-|disk- low|mid|high (none = low)
 perf: proves performance
 exclusive: runs alone
+staging: must pass before dev goes into staging; release runs it at any speed (very-slow too)
 run: python _echo/echo.py run tests run [--tag T] [--not T] [--task] [--id ID] [--budget S]; same-code passed tests !rerun
 budget: run over S seconds -> killed, exit 3; long runs borrow free slots in parallel by themselves
 run list: python _echo/echo.py run tests list [--branch B]; shows measured speed + median/group/tags/state/runs/actuality (default: on dev); `--json` adds group (NAME:GROUP, own id when none) + group_size and the last run in the journal (result, commit, time; any branch of the clone; Studio's tests tab reads it)

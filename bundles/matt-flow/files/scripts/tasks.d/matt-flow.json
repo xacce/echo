@@ -1,11 +1,13 @@
 {
  "own_model": ["tests", "tests-slow"],
+ "default_tier": {"release": "senior"},
  "types": {
   "work": "scripts/mattflow.py",
   "tests": "scripts/mattflow.py",
   "owner-check": "scripts/mattflow.py",
   "tests-slow": "scripts/mattflow.py",
   "chain-end": "scripts/mattflow.py",
-  "merge-dev": "scripts/mattflow.py"
+  "merge-dev": "scripts/mattflow.py",
+  "release": "scripts/mattflow.py"
  }
 }

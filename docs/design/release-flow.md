@@ -38,7 +38,7 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   beside the hand-in; still too-slow alone, or no time left for that, goes back 3 times, then blocked: it may be
   load); over the budget goes back 3 times, then the task is blocked for a person; the 10 minutes bound
   the chain's tests, the filler's at least 3 tests may run past them; a filler that did not run is written into the
-  task. Until the release task is built, slow tests run nowhere between a chain and dev (a known gap).
+  task. Slow tests run at release (built, #66).
 
 ### Filler
 
@@ -98,6 +98,18 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   budget 30 minutes. very-slow: not here.
 - Over 30 minutes: its job is to make the tests faster in its slot, commit, run again; 3 rounds, then blocked.
 - Green: dev is merged into staging; core makes the version and fires `echo:new-version`.
+- As built (#66): type `release` in matt-flow, tier senior by default (a type's `default_tier` in tasks.d: `run
+  tasks add "Release" --type release` needs no tier). One at a time. The slot holds the dev branch itself, so its runs
+  count for dev's actuality. The agent's first round: what came in, build, lint, the bump (field `bump`) when
+  semver has no bump script; finish checks `version next` before the tests. Two runs share the budget
+  (`--not very-slow`, then `--tag staging`: tests.py has no union), so a very-slow test tagged `staging` runs too.
+  Red goes back to the agent (99 rounds) and too-slow only runs again alone, as at the hand-in. Origin's dev is
+  merged into the slot before the tests (conflicts: back to the agent); the agent's commits are pushed to dev after
+  green (refused: dev is merged in and tested again, 3 rounds, then blocked). The staging merge happens where git
+  allows it: the folder holding the staging branch (it must be clean; for echo the main checkout, as release.py did),
+  else the slot; a conflict aborts it and blocks. `version make` exit 3 (nothing to release): the merge is pushed, no
+  version. Then staging is merged back into dev (the version's commit and tag reach dev, so the next `version next`
+  on dev and the next merge agree); a failure there is written down, never undoes the release.
 - Versioning schemes are core's, chosen in `_echo/config.json`: `semver` (major/minor/patch: the release agent
   picks the bump from what came into dev, unless a project script gives it), `calver` (date, plus a counter
   within a day), `counter` (1, 2, 3...). The version is the tag `v<version>` on staging. echo: `semver`, the

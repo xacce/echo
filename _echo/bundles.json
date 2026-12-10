@@ -58,17 +58,17 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "97d1a7a080a32d81",
-   "file:scripts/mattflow.py": "4e861e02bd6f3951",
+   "file:knowledge/matt-flow.md": "74a4c298f1d24473",
+   "file:scripts/mattflow.py": "1b2e5bb17c77800a",
    "file:scripts/mattflow_tests.py": "a5a8a882c268690a",
-   "file:scripts/tasks.d/matt-flow.json": "26264bf2400bbf94",
+   "file:scripts/tasks.d/matt-flow.json": "e2d48e9186fadde6",
    "file:skills/plan-tasks/SKILL.md": "17e6ce83d662e991",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound"
   },
-  "version": "17"
+  "version": "18"
  },
  "mattpocock-skills": {
   "includes": [
@@ -239,32 +239,32 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "6a6db255f1bbb170",
+   "file:knowledge/tasks.md": "df7ccdea5beef318",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "083b5f67741606a1",
+   "file:scripts/tasks.py": "2cc09c1386a8081f",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "279e6f06eea91888",
+   "file:scripts/tasks_lib/store.py": "8b4c612b5eecbd05",
    "file:scripts/tasks_lib/tiers.py": "565740628beb7aef",
    "file:skills/tasks/SKILL.md": "57e16b5a878d23b1",
    "skill:tasks tasks *": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "tests": {
   "includes": [
    "pr"
   ],
   "items": {
-   "file:knowledge/tests.md": "29badca902589954",
+   "file:knowledge/tests.md": "f29400ddba502bc1",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "66afb00a511abefe",
+   "file:scripts/tests.py": "c547489175c3e24e",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "11"
+  "version": "12"
  },
  "tests-python": {
   "includes": [

@@ -22,5 +22,10 @@ net = lost-change check (both sides) + `--task` tests; dev test over chain's cod
 then push + squash merge (body = merge-dev result, `--match-head-commit` HEAD); person merging into dev meanwhile: only branch protection "up to date" stops it; refused: closed/permission/review/base branch policy -> blocked; dev moved w/ conflicts -> back; else retry later, no model (`merge_retry_seconds` x attempts); 5 attempts -> blocked
 after, each once: `run tests merged CHAIN --into DEV` (`--conflicts` if any), event `echo:merged-dev CHAIN COMMIT` (PR merge commit; dev head fallback), chain branch deleted; failing step -> section, merge stands
 finish cut short / blocked merge fixed -> `run mattflow finish-merge TASK`
-slow tests: !in chain; release task (not built yet) -> known gap: run nowhere chain->dev; `tests-slow` task only in chains planned before
+slow tests: !in chain; run at release; `tests-slow` task only in chains planned before
+release (type `release`, by a person: `run tasks add "Release" --type release` (tier senior by default) + `run tasks release ID`; one at a time): slot on dev itself; agent reads what came in since last version, builds, lints, semver w/o bump script -> `run tasks field ID bump patch|minor|major`
+release finish: `version next` must work (else back); origin's dev merged in (conflicts -> back); tests: !very-slow + every test tagged `staging` (any speed), 1 budget `budget_release` 1800 s; only too-slow -> rerun alone
+over budget -> back: make tests faster in slot, commit; 3x -> blocked; too-slow alone 3x -> blocked; red -> back (99)
+green: agent's commits pushed to dev (dev moved: merged + tested again, 3x then blocked); tested commit merged into staging in the folder holding it (must be clean, e.g. main checkout), else in slot; conflict -> merge aborted, blocked (person merges)
+then core `version make` (echo:new-version, tag, push, echo:version-published); nothing to release -> merge pushed, no version; staging merged back into dev + pushed (failure only written: section `back`); slot released
 needs: runner running (area `tasks.runner`); free slots (`run slots status`); `gh` logged in

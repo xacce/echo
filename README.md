@@ -474,8 +474,18 @@ agent; else (dev moved cleanly, a status check, git or gh failing) the finish ru
 merge, each step once and written into the task: `run tests merged CHAIN --into DEV` (`--conflicts` when there were
 any), `echo:merged-dev CHAIN COMMIT` (the PR's merge commit), then the chain's branch is deleted; a failing step never
 undoes the merge. A finish cut short, or a blocked merge a person fixed: `python _echo/echo.py run mattflow
-finish-merge TASK`. Known gap: slow tests run in no chain; they belong to the release task
-(`docs/design/release-flow.md`), and until it is built they run nowhere between a chain and the dev branch.
+finish-merge TASK`. Slow tests run in no chain; they run at release.
+
+The release: a person makes and releases it, `python _echo/echo.py run tasks add "Release" --type release` (tier
+senior unless another is named) and `run tasks release ID`; one release at a time. Its agent works in a slot on the
+dev branch: reads what came in since the last version, builds, lints and, for semver without a bump script, names
+the bump (`run tasks field ID bump minor`). After it hands in, every fast, medium and slow test and every test tagged
+`staging` (whatever its speed) run on dev within 30 minutes together (`mattflow.budget_release`); very-slow tests
+not tagged `staging` never. Over the budget its job is to make the tests faster in its slot and commit; 3 times,
+then blocked. Red goes back to it; too-slow only runs again alone, as at the hand-in. Green: its commits go to dev,
+the tested commit is merged into the staging branch (in the folder that holds it, which must be clean, else in the
+slot; a conflict there blocks for a person), and core makes the version (`version make`: `echo:new-version`, the
+tag, the push, `echo:version-published`). Then the staging branch is merged back into dev.
 
 ### Runner
 

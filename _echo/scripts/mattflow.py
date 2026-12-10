@@ -1423,12 +1423,13 @@ def give_back(task: dict, name: str, text: str) -> None:
 
 
 def back_to_merge(merge: dict, name: str, text: str) -> None:
-    """The merge goes back to merge-dev's agent; its post-merge-tests and land tasks open again (not one open, a draft
-    or gone), so each runs again in its turn after the merge is done again. They keep the key `dev` meanwhile."""
+    """The merge goes back to merge-dev's agent; its post-merge-tests and land tasks open again (done ones too; not
+    one open, a draft, dropped or closed), so each runs again in its turn after the merge is done again, never before
+    it. They keep the key `dev` meanwhile."""
     send_back(merge["id"], name, text)
     for field in ("tests", "land"):
         tid = merge["fields"].get(field)
-        if tid and tasks("show", str(tid))["status"] not in ("open", "draft", *GONE):
+        if tid and tasks("show", str(tid))["status"] not in ("open", "draft", "dropped", "closed"):
             tasks("move", str(tid), "open")
 
 

@@ -2,8 +2,9 @@
 
   list  [SELECT] [--json] [--branch B]
                             tests, their measured speed and its median, groups, tags, state on HEAD, number of runs
-                            and actuality on branch B (default: the dev branch); --json also each test's group and
-                            its last run (result, commit, time) on any commit
+                            and actuality on branch B (default: the dev branch); --json also each test's group
+                            (NAME:GROUP, the test's own id when it has none) and its size, and its last run (result,
+                            commit, time) in the journal: any commit, any branch of the clone
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
   run   [SELECT] [--force] [--budget SECONDS] [--fill]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
@@ -971,7 +972,8 @@ def cmd_groups(tests: list[Test], runs: Runs, every: bool = False) -> int:
 
 
 def last_run(recs: list[dict]) -> dict | None:
-    """The test's latest run in the journal, on any commit: {result, commit, at, seconds}; None when it never ran."""
+    """The test's latest run in the journal, on any commit or branch of the clone (the journal is shared by its
+    worktrees): {result, commit, at, seconds}; None when it never ran. `at` is local time without a zone."""
     if not recs:
         return None
     r = recs[-1]
@@ -983,8 +985,9 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str |
     branch = branch or dev_branch()
     actual = runs.actuality.of(branch)
     if as_json:
-        print(json.dumps([{"id": t.id, "file": t.file, "tags": sorted(t.tags), "group": t.group,
-                           "speed": t.speed.name, "median": t.speed.median, "measured": t.speed.runs,
+        print(json.dumps([{"id": t.id, "file": t.file, "tags": sorted(t.tags), "group": t.group_id,
+                           "group_size": t.group_size, "speed": t.speed.name, "median": t.speed.median,
+                           "measured": t.speed.runs,
                            "state": runs.state(t.id), "runs": len(runs.by_test.get(t.id, [])),
                            "last": last_run(runs.by_test.get(t.id, [])), "problems": t.lint(),
                            "actuality": actual.get(t.id, 0.0), "branch": branch} for t in tests]))

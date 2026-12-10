@@ -224,10 +224,11 @@
    "file:scripts/studio_lib/client.py": "f517aaac8c82b5b0",
    "file:scripts/studio_lib/detach.py": "10496b0489d9265c",
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
-   "file:scripts/studio_lib/server.py": "93a1b61b04f76932",
-   "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
+   "file:scripts/studio_lib/server.py": "04989b9add552866",
+   "file:scripts/studio_lib/static/index.html": "603ea95d85253d34",
    "file:scripts/studio_lib/static/studio.css": "de180b8f47ae4b42",
-   "file:scripts/studio_lib/static/studio.js": "c4b7342ecbcf540c"
+   "file:scripts/studio_lib/static/studio.js": "79f369669f994ee5",
+   "file:scripts/studio_lib/static/tests_view.js": "1e0377245af3ef40"
   },
   "version": "7"
  },
@@ -254,9 +255,9 @@
    "pr"
   ],
   "items": {
-   "file:knowledge/tests.md": "cabfedb5d10e9595",
+   "file:knowledge/tests.md": "29badca902589954",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "35f5e6950ca0043d",
+   "file:scripts/tests.py": "c54520f44843713d",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",

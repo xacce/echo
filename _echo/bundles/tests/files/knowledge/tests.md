@@ -12,7 +12,7 @@ perf: proves performance
 exclusive: runs alone
 run: python _echo/echo.py run tests run [--tag T] [--not T] [--task] [--id ID] [--budget S]; same-code passed tests !rerun
 budget: run over S seconds -> killed, exit 3; long runs borrow free slots in parallel by themselves
-run list: python _echo/echo.py run tests list [--branch B]; shows measured speed + median/group/tags/state/runs/actuality (default: on dev); `--json` adds the last run (result, commit, time; Studio's tests tab reads it)
+run list: python _echo/echo.py run tests list [--branch B]; shows measured speed + median/group/tags/state/runs/actuality (default: on dev); `--json` adds group (NAME:GROUP, own id when none) + group_size and the last run in the journal (result, commit, time; any branch of the clone; Studio's tests tab reads it)
 actuality: 0..1 per test + branch (actuality.json next to runs.jsonl, local to the clone); recorded run that finished it (passed|failed|too-slow) -> 1 on current branch; killed/skipped/not recorded -> unchanged
 merge: after merging run `python _echo/echo.py run tests merged BRANCH --into B [--conflicts]`; B = max over tests run on BRANCH; into dev only: other tests -0.1 (conflicts -0.2), floor 0; BRANCH's record dropped after (!dev/staging); unknown BRANCH refused
 filler: `run ... --budget S --fill`: time left -> lowest actuality on dev, its group mates (<=50% of time left), next...; >=3 tests (window grows past the budget); !very-slow; shuffled; failed/too-slow rerun alone, that result recorded (too-slow !confirmed alone -> !recorded); outcomes !exit code: section from line `filler at COMMIT:` lists failed/order-dependent/flaky/too-slow -> draft tasks w/ commit

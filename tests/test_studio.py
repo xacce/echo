@@ -1,6 +1,7 @@
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -75,7 +76,7 @@ class StudioServerTests(unittest.TestCase):
         status, page = request(self.port, "GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b"echo studio", page)
-        for name in ("studio.js", "studio.css"):
+        for name in ("studio.js", "tests_view.js", "studio.css"):
             self.assertEqual(request(self.port, "GET", "/" + name)[0], 200)
         for name in ("/server.py", "/../server.py", "/static/index.html"):
             self.assertEqual(request(self.port, "GET", name)[0], 404)
@@ -133,7 +134,8 @@ class StudioServerTests(unittest.TestCase):
                           "tags": ["perf"]})
         self.assertIn("speed tag fast", t1["problems"][0])
         self.assertEqual((t2["speed"], t2["median"], t2["state"]), (None, None, "never"))
-        self.assertEqual((t1["group"], t1["last"]["result"], t2["last"]), ("", "passed", None))  # the tab's columns
+        self.assertEqual((t1["group"], t1["group_size"], t1["last"]["result"], t2["last"]),
+                         ("fake:t1", 1, "passed", None))  # the tab's columns
         self.assertEqual((t1["actuality"], t1["branch"]), (0.0, "main"))
         self.assertEqual(request(self.port, "GET", "/api/tests?root=nowhere")[0], 404)
 
@@ -175,6 +177,53 @@ class StudioServerTests(unittest.TestCase):
 
     def test_second_server_on_the_port_fails(self):
         self.assertEqual(server.serve(self.port, self.home), 1)
+
+
+@unittest.skipUnless(shutil.which("node"), "node runs the tests tab's pure functions")
+class TestsTabTests(unittest.TestCase):
+    """tests_view.js: the sorting and the cells of the tests tab, run by node."""
+    VIEW = SOURCE / "bundles/studio/files/scripts/studio_lib/static/tests_view.js"
+
+    def view(self, expr: str):
+        r = subprocess.run(["node", "-e", f"const v = require(process.argv[1]); console.log(JSON.stringify({expr}))",
+                            str(self.VIEW)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    OLD = '{id: "a", speed: "fast", median: 0.5, measured: 3, runs: 3, state: "passed", tags: [], problems: []}'
+    NEW = ('{id: "b", group: "py:G", group_size: 2, speed: "slow", median: 9, state: "stale", tags: ["perf"], '
+           'problems: [], actuality: 0.5, branch: "dev", last: null}')
+
+    def test_a_row_of_an_older_tests_bundle_is_unknown_never_run(self):
+        got = self.view(f"[v.testCells({self.OLD}), v.testCells({self.NEW}), v.testBranch([{self.OLD}]), "
+                        f"v.testBranch([{self.OLD}, {self.NEW}]), v.testsFromOlderBundle([{self.OLD}, {self.NEW}])]")
+        old, new, branch_old, branch_new, skewed = got
+        self.assertEqual((old["last"], old["actuality"], old["group"], old["speed"]),
+                         ({"kind": "unknown"}, None, "", "fast 0.50s"))  # not "never run", not "0.00"
+        self.assertEqual((new["last"], new["actuality"], new["group"], new["groupSize"], new["speed"]),
+                         ({"kind": "never"}, "0.50", "py:G", 2, "slow 9.00s"))
+        self.assertEqual((branch_old, branch_new, skewed), (None, "dev", 1))
+
+    def test_a_run_shows_its_short_commit_and_a_singleton_has_no_group(self):
+        t = ('{id: "c", group: "c", group_size: 1, speed: null, median: null, state: "never", tags: [], '
+             'actuality: 0, last: {result: "failed", commit: "0123456789abcdef", at: "2026-12-10T04:08:13"}}')
+        c = self.view(f"v.testCells({t})")
+        self.assertEqual((c["group"], c["groupSize"], c["speed"], c["last"]["commit"], c["last"]["result"]),
+                         ("", 0, "new", "0123456789", "failed"))
+
+    def test_sorting_keeps_the_order_of_ties_and_flips(self):
+        rows = ('[{id: "a", actuality: 0.5, last: null}, {id: "b", actuality: 0, last: {at: "2026-12-10T05:00:00"}}, '
+                '{id: "c", actuality: 0.5, last: {at: "2026-12-09T05:00:00"}}, {id: "d", actuality: 0, last: undefined}]')
+        ids = lambda expr: [t["id"] for t in self.view(expr)]  # noqa: E731
+        self.assertEqual(ids(f'v.sortTests({rows}, "actuality", 1)'), ["b", "d", "a", "c"])
+        self.assertEqual(ids(f'v.sortTests({rows}, "actuality", -1)'), ["a", "c", "b", "d"])
+        self.assertEqual(ids(f'v.sortTests({rows}, "last", 1)'), ["d", "a", "c", "b"])  # unknown, never, oldest...
+
+    def test_while_actuality_tells_nothing_the_tab_sorts_by_last_run(self):
+        flat = '[{id: "a", actuality: 0, last: null}, {id: "b", actuality: 0, last: {at: "2026-12-10T05:00:00"}}]'
+        varied = '[{id: "a", actuality: 0, last: null}, {id: "b", actuality: 0.1, last: null}]'
+        self.assertEqual(self.view(f"[v.autoSort({flat}), v.autoSort({varied}), v.sameValues({flat}, 'actuality')]"),
+                         [["last", 1], ["actuality", 1], True])
 
 
 class StudioWithRunnerTests(unittest.TestCase):

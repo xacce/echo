@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS runners (root TEXT PRIMARY KEY, name TEXT, host TEXT,
 """
 BEAT_FIELDS = ("name", "host", "pid", "started", "threads", "busy", "version", "python", "path")
 STATIC = Path(__file__).resolve().parent / "static"
-STATIC_FILES = {"studio.js": "text/javascript; charset=utf-8", "studio.css": "text/css; charset=utf-8"}
+STATIC_FILES = {"studio.js": "text/javascript; charset=utf-8", "tests_view.js": "text/javascript; charset=utf-8",
+                "studio.css": "text/css; charset=utf-8"}
 
 
 def now() -> str:

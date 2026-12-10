@@ -80,7 +80,8 @@ static chain too.
 
 - Moves follow `run tasks statuses`: base ones are draft, open, work, repeat, blocked, done, dropped, closed (a backlog item in a chain); bundles
   add more. `dropped` stops a task, also one an agent is running.
-  `run tasks move ID done --reason "..."`. A refused move says why and where it can go.
+  `run tasks move ID done --reason "..."`. A refused move says why and where it can go. Run by the runner, your
+  move to done hands the task in: it stays `work` until its type's finish (tests, PR) passes, then it is done.
 - Found something outside the task? The tasks knowledge says where it goes (the backlog or a finding). Do not fix
   it on the side.
 - Write the result into the task: `run tasks section ID result "what was done, where, what is left"`.

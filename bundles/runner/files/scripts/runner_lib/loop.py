@@ -15,14 +15,15 @@ import problems
 from studio_lib.client import Beacon
 from tasks_lib.hooks import move
 from tasks_lib import store as tasks_store
-from tasks_lib.store import POOL, SCOPE_ENV, Store, TaskError, now
+from tasks_lib.store import POOL, RUN_ENV, SCOPE_ENV, Store, TaskError, now
 from tasks_lib.tiers import fallbacks, pair, resolve
 
+from . import procs
 from .db import RunnerDB, ago
 
 DEFAULTS = {"threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
             "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30, "finish_minutes": 120,
-            "limit_minutes": 15, "ttl": "1h", "network_retries": 3}
+            "limit_minutes": 15, "ttl": "1h", "network_retries": 3, "handin_seconds": 60}
 WAITS = "(the task waits"  # in the problem of a task that has no model: closed when it has one
 TTL_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"  # claude's prompt cache: 5m or 1h
 MESSAGES = {
@@ -44,6 +45,7 @@ class Active:
     out: object
     job: dict
     agents_left: list = field(default_factory=list)  # fallbacks not yet tried
+    handed: float | None = None  # when the runner saw the agent hand the task in
 
 
 @dataclass
@@ -113,17 +115,18 @@ def new_notes(store: Store, task: dict, since: str | None) -> str:
         return ""
     log = [e for e in store.log(task["id"]) if e["time"] >= since]
     set_names = {e["name"] for e in log if e["event"] == "section_set"}
-    reached = {e["new"] for e in log if e["event"] == "moved"}
+    reached = {e["new"] for e in log if e["event"] == "moved"} | {"done" for e in log if e["event"] == "handed_in"}
     parts = [f"## {s['name']}\n{s['text'].rstrip()}" for s in task["sections"]
              if s["name"] in set_names or s["opens_at"] in reached]
     return "\n\n".join(parts)
 
 
 def need_chains(store: Store) -> None:
-    """The runner leaves suspended chains alone and picks by priority, which needs the tasks bundle that knows them
-    (10 and later)."""
-    if not hasattr(store, "suspended_tasks") or not hasattr(tasks_store, "priority_weight"):
-        raise TaskError("the runner needs a newer tasks bundle (suspended chains, priority): "
+    """The runner leaves suspended chains alone, picks by priority and finishes a task on its hand-in, which needs the
+    tasks bundle that knows them (15 and later)."""
+    if not hasattr(store, "suspended_tasks") or not hasattr(tasks_store, "priority_weight") \
+            or not hasattr(store, "handed_in"):
+        raise TaskError("the runner needs a newer tasks bundle (suspended chains, priority, hand-ins): "
                         "`python _echo/echo.py bundle upgrade`")
 
 
@@ -279,7 +282,8 @@ class Runner:
         job = {"backend": a["backend"], "model": a["model"], "effort": a["effort"], "prompt_file": str(prompt_file),
                "message": message if resume_session else "", "cwd": cwd, "log": str(log), "session": session,
                "resume": resume_session, "job": chosen.get("job") or "task",
-               "env": {**chosen.get("env", {}), SCOPE_ENV: str(tid), "ECHO_ROOT": str(self.root)}}
+               "env": {**chosen.get("env", {}), SCOPE_ENV: str(tid), RUN_ENV: str(rid),
+                       "ECHO_ROOT": str(self.root)}}
         if a["backend"] == "claude":
             job["env"].setdefault(TTL_ENV, ttl_of(task, chosen, self.cfg))
         out = open(log, "w", encoding="utf-8", errors="replace")
@@ -418,6 +422,11 @@ class Runner:
             if status == "dropped":
                 self.stop(a, "cancelled", "the task was dropped")
                 continue
+            if self.handed(a):
+                if time.time() - a.handed >= self.cfg["handin_seconds"]:  # its work is over: the finish goes on
+                    self.kill_agent(a)
+                    self.finished(a, a.proc.returncode)
+                continue
             why = self.stuck(a)
             if why:
                 self.stop(a, "stuck", why)
@@ -426,8 +435,23 @@ class Runner:
                 else:
                     self.pending.append((a.task, MESSAGES["stuck"].format(why=why)))
 
-    def stop(self, a: Active, state: str, note: str) -> None:
+    def handed(self, a: Active) -> bool:
+        """Whether the agent handed its task in during this run; logged once, when first seen."""
+        h = self.store.handed_in(a.task)
+        if not h or h["run"] != a.rid:
+            return False
+        if a.handed is None:
+            a.handed = time.time()
+            self.event("handed-in", a.task, a.rid)
+        return True
+
+    def kill_agent(self, a: Active) -> None:
+        """The agent's process tree, and any process of its session that left the tree (opencode's on Windows)."""
         agents.kill(a.proc)
+        procs.kill_session(self.db.run(a.rid)["session"])
+
+    def stop(self, a: Active, state: str, note: str) -> None:
+        self.kill_agent(a)
         a.out.close()
         del self.active[a.rid]
         self.db.end_run(a.rid, state, a.proc.returncode, note)
@@ -440,9 +464,10 @@ class Runner:
         if task["status"] == "dropped":
             self.db.end_run(a.rid, "cancelled", code)
             return
-        if code != 0 and task["status"] == "work" and (self.limited(a, task, code) or self.retried(a, code)):
+        failed = code != 0 and task["status"] == "work" and not self.handed(a)  # handed in: its exit is no failure
+        if failed and (self.limited(a, task, code) or self.retried(a, code)):
             return
-        if code != 0 and task["status"] == "work":
+        if failed:
             self.db.end_run(a.rid, "failed", code)
             self.event("agent-failed", a.task, a.rid, code=code)
             prompt = Path(a.job["prompt_file"]).read_text(encoding="utf-8")
@@ -529,6 +554,8 @@ class Runner:
         if rc != 0:
             self.step_failed(self.store.get(tid), "finish", out)
             self.event("finish-failed", tid, rid, error=out[-500:])
+        if self.store.get(tid)["status"] == "work" and self.store.handed_in(tid):
+            self.settle(tid, rid, rc, out)  # a finish that moved the task itself has decided already
         status = self.store.get(tid)["status"]
         self.event("ended", tid, rid, status=status)
         if status == "work":
@@ -538,6 +565,19 @@ class Runner:
                 self.block(tid, f"the session ended {n} times in a row with the task still in work")
             else:
                 self.pending.append((tid, MESSAGES["unfinished"]))
+
+    def settle(self, tid: int, rid: int, rc: int, out: str) -> None:
+        """The finish of a handed-in task ended and left it in work: passed, the task is done; failed, it is blocked
+        (never done on a finish that did not pass)."""
+        if rc != 0:
+            self.block(tid, f"handed in, but its finish failed: {out[-500:]}")
+            return
+        try:
+            move(self.store, self.root, tid, "done", "runner: handed in, its finish passed")
+        except TaskError as e:
+            self.block(tid, f"handed in and its finish passed, but the move to done was refused: {e}")
+            return
+        self.event("done", tid, rid)
 
     def drain(self) -> None:
         """Waits for the running `finish` scripts: one stopped halfway through a PR is worse than a late stop."""
@@ -549,14 +589,25 @@ class Runner:
     # --- the loop ---
 
     def recover(self) -> None:
-        """Runs left open by a runner that is gone: their tasks continue in the same sessions; a `finish` it did not
-        see to the end runs again (a type's finish must bear a second run)."""
+        """Runs left open by a runner that is gone: their agents are killed (one that survived the stop is found by
+        its session), their tasks continue in the same sessions; a `finish` it did not see to the end runs again (a
+        type's finish must bear a second run), and so does the finish of a handed-in task that never got one."""
         for r in self.db.open_runs():
-            self.db.end_run(r["id"], "interrupted", None, "the runner stopped")
-        for r in self.db.finishing():
+            self.db.end_run(r["id"], "interrupted", None, "the runner stopped")  # first: its agent changes nothing now
+            procs.kill_session(r["session"])
+        finishing = self.db.finishing()
+        for r in finishing:
             self.event("recover-finish", r["task"], r["id"])
             self.start_finish(self.store.get(r["task"]), r["id"], r["code"])
         for t in self.store.find(statuses=["work"]):
+            if t["handed_in"]:
+                if not any(r["task"] == t["id"] for r in finishing):
+                    run = self.db.last_run(t["id"])
+                    if self.db.has_run(t["handed_in"]["run"]):
+                        run = self.db.run(t["handed_in"]["run"])
+                    self.event("recover-handin", t["id"], run["id"])
+                    self.start_finish(t, run["id"], run["code"])
+                continue
             last = self.db.last_run(t["id"])
             if last and last["state"] in ("interrupted", "limited", "unfinished"):
                 self.pending.append((t["id"], MESSAGES[{"interrupted": "restarted", "limited": "limited",

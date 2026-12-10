@@ -47,6 +47,25 @@ if mode == "lazy":
     sys.exit(0)
 tasks("section", tid, "result", "done by the fake agent")
 tasks("move", tid, "done")
+if mode == "linger":  # handed in, its process goes on
+    time.sleep(600)
+"""
+
+# Type `wishes`: its first `finish` sends the task back to its session.
+WISHES_TYPE = """import json, subprocess, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+tid = str(data["task"]["id"])
+if step == "finish" and data["task"]["handed_in"] and not data["task"]["fields"].get("sent"):
+    for a in (("field", tid, "sent", "true"), ("move", tid, "repeat")):
+        subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", *a], check=True, capture_output=True)
+"""
+
+# Type `failing`: its `finish` fails.
+FAILING_TYPE = """import sys
+sys.stdin.read()
+if sys.argv[1] == "finish":
+    print("the finish broke")
+    sys.exit(1)
 """
 
 # Type `check`: after its run, the first time, asks for changes in the task it depends on.
@@ -474,6 +493,118 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.status()["finishing"], [])
         calls = [c["task"] for c in self.calls()]
         self.assertGreater(calls.index(3), calls.index(4))
+
+    def test_a_hand_in_stays_in_work_until_its_finish_passes(self):
+        self.slow_type()
+        self.add("A", "--type", "slow")
+        self.add("After A", "--dep", "1")
+        self.tasks("release", "2")
+        p = self.bg("--once")
+        self.wait(lambda: self.holding(), "the finish to start")
+        a = self.task(1)
+        self.assertEqual(a["status"], "work")
+        self.assertEqual(a["handed_in"]["run"], self.status()["finishing"][0]["run"])
+        self.assertIn("handed in: run", self.tasks("show", "1"))
+        self.assertIn("[handed in]", self.tasks("list"))
+        self.assertEqual([c["task"] for c in self.calls()], [1])  # its dependent waits for the finish to pass
+        self.gate.touch()
+        p.wait(timeout=60)
+        self.assertEqual([self.task(t)["status"] for t in (1, 2)], ["done", "done"])
+        self.assertIsNone(self.task(1)["handed_in"])
+        events = self.events(1)
+        self.assertLess(events.index("handed-in"), events.index("finishing"))
+        self.assertLess(events.index("finishing"), events.index("done"))
+        self.assertIn("handed_in", [e["event"] for e in json.loads(self.tasks("log", "1", "--json"))])
+
+    def test_a_section_opening_at_done_opens_at_the_hand_in(self):
+        """matt-flow's test wishes: opened at done, the finish sends the handed-in task back to read them."""
+        (self.repo / "_echo/scripts/wishes_type.py").write_text(WISHES_TYPE, encoding="utf-8")
+        (self.repo / "_echo/scripts/tasks.d/wishes.json").write_text(
+            json.dumps({"types": {"wishes": "scripts/wishes_type.py"}}), encoding="utf-8")
+        self.add("A", "--type", "wishes")
+        self.tasks("section", "1", "test wishes", "Cover the empty list.", "--opens-at", "done")
+        self.tasks("release", "1")
+        self.run_once()
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("Cover the empty list.", calls[0]["prompt"])
+        self.assertIn("## test wishes\nCover the empty list.", calls[1]["prompt"])
+        self.assertEqual(self.task(1)["status"], "done")
+
+    def test_a_failed_finish_of_a_hand_in_blocks_it_never_done(self):
+        (self.repo / "_echo/scripts/failing_type.py").write_text(FAILING_TYPE, encoding="utf-8")
+        (self.repo / "_echo/scripts/tasks.d/failing.json").write_text(
+            json.dumps({"types": {"failing": "scripts/failing_type.py"}}), encoding="utf-8")
+        self.add("A", "--type", "failing")
+        self.tasks("release", "1")
+        self.run_once()
+        self.assertEqual(self.task(1)["status"], "blocked")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        self.assertIn("handed in, but its finish failed: the finish broke",
+                      next(e["reason"] for e in log if e["event"] == "blocked"))
+        self.assertNotIn("done", self.events(1))
+
+    def test_a_lingering_agent_is_stopped_after_its_hand_in_and_the_finish_runs(self):
+        self.configure(handin_seconds=0.3)
+        self.add("A", "--field", "mode=linger")
+        self.tasks("release", "1")
+        self.run_once()  # its agent would sleep 10 minutes
+        self.assertEqual(self.task(1)["status"], "done")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual([e for e in self.events(1) if e in ("handed-in", "agent-failed", "done")],
+                         ["handed-in", "done"])
+
+    def test_a_hand_in_cut_by_a_stop_finishes_on_the_next_start(self):
+        self.slow_type()
+        self.gate.touch()
+        self.add("A", "--type", "slow", "--field", "mode=linger")
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: self.task(1)["handed_in"], "the hand-in")
+        self.echo("runner", "stop")  # its agent lingers: killed, its run interrupted before any finish
+        p.wait(timeout=60)
+        self.assertEqual(self.task(1)["status"], "work")
+        self.assertNotIn("finishing", self.events(1))
+        self.bg("--once").wait(timeout=60)
+        self.assertIn("recover-handin", self.events(1))
+        self.assertEqual(self.task(1)["status"], "done")
+        self.assertEqual(self.task(1)["fields"]["finished"], 1)
+        self.assertEqual(len(self.calls()), 1)  # no session again: the work was handed in
+
+    def test_the_agent_of_a_stopped_run_changes_nothing(self):
+        """The incident: `runner stop` interrupted a run, its agent survived and moved the task to done."""
+        self.add("A", "--field", "mode=silent")
+        self.tasks("release", "1")
+        p = self.runner_bg()
+        self.wait(lambda: self.calls(), "the agent to start")
+        rid = self.status()["runs"][0]["run"]
+        self.echo("runner", "stop")
+        p.wait(timeout=60)
+        survivor = {**self.env(), "ECHO_TASK_SCOPE": "1", "ECHO_TASK_RUN": str(rid)}
+        for args in (("move", "1", "done"), ("section", "1", "result", "late"), ("backlog", "late idea")):
+            r = subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", *args], cwd=self.repo,
+                               capture_output=True, text=True, encoding="utf-8", env=survivor, timeout=60)
+            self.assertNotEqual(r.returncode, 0, args)
+            self.assertIn(f"run {rid} of task 1 is over", r.stderr)
+        self.assertEqual(self.task(1)["status"], "work")
+        self.assertIsNone(self.task(1)["handed_in"])
+        self.tasks("move", "1", "done")  # a person, no run: moved as asked
+        self.assertEqual(self.task(1)["status"], "done")
+
+    def test_a_start_kills_a_survivor_of_a_dead_runners_run_by_its_session(self):
+        self.echo("runner", "status")  # the runner's tables
+        session = "ses_echo" + os.urandom(8).hex()
+        survivor = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", session])
+        self.addCleanup(lambda: survivor.poll() is None and survivor.kill())
+        db = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")
+        with db:  # a run left open: its runner died, its opencode process left the tree it killed
+            db.execute("INSERT INTO runs (task, backend, model, session, started, state) "
+                       "VALUES (1, 'opencode', 'm', ?, '2026-01-01T00:00:00+00:00', 'running')", (session,))
+        db.close()
+        self.run_once()
+        survivor.wait(timeout=30)
+        self.assertIsNotNone(survivor.returncode)
+        self.assertEqual(self.status()["runs"], [])
 
     def test_the_runner_asks_for_a_tasks_bundle_that_knows_suspended_chains(self):
         store = self.repo / "_echo/scripts/tasks_lib/store.py"

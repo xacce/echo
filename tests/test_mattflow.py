@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git, tags
+from tests.helpers import git
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -76,7 +76,7 @@ if t["type"] == "work":
     if not os.environ["ECHO_AGENT_RESUME"]:
         commit("task" + tid + ".txt", "work")
         if t["title"] == "Tested":
-            commit("t.fake", "t1 fast group=g1\\nv1 very-slow group=g1")
+            commit("t.fake", "t1 group=g1\\nv1")  # no speed tags: v1's first run measures it very-slow
         if t["title"] == "Login API":
             tasks("finding", tid, "the session cache is global")
         if t["title"] == "Login form":
@@ -164,7 +164,6 @@ class MattFlowTests(unittest.TestCase):
     def task(self, tid: int) -> dict:
         return json.loads(self.run_echo("tasks", "show", str(tid), "--json"))
 
-    @tags("very-slow")
     def test_chain_from_plan_to_main(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "login", "title": "Login", "tasks": [
@@ -215,8 +214,8 @@ class MattFlowTests(unittest.TestCase):
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
-# FAKE_SLEEP=id=N,... sleeps that long on them. A `group=G` word is the test's group; FAKE_GROUP_SECONDS=G=N,... is the
-# wall time of G; every test takes half a second.
+# FAKE_SLEEP=id=N,... sleeps that long on them; each reports the seconds of SECONDS (its measured speed). A
+# `group=G` word is the test's group; FAKE_GROUP_SECONDS=G=N,... is the wall time of G.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
@@ -249,12 +248,25 @@ else:
         for line in Path(f).read_text().splitlines():
             tid, *words = line.split() or [""]
             group_of[tid] = next((w[6:] for w in words if w.startswith("group=")), None)
-    report = {i: {"result": "failed" if i in fail else "passed", "seconds": 0.5} for i in ids}
+    report = {i: {"result": "failed" if i in fail else "passed", "seconds": SECONDS.get(i, 0.1)} for i in ids}
     ran = {group_of.get(i) for i in ids} & set(walls)
     if ran:
         report["$groups"] = {g: {"seconds": float(walls[g])} for g in ran}
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
+SECONDS = {"b1": 0.1, "t1": 0.1, "z1": 2.0, "s1": 10.0, "v1": 100.0}  # fast, fast, medium, slow, very-slow
+FAKE_ADAPTER = FAKE_ADAPTER.replace("from pathlib import Path\n", f"from pathlib import Path\nSECONDS = {SECONDS!r}\n",
+                                    1)
+
+
+def seed_runs(repo: Path, *ids: str) -> None:
+    """Earlier runs of these tests in the clone's journal: their measured speed (speeds are never tagged)."""
+    runs = repo / ".git/echo-tests/runs.jsonl"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    with runs.open("a", encoding="utf-8") as f:
+        for i in ids:
+            f.write(json.dumps({"test": f"fake:{i}", "commit": "seed", "result": "passed", "seconds": SECONDS[i],
+                                "load": None, "multiplier": 1.0}) + "\n")
 
 
 def load_flow():
@@ -271,7 +283,6 @@ def load_flow():
     return flow
 
 
-@tags("fast")
 class GroupNoteTests(unittest.TestCase):
     """The note about the work's groups: numbers when there are, none (and no stale note) when there are not."""
 
@@ -320,7 +331,6 @@ class MattFlowDevBranchTests(MattFlowTests):
 class MattFlowLocalChainTests(unittest.TestCase):
     """No origin: the chain's branch is made from the dev branch, not from what the main checkout has checked out."""
 
-    @tags("very-slow")
     def test_chain_branch_starts_from_the_dev_branch(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
@@ -355,7 +365,8 @@ class MattFlowTestsTests(MattFlowTests):
         adapters = self.repo / "_echo/scripts/test-adapters"
         adapters.mkdir(exist_ok=True)
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
-        (self.repo / "base.fake").write_text("b1 fast\ns1 slow\n", encoding="utf-8")
+        (self.repo / "base.fake").write_text("b1\ns1\n", encoding="utf-8")
+        seed_runs(self.repo, "b1", "s1")
         config = self.repo / "_echo/config.json"
         cfg = json.loads(config.read_text(encoding="utf-8"))
         cfg["tests"] = {"parallel": 0}  # one folder: the run log in a fixed order
@@ -373,7 +384,6 @@ class MattFlowTestsTests(MattFlowTests):
 
     test_chain_from_plan_to_main = None  # covered without the tests bundle
 
-    @tags("very-slow")
     def test_tests_run_as_tasks(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "t", "tasks": [{"key": "a", "title": "Tested", "body": "x"}]}),
@@ -396,17 +406,17 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertNotIn("tests", [s["name"] for s in self.task(1)["sections"]])
         note = next(s["text"] for s in self.task(1)["sections"] if s["name"] == "group cost")  # a note, no red
         self.assertIn("A note, not a failure", note)
-        self.assertIn("fake:g1: 3.0s wall, 1.0s in its 2 tests, 2.0s overhead", note)
+        self.assertIn("fake:g1: 3.0s wall, 0.1s in its 1 test, 2.9s overhead", note)
         self.assertNotIn("fake:b1", note)  # only the groups of the work's own tests
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
         self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])
         self.assertEqual(json.loads(self.run_echo("problems", "list", "--json")), [])
 
-    @tags("very-slow")
     def test_project_tests_over_the_budget_the_agent_picks(self):
         (self.tmp / "once").unlink()
-        (self.repo / "base.fake").write_text("b1 fast\nz1 medium\ns1 slow\n", encoding="utf-8")
+        (self.repo / "base.fake").write_text("b1\nz1\ns1\n", encoding="utf-8")
+        seed_runs(self.repo, "z1")
         config = self.repo / "_echo/config.json"
         cfg = json.loads(config.read_text(encoding="utf-8"))
         cfg["mattflow"].update(budget=4, budget_pick=60)

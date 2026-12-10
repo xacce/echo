@@ -1,10 +1,16 @@
 """Tasks: echo's task system. Run through `python _echo/echo.py run tasks ...`; add --json to any read for JSON.
 
-  add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT]   make a draft, print its id
+  add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]   make a draft, print its id
+  backlog [add] TITLE [--body TEXT] write into the backlog: `add --backlog`, no chain, no dependencies, no model
+  backlog close ID --by CHAIN       the item went into chain CHAIN (a task, not dropped): status closed, `closed_by`
+                                    = CHAIN (not planned after all: `move ID dropped --reason "..."`)
+  backlog reopen ID                 a closed item lies there again
+  backlog adopt                     tasks labelled `backlog` before the backlog existed become items (see below)
   release ID [--dynamic]            the task and every draft it depends on: draft -> open (the runner's pool)
   chain ID [static|dynamic]         the mode of the chain released with ID; sets it (not from a task run)
   show ID [--all]                   the task: fields, sections, findings, time per status
-  list [--status S] [--label L] [--type T] [--area A] [--dep-of ID] [--text X] [--ready]
+  list [--status S] [--label L] [--type T] [--area A] [--dep-of ID] [--text X] [--ready] [--backlog]
+                                    --backlog: the items still lying there, newest first (`--status closed` the others)
   edit ID [--title T] [--type T]
   move ID STATUS [--reason TEXT]    change the status (only allowed moves; see `statuses`)
   dep ID ON [--remove]              ID starts only after ON is done
@@ -22,6 +28,10 @@ also {"types": {"TYPE": "scripts/x.py"}}: a task type's script, for the runner.
 A section with --opens-at shows only once the task has reached that status.
 ECHO_TASK_SCOPE=ID: the caller works on task ID; it sees that task, the tasks it made and their dependencies,
 and changes only those.
+Backlog: a backlog item is a task labelled `backlog` (however it got the label: `add --label backlog` and `label`
+follow the same rules). It takes no dependencies and no dependents, `release`, `move ID open` and the runner leave it
+alone (it is not runnable as it is), and it lies there until someone sorts it out: plans it into a chain
+(`backlog close`) or drops it. Writing it needs no chain, so an agent in a static chain may.
 Chains: a released task heads a chain, it and everything it depends on. Until its root is done or dropped, a static
 chain (the default) takes no new task or link: `add` with a dependency on it or from a task run on it, and `dep`
 touching it, are refused. A dynamic chain takes them; a task added to it starts open.
@@ -46,7 +56,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 from tasks_lib.hooks import fire, move, warn  # noqa: E402
-from tasks_lib.store import POOL, Store, TaskError, main_checkout  # noqa: E402
+from tasks_lib.store import BACKLOG, CLOSED, CLOSED_BY, GONE, POOL, START, Store, TaskError, main_checkout  # noqa: E402
 
 
 def checkout() -> Path:
@@ -96,12 +106,75 @@ def show(t: dict) -> str:
 
 def line(t: dict) -> str:
     deps = f"  <- {' '.join('#' + str(d) for d in t['deps'])}" if t["deps"] else ""
+    if CLOSED_BY in t["fields"]:
+        deps += f"  -> chain #{t['fields'][CLOSED_BY]}" + (" (dropped)" if t.get("chain_status") == "dropped" else "")
     labels = f"  {{{', '.join(t['labels'])}}}" if t["labels"] else ""
     return f"#{t['id']:<4} {t['status']:<8} {t['type']:<12} {t['title']}{labels}{deps}"
 
 
 def emit(args, data, text: str) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=1) if args.json else text)
+
+
+def make(store: Store, root: Path, title: str, *, type_="task", labels=(), areas=(), deps=(), fields=None,
+         body=None, backlog=False) -> int:
+    item = backlog or BACKLOG in labels  # an item touches no chain, so it joins none
+    joined = None if item else store.joins({*deps, *([store.scope] if store.scope is not None else [])})
+    tid = store.add(title, type_, labels, areas, deps, fields, backlog)
+    if body is not None:
+        store.section(tid, "description", read_text(body))
+    warn(fire(root, "echo:task-created", tid))
+    if joined is not None:
+        move(store, root, tid, POOL, f"joined the dynamic chain {joined}")
+    return tid
+
+
+def backlog(args, root: Path, store: Store) -> None:
+    a = args.action
+    if a == "add":
+        tid = make(store, root, args.title, body=args.body, backlog=True)
+        emit(args, {"id": tid}, str(tid))
+    elif a == "close":
+        store.check_close(args.id, args.by)
+        store.field(args.id, CLOSED_BY, args.by)  # first: whoever reacts to the move sees where it went
+        try:
+            move(store, root, args.id, CLOSED, f"planned in chain #{args.by}")
+        except TaskError:
+            store.field(args.id, CLOSED_BY, remove=True)
+            raise
+        emit(args, {"id": args.id, "closed_by": args.by}, f"#{args.id}: closed into chain #{args.by}")
+    elif a == "reopen":
+        store.check_reopen(args.id)
+        move(store, root, args.id, START, "reopened")
+        emit(args, {"id": args.id}, f"#{args.id}: lies in the backlog again")
+    else:
+        adopt(args, root, store)
+
+
+def adopt(args, root: Path, store: Store) -> None:
+    """Tasks labelled `backlog` before the backlog existed: strip their dependencies and take them out of the pool.
+    One that something depends on, or that is being worked, is left as it is and reported."""
+    if store.scope is not None:
+        raise TaskError("adopt is not done from inside a task run")
+    done, kept = [], []
+    for t in store.find(labels=[BACKLOG]):
+        if t["status"] in GONE:
+            continue
+        if t["dependents"] or t["status"] not in (START, POOL):
+            why = (f"tasks {', '.join('#' + str(d) for d in t['dependents'])} depend on it" if t["dependents"]
+                   else f"it is in {t['status']}")
+            kept.append({"id": t["id"], "why": why})
+            continue
+        for d in t["deps"]:
+            store.dep(t["id"], d, False)
+        if t["status"] == POOL:
+            move(store, root, t["id"], START, "backlog: not runnable")
+        if t["deps"] or t["status"] == POOL:
+            done.append(t["id"])
+    text = [f"adopted: {' '.join('#' + str(t) for t in done) or 'none'}"]
+    text += [f"kept #{k['id']}: {k['why']}; remove the link (`dep ID ON --remove`) or the label "
+             f"(`label {k['id']} {BACKLOG} --remove`)" for k in kept]
+    emit(args, {"adopted": done, "kept": kept}, "\n".join(text))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -119,12 +192,28 @@ def build_parser() -> argparse.ArgumentParser:
     for flag in ("--label", "--area", "--field"):
         s.add_argument(flag, action="append", default=[])
     s.add_argument("--dep", action="append", type=int, default=[]); s.add_argument("--body")
+    s.add_argument("--backlog", action="store_true", help="a backlog item: no chain, no dependencies")
+    b = sub.add_parser("backlog", description="Work found outside a task and ideas wait here until someone sorts "
+                                               "them out. `backlog TITLE` is `backlog add TITLE`.")
+    bs = b.add_subparsers(dest="action", required=True)
+
+    def action(name, *ids):
+        a = bs.add_parser(name)
+        a.add_argument("--json", action="store_true")
+        for i in ids:
+            a.add_argument(i, type=int)
+        return a
+    a = action("add"); a.add_argument("title"); a.add_argument("--body")
+    a = action("close", "id"); a.add_argument("--by", type=int, required=True, help="the chain (a task) it went into")
+    action("reopen", "id")
+    action("adopt")
     s = cmd("show", "id"); s.add_argument("--all", action="store_true", help="also sections not open yet")
     s = cmd("list")
     for flag in ("--status", "--label", "--type", "--area"):
         s.add_argument(flag, action="append", default=[])
     s.add_argument("--dep-of", type=int, help="tasks that this one depends on")
     s.add_argument("--text", default=""); s.add_argument("--ready", action="store_true", help="open, deps done")
+    s.add_argument("--backlog", action="store_true", help="backlog items not closed, newest first")
     s = cmd("edit", "id"); s.add_argument("--title"); s.add_argument("--type")
     s = cmd("move", "id"); s.add_argument("status"); s.add_argument("--reason", default="")
     s = cmd("release", "id"); s.add_argument("--dynamic", action="store_true", help="the chain may grow")
@@ -153,19 +242,23 @@ def run(args, root: Path, store: Store) -> int:
             if not sep:
                 raise TaskError(f"--field {kv!r}: expected KEY=VALUE")
             fields[k] = parse_value(v)
-        joined = store.joins({*args.dep, *([store.scope] if store.scope is not None else [])})
-        tid = store.add(args.title, args.type, args.label, args.area, args.dep, fields)
-        if args.body is not None:
-            store.section(tid, "description", read_text(args.body))
-        warn(fire(root, "echo:task-created", tid))
-        if joined is not None:
-            move(store, root, tid, POOL, f"joined the dynamic chain {joined}")
+        tid = make(store, root, args.title, type_=args.type, labels=args.label, areas=args.area, deps=args.dep,
+                   fields=fields, body=args.body, backlog=args.backlog)
         emit(args, {"id": tid}, str(tid))
+    elif c == "backlog":
+        backlog(args, root, store)
     elif c == "show":
         t = store.get(args.id, args.all)
         emit(args, t, show(t))
     elif c == "list":
-        found = store.find(args.status, args.label, args.type, args.area, args.text, args.ready)
+        labels = [*args.label, BACKLOG] if args.backlog else args.label
+        statuses = args.status or ([s for s in store.workflow.statuses if s not in GONE] if args.backlog else [])
+        found = store.find(statuses, labels, args.type, args.area, args.text, args.ready)
+        if args.backlog:
+            found.sort(key=lambda t: t["id"], reverse=True)
+            for t in found:
+                if CLOSED_BY in t["fields"]:
+                    t["chain_status"] = store.status_of(t["fields"][CLOSED_BY])
         if args.dep_of is not None:
             deps = set(store.get(args.dep_of)["deps"])
             found = [t for t in found if t["id"] in deps]
@@ -234,6 +327,9 @@ def change(args, store: Store) -> None:
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")  # task texts are any language; a Windows console is not
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["backlog"] and len(argv) > 1 and argv[1] not in ("add", "close", "reopen", "adopt", "-h", "--help"):
+        argv.insert(1, "add")  # `backlog "title"` is `backlog add "title"`
     args = build_parser().parse_args(argv)
     try:
         root = checkout()

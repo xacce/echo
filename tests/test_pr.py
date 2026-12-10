@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git, tags
+from tests.helpers import git
 from tests.test_slots import FAKE_GH, out
 
 SOURCE = Path(__file__).resolve().parent.parent
@@ -62,7 +62,6 @@ class PrTests(unittest.TestCase):
         git(self.repo, "add", name)
         git(self.repo, "commit", "-q", "-m", name)
 
-    @tags("very-slow")
     def test_start_checks_open(self):
         r = self.echo("run", "pr", "start", "t1")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "branch task/t1 from origin/main"), r.stderr)
@@ -94,7 +93,6 @@ class PrTests(unittest.TestCase):
     def gh_user(self, name: str) -> None:
         (self.repo / "_echo/config.json").write_text(json.dumps({"pr": {"gh_user": name}}), encoding="utf-8")
 
-    @tags("very-slow")
     def test_gh_user_from_the_main_checkout(self):
         self.gh_user("owner")  # not committed: a worktree does not have it
         wt = self.tmp / "wt"
@@ -112,7 +110,6 @@ class PrTests(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], [["auth", "token"], ["pr", "view"], ["pr", "create"]])
         self.assertEqual([c[1] for c in calls[1:]], ["tok-owner", "tok-owner"])
 
-    @tags("very-slow")
     def test_gh_user_not_logged_in_stops_before_the_push(self):
         self.gh_user("owner")
         self.echo("run", "pr", "start", "t1")
@@ -122,7 +119,6 @@ class PrTests(unittest.TestCase):
         self.assertIn("gh: account owner (pr.gh_user in _echo/config.json) is not logged in", r.stderr)
         self.assertNotIn("task/t1", out(self.origin, "ls-remote", "--heads", "."))
 
-    @tags("very-slow")
     def test_gh_failing_to_read_the_pr_is_not_no_pr(self):
         self.echo("run", "pr", "start", "t1")
         self.commit("NOTE.md")
@@ -137,7 +133,6 @@ class PrTests(unittest.TestCase):
                                                       encoding="utf-8")
         git(self.repo, "push", "-q", "origin", "main:refs/heads/develop")  # the guard knows develop is shared now
 
-    @tags("very-slow")
     def test_start_and_open_use_the_dev_branch(self):
         self.make_dev()
         self.commit("on-dev.txt")  # main moves on: a branch from dev must not carry it
@@ -154,7 +149,6 @@ class PrTests(unittest.TestCase):
         return subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", branch], capture_output=True,
                               text=True)
 
-    @tags("very-slow")
     def test_dev_may_be_pushed_and_is_not_a_task_branch_but_staging_may_not(self):
         self.make_dev()
         git(self.repo, "switch", "-q", "-c", "develop", "origin/develop")
@@ -166,14 +160,12 @@ class PrTests(unittest.TestCase):
         r = self.push("no-such-staging")
         self.assertIn("push of no-such-staging only through", r.stdout + r.stderr)
 
-    @tags("very-slow")
     def test_a_broken_branches_setting_never_blocks_a_push_to_main(self):
         (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "-x"}}', encoding="utf-8")
         self.commit("m.txt")
         r = self.push("main")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    @tags("very-slow")
     def test_a_core_the_guard_cannot_read_lets_every_push_through(self):
         gitinfo = self.repo / "_echo/echo_lib/gitinfo.py"  # a half-upgraded project: the core lacks main_branch
         gitinfo.write_text(gitinfo.read_text(encoding="utf-8").replace("def main_branch(", "def was_main_branch("),
@@ -186,7 +178,6 @@ class PrTests(unittest.TestCase):
         r = self.push("task/free")  # nothing is guarded when the guard cannot tell what main is
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    @tags("very-slow")
     def test_a_missing_dev_branch_says_how_to_create_it(self):
         (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop"}}', encoding="utf-8")
         r = self.echo("run", "pr", "start", "t1")
@@ -194,7 +185,6 @@ class PrTests(unittest.TestCase):
         self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) is not on origin: "
                       "`git fetch origin && git push origin origin/main:refs/heads/develop` creates it", r.stderr)
 
-    @tags("very-slow")
     def test_open_refuses_on_main_and_without_commits(self):
         self.assertIn("not on a task branch (on main)", self.echo("run", "pr", "open", "--title", "F").stderr)
         self.echo("run", "pr", "start", "t1")

@@ -12,7 +12,7 @@ from the index (`python _echo/echo.py index`) and gets back only the matching kn
 Every change is journaled and bound to a commit. The catalog is optional: without it agents work from
 `CLAUDE.md` / `AGENTS.md` as usual.
 
-Requirements: Python 3.10+, git. No dependencies. `gh` for the `pr` bundle.
+Requirements: Python 3.10+, git. `gh` for the `pr` bundle; the `tests` bundle installs `psutil` (pip, user site).
 
 ## Install into a project
 
@@ -200,7 +200,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `unity-limits` | (+file-limits) check: a touched Unity assembly (.asmdef) has at most 10000 lines |
 | `dotnet-limits` | (+file-limits) check: a touched .csproj has at most 10000 lines |
 | `rust-limits` | (+file-limits) check: a touched crate has at most 10000 lines in `src/` |
-| `tests` | (+pr) tag `tests`; tests carry speed/load tags, passed runs are not repeated, a PR needs its task's tests passed |
+| `tests` | (+pr) tag `tests`; a test's speed is measured from its runs (never tagged), load tags, limits scale with the machine's load (psutil), passed runs are not repeated, a PR needs its task's tests passed |
 | `tests-dotnet` | (+tests) .NET tests (NUnit, xUnit, MSTest) from C# sources, run with `dotnet test` |
 | `tests-python` | (+tests) Python unittest tests from the sources, `@tags(...)`, a class per process (its group) |
 | `agents` | `run agents call|batch`: claude, codex, opencode (or a project script) agents by model and effort, alone or in parallel; session ids and resume for every backend; codex and opencode found outside PATH on Windows |
@@ -255,21 +255,45 @@ Knowledge: tag `code` says to work only in the slot's folder.
 
 ### Tests
 
-Every test is classified by tags, which are the test framework's own categories (C#: `[Category("fast")]`).
-Speed, exactly one: `fast`, `medium`, `slow`, `very-slow`; each is a limit on one test's time (1.5s, 5s, 15s,
-150s; `tests.limits` in `_echo/config.json`), and a test over its limit fails as `too-slow`. Load, at most one level per resource: `cpu-`, `gpu-`, `disk-`
-`low|mid|high`; none means low. `perf`: the test proves performance. `exclusive`: the test runs alone.
-A commit with an unclassified test fails (pre-commit).
+Every test is classified by tags, which are the test framework's own categories (C#: `[Category("exclusive")]`). A
+test's speed is measured, never tagged: `fast`, `medium`, `slow`, `very-slow`, each a limit on one test's time
+(1.5s, 5s, 15s, 150s; `tests.limits` in `_echo/config.json`). The speed is the first whose limit holds the median of
+the test's last 5 load-adjusted times (seconds / the load's multiplier, 1 for older runs and adapters without a
+load, of passed and too-slow runs in `runs.jsonl`); of an even count the lower middle one, so one outlier never
+moves a test. A test without one is new, runs with the very-slow limit and that run gives its speed; until then it
+selects as very-slow, except as one of the task's own tests (`--task`), so `--not very-slow` runs it only there; a
+selection that leaves unmeasured tests out says how many, and `run tests run --unmeasured` measures them all once. A
+speed tag in a source is ignored, `list` marks it and `lint` refuses it, so agents cannot move a test to a slower
+speed. A passed test fails as `too-slow` only over the limit of the next slower speed, at most 4x its own (slow:
+60s; headroom, as the tags had; very-slow and new tests: 150s; one such run can be noise: run again; if it stays,
+make it faster); every run counts in the median, and when the median with this run puts it in a slower speed it
+passes instead, moves there, and on a recorded run echo makes a draft task "make test ID faster" naming the commit
+(bundle tasks; one while it is open, under an OS lock; when it cannot be made, the output says to add it by hand);
+`check` lists the tests that moved on the branch. Speeds come from `runs.jsonl`, so they are local to the clone: two
+machines can disagree, and a fresh clone starts with every test new (very-slow for selection; `run --unmeasured`).
+`--tag fast`, `--not very-slow` and every pipeline step that selects by speed use the measured speed. The limit
+grows with the load other work put on the machine while the test ran: too-slow only over limit x min(5, 1 / (1 -
+u)), u the busier of CPU and disk (their busy share from psutil counters read in the test's process when it starts
+and ends, its own CPU time left out; no polling; on Windows and macOS disk time counts IOs in flight, so it reads
+high). A parallel run that keeps every core busy (jobs = cores) gets the cap by design, since the cores' counters
+cannot see how many more wait. `tests.load_cap` changes the 5 (1: off). Only adapters that report a load per test
+get scaled limits (tests-python does; tests-dotnet does not yet). The output names a test that passed only under
+load and the tests run with bare limits, and why; `runs.jsonl` keeps each run's load and multiplier. A test too slow
+on a quiet machine fails there; one that always runs under load is not caught yet. The bundle installs `psutil` at
+install and upgrade (pip, user site); when pip fails or psutil is missing at a run, limits are unscaled and a record
+goes to `problems`. Load tags, at most one level per resource: `cpu-`, `gpu-`, `disk-` `low|mid|high`; none means
+low. `perf`: the test proves performance. `exclusive`: the test runs alone. A commit with an unclassified test (two
+levels of one load) or a speed tag fails (pre-commit).
 
 Through `python _echo/echo.py run tests`:
 
 | Command | What |
 |---|---|
-| `list [SELECT]` | tests, group, tags, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs |
+| `list [SELECT] [--json]` | tests, measured speed and the median it comes from, group, tags, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs |
 | `groups [SELECT] [--all]` | the last cost of the selected tests' groups (the costliest; `--all`: every one) |
 | `run [SELECT] [--force] [--budget S]` | run the selected tests not yet passed on this code; exclusive ones alone, one by one, last; over the budget (seconds) the run is killed, exit code 3 |
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
-| `lint [--staged]` | every test is classified |
+| `lint [--staged]` | every test is classified and has no speed tag |
 
 SELECT: `--tag T` (has all), `--not T` (has none), `--task` (tests in files the branch changed since main),
 `--id ID` (only these). A run that would take over 30s on a clean tree borrows free prepared slots at the same
@@ -282,7 +306,7 @@ for all its tests); only a group whose tests all passed has a cost. Costs come f
 `tests-dotnet` reports groups (a fixture class; the classes of an xUnit `[Collection]` are one) but no times. Write a
 new test into an existing group with the same preparation, and let tests clean up after themselves.
 `echo:pre-pr` runs `check --task`: `pr open` refuses while the task's tests have not passed. A project adds its
-own rules the same way, e.g. `trigger add echo:pre-pr scripts/tests.py check --tag fast`.
+own rules the same way, e.g. `trigger add echo:pre-pr scripts/tests.py check --not very-slow`.
 
 A test passed on this code when its latest run on a commit that differs from HEAD only in ignored files passed.
 Ignored files: `_echo/tests-ignore.txt`, one glob per line; default `*.md` and `_echo/*`. Runs with other
@@ -293,9 +317,9 @@ Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints
 group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in `run tests --help`). A
 project can write its own. `tests-dotnet` reads the C# sources and runs `dotnet build` + `dotnet test`; the target
 `.sln`/`.csproj` goes in `_echo/tests-dotnet.txt` (default: the one in the repo root). `tests-python` reads the Python
-sources (tags: a decorator named `tags`, `@tags("fast")`) and runs each test class in its own process, several at once;
-where to look and how goes in `_echo/tests-python.json` (`dirs`, `jobs`, `isolate`: `test` for a process per test; then
-no test has a group).
+sources (tags: a decorator named `tags`, `@tags("exclusive")`) and runs each test class in its own process, several at
+once; where to look and how goes in `_echo/tests-python.json` (`dirs`, `jobs`, `isolate`: `test` for a process per
+test; then no test has a group).
 
 ### Tasks
 
@@ -304,15 +328,24 @@ echo's own task system; tag `tasks` and its skill tell agents how to use it. Thr
 
 | Command | What |
 |---|---|
-| `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT]` | make a draft task, print its id |
+| `add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]` | make a draft task, print its id |
+| `backlog TITLE [--body TEXT]` / `backlog close ID --by CHAIN` / `backlog reopen ID` / `list --backlog` | write into the backlog; close an item into the chain made from it (status `closed`); undo that; the items still lying there, newest first |
+| `backlog adopt` | tasks labelled `backlog` before the backlog existed become items |
 | `release ID` | the task and every draft it depends on go to `open`, the runner's pool |
 | `show ID` / `list [--status S] [--label L] [--type T] [--text X] [--ready]` | read; `--ready`: open, dependencies done |
 | `move ID STATUS [--reason R]` | change the status; only allowed moves (`statuses` lists them) |
 | `dep ID ON`, `label`, `area`, `field ID KEY VALUE`, `section ID NAME TEXT [--opens-at S]`, `edit` | change a task |
 | `finding ID TEXT`, `log ID`, `export [FILE]`, `import FILE` | findings, history, JSONL |
 
+A backlog item is a task labelled `backlog` (by `backlog`, `add --backlog`, `add --label backlog` or `label`: one rule):
+no chain, no dependencies and nothing depending on it, no test wishes, no model. The runner never takes it and
+`release` and `move ID open` refuse it; it lies there until someone sorts it out. plan-tasks takes backlog items as its
+spec and closes each with `backlog close ID --by CHAIN` (status `closed`, field `closed_by`; the chain is a task that is
+not an item and not dropped), or an item is dropped with a reason. A chain dropped later leaves its items closed: `backlog reopen ID` (`list --backlog --status closed` shows `(dropped)`). `import FILE` writes what the export holds; an old labelled task with dependencies comes in as it was and `backlog adopt` fixes it. What goes into the backlog and what is a finding is
+in the tasks knowledge.
+
 No epics: a chain of tasks ends with a task that depends on the rest. Statuses `draft`, `open`, `work`, `repeat`,
-`blocked`, `done`, `dropped`;
+`blocked`, `done`, `dropped`, `closed` (a backlog item that went into a chain);
 other bundles add theirs in `_echo/scripts/tasks.d/<name>.json`. A section with `--opens-at` shows once the task
 reached that status. The database is `_echo/tasks/tasks.db` in the main checkout, not committed; slots use it too.
 With `ECHO_TASK_SCOPE=ID` a caller sees and changes only task ID and the tasks it made (plus reads their
@@ -323,19 +356,18 @@ dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding
 ### Matt's workflow
 
 `matt-flow` adds tag `plan`: grilling, domain-modeling, to-spec and `plan-tasks` lead from an idea to a spec and
-then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). Released and run by the
-runner: each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then
-uncommitted changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each
-work task runs the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow
-(5 minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
+then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). Released and run by the runner:
+each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then uncommitted
+changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each work task runs
+the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow (measured) (5
+minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
 then on; `mattflow.budget`, `budget_pick`); the work also gets the costliest groups of its tests as a note, section
-`group cost`, never red (the agent reads it when the work comes back, the human check after green); red goes back
-to the same agent session and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch
-(5 refused PRs: blocked); a
-`human-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3 rounds (the tests run
-again), then merges the PR; a `tests-slow` task runs the chain's tests and every slow test, its failures go to the
-last task, which brings `chain/<name>` to the dev branch with a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in `_echo/config.json`:
-`findings_agent`, `findings_model`).
+`group cost`, never red (the agent reads it when the work comes back, the human check after green); red goes back to
+the same agent session and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch (5
+refused PRs: blocked); a `human-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3
+rounds (the tests run again), then merges the PR; a `tests-slow` task runs the chain's tests and every slow test, its
+failures go to the last task, which brings `chain/<name>` to the dev branch with a PR. Findings of the chain reach the
+next tasks through a cheap model (`mattflow` in `_echo/config.json`: `findings_agent`, `findings_model`).
 
 ### Runner
 
@@ -357,7 +389,7 @@ http://echo.localhost:4747 (http://echo.localhost too where port 80 is free). No
 that starts makes sure Studio runs and is not older than its project's, and installs it into the user's folder
 with autostart at logon (Windows `HKCU\...\Run`, Linux a systemd user unit or `crontab @reboot`, macOS a
 LaunchAgent). Runners beat to it every 10 s; the page lists them all, running or not, shows a project's runs in
-work and last events; its tasks as a filtered table and as a dependency graph, each task's card with sections,
+work and last events; its tasks as a filtered table and as a dependency graph, the backlog as a list of its own (newest first, closed items with their chain), each task's card with sections,
 fields, findings and log; open problems of the project in red on top; and starts, stops or forgets a runner. It listens on 127.0.0.1 only and
 refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details in `run studio --help`.
 

@@ -6,13 +6,12 @@ from pathlib import Path
 
 from echo_lib.errors import EchoError
 from echo_lib.install import install
-from tests.helpers import make_git_dir, tags
+from tests.helpers import make_git_dir
 
 SOURCE = Path(__file__).resolve().parent.parent
 
 
 class InstallTests(unittest.TestCase):
-    @tags("slow")
     def test_install_fresh_and_idempotent(self):
         repo = make_git_dir(self)
         install(SOURCE, repo)
@@ -34,7 +33,6 @@ class InstallTests(unittest.TestCase):
                   ".claude/skills/echo/SKILL.md", ".claude/skills/echo-hints/SKILL.md"]:
             self.assertTrue((repo / p).exists(), p)
 
-    @tags("slow")
     def test_installed_cli_runs(self):
         repo = make_git_dir(self)
         install(SOURCE, repo)
@@ -47,7 +45,6 @@ class InstallTests(unittest.TestCase):
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    @tags("fast")
     def test_install_not_git_fails(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

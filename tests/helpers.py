@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def tags(*names):
-    """Test categories for echo's tests bundle (speed: fast, medium, slow, very-slow); read from the source."""
+    """Test categories for echo's tests bundle (never a speed: it is measured); read from the source."""
     return lambda obj: obj
 
 

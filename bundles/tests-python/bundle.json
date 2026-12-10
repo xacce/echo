@@ -1,6 +1,6 @@
 {
  "name": "tests-python",
- "version": "1",
+ "version": "3",
  "description": "Tests plus: Python unittest tests found in the sources, tagged with @tags(...), run a group per process.",
  "includes": ["tests"]
 }

@@ -1,7 +1,7 @@
 """Matt's workflow: a plan becomes a chain of tasks; each task is worked, gets its test wishes, its tests run, goes
 to a PR into the chain's branch and through an owner check; the slow tests run on the whole chain; the chain's last
-task brings the branch to main. Agents never run tests: they build and lint; the tests run here and what fails goes
-back to the agent's session.
+task brings the branch to the dev branch. Agents never run tests: they build and lint; the tests run here and what
+fails goes back to the agent's session.
 
     python _echo/echo.py run mattflow plan FILE.json      make the chain's draft tasks; prints their ids as JSON
     python _echo/echo.py run mattflow pick TASK ID ...    the tests a work task's agent chose to run instead of the
@@ -20,9 +20,10 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   uncommitted changes go back to it.
 - tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the tests of the
   work's files (`run tests run --task`, every speed), within the budget (5 min); then the project's tests but slow
-  and very-slow, within the budget too. Every test also has the time limit of its speed tag (bundle tests). Red: the
-  failures go into the work task (`tests` / `other tests`), the work repeats in its session, this task reopens and
-  runs again when the work is done; 99 rounds: blocked. The work's own tests over the budget: red (make them
+  and very-slow (measured; an unmeasured test counts as very-slow outside its task), within the budget too. Every
+  test also has the time limit of its measured speed (bundle tests). Red: the failures go into the work task
+  (`tests` / `other tests`), the work repeats in its session, this task reopens and runs again when the work is
+  done; 99 rounds: blocked. The work's own tests over the budget: red (make them
   faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
   (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
   back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR.
@@ -34,7 +35,9 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   Failures go to the chain-end task as the section `slow tests`; done either way.
 - chain-end: in the same slot the agent makes sure everything works together and fixes what `slow tests` says;
   then the chain's tests run again if it changed anything (red: back to it) and the PR of the chain's branch into
-  main. very-slow tests never run here.
+  the dev branch. very-slow tests never run here.
+The dev branch is `branches.dev` in _echo/config.json (default: the main branch): chains start from it and their
+last PR goes into it.
 Settings: "mattflow" in _echo/config.json: findings_agent (claude), findings_model (haiku), budget (300 seconds),
 budget_pick (180 seconds).
 """
@@ -51,6 +54,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 import gh_account  # noqa: E402  (bundle pr, through slots)
+import pr  # noqa: E402
 from gh_account import gh  # noqa: E402
 
 ECHO =HERE.parent / "echo.py"
@@ -170,7 +174,7 @@ def plan(path: Path) -> dict:
         slow_args += ["--dep", str(m["check"])]
     slow = tasks(*slow_args)["id"]
     end = tasks("add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
-                "--field", f"chain={chain}", "--body", f"Bring {chain} to main.", "--dep", str(slow))["id"]
+                "--field", f"chain={chain}", "--body", f"Bring {chain} to the dev branch.", "--dep", str(slow))["id"]
     return {"chain": chain, "slow": slow, "end": end, "tasks": made,
             "release": f"python _echo/echo.py run tasks release {end}"}
 
@@ -181,18 +185,30 @@ def has_origin(cwd: Path) -> bool:
     return "origin" in git("remote", cwd=cwd).split()
 
 
+def dev_branch() -> str:
+    """The project's dev branch (`branches.dev` in _echo/config.json, else the main branch)."""
+    try:
+        return pr.project_branch(root(), "dev")
+    except pr.PrError as e:
+        raise FlowError(str(e))
+
+
 def ensure_chain(chain: str) -> None:
-    """The chain's branch exists (on origin when there is one), made from main."""
+    """The chain's branch exists (on origin when there is one), made from the dev branch."""
     main = root()
     if has_origin(main):
         if git("ls-remote", "--heads", "origin", chain, cwd=main):
             return
-        head = git("symbolic-ref", "--short", "refs/remotes/origin/HEAD", cwd=main, check=False)
-        branch = head.split("/", 1)[1] if head else "main"
-        git("fetch", "-q", "origin", branch, cwd=main)
-        git("push", "-q", "origin", f"origin/{branch}:refs/heads/{chain}", cwd=main, env={"ECHO_PR_PUSH": "1"})
+        try:
+            start = pr.base(main)  # fetches origin/<dev>; says so when origin lacks it
+        except pr.PrError as e:
+            raise FlowError(str(e))
+        git("push", "-q", "origin", f"{start}:refs/heads/{chain}", cwd=main, env={"ECHO_PR_PUSH": "1"})
     elif not git("branch", "--list", chain, cwd=main):
-        git("branch", chain, cwd=main)
+        dev = dev_branch()
+        if not git("rev-parse", "--verify", "--quiet", f"refs/heads/{dev}", cwd=main, check=False):
+            raise FlowError(f"the dev branch '{dev}' (`branches.dev` in _echo/config.json) does not exist")
+        git("branch", chain, dev, cwd=main)
 
 
 def worktree_of(branch: str) -> Path | None:
@@ -276,13 +292,14 @@ def work_input(task: dict, cwd: Path, branch: str, base: str, notes: str) -> str
             "Do not open the PR or give the folder back yourself: both are done for you after you hand in.\n"
             "Do not run the tests: they run for you after you hand in (slow suites take long and stall your "
             "session); what fails comes back to you here. Write and change tests as the task needs; before you hand "
-            "in, build the project" + (" and run `python _echo/echo.py run tests lint` (every test needs its speed "
-                                       "tag: fast, medium, slow or very-slow, a time limit of 1.5s, 5s, 15s, 150s; "
-                                       "your task's tests together get 5 minutes)" if has_tests() else "") + ".\n"
+            "in, build the project" + (" and run `python _echo/echo.py run tests lint` (never give a test a speed "
+                                       "tag: its speed is measured from its runs, a time limit of 1.5s, 5s, 15s or "
+                                       "150s; a too-slow test is made faster, never moved; your task's tests "
+                                       "together get 5 minutes)" if has_tests() else "") + ".\n"
             f"When the work is done and committed: write what was done into the task, "
             f"`{run} section {tid} result \"...\"`, then `{run} move {tid} done`. When you cannot go on: "
             f"`{run} move {tid} blocked --reason \"...\"`. Found something outside the task: "
-            f"`{run} finding {tid} \"...\"`.\n")
+            "where it goes is in the tasks knowledge, `python _echo/echo.py prompt --area tasks`.\n")
     if notes:
         text += f"\nNotes from the others working on this feature:\n{notes}\n"
     for s in task["sections"]:
@@ -338,7 +355,7 @@ def has_tests() -> bool:
 def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None = None,
           never: bool = True) -> tuple[int, str]:
     """`run tests run SELECT` in the folder (never very-slow unless never=False): (its exit code: 0 passed, OVER over
-    the budget; the output's tail). base: what --task compares with (default: main)."""
+    the budget; the output's tail). base: what --task compares with (default: the dev branch)."""
     if not has_tests():
         return 0, ""
     env = {**({"ECHO_TESTS_NOT": NEVER} if never else {}), **({"ECHO_PR_BASE": base} if base else {})}
@@ -432,8 +449,9 @@ def red(task: dict, work: dict, name: str, text: str) -> None:
 
 
 FIX = ("For each failure find out whether the code or the test is wrong and fix that cause (never loosen or skip a "
-       "test); too-slow: the test is over the time limit of its speed tag, make it faster. Commit, then move the "
-       "task to done again; the tests run again then:\n")
+       "test); too-slow: the test is over the time limit of the speed after its measured one; one such run can be "
+       "noise (moving the task to done runs it again), a test that stays over is made (or the code it runs) faster; "
+       "never tag a speed. Commit, then move the task to done again; the tests run again then:\n")
 
 
 def run_tests(tid: int) -> None:
@@ -446,8 +464,8 @@ def run_tests(tid: int) -> None:
         rc, out = suite(cwd, "--task", base=chain_base(cwd, work["fields"]["chain"]), budget=budget, never=False)
         if rc == OVER:
             red(task, work, "tests", f"The tests of your task took over {budget:g}s together and were killed. Make "
-                "them faster (each test also stays within the limit of its speed tag), commit, then move the task "
-                "to done again:\n" + out)
+                "them faster (each test also stays within the limit of its measured speed), commit, then move the "
+                "task to done again:\n" + out)
             return
         if rc:
             red(task, work, "tests", "The tests of your task fail (they ran after you handed in). " + FIX + out)
@@ -491,7 +509,7 @@ def prepare_slow(data: dict) -> dict:
     if not chain:
         return {}
     ensure_chain(chain)
-    cwd = slot_for(f"slow{task['id']}", chain, "main")  # the chain-end task works in this folder after it
+    cwd = slot_for(f"slow{task['id']}", chain, dev_branch())  # the chain-end task works in this folder after it
     if isinstance(cwd, str):
         return {"wait": cwd}
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
@@ -625,7 +643,8 @@ def prepare_end(data: dict) -> dict:
     if not chain:
         return {}
     ensure_chain(chain)
-    cwd = slot_for(f"end{task['id']}", chain, "main")  # the folder the slow tests ran in
+    dev = dev_branch()
+    cwd = slot_for(f"end{task['id']}", chain, dev)  # the folder the slow tests ran in
     if isinstance(cwd, str):
         return {"wait": cwd}
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
@@ -637,7 +656,7 @@ def prepare_end(data: dict) -> dict:
             "`python _echo/echo.py run tests lint`, fix what is broken and commit. Do not run the tests: the "
             "chain's tests and the slow ones already ran (failures, if any, are in `slow tests` below: fix their "
             "cause, never loosen or skip a test); after you hand in they run again on what you changed and what "
-            "fails comes back to you. The PR into main is opened for you after that. Then write what you found and "
+            f"fails comes back to you. The PR into {dev} is opened for you after that. Then write what you found and "
             f"did, `{run} section {tid} result \"...\"`, and "
             f"`{run} move {tid} done`. When you cannot go on: `{run} move {tid} blocked --reason \"...\"`.\n")
     for s in task["sections"]:

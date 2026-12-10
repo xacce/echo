@@ -58,17 +58,17 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "8c765acd179eafad",
-   "file:scripts/mattflow.py": "d651c06292ea77b7",
+   "file:knowledge/matt-flow.md": "1aca2fc87977cb93",
+   "file:scripts/mattflow.py": "a150e361a9a0fafd",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
    "file:scripts/tasks.d/matt-flow.json": "38e6b3418111f921",
-   "file:skills/plan-tasks/SKILL.md": "23ec8bdf8249a758",
+   "file:skills/plan-tasks/SKILL.md": "496d782630cadfd7",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound"
   },
-  "version": "10"
+  "version": "13"
  },
  "mattpocock-skills": {
   "includes": [
@@ -162,17 +162,17 @@
    "catalog"
   ],
   "items": {
-   "file:checks/pr_push_guard.py": "4f3c61edfbde560c",
-   "file:knowledge/branches.md": "cccf3eb625d94832",
+   "file:checks/pr_push_guard.py": "184ca84e5f8e7c0d",
+   "file:knowledge/branches.md": "35f1935c2c3062fa",
    "file:knowledge/merging.md": "8a6c5b08e236cbd8",
    "file:knowledge/pull-requests.md": "d51abfb815e02ee9",
    "file:scripts/gh_account.py": "11d20af3434c266b",
-   "file:scripts/pr.py": "3ad88607dfdd3d86",
+   "file:scripts/pr.py": "878e1c7a5b837fea",
    "tag:merge": "Task reviews or merges pull requests.",
    "tag:pr": "Task opens a pull request.",
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"
   },
-  "version": "5"
+  "version": "6"
  },
  "problems": {
   "includes": [
@@ -198,9 +198,9 @@
    "file:knowledge/runner.md": "63a398fc7fee732b",
    "file:scripts/runner.py": "78db45b77ddf2b76",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "9c79c80e9123251f"
+   "file:scripts/runner_lib/loop.py": "e404733753647f6a"
   },
-  "version": "10"
+  "version": "11"
  },
  "slots": {
   "includes": [
@@ -209,11 +209,11 @@
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
    "file:knowledge/slots.md": "c389133a56af1ecf",
-   "file:scripts/slots.py": "48aea989f417c4bc",
+   "file:scripts/slots.py": "095673fd480d007a",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "studio": {
   "includes": [],
@@ -224,12 +224,12 @@
    "file:scripts/studio_lib/client.py": "f517aaac8c82b5b0",
    "file:scripts/studio_lib/detach.py": "10496b0489d9265c",
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
-   "file:scripts/studio_lib/server.py": "72d19f36ba791fad",
+   "file:scripts/studio_lib/server.py": "def2f0268ddaf3a3",
    "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
    "file:scripts/studio_lib/static/studio.css": "32b1a04a7ee3ec4d",
-   "file:scripts/studio_lib/static/studio.js": "ec65423f33b7f00a"
+   "file:scripts/studio_lib/static/studio.js": "a8f264f3b320c79a"
   },
-  "version": "4"
+  "version": "6"
  },
  "tasks": {
   "includes": [
@@ -238,38 +238,40 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "393a4f463c68fdfc",
-   "file:scripts/tasks.d/tasks.json": "f96505cfbff1522f",
-   "file:scripts/tasks.py": "2459f0a9dd4464f8",
+   "file:knowledge/tasks.md": "e8796b4bd4c45160",
+   "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
+   "file:scripts/tasks.py": "01f30ffe3e9b2948",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "49995f21931d44eb",
-   "file:skills/tasks/SKILL.md": "ad5abac1b0874c89",
+   "file:scripts/tasks_lib/store.py": "c4b78355d9bd5531",
+   "file:skills/tasks/SKILL.md": "f187e8724774b8c2",
    "skill:tasks tasks *": "bound"
   },
-  "version": "7"
+  "version": "8"
  },
  "tests": {
   "includes": [
    "pr"
   ],
   "items": {
-   "file:knowledge/tests.md": "39d7b1032412e977",
-   "file:scripts/tests.py": "8e1bbb653b479c3a",
+   "file:knowledge/tests.md": "6ffe58c7c2538f3c",
+   "file:scripts/machine_load.py": "79befbf6b40692f6",
+   "file:scripts/tests.py": "8390edc3444327ba",
    "tag:tests": "Task writes, runs or fixes tests.",
+   "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "4"
+  "version": "7"
  },
  "tests-python": {
   "includes": [
    "tests"
   ],
   "items": {
-   "file:knowledge/tests-python.md": "0a7d1c43ef0e9030",
-   "file:scripts/test-adapters/python.py": "6b9b5452d22c8c74"
+   "file:knowledge/tests-python.md": "710b88c9be70f6a9",
+   "file:scripts/test-adapters/python.py": "d4f22a3553927ad4"
   },
-  "version": "1"
+  "version": "3"
  }
 }

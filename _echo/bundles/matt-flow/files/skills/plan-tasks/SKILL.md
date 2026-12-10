@@ -11,7 +11,9 @@ last task brings the chain to main. All of that is done by the workflow; you onl
 
 ## 1. Derive the unit of work
 
-Work from the spec in the conversation or the file the user names. Read the code it touches.
+Work from the spec in the conversation or the file the user names. Read the code it touches. The user may name
+backlog items instead (`python _echo/echo.py run tasks list --backlog`, `show ID`): they are the spec, and what they
+leave open you ask about.
 
 A task is one unit of work: what one agent session can finish and check by itself. Before slicing, derive what
 that unit is for this spec in this code, from what you read:
@@ -64,3 +66,13 @@ Write the plan to a temporary file and run it:
 
 It prints the ids and the release command. The tasks are drafts: nothing runs yet. Run the release command only
 when the user says to start.
+
+## 6. Close the backlog items
+
+When the spec came from backlog items, close each of them as soon as the tasks are made: the chain's last task
+is the chain,
+
+    python _echo/echo.py run tasks backlog close ID --by CHAIN
+
+An item the plan leaves out on purpose is dropped with the reason:
+`python _echo/echo.py run tasks move ID dropped --reason "..."`.

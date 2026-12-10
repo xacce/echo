@@ -38,7 +38,7 @@ finds a text about the release branch and version tags). The agent filters what 
   instant and free per query, no dependencies. Weak spot: finds only what the model thought to write.
 - B. A model picks sections for every query: best understanding, but seconds and money per query and nothing
   without an agent CLI. Possible fallback later when A finds nothing.
-- C. Vector search: needs an external model or library; echo is standard library only. Later if A is not enough.
+- C. Vector search: needs an external model or library. Later if A is not enough.
 
 ## Design
 

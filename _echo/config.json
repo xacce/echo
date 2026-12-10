@@ -1,0 +1,7 @@
+{
+ "branches": {
+  "dev": "dev",
+  "staging": "main"
+ },
+ "slots": 9
+}

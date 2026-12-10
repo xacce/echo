@@ -129,8 +129,9 @@ slots, git or PRs.
   path, start time, duration, last activity. An outside program opens the chat by the session id and path, or
   reads the database directly (reads do not block writes).
 - Gives the agent only its input; knowledge and skills from the catalog the agent asks for itself.
-- `ECHO_TASK_SCOPE=<id>` (`ECHO_TASK` is taken by slots): `tasks` commands see only that task, the tasks it made
-  and what they depend on, and change only that task and the tasks it made.
+- `ECHO_TASK_SCOPE=<id>` (`ECHO_TASK` is taken by slots): `tasks` commands read that task, what it depends on,
+  the tasks those made in turn, and any backlog item (`show`, `list --backlog`); `list` and `export` show only
+  what the run works with. They change only that task and the tasks it made.
 
 ## First workflow: Matt's skills + owner check (bundle `matt-flow`)
 

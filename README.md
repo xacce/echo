@@ -477,8 +477,9 @@ taken: among the ready open tasks the runner draws a priority level at random, e
 however many tasks it holds, and takes the lowest id of the level, so a low-priority task still gets its turn and
 equal priorities go by id as before. Sessions to continue and `repeat` tasks go first, whatever their priority.
 `list` shows `pN`, Studio a tag.
-With `ECHO_TASK_SCOPE=ID` a caller sees and changes only task ID and the tasks it made (plus reads their
-dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
+With `ECHO_TASK_SCOPE=ID` a caller changes only task ID and the tasks it made; it reads those, what they depend on,
+the tasks those made in turn, and every backlog item (`list --backlog`, `show ID`). Triggers: `echo:task-created`,
+`echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
 (a failure refuses the move), `echo:task-moved`; scripts get `ECHO_TASK_ID` and, for moves, `ECHO_TASK_FROM`,
 `ECHO_TASK_TO`.
 

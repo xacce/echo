@@ -344,6 +344,51 @@ class MattFlowTests(unittest.TestCase):
                                 capture_output=True, text=True).stdout.split()
         self.assertTrue({"dev.txt", "chain.txt"} <= set(pushed), pushed)
 
+    def plan_one(self) -> None:
+        """A chain of one task: work 1, tests 2, check 3, slow 4, end 5; a sync is 6."""
+        plan = self.tmp / "plan.json"
+        plan.write_text(json.dumps({"name": "login", "tasks": [{"key": "api", "title": "Login API", "body": "x"}]}),
+                        encoding="utf-8")
+        self.run_echo("mattflow", "plan", str(plan))
+        self.run_echo("tasks", "release", "5")
+
+    def test_a_dropped_sync_leaves_no_folder_behind(self):
+        cfg_path = self.repo / "_echo/config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["slots"] = 1
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        git(self.repo, "commit", "-q", "-am", "one slot")
+        self.plan_one()
+        self.step("prepare", 1)  # takes the one slot
+        self.run_echo("tasks", "chain", "1", "sync")
+        first = Path(self.step("prepare", 6)["cwd"])
+        self.assertEqual(first.resolve(), (self.tmp / "repo.sync" / "6").resolve())
+        self.run_echo("tasks", "move", "6", "dropped", "--reason", "given up")  # its folder still holds chain/login
+        self.run_echo("tasks", "chain", "1", "resume")
+        self.run_echo("tasks", "chain", "1", "sync")
+        second = Path(self.step("prepare", 7)["cwd"])
+        self.assertFalse(first.exists())  # freed before the next sync looked for the chain's folder
+        self.assertEqual(second.resolve(), (self.tmp / "repo.sync" / "7").resolve())
+        self.assertEqual((self.task(6)["fields"]["released"], self.task(7)["fields"]["own_worktree"]), (True, True))
+
+    def test_sync_without_origin_merges_the_local_main(self):
+        git(self.repo, "remote", "remove", "origin")
+        self.plan_one()
+        mine = Path(self.step("prepare", 1)["cwd"])
+        (self.repo / "dev.txt").write_text("dev\n", encoding="utf-8")
+        git(self.repo, "add", "dev.txt")
+        git(self.repo, "commit", "-q", "-m", "dev")
+        self.run_echo("tasks", "chain", "1", "sync")
+        prep = self.step("prepare", 6)
+        self.assertIn("with dev (main)", prep["input"])
+        for folder in (Path(prep["cwd"]), mine):
+            git(folder, "merge", "-q", "--no-edit", "main")
+        self.hand_in(6)
+        self.assertEqual((self.task(6)["status"], self.task(1)["suspended"]), ("done", []))
+        files = subprocess.run(["git", "-C", str(self.repo), "ls-tree", "--name-only", "chain/login"],
+                               capture_output=True, text=True).stdout.split()
+        self.assertIn("dev.txt", files)
+
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
 # FAKE_SLEEP=id=N,... sleeps that long on them; each reports the seconds of SECONDS (its measured speed).
@@ -418,6 +463,8 @@ class MattFlowTestsTests(MattFlowTests):
     test_chain_from_plan_to_main = None  # covered without the tests bundle
     test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress = None
     test_sync_without_a_free_slot_skips_and_reports_what_it_cannot_merge = None
+    test_a_dropped_sync_leaves_no_folder_behind = None
+    test_sync_without_origin_merges_the_local_main = None
 
     def test_tests_run_as_tasks(self):
         plan = self.tmp / "plan.json"
@@ -468,6 +515,31 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual(self.task(6)["status"], "done")
         self.assertEqual((self.task(1)["suspended"], self.task(1)["sync"]), ([5], {}))  # synced, still suspended
         self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1", "t1"])
+
+    def test_sync_sends_back_only_what_it_turned_red_in_a_task_branch(self):
+        self.extra_env = {"FAKE_FAIL": "s1,w1"}  # w1: the task's test of what it has not built yet
+        self.plan_one()
+        mine = Path(self.step("prepare", 1)["cwd"])
+        (mine / "w.fake").write_text("w1\nw2\n", encoding="utf-8")
+        git(mine, "add", "w.fake")
+        git(mine, "commit", "-q", "-m", "work in progress")
+        self.push_to("main", "dev.txt", "dev\n")
+        self.run_echo("tasks", "chain", "1", "sync")
+        cwd = Path(self.step("prepare", 6)["cwd"])
+        self.assertEqual(self.task(6)["fields"]["sync_branches"][0]["red_before"], ["fake:w1"])
+        for folder in (cwd, mine):
+            git(folder, "merge", "-q", "--no-edit", "origin/main")
+        self.extra_env = {"FAKE_FAIL": "s1,w1,w2"}  # the merge broke w2
+        self.hand_in(6)
+        self.assertEqual(self.task(6)["status"], "repeat")
+        back = next(s["text"] for s in self.task(6)["sections"] if s["name"] == "tests")
+        self.assertIn("fake:w2", back)
+        self.assertIn("failing before the merge too, that task's unfinished work, not yours: fake:w1", back)
+        self.extra_env = {"FAKE_FAIL": "s1,w1"}  # the sync's agent fixed w2; w1 is still the task's
+        self.hand_in(6)
+        self.assertEqual((self.task(6)["status"], self.task(1)["suspended"]), ("done", []))
+        result = next(s["text"] for s in self.task(6)["sections"] if s["name"] == "result")
+        self.assertIn("Red before the sync and still red, left to their tasks: task/1: fake:w1", result)
 
     def test_project_tests_over_the_budget_the_agent_picks(self):
         (self.tmp / "once").unlink()

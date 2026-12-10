@@ -286,6 +286,13 @@ class Runner:
         held = self.store.suspended_tasks()
         return [p for p in self.pending if p[0] not in held]
 
+    def with_notes(self, tid: int, msg: str) -> str:
+        """A queued message with the task's notes set since its last run started: the message was made before them
+        (a sync's note to a task of its suspended chain, which waited in the queue for the resume)."""
+        last = self.db.last_run(tid)
+        notes = new_notes(self.store, self.store.get(tid), last["started"] if last else None)
+        return f"{msg}\n\nThe task has new notes:\n\n{notes}" if notes else msg
+
     def take(self) -> None:
         free = self.cfg["threads"] - len(self.active) - len(self.finishing)  # a `finish` runs tests: it takes a place
         running = self.busy_tasks()
@@ -299,7 +306,7 @@ class Runner:
                 if stopped or self.resting(tid) or tid in running:
                     later.append((tid, msg))
                 continue
-            if self.launch(tid, msg, resume=True):
+            if self.launch(tid, self.with_notes(tid, msg), resume=True):
                 busy.add(tid)
                 free -= 1
             else:

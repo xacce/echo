@@ -58,8 +58,8 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "69c1491d74676fb4",
-   "file:scripts/mattflow.py": "49dff7df3dc7d67b",
+   "file:knowledge/matt-flow.md": "55457526aea0d9ea",
+   "file:scripts/mattflow.py": "d1b042923c0d9d8b",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
    "file:scripts/tasks.d/matt-flow.json": "576efbb3248c20e8",
    "file:skills/plan-tasks/SKILL.md": "0b425ba2ce870f1e",
@@ -198,7 +198,7 @@
    "file:knowledge/runner.md": "271f93b55ab52074",
    "file:scripts/runner.py": "0ce6830d11ebe480",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "3e0f9a124b806fa8"
+   "file:scripts/runner_lib/loop.py": "cf99aa768c5dab04"
   },
   "version": "14"
  },

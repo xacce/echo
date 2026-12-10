@@ -7,9 +7,10 @@ Id: Namespace.Class.Method, nested classes as Outer+Inner. Group: the fixture cl
 Outer+Inner), the tests dotnet test prepares together.
 
 run: `dotnet build TARGET`, then `dotnet test TARGET --no-build` filtered to the ids, results read from TRX;
-"_groups" adds each group's span (its first test's start to its last test's end, when the TRX has them).
-TARGET: the first line of `_echo/tests-dotnet.txt` (a .sln or .csproj path); without it dotnet picks the one in
-the repo root.
+"_groups" adds each group's span: its first test's start to its last test's end within one `dotnet test`
+invocation, summed over invocations (not from the first of one to the last of another, which would include the gap
+between them). TARGET: the first line of `_echo/tests-dotnet.txt` (a .sln or .csproj path); without it dotnet picks
+the one in the repo root.
 """
 import json
 import re
@@ -220,21 +221,29 @@ def read_trx(path: Path, wanted: set[str], into: dict[str, dict], spans: dict[st
                 spans[group_of(tid)] = [min(low, began), max(high, ended)]
 
 
+def add_span(totals: dict[str, float], group: str, low: datetime, high: datetime) -> None:
+    """One invocation's span of a group, added to the group's total; two invocations are not one span."""
+    totals[group] = round(totals.get(group, 0.0) + (high - low).total_seconds(), 3)
+
+
 def cmd_run(ids_file: str, report: str) -> int:
     ids = [l.strip() for l in Path(ids_file).read_text(encoding="utf-8").splitlines() if l.strip()]
     results: dict[str, dict] = {}
-    spans: dict[str, list] = {}
+    totals: dict[str, float] = {}
     if subprocess.run(["dotnet", "build", *target()], cwd=ROOT).returncode == 0:
         with tempfile.TemporaryDirectory() as d:
             for i, flt in enumerate(filters(ids)):
                 out = Path(d) / str(i)
                 subprocess.run(["dotnet", "test", *target(), "--no-build", "--results-directory", str(out),
                                 "--logger", "trx", "--filter", flt], cwd=ROOT)
+                spans: dict[str, list] = {}
                 for trx in sorted(out.rglob("*.trx")):
                     read_trx(trx, set(ids), results, spans)
+                for group, (low, high) in spans.items():
+                    add_span(totals, group, low, high)
     out = dict(results)
-    if spans:
-        out["_groups"] = {g: round((high - low).total_seconds(), 3) for g, (low, high) in spans.items()}
+    if totals:
+        out["_groups"] = totals
     Path(report).write_text(json.dumps(out), encoding="utf-8")
     return 0
 

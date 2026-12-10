@@ -10,7 +10,8 @@ run: each group in its own `python` process (several at once: "jobs", default th
 test ("isolate": "test"). Seconds per test: from setUp to tearDown; setUpClass is the group's. Load per test: the
 machine's CPU and disk load by others than the test over the same span (scripts/machine_load.py of bundle tests),
 by which the runner scales the speed limit. The report adds "_groups": {GROUP: SECONDS}, each group process's wall
-time. The output of a group with failures is printed.
+time (under "isolate" the key is a test's id: no group process to time). The output of a group with failures is
+printed.
 """
 import ast
 import importlib.util
@@ -201,11 +202,12 @@ def run_part(ids: list[str]) -> tuple[dict, str]:
 
 
 def run_part_timed(item: tuple[str, list[str]]) -> tuple[str, float, dict, str]:
-    """One group's process: its wall time is the group's cost against the sum of its tests' times."""
-    _, ids = item
+    """One part's process: its wall time is the group's cost against the sum of its tests' times. The key is the
+    part's own: a class, or under "isolate" a test's id (no class process to time: the runner prints no cost)."""
+    key, ids = item
     began = time.perf_counter()
     got, out = run_part(ids)
-    return ids[0].rsplit(".", 1)[0], round(time.perf_counter() - began, 3), got, out
+    return key, round(time.perf_counter() - began, 3), got, out
 
 
 def cmd_run(ids_file: str, report: str) -> int:

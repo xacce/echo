@@ -1,13 +1,17 @@
 bump: minor
 
-Tests know their groups: the tests bundle reads the optional `group` of an adapter's `list` (tests-python: the
-class; tests-dotnet: the fixture class; without it each test is its own group), hands whole groups to the parts of a
-parallel run and prints each group's cost after a run (its wall time against the sum of its tests' times); `run
-tests list` shows the group. The matt-flow `tests` task writes the work's own groups' costs into the work task as
-the section `group cost` (a note, not red). Bundle tests 7, tests-python 4, tests-dotnet 2, matt-flow 12.
-
-    python _echo/echo.py bundle upgrade
-
-A custom test adapter keeps working; give it a `group` per test in `list` and a `_groups` wall time per group in its
-`run` report to get a cost line (without both it behaves as before: no groups to split, no numbers). Tests in a new
-group run separately: put a new test into the group whose preparation it uses, and clean up after it.
+Bundle `tests` 8, `tests-python` 5, `tests-dotnet` 3, `matt-flow` 13, `studio` 7: tests know their groups. An
+adapter's `list` may report `group` (tests-python: the class; tests-dotnet: the fixture class; without it each test
+is its own). A parallel run hands whole groups to parts, never splits one; a group with an exclusive member runs in
+the exclusive pass, whole. Each measured group's cost is printed (wall time and its tests' sum; the ratio when the
+tests took 0.5s or more) and kept as a record in runs.jsonl without a `test` key (adapter, group, wall, sum,
+commit), so it weighs the group in the next split; `run tests list`/`list --json` carry the group and Studio's Tests
+tab shows it. The matt-flow `tests` task reads the work's own groups' costs from that journal and puts them into the
+work task as the section `group cost` (a note, not red).
+1. `python _echo/echo.py bundle upgrade`.
+2. A custom adapter keeps working as before (each test its own group, no cost line). For groups, report `group` per
+   test in `list` and `"_groups": {GROUP: SECONDS}` in the `run` report; under tests-python's `"isolate": "test"`
+   the key is a test's id, so no group cost is printed.
+3. Old `runs.jsonl` files are read as before; group records are new, nothing to convert. The numbers are local to the
+   clone and share the load of the run that measured them: compare them within one quiet run.
+4. Put a new test into the group whose preparation it uses, and clean up after it.

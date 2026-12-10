@@ -69,7 +69,7 @@ else:
 """
 
 
-def unit(id: str, group: str, tags: tuple = ()) -> "tests_script.Test":
+def unit(id: str, group: str | None = None, tags: tuple = ()) -> "tests_script.Test":
     return tests_script.Test(f"fake:{id}", "fake", "f.fake", frozenset(tags), group=group)
 
 
@@ -102,20 +102,27 @@ class SplitGroupsTests(unittest.TestCase):
         self.assertEqual(sum(costs[t.id] for t in parts[1]), 11.0)
 
     def test_each_test_without_a_group_is_its_own_group(self):
-        self.assertEqual([len(u) for u in tests_script.group_units([unit("a", "fake:a"), unit("b", "fake:b")])],
-                         [1, 1])
+        self.assertEqual([len(u) for u in tests_script.group_units([unit("a"), unit("b")])], [1, 1])
+        self.assertEqual([t.group_key for t in [unit("a")]], [("fake", "fake:a")])  # no group: its id
+
+    def test_a_groups_last_wall_time_weighs_it_in_the_split(self):
+        # the tests are tiny; the heavy group is the one whose last run took 10s of setUpClass
+        tests = [unit("a", "slow"), unit("b", "g2"), unit("c", "g3")]
+        parts = tests_script.split(tests, 2, lambda t: 0.01, lambda t: 10.0 if t.group == "slow" else 0.0)
+        self.assertEqual([[t.id for t in part] for part in parts],
+                         [["fake:a"], ["fake:b", "fake:c"]])
 
 
 class GroupCostTests(unittest.TestCase):
-    """The cost line: wall time against the sum of the group's tests' times."""
+    """The cost line: wall time, its tests' sum, and the ratio only when the sum is worth dividing."""
 
-    def costs(self, run) -> list[str]:
-        tests = [unit("a", "g1"), unit("b", "g1")]
-        results = {"fake:a": {"result": "passed", "seconds": 0.2},
-                   "fake:b": {"result": "passed", "seconds": 0.3}}
+    def costs(self, run, tests=None, results=None) -> list[str]:
+        tests = tests if tests is not None else [unit("a", "g1"), unit("b", "g1")]
+        results = results if results is not None else {"fake:a": {"result": "passed", "seconds": 0.2},
+                                                      "fake:b": {"result": "passed", "seconds": 0.3}}
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            tests_script.print_group_costs(tests, results, run)
+            tests_script.print_group_costs(tests_script.group_costs(tests, results, run))
         return out.getvalue().splitlines()
 
     def test_the_wall_time_against_the_tests_time_is_printed(self):
@@ -127,13 +134,44 @@ class GroupCostTests(unittest.TestCase):
         run = tests_script.Run(None, tests_script.LIMITS)  # the adapter reported no `_groups`
         self.assertEqual(self.costs(run), [])
 
-    def test_no_test_times_has_no_ratio(self):
+    def test_a_fast_group_has_no_ratio_but_keeps_its_line(self):
+        run = tests_script.Run(None, tests_script.LIMITS)
+        run.group_seconds[("fake", "g1")] = 0.2
+        results = {"fake:a": {"result": "passed", "seconds": 0.05},
+                   "fake:b": {"result": "passed", "seconds": 0.05}}
+        self.assertEqual(self.costs(run, results=results), ["group g1: 0.2s wall, 0.1s tests"])  # 0.1s: no 4x noise
+
+    def test_a_missing_time_skips_the_ratio_not_the_line(self):
         run = tests_script.Run(None, tests_script.LIMITS)
         run.group_seconds[("fake", "g1")] = 0.4
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            tests_script.print_group_costs([unit("a", "g1")], {"fake:a": {"result": "skipped"}}, run)
-        self.assertIn("group g1: 0.4s wall, 0.0s tests, -", out.getvalue().splitlines())
+        out = self.costs(run, [unit("a", "g1"), unit("b", "g1")],
+                         {"fake:a": {"result": "passed", "seconds": 0.9}, "fake:b": {"result": "skipped"}})
+        self.assertEqual(out, ["group g1: 0.4s wall, 0.9s tests"])  # 0.9 / 0.9 would have looked fine, and lied
+
+    def test_two_adapters_with_one_group_name_carry_theirs(self):
+        tests = [unit("a", "same"), tests_script.Test("dotnet:b", "dotnet", "B.cs", frozenset(), group="same")]
+        run = tests_script.Run(None, tests_script.LIMITS)
+        run.group_seconds.update({("fake", "same"): 0.6, ("dotnet", "same"): 0.7})
+        results = {"fake:a": {"result": "passed", "seconds": 0.6}, "dotnet:b": {"result": "passed", "seconds": 0.7}}
+        self.assertEqual(self.costs(run, tests, results),
+                         ["group dotnet:same: 0.7s wall, 0.7s tests, 1.0x",
+                          "group fake:same: 0.6s wall, 0.6s tests, 1.0x"])
+
+    def test_a_non_finite_wall_time_is_not_a_number(self):
+        run = tests_script.Run(None, tests_script.LIMITS)
+        run.group_seconds[("fake", "g1")] = float("nan")
+        self.assertEqual(self.costs(run), [])
+        self.assertIsNone(tests_script.number(True))  # JSON true is not a time
+        self.assertIsNone(tests_script.number(float("nan")))
+        self.assertEqual(tests_script.number(2), 2.0)
+
+    def test_the_group_record_carries_wall_and_sum(self):
+        run = tests_script.Run(None, tests_script.LIMITS)
+        run.group_seconds[("fake", "g1")] = 1.0
+        tests = [unit("a", "g1"), unit("b", "g1")]
+        results = {"fake:a": {"result": "passed", "seconds": 0.2}, "fake:b": {"result": "skipped"}}
+        self.assertEqual(tests_script.group_costs(tests, results, run),
+                         [("fake", "g1", 1.0, 0.2, False)])
 
 
 def logged(path: Path) -> list[str]:
@@ -208,7 +246,8 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.ran(), ["b1 t1", "t2", "t3"])
         self.assertNotIn("group costs", r.stdout)  # the adapter reports no group times: no numbers, no error
-        self.assertIn("fake:t1  fast (0.10s, median of 1)  []  passed, 1 run  group t1", self.run_tests("list").stdout)  # without a group, the id is the group
+        self.assertIn("fake:t1  fast (0.10s, median of 1)  []  group t1  passed, 1 run",
+                      self.run_tests("list").stdout)  # without a group, the id is the group
 
         r = self.run_tests("run")
         self.assertIn("4 test(s) already passed on this code", r.stdout)
@@ -223,7 +262,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertIn("fake:t1: stale", self.run_tests("check").stdout)
         self.run_tests("run", "--tag", "fast", "--not", "exclusive")
         self.assertEqual(self.ran()[-1], "b1 t1")
-        self.assertIn("fake:t1  fast (0.10s, median of 2)  []  passed, 2 runs", self.run_tests("list").stdout)
+        self.assertIn("fake:t1  fast (0.10s, median of 2)  []  group t1  passed, 2 runs", self.run_tests("list").stdout)
 
     def test_failed_and_missing_are_not_proven(self):
         self.commit("more.fake", "t1\nt2\n")
@@ -243,11 +282,12 @@ class TestsBundleTests(unittest.TestCase):
         self.write("wip.txt", "x\n")
         r = self.run_tests("run")
         self.assertIn("not recorded: uncommitted changes (wip.txt)", r.stdout)
-        self.assertIn("fake:b1  new (no time yet)  []  never, 0 runs", self.run_tests("list").stdout)
+        self.assertIn("fake:b1  new (no time yet)  []  group b1  never, 0 runs", self.run_tests("list").stdout)
         self.write("notes.md", "x\n")
         (self.repo / "wip.txt").unlink()
         self.run_tests("run")
-        self.assertIn("fake:b1  fast (0.10s, median of 1)  []  passed, 1 run", self.run_tests("list").stdout)
+        self.assertIn("fake:b1  fast (0.10s, median of 1)  []  group b1  passed, 1 run",
+                      self.run_tests("list").stdout)
 
     def test_selection_by_tags_and_measured_speed(self):
         self.commit("more.fake", "t1 cpu-high\nt2 gpu-mid perf\n")
@@ -305,7 +345,8 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("over budget: the run took longer than 2s and was killed", r.stdout)
         self.assertIn("timeout: fake:t1", r.stdout)
-        self.assertIn("fake:t1  new (no time yet)  []  never, 0 runs", self.run_tests("list").stdout)  # not a run
+        self.assertIn("fake:t1  new (no time yet)  []  group t1  never, 0 runs",
+                      self.run_tests("list").stdout)  # not a run
 
     def test_selection_by_id(self):
         self.commit("more.fake", "t1\nt2\n")
@@ -340,18 +381,40 @@ class TestsBundleTests(unittest.TestCase):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "groups")
         self.assertEqual(self.echo("run", "slots", "init").returncode, 0)
-        r = self.run_tests("run", FAKE_GROUPS="t1=g1,t2=g1,t3=g2,t4=g2", FAKE_OVERHEAD="0.3")
+        groups = "t1=g1,t2=g1,t3=g2,t4=g2"
+        r = self.run_tests("run", FAKE_GROUPS=groups, FAKE_SECONDS="t1=0.3,t2=0.3,t3=0.3,t4=0.3",
+                           FAKE_OVERHEAD="0.6")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("running in parallel: this folder and", r.stdout)
         calls = self.ran()
         for members in ({"t1", "t2"}, {"t3", "t4"}):
             parts = [i for i, line in enumerate(calls) if members & set(line.split())]
             self.assertEqual(len(parts), 1, calls)  # the whole group ran in one call, in one folder
-        # a group with two 0.1s tests and 0.3s of preparation: 0.5s wall against 0.2s of tests
-        self.assertIn("group g1: 0.5s wall, 0.2s tests, 2.5x", r.stdout)
-        self.assertIn("group g2: 0.5s wall, 0.2s tests, 2.5x", r.stdout)
-        listed = self.run_tests("list", FAKE_GROUPS="t1=g1,t2=g1,t3=g2,t4=g2").stdout
-        self.assertIn("passed, 1 run  group g1", listed)
+        # two 0.3s tests and 0.6s of preparation: 1.2s wall against 0.6s of tests
+        self.assertIn("group g1: 1.2s wall, 0.6s tests, 2.0x", r.stdout)
+        self.assertIn("group g2: 1.2s wall, 0.6s tests, 2.0x", r.stdout)
+        # the numbers outlive the run: a group record in the journal, and the group in the machine form of list
+        records = [json.loads(l) for l in (self.repo / ".git/echo-tests/runs.jsonl").read_text().splitlines()]
+        recorded = {x["group"]: x for x in records if not x.get("test")}
+        self.assertEqual(set(recorded), {"g1", "g2"})
+        self.assertEqual((recorded["g1"]["adapter"], recorded["g1"]["wall"], recorded["g1"]["tests"]),
+                         ("fake", 1.2, 0.6))
+        got = json.loads(self.run_tests("list", "--json", FAKE_GROUPS=groups).stdout)
+        self.assertEqual({t["id"]: t["group"] for t in got},
+                         {"fake:b1": "fake:b1", "fake:t1": "g1", "fake:t2": "g1",
+                          "fake:t3": "g2", "fake:t4": "g2"})
+        self.assertIn("group g1  passed, 1 run", self.run_tests("list", FAKE_GROUPS=groups).stdout)
+
+    def test_an_exclusive_test_keeps_its_group_whole(self):
+        # without parallel parts, the call order is fixed; the exclusive member drags its whole group to the
+        # exclusive pass, where it runs in one call and prints one cost line
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tests": {"parallel": 0}}), encoding="utf-8")
+        self.commit("more.fake", "t1\nt2 exclusive\n")
+        r = self.run_tests("run", FAKE_GROUPS="t1=g1,t2=g1", FAKE_OVERHEAD="0.6")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran(), ["b1", "t1 t2"])  # the shared part first, then the exclusive group, whole
+        self.assertEqual([l for l in r.stdout.splitlines() if l.startswith("group ")],
+                         ["group g1: 0.8s wall, 0.2s tests"])
 
     def test_unclassified_tests_block_commit_and_run(self):
         r = self.commit("bad.fake", "t1 fast cpu-high cpu-low\n")
@@ -366,7 +429,7 @@ class TestsBundleTests(unittest.TestCase):
 
     def test_a_speed_tag_in_a_source_is_ignored_and_reported(self):
         self.write("wip.fake", "t2 slow\n")  # not committed: the pre-commit lint refuses it
-        self.assertIn("fake:t2  new (no time yet)  []  never, 0 runs  group t2  UNCLASSIFIED: speed tag slow",
+        self.assertIn("fake:t2  new (no time yet)  []  group t2  never, 0 runs  UNCLASSIFIED: speed tag slow",
                       self.run_tests("list").stdout)
         self.assertEqual(self.run_tests("list", "--tag", "slow").stdout.splitlines(), ["0 tests"])
         r = self.run_tests("lint")

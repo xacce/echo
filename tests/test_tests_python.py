@@ -119,6 +119,17 @@ class RunTests(unittest.TestCase):
             self.assertEqual(set(load), {"cpu", "own", "disk"})
             self.assertTrue(all(0 <= v <= 1 for v in load.values()), load)
 
+    def test_isolate_reports_no_group_wall(self):
+        # one process per test: the key is the test's id, not its class, so the runner prints no group cost
+        (self.root / "_echo/tests-python.json").write_text('{"dirs": ["pkg"], "isolate": "test"}',
+                                                           encoding="utf-8")
+        ids = [t["id"] for t in json.loads(self.adapter("list").stdout)]
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "ids.txt").write_text("\n".join(ids), encoding="utf-8")
+            self.adapter("run", str(Path(d) / "ids.txt"), str(Path(d) / "report.json"))
+            groups = json.loads((Path(d) / "report.json").read_text(encoding="utf-8"))["_groups"]
+        self.assertEqual(set(groups), set(ids))  # test ids, never a class's separate processes folded together
+
 
 if __name__ == "__main__":
     unittest.main()

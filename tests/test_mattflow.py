@@ -934,7 +934,7 @@ class MergeDevTests(unittest.TestCase):
         f.merge_pr = lambda task, cwd, url: self.why
         f.bring_dev = lambda task, cwd: self.files
         f.echo = self.echo
-        f.subprocess = types.SimpleNamespace(run=self.run)
+        f.subprocess = types.SimpleNamespace(run=self.subprocess_run)
 
     def tasks(self, *a):
         self.calls.append(a)
@@ -946,7 +946,7 @@ class MergeDevTests(unittest.TestCase):
         self.runs.append(a)
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    def run(self, cmd, **k):
+    def subprocess_run(self, cmd, **k):
         self.triggered.append(cmd[2:])
         return types.SimpleNamespace(returncode=self.trigger_code, stdout="", stderr="on_merged.py: boom")
 

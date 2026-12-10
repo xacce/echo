@@ -24,8 +24,8 @@ spec.loader.exec_module(tests_script)
 
 # Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_LEAK fails ids run with any other,
 # FAKE_DROP leaves one out of the report, FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that
-# long on them, FAKE_LOAD=id=U,... reports that CPU load by others over them, the test using the rest of the cores (else an idle machine;
-# FAKE_NO_LOAD: no load at all). FAKE_GROUPS=id=group,... makes each test's group and reports every group's wall
+# long on them, FAKE_LOAD=id=U,... reports that CPU load by others over them, the test using the rest of the cores
+# (else an idle machine; FAKE_NO_LOAD: no load at all). FAKE_GROUPS=id=group,... makes each test's group and reports every group's wall
 # time plus FAKE_OVERHEAD. The run log gets the ids of each call and the folder it ran in: a file per call
 # (calls in parallel folders appending to one file clobber each other on Windows), read back in time order.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time

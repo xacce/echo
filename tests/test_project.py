@@ -19,7 +19,7 @@ class WorktreeTests(unittest.TestCase):
         sub = root / "src"
         sub.mkdir()
         with mock.patch.dict(os.environ, {"ECHO_ROOT": str(other)}):
-            self.assertEqual(worktree(sub), root)
+            self.assertTrue(worktree(sub).samefile(root))  # git prints the long path, the temp dir may be short
 
     def test_the_cwd_by_default(self):
         root = make_git_dir(self)
@@ -29,7 +29,7 @@ class WorktreeTests(unittest.TestCase):
         self.addCleanup(os.chdir, old)
         os.chdir(sub)
         with mock.patch.dict(os.environ, {"ECHO_ROOT": "elsewhere"}):
-            self.assertEqual(worktree(), root)
+            self.assertTrue(worktree().samefile(root))
 
     def test_a_directory_outside_git_is_itself(self):
         tmp = tempfile.TemporaryDirectory()

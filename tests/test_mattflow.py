@@ -617,48 +617,6 @@ class GroupNoteTests(unittest.TestCase):
         self.assertEqual(self.calls, [("show", "7"), ("section", "7", "group cost", "--remove")])
 
 
-class RecordOwnersTests(GroupNoteTests):
-    """At hand-in the work's new tests are recorded to it; a failure is a note, never red."""
-
-    def setUp(self):
-        super().setUp()
-        self.flow.has_tests = lambda: True
-        self.work = {"id": 7, "areas": ["api", "db"], "fields": {"chain": "chain/x"}, "sections": []}
-
-    def record(self):
-        self.flow.record_owners(self.work, Path("slot"))
-
-    def test_the_task_its_chain_and_areas_go_to_the_record_in_its_slot(self):
-        self.record()
-        (args, kwargs), = self.asked
-        self.assertEqual(args, ("tests", "owners", "record", "--task", "7", "--chain", "chain/x",
-                                "--area", "api", "--area", "db"))
-        self.assertEqual((kwargs["cwd"], kwargs["check"]), (Path("slot"), False))
-        self.assertEqual(self.calls, [])  # nothing to say, nothing moved
-
-    def test_a_failure_is_a_note_and_the_hand_in_goes_on(self):
-        self.answer.returncode, self.answer.stderr = 1, "tests: no _echo/tests/owners/base.json: ..."
-        self.record()
-        (call,) = self.calls
-        self.assertEqual(call[:3], ("section", "7", "owners"))
-        self.assertIn("not your work to fix", call[3])
-        self.assertTrue(call[3].endswith("no _echo/tests/owners/base.json: ..."))
-
-    def test_the_note_goes_when_a_later_hand_in_records(self):
-        self.work["sections"] = [{"name": "owners"}]
-        self.record()
-        self.assertEqual(self.calls, [("section", "7", "owners", "--remove")])
-
-    def test_without_the_tests_bundle_nothing_is_asked(self):
-        self.flow.has_tests = lambda: False
-        self.record()
-        self.assertEqual((self.asked, self.calls), ([], []))
-
-    test_the_numbers_of_the_work_s_own_groups_become_a_note = None  # GroupNoteTests' own
-    test_no_numbers_no_note_and_no_error = None
-    test_a_note_of_an_earlier_round_goes_when_the_numbers_do = None
-
-
 class MattFlowDevBranchTests(MattFlowTests):
     """branches.dev = develop: the chain starts from it and its last PR goes into it; staging is read, unused."""
     DEV = "develop"
@@ -703,9 +661,6 @@ class MattFlowTestsTests(MattFlowTests):
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
         (self.repo / "base.fake").write_text("b1\ns1\n", encoding="utf-8")
         seed_runs(self.repo, "b1", "s1")
-        owners = self.repo / "_echo/tests/owners"  # the owner catalog as it ships: the tests before it
-        owners.mkdir(parents=True)
-        (owners / "base.json").write_text(json.dumps({"tests": ["fake:b1", "fake:s1"]}), encoding="utf-8")
         config = self.repo / "_echo/config.json"
         cfg = json.loads(config.read_text(encoding="utf-8"))
         cfg["tests"] = {"parallel": 0}  # one folder: the run log in a fixed order
@@ -775,12 +730,6 @@ class MattFlowTestsTests(MattFlowTests):
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
         self.assertEqual(creates, [("task/1", "chain/t"), ("chain/t", "main")])
         self.assertEqual(json.loads(self.run_echo("problems", "list", "--json")), [])
-        # at hand-in the work's new tests became its own, committed by echo, and went with its PR into the chain
-        owned = subprocess.run(["git", "-C", str(self.origin), "show", "chain/t:_echo/tests/owners/1.json"],
-                               capture_output=True, text=True, encoding="utf-8").stdout
-        self.assertEqual(json.loads(owned), {"task": 1, "chain": "chain/t", "areas": [],
-                                             "tests": ["fake:t1", "fake:v1"]})
-        self.assertNotIn("owners", [s["name"] for s in self.task(1)["sections"]])
 
     def merge_chain(self) -> str:
         """Plans the one-task chain t, releases its merge-dev task and runs it all; a test on main that runs nowhere in

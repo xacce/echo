@@ -1,5 +1,5 @@
 {
  "name": "studio",
- "version": "8",
+ "version": "9",
  "description": "Studio: one local web page per machine with every runner, alive or not; runners install and start it."
 }

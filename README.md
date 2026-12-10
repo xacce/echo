@@ -289,9 +289,10 @@ Through `python _echo/echo.py run tests`:
 
 | Command | What |
 |---|---|
-| `list [SELECT] [--json]` | tests, measured speed and the median it comes from, group, tags, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs |
+| `list [SELECT] [--json] [--branch B]` | tests, measured speed and the median it comes from, group, tags, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs, actuality on branch B (default: the dev branch) |
 | `groups [SELECT] [--all]` | the last cost of the selected tests' groups (the costliest; `--all`: every one) |
-| `run [SELECT] [--force] [--budget S]` | run the selected tests not yet passed on this code; exclusive ones alone, one by one, last; over the budget (seconds) the run is killed, exit code 3 |
+| `run [SELECT] [--force] [--budget S] [--fill]` | run the selected tests not yet passed on this code; exclusive ones alone, one by one, last; over the budget (seconds) the run is killed, exit code 3; `--fill`: the time the budget has left goes to the filler |
+| `merged BRANCH --into B [--conflicts]` | BRANCH was merged into B: B takes each test's higher actuality; into the dev branch, every test that did not run on BRANCH then loses 0.1 (0.2 with conflicts) |
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
 | `lint [--staged]` | every test is classified and has no speed tag |
 
@@ -312,6 +313,24 @@ A test passed on this code when its latest run on a commit that differs from HEA
 Ignored files: `_echo/tests-ignore.txt`, one glob per line; default `*.md` and `_echo/*`. Runs with other
 uncommitted changes are not recorded. Runs are kept in `<git-common-dir>/echo-tests/runs.jsonl`: local to the
 clone, shared by its worktrees and slots.
+
+Every test has an actuality per branch, 0..1, kept in `actuality.json` next to the runs. A recorded run that
+finished a test (passed, failed or too-slow) sets it to 1 on the current branch; a test killed by the budget, a run
+with uncommitted changes and a detached HEAD change nothing. Whoever merges a branch calls `merged BRANCH --into B`
+(a squash merge leaves no ancestry to read it from): B takes the higher of the two for each test, and when B is the
+dev branch every test that did not run on BRANCH since its last merge then loses 0.1 (0.2 with `--conflicts`),
+floor 0, so a test no pipeline runs sinks by 0.1 a merge. Merges into other branches never decay; they hand the
+branch's runs on (a task's runs count for its chain's merge).
+
+The filler (`run --budget S --fill`) spends what the budget has left after the selected tests on the tests nobody
+ran for longest: the lowest actuality on the dev branch first, then other tests of its group (their preparation is
+paid already) up to half of the time left, then the next lowest outside that group, while the time lasts (a test's
+time: its last, else its speed's limit). At least 3 tests always run: the window grows for them. Never very-slow or
+unmeasured tests. The picks run shuffled (adapters run ids in the order given where the framework can: tests-python
+does, dotnet test does not) and are recorded like any run: over its limit a test is too-slow, killed by the window it
+is not recorded and keeps its actuality. A failed one runs again alone; passing then, its result depends on the
+order. Filler outcomes never change the exit code: the section starting with `filler at COMMIT:` lists the
+`failed`, `order-dependent` and `too-slow` ones for the caller to make draft tasks with the commit.
 
 Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and optional
 group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in `run tests --help`). A

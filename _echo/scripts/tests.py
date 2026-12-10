@@ -1,10 +1,16 @@
 """Tests: tags, runs, and proof that the code at HEAD passed them. Run through `python _echo/echo.py run tests ...`.
 
-  list  [SELECT] [--json]   tests, their measured speed and its median, groups, tags, state on HEAD and number of runs
+  list  [SELECT] [--json] [--branch B]
+                            tests, their measured speed and its median, groups, tags, state on HEAD, number of runs
+                            and actuality on branch B (default: the dev branch)
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
-  run   [SELECT] [--force] [--budget SECONDS]
+  run   [SELECT] [--force] [--budget SECONDS] [--fill]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
-                            --budget: the whole run's wall clock; over it the run is killed (exit code 3)
+                            --budget: the whole run's wall clock; over it the run is killed (exit code 3).
+                            --fill (needs --budget): the time the budget has left after them goes to the filler
+  merged BRANCH --into B [--conflicts]
+                            BRANCH was merged into B: B takes each test's higher actuality; into the dev branch,
+                            then every test that did not run on BRANCH loses 0.1 (0.2 with --conflicts)
   check [SELECT]            every selected test is classified and passed on HEAD
   lint  [--staged]          every test is classified and has no speed tag (only tests in staged files with --staged)
   deps                      install psutil for the load below (pip, user site), run on echo:bundles-changed;
@@ -61,10 +67,31 @@ its tests) is judged by that, else by the difference. Only a group whose tests a
 the last numbers, one per group, kept in <git-common-dir>/echo-tests/groups.json next to the runs; a rerun of fewer
 tests than the group has updates only the setup.
 
+Actuality: a number 0..1 per test and branch, kept in <git-common-dir>/echo-tests/actuality.json next to the runs. A
+recorded run that finished a test (passed, failed or too-slow) sets it to 1 on the current branch; a test killed by
+the budget, skipped or missing, a run that is not recorded (uncommitted changes) and a detached HEAD (no branch)
+change nothing. A test the file does not hold is at 0. `merged BRANCH --into B` (called by whoever merged: a squash
+merge leaves no ancestry to read): B takes the higher of the two for each test; when B is the dev branch every test
+that did not run on BRANCH since its last merge then loses 0.1, 0.2 with --conflicts, floor 0. Merges into other
+branches never decay; they hand BRANCH's runs on to B. After a merge BRANCH's runs are handed in: its next merge
+counts only new ones.
+
+Filler (run --fill): after the selected tests the time the budget has left is filled with other tests, never fewer
+than 3 (the window grows for them). Pick: the test with the lowest actuality on the dev branch (ties in random
+order), then other tests of its group, lowest actuality first, up to 50% of the time left; then the next lowest test
+outside that group, and so on while the time lasts. A test's time: its last, else its speed's limit (its group's
+preparation counted on the first one). Never very-slow or unmeasured tests. The picks run in a shuffled order and are
+recorded like any run (a test over its limit is too-slow; one killed when the window ends is not recorded and keeps
+its actuality); a failed one runs again alone: passing alone, its result depends on the order. Filler outcomes never
+change the exit code; the section that starts with the line `filler at COMMIT: ...` lists them, one per line:
+`  failed: ID`, `  order-dependent: ID`, `  too-slow: ID`. No filler on a run with uncommitted changes (nothing would
+be recorded) or after the selected tests went over the budget.
+
 Adapters run the tests of one language or runner: `_echo/scripts/test-adapters/NAME.py`, from the repo root:
   NAME.py list              stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": G}, ...]
                             group: optional, a name of the group inside the adapter
-  NAME.py run IDS REPORT    IDS: a file, one ID per line. Writes REPORT: JSON {ID: {"result": "passed" | "failed"
+  NAME.py run IDS REPORT    IDS: a file, one ID per line, in the order to run them (as far as the framework can
+                            order tests: the filler's order is shuffled). Writes REPORT: JSON {ID: {"result": "passed" | "failed"
                             | "skipped", "seconds": N}}. A test missing from the report did not run (an error).
                             The key "$groups" is optional: {GROUP: {"seconds": N, "setup": N}}, for each group the
                             call ran: its wall time in this call, and setup: what its fixtures took (optional). A
@@ -81,6 +108,7 @@ import importlib.util
 import json
 import math
 import os
+import random
 import shlex
 import subprocess
 import signal
@@ -117,6 +145,10 @@ PIP_FAILED = "tests: pip could not install psutil"
 NO_PSUTIL = "tests: psutil is missing"
 DEPS = "python _echo/echo.py run tests deps"
 FASTER = "make test {} faster"
+FINISHED = ("passed", "failed", TOO_SLOW)  # a run that finished a test: its actuality on the branch is 1
+DECAY, DECAY_CONFLICTS = 0.1, 0.2  # what a merge into the dev branch takes from each test that did not run
+FILL_MIN, FILL_GROUP = 3, 0.5  # the filler: at least this many tests; a pick's group mates, this share of the time left
+FILLER = "filler at "  # the first line of the filler's section
 
 
 class TestsError(Exception):
@@ -321,6 +353,7 @@ class Runs:
         self._same: dict[str, bool] = {self.head: True}
         self.groups_path = self.path.with_name("groups.json")
         self.by_group: dict[str, dict] = {}  # the last cost of each group
+        self.actuality = Actuality(self.path.parent)
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
@@ -383,17 +416,116 @@ class Runs:
                 c = {**old, "setup": old.get("setup") if c.get("setup") is None else c["setup"]}
             kept[c["group"]] = c
         self.by_group = kept
-        self.groups_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.groups_path.with_name(f"groups.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(kept, indent=1), encoding="utf-8")
-        for attempt in range(10):  # a reader holding the file open can refuse the replace for a moment (Windows)
-            try:
-                os.replace(tmp, self.groups_path)
-                return
-            except PermissionError:
-                if attempt == 9:
-                    raise
-                time.sleep(0.05)
+        replace_json(self.groups_path, kept)
+
+
+def replace_json(path: Path, data) -> None:
+    """The file replaced whole: a reader never sees it torn."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    for attempt in range(10):  # a reader holding the file open can refuse the replace for a moment (Windows)
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.05)
+
+
+def number(v) -> float:
+    """An actuality read from the file: a number in 0..1, anything else 0."""
+    return min(1.0, max(0.0, float(v))) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.0
+
+
+class Actuality:
+    """Each test's actuality 0..1 per branch, in actuality.json: {BRANCH: {"tests": {ID: N}, "ran": [ID, ...]}}.
+    ran: the tests a finished run set on the branch since its last merge. A test the file does not hold is at 0. Every
+    change is made under an OS lock and replaces the file whole (runs in other slots of the clone change it too)."""
+
+    def __init__(self, folder: Path):
+        self.path = folder / "actuality.json"
+        self.lock = folder / "actuality.lock"
+
+    def read(self) -> dict:
+        try:
+            got = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return {b: v for b, v in got.items() if isinstance(v, dict)} if isinstance(got, dict) else {}
+
+    def of(self, branch: str) -> dict[str, float]:
+        tests = self.read().get(branch, {}).get("tests")
+        return {t: number(v) for t, v in tests.items()} if isinstance(tests, dict) else {}
+
+    @contextlib.contextmanager
+    def changing(self):
+        with locked(self.lock):
+            data = self.read()
+            yield data
+            replace_json(self.path, data)
+
+    def finished(self, branch: str, ids: list[str]) -> None:
+        """A finished run of these tests on the branch: each at 1."""
+        if branch and ids:
+            with self.changing() as data:
+                ran(data, branch, ids)
+
+    def merged(self, branch: str, into: str, decay: float) -> int:
+        with self.changing() as data:
+            return merge(data, branch, into, decay)
+
+
+def entry(data: dict, branch: str) -> dict:
+    """The branch's record in the file, made well-formed."""
+    e = data.setdefault(branch, {})
+    if not isinstance(e.get("tests"), dict):
+        e["tests"] = {}
+    if not isinstance(e.get("ran"), list):
+        e["ran"] = []
+    return e
+
+
+def ran(data: dict, branch: str, ids: list[str]) -> None:
+    e = entry(data, branch)
+    for tid in ids:
+        e["tests"][tid] = 1.0
+    e["ran"] = sorted(set(e["ran"]) | set(ids))
+
+
+def merge(data: dict, branch: str, into: str, decay: float) -> int:
+    """`branch` merged into `into`: each test at the higher of the two; with a decay (a merge into the dev branch)
+    every test that did not run on `branch` since its last merge then loses it, floor 0; without, `into` takes over
+    its runs (a task's runs count for its chain). `branch`'s runs are handed in either way. The tests decayed."""
+    if branch == into:
+        raise TestsError(f"{branch} merged into itself")
+    src, dst = entry(data, branch), entry(data, into)
+    for tid, v in src["tests"].items():
+        dst["tests"][tid] = max(number(dst["tests"].get(tid)), number(v))
+    handed, decayed = set(src["ran"]), 0
+    if decay:
+        for tid, v in dst["tests"].items():
+            if tid not in handed and number(v) > 0:
+                dst["tests"][tid] = round(max(0.0, number(v) - decay), 3)
+                decayed += 1
+    else:
+        dst["ran"] = sorted(set(dst["ran"]) | handed)
+    src["ran"] = []
+    return decayed
+
+
+def current_branch() -> str:
+    """The checked-out branch; empty on a detached HEAD."""
+    return git("symbolic-ref", "--short", "-q", "HEAD", check=False)
+
+
+def dev_branch() -> str:
+    import pr
+    try:
+        return pr.project_branch(ROOT, "dev")
+    except pr.PrError as e:
+        raise TestsError(str(e))
 
 
 def select(tests: list[Test], tags: list[str], nots: list[str], task: bool, ids: list[str] = (),
@@ -443,6 +575,7 @@ class Run:
     """One `run`: its deadline (budget) and the limits; over the deadline every adapter still running is killed."""
 
     def __init__(self, budget: float | None, limits: dict[str, float], cap: float = machine_load.CAP):
+        self.budget = budget
         self.deadline = None if budget is None else time.monotonic() + budget
         self.limits = limits
         self.cap = cap
@@ -638,6 +771,87 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
     return results, walls
 
 
+def pick(pool: list[Test], actual: dict[str, float], cost, prep, left: float, rng: random.Random) -> list[Test]:
+    """The filler's tests, in the order picked: the lowest actuality first (ties in random order), then other tests of
+    its group, lowest first, while they fit in FILL_GROUP of the time left; the rest of that group is passed over;
+    then the next lowest test outside it, and so on while the time lasts. cost(test): its time; prep(test): its
+    group's preparation, counted on the first test picked of a group. Fewer than FILL_MIN picked: a test is taken
+    whether it fits or not (the window grows for it)."""
+    order = sorted(pool, key=lambda t: (actual.get(t.id, 0.0), rng.random()))
+    picked, seen = [], set()
+    for first in order:
+        if first.id in seen:
+            continue
+        seen.add(first.id)
+        need = cost(first) + prep(first)
+        if need > left and len(picked) >= FILL_MIN:
+            continue
+        picked.append(first)
+        left -= need
+        room = FILL_GROUP * max(left, 0.0)
+        for t in order:
+            if t.group_id != first.group_id or t.id in seen:
+                continue
+            seen.add(t.id)
+            if cost(t) <= room or len(picked) < FILL_MIN:
+                picked.append(t)
+                room -= cost(t)
+                left -= cost(t)
+    return picked
+
+
+def filler_pool(tests: list[Test], chosen: list[Test]) -> list[Test]:
+    """What the filler picks from: the tests not selected, measured and not very-slow, classified."""
+    ids = {t.id for t in chosen}
+    return [t for t in tests if t.id not in ids and t.speed.name not in (None, SPEED[-1]) and not t.problems()]
+
+
+def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> None:
+    """The filler: after the selected tests, the time `run` has left goes to tests of `pool` by pick(), in a shuffled
+    order. Recorded like any run; prints its section (FILLER); never changes the exit code."""
+    dev = dev_branch()
+    cost = lambda t: estimate(t, runs, run.limits)  # noqa: E731
+    left = run.left() or 0.0
+    picked = pick(pool, runs.actuality.of(dev), cost, lambda t: overhead(t, runs), left, rng)
+    if not picked:
+        print(f"{FILLER}{runs.head}: no test to fill with")
+        return
+    need = sum(map(cost, picked)) + sum(overhead(g[0], runs) for g in by_group(picked))
+    window = Run(None, run.limits, run.cap)
+    window.deadline = time.monotonic() + max(left, need)
+    grown = f"; the window grows by {need - left:.1f}s for {FILL_MIN} tests" if need > left else ""
+    rng.shuffle(picked)
+    print(f"filler: {len(picked)} test(s) by the lowest actuality on {dev}, shuffled{grown}", flush=True)
+    results, walls = execute(picked, runs, window, clean=True)
+    order_dependent = []
+    for t in picked:  # alone, in no order but its own: passing then, its result depends on the order
+        if results[t.id]["result"] == "failed" and not window.over.is_set():
+            again, _ = window.call(ROOT, t.adapter, [t])
+            if again[t.id]["result"] in OK:
+                order_dependent.append(t.id)
+    moved = settle(picked, runs, run.limits, results)
+    report_moved(moved, runs, changed=[])
+    keep_run(runs, picked, results, group_costs(results, picked, walls))
+    lines = []
+    for t in picked:
+        r = results[t.id]
+        if t.id in order_dependent:
+            lines.append(f"  order-dependent: {t.id} (failed in the shuffled order, passed alone)")
+        elif r["result"] == "failed":
+            lines.append(f"  failed: {t.id}")
+        elif r["result"] == TOO_SLOW:
+            lines.append(f"  too-slow: {t.id}{why_slow(r)}")
+    killed = sum(r["result"] == TIMEOUT for r in results.values())
+    counts = [f"{len(picked) - killed} ran" + (", all passed" if len(picked) > killed and not lines else "")]
+    if lines:
+        counts.append(f"{len(lines)} to fix")
+    if killed:
+        counts.append(f"{killed} not run: the window ended (actuality kept)")
+    print(f"{FILLER}{runs.head}: {', '.join(counts)} (never red)")
+    for line in lines:
+        print(line)
+
+
 def group_costs(results: dict[str, dict], tests: list[Test], walls: dict[str, dict]) -> list[dict]:
     """The cost of each group that reported its times and whose tests of this run all passed (a broken group's wall
     time is not its cost): {group, wall, tests (the sum of the tests' times), count, setup (None: not reported)}."""
@@ -684,11 +898,15 @@ def cmd_groups(tests: list[Test], runs: Runs, every: bool = False) -> int:
     return 0
 
 
-def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False) -> int:
+def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str | None = None) -> int:
+    """branch: whose actuality is shown (default: the dev branch)."""
+    branch = branch or dev_branch()
+    actual = runs.actuality.of(branch)
     if as_json:
         print(json.dumps([{"id": t.id, "file": t.file, "tags": sorted(t.tags), "speed": t.speed.name,
                            "median": t.speed.median, "measured": t.speed.runs, "state": runs.state(t.id),
-                           "runs": len(runs.by_test.get(t.id, [])), "problems": t.lint()} for t in tests]))
+                           "runs": len(runs.by_test.get(t.id, [])), "problems": t.lint(),
+                           "actuality": actual.get(t.id, 0.0), "branch": branch} for t in tests]))
         return 0
     for t in tests:
         n = len(runs.by_test.get(t.id, []))
@@ -696,7 +914,7 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False) -> int:
         mark = f"  UNCLASSIFIED: {'; '.join(problems)}" if problems else ""
         group = f"group {t.group}  " if t.group else ""
         print(f"{t.id}  {t.speed.text()}  [{' '.join(sorted(t.tags))}]  {group}{runs.state(t.id)}, "
-              f"{n} run{'s' * (n != 1)}{mark}")
+              f"{n} run{'s' * (n != 1)}, actuality {actual.get(t.id, 0.0):g} on {branch}{mark}")
     print(f"{len(tests)} test{'s' * (len(tests) != 1)}")
     return 0
 
@@ -786,24 +1004,7 @@ def faster_body(t: Test, before: Speed, after: Speed, commit: str) -> str:
             "by hand (speeds are measured, `python _echo/echo.py run tests list` shows them).")
 
 
-def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = None) -> int:
-    bad = unclassified(tests)
-    if bad:
-        raise TestsError("tests without classification; tag them first:\n  " + "\n  ".join(bad))
-    todo = [t for t in tests if force or not runs.proven(t.id)]
-    if len(todo) < len(tests):
-        print(f"{len(tests) - len(todo)} test(s) already passed on this code; not run again (--force runs them)")
-    if not todo:
-        return 0
-    changed = dirty(runs.globs)
-    cfg = settings()
-    run = Run(budget, limits_of(cfg), load_cap(cfg))
-    results, walls = execute(todo, runs, run, clean=not changed)
-    moved = settle(todo, runs, run.limits, results)
-    bad = {tid: r for tid, r in results.items() if r["result"] not in OK}
-    for tid, r in results.items():
-        if r.get("under_load") and not r.get("moved"):
-            print(f"passed only under load: {tid}{why_slow(r)}")
+def report_moved(moved: list[tuple], runs: Runs, changed: list[str]) -> None:
     for t, before, after in moved:
         made = ("; no draft task: this run is not recorded (uncommitted changes), the draft comes with the recorded run"
                 if changed else "; " + faster_task(t, before, after, runs.head, runs.path.parent / "faster.lock"))
@@ -811,6 +1012,50 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
             made += (f"; the move is recorded, so add the task yourself: `python _echo/echo.py run tasks add "
                      f"\"{FASTER.format(t.id)}\" --label tests`")
         print(f"slower: {t.id} moved from {before.name} to {after.text()}{made}")
+
+
+def keep_run(runs: Runs, tests: list[Test], results: dict[str, dict], costs: list[dict]) -> None:
+    """A run on committed code recorded: its results but the ones killed by the budget, its groups' costs, and the
+    finished tests' actuality on the current branch."""
+    runs.append({tid: r for tid, r in results.items() if r["result"] != TIMEOUT})
+    runs.keep_groups(costs, {t.group_id: t.group_size for t in tests})
+    runs.actuality.finished(current_branch(), [tid for tid, r in results.items() if r["result"] in FINISHED])
+
+
+def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = None,
+            pool: list[Test] | None = None, rng: random.Random | None = None) -> int:
+    """pool: the tests the filler picks from (--fill), None: no filler."""
+    bad = unclassified(tests)
+    if bad:
+        raise TestsError("tests without classification; tag them first:\n  " + "\n  ".join(bad))
+    todo = [t for t in tests if force or not runs.proven(t.id)]
+    if len(todo) < len(tests):
+        print(f"{len(tests) - len(todo)} test(s) already passed on this code; not run again (--force runs them)")
+    if not todo and pool is None:
+        return 0
+    changed = dirty(runs.globs)
+    cfg = settings()
+    run = Run(budget, limits_of(cfg), load_cap(cfg))
+    code = run_selected(todo, runs, run, changed) if todo else 0
+    if pool is not None:
+        if changed:
+            print("no filler: uncommitted changes (nothing it ran would be recorded)")
+        elif run.over.is_set():
+            print("no filler: the selected tests went over the budget")
+        else:
+            fill(pool, runs, run, rng or random.Random())
+    return code
+
+
+def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str]) -> int:
+    """The selected tests run, reported and recorded: the exit code."""
+    results, walls = execute(todo, runs, run, clean=not changed)
+    moved = settle(todo, runs, run.limits, results)
+    bad = {tid: r for tid, r in results.items() if r["result"] not in OK}
+    for tid, r in results.items():
+        if r.get("under_load") and not r.get("moved"):
+            print(f"passed only under load: {tid}{why_slow(r)}")
+    report_moved(moved, runs, changed)
     for tid, r in bad.items():
         print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}")
     if any(r["result"] == TOO_SLOW for r in bad.values()):
@@ -823,7 +1068,7 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     for line in unscaled(todo, results):
         print(line)
     if run.over.is_set():
-        print(f"over budget: the run took longer than {budget:g}s and was killed")
+        print(f"over budget: the run took longer than {run.budget:g}s and was killed")
         slowest = sorted(((r["seconds"], tid) for tid, r in results.items()
                           if isinstance(r.get("seconds"), (int, float))), reverse=True)[:10]
         if slowest:
@@ -832,8 +1077,7 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
         print(f"not recorded: uncommitted changes ({', '.join(changed[:5])}{', ...' if len(changed) > 5 else ''}); "
               "commit and run again to prove these tests")
     else:
-        runs.append({tid: r for tid, r in results.items() if r["result"] != TIMEOUT})
-        runs.keep_groups(costs, {t.group_id: t.group_size for t in todo})
+        keep_run(runs, todo, results, costs)
     return 3 if run.over.is_set() else 1 if bad else 0
 
 
@@ -940,6 +1184,16 @@ def cmd_deps() -> int:
     return 0
 
 
+def cmd_merged(branch: str, into: str, conflicts: bool) -> int:
+    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+    decay = (DECAY_CONFLICTS if conflicts else DECAY) if into == dev_branch() else 0.0
+    decayed = Actuality(common / "echo-tests").merged(branch, into, decay)
+    print(f"actuality: {branch} merged into {into}, each test at the higher of the two"
+          + (f"; {decayed} test(s) that did not run on {branch} lost {decay:g}" if decay else
+             " (no decay: not the dev branch)"))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     p = argparse.ArgumentParser(prog="tests", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -954,16 +1208,26 @@ def main(argv: list[str] | None = None) -> int:
         s.add_argument("--id", dest="ids", action="append", default=[])
         if name == "list":
             s.add_argument("--json", action="store_true")
+            s.add_argument("--branch")
         s.add_argument("--unmeasured", action="store_true")
         if name == "run":
             s.add_argument("--force", action="store_true")
             s.add_argument("--budget", type=float)
+            s.add_argument("--fill", action="store_true")
+    s = sub.add_parser("merged")
+    s.add_argument("branch")
+    s.add_argument("--into", required=True)
+    s.add_argument("--conflicts", action="store_true")
     s = sub.add_parser("lint"); s.add_argument("--staged", action="store_true")
     sub.add_parser("deps")
     args = p.parse_args(argv)
     if args.cmd == "deps":
         return cmd_deps()
+    if args.cmd == "run" and args.fill and args.budget is None:
+        p.error("--fill needs --budget: the filler fills the time the budget has left")
     try:
+        if args.cmd == "merged":
+            return cmd_merged(args.branch, args.into, args.conflicts)
         tests = discover()
         if args.cmd == "lint":
             return cmd_lint(tests, args.staged)
@@ -972,7 +1236,7 @@ def main(argv: list[str] | None = None) -> int:
                   "tests-dotnet) or write your own")
         nots = args.nots + [t for t in os.environ.get("ECHO_TESTS_NOT", "").split(",") if t.strip()]
         runs = Runs(ignore_globs())
-        tests = runs.measure(tests, limits_of(settings()))
+        tests = everything = runs.measure(tests, limits_of(settings()))
         if args.unmeasured:  # each once, with the very-slow limit, whatever a speed selection says
             tests = [t for t in tests if t.speed.name is None]
         chosen = select(tests, args.tag, nots, args.task, args.ids, new_free=args.unmeasured)
@@ -981,11 +1245,12 @@ def main(argv: list[str] | None = None) -> int:
             print(hidden, file=sys.stderr if args.cmd == "list" else sys.stdout)
         tests = chosen
         if args.cmd == "list":
-            return cmd_list(tests, runs, args.json)
+            return cmd_list(tests, runs, args.json, args.branch)
         if args.cmd == "groups":
             return cmd_groups(tests, runs, args.all)
         if args.cmd == "run":
-            return cmd_run(tests, runs, args.force, args.budget)
+            return cmd_run(tests, runs, args.force, args.budget,
+                           filler_pool(everything, tests) if args.fill else None)
         return cmd_check(tests, runs, argv[1:])
     except TestsError as e:
         print(f"tests: {e}", file=sys.stderr)

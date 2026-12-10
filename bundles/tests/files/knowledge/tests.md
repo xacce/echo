@@ -12,7 +12,10 @@ perf: proves performance
 exclusive: runs alone
 run: python _echo/echo.py run tests run [--tag T] [--not T] [--task] [--id ID] [--budget S]; same-code passed tests !rerun
 budget: run over S seconds -> killed, exit 3; long runs borrow free slots in parallel by themselves
-run list: python _echo/echo.py run tests list; shows measured speed + median/group/tags/state/runs
+run list: python _echo/echo.py run tests list [--branch B]; shows measured speed + median/group/tags/state/runs/actuality (default: on dev)
+actuality: 0..1 per test + branch (actuality.json next to runs.jsonl); recorded run that finished it (passed|failed|too-slow) -> 1 on current branch; killed/skipped/not recorded -> unchanged
+merge: after merging run `python _echo/echo.py run tests merged BRANCH --into B [--conflicts]`; B = max per test; into dev only: tests !run on BRANCH -0.1 (conflicts -0.2), floor 0
+filler: `run ... --budget S --fill`: time left -> lowest actuality on dev, its group mates (<=50% of time left), next...; >=3 tests (window grows); !very-slow; shuffled; outcomes !exit code: section from line `filler at COMMIT:` lists failed/order-dependent/too-slow -> draft tasks w/ commit
 group: tests sharing preparation (class, fixture) = 1 group; parallel run gives whole groups to parts, never splits one; adapter reports it, none = test is its own group; exclusive runs alone, outside its group
 group cost: after run costliest groups printed: wall vs sum of tests' times + setup (fixtures once per group; python adapter only); only all-passed groups; `run tests groups [SELECT] [--all]` shows last
 new test: put into existing group w/ same preparation (same class/fixture), !new class repeating setup

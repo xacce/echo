@@ -91,6 +91,21 @@ class Prepared(unittest.TestCase):
     def test_b(self): time.sleep(0.1)
 '''
 
+ORDERED = '''import unittest
+
+
+class Ordered(unittest.TestCase):
+    def setUp(self):
+        with open("order.txt", "a", encoding="utf-8") as f:
+            f.write(self._testMethodName[-1])
+
+    def test_a(self): pass
+
+    def test_b(self): pass
+
+    def test_c(self): pass
+'''
+
 
 class RunTests(unittest.TestCase):
     """The adapter installed in a project: list, then a run of every test, a group per process."""
@@ -160,6 +175,15 @@ class RunTests(unittest.TestCase):
         self.assertLess(tests, group["setup"])
         self.assertGreaterEqual(group["seconds"], group["setup"] + tests)  # the process holds both and its start
         self.assertTrue(all(set(v) - {"load"} == {"result", "seconds"} for v in report.values()), report)
+
+    def test_a_group_runs_its_tests_in_the_order_given(self):
+        (self.root / "pkg/test_order.py").write_text(ORDERED, encoding="utf-8")
+        ids = [f"pkg.test_order.Ordered.test_{x}" for x in "cab"]
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "ids.txt").write_text("\n".join(ids), encoding="utf-8")
+            r = self.adapter("run", str(Path(d) / "ids.txt"), str(Path(d) / "report.json"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.root / "order.txt").read_text(encoding="utf-8"), "cab")
 
     def test_with_a_process_per_test_no_test_has_a_group(self):
         self.prepared(isolate="test")

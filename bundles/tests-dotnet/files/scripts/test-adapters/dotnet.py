@@ -9,7 +9,8 @@ this adapter reports none, so no group cost is shown for .NET.
 
 run: `dotnet build TARGET`, then `dotnet test TARGET --no-build` filtered to the ids, results read from TRX.
 TARGET: the first line of `_echo/tests-dotnet.txt` (a .sln or .csproj path); without it dotnet picks the one in
-the repo root.
+the repo root. dotnet test runs the tests in its own order, not the order of the ids (the filler's shuffle does not
+reach .NET tests).
 """
 import json
 import re

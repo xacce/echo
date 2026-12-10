@@ -1,0 +1,8 @@
+{
+ "time": "2026-12-10T00:31:55.625302+00:00",
+ "event": "bundle_upgraded",
+ "sha": "4bda2a4512b3f409695e1c0e27a60fb3a28ee370",
+ "name": "tests-python",
+ "old": "4",
+ "new": "5"
+}

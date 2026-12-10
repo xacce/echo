@@ -1,0 +1,131 @@
+import json
+import random
+import tempfile
+import unittest
+from pathlib import Path
+
+from tests.test_tests import script
+
+
+def make(tid: str, group: str = "", speed: str | None = "fast") -> "script.Test":
+    return script.Test(f"fake:{tid}", "fake", "f.fake", frozenset(), script.Speed(speed, 0.1, 5) if speed else None,
+                       group)
+
+
+class ActualityTests(unittest.TestCase):
+    """Actuality per branch: a finished run sets 1; a merge takes the higher; only merges into dev decay."""
+
+    def test_a_finished_run_sets_one_on_its_branch_only(self):
+        data: dict = {}
+        script.ran(data, "task/1", ["fake:a", "fake:b"])
+        self.assertEqual(data["task/1"], {"tests": {"fake:a": 1.0, "fake:b": 1.0}, "ran": ["fake:a", "fake:b"]})
+        self.assertNotIn("dev", data)
+
+    def test_a_merge_into_dev_takes_the_higher_then_decays_what_did_not_run(self):
+        data = {"dev": {"tests": {"fake:a": 0.5, "fake:b": 0.75, "fake:c": 0.05, "fake:d": 0.0}, "ran": []}}
+        script.ran(data, "chain", ["fake:a"])
+        decayed = script.merge(data, "chain", "dev", script.DECAY)
+        self.assertEqual(data["dev"]["tests"], {"fake:a": 1.0, "fake:b": 0.65, "fake:c": 0.0, "fake:d": 0.0})
+        self.assertEqual(decayed, 2)  # d was at the floor already
+        self.assertEqual(data["chain"]["ran"], [])  # handed in: the next merge counts only new runs
+
+    def test_conflicts_decay_twice_as_much(self):
+        data = {"dev": {"tests": {"fake:b": 0.75}}}
+        script.merge(data, "chain", "dev", script.DECAY_CONFLICTS)
+        self.assertEqual(data["dev"]["tests"]["fake:b"], 0.55)
+
+    def test_ten_merges_without_a_run_take_a_test_to_zero_and_no_lower(self):
+        data = {"dev": {"tests": {"fake:a": 1.0}}}
+        for i in range(12):
+            script.merge(data, f"chain/{i}", "dev", script.DECAY)
+        self.assertEqual(data["dev"]["tests"]["fake:a"], 0.0)
+
+    def test_a_merge_elsewhere_never_decays_and_hands_the_runs_on(self):
+        data = {"chain": {"tests": {"fake:b": 0.4}, "ran": ["fake:c"]}}
+        script.ran(data, "task/1", ["fake:a"])
+        self.assertEqual(script.merge(data, "task/1", "chain", 0.0), 0)
+        self.assertEqual(data["chain"], {"tests": {"fake:b": 0.4, "fake:a": 1.0}, "ran": ["fake:a", "fake:c"]})
+        script.merge(data, "chain", "dev", script.DECAY)  # a task's run counts for its chain's merge into dev
+        self.assertEqual(data["dev"]["tests"], {"fake:b": 0.3, "fake:a": 1.0})
+
+    def test_the_branch_runs_after_a_merge_count_for_the_next_one(self):
+        data: dict = {}
+        script.ran(data, "chain", ["fake:a", "fake:b"])
+        script.merge(data, "chain", "dev", script.DECAY)
+        script.ran(data, "chain", ["fake:b"])
+        script.merge(data, "chain", "dev", script.DECAY)
+        self.assertEqual(data["dev"]["tests"], {"fake:a": 0.9, "fake:b": 1.0})
+
+    def test_a_branch_merged_into_itself_is_refused(self):
+        with self.assertRaises(script.TestsError):
+            script.merge({}, "dev", "dev", script.DECAY)
+
+    def test_the_file_survives_garbage_and_is_kept_under_a_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = script.Actuality(Path(d))
+            self.assertEqual(store.of("dev"), {})  # no file: every test at 0
+            store.path.write_text("{torn", encoding="utf-8")
+            self.assertEqual(store.read(), {})
+            store.path.write_text(json.dumps({"dev": {"tests": {"fake:a": "x", "fake:b": 7, "fake:c": 0.5}},
+                                              "bad": 3}), encoding="utf-8")
+            self.assertEqual(store.of("dev"), {"fake:a": 0.0, "fake:b": 1.0, "fake:c": 0.5})
+            store.finished("", ["fake:a"])  # a detached HEAD: no branch, nothing kept
+            store.finished("task/1", ["fake:a"])
+            self.assertEqual(store.merged("task/1", "dev", script.DECAY), 1)
+            self.assertEqual(store.of("dev"), {"fake:a": 1.0, "fake:b": 0.9, "fake:c": 0.4})
+
+
+class PickTests(unittest.TestCase):
+    """The filler's pick: lowest actuality on dev first, its group mates up to half the time left, at least 3."""
+
+    def pick(self, tests, actual, left, cost=None, prep=None, seed=0):
+        cost = cost or {}
+        return [t.id[5:] for t in script.pick(tests, {f"fake:{k}": v for k, v in actual.items()},
+                                              lambda t: cost.get(t.id[5:], 1.0), prep or (lambda t: 0.0), left,
+                                              random.Random(seed))]
+
+    def test_the_lowest_actuality_first_while_the_time_lasts(self):
+        tests = [make(x) for x in "abcde"]
+        self.assertEqual(self.pick(tests, {"a": 0.9, "b": 0.1, "c": 0.5, "d": 1.0, "e": 0.3}, 4.0),
+                         ["b", "e", "c", "a"])
+
+    def test_never_fewer_than_three_even_when_nothing_fits(self):
+        tests = [make(x) for x in "abcd"]
+        got = self.pick(tests, {"a": 0.1, "b": 0.2, "c": 0.3, "d": 0.4}, 0.0, cost={"a": 10, "b": 10, "c": 10})
+        self.assertEqual(got, ["a", "b", "c"])
+
+    def test_a_test_that_does_not_fit_is_passed_over_for_one_that_does(self):
+        tests = [make(x) for x in "abcde"]
+        got = self.pick(tests, {"a": 0.1, "b": 0.2, "c": 0.3, "d": 0.4, "e": 0.5}, 4.5, cost={"d": 9.0})
+        self.assertEqual(got, ["a", "b", "c", "e"])
+
+    def test_group_mates_follow_their_pick_up_to_half_the_time_left(self):
+        tests = [make("g1", "G"), make("g2", "G"), make("g3", "G"), make("g4", "G"), make("x"), make("y")]
+        actual = {"g1": 0.1, "g2": 0.8, "g3": 0.2, "g4": 0.3, "x": 0.15, "y": 0.5}
+        # 9s: g1 leaves 8, half of it (4) for its mates, lowest first: g3, g4, g2 (3s); then x, y outside it
+        self.assertEqual(self.pick(tests, actual, 9.0), ["g1", "g3", "g4", "g2", "x", "y"])
+        # 5s: g1 leaves 4, mates get 2: g3, g4; g2 is passed over for good, though time is left after y
+        self.assertEqual(self.pick(tests, actual, 5.0), ["g1", "g3", "g4", "x", "y"])
+
+    def test_the_group_preparation_counts_on_its_first_test(self):
+        tests = [make("g1", "G"), make("g2", "G"), make("x")]
+        prep = lambda t: 5.0 if t.group == "G" else 0.0  # noqa: E731
+        got = self.pick(tests + [make("y"), make("z")], {"g1": 0.1, "g2": 0.1, "x": 0.2, "y": 0.3, "z": 0.4}, 8.0,
+                        prep=prep)
+        self.assertEqual(got, ["g1", "g2", "x"])  # g1 6s; g2 inside half of the 2s left; x the last second
+
+    def test_ties_go_in_random_order(self):
+        tests = [make(x) for x in "abcdefgh"]
+        firsts = {self.pick(tests, {}, 1.0, seed=s)[0] for s in range(20)}
+        self.assertGreater(len(firsts), 1)
+
+    def test_the_pool_never_holds_selected_very_slow_new_or_unclassified_tests(self):
+        bad = script.Test("fake:u", "fake", "f.fake", frozenset({"cpu-low", "cpu-high"}), script.Speed("fast", 0.1, 5))
+        tests = [make("a"), make("b"), make("slow", speed="slow"), make("vs", speed="very-slow"),
+                 make("new", speed=None), bad]
+        got = script.filler_pool(tests, [tests[0]])
+        self.assertEqual([t.id for t in got], ["fake:b", "fake:slow"])
+
+
+if __name__ == "__main__":
+    unittest.main()

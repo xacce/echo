@@ -1,0 +1,12 @@
+bump: minor
+
+Bundle `tests` 9, `tests-python` 5, `tests-dotnet` 3: test actuality and the filler.
+Each test has an actuality 0..1 per branch in `<git-common-dir>/echo-tests/actuality.json`: a recorded run that
+finished it (passed, failed, too-slow) sets 1 on the current branch. `run tests merged BRANCH --into B [--conflicts]`
+after a merge: B takes the higher per test; into the dev branch every test not run on BRANCH then loses 0.1 (0.2 with
+conflicts). `run tests list` shows the actuality on the dev branch (`--branch B`). `run tests run --budget S --fill`
+fills the time left with the least actual tests (at least 3, shuffled); filler outcomes never change the exit code,
+the section `filler at COMMIT:` lists them. An adapter's `run` gets the ids in the order to run them.
+1. `python _echo/echo.py bundle upgrade`.
+2. Nothing else: without `actuality.json` every test is at 0. A project's own adapter may keep its order; running
+   the ids in the order given lets the filler's shuffle find tests whose result depends on the order.

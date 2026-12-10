@@ -23,7 +23,8 @@ spec = importlib.util.spec_from_file_location("tests_script", SOURCE / "bundles/
 script = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(script)
 
-# Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_DROP leaves one out of the report,
+# Tests are lines `ID TAG ...` in *.fake files; FAKE_FAIL fails ids, FAKE_FAIL_SHARED fails ids only in a call with
+# other tests (a test whose result depends on the order), FAKE_DROP leaves one out of the report,
 # FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on them, FAKE_LOAD=id=U,...
 # reports that CPU load by others over them, the test using the rest of the cores (else an idle machine;
 # FAKE_NO_LOAD: no load at all). The run log gets the ids of each call and the folder it ran in: a file per call
@@ -56,6 +57,7 @@ else:
         if i in ids:
             time.sleep(float(sec))
     fail, seconds, load = os.environ.get("FAKE_FAIL", "").split(","), pairs("FAKE_SECONDS"), pairs("FAKE_LOAD")
+    fail += os.environ.get("FAKE_FAIL_SHARED", "").split(",") if len(ids) > 1 else []
     group_of = {}
     for f in files:
         for line in Path(f).read_text().splitlines():
@@ -555,6 +557,67 @@ class TestsBundleTests(unittest.TestCase):
         r = self.echo("run", "pr", "open", "--title", "F")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("refs/heads/task/t1", out(self.origin, "ls-remote", "--heads", "."))
+
+    def actuality(self, values: dict[str, float], branch: str = "main") -> None:
+        path = self.repo / ".git/echo-tests/actuality.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data[branch] = {"tests": {f"fake:{k}": v for k, v in values.items()}}
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def actual(self, branch: str = "main") -> dict[str, float]:
+        got = json.loads((self.repo / ".git/echo-tests/actuality.json").read_text(encoding="utf-8"))
+        return {k[5:]: v for k, v in got.get(branch, {}).get("tests", {}).items()}
+
+    def test_the_filler_runs_the_lowest_actuality_and_is_never_red(self):
+        self.commit("more.fake", "t1\nt2\nt3\nt4\nt5\n")
+        measured = {f"t{i}": 4.0 for i in range(2, 6)} | {"b1": 4.0}  # 4s each: in 10s two fit, a third must run
+        self.assertEqual(self.run_tests("run", FAKE_SECONDS=",".join(f"{k}={v}" for k, v in measured.items()))
+                         .returncode, 0)
+        self.assertEqual(self.run_tests("run", "--fill").returncode, 2)  # no budget: nothing to fill
+        self.commit("code.txt")
+        self.actuality({"b1": 1.0, "t2": 0.2, "t3": 0.1, "t4": 0.9, "t5": 0.3})
+        r = self.run_tests("run", "--id", "fake:t1", "--budget", "10", "--fill", FAKE_FAIL="t3", FAKE_FAIL_SHARED="t2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # the selected t1 passed; the filler never counts
+        self.assertEqual(self.ran()[-4], "t1")
+        self.assertEqual(sorted(self.ran()[-3].split()), ["t2", "t3", "t5"])  # the three lowest, shuffled
+        self.assertEqual(sorted(self.ran()[-2:]), ["t2", "t3"])  # the failed ones again, each alone
+        head = out(self.repo, "rev-parse", "HEAD")
+        section = r.stdout[r.stdout.index(f"filler at {head}: "):].splitlines()
+        self.assertEqual(section[0], f"filler at {head}: 3 ran, 2 to fix (never red)")
+        self.assertEqual(sorted(section[1:]), ["  failed: fake:t3",
+                                               "  order-dependent: fake:t2 (failed in the shuffled order, passed alone)"])
+        self.assertEqual(self.actual(), {"b1": 1.0, "t1": 1.0, "t2": 1.0, "t3": 1.0, "t4": 0.9, "t5": 1.0})
+
+    def test_a_filler_test_the_window_kills_keeps_its_actuality(self):
+        self.commit("more.fake", "t1\nt2\nt3\nt4\n")
+        self.assertEqual(self.run_tests("run", FAKE_SECONDS="b1=10,t2=1,t3=1,t4=1").returncode, 0)  # b1 never fits
+        self.commit("code.txt")
+        self.actuality({"t1": 1.0, "b1": 1.0, "t2": 0.5, "t3": 0.4, "t4": 0.3})
+        r = self.run_tests("run", "--id", "fake:t1", "--budget", "5", "--fill", FAKE_SLEEP="t4=60")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # killed by the window: not over the budget
+        self.assertIn(": 0 ran, 3 not run: the window ended (actuality kept) (never red)", r.stdout)
+        self.assertEqual(self.actual(), {"t1": 1.0, "b1": 1.0, "t2": 0.5, "t3": 0.4, "t4": 0.3})
+        self.assertIn("fake:t4  fast (1.00s, median of 1)  []  stale", self.run_tests("list").stdout)
+
+    def test_actuality_per_branch_and_merges(self):
+        self.commit("more.fake", "t1\nt2\n")
+        git(self.repo, "checkout", "-q", "-b", "task/1")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1", FAKE_FAIL="t1").returncode, 1)  # failed: finished
+        listed = self.run_tests("list", "--branch", "task/1").stdout
+        self.assertIn("fake:t1  new (no time yet)  []  failed, 1 run, actuality 1 on task/1", listed)
+        self.assertIn("fake:t2  new (no time yet)  []  never, 0 runs, actuality 0 on task/1", listed)
+        self.assertIn("fake:t1  new (no time yet)  []  failed, 1 run, actuality 0 on main", self.run_tests("list").stdout)
+
+        r = self.run_tests("merged", "task/1", "--into", "chain")
+        self.assertIn("(no decay: not the dev branch)", r.stdout)
+        self.actuality({"t2": 0.8, "b1": 0.05}, branch="main")
+        r = self.run_tests("merged", "chain", "--into", "main", "--conflicts")
+        self.assertIn("2 test(s) that did not run on chain lost 0.2", r.stdout)
+        got = json.loads(self.run_tests("list", "--json").stdout)
+        self.assertEqual({t["id"]: t["actuality"] for t in got}, {"fake:b1": 0.0, "fake:t1": 1.0, "fake:t2": 0.6})
+        self.run_tests("merged", "chain", "--into", "main")  # its runs were handed in: now everything decays
+        self.assertEqual(self.actual(), {"t1": 0.9, "t2": 0.5, "b1": 0.0})
 
 
 if __name__ == "__main__":

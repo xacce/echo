@@ -7,7 +7,7 @@ arguments of a decorator named `tags` (`@tags("exclusive")`, `@helpers.tags("cpu
 on its class. Id: the unittest name, module.Class.method; the group (tests sharing setUpClass): module.Class.
 
 run: each group in its own `python` process (several at once: "jobs", default the CPU count up to 16), or each
-test ("isolate": "test"). Seconds per test: from setUp to tearDown; setUpClass is the group's. Load per test: the
+test ("isolate": "test"); the groups start and their tests run in the order of the ids. Seconds per test: from setUp to tearDown; setUpClass is the group's. Load per test: the
 machine's CPU and disk load by others than the test over the same span (scripts/machine_load.py of bundle tests),
 by which the runner scales the speed limit. The report's "$groups" gives each group's wall time (its process:
 interpreter start and imports included) and its setup (the time of its setUpClass and tearDownClass). With

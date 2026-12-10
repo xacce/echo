@@ -50,7 +50,7 @@ Statuses and moves: _echo/scripts/tasks.d/*.json, {"statuses": [...], "moves": [
 also {"types": {"TYPE": "scripts/x.py"}}: a task type's script, for the runner.
 A section with --opens-at shows only once the task has reached that status.
 ECHO_TASK_SCOPE=ID: the caller works on task ID; it reads that task, what it depends on, the tasks those made in turn,
-and every backlog item, and changes only task ID and the tasks it made.
+and any backlog item (by id or `list --backlog`), and changes only task ID and the tasks it made.
 Backlog: a backlog item is a task labelled `backlog` (however it got the label: `add --label backlog` and `label`
 follow the same rules). It takes no dependencies and no dependents, `release`, `move ID open` and the runner leave it
 alone (it is not runnable as it is), and it lies there until someone sorts it out: plans it into a chain
@@ -329,7 +329,8 @@ def run(args, root: Path, store: Store) -> int:
     elif c == "list":
         labels = [*args.label, BACKLOG] if args.backlog else args.label
         statuses = args.status or ([s for s in store.workflow.statuses if s not in GONE] if args.backlog else [])
-        found = store.find(statuses, labels, args.type, args.area, args.text, args.ready)
+        found = store.find(statuses, labels, args.type, args.area, args.text, args.ready,
+                           backlog=args.backlog or BACKLOG in args.label)  # a task run lists the backlog only on ask
         if args.backlog:
             found.sort(key=lambda t: t["id"], reverse=True)
             for t in found:

@@ -248,21 +248,35 @@ class TaskTests(unittest.TestCase):
         self.assertEqual([t["id"] for t in self.js("list", scope=2)], [1, 2, 4])
 
     def test_scope_reads_the_backlog_its_run_filed(self):
-        self.out("add", "work")  # 1: the task a run works on
-        self.out("add", "owner check", "--dep", "1")  # 2: its check, which waits for it
-        self.assertEqual(self.out("backlog", "a bug seen on the side", scope=1), "3")
-        self.assertEqual(self.out("backlog", "an idea from the run", scope=1), "4")
-        self.assertEqual(self.out("add", "filed by the run", scope=1), "5")
-        self.assertEqual([t["id"] for t in self.js("list", "--backlog", scope=2)], [4, 3])
-        self.assertEqual(self.js("show", "3", scope=2)["title"], "a bug seen on the side")
-        self.assertEqual(self.js("show", "4", scope=2)["title"], "an idea from the run")
-        self.assertEqual(self.js("show", "5", scope=2)["title"], "filed by the run")  # made by a dependency
+        self.out("add", "earliest")  # 1: a dependency of a dependency
+        self.out("add", "work", "--dep", "1")  # 2: the task a run works on
+        self.out("add", "owner check", "--dep", "2")  # 3: its check, which waits for it
+        self.assertEqual(self.out("add", "made by the dep's dep", scope=1), "4")
+        self.assertEqual(self.out("backlog", "a bug seen on the side", scope=2), "5")
+        self.assertEqual(self.out("backlog", "an idea from the run", scope=2), "6")
+        self.assertEqual(self.out("add", "made by the run", scope=2), "7")
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog", scope=3)], [6, 5])
+        self.assertEqual(self.js("show", "5", scope=3)["title"], "a bug seen on the side")
+        self.assertEqual(self.js("show", "6", scope=3)["title"], "an idea from the run")
+        self.assertEqual(self.js("show", "7", scope=3)["title"], "made by the run")  # made by a dependency
+        self.assertEqual(self.js("show", "4", scope=3)["title"], "made by the dep's dep")  # two hops deep
+        self.assertEqual([t["id"] for t in self.js("list", scope=3)], [1, 2, 3, 4, 7])  # the backlog is not noise
+
+    def test_run_tasks_through_echo(self):
+        """The entry a person and the runner use: `echo.py run tasks` (the file otherwise starts the script)."""
+        self.out("add", "A")
+        r = subprocess.run([sys.executable, str(self.repo / "_echo/echo.py"), "run", "tasks", "show", "1"],
+                           cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+                           env={k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE")})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("#1 [draft] A", r.stdout)
 
     def test_scope_reads_a_backlog_item_of_no_relation(self):
         self.out("add", "mine")  # 1
         self.assertEqual(self.out("backlog", "nothing to do with me"), "2")
         self.assertEqual([t["id"] for t in self.js("list", "--backlog", scope=1)], [2])
         self.assertEqual(self.js("show", "2", scope=1)["title"], "nothing to do with me")
+        self.assertEqual([t["id"] for t in self.js("list", scope=1)], [1])  # a plain list leaves it out
 
     def test_scope_changes_only_its_own(self):
         self.out("add", "dep")  # 1: what my task waits for

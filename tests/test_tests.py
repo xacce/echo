@@ -103,7 +103,7 @@ class SplitGroupsTests(unittest.TestCase):
 
     def test_each_test_without_a_group_is_its_own_group(self):
         self.assertEqual([len(u) for u in tests_script.group_units([unit("a"), unit("b")])], [1, 1])
-        self.assertEqual([t.group_key for t in [unit("a")]], [("fake", "fake:a")])  # no group: its id
+        self.assertEqual([t.group_key for t in [unit("a")]], [("fake", "a")])  # no group: its id in its adapter
 
     def test_a_groups_last_wall_time_weighs_it_in_the_split(self):
         # the tests are tiny; the heavy group is the one whose last run took 10s of setUpClass
@@ -123,7 +123,7 @@ class GroupCostTests(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             tests_script.print_group_costs(tests_script.group_costs(tests, results, run))
-        return out.getvalue().splitlines()
+        return [line for line in out.getvalue().splitlines() if line.startswith("group ") and ": " in line]
 
     def test_the_wall_time_against_the_tests_time_is_printed(self):
         run = tests_script.Run(None, tests_script.LIMITS)
@@ -401,7 +401,7 @@ class TestsBundleTests(unittest.TestCase):
                          ("fake", 1.2, 0.6))
         got = json.loads(self.run_tests("list", "--json", FAKE_GROUPS=groups).stdout)
         self.assertEqual({t["id"]: t["group"] for t in got},
-                         {"fake:b1": "fake:b1", "fake:t1": "g1", "fake:t2": "g1",
+                         {"fake:b1": "b1", "fake:t1": "g1", "fake:t2": "g1",
                           "fake:t3": "g2", "fake:t4": "g2"})
         self.assertIn("group g1  passed, 1 run", self.run_tests("list", FAKE_GROUPS=groups).stdout)
 
@@ -413,7 +413,7 @@ class TestsBundleTests(unittest.TestCase):
         r = self.run_tests("run", FAKE_GROUPS="t1=g1,t2=g1", FAKE_OVERHEAD="0.6")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.ran(), ["b1", "t1 t2"])  # the shared part first, then the exclusive group, whole
-        self.assertEqual([l for l in r.stdout.splitlines() if l.startswith("group ")],
+        self.assertEqual([l for l in r.stdout.splitlines() if l.startswith("group ") and ": " in l],
                          ["group g1: 0.8s wall, 0.2s tests"])
 
     def test_unclassified_tests_block_commit_and_run(self):

@@ -212,7 +212,7 @@ if sys.argv[1] == "list":
         for line in Path(f).read_text().splitlines():
             if line.strip():
                 tid, *tags = line.split()
-                items.append({"id": tid, "file": f, "group": tid, "tags": tags})
+                items.append({"id": tid, "file": f, "tags": tags})
     print(json.dumps(items))
 else:
     ids = Path(sys.argv[2]).read_text().split()

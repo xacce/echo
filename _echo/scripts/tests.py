@@ -174,8 +174,8 @@ class Test:
 
     @property
     def group_name(self) -> str:
-        """The group it runs in; without one its own: its id."""
-        return self.group or self.id
+        """The group it runs in, as its adapter names it; without one its own: its id there."""
+        return self.group or self.local_id
 
     @property
     def group_key(self) -> tuple[str, str]:

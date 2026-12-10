@@ -14,6 +14,11 @@ def _git(root: Path, *args: str) -> str:
     return r.stdout.strip()
 
 
+def git(root: Path, *args: str) -> str:
+    """`git -C ROOT ARGS`, its stdout stripped; a failure is an EchoError with git's message."""
+    return _git(root, *args)
+
+
 def head_sha(root: Path) -> str:
     return verify_sha(root, "HEAD")
 

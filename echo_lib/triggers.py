@@ -24,7 +24,7 @@ GIT_HOOKS = (
 STDIN_HOOKS = ("pre-push", "post-rewrite", "reference-transaction")
 ECHO_EVENTS = ("pre-pr", "post-pr", "slot-created", "slot-reserved", "slot-released", "task-created", "task-changed",
                "finding-added", "task-pre-move", "task-moved", "knowledge-changed",  # run by bundle scripts
-               "dictionary-changed", "bundles-changed")  # run by the core; never by git
+               "dictionary-changed", "bundles-changed", "new-version", "version-published")  # run by the core; never by git
 STUB_MARK = "# echo: trigger stub"
 
 
@@ -45,7 +45,7 @@ def check_trigger(name: str) -> None:
                         f"{', '.join('echo:' + e for e in ECHO_EVENTS)})")
 
 
-def _script_path(project, script: str) -> Path:
+def script_path(project, script: str) -> Path:
     p = (project.echo_dir / script).resolve()
     if project.echo_dir.resolve() not in p.parents or p.suffix != ".py":
         raise EchoError(f"script must be a .py file inside _echo/: {script!r}")
@@ -77,7 +77,7 @@ def save(project, bindings: list[Binding]) -> None:
 
 def add(project, binding: Binding) -> bool:
     check_trigger(binding.trigger)
-    _script_path(project, binding.script)
+    script_path(project, binding.script)
     bindings = load(project)
     if binding in bindings:
         return False
@@ -99,7 +99,7 @@ def run(project, trigger: str, hook_args: list[str], stdin: bytes = b"") -> list
     env = {**os.environ, "ECHO_TRIGGER": trigger, "ECHO_ROOT": str(project.root), "PYTHONIOENCODING": "utf-8"}
     errors = []
     for b in [b for b in load(project) if b.trigger == trigger]:
-        path = _script_path(project, b.script)
+        path = script_path(project, b.script)
         if not path.exists():
             errors.append(f"{b.script}: script not found")
             continue

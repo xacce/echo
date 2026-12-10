@@ -234,24 +234,45 @@ class TaskTests(unittest.TestCase):
         self.out("field", "4", "k", "v", scope=2)
         self.assertEqual([t["id"] for t in self.js("list", scope=2)], [1, 2, 4])
 
-    def test_scope_reads_deps_made_and_the_backlog(self):
-        self.out("add", "base")  # 1: a dependency of my task
+    def test_scope_reads_the_backlog_its_run_filed(self):
+        self.out("add", "work")  # 1: the task a run works on
+        self.out("add", "owner check", "--dep", "1")  # 2: its check, which waits for it
+        self.assertEqual(self.out("backlog", "a bug seen on the side", scope=1), "3")
+        self.assertEqual(self.out("backlog", "an idea from the run", scope=1), "4")
+        self.assertEqual(self.out("add", "filed by the run", scope=1), "5")
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog", scope=2)], [4, 3])
+        self.assertEqual(self.js("show", "3", scope=2)["title"], "a bug seen on the side")
+        self.assertEqual(self.js("show", "4", scope=2)["title"], "an idea from the run")
+        self.assertEqual(self.js("show", "5", scope=2)["title"], "filed by the run")  # made by a dependency
+
+    def test_scope_reads_a_backlog_item_of_no_relation(self):
+        self.out("add", "mine")  # 1
+        self.assertEqual(self.out("backlog", "nothing to do with me"), "2")
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog", scope=1)], [2])
+        self.assertEqual(self.js("show", "2", scope=1)["title"], "nothing to do with me")
+
+    def test_scope_changes_only_its_own(self):
+        self.out("add", "dep")  # 1: what my task waits for
         self.out("add", "mine", "--dep", "1")  # 2: the task I work on
-        self.out("add", "unrelated")  # 3: in no way mine
-        self.assertEqual(self.out("add", "filed by a run of the dep", scope=1), "4")
-        self.assertEqual(self.out("backlog", "a bug seen on the side"), "5")
-        self.assertEqual([t["id"] for t in self.js("list", scope=2)], [1, 2, 4, 5])
-        self.assertEqual(self.js("show", "4", scope=2)["title"], "filed by a run of the dep")
-        self.assertEqual([t["id"] for t in self.js("list", "--backlog", scope=2)], [5])
-        self.assertEqual(self.js("show", "5", scope=2)["title"], "a bug seen on the side")
-        self.assertIn("no task 3", self.run_tasks("show", "3", scope=2, check=False).stderr)
-        for args in (("label", "1", "x"), ("label", "4", "x"), ("label", "5", "x"), ("move", "5", "dropped"),
-                     ("section", "5", "result", "done"), ("finding", "5", "text")):
+        self.out("backlog", "an item")  # 3
+        self.assertEqual(self.out("add", "made by my run", scope=2), "4")
+        for args in (("edit", "1", "--title", "x"), ("label", "1", "x"), ("move", "1", "dropped"),
+                     ("section", "1", "result", "t"), ("edit", "3", "--title", "x"), ("label", "3", "x"),
+                     ("move", "3", "dropped"), ("section", "3", "result", "t"), ("finding", "3", "t")):
             r = self.run_tasks(*args, scope=2, check=False)
             self.assertEqual(r.returncode, 1, args)
             self.assertIn("only it and the tasks you made", r.stderr)
         self.out("label", "2", "x", scope=2)  # my own task still changes
-        self.out("label", "4", "x", scope=1)  # and so does what my run made
+        self.out("label", "4", "x", scope=2)  # and so does what my run made
+
+    def test_scope_hides_the_tasks_of_other_chains(self):
+        self.out("add", "mine")  # 1
+        self.out("add", "theirs")  # 2
+        self.out("add", "theirs too", "--dep", "2")  # 3
+        self.assertEqual(self.js("release", "3"), [2, 3])  # another chain, released
+        self.assertEqual([t["id"] for t in self.js("list", scope=1)], [1])
+        for tid in ("2", "3"):
+            self.assertIn(f"no task {tid}", self.run_tasks("show", tid, scope=1, check=False).stderr)
 
     def test_static_chain_takes_no_new_tasks(self):
         self.out("add", "API")

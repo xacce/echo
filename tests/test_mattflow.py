@@ -2798,6 +2798,12 @@ class MattFlowPlanTests(unittest.TestCase):
         self.assertIn("plan file is not valid JSON: plan.json: line 2, column 11", lines[0])
         self.assertEqual(calls, [])  # refused before any task is made
 
+    def test_a_valid_plan_still_plans(self):
+        code, err, calls = self.plan_calls({"name": "p", "unit": "u", "tasks": [
+            {"key": "a", "title": "A", "tier": "junior", "body": "x"}]})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(calls), 1)  # one task made
+
 
 if __name__ == "__main__":
     unittest.main()

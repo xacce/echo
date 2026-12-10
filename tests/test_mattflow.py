@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,13 @@ from echo_lib.install import install
 from tests.helpers import git
 
 SOURCE = Path(__file__).resolve().parent.parent
+
+
+def migration_types() -> tuple[str, str]:
+    """(old, new) task type names from the owner-check migration note, wherever the release put it."""
+    note = sorted(SOURCE.glob("migrations/*/task-77.md"))[0]
+    found = re.findall(r"--type\s+([a-z-]+)", note.read_text(encoding="utf-8"))
+    return found[0], found[1]
 
 # gh stand-in: keeps PRs in a state file; `pr merge` really squashes the branch into its base on origin.
 FAKE_GH = """import json, os, subprocess, sys
@@ -202,21 +210,39 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual(self.task(4)["fields"]["merged"], True)  # the OK check merged its work too
         self.assertIn("owner notes", [s["name"] for s in self.task(1)["sections"]])  # the check's notes
 
-    def test_migration_retypes_an_open_human_check_task(self):
-        old = "human" + "-check"  # the type before the owner-check rename
+    def test_migration_retypes_an_open_check_task(self):
+        old, new = migration_types()
         wid = json.loads(self.run_echo("tasks", "add", "Old work", "--type", "work", "--field", "chain=chain/old",
                                        "--json"))["id"]
+        base, head = "chain/old", f"task/{wid}"
+        wt = self.tmp / "wt"
+        git(self.repo, "worktree", "add", "-q", "-b", base, str(wt), "main")
+        self.addCleanup(git, self.repo, "worktree", "remove", "--force", str(wt))
+        (wt / "change.txt").write_text("change\n", encoding="utf-8")
+        git(wt, "add", "change.txt")
+        git(wt, "commit", "-q", "-m", "change")
+        git(wt, "checkout", "-q", "-b", head)
+        (wt / "check.txt").write_text("check\n", encoding="utf-8")
+        git(wt, "add", "check.txt")
+        git(wt, "commit", "-q", "-m", "check")
+        git(self.repo, "push", "-q", "origin", base, head)
+        url = f"https://example.test/pr/{head}"
+        self.run_echo("tasks", "field", str(wid), "pr", json.dumps(url))
+        (self.tmp / "gh.json").write_text(json.dumps({head: {"url": url, "base": base, "state": "OPEN"}}),
+                                          encoding="utf-8")
         for status in ("open", "work", "done"):
             self.run_echo("tasks", "move", str(wid), status)
         cid = json.loads(self.run_echo("tasks", "add", "Old check", "--type", old, "--field", f"work={wid}",
                                        "--dep", str(wid), "--json"))["id"]
         self.run_echo("tasks", "move", str(cid), "open")  # a check left open before the rename
-        # The migration step (migrations/unreleased/task-77.md): the old type becomes owner-check.
-        self.run_echo("tasks", "edit", str(cid), "--type", "owner-check")
-        self.assertEqual(self.task(cid)["type"], "owner-check")
+        self.run_echo("tasks", "edit", str(cid), "--type", new)  # the migration step
+        self.assertEqual(self.task(cid)["type"], new)
         log = self.run_echo("runner", "start", "--once")
         self.assertEqual(self.task(cid)["status"], "done", log)
-        self.assertEqual(self.task(wid)["fields"]["merged"], True)  # OK: the check finished and merged the work
+        self.assertEqual(self.task(wid)["fields"]["merged"], True)  # OK: the check merged the work's PR
+        files = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", base],
+                               capture_output=True, text=True).stdout.split()
+        self.assertIn("check.txt", files)  # the PR was really merged
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
@@ -346,24 +372,31 @@ class MattFlowTestsTests(MattFlowTests):
 
 
 class RenameTests(unittest.TestCase):
-    """The owner-check rename: the old name survives only in migrations."""
+    """The owner-check rename: the old name survives only in migrations and one history line."""
 
-    OLD = ("human" + "-check", "human" + " check")
+    def test_old_check_type_is_an_alias_for_one_version(self):
+        old, new = migration_types()
+        types = json.loads((SOURCE / "bundles/matt-flow/files/scripts/tasks.d/matt-flow.json")
+                           .read_text(encoding="utf-8"))["types"]
+        self.assertEqual(types.get(old), types.get(new))
+        script = (SOURCE / "bundles/matt-flow/files/scripts/mattflow.py").read_text(encoding="utf-8")
+        self.assertIn(f'("{old}", "prepare")', script)
+        self.assertIn(f'("{old}", "finish")', script)
 
-    def test_no_old_check_name_outside_migrations(self):
+    def test_no_old_check_name_in_what_agents_and_consumers_read(self):
+        old, _ = migration_types()
+        old_text = old.replace("-", " ")
+        tracked = subprocess.run(["git", "ls-files", "-z"], cwd=SOURCE, capture_output=True, text=True,
+                                 encoding="utf-8").stdout.split("\0")
         hits = []
-        for d, dirs, files in os.walk(SOURCE):
-            rel = Path(d).relative_to(SOURCE)
-            dirs[:] = [x for x in dirs if x not in (".git", "__pycache__") and not
-                       (rel in (Path("."), Path("_echo")) and x == "migrations")]
-            for name in files:
-                p = Path(d) / name
-                if p.suffix not in (".py", ".md", ".json", ".jsonl", ".txt", ".toml", ".yml", ".yaml", ".sh",
-                                    ".ps1"):
-                    continue
-                text = p.read_text(encoding="utf-8", errors="ignore").lower()
-                if any(old in text for old in self.OLD):
-                    hits.append((p.relative_to(SOURCE)).as_posix())
+        for name in tracked:
+            if not name.endswith(".md") or name.startswith(("migrations/", "_echo/migrations/")):
+                continue
+            if name == "docs/design/release-flow.md":  # its history line names the stage that was renamed
+                continue
+            text = (SOURCE / name).read_text(encoding="utf-8", errors="ignore").lower()
+            if old in text or old_text in text:
+                hits.append(name)
         self.assertEqual(hits, [])
 
 

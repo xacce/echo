@@ -2,13 +2,15 @@ bump: minor
 
 Bundle `matt-flow` 12: the task type `human-check` is `owner-check`, and the notes a check sends back live in the
 work task's section `owner notes` instead of `human check`. The stage reads the work as the person who will own the
-code; no person is involved, and the name now says so. Behaviour is unchanged.
+code; no person is involved, and the name now says so. Behaviour is unchanged. This version keeps `human-check` as
+an alias, so a check planned before the rename still prepares and finishes until it is retyped.
 
-    python _echo/echo.py bundle upgrade
+1. `python _echo/echo.py run runner stop` (a session that spans the upgrade must not lose its finish).
+2. `python _echo/echo.py bundle upgrade`.
+3. Retype the open check tasks (cleanup now that the alias runs them):
+   `python _echo/echo.py run tasks list --type human-check --status draft --status open --status work --status repeat --status blocked`
+   lists them; for each id, `python _echo/echo.py run tasks edit ID --type owner-check`.
+4. `python _echo/echo.py run runner start --detach`.
 
-Retype every open check task, so the runner still finds its script:
-`python _echo/echo.py run tasks list --type human-check` lists them; for each id,
-`python _echo/echo.py run tasks edit ID --type owner-check`. Notes a work task already has under `human check` stay
-there; new notes arrive as `owner notes`.
-
-Restart a running runner (`run runner stop`, then `run runner start --detach`).
+Notes a work task already has under `human check` stay there; when a check next sends CHANGES, the old section is
+removed as the new `owner notes` arrive.

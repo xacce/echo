@@ -30,7 +30,7 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
 - owner-check: an agent reads the work and writes its opinion (OK or CHANGES and the notes). CHANGES: the notes
   go into the work task as `owner notes` in a person's words, the work task repeats, the tests and the check
   reopen; at most 3 rounds. Then the work task's PR is merged into the chain's branch and its slot freed. Cache
-  TTL 5m (one prompt).
+  TTL 5m (one prompt). `human-check` is the old name of `owner-check`, kept one version so such tasks still run.
 - tests-slow: no model; in a slot on the chain's branch: the chain's tests (but very-slow) and every slow test.
   Failures go to the chain-end task as the section `slow tests`; done either way.
 - chain-end: in the same slot the agent makes sure everything works together and fixes what `slow tests` says;
@@ -607,6 +607,7 @@ def finish_check(data: dict) -> None:
     first, _, notes = opinion.partition("\n")
     if first.strip().upper().startswith("CHANGES") and rounds < MAX_ROUNDS and work["status"] == "done":
         tasks("section", str(work["id"]), "owner notes", notes.strip() or first)
+        settled(work, "human check")  # the heading this one replaces in a chain planned before the rename
         tasks("move", str(work["id"]), "repeat")
         for d in task["deps"]:  # the tests run again on the changed work, before the next check
             t = tasks("show", str(d))
@@ -681,6 +682,8 @@ def finish_end(data: dict) -> None:
 STEPS = {("work", "prepare"): prepare_work, ("work", "finish"): finish_work,
          ("tests", "prepare"): prepare_tests,
          ("owner-check", "prepare"): prepare_check, ("owner-check", "finish"): finish_check,
+         # one version after the rename: a check planned before it still prepares and finishes
+         ("human-check", "prepare"): prepare_check, ("human-check", "finish"): finish_check,
          ("tests-slow", "prepare"): prepare_slow,
          ("chain-end", "prepare"): prepare_end, ("chain-end", "finish"): finish_end}
 

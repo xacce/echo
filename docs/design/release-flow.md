@@ -99,7 +99,7 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - The runner makes a draft "make the tests faster" when fast and medium take over 70% of the release budget, or
   when groups' overhead grows.
 
-### Owner check
+### Owner check (was `human-check`)
 
 The stage is an agent that reads the work as the person who will own the code and writes OK or CHANGES with
 notes. The notes reach the work agent as a teammate's words (the wording rule in tasks.md stays). No person is

@@ -3,6 +3,7 @@
   "work": "scripts/mattflow.py",
   "tests": "scripts/mattflow.py",
   "owner-check": "scripts/mattflow.py",
+  "human-check": "scripts/mattflow.py",
   "tests-slow": "scripts/mattflow.py",
   "chain-end": "scripts/mattflow.py"
  }

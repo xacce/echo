@@ -1,1 +1,2 @@
 {"time": "2026-12-10T00:03:35+00:00", "sha": "78bc34d8df3acd2aedea5c5ebeddff4560cd8949", "areas": ["bundles"], "tags": ["code", "migration", "tests", "feature"], "served": [["*", "code"], ["*", "migration"], ["*", "tests"], ["bundles", null], ["bundles", "code"]], "missing": [["bundles", "feature"]]}
+{"time": "2026-12-10T00:23:22+00:00", "sha": "708bdeb827eddbd5311944ea2f33f07b9c1c9b70", "areas": ["tasks"], "tags": ["merge", "code"], "served": [["*", "merge"], ["*", "code"], ["tasks", null]], "missing": []}

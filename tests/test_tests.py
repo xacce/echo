@@ -80,15 +80,19 @@ def make(tid: str, group: str = "") -> "script.Test":
     return script.Test(f"fake:{tid}", "fake", "f.fake", frozenset(), script.Speed("fast", 0.1, 5), group)
 
 
-# An adapter that breaks the contract: no id, a repeated id, a file that is not there, no seconds in the report.
-BAD_ADAPTER = """import json, sys
-from pathlib import Path
-if sys.argv[1] == "list":
-    print(json.dumps([{"file": "base.fake"}, {"id": "d", "file": "base.fake"},
-                      {"id": "d", "file": "missing.fake"}]))
-else:
-    Path(sys.argv[3]).write_text(json.dumps({"d": {"result": "passed"}}))
-"""
+# An adapter's source: `list` prints LISTING, `run` writes REPORT, both Python expressions (a contract test sets one
+# of them wrong on purpose).
+GOOD_LIST = 'json.dumps([{"id": "d", "file": "base.fake"}])'
+GOOD_REPORT = 'json.dumps({"d": {"result": "passed", "seconds": 0.1}})'
+
+
+def adapter_source(listing: str, report: str = GOOD_REPORT) -> str:
+    return ("import json, sys\n"
+            "from pathlib import Path\n"
+            "if sys.argv[1] == \"list\":\n"
+            f"    print({listing})\n"
+            "else:\n"
+            f"    Path(sys.argv[3]).write_text({report})\n")
 
 
 class AdapterFoldersTests(unittest.TestCase):
@@ -714,17 +718,24 @@ class TestsBundleTests(unittest.TestCase):
         (d / f"{name}.py").write_text(text, encoding="utf-8")
         return d / f"{name}.py"
 
-    def test_a_projects_own_adapter_lives_outside_echo(self):
-        """`echo-tests/adapters/`: tests.py runs it, and install and bundle upgrade never write there."""
+    def own_adapter(self) -> Path:
+        """`echo-tests/adapters/own.py` on `own.fake`, committed: a project's own adapter, outside _echo."""
         path = self.project_adapter("own")
         self.write("own.fake", "o1\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "own adapter")
-        before = path.read_text(encoding="utf-8")
+        return path
+
+    def test_a_projects_own_adapter_is_found_and_its_tests_listed(self):
+        self.own_adapter()
+        self.assertIn("own:o1  new (no time yet)", self.run_tests("list").stdout)
         r = self.run_tests("run")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.ran(), ["b1", "o1"])  # one call per adapter: echo's fake and the project's own
-        self.assertIn("own:o1  new", self.run_tests("list").stdout)
+
+    def test_install_and_bundle_upgrade_leave_the_projects_adapters_alone(self):
+        path = self.own_adapter()
+        before = path.read_text(encoding="utf-8")
         for args in (("install", "."), ("bundle", "upgrade")):
             r = self.echo(*args)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -756,18 +767,47 @@ class TestsBundleTests(unittest.TestCase):
                       r.stdout)
         self.assertEqual(self.ran(), ["b1"])  # it runs one listed test; that test's result does not matter
 
-    def test_adapter_check_says_what_an_adapter_breaks(self):
-        self.project_adapter("bad", BAD_ADAPTER)
-        r = self.run_tests("adapter", "check", "bad")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("list: item 0 has no id", r.stderr)
-        self.assertIn("list: id d is listed 2 times", r.stderr)
-        self.assertIn("list: d: no such file: missing.fake", r.stderr)
-        self.assertIn("run d: no seconds (a number)", r.stderr)
-        self.project_adapter("nojson", "print('hello')\n")
-        r = self.run_tests("adapter", "check", "nojson")
+    def check_of(self, source: str) -> subprocess.CompletedProcess:
+        self.project_adapter("bad", source)
+        return self.run_tests("adapter", "check", "bad")
+
+    def test_adapter_check_names_a_list_that_is_not_json(self):
+        r = self.check_of(adapter_source("'hello'"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("list: stdout is not JSON", r.stderr)
+
+    def test_adapter_check_names_a_test_without_an_id(self):
+        r = self.check_of(adapter_source('json.dumps([{"file": "base.fake"}])'))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("list: item 0 has no id", r.stderr)
+
+    def test_adapter_check_names_a_test_without_a_file(self):
+        r = self.check_of(adapter_source('json.dumps([{"id": "d", "file": "missing.fake"}])'))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("list: d: no such file: missing.fake", r.stderr)
+
+    def test_adapter_check_names_a_repeated_id(self):
+        r = self.check_of(adapter_source('json.dumps([{"id": "d", "file": "base.fake"},'
+                                         '{"id": "d", "file": "base.fake"}])'))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("list: id d is listed 2 times", r.stderr)
+
+    def test_adapter_check_names_a_report_that_is_not_json(self):
+        r = self.check_of(adapter_source(GOOD_LIST, "'not json'"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("run d: the report is not JSON", r.stderr)
+
+    def test_adapter_check_names_a_report_without_the_test(self):
+        r = self.check_of(adapter_source(GOOD_LIST, "json.dumps({})"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("run d: the report has no result for the id it was given", r.stderr)
+
+    def test_adapter_check_names_a_report_without_seconds(self):
+        r = self.check_of(adapter_source(GOOD_LIST, 'json.dumps({"d": {"result": "passed"}})'))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("run d: no seconds (a number)", r.stderr)
+
+    def test_adapter_check_names_an_adapter_that_is_not_there(self):
         r = self.run_tests("adapter", "check", "nothing")
         self.assertEqual(r.returncode, 1)
         self.assertIn("no adapter nothing in ", r.stderr)

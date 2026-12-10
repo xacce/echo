@@ -1714,6 +1714,18 @@ class AfterMergeTests(unittest.TestCase):
         self.assertIn("not mergeable", [c for c in self.calls if c[:3] == ("section", "8", "merge")][0][3])
         self.assertEqual(self.moves(), [("move", "8", "repeat"), ("move", "9", "open"), ("move", "10", "open")])
 
+    def test_the_fifth_refusal_blocks_land(self):
+        self.why, self.land["fields"]["merge_attempts"] = "gh pr merge: status check", 4
+        self.run_land()
+        (move,) = self.moves()
+        self.assertEqual(move[:3], ("move", "10", "blocked"))
+        self.assertIn("could not be merged 5 times", move[4])
+        self.assertEqual(self.field(8, "merged"), [])
+
+    def test_no_holder_or_gate_is_left_the_keys_do_it(self):
+        for name in ("merge_holder", "release_gate", "release_holder", "HOLDING", "waiting"):
+            self.assertFalse(hasattr(self.flow, name), name)
+
     def test_a_closed_pr_blocks_land(self):
         self.states = ["CLOSED"]
         self.run_land()
@@ -3082,8 +3094,32 @@ class MattFlowKeysTests(unittest.TestCase):
         for t in (b_merge, b_post):
             self.done(t)
             self.take()
+        self.end_run(b_land)  # refused by GitHub: tried again later (open), the key still held
+        self.store.move(b_land, "open")
+        self.assertEqual(self.waits(release), f"waits for dev held by #{b_land}")
+        self.assertEqual(self.take(), [b_land])
+        self.end_run(b_land)  # the fifth refusal: blocked, still holding
+        self.store.move(b_land, "blocked")
+        self.assertEqual(self.take(), [])
+        self.assertEqual(self.waits(release), f"waits for dev held by #{b_land}")
+        self.store.move(b_land, "open")  # a person fixed it
+        self.assertEqual(self.take(), [b_land])
         self.done(b_land)
         self.assertEqual(self.take(), [release])
+
+    def test_a_release_running_holds_off_the_merges_of_both_chains(self):
+        release = self.add("Release", "release")
+        self.release(release)
+        self.assertEqual(self.take(), [release])
+        a, b = self.chain("a"), self.chain("b")
+        self.assertEqual(self.take(), [a[0], b[0]])
+        self.done(a[0])
+        self.done(b[0])
+        self.assertEqual(self.take(), [])
+        self.assertEqual([self.waits(t[1]) for t in (a, b)], [f"waits for dev held by #{release}"] * 2)
+        self.done(release)
+        self.assertEqual(self.take(), [a[1]])
+        self.assertEqual(self.waits(b[1]), f"waits for dev held by #{a[1]}")
 
     def test_a_release_holds_dev_and_staging_until_it_is_dropped_blocked_too(self):
         release = self.add("Release", "release")

@@ -301,7 +301,7 @@ class ExclusionTests(unittest.TestCase):
         refused = self.cli("field", "3", "exclusive", "two words", check=False)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("no spaces or commas", refused.stdout + refused.stderr)
-        self.cli("release", "2", "--exclusive", "deploy", "--exclusive", "db")
+        self.cli("release", "2", "--dynamic", "--exclusive", "deploy", "--exclusive", "db")  # takes D below
         self.cli("release", "3")
         self.assertIn("chain #2: db, deploy", self.cli("chain", "1", "exclusive").stdout)
         self.cli("chain", "2", "exclusive", "db", "--remove")
@@ -313,8 +313,7 @@ class ExclusionTests(unittest.TestCase):
         self.assertIn("exclusive: db", shown)
         self.assertIn("waits for db held by #1", shown)
         self.assertIn("db: held by #1", self.cli("exclusive").stdout)
-        self.cli("add", "D", "--tier", "middle", "--dep", "1", "--field", "exclusive=db")
-        self.cli("release", "4")
+        self.cli("add", "D", "--tier", "middle", "--dep", "1", "--field", "exclusive=db")  # joins chain 2, open
         self.assertIn("db handed over from #1", self.cli("show", "4").stdout)  # A started: D holds db after it
         table = json.loads(self.cli("exclusive", "--json").stdout)
         self.assertEqual(next(k for k in table if k["key"] == "db")["waiting"], [3])

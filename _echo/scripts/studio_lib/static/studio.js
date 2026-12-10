@@ -7,7 +7,7 @@ const url = new URLSearchParams(location.search);
 const S = {
   runners: [], selected: url.get("root") || localStorage.getItem("runner"), tab: url.get("tab") || "overview",
   task: Number(url.get("task")) || null, busy: false, output: "",
-  detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null, tests: null,
+  detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null, tests: null, testSort: ["actuality", 1],
   f: {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false},
 };
 
@@ -495,7 +495,15 @@ function renderTask() {
   d.scrollTop = top;
 }
 
-// --- tests: each with its measured speed and the median of the runs it comes from ---
+// --- tests: group, measured speed, actuality on dev, last run and its commit; sortable ---
+
+const SPEEDS = ["fast", "medium", "slow", "very-slow"];
+const TEST_COLS = {
+  id: ["Test", (t) => t.id], group: ["Group", (t) => t.group || ""],
+  speed: ["Speed", (t) => t.speed ? SPEEDS.indexOf(t.speed) : SPEEDS.length],
+  actuality: ["Actuality", (t) => t.actuality ?? 0],
+  last: ["Last run", (t) => t.last && t.last.at ? Date.parse(t.last.at) || 0 : 0],
+};
 
 async function loadTests() {
   if (!S.selected || S.tab !== "tests" || document.hidden && S.tests) return;
@@ -507,6 +515,14 @@ async function loadTests() {
   if (S.tab === "tests") renderBody(false);
 }
 
+function sortedTests(list) {
+  const [key, dir] = S.testSort, get = TEST_COLS[key][1];
+  return list.map((t, i) => [t, i]).sort(([a, i], [b, j]) => {
+    const x = get(a), y = get(b);
+    return (x < y ? -1 : x > y ? 1 : 0) * dir || i - j;
+  }).map(([t]) => t);
+}
+
 function renderTests(body) {
   const d = S.tests;
   if (!d) { body.innerHTML = `<div class="empty dim">Loading…</div>`; loadTests(); return; }
@@ -514,14 +530,27 @@ function renderTests(body) {
   if (d.tests && d.tests.error) { body.innerHTML = `<section class="part err">${esc(d.tests.error)}</section>`; return; }
   const list = Array.isArray(d.tests) ? d.tests : [], counts = {};
   for (const t of list) counts[t.speed || "new"] = (counts[t.speed || "new"] || 0) + 1;
-  body.innerHTML = `<div class="count dim">${list.length} tests · ${["fast", "medium", "slow", "very-slow", "new"]
+  const branch = list.length ? list[0].branch : "dev", [key, dir] = S.testSort;
+  const head = Object.entries(TEST_COLS).map(([k, [name]]) =>
+    `<th class="sort" data-sort="${k}">${name}${k === key ? (dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("");
+  body.innerHTML = `<div class="count dim">${list.length} tests · ${[...SPEEDS, "new"]
       .filter((s) => counts[s]).map((s) => `${s} ${counts[s]}`).join(" · ")}
-    · speed: the median of the last load-adjusted times</div>
-    <table class="tasks"><tr><th>Test</th><th>Speed</th><th>Median</th><th>Of runs</th><th>State</th><th>Tags</th></tr>
-    ${list.map((t) => `<tr><td class="mono">${esc(t.id)}${t.problems.length ? `<div class="dim" style="color:#ef4444">${esc(t.problems.join("; "))}</div>` : ""}</td>
-      <td>${esc(t.speed || "new")}</td><td class="dim">${t.median === null ? "" : `${t.median.toFixed(2)}s`}</td>
-      <td class="dim">${t.measured} of ${t.runs}</td><td class="dim">${esc(t.state)}</td>
-      <td>${t.tags.map((x) => `<span class="tag">${esc(x)}</span>`).join("")}</td></tr>`).join("")}</table>`;
+    · speed: the median of the last load-adjusted times · actuality on ${esc(branch)}: 0 = not proven there, 1 = just run</div>
+    <table class="tasks"><tr>${head}<th>Tags</th></tr>
+    ${sortedTests(list).map((t) => {
+      const l = t.last;
+      return `<tr><td class="mono">${esc(t.id)}${t.problems.length ? `<div class="dim" style="color:#ef4444">${esc(t.problems.join("; "))}</div>` : ""}</td>
+      <td class="dim mono">${esc(t.group || "")}</td>
+      <td title="${t.median === null ? "not measured" : `median ${t.median.toFixed(2)}s of ${t.measured} of ${t.runs} runs`}">${esc(t.speed || "new")}</td>
+      <td>${Number(t.actuality).toFixed(2)}</td>
+      <td class="dim">${l ? `${pill(l.result)} ${esc(ago(l.at))} <span class="mono">${esc(String(l.commit).slice(0, 10))}</span>` : "never run"}</td>
+      <td>${t.tags.map((x) => `<span class="tag">${esc(x)}</span>`).join("")}</td></tr>`;
+    }).join("")}</table>`;
+  for (const th of body.querySelectorAll("th.sort")) th.onclick = () => {
+    const k = th.dataset.sort;
+    S.testSort = [k, k === S.testSort[0] ? -S.testSort[1] : 1];
+    renderBody(false);
+  };
 }
 
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.task) closeTask(); });

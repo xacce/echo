@@ -132,6 +132,8 @@ class StudioServerTests(unittest.TestCase):
                           "tags": ["perf"]})
         self.assertIn("speed tag fast", t1["problems"][0])
         self.assertEqual((t2["speed"], t2["median"], t2["state"]), (None, None, "never"))
+        self.assertEqual((t1["group"], t1["last"]["result"], t2["last"]), ("", "passed", None))  # the tab's columns
+        self.assertEqual((t1["actuality"], t1["branch"]), (0.0, "main"))
         self.assertEqual(request(self.port, "GET", "/api/tests?root=nowhere")[0], 404)
 
     def test_backlog_items_reach_the_page(self):

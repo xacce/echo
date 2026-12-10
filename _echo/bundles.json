@@ -224,12 +224,12 @@
    "file:scripts/studio_lib/client.py": "f517aaac8c82b5b0",
    "file:scripts/studio_lib/detach.py": "10496b0489d9265c",
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
-   "file:scripts/studio_lib/server.py": "def2f0268ddaf3a3",
+   "file:scripts/studio_lib/server.py": "a8236755378925a7",
    "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
-   "file:scripts/studio_lib/static/studio.css": "32b1a04a7ee3ec4d",
-   "file:scripts/studio_lib/static/studio.js": "a8f264f3b320c79a"
+   "file:scripts/studio_lib/static/studio.css": "de180b8f47ae4b42",
+   "file:scripts/studio_lib/static/studio.js": "604a60e12a19c626"
   },
-  "version": "6"
+  "version": "7"
  },
  "tasks": {
   "includes": [
@@ -254,15 +254,15 @@
    "pr"
   ],
   "items": {
-   "file:knowledge/tests.md": "3de6205313890061",
+   "file:knowledge/tests.md": "cabfedb5d10e9595",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "89733cec43552694",
+   "file:scripts/tests.py": "35f5e6950ca0043d",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "tests-python": {
   "includes": [

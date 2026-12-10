@@ -442,12 +442,18 @@ class TestsBundleTests(unittest.TestCase):
     def test_the_cost_of_a_group_is_printed_and_kept(self):
         self.commit("more.fake", "t1 group=G\nt2 group=G\nt3 group=H\nt4\n")
         self.assertIn("fake:t1  new (no time yet)  []  group G  never, 0 runs", self.run_tests("list").stdout)
+        rows = lambda: {t["id"]: t for t in json.loads(self.run_tests("list", "--json").stdout)}  # noqa: E731
+        self.assertEqual((rows()["fake:t1"]["group"], rows()["fake:t4"]["group"], rows()["fake:t1"]["last"]),
+                         ("G", "", None))
         none = self.run_tests("groups")  # nothing known yet: no numbers, no error
         self.assertEqual((none.returncode, none.stdout), (0, ""))
         r = self.run_tests("run", FAKE_GROUP_SECONDS="G=4,H=0.5", FAKE_SECONDS="t1=0.5,t2=0.5,t3=0.1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead", r.stdout)
         self.assertNotIn("fake:H", r.stdout)  # prepared in under a second: not worth a line
+        last = rows()["fake:t3"]["last"]  # the list's JSON, which Studio shows: the last run and its commit
+        self.assertEqual((last["result"], last["commit"], last["seconds"] is not None, bool(last["at"])),
+                         ("passed", out(self.repo, "rev-parse", "HEAD").strip(), True, True))
         shown = self.run_tests("groups", "--id", "fake:t2", "--id", "fake:t4").stdout  # t4: no group, no time
         self.assertEqual(shown.splitlines(), ["fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead"])
         self.assertIn("fake:H: 0.5s wall", self.run_tests("groups", "--id", "fake:t3", "--all").stdout)

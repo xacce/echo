@@ -125,7 +125,7 @@ class HookTests(unittest.TestCase):
         """Binds echo:bundles-changed to a script that counts its runs and fails; returns the count.
         The binding is not committed: it rides every checkout, merge and rebase."""
         log = self.root / ".git" / "fired.log"
-        s = write_check(self.root, "fired.py", "import sys\nopen(sys.argv[1], 'a').write('fired\n')\nsys.exit('boom')")
+        s = write_check(self.root, "fired.py", "import sys\nprint('fired', file=open(sys.argv[1], 'a'))\nsys.exit('boom')")
         triggers.add(self.proj, Binding("echo:bundles-changed", s, (log.as_posix(),)))
         return lambda: log.read_text(encoding="utf-8").count("fired") if log.exists() else 0
 

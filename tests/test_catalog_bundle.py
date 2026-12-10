@@ -95,7 +95,7 @@ class AreaMappingTests(unittest.TestCase):
         self.assertIn("Tests live in tests/.", self.prompt("--area", "tests", "--tag", "code"))
 
     def test_existing_project_area_keeps_its_description(self):
-        echo(self.root, "bundle", "install", "catalog")
+        bundles.install(self.proj, self.src, "catalog")  # from the same source the upgrade compares with
         self.assertEqual(echo(self.root, "area", "add", "qa", "Our QA.").returncode, 0)
         bundles.install(self.proj, self.src, "kit", areas={"tests": "qa"})
         self.assertEqual(self.proj.areas().description("qa"), "Our QA.")

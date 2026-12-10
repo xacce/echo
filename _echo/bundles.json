@@ -71,7 +71,7 @@
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound"
   },
-  "version": "14"
+  "version": "15"
  },
  "mattpocock-skills": {
   "includes": [
@@ -204,7 +204,7 @@
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
    "file:scripts/runner_lib/loop.py": "6d7369c643ffc6fe"
   },
-  "version": "14"
+  "version": "15"
  },
  "slots": {
   "includes": [
@@ -217,7 +217,7 @@
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "11"
+  "version": "12"
  },
  "studio": {
   "includes": [],
@@ -233,7 +233,7 @@
    "file:scripts/studio_lib/static/studio.css": "7a32b4244d7b9947",
    "file:scripts/studio_lib/static/studio.js": "1851df3cf6cc108d"
   },
-  "version": "9"
+  "version": "10"
  },
  "tasks": {
   "includes": [
@@ -251,7 +251,7 @@
    "file:skills/tasks/SKILL.md": "3ea45154f35aaf52",
    "skill:tasks tasks *": "bound"
   },
-  "version": "11"
+  "version": "12"
  },
  "tests": {
   "includes": [

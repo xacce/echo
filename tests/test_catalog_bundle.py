@@ -73,7 +73,7 @@ class AreaMappingTests(unittest.TestCase):
         r = echo(self.root, "prompt", "--no-count", "--area", "tests")
         self.assertEqual(r.returncode, 0, r.stderr)  # a failed script never fails prompt
         self.assertIn("echo: echo:bundles-changed failed (ignored): checks/fired.py: boom", r.stderr)
-        self.prompt("--area", "tests")
+        self.assertEqual(triggers.fire_if_bundles_changed(self.proj), [])  # prompt wrote the state it saw
         self.assertEqual(log.read_text(encoding="utf-8"), "fired\n")
 
     def test_bundle_area_goes_where_the_consumer_says(self):

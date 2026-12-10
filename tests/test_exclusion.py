@@ -1,4 +1,5 @@
-"""Exclusion keys (docs/design/exclusion.md): the store's holders and the runner's `take()`, in process, and the CLI."""
+"""Exclusion keys (docs/design/exclusion.md): the store's holders and the runner's `take()`, in process, the CLI,
+and one run of the runner as a process."""
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ from unittest import mock
 
 from echo_lib.install import install
 from tests.helpers import git
+from tests import test_runner
 
 SOURCE = Path(__file__).resolve().parent.parent
 TIERS = {t: {"agent": "script", "model": "agent.py"} for t in ("junior", "middle", "senior")}
@@ -318,3 +320,35 @@ class ExclusionTests(unittest.TestCase):
         self.assertEqual(next(k for k in table if k["key"] == "db")["waiting"], [3])
         scoped = self.cli("chain", "2", "exclusive", "x", scope=1, check=False)
         self.assertNotEqual(scoped.returncode, 0)  # a task run gives no chain keys
+
+
+class RunnerProcessExclusionTests(unittest.TestCase):
+    """The runner as a process, with test_runner's install, fake agent and slow type (borrowed, not inherited: its
+    tests stay in test_runner)."""
+    _borrowed = test_runner.RunnerTests
+    setUpClass = classmethod(_borrowed.setUpClass.__func__)
+    setUp, configure, env, echo, tasks, task, add, wait = (
+        _borrowed.setUp, _borrowed.configure, _borrowed.env, _borrowed.echo, _borrowed.tasks, _borrowed.task,
+        _borrowed.add, _borrowed.wait)
+    calls, events_now, slow_type, holding, status, bg = (
+        _borrowed.calls, _borrowed.events_now, _borrowed.slow_type, _borrowed.holding, _borrowed.status,
+        _borrowed.bg)
+
+    def test_a_task_waits_for_a_key_held_until_the_holder_s_finish_ends(self):
+        self.slow_type()
+        self.add("A", "--type", "slow", "--field", "exclusive=db")
+        self.add("B", "--field", "exclusive=db")
+        self.tasks("release", "1")
+        self.tasks("release", "2")
+        p = self.bg()
+        self.wait(lambda: self.holding(), "the finish of A to start")
+        self.assertEqual(self.task(1)["status"], "done")  # done by its agent; its finish still runs
+        self.wait(lambda: "excluded" in self.events_now(2), "B to be held back")
+        self.assertIn("waits for db held by #1", self.tasks("show", "2"))
+        self.assertEqual(self.status()["exclusive"][0]["waiting"], [2])
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.gate.touch()
+        self.wait(lambda: self.task(2)["status"] == "done", "B to run once A's finish ended")
+        self.assertEqual([c["task"] for c in self.calls()], [1, 2])
+        self.echo("runner", "stop")
+        p.wait(timeout=60)

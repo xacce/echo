@@ -67,15 +67,36 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual((p.branch("dev"), p.branch("staging")), ("develop", main))
         p.save_config({"branches": {"dev": "develop", "staging": "release/next"}})
         self.assertEqual(p.branch("staging"), "release/next")
+        p.save_config({"branches": {"dev": "release/dev"}})  # a slash is a branch name too
+        self.assertEqual(p.branch("dev"), "release/dev")
+
+    def test_a_role_this_core_does_not_know_is_left_alone(self):
+        p = Project(self.root)
+        p.save_config({"branches": {"dev": "develop", "future": "x"}})
+        self.assertEqual(p.branch("dev"), "develop")
 
     def test_bad_branches_setting_fails(self):
         p = Project(self.root)
-        for bad in ("dev", {"stagin": "x"}, {"dev": ""}, {"dev": 3}, {"dev": None}, {"dev": " dev"}, {"dev": "-x"},
+        for bad in ("dev", {"dev": ""}, {"dev": 3}, {"dev": None}, {"dev": " dev"}, {"dev": "-x"},
                     {"dev": "a b"}, {"dev": "origin/dev"}, {"dev": "refs/heads/dev"}, {"dev": "@{-1}"},
                     {"dev": "a..b"}):
             p.save_config({"branches": bad})
             with self.assertRaisesRegex(EchoError, "branches", msg=repr(bad)):
                 p.branch("dev")
+
+    def test_a_known_role_is_checked_even_when_another_is_read(self):
+        p = Project(self.root)
+        p.save_config({"branches": {"dev": "develop", "staging": "-x"}})
+        with self.assertRaisesRegex(EchoError, r"branches\.staging"):
+            p.branch("dev")
+
+    def test_fetch_branch_tells_a_missing_branch_from_an_unreachable_origin(self):
+        from echo_lib import gitinfo
+        from tests.helpers import git as git_cmd
+        root = make_git_dir(self)
+        git_cmd(root, "remote", "add", "origin", str(root / "nowhere.git"))
+        with self.assertRaisesRegex(EchoError, "cannot read origin"):
+            gitinfo.fetch_branch(root, "dev")
 
 
 if __name__ == "__main__":

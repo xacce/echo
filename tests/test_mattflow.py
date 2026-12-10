@@ -219,7 +219,7 @@ class MattFlowDevBranchTests(MattFlowTests):
 class MattFlowLocalChainTests(unittest.TestCase):
     """No origin: the chain's branch is made from the dev branch, not from what the main checkout has checked out."""
 
-    def test_chain_branch_starts_from_the_dev_branch(self):
+    def repo_with(self, branches: str) -> Path:
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         repo = Path(tmp.name).resolve() / "repo"
@@ -228,9 +228,13 @@ class MattFlowLocalChainTests(unittest.TestCase):
         for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
             git(repo, "config", k, v)
         install(SOURCE, repo, ["matt-flow"])
-        (repo / "_echo/config.json").write_text('{"branches": {"dev": "develop"}}', encoding="utf-8")
+        (repo / "_echo/config.json").write_text(branches, encoding="utf-8")
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "-m", "echo")
+        return repo
+
+    def test_chain_branch_starts_from_the_dev_branch(self):
+        repo = self.repo_with('{"branches": {"dev": "develop"}}')
         git(repo, "switch", "-q", "-c", "develop")
         (repo / "dev-only.txt").write_text("x\n", encoding="utf-8")
         git(repo, "add", "dev-only.txt")
@@ -243,6 +247,15 @@ class MattFlowLocalChainTests(unittest.TestCase):
         tip = lambda b: subprocess.run(["git", "-C", str(repo), "rev-parse", b], capture_output=True,
                                        text=True).stdout
         self.assertEqual(tip("chain/x"), tip("develop"))
+
+    def test_a_missing_local_dev_branch_says_how_to_create_it(self):
+        repo = self.repo_with('{"branches": {"dev": "develop"}}')
+        code = "import mattflow; mattflow.ensure_chain('chain/x')"
+        r = subprocess.run([sys.executable, "-c", code], cwd=repo / "_echo/scripts", capture_output=True, text=True,
+                           env={**os.environ, "ECHO_ROOT": str(repo), "PYTHONPATH": "."}, timeout=120)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) does not exist: "
+                      "`git branch develop main` creates it", r.stderr)
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;

@@ -241,16 +241,21 @@ class Project:
         branches = self.config().get("branches", {})
         if not isinstance(branches, dict):
             raise EchoError("_echo/config.json: branches must be an object")
-        unknown = sorted(set(branches) - set(BRANCH_ROLES))
-        if unknown:
-            raise EchoError(f"_echo/config.json: branches has unknown keys {unknown}; only {list(BRANCH_ROLES)}")
+        # Every role this core knows is checked, so a typo in staging fails where dev is read. A role a newer
+        # config names but this core does not read yet is left alone: an old core must run a newer config.
+        for role, name in branches.items():
+            if role in BRANCH_ROLES:
+                self._branch_name(role, name)
         if which not in branches:
             return gitinfo.main_branch(self.root)
-        name = branches[which]
+        return branches[which]
+
+    @staticmethod
+    def _branch_name(role: str, name) -> str:
         if (not isinstance(name, str) or not name or name != name.strip() or name.startswith(("-", "refs/", "origin/"))
                 or "@{" in name or subprocess.run(["git", "check-ref-format", "--branch", name],
                                                   capture_output=True).returncode != 0):
-            raise EchoError(f"_echo/config.json: branches.{which} must be a branch name (no leading -, no "
+            raise EchoError(f"_echo/config.json: branches.{role} must be a branch name (no leading -, no "
                             f"refs/ or origin/ prefix), not {name!r}")
         return name
 

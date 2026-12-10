@@ -78,10 +78,22 @@ def main_branch(root: Path) -> str:
 
 
 def fetch_branch(root: Path, branch: str, role: str = "dev") -> str:
-    """Fetches `branch` from origin and returns `origin/BRANCH`; says what to do when origin lacks it."""
-    if not _quiet(root, "ls-remote", "--heads", "origin", branch):
+    """Fetches `branch` from origin into `origin/BRANCH` and returns that ref; says what to do when origin lacks it."""
+    try:
+        r = subprocess.run(["git", "-C", str(root), "ls-remote", "--heads", "origin", branch],
+                           capture_output=True, text=True)
+    except FileNotFoundError:
+        raise EchoError("git not found")
+    if r.returncode != 0:  # offline, logged out, no such remote: pushing is the wrong fix
+        raise EchoError(f"cannot read origin while looking for the {role} branch '{branch}' "
+                        f"(`branches.{role}` in _echo/config.json): {(r.stderr or r.stdout).strip()}")
+    if not r.stdout.strip():
         start = f"origin/{origin_default(root) or '<the main branch>'}"
         raise EchoError(f"the {role} branch '{branch}' (`branches.{role}` in _echo/config.json) is not on origin: "
                         f"`git fetch origin && git push origin {start}:refs/heads/{branch}` creates it")
-    _git(root, "fetch", "-q", "origin", branch)
+    # An explicit refspec also makes origin/<branch> in a single-branch clone, where `git fetch origin BRANCH` does not.
+    r = subprocess.run(["git", "-C", str(root), "fetch", "-q", "origin",
+                        f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise EchoError(f"cannot fetch the {role} branch '{branch}' from origin: {(r.stderr or r.stdout).strip()}")
     return f"origin/{branch}"

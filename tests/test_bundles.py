@@ -47,10 +47,12 @@ class CatalogTests(unittest.TestCase):
                     triggers=[["git:pre-commit", "checks/missing.py"], ["git:nope", "checks/k.py"]],
                     files={"checks/k.py": "", "other/z.txt": "", "knowledge/k.md": "server\ncommon\n## t\ntext\n"})
         make_bundle(self.src, "d", version="")
+        make_bundle(self.src, "e", requires={"nope": "1", "a": "x"})
         errs = "\n".join(bundles.validate(self.src))
         for part in ("include cycle", "unknown bundle 'nope'", "tag x: description 60 > 50", "bad tag name",
                      "'checks/missing.py' is not delivered", "unknown trigger 'git:nope'", "other/z.txt: must be under",
-                     "include 'catalog'", "no catalog bundle in the source", "bundles/d: version and description are required"):
+                     "include 'catalog'", "no catalog bundle in the source", "bundles/d: version and description are required",
+                     "requires unknown bundle 'nope'", "requires a 'x': expected a version"):
             self.assertIn(part, errs)
 
 
@@ -90,6 +92,12 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(sorted(self.record()), ["base", "catalog", "rules"])
         self.assertIn("- `perf`: Performance work.", index.render(self.proj))
         self.assertEqual(bundles.install(self.proj, self.src, "rules"), ["rules is already installed"])
+
+    def test_a_requirement_is_checked_before_anything_changes(self):
+        make_bundle(self.src, "rules", includes=["base"], requires={"base": "99"})
+        with self.assertRaisesRegex(EchoError, "requires base 99"):
+            bundles.install(self.proj, self.src, "rules")
+        self.assertEqual(self.record(), {})  # not even base was installed
 
     def test_upgrade_applies_untouched_items(self):
         bundles.install(self.proj, self.src, "rules")
@@ -186,7 +194,7 @@ class ProjectInstallTests(unittest.TestCase):
     def test_install_with_bundles(self):
         repo = make_git_dir(self)
         out = install(SOURCE, repo, ["slots", "unity-limits"])
-        self.assertEqual(out[:6], ["installed core 3", "installed catalog 6", "installed pr 6", "installed slots 10",
+        self.assertEqual(out[:6], ["installed core 4", "installed catalog 6", "installed pr 6", "installed slots 10",
                                    "installed file-limits 2", "installed unity-limits 2"])
         for p in ("_echo/bundles/slots/bundle.json", "_echo/scripts/slots.py", "_echo/checks/slot_guard.py",
                   "_echo/checks/core_validation.py", "_echo/checks/max_assembly_lines_unity.py", "_echo/knowledge/slots.md",

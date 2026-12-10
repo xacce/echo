@@ -302,7 +302,7 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         self.assertEqual(self.snapshot(root), before)
         self.assertTrue((root / "_echo/history.jsonl").read_text(encoding="utf-8").startswith(history))
         rec = bundles.load_record(Project(root))
-        self.assertEqual(rec["core"]["version"], "3")  # its old check imported what moved into the catalog
+        self.assertEqual(rec["core"]["version"], "4")  # its old check imported what moved into the catalog
         self.assertIn("link:Before any task, run `python _echo/echo.py index` and follow what it prints.",
                       rec["catalog"]["items"])
         self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles")[:1], ["upgraded pr 1 -> 6"])

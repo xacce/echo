@@ -11,8 +11,8 @@
   verify NUMBER                    the PR was opened by `open` (its mark matches its branch); for whoever merges
 
 Pushes of branches pass the pre-push check only when `open` makes them (it sets ECHO_PR_PUSH=1).
-Dev branch: `{"branches": {"dev": "NAME", "staging": "NAME"}}` in _echo/config.json (both default to the main
-branch).
+Dev branch: `{"branches": {"dev": "NAME", "staging": "NAME"}}` in the main checkout's _echo/config.json (both
+default to the main branch; a role this core does not know is ignored).
 gh account: `{"pr": {"gh_user": "NAME"}}` in the main checkout's _echo/config.json makes every gh call (and the push)
 act as NAME (GH_TOKEN from `gh auth token -u NAME`) without switching the user's active account; checked before
 anything is pushed.
@@ -76,11 +76,11 @@ def project_branch(cwd: Path, which: str) -> str:
         raise PrError(str(e))
 
 
-def base(cwd: Path, fetch: bool = True) -> str:
+def base(cwd: Path, fetch: bool = True, branch: str | None = None) -> str:
     """What branches start from and PRs go into by default: the dev branch (origin's copy when there is origin)."""
     from echo_lib import gitinfo
     from echo_lib.errors import EchoError
-    branch = project_branch(cwd, "dev")
+    branch = branch or project_branch(cwd, "dev")
     if "origin" not in git("remote", cwd=cwd).split():
         return branch
     if fetch:
@@ -137,14 +137,15 @@ def start(cwd: Path, task: str, branch: str | None, base_branch: str | None = No
 
 def open_pr(cwd: Path, title: str, body: str, draft: bool, into: str | None = None) -> int:
     top = Path(git("rev-parse", "--show-toplevel", cwd=cwd))
-    branch, dev = git("branch", "--show-current", cwd=top), project_branch(top, "dev")
-    if not branch or branch in {dev, main_branch(top)}:
+    branch = git("branch", "--show-current", cwd=top)
+    dev, staging = project_branch(top, "dev"), project_branch(top, "staging")
+    if not branch or branch in {dev, staging, main_branch(top)}:
         raise PrError(f"not on a task branch (on {branch or 'a detached HEAD'}): `pr start <task>` first")
     if git("status", "--porcelain", "--untracked-files=no", cwd=top):
         raise PrError("uncommitted changes: commit them first")
     into = into or git("config", f"branch.{branch}.echo-base", cwd=top, check=False) or dev
     if into == dev:
-        b = base(top)
+        b = base(top, branch=dev)
     elif has_origin(top):
         git("fetch", "-q", "origin", into, cwd=top)
         b = f"origin/{into}"

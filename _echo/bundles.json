@@ -46,7 +46,7 @@
    "tag:feature": "Task implements a concrete feature or ticket.",
    "trigger:git:pre-commit checks/core_validation.py": "bound"
   },
-  "version": "3"
+  "version": "4"
  },
  "matt-flow": {
   "includes": [
@@ -59,7 +59,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "74758069c0dffc0c",
-   "file:scripts/mattflow.py": "7ff3369e4beca357",
+   "file:scripts/mattflow.py": "d73242ec89f6cc20",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
    "file:scripts/tasks.d/matt-flow.json": "586a24fc6b178bb8",
    "file:skills/plan-tasks/SKILL.md": "684c285af57d414d",
@@ -167,7 +167,7 @@
    "file:knowledge/merging.md": "8a6c5b08e236cbd8",
    "file:knowledge/pull-requests.md": "d51abfb815e02ee9",
    "file:scripts/gh_account.py": "11d20af3434c266b",
-   "file:scripts/pr.py": "41db7a1aec4ef52e",
+   "file:scripts/pr.py": "43fb60fc2ae7b6c3",
    "tag:merge": "Task reviews or merges pull requests.",
    "tag:pr": "Task opens a pull request.",
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"
@@ -256,7 +256,7 @@
   "items": {
    "file:knowledge/tests.md": "6ffe58c7c2538f3c",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "a318c83cd32a9c02",
+   "file:scripts/tests.py": "b2a233376ba59bc5",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",

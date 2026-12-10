@@ -9,6 +9,7 @@
   "catalog",
   "problems"
  ],
+ "requires": {"core": "4"},
  "skills": [
   [
    "grilling",

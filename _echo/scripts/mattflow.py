@@ -207,7 +207,8 @@ def ensure_chain(chain: str) -> None:
     elif not git("branch", "--list", chain, cwd=main):
         dev = dev_branch()
         if not git("rev-parse", "--verify", "--quiet", f"refs/heads/{dev}", cwd=main, check=False):
-            raise FlowError(f"the dev branch '{dev}' (`branches.dev` in _echo/config.json) does not exist")
+            raise FlowError(f"the dev branch '{dev}' (`branches.dev` in _echo/config.json) does not exist: "
+                            f"`git branch {dev} {pr.main_branch(main)}` creates it")
         git("branch", chain, dev, cwd=main)
 
 

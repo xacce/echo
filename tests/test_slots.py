@@ -157,6 +157,19 @@ class SlotTests(unittest.TestCase):
         self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) is not on origin", r.stderr)
         self.assertIn("slot 1: free", self.slots_cmd("status").stdout)
 
+    def test_init_detaches_slots_at_the_dev_branch(self):
+        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "develop"}}', encoding="utf-8")
+        git(self.repo, "switch", "-q", "-c", "develop")
+        self.commit(self.repo, "dev-only.txt")
+        git(self.repo, "push", "-q", "origin", "develop")
+        git(self.repo, "switch", "-q", "main")
+        r = self.slots_cmd("init")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        dev = out(self.repo, "rev-parse", "origin/develop")
+        self.assertNotEqual(dev, out(self.repo, "rev-parse", "refs/heads/main"))
+        self.assertEqual(out(self.slots / "1", "rev-parse", "HEAD"), dev)
+        self.assertEqual(out(self.slots / "2", "rev-parse", "HEAD"), dev)
+
     def test_guard_and_release(self):
         self.slots_cmd("reserve", "t1")
         slot1 = self.slots / "1"

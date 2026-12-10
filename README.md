@@ -143,10 +143,12 @@ Two branches are core settings, `branches` in `_echo/config.json`: `{"branches":
 The dev branch is where development goes: `pr start`, slots, `tests --task` and matt-flow chains start from it, and
 PRs go into it. The staging branch is the publishing one: what lands in it is a release. Both default to the repo's
 main branch, so a project that sets nothing works as before. A branch must exist on origin (a missing one is
-reported with the `git push` that creates it), and `branches` takes only `dev` and `staging`. For now only the dev
-branch is used; staging is read and validated but nothing moves work from dev to staging yet (that is the release
-step, built next), so with dev apart from main a release still publishes main as it was. Plain pushes (the
-pre-push check) are allowed to main and the dev branch, not to a staging branch other than main.
+reported with the `git push` that creates it, an unreachable origin as itself). `dev` and `staging` are read; a role
+a newer config adds is ignored by an older core. The setting lives in the main checkout's `_echo/config.json`, like
+`pr.gh_user`, not in a slot's older copy. For now only the dev branch is used; staging is read and validated (a PR
+may not be opened from it either) but nothing moves work from dev to staging yet (that is the release step, built
+next), so with dev apart from main a release still publishes main as it was. Plain pushes (the pre-push check) are
+allowed to main and the dev branch, not to a staging branch other than main.
 
 ## Triggers and checks
 

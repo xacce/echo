@@ -366,6 +366,20 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("refs/heads/task/t1", out(self.origin, "ls-remote", "--heads", "."))
 
+    def test_task_refuses_a_base_it_cannot_resolve(self):
+        self.commit("_echo/config.json", '{"branches": {"dev": "-x"}}')
+        r = self.run_tests("list", "--task")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("tests: _echo/config.json: branches.dev must be a branch name", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_task_names_a_missing_dev_branch_instead_of_passing_empty(self):
+        self.commit("_echo/config.json", '{"branches": {"dev": "develop"}}')
+        r = self.run_tests("list", "--task")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) is not on origin", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

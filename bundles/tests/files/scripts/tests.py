@@ -10,7 +10,8 @@
                             when pip fails, a record in `problems` and limits work unscaled
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (tests in files the current branch
-changed since it left the dev branch: the task's tests), --id ID (only these tests, NAME:ID as `list` prints them).
+changed since it left its base, the dev branch by default: the task's tests), --id ID (only these tests, NAME:ID as
+`list` prints them).
 ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs some speed, e.g. very-slow, sets it for the PR
 check). A speed selects by the measured speed below. --unmeasured: only the tests without a measured run, each with
 the very-slow limit (a fresh clone measures them once); a selection that leaves unmeasured tests out (they count as
@@ -259,19 +260,28 @@ def dirty(globs: list[str]) -> list[str]:
 
 
 def fork_point() -> str:
-    """Where the current branch left the dev branch (ECHO_PR_BASE: another base); empty when unknown."""
+    """Where the current branch left its base (ECHO_PR_BASE: another base; the dev branch by default)."""
     import pr
-    b = os.environ.get("ECHO_PR_BASE") or pr.base(ROOT, fetch=False)
-    return git("merge-base", b, "HEAD", check=False)
+    explicit = os.environ.get("ECHO_PR_BASE")
+    try:
+        b = explicit or pr.base(ROOT, fetch=False)
+        mb = git("merge-base", b, "HEAD", check=False)
+        if not mb and not explicit:  # origin/<dev> was not fetched (a narrow clone): fetch it once, then retry
+            b = pr.base(ROOT)
+            mb = git("merge-base", b, "HEAD", check=False)
+    except pr.PrError as e:
+        raise TestsError(str(e))
+    if not mb:
+        raise TestsError(f"cannot find where this branch left {b}: fetch it or name its base in ECHO_PR_BASE")
+    return mb
 
 
 def task_files() -> set[str]:
-    mb = fork_point()
-    return set(lines_of(git("diff", "--name-only", mb, "HEAD"))) if mb else set()
+    return set(lines_of(git("diff", "--name-only", fork_point(), "HEAD")))
 
 
 def moved_here(tests: list[Test], runs: "Runs") -> list[str]:
-    """The tests that moved to a slower speed in runs of this branch's commits (since it left the dev branch)."""
+    """The tests that moved to a slower speed in runs of this branch's commits (since it left its base)."""
     mb = fork_point()
     if not mb:
         return []

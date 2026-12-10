@@ -646,6 +646,26 @@ class TestsBundleTests(unittest.TestCase):
         self.assertIn("(no decay: --no-decay)", r.stdout)
         self.assertEqual(self.actual(), {"t1": 1.0, "t2": 0.8, "b1": 0.05})  # t2 and b1 lost nothing
 
+    def test_a_refresh_run_raises_what_it_ran_on_dev_and_never_picks_very_slow(self):
+        """The commands of a tests-refresh task: on a branch of its own at dev's head, `run --task --fill` (nothing is
+        the branch's own, so only the filler runs), then `merged --no-decay`."""
+        self.commit("more.fake", "t1\nt2\nt3\n")
+        seconds = "t1=1,t2=1,t3=20,b1=1"  # t3: measured very-slow by its first run
+        self.assertEqual(self.run_tests("run", FAKE_SECONDS=seconds).returncode, 0)
+        self.commit("code.txt")
+        git(self.repo, "checkout", "-q", "-b", "refresh/1")
+        self.actuality({"t1": 0.1, "t2": 0.2, "t3": 0.0, "b1": 0.9})
+        before = len(self.ran())
+        r = self.run_tests("run", "--task", "--budget", "20", "--fill", FAKE_SECONDS=seconds)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        head = out(self.repo, "rev-parse", "HEAD")
+        self.assertIn(f"filler at {head}: 3 ran, all passed (never red)", r.stdout)
+        self.assertEqual(sorted(" ".join(self.ran()[before:]).split()), ["b1", "t1", "t2"])  # t3: very-slow, never
+        git(self.repo, "checkout", "-q", "main")
+        r = self.run_tests("merged", "refresh/1", "--into", "main", "--no-decay")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.actual(), {"t1": 1.0, "t2": 1.0, "b1": 1.0, "t3": 0.0})  # what it ran is up, nothing lost
+
 
 if __name__ == "__main__":
     unittest.main()

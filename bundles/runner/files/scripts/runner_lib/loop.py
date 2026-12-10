@@ -226,7 +226,8 @@ class Runner:
         prompt_file.write_text(prompt or message, encoding="utf-8")
         job = {"backend": a["backend"], "model": a["model"], "effort": a["effort"], "prompt_file": str(prompt_file),
                "message": message if resume_session else "", "cwd": cwd, "log": str(log), "session": session,
-               "resume": resume_session, "env": {**chosen.get("env", {}), SCOPE_ENV: str(tid), "ECHO_ROOT": str(self.root)}}
+               "resume": resume_session, "job": chosen.get("job") or "task",
+               "env": {**chosen.get("env", {}), SCOPE_ENV: str(tid), "ECHO_ROOT": str(self.root)}}
         if a["backend"] == "claude":
             job["env"].setdefault(TTL_ENV, ttl_of(task, chosen, self.cfg))
         out = open(log, "w", encoding="utf-8", errors="replace")

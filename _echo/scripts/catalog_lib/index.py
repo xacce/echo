@@ -1,7 +1,11 @@
 """The index: the tags and areas agents pick from first. `python _echo/echo.py index` prints it, made from the
 dictionaries each time: no file to commit, so branches that add areas or tags never conflict over it. CLAUDE.md /
 AGENTS.md only link to the command (the bundle's `link`, placed by the core; in private mode the link lives in the
-ignored CLAUDE.local.md)."""
+ignored CLAUDE.local.md). The agent's own hooks (the bundle's `hooks`, placed by the core) print it at the start of
+every session, after a compaction and a clear (`hook session`), and one line on every prompt (`hook prompt`), so it
+reaches the agent whether or not it follows the link."""
+import os
+
 from echo_lib import local
 
 from .knowledge import read_md
@@ -22,6 +26,19 @@ Learned a rule the next agent should know: `python _echo/echo.py hint add [--are
 An area or tag you need is missing: `python _echo/echo.py request area|tag NAME "why"`.
 Do not edit `_echo/` by hand and do not change knowledge without the user's consent.
 """
+
+
+JOB_ENV = "ECHO_AGENT_JOB"  # set by the agents bundle: `tool` (a helper call: nothing), `task` (a runner session)
+PROMPT_LINE = ("echo: a new task? Pick its tags and areas from the index (`python _echo/echo.py index`) and run "
+               "`python _echo/echo.py prompt --area A --tag T` before you start it.\n")
+
+
+def hook(project, event: str) -> str:
+    """What the agent's hook adds to its context: the index on `session`, one line on `prompt`; nothing for a
+    helper call."""
+    if os.environ.get(JOB_ENV) == "tool":
+        return ""
+    return render(project) if event == "session" else PROMPT_LINE
 
 
 def _list(d, names: list[str]) -> str:

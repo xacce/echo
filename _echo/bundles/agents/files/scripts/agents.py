@@ -8,6 +8,10 @@ A job is a dict with the call's fields: backend, model, effort, prompt_file, mes
 sessions also session (start a new session with this id) or resume (continue that session with the message only);
 `"tools": false` for a plain answer with no tools (claude: none; codex: read-only sandbox; opencode and script: as
 usual, so give them an empty cwd).
+`job`: what the run is for, set as ECHO_AGENT_JOB for the agent's hooks (the catalog's print echo's index into
+its context): `task` for a runner task session (the index), `tool` for a helper call (nothing); default `tool`,
+and always `tool` with `"tools": false`. Codex runs a `task` with the project's hooks trusted; opencode has no
+command hooks, so a new `task` gets the index on top of its prompt.
 `batch` prints a JSON list of {"id", "code", "seconds", "log"}; code 124 = timeout, 127 = CLI not found.
 Timeout: none by default, the agent runs to the end; a job's `timeout` (seconds) stops it earlier.
 With --check-clean DIR it fails (exit 1) when the agents changed the git working tree of DIR.
@@ -47,18 +51,43 @@ from pathlib import Path
 BACKENDS = ("claude", "codex", "opencode", "script")
 SESSION_BACKENDS = BACKENDS
 TIMEOUT_CODE, MISSING_CODE = 124, 127
+JOB_ENV, JOBS = "ECHO_AGENT_JOB", ("task", "tool")
+HERE = Path(__file__).resolve().parent
 IGNORED_CHANGES = ("_echo/hits.jsonl", "_echo/hits/")  # echo's own usage stats, written by any agent that loads knowledge
+
+
+def job_kind(job: dict) -> str:
+    """`task` (a runner task session) or `tool` (a helper call)."""
+    kind = job.get("job") or "tool"
+    if kind not in JOBS:
+        raise ValueError(f"job {kind!r}: expected one of {', '.join(JOBS)}")
+    return "tool" if job.get("tools") is False else kind
+
+
+def index_text(job: dict) -> str:
+    """echo's index as the agent's hook prints it for a task; empty where echo is not installed."""
+    echo = HERE.parent / "echo.py"
+    if not echo.exists():
+        return ""
+    root = job.get("env", {}).get("ECHO_ROOT") or job.get("cwd") or os.getcwd()
+    r = subprocess.run([sys.executable, str(echo), "--root", str(root), "hook", "session"], capture_output=True,
+                       text=True, encoding="utf-8", errors="replace", env={**os.environ, JOB_ENV: "task"})
+    return r.stdout.strip() if r.returncode == 0 else ""
 
 
 def command(job: dict) -> tuple[list[str], str | None]:
     """The CLI argv and its stdin text for a job."""
     backend, model, effort = job["backend"], job["model"], job.get("effort")
     message = job.get("message") or ""
+    is_task = job_kind(job) == "task"
+    head = ""
     if job.get("resume"):
         stdin = message + "\n"
     else:
         prompt = Path(job["prompt_file"]).read_text(encoding="utf-8")
         stdin = prompt + ("\n\n---\n\n" + message if message else "") + "\n"
+        if backend == "opencode" and is_task and (head := index_text(job)):
+            stdin = head + "\n\n---\n\n" + stdin
     plain = job.get("tools") is False
     if backend == "claude":
         argv = ["claude", "-p", "--model", model] + (["--tools", ""] if plain else ["--dangerously-skip-permissions"])
@@ -71,12 +100,13 @@ def command(job: dict) -> tuple[list[str], str | None]:
         argv = ["codex", "exec"] + (["resume", job["resume"]] if job.get("resume") else [])
         argv += ["-m", model, "--skip-git-repo-check"]
         argv += ["--sandbox", "read-only"] if plain else ["--dangerously-bypass-approvals-and-sandbox"]
+        argv += ["--dangerously-bypass-hook-trust"] if is_task else []  # the project's hooks bring echo's index
         return argv + (["-c", f"model_reasoning_effort={effort}"] if effort else []) + ["-"], stdin
     if backend == "opencode":
         # The message goes into the attached file, not argv: on Windows opencode is a .cmd shim and cmd.exe
         # cuts a multi-line argument at its first line break.
         task = None if job.get("resume") else Path(job["prompt_file"])
-        if message or task is None:
+        if message or head or task is None:
             task = Path(job["log"]).with_suffix(".task.md") if job.get("log") else \
                 Path(tempfile.mkstemp(suffix=".md", prefix="agents-task-")[1])
             task.parent.mkdir(parents=True, exist_ok=True)
@@ -300,7 +330,7 @@ def start(job: dict, out) -> subprocess.Popen | None:
         out.flush()
         return None
     env = {**os.environ, "ECHO_AGENT_SESSION": job.get("session") or "",
-           "ECHO_AGENT_RESUME": job.get("resume") or "", **job.get("env", {})}
+           "ECHO_AGENT_RESUME": job.get("resume") or "", **job.get("env", {}), JOB_ENV: job_kind(job)}
     p = subprocess.Popen([exe, *argv[1:]], cwd=job.get("cwd") or None, stdout=out, stderr=subprocess.STDOUT,
                          stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,
                          text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt")

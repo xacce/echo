@@ -24,6 +24,8 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("build")
     sub.add_parser("index", help="print the index of areas, tags and skills; link it from CLAUDE.md / AGENTS.md "
                    "(private mode: CLAUDE.local.md)")
+    s = sub.add_parser("hook", help="the agent's hooks: `session` prints the index, `prompt` one line; nothing when "
+                       "ECHO_AGENT_JOB=tool"); s.add_argument("event", choices=["session", "prompt"])
     sub.add_parser("layout", help="move the old shared files of _echo/ into files of their own; after a merge, "
                    "resolve the conflicts they give")
     sub.add_parser("migrate", help="list what the project must change for echo; exit 1 if anything")
@@ -131,6 +133,8 @@ def run(proj, args) -> int:
     elif args.cmd == "index":
         local.ensure_links(proj)
         sys.stdout.write(index.render(proj))
+    elif args.cmd == "hook":
+        sys.stdout.write(index.hook(proj, args.event))
     elif args.cmd == "layout":
         done, conflicts = layout.run(proj)
         base.build(proj)

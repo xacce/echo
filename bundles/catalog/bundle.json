@@ -1,8 +1,20 @@
 {
  "name": "catalog",
- "version": "6",
+ "version": "7",
  "description": "Knowledge by area and tag in place of CLAUDE.md: index, prompt, hints, stats, catalog skills.",
  "link": "Before any task, run `python _echo/echo.py index` and follow what it prints.",
+ "hooks": [
+  [
+   "SessionStart",
+   "startup|resume|clear|compact",
+   "python _echo/echo.py hook session"
+  ],
+  [
+   "UserPromptSubmit",
+   "",
+   "python _echo/echo.py hook prompt"
+  ]
+ ],
  "generated": [
   "base.json"
  ],

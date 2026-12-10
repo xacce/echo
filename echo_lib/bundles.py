@@ -2,7 +2,7 @@
 
 Source: `bundles/<name>/bundle.json` plus `bundles/<name>/files/{checks,scripts,knowledge,skills,claude-skills}/...`,
 copied into `_echo/` (`files/skills/<skill>/` makes catalog skills, `skills` in bundle.json binds them;
-`files/claude-skills/<skill>/` and `link` are placed for the agent by echo_lib/local.py). Knowledge and catalog
+`files/claude-skills/<skill>/`, `link` and `hooks` are placed for the agent by echo_lib/local.py). Knowledge and catalog
 skills need the `catalog` bundle. Areas nest by dots; a bundle's areas can be mapped onto the project's
 (`install --area FROM=TO`, FROM's children follow it): the area items, the first line of its knowledge files and its
 skill bindings follow the mapping, kept in `_echo/bundles.json`. A bundle never makes the knowledge of an area and
@@ -26,7 +26,7 @@ from .history import append_event
 from .project import ALL, parent, save_skill_lines, skill_lines, write_text
 
 DEST_DIRS = ("checks", "scripts", "knowledge", "skills", "claude-skills")
-KIND_ORDER = ("area", "tag", "file", "skill", "link", "trigger")
+KIND_ORDER = ("area", "tag", "file", "skill", "link", "hook", "trigger")
 MODES = ("keep", "take")
 CATALOG = "catalog"
 BUNDLES_CHANGED = "echo:bundles-changed"
@@ -49,6 +49,7 @@ class Bundle:
     skills: list[str]  # `NAME AREA TAG` lines for _echo/skills.txt
     files: dict[str, Path]  # path under _echo/ -> source file
     link: str | None = None  # a line for CLAUDE.md / AGENTS.md
+    hooks: list[list[str]] = field(default_factory=list)  # agent hooks: [EVENT, MATCHER, COMMAND]
     generated: list[str] = field(default_factory=list)  # files under _echo/ the bundle's scripts write
 
     def area_names(self) -> set[str]:
@@ -70,7 +71,7 @@ def _load_one(d: Path) -> Bundle:
         includes=list(meta.get("includes", [])), areas=dict(meta.get("areas", {})), tags=dict(meta.get("tags", {})),
         bindings=[triggers.Binding(t[0], t[1], tuple(t[2:])) for t in meta.get("triggers", [])], files=files,
         skills=[" ".join(s) for s in meta.get("skills", [])], link=meta.get("link"),
-        generated=list(meta.get("generated", [])),
+        generated=list(meta.get("generated", [])), hooks=[list(h) for h in meta.get("hooks", [])],
     )
 
 
@@ -194,6 +195,10 @@ def validate(src: Path) -> list[str]:
                 errs.append(f"{w}: skill {skill}: bind it to an area, a tag or both")
         if b.link is not None and (not b.link.strip() or "\n" in b.link):
             errs.append(f"{w}: link must be one non-empty line")
+        for h in b.hooks:
+            if len(h) != 3 or not all(isinstance(x, str) for x in h) or not h[0].strip() or not h[2].strip() \
+                    or any("\n" in x for x in h):
+                errs.append(f"{w}: hook {h!r}: expected [EVENT, MATCHER, COMMAND], one line each")
         for g in b.generated:
             if g in b.files or "/" in g:
                 errs.append(f"{w}: generated {g!r}: a file directly in _echo/ that the bundle does not deliver")
@@ -282,6 +287,7 @@ def desired(b: Bundle, amap: dict[str, str] | None = None) -> dict[str, str]:
     items.update({f"skill:{_skill_line(line, amap)}": "bound" for line in b.skills})
     if b.link:
         items[f"link:{b.link}"] = "present"
+    items.update({f"hook:{shlex.join(h)}": "present" for h in b.hooks})
     items.update({f"trigger:{bd.line()}": "bound" for bd in b.bindings})
     return items
 
@@ -307,6 +313,8 @@ def current(project, key: str) -> str | None:
         return "bound" if rest in _skill_lines(project) else None
     if kind == "link":
         return "present" if local.has_link(project, rest) else None
+    if kind == "hook":
+        return "present" if local.has_hook(project, rest) else None
     return "bound" if _binding(rest) in triggers.load(project) else None
 
 
@@ -413,6 +421,11 @@ def _apply(project, b: Bundle | None, key: str, want: str | None, notes: list[st
             local.ensure_links(project, [rest])
         else:
             local.remove_link(project, rest)
+    elif kind == "hook":
+        if want:
+            local.ensure_hooks(project, [rest])
+        else:
+            local.remove_hook(project, rest)
     elif want is None:
         triggers.remove(project, _binding(rest))
     else:

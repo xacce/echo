@@ -82,7 +82,7 @@ class InstallTests(unittest.TestCase):
 
     def test_install_with_includes(self):
         out = bundles.install(self.proj, self.src, "rules")
-        self.assertEqual(out, ["installed catalog 6", "installed base 1", "installed rules 1"])
+        self.assertEqual(out, ["installed catalog 7", "installed base 1", "installed rules 1"])
         self.assertEqual(self.proj.tags().active, ["code", "perf"])
         self.assertEqual(prompt(self.proj, [], ["code"]), "# any area\n\n## tag: code\nKeep it short.\n")
         self.assertEqual(own_triggers(self.proj), ["git:pre-commit checks/c.py 5"])
@@ -186,7 +186,7 @@ class ProjectInstallTests(unittest.TestCase):
     def test_install_with_bundles(self):
         repo = make_git_dir(self)
         out = install(SOURCE, repo, ["slots", "unity-limits"])
-        self.assertEqual(out[:6], ["installed core 3", "installed catalog 6", "installed pr 5", "installed slots 9",
+        self.assertEqual(out[:6], ["installed core 3", "installed catalog 7", "installed pr 5", "installed slots 9",
                                    "installed file-limits 2", "installed unity-limits 2"])
         for p in ("_echo/bundles/slots/bundle.json", "_echo/scripts/slots.py", "_echo/checks/slot_guard.py",
                   "_echo/checks/core_validation.py", "_echo/checks/max_assembly_lines_unity.py", "_echo/knowledge/slots.md",

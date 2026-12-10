@@ -2,9 +2,9 @@
  "agents": {
   "includes": [],
   "items": {
-   "file:scripts/agents.py": "a3b2b976f96f8bf8"
+   "file:scripts/agents.py": "2cffba83df9cbbbc"
   },
-  "version": "10"
+  "version": "11"
  },
  "catalog": {
   "generated": [
@@ -15,11 +15,11 @@
    "file:checks/catalog_check.py": "92313bb9a9d854ea",
    "file:claude-skills/echo-hints/SKILL.md": "db6389e526f20a07",
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
-   "file:scripts/catalog.py": "802800f63c1bd9ad",
+   "file:scripts/catalog.py": "5db8a340db520275",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "d3b0dfda0ce819cf",
    "file:scripts/catalog_lib/changes.py": "191f513be59448fb",
-   "file:scripts/catalog_lib/index.py": "af2b9d664ccc87a3",
+   "file:scripts/catalog_lib/index.py": "99fa7372f07fe186",
    "file:scripts/catalog_lib/knowledge.py": "c5a31c0ac6c8b99c",
    "file:scripts/catalog_lib/layout.py": "6161afe1c984e594",
    "file:scripts/catalog_lib/limits.py": "c2a1502a47508ad5",
@@ -31,12 +31,14 @@
    "file:scripts/catalog_lib/validate.py": "21e369f407f82c4b",
    "file:scripts/prompts/compress.md": "a8993b7f6bb020ae",
    "file:scripts/prompts/keys.md": "92f7fa54b66bd9b3",
+   "hook:SessionStart 'startup|resume|clear|compact' 'python _echo/echo.py hook session'": "present",
+   "hook:UserPromptSubmit '' 'python _echo/echo.py hook prompt'": "present",
    "link:Before any task, run `python _echo/echo.py index` and follow what it prints.": "present",
    "trigger:echo:bundles-changed scripts/catalog.py bundles-changed": "bound",
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
    "trigger:git:pre-commit checks/catalog_check.py": "bound"
   },
-  "version": "6"
+  "version": "7"
  },
  "core": {
   "includes": [],
@@ -196,11 +198,11 @@
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
    "file:knowledge/runner.md": "63a398fc7fee732b",
-   "file:scripts/runner.py": "78db45b77ddf2b76",
+   "file:scripts/runner.py": "fe7fa1d562a0150d",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "e404733753647f6a"
+   "file:scripts/runner_lib/loop.py": "f73e6ba34cf93ec5"
   },
-  "version": "11"
+  "version": "12"
  },
  "slots": {
   "includes": [

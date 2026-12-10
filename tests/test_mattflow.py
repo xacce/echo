@@ -656,7 +656,7 @@ class MattFlowTestsTests(MattFlowTests):
     def setUp(self):
         super().setUp()
         install(SOURCE, self.repo, ["tests"])
-        adapters = self.repo / "_echo/scripts/test-adapters"
+        adapters = self.repo / "echo-adapters"
         adapters.mkdir(exist_ok=True)
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
         (self.repo / "base.fake").write_text("b1\ns1\n", encoding="utf-8")
@@ -1949,7 +1949,7 @@ class MergedDevEndToEndTests(unittest.TestCase):
         (repo / "_echo/config.json").write_text(json.dumps(
             {"tiers": {t: {"agent": "claude", "model": "m-" + t} for t in ("junior", "middle", "senior")}}),
             encoding="utf-8")
-        adapters = repo / "_echo/scripts/test-adapters"
+        adapters = repo / "echo-adapters"
         adapters.mkdir(exist_ok=True)
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
         (repo / "t.fake").write_text("t1\nt2\n", encoding="utf-8")
@@ -2464,7 +2464,7 @@ class ReleaseSelectionTests(unittest.TestCase):
         for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
             git(repo, "config", k, v)
         install(SOURCE, repo, ["tests"])
-        adapters = repo / "_echo/scripts/test-adapters"
+        adapters = repo / "echo-adapters"
         adapters.mkdir(exist_ok=True)
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
         (repo / "_echo/config.json").write_text(json.dumps({"tests": {"parallel": 0}}), encoding="utf-8")

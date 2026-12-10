@@ -176,27 +176,28 @@ class MattFlowTests(unittest.TestCase):
         made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
         self.assertEqual(made["tasks"], {"api": {"work": 1, "tests": 2, "check": 3},
                                          "form": {"work": 4, "tests": 5, "check": 6}})
-        self.assertEqual((made["chain"], made["slow"], made["end"]), ("chain/login", 7, 8))
-        self.assertEqual([self.task(t)["deps"] for t in (2, 3, 4, 7, 8)], [[1], [2], [3], [3, 6], [7]])
+        self.assertEqual((made["chain"], made["end"]), ("chain/login", 7))
+        self.assertNotIn("slow", made)  # no tests-slow task: the chain's end depends on every owner check
+        self.assertEqual([self.task(t)["deps"] for t in (2, 3, 4, 7)], [[1], [2], [3], [3, 6]])
         self.assertEqual(self.task(3)["fields"]["ttl"], "5m")
-        self.assertEqual([self.task(t)["fields"]["tier"] for t in (1, 3, 4, 6, 8)],
+        self.assertEqual([self.task(t)["fields"]["tier"] for t in (1, 3, 4, 6, 7)],
                          ["middle", "middle", "junior", "middle", "middle"])  # a check: its work's tier, not below middle
-        self.assertEqual([[k for k in ("tier", "agent", "model") if k in self.task(t)["fields"]] for t in (2, 7)],
-                         [[], []])  # the tests tasks bring their own model: no faked fields
-        for t in (1, 4, 8):  # the unit goes into each work task and the chain's end
+        self.assertEqual([k for k in ("tier", "agent", "model") if k in self.task(2)["fields"]],
+                         [])  # the tests task brings its own model: no faked fields
+        for t in (1, 4, 7):  # the unit goes into each work task and the chain's end
             self.assertEqual([x["text"] for x in self.task(t)["sections"] if x["name"] == "unit"],
                              ["one endpoint or form"])
         self.assertEqual([self.task(t)["type"] for t in (3, 6)], ["owner-check", "owner-check"])
-        self.run_echo("tasks", "release", "8")
+        self.run_echo("tasks", "release", "7")
         log = self.run_echo("runner", "start", "--once")
 
-        statuses = {t: self.task(t)["status"] for t in range(1, 9)}
-        self.assertEqual(statuses, dict.fromkeys(range(1, 9), "done"), log)
+        statuses = {t: self.task(t)["status"] for t in range(1, 8)}
+        self.assertEqual(statuses, dict.fromkeys(range(1, 8), "done"), log)
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
-        # the tests (2, 5) and the slow tests (7) run no model
+        # the tests (2, 5) run no model
         self.assertEqual([(c["task"], c["resume"]) for c in calls],
                          [(1, False), (1, True), (3, False), (1, True), (3, False), (4, False), (4, True),
-                          (6, False), (8, False)])
+                          (6, False), (7, False)])
         w1 = [c for c in calls if c["task"] == 1]
         self.assertIn("An empty password.", w1[1]["prompt"])
         self.assertIn("I'd rather name the handler login.", w1[2]["prompt"])
@@ -254,8 +255,9 @@ class MattFlowTests(unittest.TestCase):
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
-# FAKE_SLEEP=id=N,... sleeps that long on them; each reports the seconds of SECONDS (its measured speed). A
-# `group=G` word is the test's group; FAKE_GROUP_SECONDS=G=N,... is the wall time of G.
+# FAKE_SLEEP=id=N,... sleeps that long on them (with FAKE_SLEPT=FILE only the first time); each reports the seconds
+# of SECONDS (its measured speed). A `group=G` word is the test's group; FAKE_GROUP_SECONDS=G=N,... is the wall time
+# of G.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
@@ -274,8 +276,11 @@ else:
     ids = Path(sys.argv[2]).read_text().split()
     with open(os.environ["FAKE_RUN_LOG"], "a") as f:
         f.write(" ".join(ids) + "\\n")
+    slept = Path(os.environ.get("FAKE_SLEPT") or "no-such-file")  # set: only the first call that has one sleeps
     for x in os.environ.get("FAKE_SLEEP", "").split(","):
-        if x and x.split("=")[0] in ids:
+        if x and x.split("=")[0] in ids and not slept.exists():
+            if os.environ.get("FAKE_SLEPT"):
+                slept.write_text("x")
             time.sleep(float(x.split("=")[1]))
     fail = os.environ.get("FAKE_FAIL", "").split(",")
     once = Path(os.environ["FAKE_FAIL_ONCE"])
@@ -431,19 +436,34 @@ class MattFlowTestsTests(MattFlowTests):
                                                                     "body": "x"}]}),
                         encoding="utf-8")
         made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
-        self.assertEqual((made["tasks"]["a"], made["slow"], made["end"]), ({"work": 1, "tests": 2, "check": 3}, 4, 5))
-        self.run_echo("tasks", "release", "5")
+        self.assertEqual((made["tasks"]["a"], made["end"]), ({"work": 1, "tests": 2, "check": 3}, 4))
+        self.run_echo("tasks", "release", "4")
         log = self.run_echo("runner", "start", "--once")
 
-        self.assertEqual({t: self.task(t)["status"] for t in range(1, 6)}, dict.fromkeys(range(1, 6), "done"), log)
+        self.assertEqual({t: self.task(t)["status"] for t in range(1, 5)}, dict.fromkeys(range(1, 5), "done"), log)
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([(c["task"], c["resume"]) for c in calls], [(1, False), (1, True), (3, False), (5, False)])
+        self.assertEqual([(c["task"], c["resume"]) for c in calls], [(1, False), (1, True), (3, False), (4, False)])
         self.assertIn("The tests of your task fail", calls[1]["prompt"])  # red: back to the same session
         self.assertIn("t1", calls[1]["prompt"])
-        self.assertIn("slow tests", calls[3]["prompt"])  # the slow failure went to the chain's last agent
-        self.assertIn("s1", calls[3]["prompt"])
-        # the task's tests twice (red, green; its very-slow one too), the project's but slow once, the chain's slow
-        self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "t1 v1", "b1", "s1"])
+        self.assertIn("(fast and medium) run, within 600s", calls[3]["prompt"])
+        self.assertNotIn("slow tests", calls[3]["prompt"])
+        # the task's tests twice (red, green; its very-slow one too), the project's but slow once; at the chain's
+        # end its tests but slow and very-slow (t1: passed on the same code, not run again), then the filler: the
+        # tests left but very-slow, shuffled, in one call; s1 failed there and ran again alone
+        runs = self.run_log.read_text(encoding="utf-8").split("\n")[:-1]
+        self.assertEqual(runs[:3], ["t1 v1", "t1 v1", "b1"])
+        self.assertEqual((sorted(runs[3].split()), runs[4:]), (["b1", "s1"], ["s1"]))
+        end = self.task(4)
+        head = subprocess.run(["git", "-C", str(self.origin), "rev-parse", "chain/t"], capture_output=True,
+                              text=True).stdout.strip()
+        (draft,) = [t for t in json.loads(self.run_echo("tasks", "list", "--json")) if t["id"] > 4]
+        self.assertEqual((draft["title"], draft["status"]), ("fix test fake:s1: it fails", "draft"))
+        draft = self.task(draft["id"])
+        self.assertEqual((draft["fields"]["tier"], sorted(draft["labels"])), ("middle", ["chain:t", "tests"]))
+        self.assertIn(f"at commit {head}", next(s["text"] for s in draft["sections"] if s["name"] == "description"))
+        filler = next(s["text"] for s in end["sections"] if s["name"] == "filler")
+        self.assertIn(f"failed: fake:s1: draft task #{draft['id']}", filler)
+        self.assertEqual(end["fields"]["filled"], head)
         self.assertEqual(self.task(2)["fields"]["rounds"], 1)
         self.assertNotIn("tests", [s["name"] for s in self.task(1)["sections"]])
         note = next(s["text"] for s in self.task(1)["sections"] if s["name"] == "group cost")  # a note, no red
@@ -466,23 +486,150 @@ class MattFlowTestsTests(MattFlowTests):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "budget")
         git(self.repo, "push", "-q", "origin", "main")
-        self.extra_env = {"FAKE_SLEEP": "z1=30", "FAKE_FAIL": ""}
+        self.extra_env = {"FAKE_SLEEP": "z1=30", "FAKE_SLEPT": str(self.tmp / "slept"), "FAKE_FAIL": ""}
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "t", "unit": "u", "tasks": [{"key": "a", "title": "Tested", "tier": "middle",
                                                                     "body": "x"}]}),
                         encoding="utf-8")
         self.run_echo("mattflow", "plan", str(plan))
-        self.run_echo("tasks", "release", "5")
+        self.run_echo("tasks", "release", "4")
         log = self.run_echo("runner", "start", "--once")
 
-        self.assertEqual({t: self.task(t)["status"] for t in range(1, 6)}, dict.fromkeys(range(1, 6), "done"), log)
+        self.assertEqual({t: self.task(t)["status"] for t in range(1, 5)}, dict.fromkeys(range(1, 5), "done"), log)
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([(c["task"], c["resume"]) for c in calls], [(1, False), (1, True), (3, False), (5, False)])
+        self.assertEqual([(c["task"], c["resume"]) for c in calls], [(1, False), (1, True), (3, False), (4, False)])
         self.assertIn("took over 4s and were killed; that is not your fault", calls[1]["prompt"])
         self.assertEqual(self.task(1)["fields"]["tests_pick"], ["fake:b1"])
         self.assertNotIn("pick tests", [s["name"] for s in self.task(1)["sections"]])
-        # the task's tests; the project's (killed in z1); the picked one; the chain's slow ones
-        self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "b1 z1", "b1", "s1"])
+        # the task's tests; the project's (killed in z1); the picked one; the chain's filler (z1 sleeps only once)
+        runs = self.run_log.read_text(encoding="utf-8").split("\n")[:-1]
+        self.assertEqual(runs[:3], ["t1 v1", "b1 z1", "b1"])
+        self.assertEqual((sorted(runs[3].split()), runs[4:]), (["b1", "s1", "z1"], []))
+        self.assertIn("nothing to fix", next(s["text"] for s in self.task(4)["sections"] if s["name"] == "filler"))
+        self.assertEqual([t["id"] for t in json.loads(self.run_echo("tasks", "list", "--json"))], [1, 2, 3, 4])
+
+    def test_a_chain_planned_with_its_slow_tests_task_still_ends(self):
+        (self.tmp / "once").unlink()
+        plan = self.tmp / "plan.json"
+        plan.write_text(json.dumps({"name": "t", "unit": "u", "tasks": [{"key": "a", "title": "Tested", "tier": "middle",
+                                                                    "body": "x"}]}),
+                        encoding="utf-8")
+        self.run_echo("mattflow", "plan", str(plan))
+        # as the plan made it before: a tests-slow task after the owner check, the chain's end after it
+        slow = json.loads(self.run_echo("tasks", "add", "Slow tests: t", "--type", "tests-slow", "--label", "chain:t",
+                                        "--field", "chain=chain/t", "--dep", "3", "--json"))["id"]
+        self.run_echo("tasks", "dep", "4", str(slow))
+        self.run_echo("tasks", "release", "4")
+        log = self.run_echo("runner", "start", "--once")
+
+        self.assertEqual({t: self.task(t)["status"] for t in range(1, 6)}, dict.fromkeys(range(1, 6), "done"), log)
+        end = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()][-1]
+        self.assertEqual(end["task"], 4)
+        self.assertIn("failures of the slow tests of this chain are in `slow tests` below", end["prompt"])
+        self.assertIn("fake:s1", end["prompt"])
+        gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn(["chain/t", "main"], [[a[a.index("--head") + 1], a[a.index("--base") + 1]] for a in gh
+                                            if a[:2] == ["pr", "create"]])
+
+
+class ChainEndTests(unittest.TestCase):
+    """chain-end's finish: the chain's fast and medium tests within budget_end; over it or red goes back to the agent;
+    green: the filler, whose findings become draft tasks, then the PR."""
+
+    def setUp(self):
+        self.flow = load_flow()
+        self.calls, self.suites, self.echoes, self.prs, self.listed = [], [], [], [], []
+        self.task = {"id": 9, "status": "done", "fields": {"slot": "slot", "chain": "chain/login"}, "sections": []}
+        self.rc, self.filler_out = 0, ""
+        f = self.flow
+        f.tasks = self.tasks
+        f.config = lambda: {"budget_end": 120}
+        f.uncommitted = lambda task, cwd: True
+        f.has_tests = lambda: True
+        f.suite = lambda cwd, *sel, **k: self.suites.append((sel, k)) or (self.rc, "the run's tail")
+        f.echo = lambda *a, **k: self.echoes.append((a, k)) or types.SimpleNamespace(
+            returncode=0, stdout=self.filler_out, stderr="")
+        f.git = lambda *a, **k: "abc123"
+        f.open_pr = lambda task, cwd, keep_slot, never=("very-slow",): self.prs.append(never)
+
+    def tasks(self, *a):
+        self.calls.append(a)
+        if a[0] == "show":
+            return self.task
+        if a[0] == "list":
+            return self.listed
+        if a[0] == "add":
+            return {"id": 100 + len([c for c in self.calls if c[0] == "add"])}
+        return None
+
+    def finish(self):
+        self.flow.finish_end({"task": {"id": 9}})
+
+    def sent_back(self) -> str:
+        (section,) = [c for c in self.calls if c[:3] == ("section", "9", "tests")]
+        self.assertIn(("move", "9", "repeat"), self.calls)
+        return section[3]
+
+    def test_the_chain_s_fast_and_medium_tests_run_within_the_budget(self):
+        self.finish()
+        ((select, kwargs),) = self.suites
+        self.assertEqual(select, ("--task", "--not", "slow"))  # suite() adds very-slow; --task: against dev
+        self.assertEqual(kwargs, {"budget": 120.0})
+        self.assertEqual(self.prs, [("slow", "very-slow")])  # the PR's check skips what never ran here
+
+    def test_over_the_budget_goes_back_to_make_them_faster(self):
+        self.rc = self.flow.OVER
+        self.finish()
+        text = self.sent_back()
+        self.assertIn("took over 120s together and were killed", text)
+        self.assertIn("faster", text)
+        self.assertEqual((self.echoes, self.prs), ([], []))  # no filler, no PR
+
+    def test_red_goes_back_as_before_without_filler(self):
+        self.rc = 1
+        self.finish()
+        self.assertIn("The chain's tests fail", self.sent_back())
+        self.assertEqual((self.echoes, self.prs), ([], []))
+
+    def test_green_fills_the_time_left_and_makes_draft_tasks(self):
+        self.filler_out = ("filler: 4 test(s) by the lowest actuality on main, shuffled\n"
+                           "filler at abc123: 4 ran, 3 to fix (never red)\n"
+                           "  failed: py:a.T.test_x\n"
+                           "  order-dependent: py:a.T.test_y (failed in the shuffled order, passed alone)\n"
+                           "  too-slow: py:a.T.test_z (2.0s > 1.5s)\n"
+                           "3 passed or skipped\n")
+        self.listed = [{"id": 50, "title": "make test py:a.T.test_z faster", "status": "draft"}]
+        self.finish()
+        ((args, kwargs),) = self.echoes
+        self.assertEqual(args[:5], ("tests", "run", "--task", "--not", "slow"))
+        self.assertEqual(args[-1], "--fill")
+        self.assertLessEqual(float(args[args.index("--budget") + 1]), 120)
+        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "very-slow"})
+        adds = [c for c in self.calls if c[0] == "add"]
+        self.assertEqual([a[1] for a in adds], ["fix test py:a.T.test_x: it fails",
+                                                "fix test py:a.T.test_y: it leaks state"])  # test_z's is there
+        for a in adds:
+            self.assertEqual(a[a.index("--tier") + 1], "middle")
+            self.assertEqual([a[i + 1] for i, w in enumerate(a) if w == "--label"], ["chain:login", "tests"])
+            self.assertIn("at commit abc123", a[a.index("--body") + 1])
+        (section,) = [c for c in self.calls if c[:3] == ("section", "9", "filler")]
+        self.assertEqual(section[3].splitlines(), [
+            "filler at abc123: 3 to fix", "failed: py:a.T.test_x: draft task #101",
+            "order-dependent: py:a.T.test_y (failed in the shuffled order, passed alone): draft task #102",
+            "too-slow: py:a.T.test_z (2.0s > 1.5s): task #50 is already there"])
+        self.assertIn(("field", "9", "filled", '"abc123"'), self.calls)
+        self.assertEqual(len(self.prs), 1)  # never blocking: the PR follows
+
+    def test_the_filler_runs_once_per_commit(self):
+        self.task["fields"]["filled"] = "abc123"  # a refused PR brought the task here again
+        self.finish()
+        self.assertEqual((self.echoes, len(self.prs)), ([], 1))
+
+    def test_a_tests_bundle_without_the_filler_changes_nothing(self):
+        self.filler_out = "usage: tests run ...\n"
+        self.finish()
+        self.assertEqual([c for c in self.calls if c[0] in ("add", "section")], [])
+        self.assertEqual(len(self.prs), 1)
 
 
 class PlanModelTests(unittest.TestCase):

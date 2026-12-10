@@ -27,7 +27,7 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 
 ## Decisions
 
-### Chain hand-in (chain-end)
+### Chain hand-in (chain-end; built, #57)
 
 - The chain's tests (`--task` against the dev branch), fast and medium only, budget 10 minutes. Over the budget:
   red, back to the chain-end agent (the chain owns its tests).

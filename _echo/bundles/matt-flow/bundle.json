@@ -1,7 +1,7 @@
 {
  "name": "matt-flow",
- "version": "15",
- "description": "Workflow: plan with Matt's skills into a chain of tasks; work, test wishes, PR, owner check.",
+ "version": "16",
+ "description": "Workflow: plan with Matt's skills into a chain of tasks; work, test wishes, PR, owner check; the chain's hand-in runs its tests and the filler.",
  "includes": [
   "tasks",
   "slots",

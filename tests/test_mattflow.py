@@ -89,7 +89,7 @@ if t["type"] == "work":
     else:
         commit("task" + tid + ".txt", "changed after the notes")
     tasks("section", tid, "result", "made " + t["title"])
-elif t["type"] == "human-check":
+elif t["type"] == "owner-check":
     first = t["fields"].get("rounds", 0) == 0 and "Login API" in t["title"]
     tasks("section", tid, "opinion", "CHANGES\\nI'd rather name the handler login." if first else "OK")
 tasks("move", tid, "done")
@@ -163,6 +163,7 @@ class MattFlowTests(unittest.TestCase):
                                          "form": {"work": 4, "tests": 5, "check": 6}})
         self.assertEqual((made["chain"], made["slow"], made["end"]), ("chain/login", 7, 8))
         self.assertEqual([self.task(t)["deps"] for t in (2, 3, 4, 7, 8)], [[1], [2], [3], [3, 6], [7]])
+        self.assertEqual((self.task(3)["type"], self.task(3)["title"]), ("owner-check", "Owner check: Login API"))
         self.assertEqual(self.task(3)["fields"]["ttl"], "5m")
         self.run_echo("tasks", "release", "8")
         log = self.run_echo("runner", "start", "--once")
@@ -198,6 +199,7 @@ class MattFlowTests(unittest.TestCase):
         self.assertTrue({"task1.txt", "test_task1.txt", "task4.txt"} <= set(files))
         self.assertEqual(self.task(3)["fields"]["rounds"], 2)
         self.assertEqual(self.task(1)["fields"]["merged"], True)
+        self.assertIn("owner notes", [s["name"] for s in self.task(1)["sections"]])  # the check's notes
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;

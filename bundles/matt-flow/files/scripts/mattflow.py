@@ -1,5 +1,5 @@
 """Matt's workflow: a plan becomes a chain of tasks; each task is worked, gets its test wishes, its tests run, goes
-to a PR into the chain's branch and through a human check; the slow tests run on the whole chain; the chain's last
+to a PR into the chain's branch and through an owner check; the slow tests run on the whole chain; the chain's last
 task brings the branch to main. Agents never run tests: they build and lint; the tests run here and what fails goes
 back to the agent's session.
 
@@ -9,8 +9,8 @@ back to the agent's session.
 
 Plan file: {"name": "login", "title": "Login", "tasks": [{"key": "api", "title": "...", "body": "what to build,
 how we know it is done", "test_wishes": "...", "after": ["other key"], "agent": "...", "model": "..."}]}.
-Every task becomes a `work` task, a `tests` task after it and a `human-check` task after that (both with the field
-`work`); a task with `after` depends on the human checks of those tasks; a `tests-slow` task depends on every human
+Every task becomes a `work` task, a `tests` task after it and an `owner-check` task after that (both with the field
+`work`); a task with `after` depends on the owner checks of those tasks; a `tests-slow` task depends on every owner
 check and the last `chain-end` task on it. Branch: chain/<name>.
 
 Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepare|finish` with JSON on stdin):
@@ -27,8 +27,8 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
   (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
   back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR.
-- human-check: an agent reads the work and writes its opinion (OK or CHANGES and the notes). CHANGES: the notes
-  go into the work task as `human check` in a person's words, the work task repeats, the tests and the check
+- owner-check: an agent reads the work and writes its opinion (OK or CHANGES and the notes). CHANGES: the notes
+  go into the work task as `owner notes` in a person's words, the work task repeats, the tests and the check
   reopen; at most 3 rounds. Then the work task's PR is merged into the chain's branch and its slot freed. Cache
   TTL 5m (one prompt).
 - tests-slow: no model; in a slot on the chain's branch: the chain's tests (but very-slow) and every slow test.
@@ -64,7 +64,7 @@ BUDGET, BUDGET_PICK = 300, 180  # seconds: a tests run over it is killed
 OVER = 3  # `tests run` exit code: over the budget
 SHORT_TTL = "5m"  # one-prompt tasks: the cache is not read again an hour later
 IGNORED = ("_echo/hits.jsonl", "_echo/hits/")  # echo's usage stats: the old file, the branches' files
-KEEP = {"ECHO_PR_KEEP_SLOT": "1"}  # the work's slot stays until its human check accepts it
+KEEP = {"ECHO_PR_KEEP_SLOT": "1"}  # the work's slot stays until its owner check accepts it
 
 
 class FlowError(Exception):
@@ -161,7 +161,7 @@ def plan(path: Path) -> dict:
         ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", "--label", label, "--field", f"chain={chain}",
                    "--field", f"work={w}", "--dep", str(w))["id"]
         tasks("field", str(w), "tests", str(ts))
-        h = tasks("add", f"Human check: {t['title']}", "--type", "human-check", "--label", label,
+        h = tasks("add", f"Owner check: {t['title']}", "--type", "owner-check", "--label", label,
                   "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
                   "--dep", str(ts))["id"]
         made[k] = {"work": w, "tests": ts, "check": h}
@@ -399,7 +399,7 @@ def finish_work(data: dict) -> None:
 
 
 def work_of(task: dict) -> dict | None:
-    """The work task a tests or human-check task belongs to: its field `work` (older chains: its dependency)."""
+    """The work task a tests or owner-check task belongs to: its field `work` (older chains: its dependency)."""
     if task["fields"].get("work"):
         return tasks("show", str(task["fields"]["work"]))
     return next((w for w in (tasks("show", str(d)) for d in task["deps"]) if w["type"] == "work"), None)
@@ -532,13 +532,13 @@ def run_as_agent() -> int:
     return 0
 
 
-# --- type: human-check ---
+# --- type: owner-check ---
 
 def check_input(task: dict, work: dict) -> str:
     tid, wid, run = task["id"], work["id"], "python _echo/echo.py run tasks"
     chain, slot = work["fields"]["chain"], work["fields"].get("slot", "")
     rounds = task["fields"].get("rounds", 0)
-    text = (f"Human check of task #{wid}: {work['title']}.\n"
+    text = (f"Owner check of task #{wid}: {work['title']}.\n"
             f"The work is in the folder {slot}, branch task/{wid}, made from {chain}"
             + (f" (PR {work['fields']['pr']})" if work["fields"].get("pr") else "") + ".\n"
             f"Look at it as the person who will own this code: the task (`{run} show {wid}`), its result and the "
@@ -606,7 +606,7 @@ def finish_check(data: dict) -> None:
     opinion = section(task, "opinion").strip()
     first, _, notes = opinion.partition("\n")
     if first.strip().upper().startswith("CHANGES") and rounds < MAX_ROUNDS and work["status"] == "done":
-        tasks("section", str(work["id"]), "human check", notes.strip() or first)
+        tasks("section", str(work["id"]), "owner notes", notes.strip() or first)
         tasks("move", str(work["id"]), "repeat")
         for d in task["deps"]:  # the tests run again on the changed work, before the next check
             t = tasks("show", str(d))
@@ -680,7 +680,7 @@ def finish_end(data: dict) -> None:
 
 STEPS = {("work", "prepare"): prepare_work, ("work", "finish"): finish_work,
          ("tests", "prepare"): prepare_tests,
-         ("human-check", "prepare"): prepare_check, ("human-check", "finish"): finish_check,
+         ("owner-check", "prepare"): prepare_check, ("owner-check", "finish"): finish_check,
          ("tests-slow", "prepare"): prepare_slow,
          ("chain-end", "prepare"): prepare_end, ("chain-end", "finish"): finish_end}
 

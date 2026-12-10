@@ -265,7 +265,7 @@
   "items": {
    "file:knowledge/tests.md": "e42d7d243e50f2b7",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "8be588710f0d55a1",
+   "file:scripts/tests.py": "076fe14fc4b9b3c5",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",

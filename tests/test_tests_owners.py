@@ -121,7 +121,7 @@ class OwnersCatalogTests(unittest.TestCase):
         self.assertIn("no owner catalog in _echo/tests/owners/ yet", self.run_tests("owners").stderr)
 
     def test_without_a_base_to_compare_with_record_refuses(self):
-        """The task's own tests are those in the files its branch changed: no base, no telling them."""
+        """A new test is told from an unowned one by the branch's base: no base, no telling them."""
         self.seed_owners()
         self.commit("more.fake", "t1\n")
         with mock.patch.dict(os.environ, {"ECHO_PR_BASE": "no-such-branch"}):

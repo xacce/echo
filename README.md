@@ -380,8 +380,7 @@ Through `python _echo/echo.py run tests`:
 
 SELECT: `--tag T` (has all), `--not T` (has none), `--task` (the tests its chain owns in the owner
 catalog: of every catalog file the branch brought since it left the dev branch, plus its new tests not recorded yet,
-in no catalog file and in a file the branch changed; a test it only edited that another task owns is not its own;
-without a catalog: the tests in the files the branch changed),
+what `owners record` would take; a test it only edited that another task owns is not its own),
 `--id ID` (only these). A run that would take over 30s on a clean tree borrows free prepared slots at the same
 commit (`slots reserve --detach`), splits the tests between them by their last times and gives them back after
 (`tests.parallel`, default 4, 0: off). The split is by groups: tests that share their preparation (a unittest class,

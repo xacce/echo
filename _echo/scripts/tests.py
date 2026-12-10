@@ -152,9 +152,9 @@ from before the catalog) is not this task's: it stays unowned, named in the outp
 its file. Without base.json `record` refuses (every test would be new): `owners base` on the dev branch first.
 --task: the tests of each catalog file (not base.json) that changed between the branch's fork from the dev branch and
 HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file and those merged into the chain's
-branch before it), plus what `record` would take now (in no catalog file, in a file the branch changed). Areas are
-recorded only; no selection reads them. With no catalog nothing is recorded: --task is the tests in the files the
-branch changed.
+branch before it), plus the new tests `record` would take now. Areas are recorded only; no selection reads them.
+Without base.json every test is unrecorded, so only that new-test rule decides, as `record` would; `owners base`
+on the dev branch starts the catalog.
 """
 import argparse
 import contextlib
@@ -1646,8 +1646,8 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
         raise TestsError(f"no {rel(OWNERS)}/{BASE}.json: every test would be new; run `python _echo/echo.py run "
                          "tests owners base` on the dev branch and commit it first")
     if not fork_point():
-        raise TestsError("no base to compare the branch with (ECHO_PR_BASE or the dev branch): the task's own tests "
-                         "are the ones in the files the branch changed")
+        raise TestsError("no base to compare the branch with (ECHO_PR_BASE or the dev branch): without it no "
+                         "new test can be told from an unowned one")
     new, others = unrecorded(tests, cat)
     if not new:
         print("owners: no new test on this branch")

@@ -20,7 +20,7 @@ a run journal and a check.
   51 tests under load). A speed tag in a source is refused by lint and ignored by runs. A median
   that moves to a slower speed is no red: the test moves and echo makes a draft task to make it faster.
 - The task is the feature: its tests are the ones its chain owns in the owner catalog (below), not the ones in the
-  files it changed. A file rule made an agent own every test in a file it touched (task 50: one edit picked the
+  files it changed. The old file rule made an agent own every test in a file it touched (task 50: one edit picked the
   whole tests/test_runner.py) and red for tests it never wrote. `echo:pre-pr` runs `check --task`. After merge
   they are ordinary tests, selected by tags.
 - matt-flow's tests step: the task's own tests (`--task`, every speed) within its budget (300 s; over: the task's
@@ -78,14 +78,13 @@ a run journal and a check.
   every test would be the first task's. A record that fails is the work's section `owners`, never red: ownership is
   bookkeeping, not a gate. `tests owners [--task N|--chain C|--area A]` reads the files only.
 - Selection by owner: `--task` is the tests of every catalog file (not `base.json`) the branch brought since it
-  left the dev branch, plus the new ids `record` would take now (in no catalog file, in a file the branch changed
-  since its base). A task's branch starts from its chain's branch, so that is its own file and those of the chain's
+  left the dev branch, plus the new ids `record` would take now (see above). A task's branch starts from its chain's branch, so that is its own file and those of the chain's
   tasks merged before it (the chain's tests, as the task asked); the chain's branch against dev has every task's.
   The chain is read from git, not from a name or an argument, so every caller of `--task` (the tests step, the
   chain's hand-in, the merge into dev, a sync, a refresh, the pre-pr check) follows with no change. The new ids
   keep a task's tests selected before its record runs (an agent's `list --task`, a project with no workflow that
-  records). A file only tells a new id from an orphan there, never who owns a recorded test. Without a catalog
-  nothing is recorded, so `--task` is the tests in the files the branch changed, as before it. Areas are recorded
+  records). A file only tells a new id from an orphan there, never who owns a recorded test. Without
+  `base.json` every id is unrecorded and only that new-id rule decides, until `owners base` seeds the catalog. Areas are recorded
   only: no selection reads them until the owner says how.
 
 ## Not done

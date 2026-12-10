@@ -90,7 +90,10 @@ class HookTests(unittest.TestCase):
         install(SOURCE, self.root)
         self.proj = Project(self.root)
         git(self.root, "add", "-A")
-        git(self.root, "commit", "-q", "-m", "echo")
+        # setup runs no hook (each would start python); the state is seen in-process, as the stub would see it
+        self.no_hooks = f"core.hooksPath={(self.root / '.git' / 'no-hooks').as_posix()}"
+        git(self.root, "-c", self.no_hooks, "commit", "-q", "-m", "echo")
+        self.assertEqual(triggers.fire_if_bundles_changed(self.proj), [])
 
     def commit(self, name: str) -> subprocess.CompletedProcess:
         (self.root / name).write_text("x\n", encoding="utf-8")
@@ -128,15 +131,16 @@ class HookTests(unittest.TestCase):
         return r
 
     def branch_with(self, branch: str, *paths: str) -> None:
-        """Branch `branch` from HEAD with one commit that writes `paths`; HEAD stays where it was."""
+        """Branch `branch` from HEAD with one commit that writes `paths`; HEAD stays where it was. No hook runs
+        (each would start python): HEAD comes back, so the state seen stays right."""
         here = self.run_git("branch", "--show-current").stdout.strip()
-        self.run_git("checkout", "-q", "-b", branch)
+        self.run_git("-c", self.no_hooks, "checkout", "-q", "-b", branch)
         for path in paths:
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_text(f"{branch}\n", encoding="utf-8")
         self.run_git("add", *paths)
-        self.run_git("commit", "-q", "--no-verify", "-m", branch)
-        self.run_git("checkout", "-q", here)
+        self.run_git("-c", self.no_hooks, "commit", "-q", "-m", branch)
+        self.run_git("-c", self.no_hooks, "checkout", "-q", here)
 
     def bind_fired(self, root: Path = None):
         """Binds echo:bundles-changed (in `root`, this repo by default) to a script that counts its runs and fails;

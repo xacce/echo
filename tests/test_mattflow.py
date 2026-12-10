@@ -1713,6 +1713,7 @@ class MergedDevEndToEndTests(unittest.TestCase):
         self.repo = Path(tmp.name).resolve() / "repo"
         shutil.copytree(self.installed, self.repo)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("ECHO_")}
+        self.env["FAKE_RUN_LOG"] = str(Path(tmp.name).resolve() / "runs.log")  # the fake adapter logs each call there
 
     def echo(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, "_echo/echo.py", *args], cwd=self.repo, capture_output=True,
@@ -1736,7 +1737,8 @@ class MergedDevEndToEndTests(unittest.TestCase):
         self.assertEqual(len(self.listed()), 1)
 
     def test_all_above_the_line_makes_no_draft(self):
-        self.assertEqual(self.echo("run", "tests", "run").returncode, 0)
+        r = self.echo("run", "tests", "run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         actuality = self.repo / ".git/echo-tests/actuality.json"
         actuality.write_text(json.dumps({"main": {"tests": {"fake:t1": 0.6, "fake:t2": 0.9}}}), encoding="utf-8")
         r = self.echo("trigger", "run", "echo:merged-dev", "--", "chain/login", "abc123")

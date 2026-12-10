@@ -28,6 +28,10 @@ Priority (optional, an integer from -10 to 10, default 0; the runner takes a hig
 the plan (`{..., "priority": 1}`) is for every task without its own; a task's own (`"priority": 3`) is for its work,
 tests and owner-check tasks; the chain-end and merge-dev tasks take the highest of them all, so an urgent chain does
 not wait at the finish.
+Exclusion keys (optional, docs/design/exclusion.md): "exclusive" of the plan (`{..., "exclusive": ["db"]}`) are the
+chain's keys (held from the first start of one of its tasks until the merge-dev task is done or dropped); a task's own
+(`"exclusive": ["schema"]`) make its work, tests and owner-check tasks a segment holding them together. Nothing else
+holding one of those keys runs at the same time.
 
 Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepare|finish` with JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -252,6 +256,20 @@ def plan_priority(item: dict, what: str, default: int = 0) -> int:
     return item["priority"]
 
 
+def plan_keys(item: dict, what: str) -> list[str]:
+    """The exclusion keys a plan file gives `item` (a task or the plan): a key or a list of keys; refused when bad."""
+    if "exclusive" not in item:
+        return []
+    try:
+        from tasks_lib.exclusion import keys_of, keys_problem  # bundle tasks 15 and later
+    except ImportError:
+        raise FlowError("a plan with exclusion keys needs a newer tasks bundle: `python _echo/echo.py bundle upgrade`")
+    problem = keys_problem(item["exclusive"])
+    if problem:
+        raise FlowError(f"{what}: {problem}")
+    return keys_of(item["exclusive"])
+
+
 def plan(path: Path) -> dict:
     p = json.loads(path.read_text(encoding="utf-8-sig"))
     items = p.get("tasks") or []
@@ -278,8 +296,10 @@ def plan(path: Path) -> dict:
             if k not in keys:
                 raise FlowError(f"task {t['key']!r}: unknown `after` key {k!r}")
     default = plan_priority(p, "plan")
+    chain_keys = plan_keys(p, "plan")
     for t in items:
         plan_priority(t, f"task {t['key']!r}")  # refused before anything is made
+        plan_keys(t, f"task {t['key']!r}")
     order, seen = [], set()
 
     def visit(k, path=()):
@@ -339,6 +359,12 @@ def plan(path: Path) -> dict:
     merge = tasks("add", f"Merge into dev: {p.get('title') or name}", "--type", "merge-dev", "--label", label,
                   "--field", f"chain={chain}", "--tier", MERGE_TIER, *extra, "--dep", str(end),
                   "--body", f"Merge the PR of {chain} into the dev branch.")["id"]
+    if chain_keys:  # the chain's root is the merge-dev task: its keys hold until it is done
+        tasks("chain", str(merge), "exclusive", *chain_keys)
+    for k, m in made.items():
+        own = plan_keys(next(x for x in items if x["key"] == k), "")
+        if own:
+            tasks("chain", str(merge), "exclusive", *own, "--tasks", str(m["work"]), str(m["tests"]), str(m["check"]))
     return {"chain": chain, "end": end, "merge": merge, "tasks": made,
             "release": f"python _echo/echo.py run tasks release {merge}"}
 

@@ -80,6 +80,10 @@ after the plan).
   a task, or on the plan for every task without its own; the chain-end and merge-dev tasks get the highest of them all.
   Only when the user asks for it. Priority does not follow dependencies: a task waits for its dependencies at their
   priority, so raise a chain as a whole (plan `priority`).
+- Optional **exclusive** (a key or a list of keys, no spaces or commas): on a task, its work, tests and owner check
+  hold the keys together and nothing else holding them runs at the same time; on the plan, the whole chain holds them
+  until its merge. Only when the work truly cannot run beside something (one shared database, one device, one deploy
+  target); see docs/design/exclusion.md.
 
 ## 6. Show the user
 

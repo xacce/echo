@@ -596,6 +596,25 @@ class RunnerTests(unittest.TestCase):
         self.echo("runner", "stop")
         p.wait(timeout=60)
 
+    def test_a_task_waits_for_a_key_held_until_the_holder_s_finish_ends(self):
+        self.slow_type()
+        self.add("A", "--type", "slow", "--field", "exclusive=db")
+        self.add("B", "--field", "exclusive=db")
+        self.tasks("release", "1")
+        self.tasks("release", "2")
+        p = self.bg()
+        self.wait(lambda: self.holding(), "the finish of A to start")
+        self.assertEqual(self.task(1)["status"], "done")  # done by its agent; its finish still runs
+        self.wait(lambda: "excluded" in self.events_now(2), "B to be held back")
+        self.assertIn("waits for db held by #1", self.tasks("show", "2"))
+        self.assertEqual(self.status()["exclusive"][0]["waiting"], [2])
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.gate.touch()
+        self.wait(lambda: self.task(2)["status"] == "done", "B to run once A's finish ended")
+        self.assertEqual([c["task"] for c in self.calls()], [1, 2])
+        self.echo("runner", "stop")
+        p.wait(timeout=60)
+
     def test_reminder_of_a_suspended_chain_waits_for_the_resume_even_after_a_restart(self):
         self.slow_type()
         self.add("A", "--type", "slow", "--field", "mode=lazy")  # its agent ends without moving the task

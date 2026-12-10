@@ -1,0 +1,79 @@
+# Exclusion keys
+
+Status: implemented (tasks 15, runner 18, matt-flow 21, studio 13). Part of [tasks.md](tasks.md).
+
+## Concept
+
+Some work must never run beside other work: two migrations on one database, two deploys to one target, two runs on
+one device. Dependencies order tasks inside a chain; they say nothing about two chains, or about a task added
+tomorrow. An **exclusion key** is a plain string (no spaces or commas, at most 100 characters). Whatever holds a
+key keeps every other holder of it from running until it lets the key go.
+
+A **holder** is one of:
+
+| Holder | Declared by | Holds |
+|---|---|---|
+| a task | its type in tasks.d: `"exclusive": {"TYPE": ["KEY", ...]}` (a workflow bundle's type, say) | its type's keys |
+| a task | the task's field `exclusive`: a key or a list of keys (`--field exclusive=db`) | its own keys, added to its type's |
+| a chain | `run tasks chain ID exclusive KEY...`, `run tasks release ID --exclusive KEY`, a mattflow plan's `"exclusive"` | the chain's keys |
+| a segment | `run tasks chain ID exclusive KEY... --tasks T...`, a mattflow plan task's `"exclusive"` (its work, tests and owner check) | the segment's keys |
+
+A segment is consecutive tasks of one chain that share keys: the key is held across them, so no one else slips in
+between the first and the last. `chain ID exclusive KEY... --remove` takes keys from the chain (all when none named),
+with `--tasks T...` from the segment of exactly those tasks; `chain ID exclusive` alone shows what the chain declares.
+Keys of the chain and its segments are the user's or the plan's call: a task run cannot set them. The field
+`exclusive` is checked on every write like any field.
+
+## Spans
+
+- **A task** holds its keys from its **first start** until it is **done or dropped** (draft and closed end it too).
+  Rounds, repeats, retries and its finish are inside the span: a task back in `repeat` still holds. A **blocked** task
+  keeps holding: a person lets the key go by dropping it; moved back to open or repeat it still holds and the runner
+  takes it up before anyone waiting. A task done whose session or finish still runs holds until that ends.
+- **A chain** holds from the start of its first task until its last task (the root) is done or dropped. Its keys
+  count only once the chain is released: a chain still in draft holds nothing.
+- **A segment** holds from the start of its first task until each of its tasks is done or dropped.
+
+A start is a durable fact: the runner logs `started` when it launches a session (its run in the runner's table counts
+too, for work begun before the upgrade), and a person moving a task into `work` or `repeat` by hand starts it. The
+runner's own claim (`taken by the runner`, a move to work before the prepare step) is no start: a task waiting for a
+folder holds nothing yet.
+
+## Conflict and order
+
+Two holders conflict on a key they share unless one holds the other's tasks: a task inside a chain with the same key
+is inside the chain's span, not against it (so a chain and its own segments never block each other). Of two
+conflicting holders that both hold, the one whose span began first keeps the key.
+
+A **candidate** is a task the runner could start, repeat or continue (open, repeat, work). It waits while a
+conflicting holder holds one of its keys. A step already running is never stopped: it finishes, and the next step
+waits. When a key frees, of the candidates that could go now and need it, the one with the **highest priority** goes,
+then the **lowest id**; the runner's random priority draw does not jump this queue (a drawn task behind a waiting one
+for the same key is passed over). A candidate that cannot go anyway (its dependency's session still runs, it is
+suspended, in the backlog, or already busy) comes before nobody.
+
+## Where it lives
+
+- `tasks_lib/exclusion.py` builds the holders and candidates from the store each time: statuses, the log (`started`,
+  `moved`), the runner's runs table, the tables `chain_keys`, `segments`, `segment_tasks`, the fields `exclusive` and
+  `priority`, and the workflow's `exclusive`. Nothing is kept in memory, so a restarted runner, or a second process,
+  sees the same. With no key declared anywhere it is a no-op.
+- The runner checks `take()`: sessions to continue, `repeat` tasks and ready tasks alike; a waiting one is logged once
+  per reason as the event `excluded` (`why: waits for KEY held by #N`). `run runner status` lists held keys and
+  waiters. The runner needs tasks 15 (it says so and stops otherwise).
+- `run tasks list` appends `[waits for KEY held by #N]`, `run tasks show` prints the task's keys, those it holds and
+  why it waits; `--json` gives `exclusive: {keys, holds, waits}`. Studio shows a `waits for KEY` tag.
+  `run tasks exclusive` lists each declared key: who holds it, who waits.
+
+## Declaring keys in a bundle
+
+A workflow bundle whose type always needs a key declares it in its tasks.d file next to the type:
+
+```json
+{"types": {"deploy": {"prepare": "...", "finish": "..."}},
+ "exclusive": {"deploy": ["deploy-target"]}}
+```
+
+Every `deploy` task then holds `deploy-target` from its first start until it is done. Files merge like the rest of
+the workflow; a bad key is refused when the workflow loads. A plan (`mattflow plan`) declares keys per chain
+(`"exclusive": ["db"]`) or per task (its work, tests and owner check become a segment).

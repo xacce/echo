@@ -34,9 +34,10 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   the task, the folder and the findings of the chain that matter for it (chosen by a cheap model). finish, when
   the task is done: first the test wishes (a section opening at `done`) go back to the same session; then
   uncommitted changes go back to it; then, before the tests, the tests on the task's branch that are in no owner
-  catalog file become the task's, with its chain and areas (`run tests owners record`: echo writes
-  _echo/tests/owners/<id>.json and commits it on the branch, not the agent); a failure is the work's section
-  `owners`, never red.
+  catalog file and in a file the branch changed since the chain's branch become the task's, with its chain and areas
+  (`run tests owners record`: echo writes _echo/tests/owners/<id>.json and commits it on the branch, not the agent);
+  a failure, or ids in no catalog file that are not the task's (they stay unowned), is the work's section `owners`,
+  never red. It needs the tests bundle 18 (`tests owners`): an older one is that note too.
 - tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the tests of the
   work's files (`run tests run --task`, every speed), within the budget (5 min); then the project's tests but slow
   and very-slow (measured; an unmeasured test counts as very-slow outside its task), within the budget too. Every
@@ -166,6 +167,8 @@ MAX_SLOW_ROUNDS = 3  # chain-end red only for too-slow, too-slow alone as well, 
 RERUN_FLOOR = 15.0  # seconds: less left in budget_end and a too-slow test is not run again alone (the slow limit)
 TAIL = 3000  # of a tests run's output, what goes back to an agent
 NEVER = "very-slow"  # tests of this speed run here only as a work task's own tests
+OWNERS_FROM = 18  # the tests bundle's version that brought `tests owners`
+UNOWNED = "owners: unowned "  # `tests owners record`'s line naming ids in no catalog file that are not the task's
 TESTS_AGENT = HERE / "mattflow_tests.py"
 BUDGET, BUDGET_PICK, BUDGET_END = 300, 180, 600  # seconds: a tests run over it is killed
 BUDGET_RELEASE = 1800  # seconds: the release's tests together
@@ -610,14 +613,33 @@ def record_owners(task: dict, cwd: Path) -> None:
     goes on); it goes when a later hand-in records."""
     if not has_tests():
         return
+    tid, chain = str(task["id"]), task["fields"]["chain"]
+    have = bundle_version(cwd, "tests")
+    if have is not None and have < OWNERS_FROM:
+        tasks("section", tid, "owners", f"echo could not record the owners of this task's new tests (not your work to "
+              f"fix, the hand-in goes on): the tests bundle here is version {have}, `tests owners` came with "
+              f"{OWNERS_FROM}; a person upgrades it: `python _echo/echo.py bundle upgrade`")
+        return
     areas = [a for x in task.get("areas") or [] for a in ("--area", x)]
-    r = echo("tests", "owners", "record", "--task", str(task["id"]), "--chain", task["fields"]["chain"], *areas,
-             cwd=cwd, check=False)
+    r = echo("tests", "owners", "record", "--task", tid, "--chain", chain, *areas, cwd=cwd,
+             env={"ECHO_PR_BASE": chain_base(cwd, chain)}, check=False)
     if r.returncode:
-        tasks("section", str(task["id"]), "owners", "echo could not record the owners of this task's new tests "
+        tasks("section", tid, "owners", "echo could not record the owners of this task's new tests "
               "(not your work to fix, the hand-in goes on):\n" + (r.stdout + r.stderr).strip()[-TAIL:])
+    elif UNOWNED in r.stdout:
+        tasks("section", tid, "owners", "Tests in no owner catalog file and in no file this task changed are not this "
+              "task's: they stay unowned (not your work to fix, the hand-in goes on):\n"
+              + "\n".join(l for l in r.stdout.splitlines() if l.startswith(UNOWNED))[-TAIL:])
     else:
         settled(task, "owners")
+
+
+def bundle_version(cwd: Path, name: str) -> int | None:
+    """The version of an installed bundle in the folder (_echo/bundles.json); None when unknown."""
+    try:
+        return int(json.loads((cwd / "_echo" / "bundles.json").read_text(encoding="utf-8-sig"))[name]["version"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def work_of(task: dict) -> dict | None:

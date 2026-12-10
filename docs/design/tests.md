@@ -59,9 +59,12 @@ a run journal and a check.
   (`TASK.json`: task, chain, areas, test ids), so parallel tasks never write the same file and never conflict,
   plus `base.json`, every id there when the catalog shipped (`tests owners base`, on the dev branch), no owner. At
   hand-in, before the tests step, matt-flow runs `tests owners record`: the adapters `list` the tests on the task's
-  branch, as for any run, and every id in no catalog file is new and written to the task's file with its chain and
-  areas, committed on the task branch by echo, not the agent (only that file, so an agent's leftovers never ride
-  along). It travels with the branch into dev. Ids, not code: a renamed test is a new id (the old one stays where it
+  branch, as for any run, and every id in no catalog file whose file the branch changed since the chain's branch
+  (the files `--task` selects by) is new and written to the task's file with its chain and areas (merged with what
+  the file had), committed on the task branch by echo, not the agent (only that file, so an agent's leftovers never
+  ride along). It travels with the branch into dev. "In no catalog file" alone would hand the next task on a branch
+  every id nobody recorded (a record that failed, a chain from before the catalog), and a wrong owner is never
+  fixed: so such an id stays unowned and is named (the section `owners`) until `owners base` takes it. Ids, not code: a renamed test is a new id (the old one stays where it
   was), adapters are unchanged and nothing is read from test code, so an engine adapter (Unity, Unreal, Godot) needs
   only `list`. Without `base.json` `record` refuses: every test would be the first task's. A record that fails is
   the work's section `owners`, never red: ownership is bookkeeping, not a gate. `tests owners [--task N|--chain

@@ -4,6 +4,7 @@ The catalog runs in-process on a small git repo with a list-only adapter: no ech
 import contextlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -58,9 +59,10 @@ class OwnersCatalogTests(unittest.TestCase):
         self.repo = Path(tmp.name).resolve() / "repo"
         shutil.copytree(self.template, self.repo)
         echo = self.repo / "_echo"
-        for name, value in (("ROOT", self.repo), ("ECHO", echo), ("OWNERS", echo / "tests/owners"),
-                            ("ADAPTERS", echo / "scripts/test-adapters"), ("SETTINGS", {})):
-            patch = mock.patch.object(script, name, value)
+        for patch in [mock.patch.object(script, name, value) for name, value in (
+                ("ROOT", self.repo), ("ECHO", echo), ("OWNERS", echo / "tests/owners"),
+                ("ADAPTERS", echo / "scripts/test-adapters"), ("SETTINGS", {}))] + [
+                mock.patch.dict(os.environ, {"ECHO_PR_BASE": "main"})]:  # a task's branch starts from main
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -90,13 +92,14 @@ class OwnersCatalogTests(unittest.TestCase):
         return out[0], [l for l in out[1:] if l]
 
     def seed_owners(self) -> None:
-        """The catalog as it ships: every test there before it in base.json, committed."""
+        """The catalog as it ships: every test there before it in base.json, committed on main; then a task's branch."""
         r = self.run_tests("owners", "base")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("owners: 1 test(s) into _echo/tests/owners/base.json", r.stdout)
         self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
         git(self.repo, "add", "_echo/tests/owners/base.json")
         git(self.repo, "commit", "-q", "-m", "owners base")
+        git(self.repo, "switch", "-q", "-c", "work")
 
     def record(self, task: str, *args: str) -> types.SimpleNamespace:
         r = self.run_tests("owners", "record", "--task", task, *args)
@@ -111,6 +114,16 @@ class OwnersCatalogTests(unittest.TestCase):
         self.assertFalse((self.repo / "_echo/tests/owners").exists())
         self.assertIn("no owner catalog in _echo/tests/owners/ yet", self.run_tests("owners").stderr)
 
+    def test_without_a_base_to_compare_with_record_refuses(self):
+        """The task's own tests are those in the files its branch changed: no base, no telling them."""
+        self.seed_owners()
+        self.commit("more.fake", "t1\n")
+        with mock.patch.dict(os.environ, {"ECHO_PR_BASE": "no-such-branch"}):
+            r = self.run_tests("owners", "record", "--task", "7")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no base to compare the branch with", r.stderr)
+        self.assertFalse((self.repo / "_echo/tests/owners/7.json").exists())
+
     def test_new_tests_go_to_the_task_s_file_committed_by_echo(self):
         self.seed_owners()
         self.commit("more.fake", "t1\nt2\n")
@@ -122,9 +135,10 @@ class OwnersCatalogTests(unittest.TestCase):
         self.assertIn("no new test on this branch", self.record("7").stdout)
         self.commit("more.fake", "t1\nt2\nt3\n")  # the work came back and added one
         self.write("half.txt", "not the agent's commit to make\n")
-        r = self.record("7", "--chain", "chain/x", "--area", "api", "--area", "db")
+        r = self.record("7", "--area", "ui")  # a later call with less: the chain and areas it had stay
         self.assertIn("owners: 1 new test(s) of #7 in _echo/tests/owners/7.json, committed: fake:t3", r.stdout)
-        self.assertEqual(self.owners_file("7")["tests"], ["fake:t1", "fake:t2", "fake:t3"])
+        self.assertEqual(self.owners_file("7"), {"task": 7, "chain": "chain/x", "areas": ["api", "db", "ui"],
+                                                 "tests": ["fake:t1", "fake:t2", "fake:t3"]})
         self.assertEqual(self.head(), ("#7 tests: owner of 1 new test(s)",  # only the newer id
                                        ["_echo/tests/owners/7.json"]))  # only the catalog's file
         self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
@@ -156,9 +170,31 @@ class OwnersCatalogTests(unittest.TestCase):
         self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
         self.assertEqual(self.run_tests("owners").stdout.splitlines()[-1], "5 tests")  # base's one and two of each task
 
+    def test_a_test_from_outside_the_branch_s_files_is_never_the_task_s(self):
+        """Task A's record failed (a note, never red) and A merged into the chain: B's hand-in on the same chain does
+        not take A's tests, it names them, unowned, until `owners base` takes them."""
+        self.seed_owners()
+        git(self.repo, "switch", "-q", "-c", "chain/c", "main")
+        git(self.repo, "switch", "-q", "-c", "task/1")
+        self.commit("a.fake", "a1\na2\n")  # no record: it failed
+        git(self.repo, "switch", "-q", "chain/c")
+        git(self.repo, "merge", "-q", "task/1")
+        git(self.repo, "switch", "-q", "-c", "task/2")
+        self.commit("n.fake", "n1\n")
+        with mock.patch.dict(os.environ, {"ECHO_PR_BASE": "chain/c"}):
+            r = self.record("2", "--chain", "chain/c")
+        self.assertEqual(self.owners_file("2")["tests"], ["fake:n1"])
+        unowned = [l for l in r.stdout.splitlines() if l.startswith(script.UNOWNED)]
+        self.assertEqual(len(unowned), 1, r.stdout)
+        self.assertIn("2 test(s) in no catalog file and in no file this branch changed, so not #2's: fake:a1, fake:a2",
+                      unowned[0])
+        self.assertIn("owners: 2 test(s) into _echo/tests/owners/base.json", self.run_tests("owners", "base").stdout)
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:a1", "fake:a2", "fake:b1"]})
+
     def test_an_adapter_that_only_lists_ids_and_files_is_enough(self):
         """Nothing is read from test code and nothing runs: `list` with an id and a file per test is all it takes."""
         self.seed_owners()
+        self.commit("bare.txt", "d\n")
         self.commit("echo-adapters/bare.py", BARE)
         self.record("9")
         self.assertEqual(self.owners_file("9")["tests"], ["bare:d"])
@@ -199,17 +235,20 @@ class RecordOwnersTests(unittest.TestCase):
         self.flow.echo = lambda *a, **k: self.asked.append((a, k)) or self.answer
         self.flow.tasks = lambda *a: self.calls.append(a)
         self.flow.has_tests = lambda: True
+        self.flow.bundle_version = lambda cwd, name: 18
+        self.flow.chain_base = lambda cwd, chain: f"origin/{chain}"
         self.work = {"id": 7, "areas": ["api", "db"], "fields": {"chain": "chain/x"}, "sections": []}
 
     def record(self):
         self.flow.record_owners(self.work, Path("slot"))
 
-    def test_the_task_its_chain_and_areas_go_to_the_record_in_its_slot(self):
+    def test_the_task_its_chain_areas_and_base_go_to_the_record_in_its_slot(self):
         self.record()
         (args, kwargs), = self.asked
         self.assertEqual(args, ("tests", "owners", "record", "--task", "7", "--chain", "chain/x",
                                 "--area", "api", "--area", "db"))
         self.assertEqual((kwargs["cwd"], kwargs["check"]), (Path("slot"), False))
+        self.assertEqual(kwargs["env"], {"ECHO_PR_BASE": "origin/chain/x"})  # its files: changed since the chain's
         self.assertEqual(self.calls, [])  # nothing to say, nothing moved
 
     def test_a_failure_is_a_note_and_the_hand_in_goes_on(self):
@@ -220,6 +259,13 @@ class RecordOwnersTests(unittest.TestCase):
         self.assertIn("not your work to fix", call[3])
         self.assertTrue(call[3].endswith("no _echo/tests/owners/base.json: ..."))
 
+    def test_tests_left_unowned_are_a_note_too(self):
+        self.answer.stdout = "owners: 1 new test(s) of #7 in x, committed: fake:n1\nowners: unowned 2 test(s) ...\n"
+        self.record()
+        (call,) = self.calls
+        self.assertEqual(call[:3], ("section", "7", "owners"))
+        self.assertTrue(call[3].endswith("\nowners: unowned 2 test(s) ..."))
+
     def test_the_note_goes_when_a_later_hand_in_records(self):
         self.work["sections"] = [{"name": "owners"}]
         self.record()
@@ -229,6 +275,56 @@ class RecordOwnersTests(unittest.TestCase):
         self.flow.has_tests = lambda: False
         self.record()
         self.assertEqual((self.asked, self.calls), ([], []))
+
+    def test_an_older_tests_bundle_is_a_precise_note_not_an_argparse_error(self):
+        self.flow.bundle_version = lambda cwd, name: 17
+        self.record()
+        self.assertEqual(self.asked, [])
+        (call,) = self.calls
+        self.assertEqual(call[:3], ("section", "7", "owners"))
+        self.assertIn("the tests bundle here is version 17, `tests owners` came with 18", call[3])
+
+    def test_the_version_is_the_slot_s_installed_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            slot = Path(tmp)
+            self.assertIsNone(load_flow().bundle_version(slot, "tests"))  # no record: unknown, not refused
+            (slot / "_echo").mkdir()
+            (slot / "_echo/bundles.json").write_text(json.dumps({"tests": {"version": "17"}}), encoding="utf-8")
+            self.assertEqual(load_flow().bundle_version(slot, "tests"), 17)
+
+
+class FinishWorkOwnersTests(unittest.TestCase):
+    """finish_work records the owners after the clean-tree check and before the tests, with a tests task too."""
+
+    def setUp(self):
+        self.flow = load_flow()
+        self.log, self.clean = [], True
+        self.work = {"id": 7, "status": "done", "areas": [], "sections": [],
+                     "fields": {"chain": "chain/x", "slot": "slot"}}
+        self.flow.tasks = lambda *a: self.work if a[0] == "show" else self.log.append(a)
+        self.flow.uncommitted = lambda task, cwd: self.log.append("clean?") or self.clean
+        self.flow.record_owners = lambda task, cwd: self.log.append(("owners", cwd))
+        self.flow.chain_base = lambda cwd, chain: f"origin/{chain}"
+        self.flow.suite = lambda *a, **k: self.log.append("tests") or (0, "")
+        self.flow.settled = lambda *a: None
+        self.flow.open_pr = lambda *a, **k: self.log.append("pr")
+
+    def finish(self):
+        self.flow.finish_work({"task": {"id": 7}})
+
+    def test_after_the_clean_tree_and_before_the_tests(self):
+        self.finish()
+        self.assertEqual(self.log, ["clean?", ("owners", Path("slot")), "tests", "pr"])
+
+    def test_with_a_tests_task_too(self):
+        self.work["fields"]["tests"] = 8  # its tests task runs the tests: the record is still the work's hand-in
+        self.finish()
+        self.assertEqual(self.log, ["clean?", ("owners", Path("slot"))])
+
+    def test_not_with_a_dirty_tree(self):
+        self.clean = False  # the changes go back to the agent first: nothing is recorded or committed
+        self.finish()
+        self.assertEqual(self.log, ["clean?"])
 
 
 if __name__ == "__main__":

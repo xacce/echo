@@ -28,8 +28,10 @@
   owners base               every listed test in no catalog file goes into base.json (once, on the dev branch, when
                             the catalog ships; again only for tests that came in without an owner)
   owners record --task N [--chain C] [--area A ...]
-                            the tests listed now that are in no catalog file are the task's: added to its file,
-                            committed on the current branch (only that file); run by the workflow at hand-in
+                            the tests listed now that are in no catalog file and in a file the branch changed
+                            since its base (as --task) are the task's: added to its file, committed on the current
+                            branch (only that file); other ids in no file stay unowned and are named; run by the
+                            workflow at hand-in
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (tests in files the current branch
 changed since it left the dev branch: the task's tests), --id ID (only these tests, NAME:ID as `list` prints
@@ -142,10 +144,12 @@ Test ids are NAME:ID.
 Owners: a catalog tracked in git, _echo/tests/owners/: a file per task, TASK.json {"task": N, "chain": C, "areas":
 [A, ...], "tests": [ID, ...]}, so tasks in parallel never write the same file, and base.json {"tests": [ID, ...]}:
 the tests that were there before the catalog, with no owner. At hand-in the workflow (matt-flow) runs `owners
-record`: the tests the adapters list on the task's branch that are in no catalog file are new and go into the task's
-file, which echo commits there; it travels with the branch into dev like any change. A renamed test is a new id.
-Nothing is read from test code: an adapter only lists. Without base.json `record` refuses (every test would be
-new): `owners base` on the dev branch first.
+record`: the tests the adapters list on the task's branch that are in no catalog file and in a file the branch
+changed since its base (ECHO_PR_BASE, as --task) are new and go into the task's file, which echo commits there; it
+travels with the branch into dev like any change. Any other id in no catalog file (a record that failed, a branch
+from before the catalog) is not this task's: it stays unowned, named in the output (`owners: unowned ...`), until
+`owners base` takes it. A renamed test is a new id. Nothing is read from test code: an adapter only lists an id and
+its file. Without base.json `record` refuses (every test would be new): `owners base` on the dev branch first.
 """
 import argparse
 import contextlib
@@ -174,6 +178,7 @@ PROJECT_ADAPTERS = "echo-adapters"  # the project's own folder: `tests.adapters`
 LIST_TIMEOUT = 15.0  # `adapter check`: seconds its `list` gets; the one test gets the very-slow limit plus a minute
 OWNERS = ECHO / "tests" / "owners"  # the owner catalog, tracked in git: TASK.json per task and base.json
 BASE = "base"  # owners/base.json: the tests there before the catalog, no owner
+UNOWNED = "owners: unowned "  # the line of `owners record` naming listed ids in no catalog file that are not the task's
 
 import machine_load  # noqa: E402
 
@@ -1598,21 +1603,33 @@ def cmd_owners_base(tests: list[Test]) -> int:
 
 
 def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: list[str]) -> int:
-    """The listed tests in no catalog file are the task's: into its file, committed on the current branch."""
+    """The listed tests in no catalog file whose file the branch changed since its base are the task's: into its file,
+    committed on the current branch. Any other id in no catalog file is not the task's: it stays unowned, named."""
     cat = catalog()
     if BASE not in cat:
         raise TestsError(f"no {rel(OWNERS)}/{BASE}.json: every test would be new; run `python _echo/echo.py run "
                          "tests owners base` on the dev branch and commit it first")
-    new = {t.id for t in tests} - owned(cat)
+    if not fork_point():
+        raise TestsError("no base to compare the branch with (ECHO_PR_BASE or the dev branch): the task's own tests "
+                         "are the ones in the files the branch changed")
+    have, mine = owned(cat), task_files()
+    unowned = {t.id: t.file for t in tests if t.id not in have}
+    new = {i for i, f in unowned.items() if f in mine}
+    others = sorted(set(unowned) - new)
     if not new:
         print("owners: no new test on this branch")
-        return 0
-    old = cat.get(str(task), {})
-    path = write_owners(str(task), {"task": task, "chain": chain or old.get("chain"), "areas": sorted(set(areas)),
-                                    "tests": sorted(set(old.get("tests", [])) | new)})
-    git("add", "--", rel(path))
-    git("commit", "-q", "-m", f"#{task} tests: owner of {len(new)} new test(s)", "--", rel(path))
-    print(f"owners: {len(new)} new test(s) of #{task} in {rel(path)}, committed: " + ", ".join(sorted(new)))
+    else:
+        old = cat.get(str(task), {})
+        path = write_owners(str(task), {"task": task, "chain": chain or old.get("chain"),
+                                        "areas": sorted(set(old.get("areas") or []) | set(areas)),
+                                        "tests": sorted(set(old.get("tests", [])) | new)})
+        git("add", "--", rel(path))
+        git("commit", "-q", "-m", f"#{task} tests: owner of {len(new)} new test(s)", "--", rel(path))
+        print(f"owners: {len(new)} new test(s) of #{task} in {rel(path)}, committed: " + ", ".join(sorted(new)))
+    if others:
+        print(f"{UNOWNED}{len(others)} test(s) in no catalog file and in no file this branch changed, so not "
+              f"#{task}'s: {', '.join(others)}; `python _echo/echo.py run tests owners base` on the dev branch gives "
+              f"them to {BASE}.json")
     return 0
 
 

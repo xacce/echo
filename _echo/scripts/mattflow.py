@@ -609,9 +609,9 @@ def run_slow(tid: int) -> None:
     cwd = Path(task["fields"]["slot"])
     if has_origin(cwd):
         git("pull", "-q", "--ff-only", "origin", chain, cwd=cwd, check=False)
-    failed = []
+    base, failed = chain_base(cwd, dev_branch()), []
     for what, select in (("the chain's tests", ("--task",)), ("the slow tests", ("--tag", "slow"))):
-        rc, out = suite(cwd, *select)
+        rc, out = suite(cwd, *select, base=base)
         if rc:
             failed.append(f"{what} (`python _echo/echo.py run tests run {' '.join(select)}`):\n{out}")
     end = next((t for t in tasks("list", "--label", f"chain:{chain.split('/', 1)[1]}")
@@ -766,8 +766,9 @@ def finish_end(data: dict) -> None:
         return
     budget = float(config().get("budget_end", BUDGET_END))
     began = time.monotonic()
+    base = chain_base(cwd, dev_branch()) if has_tests() else ""  # named: an ECHO_PR_BASE around must not move --task
     # passed ones are not run again: only what the agent changed, or still fails
-    rc, out = suite(cwd, *END_SELECT, budget=budget)
+    rc, out = suite(cwd, *END_SELECT, base=base, budget=budget)
     if rc:
         rounds = task["fields"].get("test_rounds", 0) + 1
         tasks("field", str(task["id"]), "test_rounds", str(rounds))
@@ -783,7 +784,7 @@ def finish_end(data: dict) -> None:
                       "to done again:\n" + out)
         return
     settled(task, "tests")
-    fill_end(task, cwd, budget - (time.monotonic() - began))
+    fill_end(task, cwd, base, budget - (time.monotonic() - began))
     why = open_pr(task, cwd, keep_slot=True, never=END_NOT)
     if why:
         if refused(task, why):
@@ -793,7 +794,7 @@ def finish_end(data: dict) -> None:
         echo("slots", "release", "--force", cwd=cwd, check=False)
 
 
-def fill_end(task: dict, cwd: Path, left: float) -> None:
+def fill_end(task: dict, cwd: Path, base: str, left: float) -> None:
     """The filler in the time the chain's tests left: the same selection with --fill (its tests passed on this code,
     so only the filler runs). Each test it lists to fix becomes a draft task; its lines go into the section `filler`.
     Once per commit (a refused PR brings the task here again); it never blocks."""
@@ -803,7 +804,7 @@ def fill_end(task: dict, cwd: Path, left: float) -> None:
     if task["fields"].get("filled") == head:
         return
     r = echo("tests", "run", *END_SELECT, "--budget", f"{max(left, 1.0):.0f}", "--fill", cwd=cwd,
-             env={"ECHO_TESTS_NOT": NEVER}, check=False)
+             env={"ECHO_TESTS_NOT": NEVER, "ECHO_PR_BASE": base}, check=False)
     tasks("field", str(task["id"]), "filled", json.dumps(head))
     found = filler_found(r.stdout)
     if found is None:

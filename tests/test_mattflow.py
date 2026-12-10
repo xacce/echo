@@ -425,8 +425,10 @@ class MattFlowTestsTests(MattFlowTests):
         (self.tmp / "once").write_text("t1", encoding="utf-8")
 
     def env(self) -> dict:
+        # ECHO_PR_BASE: what a pipeline that runs these tests has around them; every --task names its own base
         return {**super().env(), "FAKE_RUN_LOG": str(self.run_log), "FAKE_FAIL": "s1",
-                "FAKE_FAIL_ONCE": str(self.tmp / "once"), "FAKE_GROUP_SECONDS": "g1=3", **getattr(self, "extra_env", {})}
+                "FAKE_FAIL_ONCE": str(self.tmp / "once"), "FAKE_GROUP_SECONDS": "g1=3",
+                "ECHO_PR_BASE": "origin/no-such-branch", **getattr(self, "extra_env", {})}
 
     test_chain_from_plan_to_main = None  # covered without the tests bundle
 
@@ -551,6 +553,8 @@ class ChainEndTests(unittest.TestCase):
         f.echo = lambda *a, **k: self.echoes.append((a, k)) or types.SimpleNamespace(
             returncode=0, stdout=self.filler_out, stderr="")
         f.git = lambda *a, **k: "abc123"
+        f.has_origin = lambda cwd: False
+        f.dev_branch = lambda: "develop"
         f.open_pr = lambda task, cwd, keep_slot, never=("very-slow",): self.prs.append(never)
 
     def tasks(self, *a):
@@ -577,7 +581,8 @@ class ChainEndTests(unittest.TestCase):
         self.finish()
         (args, kwargs), (fill, _) = self.echoes
         self.assertEqual(args, ("tests", "run", "--task", "--not", "slow", "--budget", "600"))  # --task: against dev
-        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "very-slow"})  # neither slow nor very-slow at hand-in
+        # neither slow nor very-slow at hand-in; --task against the dev branch, named
+        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "very-slow", "ECHO_PR_BASE": "develop"})
         self.assertEqual(fill[-1], "--fill")
         self.assertEqual(self.prs, [("slow", "very-slow")])  # the PR's check skips what never ran here
 
@@ -608,7 +613,7 @@ class ChainEndTests(unittest.TestCase):
         self.assertEqual(args[:5], ("tests", "run", "--task", "--not", "slow"))
         self.assertEqual(args[-1], "--fill")
         self.assertLessEqual(float(args[args.index("--budget") + 1]), 120)
-        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "very-slow"})
+        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "very-slow", "ECHO_PR_BASE": "develop"})
         adds = [c for c in self.calls if c[0] == "add"]
         self.assertEqual([a[1] for a in adds], ["fix test py:a.T.test_x: it fails",
                                                 "fix test py:a.T.test_y: it leaks state"])  # test_z's is there

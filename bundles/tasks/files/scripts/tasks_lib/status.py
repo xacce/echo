@@ -211,12 +211,14 @@ def _unit_holds(unit: dict, suspended: dict[int, set[int]], syncs: dict[int, int
 
 
 def _runner_holds(live: dict | None) -> list[str]:
-    """What keeps steps from running at all: the runner absent, stopped, or out of an agent's usage limit."""
+    """What keeps steps from running at all: the runner absent or stopped, and a usage limit some step waits on."""
     if live is None:
         return ["no runner: steps run by hand"]
     holds = [] if live.get("alive") else ["the runner is not running"]
+    waiting = " ".join(live.get("waiting", {}).values())
     return holds + [f"{backend} usage limit until {until}"
-                    for backend, until in sorted(live.get("limits", {}).items())]
+                    for backend, until in sorted(live.get("limits", {}).items())
+                    if f"{backend}: usage limit" in waiting]
 
 
 def report(store: Store, live: dict | None = None) -> list[dict]:

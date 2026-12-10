@@ -203,7 +203,7 @@
    "file:knowledge/runner.md": "26879799a9d03ffe",
    "file:scripts/runner.py": "c9e26d8e446f7f8c",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/live.py": "7360052cd76d17e2",
+   "file:scripts/runner_lib/live.py": "1ca889c54c66cde3",
    "file:scripts/runner_lib/loop.py": "8c1849ac930ee0ee"
   },
   "version": "18"
@@ -250,7 +250,7 @@
    "file:scripts/tasks.py": "bb0fbd22db4f57d9",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/status.py": "22e69cc774c4b11b",
+   "file:scripts/tasks_lib/status.py": "5ec4a7af5d588c18",
    "file:scripts/tasks_lib/store.py": "75523e42510d416d",
    "file:scripts/tasks_lib/tiers.py": "565740628beb7aef",
    "file:skills/tasks/SKILL.md": "d01db34d5c29f946",

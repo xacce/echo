@@ -9,7 +9,11 @@ import json
 from datetime import datetime, timezone
 
 DEAD_AFTER = 60  # seconds without a heartbeat: the runner is gone (`RunnerDB.DEAD_AFTER` in db.py)
-EMPTY = {"alive": False, "runs": {}, "waiting": {}, "limits": {}}
+
+
+def _empty() -> dict:
+    """Nothing runs: a database the runner never wrote, or one without its tables."""
+    return {"alive": False, "runs": {}, "waiting": {}, "limits": {}}
 
 
 def _ago(iso) -> float:
@@ -30,7 +34,7 @@ def snapshot(db) -> dict:
     """
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {"runner", "runs"} <= tables:
-        return dict(EMPTY)
+        return _empty()
     row = db.execute("SELECT pid, heartbeat FROM runner WHERE id=1").fetchone()
     alive = bool(row and row[0] is not None and _ago(row[1]) < DEAD_AFTER)
     out = {"alive": alive, "runs": {}, "waiting": {}, "limits": {}}

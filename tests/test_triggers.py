@@ -126,6 +126,12 @@ class HookTests(unittest.TestCase):
         log = (self.root / ".git" / "fired.log").as_posix()
         s = write_check(self.root, "fired.py", "import sys\nopen(sys.argv[1], 'a').write('fired\\n')\nsys.exit('boom')")
         triggers.add(self.proj, Binding("echo:bundles-changed", s, (log,)))  # uncommitted: it rides every checkout
+        hooks = triggers.hooks_dir(self.proj)
+        own = (self.root / ".git" / "own.log").as_posix()
+        (hooks / "post-merge").write_text(f"#!/bin/sh\necho own >> '{own}'\n", encoding="utf-8", newline="\n")
+        (hooks / "post-merge").chmod(0o755)
+        self.assertIn("post-merge", triggers.install_hooks(self.proj))
+        self.assertTrue((hooks / "post-merge.local").exists())  # a foreign hook is kept and runs first
 
         def fired() -> int:
             return Path(log).read_text(encoding="utf-8").count("fired") if Path(log).exists() else 0
@@ -135,13 +141,14 @@ class HookTests(unittest.TestCase):
         self.assertIn("echo: echo:bundles-changed failed (ignored)", err)  # its failure never fails git
         self.run_git("checkout", "-q", "plain")  # back from the record's change
         self.assertEqual(fired(), 2)
-        self.run_git("merge", "-q", "--no-edit", "sources")  # a pull: ORIG_HEAD..HEAD
+        self.run_git("pull", "-q", "--no-rebase", "--no-edit", ".", "sources")  # ORIG_HEAD..HEAD
         self.assertEqual(fired(), 3)
         self.run_git("checkout", "-q", "-b", "after")  # a branch at HEAD: the same bundles
         self.branch_with("more", "b.txt")
-        self.run_git("merge", "-q", "more")  # nothing of the bundles in the range
-        self.run_git("checkout", "-q", "sources", "--", "README")  # a file checkout
+        self.run_git("pull", "-q", "--no-rebase", ".", "more")  # nothing of the bundles in the range
+        self.run_git("checkout", "-q", "record", "--", "_echo/bundles.json")  # a file checkout (flag 0)
         self.assertEqual(fired(), 3)
+        self.assertEqual(Path(own).read_text(encoding="utf-8"), "own\nown\n")  # both pulls ran the foreign hook
 
     def test_no_bundle_change_starts_no_python(self):
         self.branch_with("plain", "a.txt")

@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from catalog_lib import index
+from echo_lib import triggers
 from echo_lib.install import install
 from echo_lib.project import Project
 from tests.helpers import git, make_git_dir
@@ -154,7 +155,8 @@ class PrivateModeTests(unittest.TestCase):
         self.assertTrue(any("holds the team's hooks" in l for l in out), out)
         self.assertIn("git:post-checkout echo.py local", (self.repo / "_echo/triggers.txt").read_text(encoding="utf-8"))
         self.assertTrue((self.repo / "_echo/bundles.json").exists())  # the install went on
-        self.assertEqual(sorted(p.name for p in hooks.iterdir()), ["README"])
+        self.assertEqual(sorted(p.name for p in hooks.iterdir()), ["README"])  # not even echo's post-merge
+        self.assertEqual(triggers.install_hooks(Project(self.repo)), [])
 
     def test_absolute_team_hooks_path_from_worktree_gets_no_stubs(self):
         self.install_and_commit()

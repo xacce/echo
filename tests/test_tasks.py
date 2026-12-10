@@ -172,6 +172,17 @@ class TaskTests(unittest.TestCase):
                          ["middle", None, "junior", None, None])
         self.assertEqual(self.js("tier-missing", "middle"), [])  # nothing left to give
 
+    def test_tier_missing_lists_the_tasks_with_a_bare_fallback_agent(self):
+        self.out("add", "Old", "--tier", "junior")
+        self.out("field", "1", "fallback", json.dumps(["codex"]))  # as made before a fallback named its model
+        self.out("add", "Fine", "--tier", "junior", "--field", "fallback=" + json.dumps(["codex:gpt-5"]))
+        self.out("add", "Dict", "--tier", "junior")
+        self.out("field", "3", "fallback", json.dumps([{"agent": "codex"}]))
+        text = self.out("tier-missing", "middle")
+        self.assertIn("every task has a model already", text)
+        self.assertIn("without a model", text)
+        self.assertTrue(text.endswith("#1 #3"), text)  # the ones to fix by hand, at once
+
     def test_a_tier_is_one_of_three_and_the_config_defines_them(self):
         r = self.run_tasks("add", "X", "--tier", "genius", check=False, model=False)
         self.assertEqual(r.returncode, 2)  # not a tier

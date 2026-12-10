@@ -237,9 +237,12 @@ class RunnerTests(unittest.TestCase):
         texts = [x["text"] for x in json.loads(self.echo("problems", "list", "--json").stdout)]
         self.assertEqual(len(texts), 1)
         self.assertIn("task #1: it has no tier and no agent and model", texts[0])
+        self.run_once()  # a restart: the same problem is not added again
+        self.assertEqual(len(json.loads(self.echo("problems", "list", "--json").stdout)), 1)
         self.tasks("field", "1", "tier", "junior")
         self.run_once()
         self.assertEqual((len(self.calls()), self.task(1)["status"]), (1, "done"))
+        self.assertEqual(json.loads(self.echo("problems", "list", "--json").stdout), [])  # closed with the fix
 
     def test_an_agent_alone_is_no_model(self):
         self.add("A")

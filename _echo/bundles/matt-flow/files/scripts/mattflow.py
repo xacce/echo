@@ -16,8 +16,9 @@ as the section `unit`; the owner check reads it too.
 Every task becomes a `work` task, a `tests` task after it and an `owner-check` task after that (both with the field
 `work`); a task with `after` depends on the owner checks of those tasks; a `tests-slow` task depends on every owner
 check and the last `chain-end` task on it. Branch: chain/<name>. The owner check has its work's tier, at least middle
-(a junior's work is not checked by a junior; with a direct agent and model it has the same pair); the chain-end task
-has tier middle; tests and tests-slow bring their own model (`own_model` in tasks.d).
+(a junior's work is not checked by a junior; a direct agent and model apply to the work only, its check is
+tier middle); the chain-end task has tier
+middle; tests and tests-slow bring their own model (`own_model` in tasks.d).
 
 Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepare|finish` with JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -47,8 +48,8 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   the dev branch. very-slow tests never run here.
 The dev branch is `branches.dev` in _echo/config.json (default: the main branch): chains start from it and their
 last PR goes into it.
-Settings: "mattflow" in _echo/config.json: findings_agent (claude), findings_model (haiku), budget (300 seconds),
-budget_pick (180 seconds).
+Settings: "mattflow" in _echo/config.json: findings_agent and findings_model (both, or neither: the tier junior
+filters the findings), budget (300 seconds), budget_pick (180 seconds).
 """
 import json
 import os
@@ -65,7 +66,7 @@ sys.path.insert(0, str(HERE))
 import gh_account  # noqa: E402  (bundle pr, through slots)
 import pr  # noqa: E402
 from tasks_lib.store import TaskError  # noqa: E402  (bundle tasks)
-from tasks_lib.tiers import TIERS, load as load_tiers  # noqa: E402
+from tasks_lib.tiers import TIERS, load as load_tiers, resolve  # noqa: E402
 from gh_account import gh  # noqa: E402
 
 ECHO =HERE.parent / "echo.py"
@@ -205,7 +206,7 @@ def plan(path: Path) -> dict:
         tasks("field", str(w), "tests", str(ts))
         h = tasks("add", f"Owner check: {t['title']}", "--type", "owner-check", "--label", label,
                   "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
-                  *(["--tier", check_tier(t["tier"])] if t.get("tier") else own), "--dep", str(ts))["id"]
+                  "--tier", check_tier(t.get("tier") or CHECK_MIN), "--dep", str(ts))["id"]
         made[k] = {"work": w, "tests": ts, "check": h}
     slow_args = ["add", f"Slow tests: {p.get('title') or name}", "--type", "tests-slow", "--label", label,
                  "--field", f"chain={chain}"]
@@ -295,6 +296,22 @@ def chain_findings(task: dict) -> list[str]:
     return out
 
 
+def findings_model(cfg: dict) -> dict:
+    """The model that filters the findings: the tier `junior`, unless `findings_agent` and `findings_model` in the
+    mattflow settings name their own, both."""
+    agent, model = cfg.get("findings_agent"), cfg.get("findings_model")
+    if bool(agent) != bool(model):
+        raise FlowError('"mattflow" in _echo/config.json names findings_agent or findings_model alone: name both, or '
+                        "neither (then the tier junior does it)")
+    if not agent:
+        try:
+            pair = resolve(root(), "junior")
+        except TaskError as e:
+            raise FlowError(str(e)) from None
+        agent, model = pair["agent"], pair["model"]
+    return {"backend": agent, "model": model}
+
+
 def select_findings(task: dict, findings: list[str]) -> str:
     """A cheap model keeps the findings that matter for this task, compressed; "" when none."""
     if not findings:
@@ -313,9 +330,8 @@ def select_findings(task: dict, findings: list[str]) -> str:
     # does it.
     work = d / "empty"
     work.mkdir()
-    job = {"backend": cfg.get("findings_agent", "claude"), "model": cfg.get("findings_model", "haiku"),
-           "prompt_file": str(d / "prompt.md"), "log": str(d / "out.log"), "cwd": str(work), "tools": False,
-           "env": {"CLAUDE_CODE_PROMPT_CACHE_TTL": SHORT_TTL}}
+    job = {**findings_model(cfg), "prompt_file": str(d / "prompt.md"), "log": str(d / "out.log"), "cwd": str(work),
+           "tools": False, "env": {"CLAUDE_CODE_PROMPT_CACHE_TTL": SHORT_TTL}}
     if agents.call(job)["code"] != 0:
         return ""
     text = Path(job["log"]).read_text(encoding="utf-8", errors="replace").strip()

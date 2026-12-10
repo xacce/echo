@@ -21,6 +21,7 @@ from .db import RunnerDB, ago
 DEFAULTS = {"threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
             "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30, "finish_minutes": 120,
             "limit_minutes": 15, "ttl": "1h", "network_retries": 3}
+WAITS = "(the task waits"  # in the problem of a task that has no model: closed when it has one
 TTL_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"  # claude's prompt cache: 5m or 1h
 MESSAGES = {
     "restarted": "Your previous run stopped unfinished (the runner restarted). Look at what was done and continue "
@@ -182,10 +183,13 @@ class Runner:
         try:
             chain = agent_chain(task, chosen, self.root)
         except TaskError as e:  # nothing wrong with the task's work: it waits, open, until someone fixes the model
-            if self.waiting.get(tid, ("",))[0] != str(e):
-                problems.add(f"{e} (the task waits; `python _echo/echo.py run tasks show {tid}`)", source="runner",
-                             task=tid, root=self.root)
+            text = f"{e} {WAITS}; `python _echo/echo.py run tasks show {tid}`)"
+            if not any(p["task"] == tid and p["text"] == text for p in problems.items(root=self.root)):
+                problems.add(text, source="runner", task=tid, root=self.root)  # once, also across restarts
             return self.wait(tid, str(e))
+        for p in problems.items(root=self.root):  # the task has its model now: its waiting problem is over
+            if p["task"] == tid and p["source"] == "runner" and WAITS in p["text"]:
+                problems.close([p["id"]], root=self.root)
         limits = self.db.limits()
         if resume and last and last["session"] and last["backend"] in agents.SESSION_BACKENDS \
                 and last["backend"] not in limits and (not last["chat"] or Path(last["chat"]).exists()):

@@ -296,12 +296,21 @@ def run(args, root: Path, store: Store) -> int:
         done = []
         for task in store.find(statuses=["draft", "open", "repeat", "blocked"]):
             f = task["fields"]
-            if BACKLOG in task["labels"] or task["type"] in store.workflow.own_model                     or f.get("tier") or f.get("agent") or f.get("model"):
+            if (BACKLOG in task["labels"] or task["type"] in store.workflow.own_model
+                    or f.get("tier") or f.get("agent") or f.get("model")):
                 continue
             store.field(task["id"], "tier", args.tier)
             done.append(task["id"])
-        emit(args, done, f"tier {args.tier} given to: {' '.join('#' + str(t) for t in done)}" if done
-             else "every task has a model already")
+        bare = [task["id"] for task in store.find(statuses=["draft", "open", "repeat", "blocked"])
+                if BACKLOG not in task["labels"] and any(
+                    (":" not in x) if isinstance(x, str) else not (isinstance(x, dict) and x.get("model"))
+                    for x in task["fields"].get("fallback") or [])]
+        text = (f"tier {args.tier} given to: {' '.join('#' + str(t) for t in done)}" if done
+                else "every task has a model already")
+        if bare:  # an old `fallback` names an agent alone: such a task waits with a problem until it is fixed
+            text += ("\nfallback entries without a model (name each 'agent:model'): "
+                     + " ".join(f"#{t}" for t in bare))
+        emit(args, done, text)
     elif c == "chain":
         mode = store.chain(args.id, args.mode)
         emit(args, {"root": args.id, "mode": mode}, f"chain #{args.id}: {mode}")

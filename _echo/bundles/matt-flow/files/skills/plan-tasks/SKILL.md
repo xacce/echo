@@ -63,7 +63,9 @@ When unsure between two tiers, take the higher one and say so in the table: a ta
 (its tests, a send-back, the owner check again), and a round of a cheap model costs more than the difference. The
 owner check of a task is never below middle, whatever the task's tier: it is the one who catches weak work, so a
 junior's work is not checked by a junior. A task that needs a particular agent and model may name both directly
-(`agent` and `model`) instead of a tier, never one of them alone and never together with a tier.
+(`agent` and `model`) instead of a tier, never one of them alone and never together with a tier; the pair applies
+to the work only, its owner check is tier middle (whoever wants another reviewer sets the check's fields by hand
+after the plan).
 
 ## 5. Write each task
 

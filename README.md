@@ -406,7 +406,7 @@ the same agent session and the task runs again (99 rounds: blocked), green opens
 refused PRs: blocked); an `owner-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3
 rounds (the tests run again), then merges the PR; a `tests-slow` task runs the chain's tests and every slow test, its
 failures go to the last task, which brings `chain/<name>` to the dev branch with a PR. Findings of the chain reach the
-next tasks through a cheap model (`mattflow` in `_echo/config.json`: `findings_agent`, `findings_model`).
+next tasks through a cheap model (the tier junior, or `findings_agent` and `findings_model` together in the `mattflow` settings of `_echo/config.json`).
 
 ### Runner
 

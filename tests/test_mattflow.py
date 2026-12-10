@@ -562,11 +562,13 @@ class PlanModelTests(unittest.TestCase):
         for extra in ({"agent": "codex"}, {"model": "gpt-5"}, {"agent": "codex", "model": "gpt-5"}):
             self.refused(self.plan(tasks=[{"key": "a", "title": "A", "tier": "junior", **extra}]), "tier")
 
-    def test_a_direct_pair_is_checked_by_the_same_pair(self):
+    def test_a_direct_pair_is_for_the_work_only_its_check_is_middle(self):
         r = self.plan(tasks=[{"key": "a", "title": "A", "agent": "codex", "model": "gpt-5"}])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        work = next(t for t in self.tasks() if t["type"] == "work")
         check = next(t for t in self.tasks() if t["type"] == "owner-check")
-        self.assertEqual((check["fields"]["agent"], check["fields"]["model"]), ("codex", "gpt-5"))
+        self.assertEqual((work["fields"]["agent"], work["fields"]["model"]), ("codex", "gpt-5"))
+        self.assertEqual([check["fields"].get(k) for k in ("tier", "agent", "model")], ["middle", None, None])
 
     def test_the_owner_check_is_never_below_middle(self):
         r = self.plan(tasks=[{"key": "a", "title": "A", "tier": "junior"}, {"key": "b", "title": "B", "tier": "senior"}])
@@ -605,6 +607,32 @@ class OwnerCheckTierTests(unittest.TestCase):
         text = self.flow.check_input({"id": 2, "fields": {}}, work)
         self.assertIn("ONE-UNIT-TEXT", text)
         self.assertIn("one unit", text)
+
+
+class FindingsModelTests(unittest.TestCase):
+    """The model that filters the findings: the tier junior, or both of the two settings, never a hidden default."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.flow = load_flow()
+        self.flow.root = lambda: Path(tmp.name)
+        (Path(tmp.name) / "_echo").mkdir()
+        (Path(tmp.name) / "_echo/config.json").write_text(json.dumps({"tiers": {
+            "junior": {"agent": "codex", "model": "mini"}, "middle": {"agent": "claude", "model": "sonnet"},
+            "senior": {"agent": "claude", "model": "opus"}}}), encoding="utf-8")
+
+    def test_without_settings_the_tier_junior_filters(self):
+        self.assertEqual(self.flow.findings_model({}), {"backend": "codex", "model": "mini"})
+
+    def test_both_settings_override_the_tier(self):
+        got = self.flow.findings_model({"findings_agent": "script", "findings_model": "pick.py"})
+        self.assertEqual(got, {"backend": "script", "model": "pick.py"})
+
+    def test_one_setting_alone_is_refused(self):
+        for cfg in ({"findings_agent": "claude"}, {"findings_model": "haiku"}):
+            with self.assertRaisesRegex(self.flow.FlowError, "alone"):
+                self.flow.findings_model(cfg)
 
 
 class OwnerCheckWordTests(unittest.TestCase):

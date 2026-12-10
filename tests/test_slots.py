@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,25 +49,36 @@ def out(root: Path, *args: str) -> str:
 
 
 class SlotTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # the installed and pushed repo is made once (git add and commit of the install take seconds); each test copies it
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.template = Path(tmp.name).resolve()
+        origin, repo = cls.template / "origin.git", cls.template / "repo"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        install(SOURCE, repo, ["slots"])
+        with (repo / "CLAUDE.md").open("a", encoding="utf-8") as f:
+            f.write("echo-slots: 2\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "echo")
+        git(repo, "remote", "add", "origin", str(origin))
+        git(repo, "push", "-q", "-u", "origin", "main")
+        git(repo, "remote", "set-head", "origin", "main")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()  # TEMP may be an 8.3 short path; git reports long ones
         self.origin = self.tmp / "origin.git"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
         self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q", "-b", "main")
-        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
-            git(self.repo, "config", k, v)
-        install(SOURCE, self.repo, ["slots"])
-        with (self.repo / "CLAUDE.md").open("a", encoding="utf-8") as f:
-            f.write("echo-slots: 2\n")
-        git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-q", "-m", "echo")
-        git(self.repo, "remote", "add", "origin", str(self.origin))
-        git(self.repo, "push", "-q", "-u", "origin", "main")
-        git(self.repo, "remote", "set-head", "origin", "main")
+        shutil.copytree(self.template / "origin.git", self.origin)
+        shutil.copytree(self.template / "repo", self.repo)
+        git(self.repo, "remote", "set-url", "origin", str(self.origin))
         (self.tmp / "fake_gh.py").write_text(FAKE_GH, encoding="utf-8")
         self.log = self.tmp / "gh.log"
         self.slots = self.tmp / "repo.slots"
@@ -154,6 +166,13 @@ class SlotTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) is not on origin", r.stderr)
         self.assertIn("slot 1: free", self.slots_cmd("status").stdout)
+    def test_without_origin_a_local_branch_is_continued(self):
+        git(self.repo, "remote", "remove", "origin")
+        git(self.repo, "branch", "chain/x")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "main moves on")
+        r = self.slots_cmd("reserve", "t1", "--branch", "chain/x")
+        self.assertIn("reserved slot 1 for t1: branch chain/x continued", r.stdout, r.stderr)
+        self.assertEqual(out(self.slots / "1", "log", "-1", "--format=%s"), "echo")  # its own commit, not main's
 
     def test_guard_and_release(self):
         self.slots_cmd("reserve", "t1")
@@ -244,6 +263,21 @@ class SlotTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("warning: echo:slot-released failed (the slot is free)", r.stderr)
         self.assertIn("slot 1: free", self.slots_cmd("status").stdout)
+
+    def test_status_shows_a_slot_held_by_a_suspended_chain(self):
+        install(SOURCE, self.repo, ["tasks"])
+        tasks = lambda *a: self.script("tasks", *a, ECHO_TASK_SCOPE="")  # noqa: E731
+        for title in ("API", "Login"):
+            tasks("add", title, "--field", "agent=claude", "--field", "model=m",
+                  *(["--dep", "1"] if title == "Login" else []))
+        tasks("release", "2")
+        self.assertEqual(self.slots_cmd("reserve", "t1").returncode, 0)
+        self.assertNotIn("suspended", self.slots_cmd("status").stdout)
+        tasks("chain", "2", "suspend")
+        self.assertIn("slot 1: reserved: t1 on task/t1 since", self.slots_cmd("status").stdout)
+        self.assertIn(", held by suspended chain #2", self.slots_cmd("status").stdout)
+        tasks("chain", "2", "resume")
+        self.assertNotIn("suspended", self.slots_cmd("status").stdout)
 
     def test_failed_preparation_keeps_the_slot(self):
         self.bind_slot_script()

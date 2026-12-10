@@ -1214,7 +1214,7 @@ def record(prefix: str, text: str) -> bool:
     except ImportError:
         return False
     if not any(p["text"].startswith(prefix) for p in problems.items()):
-        problems.add(text, source="tests")
+        problems.add(text, source="tests", echo=True, kind=prefix)
     return True
 
 

@@ -2,9 +2,9 @@
  "agents": {
   "includes": [],
   "items": {
-   "file:scripts/agents.py": "a3b2b976f96f8bf8"
+   "file:scripts/agents.py": "ce22ea27d87fe3dc"
   },
-  "version": "10"
+  "version": "11"
  },
  "catalog": {
   "generated": [
@@ -15,28 +15,31 @@
    "file:checks/catalog_check.py": "92313bb9a9d854ea",
    "file:claude-skills/echo-hints/SKILL.md": "db6389e526f20a07",
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
-   "file:scripts/catalog.py": "802800f63c1bd9ad",
+   "file:knowledge/echo-failure.md": "93239048ffabaca1",
+   "file:scripts/catalog.py": "09c18ff220d10de9",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
-   "file:scripts/catalog_lib/base.py": "d3b0dfda0ce819cf",
-   "file:scripts/catalog_lib/changes.py": "191f513be59448fb",
-   "file:scripts/catalog_lib/index.py": "af2b9d664ccc87a3",
+   "file:scripts/catalog_lib/base.py": "0bc3a76cb74c409f",
+   "file:scripts/catalog_lib/changes.py": "4fdac61743a9c6fe",
+   "file:scripts/catalog_lib/index.py": "749d185b3a583844",
    "file:scripts/catalog_lib/knowledge.py": "c5a31c0ac6c8b99c",
    "file:scripts/catalog_lib/layout.py": "6161afe1c984e594",
-   "file:scripts/catalog_lib/limits.py": "c2a1502a47508ad5",
+   "file:scripts/catalog_lib/limits.py": "39b98aeedea0179f",
    "file:scripts/catalog_lib/migrate.py": "c98a6eacb1f349e0",
    "file:scripts/catalog_lib/records.py": "ad6e6af26d59047e",
-   "file:scripts/catalog_lib/search.py": "c031aa03b1904808",
+   "file:scripts/catalog_lib/search.py": "2fcbb8d28c53e71a",
    "file:scripts/catalog_lib/skills.py": "8bd1e1302ffda959",
    "file:scripts/catalog_lib/stats.py": "c9bbbfa739c03e01",
-   "file:scripts/catalog_lib/validate.py": "21e369f407f82c4b",
+   "file:scripts/catalog_lib/validate.py": "42a04ee87fa6872d",
    "file:scripts/prompts/compress.md": "a8993b7f6bb020ae",
    "file:scripts/prompts/keys.md": "92f7fa54b66bd9b3",
-   "link:Before any task, run `python _echo/echo.py index` and follow what it prints.": "present",
+   "hook:SessionStart 'startup|resume|clear|compact' 'hook session'": "present",
+   "hook:UserPromptSubmit '' 'hook prompt'": "present",
+   "link:The echo index (tags, areas) is printed into your context when a session starts; if you do not see it, run `python _echo/echo.py index` before any task and follow what it prints.": "present",
    "trigger:echo:bundles-changed scripts/catalog.py bundles-changed": "bound",
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
    "trigger:git:pre-commit checks/catalog_check.py": "bound"
   },
-  "version": "6"
+  "version": "8"
  },
  "core": {
   "includes": [],
@@ -58,19 +61,19 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "521a1177fc67d12b",
-   "file:scripts/mattflow.py": "eb1e4416e4075991",
+   "file:knowledge/matt-flow.md": "2698ffc4f28148b6",
+   "file:scripts/mattflow.py": "0123abb3b1483908",
    "file:scripts/mattflow_tests.py": "a5a8a882c268690a",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
-   "file:scripts/tasks.d/matt-flow.json": "c0ddb5203d9cdc24",
-   "file:skills/plan-tasks/SKILL.md": "17e6ce83d662e991",
+   "file:scripts/tasks.d/matt-flow.json": "138529c44e46d101",
+   "file:skills/plan-tasks/SKILL.md": "b99e65ea329cff6c",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "19"
+  "version": "20"
  },
  "mattpocock-skills": {
   "includes": [
@@ -182,10 +185,11 @@
   ],
   "items": {
    "area:problems": "Red flags of echo's machinery for a person.",
-   "file:knowledge/problems.md": "4b1791d44dcf71d7",
-   "file:scripts/problems.py": "b19e4a5c09b319b7"
+   "file:knowledge/problems.md": "29cabbeb7365a2de",
+   "file:scripts/problems.py": "3a45454ae8dfd7da",
+   "link:echo itself failed (its runner, a pipeline step, a skill, a default; not the project's own code): record it as echo's, never work around it silently: `python _echo/echo.py run problems add \"what failed, the command, the output\" --source S --echo` (no secrets, paths or project data in the text); never send records on your own, only the owner sends them.": "present"
   },
-  "version": "1"
+  "version": "2"
  },
  "runner": {
   "includes": [
@@ -197,12 +201,12 @@
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "4522461e2989e6a7",
-   "file:scripts/runner.py": "24ac7cc39b02050b",
+   "file:knowledge/runner.md": "fc09ae4df0a69521",
+   "file:scripts/runner.py": "c9e26d8e446f7f8c",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "3a2d1cc46d29508e"
+   "file:scripts/runner_lib/loop.py": "8c1849ac930ee0ee"
   },
-  "version": "12"
+  "version": "17"
  },
  "slots": {
   "includes": [
@@ -210,12 +214,12 @@
   ],
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
-   "file:knowledge/slots.md": "c389133a56af1ecf",
-   "file:scripts/slots.py": "095673fd480d007a",
+   "file:knowledge/slots.md": "d46b05eeccd9bc89",
+   "file:scripts/slots.py": "c5187e6927a25bb5",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "10"
+  "version": "14"
  },
  "studio": {
   "includes": [],
@@ -228,11 +232,11 @@
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
    "file:scripts/studio_lib/server.py": "04989b9add552866",
    "file:scripts/studio_lib/static/index.html": "603ea95d85253d34",
-   "file:scripts/studio_lib/static/studio.css": "de180b8f47ae4b42",
-   "file:scripts/studio_lib/static/studio.js": "753e0acbe5196b24",
+   "file:scripts/studio_lib/static/studio.css": "f13a3850ea401530",
+   "file:scripts/studio_lib/static/studio.js": "e9831cb9dd293886",
    "file:scripts/studio_lib/static/tests_view.js": "b03778e4673a78b3"
   },
-  "version": "7"
+  "version": "12"
  },
  "tasks": {
   "includes": [
@@ -241,17 +245,17 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "df7ccdea5beef318",
+   "file:knowledge/tasks.md": "59225aa9e61b0161",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "2cc09c1386a8081f",
+   "file:scripts/tasks.py": "67aad67444c46e5c",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "8b4c612b5eecbd05",
+   "file:scripts/tasks_lib/store.py": "bc6ccbbb9f1723da",
    "file:scripts/tasks_lib/tiers.py": "565740628beb7aef",
-   "file:skills/tasks/SKILL.md": "57e16b5a878d23b1",
+   "file:skills/tasks/SKILL.md": "d01db34d5c29f946",
    "skill:tasks tasks *": "bound"
   },
-  "version": "10"
+  "version": "14"
  },
  "tests": {
   "includes": [
@@ -260,13 +264,13 @@
   "items": {
    "file:knowledge/tests.md": "72f3bc917398b6ef",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "e1b135f3bf1681b0",
+   "file:scripts/tests.py": "25a738c178dc64eb",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "13"
+  "version": "14"
  },
  "tests-python": {
   "includes": [

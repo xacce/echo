@@ -142,7 +142,7 @@ def prepare(task: dict) -> dict:
         prompt = (PROMPTS / "keys.md").read_text(encoding="utf-8") + SPLIT + search.key_message(proj, f["area"], f["tag"], text)
     cfg = config()
     return {"input": prompt, "agent": cfg["agent"], "model": cfg["model"], "effort": cfg["effort"],
-            "cwd": tempfile.gettempdir()}
+            "cwd": tempfile.gettempdir(), "job": "tool"}
 
 
 def log_of(run: dict) -> str:

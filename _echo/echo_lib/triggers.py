@@ -71,7 +71,9 @@ def load(project) -> list[Binding]:
             raise EchoError(f"_echo/triggers.txt:{n}: {e}")
         if len(parts) < 2:
             raise EchoError(f"_echo/triggers.txt:{n}: expected `TRIGGER SCRIPT [ARG ...]`")
-        check_trigger(parts[0])
+        if parts[0].partition(":")[0] not in ("git", "echo"):
+            check_trigger(parts[0])
+        # a name this echo does not know may come from a newer echo (a slot on a newer branch): kept, never fired
         out.append(Binding(parts[0], parts[1], tuple(parts[2:])))
     return out
 

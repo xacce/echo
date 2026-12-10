@@ -91,16 +91,25 @@ class AnyAreaTests(unittest.TestCase):
         self.assertEqual([(x["area"], x["tag"], x["hits"]) for x in s["sections"]], [("server", "tests", 1), ("*", "code", 2)])
         self.assertEqual(s["missing"], [])
 
+    def test_any_area_common_text_goes_to_every_prompt(self):
+        set_text(self.proj, "*", None, "Rule for every task.")
+        self.assertEqual((self.root / "_echo/knowledge/_all/_common.md").read_text(encoding="utf-8"),
+                         "*\n\nRule for every task.\n")
+        self.assertEqual(base.prompt(self.proj, [], ["tests"]), "# any area\nRule for every task.\n")
+        self.assertEqual(base.prompt(self.proj, ["server"], []),
+                         "# any area\nRule for every task.\n\n# area: server\n")
+        set_text(self.proj, "*", "code", "Work in a slot.")
+        self.assertEqual(base.prompt(self.proj, ["server"], ["code"]),
+                         "# any area\nRule for every task.\n\n## tag: code\nWork in a slot.\n\n# area: server\n")
+        s = stats(self.proj)
+        self.assertEqual([(x["area"], x["tag"], x["hits"]) for x in s["sections"]],
+                         [("*", "code", 1), ("*", None, 3)])
+
     def test_any_area_rules(self):
-        with self.assertRaises(EchoError):
-            set_text(self.proj, "*", None, "common text")
         with self.assertRaises(EchoError):
             base.prompt(self.proj, [], [])
         with self.assertRaises(EchoError):
             base.prompt(self.proj, ["*"], ["code"])
-        write_md(self.root, "x.md", "*\ncommon\n")
-        with self.assertRaises(EchoError):
-            base.build(self.proj)
 
 
 if __name__ == "__main__":

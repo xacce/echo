@@ -2,10 +2,13 @@
 
 A task has an id, a type, a title, a status, labels, areas, fields (key -> JSON value), sections (name -> text,
 optionally opening at a status), dependencies, findings and a log of every change. A released task is the root of a
-chain: it and everything it depends on; a static chain takes no new tasks or links until its root is done. Statuses and the moves between
-them come from `_echo/scripts/tasks.d/*.json` (one file per bundle or the project's own). A backlog item is a task
-labelled `backlog`: it takes no dependencies, is never released, opened or taken by the runner, and is closed into
-a chain (status `closed`, field `closed_by`) or dropped.
+chain: it and everything it depends on, and what joined a dynamic chain later; a static chain takes no new tasks or
+links until its root is done. A chain can be suspended: the runner starts nothing of it, statuses stay as they are.
+A chain can be synced with dev on request: it is suspended for a task of the type `sync` (from a workflow bundle) and
+resumes when that task's workflow says it is synced, unless it was suspended by hand before.
+Statuses and the moves between them come from `_echo/scripts/tasks.d/*.json` (one file per bundle or the project's own).
+A backlog item is a task labelled `backlog`: it takes no dependencies, is never released, opened or taken by the
+runner, and is closed into a chain (status `closed`, field `closed_by`) or dropped.
 """
 import json
 import os
@@ -29,6 +32,9 @@ CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY, task INTEGER NOT NU
 CREATE TABLE IF NOT EXISTS log (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, time TEXT NOT NULL,
     event TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chains (root INTEGER PRIMARY KEY, mode TEXT NOT NULL, released TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS suspended (root INTEGER PRIMARY KEY, time TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS joined (task INTEGER NOT NULL, root INTEGER NOT NULL, PRIMARY KEY (task, root));
+CREATE TABLE IF NOT EXISTS syncs (root INTEGER PRIMARY KEY, task INTEGER NOT NULL, held INTEGER NOT NULL);
 """
 START = "draft"  # a new task; outside the runner's pool
 POOL = "open"  # a task the runner may take once its dependencies are done
@@ -39,6 +45,35 @@ BACKLOG = "backlog"  # the label of a backlog item: a draft with no chain, no de
 CLOSED = "closed"  # a backlog item that went into a chain: only `backlog close` moves a task here
 CLOSED_BY = "closed_by"  # the field of a closed backlog item: the id of the chain it went into
 GONE = (CLOSED, *FINISHED)  # a backlog item here is no longer lying there
+PRIORITY_STEP = 1.5  # one point of priority multiplies the chance of its level by this
+PRIORITY_LIMIT = 10  # a priority is an integer within +-this, so the weakest level still has 1/57 of the strongest
+SYNC = "sync"  # the task type that pulls dev into a suspended chain; a workflow bundle gives it its steps
+SYNC_OF = "sync_of"  # the field of a sync task: the root of the chain it syncs
+
+
+def priority_problem(value) -> str | None:
+    """Why `value` is no priority (an integer within +-PRIORITY_LIMIT); None when it is one."""
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) <= PRIORITY_LIMIT:
+        return None
+    return (f"priority must be an integer from -{PRIORITY_LIMIT} to {PRIORITY_LIMIT}, "
+            f"got {json.dumps(value, ensure_ascii=False)}")
+
+
+def priority_of(fields: dict) -> int:
+    """The task's priority: the field `priority`, 0 when absent or not a priority (an old or imported value)."""
+    p = fields.get("priority", 0)
+    return 0 if priority_problem(p) else p
+
+
+def priority_weight(priority: int) -> float:
+    """The chance of a priority level among the ready tasks: PRIORITY_STEP ** priority."""
+    return PRIORITY_STEP ** priority
+
+
+def check_field(key: str, value) -> None:
+    problem = priority_problem(value) if key == "priority" else None
+    if problem:
+        raise TaskError(problem)
 
 
 class TaskError(Exception):
@@ -165,26 +200,176 @@ class Store:
             self._log(root, "chain_mode", mode=mode)
         return mode
 
-    def released(self, root: int, mode: str) -> None:
-        """`root` was released: it heads a chain from now on; a chain released before keeps its mode."""
+    def live_chains(self) -> list[int]:
+        """Roots of the chains still going: released, and the root is not done or dropped."""
+        return [r[0] for r in self.db.execute(
+            "SELECT c.root FROM chains c JOIN tasks t ON t.id = c.root "
+            f"WHERE t.status NOT IN ({','.join('?' * len(FINISHED))}) ORDER BY c.root", FINISHED)]
+
+    def chain_roots(self, tid: int) -> list[int]:
+        """The chains going that `tid` belongs to: the one it heads, else every one that holds it."""
+        self._get(tid)
+        live = self.live_chains()
+        if tid in live:
+            return [tid]
+        return [root for root in live if tid in self.members(root)]
+
+    def suspend(self, tid: int, on: bool) -> tuple[int, bool]:
+        """Suspends (or resumes) the chain `tid` heads or belongs to; returns its root and whether anything changed.
+        The runner starts no task and no next step of a suspended chain; nothing else changes. A chain suspended for a
+        sync stays out until it is synced: suspend keeps it suspended after the sync, resume lets it go on then."""
+        root = self.chain_root(tid, "suspend" if on else "resume")
+        if self.scope is not None:
+            raise TaskError(f"chain {root} is suspended or resumed by the user, not from a task run")
+        with self.db:
+            sync = self.db.execute("SELECT held FROM syncs WHERE root=?", (root,)).fetchone()
+            if sync is None:
+                return root, self._set_suspended(root, on)
+            # suspended for a sync: the chain stays out until it is synced; this only says what happens after
+            if bool(sync["held"]) == on:
+                return root, False
+            self.db.execute("UPDATE syncs SET held=? WHERE root=?", (int(on), root))
+            self._log(root, "chain_sync_held" if on else "chain_sync_resumes")
+        return root, True
+
+    def chain_root(self, tid: int, word: str) -> int:
+        """The one chain going that `tid` heads or belongs to; refused when none or several."""
+        roots = self.chain_roots(tid)
+        if not roots:
+            raise TaskError(self._no_chain(tid, word))
+        if len(roots) > 1:
+            raise TaskError(f"task {tid} is in several chains ({', '.join('#' + str(r) for r in roots)}); "
+                            f"name the root of the one to {word}")
+        return roots[0]
+
+    def syncs(self) -> dict[int, int]:
+        """The chains being synced: root -> its sync task."""
+        return {r[0]: r[1] for r in self.db.execute("SELECT root, task FROM syncs ORDER BY root")}
+
+    def check_sync(self, tid: int) -> int:
+        """The root of the chain to sync, after checking it can be: one chain going, no sync of it going, a workflow
+        that knows the type `sync`, asked by the user."""
+        if self.scope is not None:  # first: a task run may not even see the chain
+            raise TaskError("a chain is synced on the user's word, not from a task run")
+        root = self.chain_root(tid, "sync")
+        if SYNC not in self.workflow.types:
+            raise TaskError(f"no workflow gives the task type {SYNC!r} its steps (bundle matt-flow does): "
+                            "`python _echo/echo.py bundle upgrade`, or install matt-flow")
+        going = self.syncs().get(root)
+        if going is not None:
+            raise TaskError(f"chain {root} is being synced by task {going}; it resumes when that is done")
+        return root
+
+    def start_sync(self, root: int, task: int) -> bool:
+        """Suspends the chain for the sync task `task`; returns whether it was suspended by hand before (then it stays
+        suspended after the sync)."""
+        with self.db:
+            held = self.db.execute("SELECT 1 FROM suspended WHERE root=?", (root,)).fetchone() is not None
+            self._set_suspended(root, True)
+            self.db.execute("INSERT INTO syncs VALUES (?,?,?)", (root, task, int(held)))
+            self._log(root, "chain_sync", task=task, held=held)
+        return held
+
+    def synced(self, tid: int) -> tuple[int, bool]:
+        """The sync of the chain `tid` heads or belongs to is over: the chain resumes unless it was suspended by hand
+        (before or during the sync). Returns the root and whether it stays suspended."""
+        if self.scope is not None:  # first: the sync task's run does not see the chain it syncs
+            raise TaskError("a chain is marked synced by its sync task's workflow, not from a task run")
+        root = self.chain_root(tid, "mark synced")
+        with self.db:
+            sync = self.db.execute("SELECT task, held FROM syncs WHERE root=?", (root,)).fetchone()
+            if sync is None:
+                raise TaskError(f"chain {root} is not being synced")
+            status = self._get(sync["task"])["status"]
+            if status != "done":  # its merge may be under way: the chain must not run on it
+                raise TaskError(f"chain {root} is being synced by task {sync['task']}, which is {status}: it is "
+                                "marked synced when that is done. To give the sync up: `move "
+                                f"{sync['task']} dropped --reason \"...\"` (the chain stays suspended), then "
+                                f"`chain {root} resume`")
+            self.db.execute("DELETE FROM syncs WHERE root=?", (root,))
+            if not sync["held"]:
+                self._set_suspended(root, False)
+            self._log(root, "chain_synced", task=sync["task"], held=bool(sync["held"]))
+        return root, bool(sync["held"])
+
+    def _set_suspended(self, root: int, on: bool) -> bool:
+        was = self.db.execute("SELECT 1 FROM suspended WHERE root=?", (root,)).fetchone() is not None
+        if was == on:
+            return False
+        if on:
+            self.db.execute("INSERT INTO suspended VALUES (?,?)", (root, now()))
+        else:
+            self.db.execute("DELETE FROM suspended WHERE root=?", (root,))
+        self._log(root, "chain_suspended" if on else "chain_resumed")
+        return True
+
+    def members(self, root: int) -> set[int]:
+        """The tasks of the chain: the root, what it depends on, and what joined it while it was dynamic."""
+        return {root} | self._ancestors(root) | {r[0] for r in self.db.execute(
+            "SELECT task FROM joined WHERE root=?", (root,))}
+
+    def _no_chain(self, tid: int, word: str) -> str:
+        """Why there is no chain to suspend or resume for `tid`."""
+        live = set(self.live_chains())
+        done = [(root, self._get(root)["status"]) for (root,) in self.db.execute("SELECT root FROM chains ORDER BY root")
+                if root not in live and tid in self.members(root)]
+        if done:
+            root, status = done[-1]
+            return (f"chain #{root} is finished (its root is {status}): nothing to {word}. "
+                    f"Task {tid} belongs to no chain going.")
+        return (f"task {tid} is in no chain going: it was not released, so nothing to {word}"
+                + ("; `release ID --suspended` releases a chain and keeps it out" if word == "suspend" else ""))
+
+    def suspended(self) -> dict[int, set[int]]:
+        """The chains going that are suspended: root -> every task of the chain (the root and what it depends on)."""
+        roots = [r[0] for r in self.db.execute("SELECT root FROM suspended ORDER BY root")]
+        if not roots:
+            return {}
+        live = set(self.live_chains())
+        return {root: self.members(root) for root in roots if root in live}
+
+    def chains(self, only_suspended: bool = False) -> list[dict]:
+        """The chains going: root, mode, whether suspended, their tasks."""
+        if self.scope is not None:
+            raise TaskError("chains are listed by the user, not from a task run")
+        held, live, syncs = self.suspended(), set(self.live_chains()), self.syncs()
+        return [{"root": root, "mode": mode, "suspended": root in held, "sync": syncs.get(root),
+                 "tasks": sorted(self.members(root))}
+                for root, mode in self.db.execute("SELECT root, mode FROM chains ORDER BY root").fetchall()
+                if root in live and (root in held or not only_suspended)]
+
+    def suspended_tasks(self) -> set[int]:
+        """Tasks of a suspended chain: the runner leaves them alone."""
+        return set().union(*self.suspended().values())
+
+    def released(self, root: int, mode: str, suspended: bool = False) -> None:
+        """`root` was released: it heads a chain from now on; a chain released before keeps its mode. `suspended`:
+        it starts out suspended, in the same transaction."""
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO chains VALUES (?,?,?)", (root, mode, now()))
+            if suspended:
+                self._set_suspended(root, True)
 
     def joins(self, linked) -> int | None:
         """A new task or link touching `linked`: refused when one of them is in a static chain still going; else
         the root of a dynamic chain it joins, if any."""
-        dynamic = None
+        roots = self._joining(linked)
+        return roots[0] if roots else None
+
+    def _joining(self, linked) -> list[int]:
+        roots = []
         for root, mode in self.db.execute("SELECT c.root, c.mode FROM chains c JOIN tasks t ON t.id = c.root "
                                           f"WHERE t.status NOT IN ({','.join('?' * len(FINISHED))}) ORDER BY c.root",
                                           FINISHED).fetchall():
-            held = {root} | self._ancestors(root)
+            held = self.members(root)
             for tid in linked:
                 if tid not in held:
                     continue
                 if mode == "static":
                     raise TaskError(self._static(tid, root))
-                dynamic = dynamic or root
-        return dynamic
+                if root not in roots:
+                    roots.append(root)
+        return roots
 
     def _static(self, tid: int, root: int) -> str:
         text = f"task {tid} is in chain {root}, released as static: its plan is fixed, it takes no new tasks or links."
@@ -204,6 +389,9 @@ class Store:
     def add(self, title: str, type_: str = "task", labels=(), areas=(), deps=(), fields=None,
             backlog: bool = False) -> int:
         labels = list(labels)
+        for k, v in (fields or {}).items():
+            check_field(k, v)
+        roots = []
         if backlog or BACKLOG in labels:  # a backlog item however it was asked for: no links, no chain is touched
             if deps:
                 raise TaskError("a backlog item takes no dependencies: it is sorted into a chain later")
@@ -211,7 +399,7 @@ class Store:
         else:
             for d in deps:
                 self._get(d)
-            self.joins({*deps, *([self.scope] if self.scope is not None else [])})
+            roots = self._joining({*deps, *([self.scope] if self.scope is not None else [])})
         t = now()
         with self.db:
             tid = self.db.execute("INSERT INTO tasks (type, title, status, created, updated, origin) "
@@ -219,6 +407,7 @@ class Store:
             self.db.executemany("INSERT OR IGNORE INTO labels VALUES (?,?)", [(tid, x) for x in labels])
             self.db.executemany("INSERT OR IGNORE INTO areas VALUES (?,?)", [(tid, x) for x in areas])
             self.db.executemany("INSERT OR IGNORE INTO deps VALUES (?,?)", [(tid, d) for d in deps])
+            self.db.executemany("INSERT OR IGNORE INTO joined VALUES (?,?)", [(tid, r) for r in roots])
             self.db.executemany("INSERT OR REPLACE INTO fields VALUES (?,?,?)",
                                 [(tid, k, json.dumps(v, ensure_ascii=False)) for k, v in (fields or {}).items()])
             self._log(tid, "created", type=type_, title=title, labels=list(labels), areas=list(areas),
@@ -263,6 +452,13 @@ class Store:
             if old == CLOSED and status != CLOSED:  # reopened: the link to the chain goes
                 self.db.execute("DELETE FROM fields WHERE task=? AND key=?", (tid, CLOSED_BY))
             self._log(tid, "moved", old=old, new=status, reason=reason)
+            if status in FINISHED:  # a chain that is over is not suspended; a reopened root does not come back so
+                self.db.execute("DELETE FROM suspended WHERE root=?", (tid,))
+                self.db.execute("DELETE FROM syncs WHERE root=?", (tid,))
+            if status == "dropped":  # a sync given up: its chain stays suspended, by hand from now on
+                for (root,) in self.db.execute("SELECT root FROM syncs WHERE task=?", (tid,)).fetchall():
+                    self.db.execute("DELETE FROM syncs WHERE root=?", (root,))
+                    self._log(root, "chain_sync_dropped", task=tid)
         return old
 
     def claim(self, tid: int) -> bool:
@@ -321,12 +517,32 @@ class Store:
         self._get(on_task)
         if on and (tid == on_task or tid in self._ancestors(on_task)):
             raise TaskError(f"task {tid} -> {on_task} makes a dependency cycle")
+        roots = []
         if on:
             for t in (tid, on_task):
                 if self.is_backlog(t):
                     raise TaskError(f"task {t} is a backlog item: it takes no dependencies")
-            self.joins({tid, on_task})
+            roots = self._joining({tid, on_task})
         self._set_member("deps", "on_task", "dep", tid, on_task, on)
+        with self.db:  # a task linked to a dynamic chain's member is of that chain from now on; unlinked, it leaves
+            self.db.executemany("INSERT OR IGNORE INTO joined VALUES (?,?)",
+                                [(tid, r) for r in roots if tid not in self.members(r)])
+            if not on:
+                self._prune_joined()
+
+    def _prune_joined(self) -> None:
+        """A task joined a dynamic chain through a dependency on one of its members, or by being made in a member's
+        run; it leaves the chain when neither holds any more (and what joined through it leaves with it)."""
+        changed = True
+        while changed:
+            changed = False
+            for tid, root in self.db.execute("SELECT task, root FROM joined").fetchall():
+                others = self.members(root) - {tid}
+                deps = {r[0] for r in self.db.execute("SELECT on_task FROM deps WHERE task=?", (tid,))}
+                origin = self.db.execute("SELECT origin FROM tasks WHERE id=?", (tid,)).fetchone()
+                if tid in {root} | self._ancestors(root) or not (deps & others or origin and origin[0] in others):
+                    self.db.execute("DELETE FROM joined WHERE task=? AND root=?", (tid, root))
+                    changed = True
 
     def _ancestors(self, tid: int) -> set[int]:
         seen, todo = set(), [tid]
@@ -339,13 +555,27 @@ class Store:
 
     def field(self, tid: int, key: str, value=None, remove: bool = False) -> None:
         self._writable(tid)
+        if not remove:
+            check_field(key, value)
         with self.db:
-            if remove:
-                self.db.execute("DELETE FROM fields WHERE task=? AND key=?", (tid, key))
-            else:
-                self.db.execute("INSERT OR REPLACE INTO fields VALUES (?,?,?)",
-                                (tid, key, json.dumps(value, ensure_ascii=False)))
-            self._log(tid, "field_removed" if remove else "field_set", key=key, value=None if remove else value)
+            self._set_field(tid, key, value, remove)
+
+    def _set_field(self, tid: int, key: str, value, remove: bool) -> None:
+        if remove:
+            self.db.execute("DELETE FROM fields WHERE task=? AND key=?", (tid, key))
+        else:
+            self.db.execute("INSERT OR REPLACE INTO fields VALUES (?,?,?)",
+                            (tid, key, json.dumps(value, ensure_ascii=False)))
+        self._log(tid, "field_removed" if remove else "field_set", key=key, value=None if remove else value)
+
+    def set_priority(self, tids: list[int], value: int) -> None:
+        """The same priority on every task of `tids`, all or none; 0 removes the field (the default)."""
+        check_field("priority", value)
+        for tid in tids:
+            self._writable(tid)
+        with self.db:
+            for tid in tids:
+                self._set_field(tid, "priority", value, remove=value == 0)
 
     def section(self, tid: int, name: str, text: str | None, opens_at: str | None = None,
                 append: bool = False) -> None:
@@ -427,8 +657,10 @@ class Store:
             status, since = m["new"], m["time"]
         return out
 
-    def get(self, tid: int, all_sections: bool = False) -> dict:
+    def get(self, tid: int, all_sections: bool = False, suspended: dict[int, set[int]] | None = None) -> dict:
+        """`suspended`: what `suspended()` answers, when the caller reads many tasks and has it already."""
         row = self._get(tid)
+        suspended = self.suspended() if suspended is None else suspended
         all_sections = all_sections and self.scope is None  # a task run sees a section once it opens
         q = lambda sql: [r[0] for r in self.db.execute(sql, (tid,))]  # noqa: E731
         reached = self.reached(tid)
@@ -436,22 +668,37 @@ class Store:
                     self.db.execute("SELECT * FROM sections WHERE task=? ORDER BY pos", (tid,))
                     if all_sections or r["opens_at"] is None or r["opens_at"] in reached]
         vis = self.visible()
+        held = [root for root, members in suspended.items() if tid in members]
+        syncs = self.syncs() if held else {}
+        fields = {r["key"]: json.loads(r["value"]) for r in
+                  self.db.execute("SELECT key, value FROM fields WHERE task=? ORDER BY key", (tid,))}
         return {
             "id": tid, "type": row["type"], "title": row["title"], "status": row["status"],
+            "priority": priority_of(fields),
             "backlog": self.is_backlog(tid),
             "created": row["created"], "updated": row["updated"], "origin": row["origin"],
             "labels": q("SELECT label FROM labels WHERE task=? ORDER BY label"),
             "areas": q("SELECT area FROM areas WHERE task=? ORDER BY area"),
+            "suspended": held,
+            "sync": {str(root): syncs[root] for root in held if root in syncs},  # suspended for these sync tasks
+            "waits_for_suspended": self._waits_for(tid, suspended),
             "deps": q("SELECT on_task FROM deps WHERE task=? ORDER BY on_task"),
             "dependents": [d for d in q("SELECT task FROM deps WHERE on_task=? ORDER BY task")
                            if vis is None or d in vis],
-            "fields": {r["key"]: json.loads(r["value"]) for r in
-                       self.db.execute("SELECT key, value FROM fields WHERE task=? ORDER BY key", (tid,))},
+            "fields": fields,
             "sections": sections,
             "findings": [dict(r) for r in self.db.execute("SELECT id, text, time FROM findings WHERE task=? ORDER BY id",
                                                           (tid,))],
             "times": self.times(tid),
         }
+
+    def _waits_for(self, tid: int, suspended: dict[int, set[int]]) -> list[int]:
+        """Roots of the suspended chains that hold a dependency of `tid` which is not done."""
+        if not suspended:
+            return []
+        deps = {r[0] for r in self.db.execute(
+            "SELECT d.on_task FROM deps d JOIN tasks t ON t.id = d.on_task WHERE d.task=? AND t.status != 'done'", (tid,))}
+        return sorted(root for root, held in suspended.items() if deps & held)
 
     def ids(self) -> list[int]:
         vis = self.visible()
@@ -467,8 +714,9 @@ class Store:
     def find(self, statuses=(), labels=(), types=(), areas=(), text: str = "", ready: bool = False,
              depends_on: int | None = None) -> list[dict]:
         out = []
+        suspended = self.suspended()
         for tid in self.ids():
-            t = self.get(tid, all_sections=True)
+            t = self.get(tid, all_sections=True, suspended=suspended)
             if statuses and t["status"] not in statuses or types and t["type"] not in types:
                 continue
             if any(x not in t["labels"] for x in labels) or any(x not in t["areas"] for x in areas):
@@ -492,10 +740,14 @@ class Store:
 
     def export(self) -> list[dict]:
         out = []
+        suspended = self.suspended()
         for tid in self.ids():
-            t = self.get(tid, all_sections=True)
+            t = self.get(tid, all_sections=True, suspended=suspended)
             t.pop("times")
             t.pop("dependents")
+            t.pop("suspended")
+            t.pop("sync")
+            t.pop("waits_for_suspended")
             t["log"] = self.log(tid)
             out.append(t)
         return out

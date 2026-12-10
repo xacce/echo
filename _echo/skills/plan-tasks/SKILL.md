@@ -76,6 +76,10 @@ after the plan).
 - **test_wishes**: which behaviours the tests should pin down, the edge cases first. The agent gets them after it
   hands the work in, and then writes the tests.
 - Optional **effort** and **fallback** when the task needs them.
+- Optional **priority** (an integer from -10 to 10, 0 by default; the runner takes a higher one more often, not strictly first), on
+  a task, or on the plan for every task without its own; the chain-end and merge-dev tasks get the highest of them all.
+  Only when the user asks for it. Priority does not follow dependencies: a task waits for its dependencies at their
+  priority, so raise a chain as a whole (plan `priority`).
 
 ## 6. Show the user
 

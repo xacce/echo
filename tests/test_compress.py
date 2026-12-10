@@ -16,6 +16,8 @@ FAKE_MODEL = """import os, sys
 sys.stdin.reconfigure(encoding="utf-8")
 prompt = sys.stdin.read()
 silent = os.path.exists(os.environ["MODEL_SILENT"])
+with open(os.environ["MODEL_JOBS"], "a", encoding="utf-8") as f:  # what the agent's hooks would see
+    f.write(os.environ["ECHO_AGENT_JOB"] + "\\n")
 text = prompt.split("\\n\\n---\\n\\n", 1)[1]
 if silent:
     print("sorry")
@@ -39,6 +41,7 @@ class CompressTests(unittest.TestCase):
         model = self.tmp / "model.py"
         model.write_text(FAKE_MODEL, encoding="utf-8")
         self.silent = self.tmp / "silent"
+        self.jobs = self.tmp / "jobs"
         self.model = model
         self.config()
         self.echo("area", "add", "billing", "Billing.")
@@ -53,7 +56,7 @@ class CompressTests(unittest.TestCase):
             **({"compress": {"agent": "script", "model": str(self.model)}} if compress else {})}), encoding="utf-8")
 
     def echo(self, *args, ok=True) -> str:
-        env = {**os.environ, "MODEL_SILENT": str(self.silent)}
+        env = {**os.environ, "MODEL_SILENT": str(self.silent), "MODEL_JOBS": str(self.jobs)}
         for k in ("ECHO_ROOT", "ECHO_TASK_SCOPE"):
             env.pop(k, None)
         r = subprocess.run([sys.executable, "_echo/echo.py", *args], cwd=self.repo, capture_output=True, text=True,
@@ -80,6 +83,8 @@ class CompressTests(unittest.TestCase):
         self.assertEqual(self.knowledge(), "")  # nothing is set until the runner did it
         self.run_once()
         self.assertIn("amounts = int cents; !float\n", self.knowledge())
+        jobs = self.jobs.read_text(encoding="utf-8").split()
+        self.assertTrue(jobs and set(jobs) == {"tool"}, jobs)  # a compress run: its hooks print no index
         self.assertIn("applied", self.echo("hint", "list", "--all"))
         keys = json.loads((self.repo / "_echo/search/billing/code.json").read_text(encoding="utf-8"))
         self.assertEqual(keys["keys"], ["money", "cents"])  # the set made a keys task

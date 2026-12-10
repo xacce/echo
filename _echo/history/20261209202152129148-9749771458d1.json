@@ -1,0 +1,11 @@
+{
+ "time": "2026-12-09T20:21:52.129148+00:00",
+ "event": "set",
+ "sha": "dfbc5b3fbeea90bbd82c763c37062b585eb9eccb",
+ "area": "tasks",
+ "tag": null,
+ "old": "",
+ "new": "tasks: echo task system; !files, !issue tracker\ncmd: `python _echo/echo.py run tasks ...`; read `tasks` skill before 1st cmd\nnew: draft; nothing runs until `run tasks release ID`; release only when user says so\ntype: `task` (default) = 1 agent session w/ task text; workflow bundles add types; `run tasks statuses` lists statuses, moves, types\nreleased: runner runs if project has one (area `tasks.runner`); else by hand\ncancel: `run tasks move ID dropped --reason \"...\"`; running agent stopped\necho is a product with consumers. An echo failure is a defect of echo for every consumer, whoever saw it: the user, you, the watcher, the runner, a task's finding, a red the task did not cause. At once: `python _echo/echo.py run problems add`, then name the cause in bundles/ (skill, script, default, rule). The fix's design goes to the user and waits for their yes: no task, no release before it. A local patch only unblocks, said as such; it is never the fix.",
+ "ref": null,
+ "path": "_echo/knowledge/tasks/_common.md"
+}

@@ -15,6 +15,8 @@ One runner per project. It takes `open` tasks whose dependencies are done and ta
 not started again, tasks depending on it wait. The heartbeat has a thread of its own: a long `prepare` does not make
 the runner look gone. All its state is in the tasks database, so a restart continues the same sessions and runs a
 `finish` it did not see to the end again.
+A suspended chain (`run tasks chain ID suspend`) is left alone: no task and no next step of it starts (a session
+running finishes its current step and its `finish`, then waits); `resume` continues. `status` lists suspended chains.
 - Agent: the task's field `tier` (junior, middle, senior) gives the agent and model, from `"tiers"` in
   _echo/config.json ({"junior": {"agent": "claude", "model": "haiku"}, ...}, all three needed); or the fields `agent`
   (claude, codex, opencode, script) and `model` together, never a mix; `prepare` may name the pair itself. Also
@@ -25,8 +27,9 @@ the runner look gone. All its state is in the tasks database, so a restart conti
   (`run problems list`) until it is given one. A fallback names its own agent and model, "agent:model".
 - Type scripts: `{"types": {"TYPE": "scripts/x.py"}}` in `_echo/scripts/tasks.d/*.json`. Called as
   `python x.py prepare|finish` with JSON on stdin: prepare gets {task, deps, message, attempt} and prints JSON
-  {input?, agent?, model?, effort?, cwd?, env?, wait?} (input default: the task itself; wait: ask again
-  later); a failure blocks the task. finish gets
+  {input?, agent?, model?, effort?, cwd?, env?, job?, wait?} (input default: the task itself; job: `tool` for a
+  helper run the agent's hooks leave without echo's index, default `task`; wait: ask again later); a failure
+  blocks the task. finish gets
   {task, run} and may change any task through `run tasks`; its output goes to _echo/tasks/runs/<run>.finish.log;
   over `finish_minutes` (120) it is stopped. A finish must bear a second run (after a restart).
 - `repeat`: the same session continues with the task's new notes; the session ended with the task still in
@@ -92,6 +95,10 @@ def detach(main: Path, argv: list[str]) -> int:
 
 def show_status(s: dict) -> str:
     limits = [f"  {b}: usage limit until {until}, its tasks wait" for b, until in s["limits"].items()]
+    syncs = s.get("syncs", {})
+    limits += [f"  chain #{root} suspended: its {len(held)} tasks start nothing " +
+               (f"until sync #{syncs[root]} pulled dev into it" if root in syncs else
+                f"(`run tasks chain {root} resume`)") for root, held in s["suspended"].items()]
     if not s["alive"]:
         return "\n".join(["runner: not running" + (f" (last heartbeat {s['heartbeat']})" if s["heartbeat"] else "")]
                          + limits)

@@ -9,3 +9,4 @@ echo:pre-pr scripts/tests.py check --task
 git:pre-commit scripts/tests.py lint --staged
 echo:post-pr scripts/slots.py after-pr
 git:pre-commit checks/slot_guard.py
+echo:bundles-changed scripts/tests.py deps

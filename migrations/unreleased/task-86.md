@@ -4,7 +4,7 @@ Tests know their groups: the tests bundle reads the optional `group` of an adapt
 class; tests-dotnet: the fixture class; without it each test is its own group), hands whole groups to the parts of a
 parallel run and prints each group's cost after a run (its wall time against the sum of its tests' times); `run
 tests list` shows the group. The matt-flow `tests` task writes the work's own groups' costs into the work task as
-the section `group cost` (a note, not red). Bundle tests 5, tests-python 2, tests-dotnet 2, matt-flow 10.
+the section `group cost` (a note, not red). Bundle tests 7, tests-python 4, tests-dotnet 2, matt-flow 12.
 
     python _echo/echo.py bundle upgrade
 

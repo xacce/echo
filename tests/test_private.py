@@ -1,13 +1,16 @@
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
 
 from catalog_lib import index
 from echo_lib.install import install
 from echo_lib.project import Project
-from tests.helpers import git, make_git_dir, tags
+from tests.helpers import git, make_git_dir
 
 SOURCE = Path(__file__).resolve().parent.parent
 TEAM = {"CLAUDE.md": "team rules\n", "AGENTS.md": "team agents\n", "game/CLAUDE.md": "nested rules\n"}
@@ -24,13 +27,22 @@ def status(root: Path) -> str:
 
 
 class PrivateModeTests(unittest.TestCase):
-    def setUp(self):
-        self.repo = make_git_dir(self)
+    @classmethod
+    def setUpClass(cls):  # the team's repo is the same for every test: made once, copied into each test's folder
+        cls.template = types.SimpleNamespace(addCleanup=cls.addClassCleanup)
+        repo = make_git_dir(cls.template)
         for name, text in TEAM.items():
-            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
-            (self.repo / name).write_text(text, encoding="utf-8")
-        git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-q", "-m", "team")
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text(text, encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "team")
+        cls.team = repo
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "repo"
+        shutil.copytree(self.team, self.repo)
 
     def install_and_commit(self, bundles=("core", "catalog")):
         install(SOURCE, self.repo, list(bundles), private=True)
@@ -42,7 +54,6 @@ class PrivateModeTests(unittest.TestCase):
         for name, text in TEAM.items():
             self.assertEqual((root / name).read_text(encoding="utf-8"), text, name)
 
-    @tags("very-slow")
     def test_install_keeps_team_files_and_local_files_out_of_git(self):
         self.install_and_commit()
         self.assert_team_files_untouched(self.repo)
@@ -60,7 +71,6 @@ class PrivateModeTests(unittest.TestCase):
         self.assertNotIn("CLAUDE.local.md", tracked)
         self.assertNotIn(".claude/skills/", tracked)
 
-    @tags("very-slow")
     def test_commands_never_touch_team_files(self):
         self.install_and_commit()
         for args in (["area", "add", "server", "Server code."], ["tag", "add", "docs", "Task changes docs."],
@@ -74,7 +84,6 @@ class PrivateModeTests(unittest.TestCase):
         self.assertTrue(json.loads((self.repo / "_echo/config.json").read_text(encoding="utf-8"))["mode"] == "private")
         self.assert_team_files_untouched(self.repo)
 
-    @tags("very-slow")
     def test_new_worktree_gets_local_files_on_checkout(self):
         self.install_and_commit()
         wt = self.repo.parent / f"{self.repo.name}-wt"
@@ -96,7 +105,6 @@ class PrivateModeTests(unittest.TestCase):
         (wt / "CLAUDE.local.md").unlink()
         self.assertEqual(index.problems(Project(self.repo)), [])  # no check on the uncommitted CLAUDE.local.md
 
-    @tags("very-slow")
     def test_failing_post_checkout_does_not_fail_checkout(self):
         self.install_and_commit()
         (self.repo / "_echo/scripts").mkdir(exist_ok=True)
@@ -106,7 +114,6 @@ class PrivateModeTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("failed (ignored)", r.stderr)
 
-    @tags("very-slow")
     def test_shared_install_turns_private(self):
         (self.repo / "CLAUDE.md").write_text("team rules\n", encoding="utf-8")
         install(SOURCE, self.repo, ["core", "catalog"])
@@ -123,14 +130,12 @@ class PrivateModeTests(unittest.TestCase):
         self.assertTrue((self.repo / ".claude/skills/echo/SKILL.md").exists())
         self.assertEqual(status(self.repo), "")
 
-    @tags("medium")
     def test_agents_only_repo_keeps_agents_md_for_claude(self):
         (self.repo / "CLAUDE.md").unlink()
         install(SOURCE, self.repo, ["catalog"], private=True)
         self.assertEqual((self.repo / "CLAUDE.local.md").read_text(encoding="utf-8").splitlines(),
                          ["@AGENTS.md", index.LINK])
 
-    @tags("slow")
     def test_slot_count_from_config(self):
         self.install_and_commit(["slots"])
         self.assertEqual(echo(self.repo, "run", "slots", "count", "2").returncode, 0)
@@ -140,7 +145,6 @@ class PrivateModeTests(unittest.TestCase):
         self.assertIn("slot 2", r.stdout)
         self.assertNotIn("slot 3", r.stdout)
 
-    @tags("fast")
     def test_team_hooks_path_gets_no_stubs(self):
         hooks = self.repo / ".githooks"
         hooks.mkdir()
@@ -152,7 +156,6 @@ class PrivateModeTests(unittest.TestCase):
         self.assertTrue((self.repo / "_echo/bundles.json").exists())  # the install went on
         self.assertEqual(sorted(p.name for p in hooks.iterdir()), ["README"])
 
-    @tags("slow")
     def test_absolute_team_hooks_path_from_worktree_gets_no_stubs(self):
         self.install_and_commit()
         wt = self.repo.parent / f"{self.repo.name}-wt"

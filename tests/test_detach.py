@@ -15,7 +15,6 @@ sys.path.insert(0, str(SCRIPTS))
 
 from studio_lib import detach  # noqa: E402
 
-from tests.helpers import tags
 
 # A process started by detach: writes its pid, whether a console window came to a console child of it, then sleeps.
 SLEEPER = textwrap.dedent("""
@@ -87,7 +86,6 @@ class DetachWindowsTests(unittest.TestCase):
     def kill_later(self, pid: int) -> None:
         self.addCleanup(lambda: subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True))
 
-    @tags("medium")
     def test_outlives_the_session_that_started_it(self):
         out, log = self.tmp / "sleeper.json", self.tmp / "sleeper.log"
         r = subprocess.run([sys.executable, str(self.tmp / "in_job.py"), str(SCRIPTS), str(out),
@@ -105,7 +103,6 @@ class DetachWindowsTests(unittest.TestCase):
             time.sleep(0.1)
         self.assertIn("to the log", log.read_text(encoding="utf-8", errors="replace"))
 
-    @tags("fast")
     def test_console_children_get_no_window(self):
         out = self.tmp / "sleeper.json"
         detach.start([sys.executable, str(self.tmp / "sleeper.py"), str(out)], cwd=self.tmp)
@@ -113,7 +110,6 @@ class DetachWindowsTests(unittest.TestCase):
         self.kill_later(s["pid"])
         self.assertEqual(s["hwnd"], 0)
 
-    @tags("fast")
     def test_says_when_it_cannot_leave_the_job(self):
         real = subprocess.Popen
 

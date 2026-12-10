@@ -3,14 +3,17 @@
 list: reads the sources (tracked and untracked, not ignored), no import. Test files: test_*.py and *_test.py,
 in "dirs" of _echo/tests-python.json (default: the whole repo but _echo/). A test is a method test* of a class
 in such a file; a class also gets the test methods of its bases defined in the same file. Tags: the string
-arguments of a decorator named `tags` (`@tags("fast")`, `@helpers.tags("fast", "exclusive")`) on the method and
+arguments of a decorator named `tags` (`@tags("exclusive")`, `@helpers.tags("cpu-high", "exclusive")`) on the method and
 on its class. Id: the unittest name, module.Class.method; the group (tests sharing setUpClass): module.Class.
 
 run: each group in its own `python` process (several at once: "jobs", default the CPU count up to 16), or each
-test ("isolate": "test"). Seconds per test: from setUp to tearDown; setUpClass is the group's. The report adds
-"_groups": {GROUP: SECONDS}, each group process's wall time. The output of a group with failures is printed.
+test ("isolate": "test"). Seconds per test: from setUp to tearDown; setUpClass is the group's. Load per test: the
+machine's CPU and disk load by others than the test over the same span (scripts/machine_load.py of bundle tests),
+by which the runner scales the speed limit. The report adds "_groups": {GROUP: SECONDS}, each group process's wall
+time. The output of a group with failures is printed.
 """
 import ast
+import importlib.util
 import json
 import os
 import subprocess
@@ -23,6 +26,21 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / "_echo" / "tests-python.json"
+
+
+def load_machine_load():
+    """scripts/machine_load.py by its path: scripts/ on sys.path would shadow the project's modules in its tests."""
+    path = Path(__file__).resolve().parents[1] / "machine_load.py"
+    try:
+        spec = importlib.util.spec_from_file_location("echo_machine_load", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except (OSError, ImportError):  # without it the runner keeps the bare limits
+        return None
+
+
+machine_load = load_machine_load()
 
 
 def config() -> dict:
@@ -108,9 +126,10 @@ class Timed(unittest.TextTestResult):
 
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
-        self.report, self.started = {}, {}
+        self.report, self.started, self.loads = {}, {}, {}
 
     def startTest(self, test):
+        self.loads[test.id()] = machine_load.snapshot() if machine_load else None  # before the clock: not its time
         self.started[test.id()] = time.perf_counter()
         super().startTest(test)
 
@@ -119,6 +138,9 @@ class Timed(unittest.TextTestResult):
         seconds = round(time.perf_counter() - start, 3) if start else 0
         if self.report.get(test.id(), {}).get("result") != "failed":
             self.report[test.id()] = {"result": result, "seconds": seconds}
+            snap = machine_load.snapshot() if machine_load else None
+            # null: could not read it (psutil missing), so the runner says so
+            self.report[test.id()]["load"] = machine_load.between(self.loads.get(test.id()), snap) if snap else None
 
     def addSuccess(self, test):
         super().addSuccess(test)

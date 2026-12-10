@@ -65,7 +65,7 @@ owner check of a task is never below middle, whatever the task's tier: it is the
 junior's work is not checked by a junior. A task that needs a particular agent and model may name both directly
 (`agent` and `model`) instead of a tier, never one of them alone and never together with a tier; the pair applies
 to the work only, its owner check is tier middle (whoever wants another reviewer sets the check's fields by hand
-after the plan). The chain-end task, the one that fixes what the slow tests found and opens the PR, has the plan's
+after the plan). The chain-end task, the one that makes the chain work together, answers for its tests and opens the PR, has the plan's
 own `tier` (default `senior`), never below the highest task's: a chain of senior tasks is not closed by a middle
 model.
 

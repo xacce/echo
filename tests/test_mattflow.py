@@ -493,6 +493,10 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual(drafts[0]["status"], "draft")
         self.assertIn("tests", drafts[0]["labels"])
         self.assertEqual(self.task(drafts[0]["id"])["fields"]["tier"], "middle")
+        tip = subprocess.run(["git", "-C", str(self.origin), "rev-parse", "chain/t"], capture_output=True,
+                             text=True).stdout.strip()
+        self.assertIn(f"at commit {tip}", next(x["text"] for x in self.task(drafts[0]["id"])["sections"]
+                                               if x["name"] == "description"))  # the commit it failed on
         self.assertNotIn("tests", [x["name"] for x in end["sections"]])  # the red note went once green
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
@@ -700,6 +704,10 @@ class PlanModelTests(unittest.TestCase):
 class OwnerCheckTierTests(unittest.TestCase):
     def setUp(self):
         self.flow = load_flow()
+
+    def test_the_hand_in_runs_fast_and_medium_within_ten_minutes_by_default(self):
+        self.assertEqual(self.flow.BUDGET_END, 600)
+        self.assertEqual(set(self.flow.END_NOT), {"slow", "very-slow"})
 
     def test_the_check_is_the_works_tier_but_at_least_middle(self):
         self.assertEqual([self.flow.check_tier(t) for t in ("junior", "middle", "senior")],

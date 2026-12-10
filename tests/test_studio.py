@@ -104,6 +104,7 @@ class StudioServerTests(unittest.TestCase):
         log = request(self.port, "GET", "/api/tasks/log" + q + "&id=2")[1]
         self.assertEqual(log[0]["event"], "created")
         self.assertEqual(request(self.port, "GET", "/api/tasks/log" + q + "&id=x")[0], 400)
+        self.assertEqual(request(self.port, "GET", "/api/tests" + q), (200, {"tests": []}))  # no tests bundle: empty
         self.assertEqual(request(self.port, "GET", "/api/tasks?root=nowhere")[0], 404)
 
     def test_tests_of_a_project_with_their_measured_speed(self):

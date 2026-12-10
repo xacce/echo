@@ -224,10 +224,10 @@
    "file:scripts/studio_lib/client.py": "f517aaac8c82b5b0",
    "file:scripts/studio_lib/detach.py": "10496b0489d9265c",
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
-   "file:scripts/studio_lib/server.py": "a8236755378925a7",
+   "file:scripts/studio_lib/server.py": "93a1b61b04f76932",
    "file:scripts/studio_lib/static/index.html": "d7332b882e5763a6",
    "file:scripts/studio_lib/static/studio.css": "de180b8f47ae4b42",
-   "file:scripts/studio_lib/static/studio.js": "604a60e12a19c626"
+   "file:scripts/studio_lib/static/studio.js": "c4b7342ecbcf540c"
   },
   "version": "7"
  },

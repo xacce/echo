@@ -302,9 +302,7 @@ def _bar(p: dict) -> str:
 
 def card(it: dict, now: datetime, verbose: bool = False) -> list[str]:
     """One item, one line: id, title, progress, state: detail, age; -v adds its link."""
-    parts = [f"{it['id']} {it['title']}"]
-    if it.get("progress"):
-        parts.append(_bar(it["progress"]))
+    parts = [f"{it['id']} {it['title']}" + (f" {_bar(it['progress'])}" if it.get("progress") else "")]
     said = ": ".join(x for x in (it.get("state"), it.get("detail")) if x)
     parts += [x for x in (said, _age(it.get("since"), now)) if x]
     lines = ["  " + " · ".join(parts)]

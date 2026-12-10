@@ -479,40 +479,70 @@ r.check_ttl(t, {{}}, {{**last, "backend": "script"}})  # no cache: no problem
         self.assertIn("Nothing sent", shown)
         self.assertIsNone(json.loads(self.echo("problems", "list", "--echo", "--json").stdout)[0]["sent"])
 
-    def test_send_opens_one_issue_and_marks_the_records_sent(self):
+    def _problems_module(self):
         sys.path.insert(0, str(self.repo / "_echo/scripts"))
         self.addCleanup(sys.path.remove, str(self.repo / "_echo/scripts"))
         sys.modules.pop("problems", None)
         self.addCleanup(sys.modules.pop, "problems", None)
         import problems
+        return problems
+
+    def _fake_gh(self, problems, outcome):
+        """Only `gh` is faked (the db is found with a real git call); outcome: a result, or an exception to raise."""
+        real, calls = subprocess.run, []
+
+        def run(cmd, *a, **k):
+            if cmd[0] != "gh":
+                return real(cmd, *a, **k)
+            calls.append(cmd)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        self.enterContext(mock.patch.object(problems.subprocess, "run", side_effect=run))
+        return calls
+
+    def test_send_opens_one_report_per_problem_and_never_sends_one_twice(self):
+        problems = self._problems_module()
+        (self.repo / "_echo/VERSION").write_text("9.8.7", encoding="utf-8")
         problems.add("not ours", source="x", root=self.repo)
-        problems.add("step failed", source="matt-flow", root=self.repo, echo=True)
-        real = subprocess.run
-        calls = []
-
-        def gh(result):  # only `gh` is faked: the db is found with a real git call
-            def run(cmd, *a, **k):
-                if cmd[0] != "gh":
-                    return real(cmd, *a, **k)
-                calls.append(cmd)
-                return result
-            return run
-
-        done = subprocess.CompletedProcess([], 0, stdout="https://github.com/o/echo/issues/1\n", stderr="")
-        with mock.patch.object(problems.subprocess, "run", side_effect=gh(done)):
-            n, text = problems.send("o/echo", yes=True, root=self.repo)
-        self.assertEqual(n, 1)
-        cmd = calls[0]
-        self.assertEqual(cmd[:5], ["gh", "issue", "create", "--repo", "o/echo"])
-        self.assertIn("step failed", cmd[-1])
-        self.assertNotIn("not ours", cmd[-1])
+        problems.add("step failed", source="matt-flow", task=42, root=self.repo, echo=True)
+        problems.add("skill skipped", source="skill", root=self.repo, echo=True)
+        calls = self._fake_gh(problems, subprocess.CompletedProcess([], 0, stdout="https://github.com/o/echo/issues/1", stderr=""))
+        n, text = problems.send("o/echo", yes=True, root=self.repo)
+        self.assertEqual(n, 2)
+        self.assertEqual([c[:5] for c in calls], [["gh", "issue", "create", "--repo", "o/echo"]] * 2)
+        first, second = calls[0][-1], calls[1][-1]
+        self.assertIn("step failed", first)
+        self.assertNotIn("skill skipped", first)
+        self.assertIn("skill skipped", second)
+        for body in (first, second):
+            self.assertIn("project: " + self.repo.name, body)
+            self.assertIn("echo: 9.8.7", body)
+            self.assertNotIn("not ours", body)
+        self.assertIn("task: #42", first)
+        self.assertNotIn("task:", second)
         self.assertEqual(problems.send("o/echo", yes=True, root=self.repo), (0, "no echo problems to send"))
-        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="no auth")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(problems.items(True, self.repo, echo=True)), 2)
+        self.assertTrue(all(r["sent"] for r in problems.items(True, self.repo, echo=True)))
+
+    def test_a_failed_send_keeps_the_records_to_send_again(self):
+        problems = self._problems_module()
         problems.add("again", source="x", root=self.repo, echo=True)
-        with mock.patch.object(problems.subprocess, "run", side_effect=gh(failed)):
-            n, text = problems.send("o/echo", yes=True, root=self.repo)
+        self._fake_gh(problems, subprocess.CompletedProcess([], 1, stdout="", stderr="no auth"))
+        n, text = problems.send("o/echo", yes=True, root=self.repo)
         self.assertEqual(n, -1)
         self.assertIn("no auth", text)
+        self.assertEqual([r["text"] for r in problems.unsent(self.repo)], ["again"])
+
+    def test_send_without_gh_says_so_and_keeps_the_records(self):
+        problems = self._problems_module()
+        problems.add("again", source="x", root=self.repo, echo=True)
+        calls = self._fake_gh(problems, FileNotFoundError("gh"))
+        n, text = problems.send("o/echo", yes=True, root=self.repo)
+        self.assertEqual((n, len(calls)), (-1, 1))
+        self.assertIn("gh", text)
+        self.assertIn("not installed", text)
         self.assertEqual([r["text"] for r in problems.unsent(self.repo)], ["again"])
 
     def test_a_problems_db_from_before_the_echo_mark_gets_its_columns(self):

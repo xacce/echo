@@ -6,8 +6,8 @@ Studio shows the open ones in red at the top. Run through `python _echo/echo.py 
                                       pipeline step, a skill, a default; not the project's own code)
   list [--all] [--echo] [--json]      open problems (--all: closed too; --echo: only echo's), newest first
   close ID... | --all                 a person saw to them
-  send [--repo OWNER/NAME] [--yes]    echo's open problems not sent yet, as one issue on echo's repository via gh.
-                                      Without --yes it only shows the issue: nothing leaves this machine until the
+  send [--repo OWNER/NAME] [--yes]    echo's open problems not sent yet, one issue each on echo's repository via gh.
+                                      Without --yes it only shows the issues: nothing leaves this machine until the
                                       owner says so; then run it with --yes
 
 From Python (scripts in _echo/scripts): `import problems; problems.add("text", source="runner", task=12, echo=True)`.
@@ -87,30 +87,54 @@ def unsent(root: Path | None = None) -> list[dict]:
     return [r for r in reversed(items(False, root, echo=True)) if not r["sent"]]
 
 
-def issue(rows: list[dict]) -> tuple[str, str]:
-    """Title and body of one issue for echo's repository. Only what the records say; the owner reads it before it goes."""
-    title = f"echo failure reported by a consumer ({len(rows)} problem{'s' * (len(rows) != 1)})"
-    body = "\n".join(f"- [{r['source']}] {r['time']}: {r['text']}" for r in rows)
-    return title, body
+def echo_version(root: Path) -> str:
+    try:
+        return (main_checkout(root) / "_echo" / "VERSION").read_text(encoding="utf-8").strip() or "?"
+    except OSError:
+        return "?"
+
+
+def issue(row: dict, project: str, version: str) -> tuple[str, str]:
+    """Title and body of one report for echo's repository. Only what the record says; the owner reads it before it goes."""
+    first = row["text"].strip().splitlines()[0] if row["text"].strip() else "?"
+    title = f"echo failure [{row['source']}]: {first[:80]}"
+    head = [f"project: {project}", f"echo: {version}", f"source: {row['source']}", f"recorded: {row['time']}"]
+    if row["task"]:
+        head.append(f"task: #{row['task']}")
+    return title, chr(10).join(head) + chr(10) * 2 + row["text"]
 
 
 def send(repo: str = ECHO_REPO, yes: bool = False, root: Path | None = None) -> tuple[int, str]:
-    """(count, text). Without yes nothing leaves the machine: the text is the issue that would be opened."""
+    """(count, text): one issue per problem. Without yes nothing leaves the machine: the text is what would be opened.
+    count -1: it failed (no gh, gh refused); the problems it did not send stay unsent."""
+    root = root or Path.cwd()
     rows = unsent(root)
     if not rows:
         return 0, "no echo problems to send"
-    title, body = issue(rows)
+    project, version = main_checkout(root).name, echo_version(root)
+    reports = [(r, *issue(r, project, version)) for r in rows]
+    nl = chr(10)
     if not yes:
-        return 0, (f"would open an issue on {repo}:\n{title}\n\n{body}\n\nNothing sent. When the owner agrees: "
-                   "python _echo/echo.py run problems send --yes")
-    r = subprocess.run(["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
-                       capture_output=True, text=True, encoding="utf-8", cwd=root or Path.cwd())
-    if r.returncode != 0:
-        return -1, f"gh issue create failed: {(r.stderr or r.stdout).strip()}"
-    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    with connect(root) as c:
-        c.executemany("UPDATE problems SET sent=? WHERE id=?", [(at, x["id"]) for x in rows])
-    return len(rows), f"sent {len(rows)} to {repo}: {r.stdout.strip()}"
+        shown = (nl * 2).join(f"{title}{nl}{body}" for _, title, body in reports)
+        return 0, (f"would open {len(reports)} issue{'s' * (len(reports) != 1)} on {repo}:{nl * 2}{shown}{nl * 2}"
+                   "Nothing sent. When the owner agrees: python _echo/echo.py run problems send --yes")
+    sent, urls = 0, []
+    for row, title, body in reports:
+        try:
+            r = subprocess.run(["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
+                               capture_output=True, text=True, encoding="utf-8", cwd=root)
+        except FileNotFoundError:
+            return -1, (f"gh (GitHub CLI) is not installed or not on PATH ({sent} sent, the rest kept): "
+                        "install gh, run `gh auth login`, send again")
+        if r.returncode != 0:
+            return -1, (f"gh issue create failed: {(r.stderr or r.stdout).strip()} "
+                        f"({sent} sent, the rest kept to send again)")
+        with connect(root) as c:
+            c.execute("UPDATE problems SET sent=? WHERE id=?",
+                      (datetime.now(timezone.utc).isoformat(timespec="seconds"), row["id"]))
+        sent += 1
+        urls.append(r.stdout.strip())
+    return sent, f"sent {sent} to {repo}:{nl}" + nl.join(urls)
 
 
 def close(ids: list[int] | None, root: Path | None = None) -> int:

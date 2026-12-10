@@ -182,8 +182,8 @@
   "items": {
    "area:problems": "Red flags of echo's machinery for a person.",
    "file:knowledge/echo-failures.md": "06856a125b745e73",
-   "file:knowledge/problems.md": "b5733f114370fb29",
-   "file:scripts/problems.py": "c707ce43f5137c9e"
+   "file:knowledge/problems.md": "494919cb238ce85f",
+   "file:scripts/problems.py": "cd6de25216faa21f"
   },
   "version": "2"
  },

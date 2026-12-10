@@ -450,6 +450,8 @@ class TestsBundleTests(unittest.TestCase):
 
     def test_a_slower_median_moves_the_test_and_makes_a_task(self):
         install(SOURCE, self.repo, ["tasks"])
+        tiers = {t: {"agent": "claude", "model": "m"} for t in ("junior", "middle", "senior")}
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers}), encoding="utf-8")
         self.write("more.fake", "t1\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "tasks")
@@ -466,7 +468,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertIn("slower: fake:t1 moved from fast to medium (2.00s, median of 3); draft task #1: make test "
                       "fake:t1 faster", r.stdout)
         task = json.loads(self.echo("run", "tasks", "show", "1", "--json").stdout)
-        self.assertEqual(task["status"], "draft")
+        self.assertEqual((task["status"], task["fields"]["tier"]), ("draft", "middle"))
         description = next(x["text"] for x in task["sections"] if x["name"] == "description")
         self.assertIn(f"moved from fast to medium at commit {head}", description)
         self.assertIn("fake:t1  medium (2.00s, median of 3)", self.run_tests("list").stdout)

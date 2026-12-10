@@ -58,17 +58,17 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "1aca2fc87977cb93",
-   "file:scripts/mattflow.py": "a025eace5f5e9104",
+   "file:knowledge/matt-flow.md": "24a72df58f366cfb",
+   "file:scripts/mattflow.py": "c2afe5ef8aa7f771",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
-   "file:scripts/tasks.d/matt-flow.json": "09ee0c1ff7b68f80",
-   "file:skills/plan-tasks/SKILL.md": "8d8f37321eb9bfe5",
+   "file:scripts/tasks.d/matt-flow.json": "6b542854b5affb7b",
+   "file:skills/plan-tasks/SKILL.md": "f7fb920ef70c3831",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound"
   },
-  "version": "15"
+  "version": "17"
  },
  "mattpocock-skills": {
   "includes": [
@@ -195,12 +195,12 @@
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "63a398fc7fee732b",
-   "file:scripts/runner.py": "78db45b77ddf2b76",
+   "file:knowledge/runner.md": "8dec385119969743",
+   "file:scripts/runner.py": "e54131163a41344f",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "e404733753647f6a"
+   "file:scripts/runner_lib/loop.py": "fe612a12437865d2"
   },
-  "version": "11"
+  "version": "13"
  },
  "slots": {
   "includes": [
@@ -238,16 +238,17 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "e8796b4bd4c45160",
+   "file:knowledge/tasks.md": "58a397cfb6a8fa37",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "01f30ffe3e9b2948",
+   "file:scripts/tasks.py": "6ff25416eea951d6",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "c4b78355d9bd5531",
-   "file:skills/tasks/SKILL.md": "f187e8724774b8c2",
+   "file:scripts/tasks_lib/store.py": "279e6f06eea91888",
+   "file:scripts/tasks_lib/tiers.py": "8fcb18fba2622457",
+   "file:skills/tasks/SKILL.md": "98361e2f87fb31d7",
    "skill:tasks tasks *": "bound"
   },
-  "version": "8"
+  "version": "10"
  },
  "tests": {
   "includes": [
@@ -256,13 +257,13 @@
   "items": {
    "file:knowledge/tests.md": "c1fd07aee663cde4",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "271e3a6d08fbfee4",
+   "file:scripts/tests.py": "1c66cd3e23d3c3fc",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "10"
+  "version": "12"
  },
  "tests-python": {
   "includes": [

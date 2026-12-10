@@ -82,6 +82,7 @@ class PrTests(unittest.TestCase):
         self.assertIn("refs/heads/task/t1", out(self.origin, "ls-remote", "--heads", "."))
         calls = [json.loads(l) for l in self.log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(calls[-1][:2], ["pr", "create"])
+        self.assertEqual(calls[-1][calls[-1].index("--base") + 1], "main")  # no branches setting: as before
         self.assertEqual(self.post.read_text(), "task/t1 https://example.test/pr/1")
 
         self.commit("more.txt")
@@ -190,6 +191,16 @@ class PrTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("the dev branch 'develop' (`branches.dev` in _echo/config.json) is not on origin: "
                       "`git fetch origin && git push origin origin/main:refs/heads/develop` creates it", r.stderr)
+
+    def test_staging_is_read_but_does_not_move_work(self):
+        (self.repo / "_echo/config.json").write_text('{"branches": {"staging": "release/next"}}', encoding="utf-8")
+        r = self.echo("run", "pr", "start", "t1")  # dev is not set: the main branch, as before
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "branch task/t1 from origin/main"), r.stderr)
+        self.commit("NOTE.md")
+        r = self.echo("run", "pr", "open", "--title", "F")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        create = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(create[create.index("--base") + 1], "main")
 
 
 if __name__ == "__main__":

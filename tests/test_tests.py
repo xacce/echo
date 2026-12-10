@@ -347,6 +347,19 @@ class TestsBundleTests(unittest.TestCase):
         self.assertIn("run tests run --task", r.stderr)
         self.assertNotIn("fake:b1", r.stderr)
 
+    def test_task_tests_compare_against_the_dev_branch(self):
+        self.commit("_echo/config.json", '{"branches": {"dev": "develop"}}')
+        git(self.repo, "switch", "-q", "-c", "develop")
+        self.commit("dev-only.fake", "d1\n")
+        git(self.repo, "push", "-q", "origin", "develop")
+        git(self.repo, "switch", "-q", "main")
+        r = self.echo("run", "pr", "start", "t1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.commit("task.fake", "n1\n")
+        listed = lambda *args: [l.split()[0] for l in self.run_tests("list", *args).stdout.splitlines()[:-1]]
+        self.assertIn("fake:d1", listed())  # on the dev branch, not on this task's branch
+        self.assertEqual(listed("--task"), ["fake:n1"])  # so --task compares with dev, not main
+
         self.assertEqual(self.run_tests("run", "--task").returncode, 0)
         self.assertEqual(self.ran(), ["n1"])
         r = self.echo("run", "pr", "open", "--title", "F")

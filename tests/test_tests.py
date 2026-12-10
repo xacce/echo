@@ -80,6 +80,25 @@ def make(tid: str, group: str = "") -> "script.Test":
     return script.Test(f"fake:{tid}", "fake", "f.fake", frozenset(), script.Speed("fast", 0.1, 5), group)
 
 
+# An adapter that breaks the contract: no id, a repeated id, a file that is not there, no seconds in the report.
+BAD_ADAPTER = """import json, sys
+from pathlib import Path
+if sys.argv[1] == "list":
+    print(json.dumps([{"file": "base.fake"}, {"id": "d", "file": "base.fake"},
+                      {"id": "d", "file": "missing.fake"}]))
+else:
+    Path(sys.argv[3]).write_text(json.dumps({"d": {"result": "passed"}}))
+"""
+
+
+class AdapterFoldersTests(unittest.TestCase):
+    def test_a_bad_tests_adapters_setting_is_an_error(self):
+        with mock.patch.object(script, "settings", lambda: {"adapters": 5}):
+            with self.assertRaises(script.TestsError) as e:
+                script.project_adapters()
+        self.assertIn("tests.adapters", str(e.exception))
+
+
 class GroupTests(unittest.TestCase):
     def test_a_test_without_a_group_is_its_own(self):
         self.assertEqual(make("a").group_id, "fake:a")
@@ -688,6 +707,71 @@ class TestsBundleTests(unittest.TestCase):
         r = self.run_tests("merged", "refresh/1", "--into", "main", "--no-decay")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.actual(), {"t1": 1.0, "t2": 1.0, "b1": 1.0, "t3": 0.0})  # what it ran is up, nothing lost
+
+    def project_adapter(self, name: str, text: str = FAKE_ADAPTER, folder: str = "echo-tests/adapters") -> Path:
+        d = self.repo / folder
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{name}.py").write_text(text, encoding="utf-8")
+        return d / f"{name}.py"
+
+    def test_a_projects_own_adapter_lives_outside_echo(self):
+        """`echo-tests/adapters/`: tests.py runs it, and install and bundle upgrade never write there."""
+        path = self.project_adapter("own")
+        self.write("own.fake", "o1\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "own adapter")
+        before = path.read_text(encoding="utf-8")
+        r = self.run_tests("run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran(), ["b1", "o1"])  # one call per adapter: echo's fake and the project's own
+        self.assertIn("own:o1  new", self.run_tests("list").stdout)
+        for args in (("install", "."), ("bundle", "upgrade")):
+            r = self.echo(*args)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+        self.assertEqual([p.name for p in path.parent.iterdir()], ["own.py"])
+
+    def test_the_tests_adapters_setting_moves_the_folder(self):
+        self.project_adapter("mine", folder="tools/testrunners")
+        cfg = json.loads((self.repo / "_echo/config.json").read_text(encoding="utf-8"))
+        (self.repo / "_echo/config.json").write_text(json.dumps({**cfg, "tests": {"adapters": "tools/testrunners"}}),
+                                                     encoding="utf-8")
+        self.write("mine.fake", "m1\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "own adapter folder")
+        r = self.run_tests("run", "--id", "mine:m1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran(), ["m1"])
+
+    def test_a_name_in_both_folders_is_an_error_naming_both(self):
+        self.project_adapter("fake", "print('[]')")
+        r = self.run_tests("list")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("adapter fake: _echo/scripts/test-adapters/fake.py and echo-tests/adapters/fake.py",
+                      r.stderr)
+
+    def test_adapter_check_passes_an_adapter_that_answers_its_contract(self):
+        r = self.run_tests("adapter", "check", "fake")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("adapter fake (_echo/scripts/test-adapters/fake.py): list 2 test(s), run b1: the contract holds",
+                      r.stdout)
+        self.assertEqual(self.ran(), ["b1"])  # it runs one listed test; that test's result does not matter
+
+    def test_adapter_check_says_what_an_adapter_breaks(self):
+        self.project_adapter("bad", BAD_ADAPTER)
+        r = self.run_tests("adapter", "check", "bad")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("list: item 0 has no id", r.stderr)
+        self.assertIn("list: id d is listed 2 times", r.stderr)
+        self.assertIn("list: d: no such file: missing.fake", r.stderr)
+        self.assertIn("run d: no seconds (a number)", r.stderr)
+        self.project_adapter("nojson", "print('hello')\n")
+        r = self.run_tests("adapter", "check", "nojson")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("list: stdout is not JSON", r.stderr)
+        r = self.run_tests("adapter", "check", "nothing")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no adapter nothing in ", r.stderr)
 
 
 if __name__ == "__main__":

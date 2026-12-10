@@ -1,0 +1,2 @@
+{"time": "2026-12-10T14:59:47+00:00", "sha": "e168da9c75150a24c8688033531d036cd4758443", "areas": ["tasks", "install"], "tags": ["tests", "code"], "served": [["*", null], ["*", "tests"], ["*", "code"], ["tasks", null], ["install", null], ["install", "code"]], "missing": []}
+{"time": "2026-12-10T14:59:47+00:00", "sha": "e168da9c75150a24c8688033531d036cd4758443", "query": ["adapter"], "found": []}

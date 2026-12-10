@@ -18,6 +18,8 @@
   lint  [--staged]          every test is classified and has no speed tag (only tests in staged files with --staged)
   deps                      install psutil for the load below (pip, user site), run on echo:bundles-changed;
                             when pip fails, a record in `problems` and limits work unscaled
+  adapter check NAME        the adapter answers its contract: `list` prints valid JSON, every test an id and a
+                            file, the ids unique; `run` of one test writes its report; says what is wrong
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (tests in files the current branch
 changed since it left the dev branch: the task's tests), --id ID (only these tests, NAME:ID as `list` prints
@@ -100,8 +102,11 @@ Filler outcomes never change the exit code; the section that starts with the lin
 them, one per line: `  failed: ID`, `  order-dependent: ID`, `  flaky: ID`, `  too-slow: ID`. No filler on a run
 with uncommitted changes (nothing would be recorded) or after the selected tests went over the budget.
 
-Adapters run the tests of one language or runner: `_echo/scripts/test-adapters/NAME.py`, from the repo root:
+Adapters run the tests of one language or runner: `_echo/scripts/test-adapters/NAME.py` (echo's own, from a bundle)
+or `echo-tests/adapters/NAME.py` in the project (`tests.adapters` in _echo/config.json: another folder; install and
+upgrade never touch it). One name in both is an error naming both files. From the repo root:
   NAME.py list              stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": G}, ...]
+                            id: unique in the adapter; file: the test's file in the repo
                             group: optional, a name of the group inside the adapter
   NAME.py run IDS REPORT    IDS: a file, one ID per line, in the order to run them (as far as the framework can
                             order tests: the filler's order is shuffled). Writes REPORT: JSON {ID: {"result":
@@ -138,7 +143,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 ECHO = HERE.parent
 ROOT = ECHO.parent
-ADAPTERS = HERE / "test-adapters"
+ADAPTERS = HERE / "test-adapters"  # echo's own, from a bundle; a project adds its own outside _echo
+PROJECT_ADAPTERS = "echo-tests/adapters"  # the project's own folder: `tests.adapters` in _echo/config.json
 
 import machine_load  # noqa: E402
 
@@ -206,11 +212,13 @@ class Test:
     speed: Speed | None = None
     group: str = ""
     group_size: int = 1  # the tests the adapter lists in this test's group, selected or not
+    path: str = ""  # the adapter's file from the repo root (echo's folder or the project's)
 
     def __post_init__(self):
         self.speed_tags = frozenset(t for t in self.tags if t in SPEED)
         self.tags = self.tags - self.speed_tags
         self.speed = self.speed or Speed()
+        self.path = self.path or f"{rel(ADAPTERS)}/{self.adapter}.py"
 
     @property
     def local_id(self) -> str:
@@ -295,8 +303,38 @@ def settings() -> dict:
     return {}
 
 
+def rel(p: Path) -> str:
+    """`p` from the repo root when it is inside it, else as it is."""
+    try:
+        return p.relative_to(ROOT).as_posix()
+    except ValueError:
+        return p.as_posix()
+
+
+def project_adapters() -> Path:
+    """The project's own adapter folder: `tests.adapters` in _echo/config.json, default echo-tests/adapters."""
+    name = settings().get("adapters", PROJECT_ADAPTERS)
+    if not isinstance(name, str) or not name.strip():
+        raise TestsError(f"tests.adapters in _echo/config.json must be a folder path, not {name!r}")
+    p = Path(name.strip())
+    return p if p.is_absolute() else ROOT / p
+
+
+def adapter_dirs() -> list[Path]:
+    """Echo's own adapters, then the project's; a missing folder has none."""
+    return [ADAPTERS, project_adapters()]
+
+
 def adapters() -> list[Path]:
-    return sorted(ADAPTERS.glob("*.py")) if ADAPTERS.exists() else []
+    """One file per adapter name, from echo's folder and the project's; a name in both is an error naming both."""
+    found: dict[str, Path] = {}
+    for base in adapter_dirs():
+        for p in sorted(base.glob("*.py")) if base.exists() else []:
+            if p.stem in found:
+                raise TestsError(f"adapter {p.stem}: {rel(found[p.stem])} and {rel(p)}: one name, one adapter; "
+                                 "rename or remove one of them")
+            found[p.stem] = p
+    return [found[k] for k in sorted(found)]
 
 
 def discover() -> list[Test]:
@@ -309,7 +347,7 @@ def discover() -> list[Test]:
         try:
             items = json.loads(r.stdout)
             tests += [Test(f"{a.stem}:{t['id']}", a.stem, t["file"], frozenset(t.get("tags", [])),
-                           group=str(t.get("group") or "")) for t in items]
+                           group=str(t.get("group") or ""), path=rel(a)) for t in items]
         except (ValueError, KeyError, TypeError) as e:
             raise TestsError(f"adapter {a.stem}: bad list output: {e}")
     sizes: dict[str, int] = {}
@@ -641,7 +679,7 @@ class Run:
             with tempfile.TemporaryDirectory() as d:
                 ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
                 ids.write_text("".join(t.local_id + "\n" for t in tests), encoding="utf-8")
-                script = folder / ADAPTERS.relative_to(ROOT) / f"{adapter}.py"
+                script = folder / tests[0].path
                 extra = {} if os.name == "nt" else {"start_new_session": True}
                 p = subprocess.Popen([sys.executable, str(script), "run", str(ids), str(report)], cwd=folder, **extra)
                 try:
@@ -1287,6 +1325,98 @@ def cmd_deps() -> int:
     return 0
 
 
+def cmd_adapter_check(name: str) -> int:
+    """`adapter check NAME`: the adapter answers its contract (`list` and `run`); says what is wrong."""
+    found = [p for p in adapters() if p.stem == name]
+    if not found:
+        print(f"tests: no adapter {name} in " + " or ".join(f"{rel(d)}/" for d in adapter_dirs()), file=sys.stderr)
+        return 1
+    path = found[0]
+    problems: list[str] = []
+    items: list[dict] = []
+    listed = subprocess.run([sys.executable, str(path), "list"], cwd=ROOT, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace")
+    if listed.returncode != 0:
+        problems.append(f"list: exit {listed.returncode}: {(listed.stderr or listed.stdout).strip()}")
+    else:
+        try:
+            got = json.loads(listed.stdout)
+        except ValueError as e:
+            problems.append(f"list: stdout is not JSON: {e}")
+            got = None
+        if got is not None and not isinstance(got, list):
+            problems.append(f"list: JSON is {type(got).__name__}, not a list of tests")
+        items = [it for it in got if isinstance(it, dict)] if isinstance(got, list) else []
+        if isinstance(got, list):
+            if len(items) != len(got):
+                problems.append(f"list: {len(got) - len(items)} item(s) are not objects")
+            if not got:
+                problems.append("list: no test")
+    ids: list[str] = []
+    for i, it in enumerate(items):
+        tid = it.get("id")
+        if not isinstance(tid, str) or not tid.strip():
+            problems.append(f"list: item {i} has no id")
+            continue
+        ids.append(tid)
+        f = it.get("file")
+        if not isinstance(f, str) or not f.strip():
+            problems.append(f"list: {tid}: no file (the test's file from the repo root)")
+        elif not (ROOT / f).exists():
+            problems.append(f"list: {tid}: no such file: {f}")
+        if "tags" in it and not (isinstance(it["tags"], list) and all(isinstance(t, str) for t in it["tags"])):
+            problems.append(f"list: {tid}: tags must be a list of strings")
+        if "group" in it and not isinstance(it["group"], str):
+            problems.append(f"list: {tid}: group must be a string")
+    for dup in sorted({i for i in ids if ids.count(i) > 1}):
+        problems.append(f"list: id {dup} is listed {ids.count(dup)} times; an id names one test")
+    ran = ""
+    if items and ids:
+        problems += check_run(path, ids[0])
+        ran = f", run {ids[0]}"
+    if problems:
+        for p in problems:
+            print(f"adapter {name} ({rel(path)}): {p}", file=sys.stderr)
+        return 1
+    print(f"adapter {name} ({rel(path)}): list {len(ids)} test(s){ran}: the contract holds")
+    return 0
+
+
+def check_run(path: Path, tid: str) -> list[str]:
+    """`NAME.py run` of one test: writes REPORT in the contract's format; what is wrong with it."""
+    with tempfile.TemporaryDirectory() as d:
+        ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
+        ids.write_text(tid + "\n", encoding="utf-8")
+        r = subprocess.run([sys.executable, str(path), "run", str(ids), str(report)], cwd=ROOT, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            return [f"run {tid}: exit {r.returncode}: {(r.stderr or r.stdout).strip()}"]
+        if not report.exists():
+            return [f"run {tid}: wrote no report ({report.name})"]
+        try:
+            got = json.loads(report.read_text(encoding="utf-8"))
+        except ValueError as e:
+            return [f"run {tid}: the report is not JSON: {e}"]
+    if not isinstance(got, dict):
+        return [f"run {tid}: the report is {type(got).__name__}, not an object"]
+    problems = []
+    result = got.get(tid)
+    if not isinstance(result, dict):
+        problems.append(f"run {tid}: the report has no result for the id it was given")
+    else:
+        if result.get("result") not in OK + ("failed",):
+            problems.append(f"run {tid}: result {result.get('result')!r} is not one of {', '.join(OK + ('failed',))}")
+        if not isinstance(result.get("seconds"), (int, float)):
+            problems.append(f"run {tid}: no seconds (a number)")
+    if ORDERED_KEY in got and not isinstance(got[ORDERED_KEY], bool):
+        problems.append(f"run {tid}: {ORDERED_KEY} must be true or false")
+    groups = got.get(GROUPS_KEY)
+    if groups is not None and not (isinstance(groups, dict) and all(
+            isinstance(w, dict) and isinstance(w.get("seconds"), (int, float)) for w in groups.values())):
+        problems.append(f"run {tid}: {GROUPS_KEY} must be {{GROUP: {{\"seconds\": N[, \"setup\": N]}}}}")
+    return problems
+
+
 def cmd_merged(branch: str, into: str, conflicts: bool, no_decay: bool = False) -> int:
     """no_decay: the branch is no merge into dev, only runs handed in (a tests refresh run on its own branch)."""
     if not is_branch(into):
@@ -1328,6 +1458,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--no-decay", action="store_true")
     s = sub.add_parser("lint"); s.add_argument("--staged", action="store_true")
     sub.add_parser("deps")
+    s = sub.add_parser("adapter")
+    s.add_argument("action", choices=["check"])
+    s.add_argument("name", help="an adapter's name: echo-tests/adapters/NAME.py or _echo/scripts/test-adapters/NAME.py")
     args = p.parse_args(argv)
     if args.cmd == "deps":
         return cmd_deps()
@@ -1336,12 +1469,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "merged":
             return cmd_merged(args.branch, args.into, args.conflicts, args.no_decay)
+        if args.cmd == "adapter":
+            return cmd_adapter_check(args.name)
         tests = discover()
         if args.cmd == "lint":
             return cmd_lint(tests, args.staged)
         if not adapters():
-            print(f"no test adapters in {ADAPTERS.relative_to(ROOT).as_posix()}/; install one (e.g. bundle "
-                  "tests-dotnet) or write your own")
+            print("no test adapters in " + " or ".join(f"{rel(d)}/" for d in adapter_dirs()) + "; install one "
+                  "(e.g. bundle tests-dotnet) or write your own in " + f"{rel(project_adapters())}/")
         nots = args.nots + [t for t in os.environ.get("ECHO_TESTS_NOT", "").split(",") if t.strip()]
         runs = Runs(ignore_globs())
         tests = everything = runs.measure(tests, limits_of(settings()))

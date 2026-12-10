@@ -263,15 +263,15 @@
    "pr"
   ],
   "items": {
-   "file:knowledge/tests.md": "c985e0708c914aa7",
+   "file:knowledge/tests.md": "2adc9c138628cee2",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "5e0702e7aeaf6410",
+   "file:scripts/tests.py": "ccc4de0c8946064a",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "16"
+  "version": "17"
  },
  "tests-python": {
   "includes": [

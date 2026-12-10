@@ -373,6 +373,7 @@ Through `python _echo/echo.py run tests`:
 | `merged BRANCH --into B [--conflicts] [--no-decay]` | BRANCH was merged into B: B takes each test's higher actuality; into the dev branch, every test that did not run on BRANCH then loses 0.1 (0.2 with conflicts; `--no-decay`: nothing, for a run on a side branch that merged no code) |
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
 | `lint [--staged]` | every test is classified and has no speed tag |
+| `adapter check NAME` | the adapter answers its contract: `list` prints JSON with an id and a file per test, the ids unique, `run` of one test writes its report; what is wrong is printed and the exit code is 1 |
 
 SELECT: `--tag T` (has all), `--not T` (has none), `--task` (tests in files the branch changed since main),
 `--id ID` (only these). A run that would take over 30s on a clean tree borrows free prepared slots at the same
@@ -418,7 +419,9 @@ order (.NET). Filler outcomes never change the exit code: the section starting w
 
 Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and optional
 group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in `run tests --help`). A
-project can write its own. `tests-dotnet` reads the C# sources and runs `dotnet build` + `dotnet test`; the target
+project can write its own, outside `_echo`: `echo-tests/adapters/NAME.py` (`tests.adapters` in `_echo/config.json`
+changes the folder; install and upgrade never touch it), and `run tests adapter check NAME` runs its `list` and one
+`run` and says what breaks the contract. `tests-dotnet` reads the C# sources and runs `dotnet build` + `dotnet test`; the target
 `.sln`/`.csproj` goes in `_echo/tests-dotnet.txt` (default: the one in the repo root). `tests-python` reads the Python
 sources (tags: a decorator named `tags`, `@tags("exclusive")`) and runs each test class in its own process, several at
 once; where to look and how goes in `_echo/tests-python.json` (`dirs`, `jobs`, `isolate`: `test` for a process per

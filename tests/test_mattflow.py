@@ -255,7 +255,7 @@ class MattFlowTests(unittest.TestCase):
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
-# FAKE_SLEEP=id=N,... sleeps that long on them (with FAKE_SLEPT=FILE only the first time); each reports the seconds
+# FAKE_SLEEP=id=N,... sleeps that long on them (not in a call that also runs FAKE_AWAKE); each reports the seconds
 # of SECONDS (its measured speed). A `group=G` word is the test's group; FAKE_GROUP_SECONDS=G=N,... is the wall time
 # of G.
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
@@ -276,11 +276,8 @@ else:
     ids = Path(sys.argv[2]).read_text().split()
     with open(os.environ["FAKE_RUN_LOG"], "a") as f:
         f.write(" ".join(ids) + "\\n")
-    slept = Path(os.environ.get("FAKE_SLEPT") or "no-such-file")  # set: only the first call that has one sleeps
     for x in os.environ.get("FAKE_SLEEP", "").split(","):
-        if x and x.split("=")[0] in ids and not slept.exists():
-            if os.environ.get("FAKE_SLEPT"):
-                slept.write_text("x")
+        if x and x.split("=")[0] in ids and os.environ.get("FAKE_AWAKE") not in ids:
             time.sleep(float(x.split("=")[1]))
     fail = os.environ.get("FAKE_FAIL", "").split(",")
     once = Path(os.environ["FAKE_FAIL_ONCE"])
@@ -462,6 +459,8 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertEqual((draft["title"], draft["status"]), ("fix test fake:s1: it fails", "draft"))
         draft = self.task(draft["id"])
         self.assertEqual((draft["fields"]["tier"], sorted(draft["labels"])), ("middle", ["chain:t", "tests"]))
+        # the chain's label only: no dependency either way, so the chain ended without it and it stays a draft
+        self.assertEqual((draft["deps"], draft["dependents"], draft["status"]), ([], [], "draft"))
         self.assertIn(f"at commit {head}", next(s["text"] for s in draft["sections"] if s["name"] == "description"))
         filler = next(s["text"] for s in end["sections"] if s["name"] == "filler")
         self.assertIn(f"failed: fake:s1: draft task #{draft['id']}", filler)
@@ -488,7 +487,8 @@ class MattFlowTestsTests(MattFlowTests):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "budget")
         git(self.repo, "push", "-q", "origin", "main")
-        self.extra_env = {"FAKE_SLEEP": "z1=30", "FAKE_SLEPT": str(self.tmp / "slept"), "FAKE_FAIL": ""}
+        # z1 sleeps in the project's tests (no slow s1 there), not in the hand-in's filler (with s1): no timing
+        self.extra_env = {"FAKE_SLEEP": "z1=30", "FAKE_AWAKE": "s1", "FAKE_FAIL": ""}
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "t", "unit": "u", "tasks": [{"key": "a", "title": "Tested", "tier": "middle",
                                                                     "body": "x"}]}),
@@ -503,7 +503,7 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertIn("took over 4s and were killed; that is not your fault", calls[1]["prompt"])
         self.assertEqual(self.task(1)["fields"]["tests_pick"], ["fake:b1"])
         self.assertNotIn("pick tests", [s["name"] for s in self.task(1)["sections"]])
-        # the task's tests; the project's (killed in z1); the picked one; the chain's filler (z1 sleeps only once)
+        # the task's tests; the project's (killed in z1); the picked one; the chain's filler (z1 awake there)
         runs = self.run_log.read_text(encoding="utf-8").split("\n")[:-1]
         self.assertEqual(runs[:3], ["t1 v1", "b1 z1", "b1"])
         self.assertEqual((sorted(runs[3].split()), runs[4:]), (["b1", "s1", "z1"], []))
@@ -535,32 +535,44 @@ class MattFlowTestsTests(MattFlowTests):
 
 
 class ChainEndTests(unittest.TestCase):
-    """chain-end's finish: the chain's fast and medium tests within budget_end; over it or red goes back to the agent;
-    green: the filler, whose findings become draft tasks, then the PR."""
+    """chain-end's finish, on the real `tests run` command lines: the chain's fast and medium tests within budget_end;
+    too-slow only: run again alone; over it or red goes back to the agent; green: the filler, whose findings become
+    draft tasks, then the PR."""
+
+    SLOW = ("too-slow: py:a.T.test_z (6.2s > 5s x1 = 5.0s)\n"
+            "too-slow: over the limit of the speed after the test's measured one. ...\n"
+            "3 passed or skipped, 1 failed or not run\n")
+    FILLER = ("filler: 4 test(s) by the lowest actuality on main, shuffled\n"
+              "filler at abc123: 4 ran, 3 to fix (never red)\n"
+              "  failed: py:a.T.test_x\n"
+              "  order-dependent: py:a.T.test_y (failed in the shuffled order, passed alone)\n"
+              "  too-slow: py:a.T.test_z (2.0s > 1.5s)\n")
 
     def setUp(self):
         self.flow = load_flow()
-        self.calls, self.suites, self.echoes, self.prs, self.listed = [], [], [], [], []
+        self.calls, self.runs, self.prs, self.listed, self.answers = [], [], [], [], []
         self.task = {"id": 9, "status": "done", "fields": {"slot": "slot", "chain": "chain/login"}, "sections": []}
-        self.rc, self.filler_out = 0, ""
+        self.other = {"id": 50, "sections": [{"name": "seen again", "text": "chain/old (task #3) at commit 0ld: x"}]}
         f = self.flow
-        self.real_suite = f.suite
         f.tasks = self.tasks
-        f.config = lambda: {"budget_end": 120}
+        f.config = lambda: {}
         f.uncommitted = lambda task, cwd: True
         f.has_tests = lambda: True
-        f.suite = lambda cwd, *sel, **k: self.suites.append((sel, k)) or (self.rc, "the run's tail")
-        f.echo = lambda *a, **k: self.echoes.append((a, k)) or types.SimpleNamespace(
-            returncode=0, stdout=self.filler_out, stderr="")
+        f.echo = self.echo
         f.git = lambda *a, **k: "abc123"
         f.has_origin = lambda cwd: False
         f.dev_branch = lambda: "develop"
         f.open_pr = lambda task, cwd, keep_slot, never=("very-slow",): self.prs.append(never)
 
+    def echo(self, *a, **k):
+        self.runs.append((a, k))
+        code, out = self.answers.pop(0) if self.answers else (0, "")
+        return types.SimpleNamespace(returncode=code, stdout=out, stderr="")
+
     def tasks(self, *a):
         self.calls.append(a)
         if a[0] == "show":
-            return self.task
+            return self.task if a[1] == "9" else self.other
         if a[0] == "list":
             return self.listed
         if a[0] == "add":
@@ -576,44 +588,66 @@ class ChainEndTests(unittest.TestCase):
         return section[3]
 
     def test_the_chain_s_fast_and_medium_tests_run_within_the_budget(self):
-        self.flow.suite = self.real_suite  # the real command line, without settings: 10 minutes
-        self.flow.config = lambda: {}
         self.finish()
-        (args, kwargs), (fill, _) = self.echoes
-        self.assertEqual(args, ("tests", "run", "--task", "--not", "slow", "--budget", "600"))  # --task: against dev
-        # neither slow nor very-slow at hand-in; --task against the dev branch, named
-        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "very-slow", "ECHO_PR_BASE": "develop"})
-        self.assertEqual(fill[-1], "--fill")
+        (args, kwargs), (fill, fill_kwargs) = self.runs
+        self.assertEqual(args, ("tests", "run", "--task", "--budget", "600"))  # no settings: 10 minutes
+        # neither slow nor very-slow at hand-in; --task against the dev branch, named; the filler the same
+        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "slow,very-slow", "ECHO_PR_BASE": "develop"})
+        self.assertEqual((fill[:3], fill[-1], fill_kwargs["env"]), (args[:3], "--fill", kwargs["env"]))
+        self.assertLessEqual(float(fill[fill.index("--budget") + 1]), 600)
         self.assertEqual(self.prs, [("slow", "very-slow")])  # the PR's check skips what never ran here
 
     def test_over_the_budget_goes_back_to_make_them_faster(self):
-        self.rc = self.flow.OVER
+        self.flow.config = lambda: {"budget_end": 120}
+        self.answers = [(self.flow.OVER, "over budget: the run took longer than 120s and was killed")]
         self.finish()
         text = self.sent_back()
         self.assertIn("took over 120s together and were killed", text)
         self.assertIn("faster", text)
-        self.assertEqual((self.echoes, self.prs), ([], []))  # no filler, no PR
+        self.assertEqual((len(self.runs), self.prs), (1, []))  # no filler, no PR
+        self.assertIn(("field", "9", "over_rounds", "1"), self.calls)
+
+    def test_the_third_time_over_the_budget_a_person_decides(self):
+        self.task["fields"]["over_rounds"] = 2
+        self.answers = [(self.flow.OVER, "over budget")]
+        self.finish()
+        (move,) = [c for c in self.calls if c[0] == "move"]
+        self.assertEqual(move[:3], ("move", "9", "blocked"))
+        self.assertIn("went over 600s 3 times: a person decides", move[4])
 
     def test_red_goes_back_as_before_without_filler(self):
-        self.rc = 1
+        self.answers = [(1, "failed: py:a.T.test_x\n3 passed or skipped, 1 failed or not run\n")]
         self.finish()
         self.assertIn("The chain's tests fail", self.sent_back())
-        self.assertEqual((self.echoes, self.prs), ([], []))
+        self.assertEqual((len(self.runs), self.prs), (1, []))
+        self.assertIn(("field", "9", "test_rounds", "1"), self.calls)
+
+    def test_too_slow_in_the_parallel_run_passed_alone_is_green(self):
+        self.answers = [(1, self.SLOW), (0, "1 passed or skipped, 0 failed or not run\n")]
+        self.finish()
+        (alone, kwargs) = self.runs[1]
+        self.assertEqual(alone[:4], ("tests", "run", "--id", "py:a.T.test_z"))
+        self.assertEqual(kwargs["env"]["ECHO_TESTS_NOT"], "slow,very-slow")
+        self.assertEqual(self.runs[2][0][-1], "--fill")  # green: the filler, then the PR
+        self.assertEqual((len(self.prs), [c for c in self.calls if c[0] == "move"]), (1, []))
+
+    def test_too_slow_again_alone_goes_back(self):
+        self.answers = [(1, self.SLOW), (1, "too-slow: py:a.T.test_z (6.0s > 5s x1 = 5.0s)\n")]
+        self.finish()
+        self.assertIn("run again alone, py:a.T.test_z", self.sent_back())
+        self.assertEqual((len(self.runs), self.prs), (2, []))
+
+    def test_a_failure_beside_a_too_slow_runs_nothing_again(self):
+        self.answers = [(1, "failed: py:a.T.test_x\n" + self.SLOW.replace("1 failed", "2 failed"))]
+        self.finish()
+        self.assertIn("The chain's tests fail", self.sent_back())
+        self.assertEqual(len(self.runs), 1)
 
     def test_green_fills_the_time_left_and_makes_draft_tasks(self):
-        self.filler_out = ("filler: 4 test(s) by the lowest actuality on main, shuffled\n"
-                           "filler at abc123: 4 ran, 3 to fix (never red)\n"
-                           "  failed: py:a.T.test_x\n"
-                           "  order-dependent: py:a.T.test_y (failed in the shuffled order, passed alone)\n"
-                           "  too-slow: py:a.T.test_z (2.0s > 1.5s)\n"
-                           "3 passed or skipped\n")
-        self.listed = [{"id": 50, "title": "make test py:a.T.test_z faster", "status": "draft"}]
+        self.answers = [(0, ""), (0, self.FILLER)]
+        self.listed = [{"id": 50, "title": "make test py:a.T.test_z faster", "status": "draft"},
+                       {"id": 51, "title": "fix test py:a.T.test_x: it fails", "status": "closed"}]  # gone
         self.finish()
-        ((args, kwargs),) = self.echoes
-        self.assertEqual(args[:5], ("tests", "run", "--task", "--not", "slow"))
-        self.assertEqual(args[-1], "--fill")
-        self.assertLessEqual(float(args[args.index("--budget") + 1]), 120)
-        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "very-slow", "ECHO_PR_BASE": "develop"})
         adds = [c for c in self.calls if c[0] == "add"]
         self.assertEqual([a[1] for a in adds], ["fix test py:a.T.test_x: it fails",
                                                 "fix test py:a.T.test_y: it leaks state"])  # test_z's is there
@@ -621,23 +655,31 @@ class ChainEndTests(unittest.TestCase):
             self.assertEqual(a[a.index("--tier") + 1], "middle")
             self.assertEqual([a[i + 1] for i, w in enumerate(a) if w == "--label"], ["chain:login", "tests"])
             self.assertIn("at commit abc123", a[a.index("--body") + 1])
+            self.assertNotIn("--dep", a)  # nothing waits for it
+        (again,) = [c for c in self.calls if c[:3] == ("section", "50", "seen again")]
+        self.assertEqual(again[3].splitlines(), ["chain/old (task #3) at commit 0ld: x",
+                                                 "chain/login (task #9) at commit abc123: too-slow: py:a.T.test_z "
+                                                 "(2.0s > 1.5s)"])
         (section,) = [c for c in self.calls if c[:3] == ("section", "9", "filler")]
         self.assertEqual(section[3].splitlines(), [
             "filler at abc123: 3 to fix", "failed: py:a.T.test_x: draft task #101",
             "order-dependent: py:a.T.test_y (failed in the shuffled order, passed alone): draft task #102",
-            "too-slow: py:a.T.test_z (2.0s > 1.5s): task #50 is already there"])
+            "too-slow: py:a.T.test_z (2.0s > 1.5s): task #50 is already there (this commit added to it)"])
         self.assertIn(("field", "9", "filled", '"abc123"'), self.calls)
         self.assertEqual(len(self.prs), 1)  # never blocking: the PR follows
 
     def test_the_filler_runs_once_per_commit(self):
         self.task["fields"]["filled"] = "abc123"  # a refused PR brought the task here again
         self.finish()
-        self.assertEqual((self.echoes, len(self.prs)), ([], 1))
+        self.assertEqual((len(self.runs), len(self.prs)), (1, 1))
 
-    def test_a_tests_bundle_without_the_filler_changes_nothing(self):
-        self.filler_out = "usage: tests run ...\n"
+    def test_a_filler_that_did_not_run_says_so_and_the_hand_in_goes_on(self):
+        self.answers = [(0, ""), (2, "usage: tests run ... unrecognized arguments: --fill")]  # an older tests bundle
         self.finish()
-        self.assertEqual([c for c in self.calls if c[0] in ("add", "section")], [])
+        (section,) = [c for c in self.calls if c[:3] == ("section", "9", "filler")]
+        self.assertIn("The filler did not run (exit code 2)", section[3])
+        self.assertIn("unrecognized arguments: --fill", section[3])
+        self.assertEqual([c for c in self.calls if c[0] in ("add", "field")], [])  # not marked filled: tried again
         self.assertEqual(len(self.prs), 1)
 
 

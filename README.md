@@ -245,7 +245,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
 | `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
 | `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's tasks with filters and its task graph; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
-| `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, its tests run as a task (red: back to the agent), a PR into the chain's branch and an owner check; the chain starts from the dev branch and ends with its fast and medium tests, the filler and a PR into it |
+| `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, its tests run as a task (red: back to the agent), a PR into the chain's branch and an owner check. The chain starts from the dev branch and ends with a hand-in: its fast and medium tests, the filler, a PR into it |
 | `problems` | (+catalog) area `problems`: `run problems add|list|close`: red flags any script records (a session resumed past its cache TTL); Studio shows the open ones in red |
 | `mattpocock-skills` | (+catalog) [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
@@ -440,11 +440,18 @@ then on; `mattflow.budget`, `budget_pick`); the work also gets the costliest gro
 `group cost`, never red (the agent reads it when the work comes back, the owner check after green); red goes back to
 the same agent session and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch (5
 refused PRs: blocked); an `owner-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3
-rounds (the tests run again), then merges the PR; the last task (`chain-end`, after every owner check) makes it all
-work together, then the chain's fast and medium tests run (10 minutes, `mattflow.budget_end`; over it or red: back to
-its agent), the filler takes the time left (each test it lists becomes a draft task with the commit, labelled with
-the chain; never red), and a PR brings `chain/<name>` to the dev branch. Slow tests do not run in a chain. Findings of the chain reach the
-next tasks through a cheap model (the tier junior, or `findings_agent` and `findings_model` together in the `mattflow` settings of `_echo/config.json`).
+rounds (the tests run again), then merges the PR. Findings of the chain reach the next tasks through a cheap model
+(the tier junior, or `findings_agent` and `findings_model` together in the `mattflow` settings of `_echo/config.json`).
+
+The chain's hand-in: the last task (`chain-end`, after every owner check) makes it all work together. Then the
+chain's tests run, fast and medium only, against the dev branch, within 10 minutes (`mattflow.budget_end`). Tests
+that were only too-slow in that parallel run run again alone; passed alone is green. Over the 10 minutes: back to the
+agent to make them faster, 3 times, then blocked for a person; red: back to it. Green: the filler takes the time
+left, at least 3 tests, so the hand-in may run past the 10 minutes by their time. Each test the filler lists becomes
+a draft task with the commit, the tier middle and the chain's label (a task already there for that test gets the
+commit added); the filler never blocks, and a filler that did not run says so in the section `filler`. Then a PR
+brings `chain/<name>` to the dev branch. Known gap: slow tests run in no chain; they belong to the release task
+(`docs/design/release-flow.md`), and until it is built they run nowhere between a chain and the dev branch.
 
 ### Runner
 

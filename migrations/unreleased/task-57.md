@@ -1,15 +1,17 @@
 bump: minor
 
-Bundle `matt-flow` 16: the chain's hand-in into the dev branch. `run mattflow plan` no longer makes a `tests-slow`
-task; the `chain-end` task depends on every owner check. After its agent hands in, the chain's tests (`--task`
-against the dev branch) run, fast and medium only, within `budget_end` in the `mattflow` settings of
-`_echo/config.json` (600 seconds). Over it: back to the agent to make them faster; red: back to it as before.
-Green: the filler (`run tests run --fill`, tests bundle 9) takes the time left; each test it lists (failed,
-order-dependent, flaky, too-slow) becomes a draft task with the commit, the tier middle and the chain's label; the
-filler never blocks. Then the PR into the dev branch, whose pre-pr check skips slow and very-slow tests. Slow tests
-no longer run in a chain.
+Bundle `matt-flow` 16: the chain's hand-in. `run mattflow plan` makes no `tests-slow` task; `chain-end` depends on
+every owner check. After its agent hands in, the chain's fast and medium tests run against the dev branch within
+`budget_end` (`mattflow` settings, 600 s); tests only too-slow there run again alone. Over the budget: back to the
+agent, 3 times, then blocked; red: back to it. Green: the filler takes the time left (at least 3 tests, so it may
+run past `budget_end`); each test it lists becomes a draft task (commit, tier middle, the chain's label, no
+dependency), or adds the commit to the task already there. It never blocks; its lines, or why it did not run, go
+into the section `filler`. Then the PR into the dev branch (its check skips slow and very-slow).
+
+Known gap: slow tests run in no chain; until the release task is built they run nowhere between a chain and dev.
 
     python _echo/echo.py bundle upgrade
 
-Chains planned before keep their `tests-slow` task: it still runs and its failures still reach the chain-end task
-as `slow tests`. Restart a running runner (`run runner stop`, then `run runner start --detach`).
+The filler needs `tests` 9 (`--fill`); with an older one the hand-in goes on and `filler` says it did not run.
+Chains planned before keep their `tests-slow` task. Restart a running runner (`run runner stop`, then
+`run runner start --detach`).

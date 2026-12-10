@@ -2719,9 +2719,10 @@ class MattFlowPlanTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r
 
-    def plan_calls(self, plan: dict) -> tuple[int, str, list]:
-        """`mattflow.plan` with `tasks` replaced by a recorder (no task is made): (exit code, stderr, the calls)."""
-        (self.repo / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    def plan_calls(self, plan: dict | None, raw: str | None = None) -> tuple[int, str, list]:
+        """`mattflow.plan` with `tasks` replaced by a recorder (no task is made): (exit code, stderr, the calls).
+        `raw` is the plan file's text as it is (for a file that is not JSON); else `plan` is written as JSON."""
+        (self.repo / "plan.json").write_text(raw if raw is not None else json.dumps(plan), encoding="utf-8")
         code = "\n".join([
             "import json, sys",
             "sys.path.insert(0, '_echo/scripts')",
@@ -2788,6 +2789,14 @@ class MattFlowPlanTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("priority must be an integer from -10 to 10", err)
             self.assertEqual(calls, [])  # refused before any task is made
+
+    def test_a_plan_that_is_not_json_is_a_one_line_error(self):
+        code, err, calls = self.plan_calls(None, raw='{"name": "p",\n  "unit": }')
+        self.assertEqual(code, 1, err)
+        lines = err.strip().splitlines()
+        self.assertEqual(len(lines), 1, err)  # no traceback
+        self.assertIn("plan file is not valid JSON: plan.json: line 2, column 11", lines[0])
+        self.assertEqual(calls, [])  # refused before any task is made
 
 
 if __name__ == "__main__":

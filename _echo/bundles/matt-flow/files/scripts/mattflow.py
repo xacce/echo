@@ -255,7 +255,10 @@ def plan_priority(item: dict, what: str, default: int = 0) -> int:
 def plan(path: Path) -> dict:
     if not path.is_file():
         raise FlowError(f"plan file not found: {path}")
-    p = json.loads(path.read_text(encoding="utf-8-sig"))
+    try:
+        p = json.loads(path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as e:
+        raise FlowError(f"plan file is not valid JSON: {path}: line {e.lineno}, column {e.colno}: {e.msg}") from None
     items = p.get("tasks") or []
     keys = [t["key"] for t in items]
     if len(set(keys)) != len(keys):

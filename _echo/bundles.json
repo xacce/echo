@@ -200,12 +200,12 @@
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "fc09ae4df0a69521",
-   "file:scripts/runner.py": "c9e26d8e446f7f8c",
+   "file:knowledge/runner.md": "6b6559a8d595ee06",
+   "file:scripts/runner.py": "217ce1d0d725de2a",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "8c1849ac930ee0ee"
+   "file:scripts/runner_lib/loop.py": "01912b1646937edf"
   },
-  "version": "17"
+  "version": "18"
  },
  "slots": {
   "includes": [
@@ -232,10 +232,10 @@
    "file:scripts/studio_lib/server.py": "04989b9add552866",
    "file:scripts/studio_lib/static/index.html": "603ea95d85253d34",
    "file:scripts/studio_lib/static/studio.css": "f13a3850ea401530",
-   "file:scripts/studio_lib/static/studio.js": "e9831cb9dd293886",
+   "file:scripts/studio_lib/static/studio.js": "9a51b7b46f5217c0",
    "file:scripts/studio_lib/static/tests_view.js": "b03778e4673a78b3"
   },
-  "version": "12"
+  "version": "13"
  },
  "tasks": {
   "includes": [
@@ -244,17 +244,18 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "59225aa9e61b0161",
+   "file:knowledge/tasks.md": "ed9f32248187e92e",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "67aad67444c46e5c",
+   "file:scripts/tasks.py": "914ae4af0c275227",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
+   "file:scripts/tasks_lib/exclusion.py": "f0343efaf9b34937",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "bc6ccbbb9f1723da",
+   "file:scripts/tasks_lib/store.py": "2c7d6d36f49d4087",
    "file:scripts/tasks_lib/tiers.py": "565740628beb7aef",
-   "file:skills/tasks/SKILL.md": "d01db34d5c29f946",
+   "file:skills/tasks/SKILL.md": "720fe025160a857e",
    "skill:tasks tasks *": "bound"
   },
-  "version": "14"
+  "version": "15"
  },
  "tests": {
   "includes": [

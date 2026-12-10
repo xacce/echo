@@ -17,6 +17,10 @@ the runner look gone. All its state is in the tasks database, so a restart conti
 `finish` it did not see to the end again.
 A suspended chain (`run tasks chain ID suspend`) is left alone: no task and no next step of it starts (a session
 running finishes its current step and its `finish`, then waits); `resume` continues. `status` lists suspended chains.
+Exclusion keys (`run tasks --help`, docs/design/exclusion.md): a task whose key another task or a chain holds is not
+started, repeated or continued (a step running finishes); a task hands its key over to a task depending on it with the
+same key, with no gap; when the key frees, the waiting task with the highest priority goes, then the lowest id. The log says `excluded #N why=waits for KEY held by #M` once per reason; `status`
+lists the keys held and who waits.
 - Agent: the task's field `tier` (junior, middle, senior) gives the agent and model, from `"tiers"` in
   _echo/config.json ({"junior": {"agent": "claude", "model": "haiku"}, ...}, all three needed); or the fields `agent`
   (claude, codex, opencode, script) and `model` together, never a mix; `prepare` may name the pair itself. Also
@@ -99,6 +103,9 @@ def show_status(s: dict) -> str:
     limits += [f"  chain #{root} suspended: its {len(held)} tasks start nothing " +
                (f"until sync #{syncs[root]} pulled dev into it" if root in syncs else
                 f"(`run tasks chain {root} resume`)") for root, held in s["suspended"].items()]
+    limits += [f"  {k['key']}: held by {', '.join(h['name'] for h in k['held_by'])}"
+               + (f"; waiting: {' '.join('#' + str(t) for t in k['waiting'])}" if k["waiting"] else "")
+               for k in s.get("exclusive", []) if k["held_by"] or k["waiting"]]
     if not s["alive"]:
         return "\n".join(["runner: not running" + (f" (last heartbeat {s['heartbeat']})" if s["heartbeat"] else "")]
                          + limits)

@@ -9,6 +9,8 @@ resumes when that task's workflow says it is synced, unless it was suspended by 
 Statuses and the moves between them come from `_echo/scripts/tasks.d/*.json` (one file per bundle or the project's own).
 A backlog item is a task labelled `backlog`: it takes no dependencies, is never released, opened or taken by the
 runner, and is closed into a chain (status `closed`, field `closed_by`) or dropped.
+Exclusion keys (tasks_lib/exclusion.py): tasks and chains that never run at the same time; a task hands its keys
+over to a task depending on it with the same key.
 """
 import json
 import os
@@ -16,6 +18,8 @@ import sqlite3
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+
+from . import exclusion as excl
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, type TEXT NOT NULL, title TEXT NOT NULL,
@@ -35,6 +39,7 @@ CREATE TABLE IF NOT EXISTS chains (root INTEGER PRIMARY KEY, mode TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS suspended (root INTEGER PRIMARY KEY, time TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS joined (task INTEGER NOT NULL, root INTEGER NOT NULL, PRIMARY KEY (task, root));
 CREATE TABLE IF NOT EXISTS syncs (root INTEGER PRIMARY KEY, task INTEGER NOT NULL, held INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS chain_keys (root INTEGER NOT NULL, key TEXT NOT NULL, PRIMARY KEY (root, key));
 """
 START = "draft"  # a new task; outside the runner's pool
 POOL = "open"  # a task the runner may take once its dependencies are done
@@ -71,7 +76,7 @@ def priority_weight(priority: int) -> float:
 
 
 def check_field(key: str, value) -> None:
-    problem = priority_problem(value) if key == "priority" else None
+    problem = priority_problem(value) if key == "priority" else excl.keys_problem(value) if key == "exclusive" else None
     if problem:
         raise TaskError(problem)
 
@@ -95,9 +100,10 @@ def main_checkout(cwd: Path) -> Path:
 class Workflow:
     """Statuses, allowed moves and task type scripts, merged from every `tasks.d/*.json`:
     {"statuses": [...], "moves": [[from, to]], "types": {"TYPE": "scripts/x.py"}, "own_model": ["TYPE"],
-    "default_tier": {"TYPE": "TIER"}}; `*` as `from` means any status. A type in `own_model` brings its model itself (its
-    `prepare` names the agent and model), so its tasks need no tier. A type in `default_tier` gets that tier when it is
-    made with no model named."""
+    "default_tier": {"TYPE": "TIER"}, "exclusive": {"TYPE": ["KEY"]}}; `*` as `from` means any status. A type in
+    `own_model` brings its model itself (its `prepare` names the agent and model), so its tasks need no tier. A type in
+    `default_tier` gets that tier when it is made with no model named. A type in `exclusive` holds those exclusion keys
+    (its tasks' own field `exclusive` adds to them)."""
 
     def __init__(self, files: list[Path]):
         self.statuses: list[str] = []
@@ -105,6 +111,7 @@ class Workflow:
         self.types: dict[str, str] = {}
         self.own_model: set[str] = set()
         self.default_tier: dict[str, str] = {}
+        self.exclusive: dict[str, list[str]] = {}
         for f in sorted(files):
             try:
                 d = json.loads(f.read_text(encoding="utf-8-sig"))
@@ -115,6 +122,12 @@ class Workflow:
                 self.types.update(d.get("types", {}))
                 self.own_model |= set(d.get("own_model", []))
                 self.default_tier.update(d.get("default_tier", {}))
+                for type_, keys in d.get("exclusive", {}).items():
+                    for k in keys:
+                        if excl.key_problem(k):
+                            raise TaskError(f"exclusive of {type_!r}: {excl.key_problem(k)}")
+                        if k not in self.exclusive.setdefault(type_, []):
+                            self.exclusive[type_].append(k)
             except (ValueError, TypeError) as e:
                 raise TaskError(f"{f}: {e}")
         if START not in self.statuses or POOL not in self.statuses:
@@ -303,6 +316,64 @@ class Store:
         self._log(root, "chain_suspended" if on else "chain_resumed")
         return True
 
+    # --- exclusion keys: tasks and chains that never run at the same time ---
+
+    def exclusion(self) -> excl.Exclusion:
+        """Who holds which key now and who waits, read from the store (a restarted runner sees the same)."""
+        return excl.build(self)
+
+    def exclusive(self, tid: int, keys: list[str], remove: bool = False, root: int | None = None) -> dict:
+        """Keys of the chain `tid` heads or belongs to (a task not released yet: the chain it will head). `remove`:
+        the keys go (all when none named). `root`: the chain's root, given (`release ID --exclusive`). Returns what
+        the chain declares then. Tasks in a row holding a key together need no chain: each task's own keys are handed
+        over to the next one with the same key."""
+        if self.scope is not None:
+            raise TaskError("a chain's exclusion keys are the user's call, not set from a task run")
+        for k in keys:
+            if excl.key_problem(k):
+                raise TaskError(excl.key_problem(k))
+        root = self.exclusive_root(tid) if root is None else root
+        self._get(root)
+        with self.db:
+            if not remove:
+                if not keys:
+                    raise TaskError("name the keys: `chain ID exclusive KEY...`")
+                self.db.executemany("INSERT OR IGNORE INTO chain_keys VALUES (?,?)", [(root, k) for k in keys])
+            else:
+                self.db.executemany("DELETE FROM chain_keys WHERE root=? AND key=?", [(root, k) for k in keys])
+                if not keys:
+                    self.db.execute("DELETE FROM chain_keys WHERE root=?", (root,))
+            self._log(root, "chain_exclusive", keys=keys, remove=remove)
+        return self.exclusive_of(root)
+
+    def exclusive_root(self, tid: int) -> int:
+        """The root of the chain whose keys `chain ID exclusive` reads or sets for `tid`: the chain going it heads or
+        belongs to, else `tid` itself while nothing depends on it (it will head its own chain when released).
+        Refused when it is in several chains, or when it is in none and another task depends on it: it heads no
+        chain, so keys under it would count for nothing."""
+        roots = self.chain_roots(tid)
+        if len(roots) > 1:
+            raise TaskError(f"task {tid} is in several chains ({', '.join('#' + str(r) for r in roots)}); "
+                            "name the root of the one meant")
+        if roots:
+            return roots[0]
+        dependents = [r[0] for r in self.db.execute("SELECT task FROM deps WHERE on_task=? ORDER BY task", (tid,))]
+        if dependents:
+            raise TaskError(f"task {tid} heads no chain: {', '.join('#' + str(d) for d in dependents)} depend on it. "
+                            "Name the task the chain is released with (the one nothing depends on), or give the task "
+                            f"its own keys: `run tasks field {tid} exclusive KEY`")
+        return tid
+
+    def exclusive_of(self, root: int) -> dict:
+        """The keys the chain headed by `root` declares."""
+        return {"root": root, "keys": [r[0] for r in self.db.execute(
+            "SELECT key FROM chain_keys WHERE root=? ORDER BY key", (root,))]}
+
+    def mark_started(self, tid: int, run: int) -> None:
+        """The runner started a session of the task: its exclusion keys are held from the first one on."""
+        with self.db:
+            self._log(tid, "started", run=run)
+
     def members(self, root: int) -> set[int]:
         """The tasks of the chain: the root, what it depends on, and what joined it while it was dynamic."""
         return {root} | self._ancestors(root) | {r[0] for r in self.db.execute(
@@ -467,7 +538,7 @@ class Store:
             got = self.db.execute("UPDATE tasks SET status='work' WHERE id=? AND status=? AND NOT EXISTS "
                                   "(SELECT 1 FROM labels WHERE task=? AND label=?)", (tid, POOL, tid, BACKLOG)).rowcount
             if got:
-                self._log(tid, "moved", old=POOL, new="work", reason="taken by the runner")
+                self._log(tid, "moved", old=POOL, new="work", reason=excl.CLAIMED)
         return bool(got)
 
     def release_order(self, tid: int) -> list[int]:
@@ -657,10 +728,14 @@ class Store:
             status, since = m["new"], m["time"]
         return out
 
-    def get(self, tid: int, all_sections: bool = False, suspended: dict[int, set[int]] | None = None) -> dict:
-        """`suspended`: what `suspended()` answers, when the caller reads many tasks and has it already."""
+    def get(self, tid: int, all_sections: bool = False, suspended: dict[int, set[int]] | None = None,
+            exclusion: excl.Exclusion | bool = False) -> dict:
+        """`suspended`: what `suspended()` answers, when the caller reads many tasks and has it already.
+        `exclusion`: True (or what `exclusion()` answers, read once for many tasks) adds `exclusive`: its keys, those
+        it holds now, why it waits for one; left out otherwise (the runner reads tasks often and needs none)."""
         row = self._get(tid)
         suspended = self.suspended() if suspended is None else suspended
+        exclusion = self.exclusion() if exclusion is True else exclusion
         all_sections = all_sections and self.scope is None  # a task run sees a section once it opens
         q = lambda sql: [r[0] for r in self.db.execute(sql, (tid,))]  # noqa: E731
         reached = self.reached(tid)
@@ -672,7 +747,7 @@ class Store:
         syncs = self.syncs() if held else {}
         fields = {r["key"]: json.loads(r["value"]) for r in
                   self.db.execute("SELECT key, value FROM fields WHERE task=? ORDER BY key", (tid,))}
-        return {
+        out = {
             "id": tid, "type": row["type"], "title": row["title"], "status": row["status"],
             "priority": priority_of(fields),
             "backlog": self.is_backlog(tid),
@@ -691,6 +766,9 @@ class Store:
                                                           (tid,))],
             "times": self.times(tid),
         }
+        if exclusion:
+            out["exclusive"] = exclusion.of(tid)  # its keys, those it holds now, why it waits for one
+        return out
 
     def _waits_for(self, tid: int, suspended: dict[int, set[int]]) -> list[int]:
         """Roots of the suspended chains that hold a dependency of `tid` which is not done."""
@@ -712,11 +790,12 @@ class Store:
             "SELECT t.status FROM deps d JOIN tasks t ON t.id = d.on_task WHERE d.task=?", (tid,)))
 
     def find(self, statuses=(), labels=(), types=(), areas=(), text: str = "", ready: bool = False,
-             depends_on: int | None = None) -> list[dict]:
+             depends_on: int | None = None, exclusion: bool = False) -> list[dict]:
+        """`exclusion`: each task gets `exclusive` (see `get`)."""
         out = []
-        suspended = self.suspended()
+        suspended, exclusion = self.suspended(), self.exclusion() if exclusion else False
         for tid in self.ids():
-            t = self.get(tid, all_sections=True, suspended=suspended)
+            t = self.get(tid, all_sections=True, suspended=suspended, exclusion=exclusion)
             if statuses and t["status"] not in statuses or types and t["type"] not in types:
                 continue
             if any(x not in t["labels"] for x in labels) or any(x not in t["areas"] for x in areas):

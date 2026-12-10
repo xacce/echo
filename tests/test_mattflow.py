@@ -225,7 +225,8 @@ class MattFlowTests(unittest.TestCase):
         (wt / "check.txt").write_text("check\n", encoding="utf-8")
         git(wt, "add", "check.txt")
         git(wt, "commit", "-q", "-m", "check")
-        git(self.repo, "push", "-q", "origin", base, head)
+        subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", base, head], check=True,
+                       capture_output=True, env={**os.environ, "ECHO_PR_PUSH": "1"})  # as `pr open` pushes
         url = f"https://example.test/pr/{head}"
         self.run_echo("tasks", "field", str(wid), "pr", json.dumps(url))
         (self.tmp / "gh.json").write_text(json.dumps({head: {"url": url, "base": base, "state": "OPEN"}}),

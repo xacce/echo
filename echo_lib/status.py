@@ -294,7 +294,7 @@ def card(it: dict, verbose: bool = False, indent: int = 2) -> list[str]:
     pad = " " * indent
     lines = [f"{pad}{it['id']} {it['title']}" + (f" {_bar(it['progress'])}" if it.get("progress") else "")]
     now = ": ".join(x for x in (it.get("state"), it.get("detail")) if x)
-    return lines + [f"{pad}    {x}" for x in (now, verbose and it.get("link")) if x]
+    return lines + [f"{pad}  {x}" for x in (now, verbose and it.get("link")) if x]
 
 
 def _where(block: dict) -> str:

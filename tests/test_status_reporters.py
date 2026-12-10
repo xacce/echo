@@ -9,8 +9,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from echo_lib.install import install
+from echo_lib import status as status_lib
 from echo_lib import versions
+from echo_lib.install import install
 from tests.helpers import copy_of, git, template_of
 
 SOURCE = Path(__file__).resolve().parent.parent
@@ -59,9 +60,11 @@ def echo(root: Path, *args: str) -> subprocess.CompletedProcess:
 
 
 def status(root: Path) -> tuple[list[str], dict]:
-    text, data = echo(root, "status"), echo(root, "status", "--json")
-    assert (text.returncode, data.returncode) == (0, 0), text.stderr + data.stderr
-    return text.stdout.splitlines(), json.loads(data.stdout)
+    """One `status --json`; the text is what core renders from it (test_status proves the CLI prints that)."""
+    r = echo(root, "status", "--json")
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout)
+    return status_lib.render(data), data
 
 
 def config() -> dict:
@@ -105,21 +108,21 @@ class StatusReporterTests(unittest.TestCase):
         journal(repo, {"test": "python:a", "commit": main, "result": "passed"})
         lines, data = status(repo)
         self.assertEqual(lines[-1], "  -> held: dev tests stale")
-        self.assertIn("      stale: 1 of 1 without a run at this code", lines)  # named in dev's card
+        self.assertIn("    stale: 1 of 1 without a run at this code", lines)  # named in dev's card
         self.assertEqual(self.dev_tests(data)["state"], "stale")
         self.assertEqual(self.staging_tests(data)["state"], "green")  # its run is on staging's code
 
         journal(repo, {"test": "python:a", "commit": dev, "result": "passed"})
         lines, data = status(repo)
         self.assertEqual(lines[-1], "  -> nothing holds it")  # green holds nothing
-        self.assertIn("      green: 1 test(s) passed at this code", lines)
+        self.assertIn("    green: 1 test(s) passed at this code", lines)
         self.assertEqual(self.dev_tests(data)["state"], "green")
         self.assertEqual(self.dev_tests(data)["detail"], "1 test(s) passed at this code")
 
         journal(repo, {"test": "python:b", "commit": dev, "result": "failed"})
         lines, data = status(repo)
         self.assertEqual(lines[-1], "  -> held: dev red (1 failed)")
-        self.assertIn("      red: 1 of 2 failed", lines)
+        self.assertIn("    red: 1 of 2 failed", lines)
         self.assertEqual(self.dev_tests(data)["state"], "red")
         self.assertEqual(self.staging_tests(data)["state"], "stale")  # b has no run at staging's code
 
@@ -136,8 +139,8 @@ class StatusReporterTests(unittest.TestCase):
         self.assertEqual((release["title"], release["state"], release["detail"]), ("Release", "draft", "not released"))
         self.assertIn("  #6 Finish: feature B (#42) · 2001-01-02", lines)
         self.assertIn("  #6 Finish: feature B", lines)
-        self.assertIn("      in dev: not in staging", lines)
-        self.assertEqual(lines[lines.index("  staging:") + 1:][:2], ["    #1 Release", "        draft: not released"])
+        self.assertIn("    in dev: not in staging", lines)
+        self.assertEqual(lines[lines.index("  staging:") + 1:][:2], ["    #1 Release", "      draft: not released"])
 
     def test_a_red_or_stale_run_holds_a_release_task_too(self):
         repo = copy_of(self, self.repo)

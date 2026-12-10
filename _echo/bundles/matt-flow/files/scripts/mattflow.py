@@ -65,7 +65,7 @@ sys.path.insert(0, str(HERE))
 import gh_account  # noqa: E402  (bundle pr, through slots)
 from gh_account import gh  # noqa: E402
 from tasks_lib.store import TaskError  # noqa: E402  (bundle tasks)
-from tasks_lib.tiers import TIERS, load as load_tiers, resolve  # noqa: E402
+from tasks_lib.tiers import TIERS, fallbacks, load as load_tiers, resolve  # noqa: E402
 
 ECHO =HERE.parent / "echo.py"
 MAX_ROUNDS = 3
@@ -155,6 +155,10 @@ def plan(path: Path) -> dict:
             raise FlowError(f"task {t['key']!r}: a tier gives the agent and model; name the tier or the pair, not both")
         if t.get("tier") is not None and t["tier"] not in TIERS:
             raise FlowError(f"task {t['key']!r}: unknown tier {t['tier']!r}; one of {', '.join(TIERS)}")
+        try:
+            fallbacks(t)  # a bare "claude" in a plan used to be legal: refuse it before half a chain is made
+        except TaskError as e:
+            raise FlowError(f"task {t['key']!r}: {e}") from None
     try:
         load_tiers(root())  # the chain-end task has a tier: refuse before a half chain is made
         findings_model(config())  # a lone findings_agent or findings_model would block a work task later

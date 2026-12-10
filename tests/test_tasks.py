@@ -161,6 +161,14 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("release", "1"), [1])
         self.assertIn("a task needs a model", self.run_tasks("add", "Plain", check=False, model=False).stderr)
 
+    def test_an_own_model_type_still_names_its_fallback_models(self):
+        (self.repo / "_echo/scripts/tasks.d/own.json").write_text(json.dumps({"own_model": ["tests"]}), encoding="utf-8")
+        r = self.run_tasks("add", "Tests", "--type", "tests", "--field", 'fallback=["claude"]', check=False,
+                           model=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("agent:model", r.stderr)  # a bare fallback fails the launch otherwise
+        self.assertEqual(self.js("list"), [])
+
     def test_tier_missing_gives_a_tier_to_old_tasks_only(self):
         (self.repo / "_echo/scripts/tasks.d/own.json").write_text(json.dumps({"own_model": ["tests"]}), encoding="utf-8")
         self.out("add", "Old", "--tier", "senior")
@@ -181,14 +189,16 @@ class TaskTests(unittest.TestCase):
         db = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")  # as made before a fallback named its model
         with db:
             db.execute("INSERT OR REPLACE INTO fields VALUES (1, 'fallback', ?)", (json.dumps(["codex"]),))
-            db.execute("INSERT OR REPLACE INTO fields VALUES (3, 'fallback', ?)", (json.dumps([{"agent": "codex"}]),))
+            db.execute("INSERT OR REPLACE INTO fields VALUES (3, 'fallback', ?)",
+                       (json.dumps([{"agent": "codex", "effort": "high"}]),))
         db.close()
         text = self.out("tier-missing", "middle")
         self.assertIn("every task has a model already", text)
         self.assertIn("fallbacks rewritten with their model: #1 #3", text)  # as they would have inherited it
         self.assertNotIn("needs a person", text)
         self.assertEqual(self.js("show", "1")["fields"]["fallback"], ["codex:m-junior"])
-        self.assertEqual(self.js("show", "3")["fields"]["fallback"], ["codex:m-junior"])
+        self.assertEqual(self.js("show", "3")["fields"]["fallback"],
+                         [{"agent": "codex", "model": "m-junior", "effort": "high"}])  # the effort stays
         self.assertEqual(self.js("show", "2")["fields"]["fallback"], ["codex:gpt-5"])  # already its own: untouched
 
     def test_tier_missing_lists_what_still_needs_a_person(self):

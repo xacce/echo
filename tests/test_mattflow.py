@@ -540,6 +540,15 @@ class PlanModelTests(unittest.TestCase):
     def test_an_agent_without_a_model_is_no_model(self):
         self.refused(self.plan(tasks=[{"key": "a", "title": "A", "agent": "codex"}]), "tier")
 
+    def test_a_bad_fallback_is_refused_before_anything_is_made(self):
+        self.refused(self.plan(tasks=[{"key": "a", "title": "A", "tier": "junior"},
+                                      {"key": "b", "title": "B", "tier": "junior", "fallback": ["claude"]}]),
+                     "fallback 'claude'", "agent:model")  # as written, not a derived dict
+
+    def test_a_fallback_that_is_not_a_list_is_refused(self):
+        self.refused(self.plan(tasks=[{"key": "a", "title": "A", "tier": "junior", "fallback": "claude:sonnet"}]),
+                     "fallback", "list")
+
     def test_an_unknown_tier_is_refused(self):
         self.refused(self.plan(tasks=[{"key": "a", "title": "A", "tier": "genius"}]), "genius")
 

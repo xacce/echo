@@ -20,7 +20,8 @@ finish in one session and check by itself. Say in the body what is done when it 
   pair below does not replace them). Junior for mechanical work, middle for work along existing patterns, senior for
   open design or risky changes. Instead of a tier a task may name an agent and model directly
   (`--field agent=codex --field model=gpt-5`), both, never one alone and never with a tier. `add` and `release`
-  refuse a task with neither (a release moves none of its tasks then); a backlog item needs none and takes no tier.
+  refuse a task with neither (a release moves none of its tasks then), and `release` also refuses a config without
+  the three tiers; a backlog item needs none and takes no tier.
   A fallback names its own agent and model, `"agent:model"`. Tasks made before tiers existed:
   `run tasks tier-missing middle` gives a tier to each draft or open one without a model, rewrites a fallback that
   names an agent alone with the model it inherited, and lists what still needs a person. A task type that brings

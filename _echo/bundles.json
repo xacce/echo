@@ -59,7 +59,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "7fe06cb683dccc23",
-   "file:scripts/mattflow.py": "8321352d1aeeefbe",
+   "file:scripts/mattflow.py": "31e220d5605b811b",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
    "file:scripts/tasks.d/matt-flow.json": "6b542854b5affb7b",
    "file:skills/plan-tasks/SKILL.md": "bd1db6aa69badd5c",
@@ -238,14 +238,14 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "2e52dd4f54f65a9c",
+   "file:knowledge/tasks.md": "58a397cfb6a8fa37",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "606c2c57eb55e999",
+   "file:scripts/tasks.py": "6ff25416eea951d6",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
    "file:scripts/tasks_lib/store.py": "279e6f06eea91888",
-   "file:scripts/tasks_lib/tiers.py": "4d350dd9cde1a060",
-   "file:skills/tasks/SKILL.md": "ffbacb1b74fcbf64",
+   "file:scripts/tasks_lib/tiers.py": "8fcb18fba2622457",
+   "file:skills/tasks/SKILL.md": "98361e2f87fb31d7",
    "skill:tasks tasks *": "bound"
   },
   "version": "10"

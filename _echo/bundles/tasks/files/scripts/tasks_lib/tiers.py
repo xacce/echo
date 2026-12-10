@@ -70,13 +70,17 @@ def pair(source: dict) -> tuple[str, str] | None:
 def fallbacks(fields: dict) -> list[dict]:
     """The task's fallback agents as [{"agent", "model", "effort"}]; each names its own agent and model
     ("agent:model" or {"agent", "model"}): a model of another agent would not run."""
+    entries = fields.get("fallback") or []
+    if not isinstance(entries, list):
+        raise TaskError(f"fallback {entries!r}: a list of \"agent:model\" entries, or none")
     out = []
-    for fb in fields.get("fallback") or []:
-        if isinstance(fb, str):
-            agent, _, model = fb.partition(":")
+    for raw in entries:
+        fb = raw
+        if isinstance(raw, str):
+            agent, _, model = raw.partition(":")
             fb = {"agent": agent, "model": model}
         if not isinstance(fb, dict) or not fb.get("agent") or not fb.get("model"):
-            raise TaskError(f"fallback {fb!r}: name the agent and its model, \"agent:model\"")
+            raise TaskError(f"fallback {raw!r}: name the agent and its model, \"agent:model\"")
         out.append({"agent": str(fb["agent"]), "model": str(fb["model"]), "effort": fb.get("effort")})
     return out
 
@@ -96,7 +100,8 @@ def assigned_model(root: Path, fields: dict) -> str | None:
 
 def check_given(root: Path, fields: dict, own: bool = False) -> None:
     """A task made for an agent names its model: a tier (which the config defines) or a direct agent and model, not
-    both. `own`: its type brings its own model, so it names none."""
+    both. `own`: its type brings its own model, so it names none; its fallbacks are still checked."""
+    fallbacks(fields)
     if own:
         return
     tier = fields.get("tier")
@@ -104,7 +109,6 @@ def check_given(root: Path, fields: dict, own: bool = False) -> None:
         given = pair(fields)
     except TaskError as e:
         raise TaskError(f"a task {e}") from None
-    fallbacks(fields)
     if tier is not None and given:
         raise TaskError("a tier and a direct agent and model together: the tier gives the pair, or the task does")
     if tier is not None:

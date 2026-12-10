@@ -5,3 +5,5 @@
 {"time": "2026-12-10T01:47:00+00:00", "sha": "f9acc7da7923da903d786a47a2ea503b5e35dcb7", "areas": ["tasks.plan"], "tags": ["code", "feature"], "served": [["*", "code"], ["tasks.plan", null]], "missing": [["tasks.plan", "feature"]]}
 {"time": "2026-12-10T02:05:55+00:00", "sha": "739e52cb884e750fff249f05f8bb367ebd5dc737", "areas": ["tasks"], "tags": ["merge"], "served": [["*", "merge"], ["tasks", null]], "missing": []}
 {"time": "2026-12-10T02:05:57+00:00", "sha": "739e52cb884e750fff249f05f8bb367ebd5dc737", "areas": ["tasks.plan"], "tags": ["design"], "served": [["*", "design"], ["tasks.plan", null]], "missing": []}
+{"time": "2026-12-10T02:33:23+00:00", "sha": "e32e2ac8684a7d115e797182f8838e66431159d1", "areas": ["tasks"], "tags": ["design", "feature"], "served": [["*", "design"], ["tasks", null]], "missing": [["tasks", "feature"]]}
+{"time": "2026-12-10T02:33:27+00:00", "sha": "e32e2ac8684a7d115e797182f8838e66431159d1", "areas": ["tasks.plan"], "tags": ["merge", "feature"], "served": [["*", "merge"], ["tasks.plan", null]], "missing": [["tasks.plan", "feature"]]}

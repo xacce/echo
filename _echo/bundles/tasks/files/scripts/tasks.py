@@ -314,7 +314,7 @@ def run(args, root: Path, store: Store) -> int:
                 fb = []
                 for x in fields["fallback"]:
                     if isinstance(x, dict):
-                        fb.append(f"{x['agent']}:{model}" if x.get("agent") and not x.get("model") else x)
+                        fb.append({**x, "model": model} if x.get("agent") and not x.get("model") else x)
                     elif isinstance(x, str) and x and ":" not in x:
                         fb.append(f"{x}:{model}")
                     else:

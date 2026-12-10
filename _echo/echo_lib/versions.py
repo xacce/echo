@@ -11,7 +11,9 @@ A project's own versions (core): `versioning` in `_echo/config.json`, `{"scheme"
 Schemes: `semver` (X.Y.Z; the bump comes from the caller, else from the bump script, a .py inside `_echo/` that
 prints patch|minor|major, or nothing when there is nothing to release), `calver` (YYYY.MM.DD.N, N counts the
 versions of the day from 1), `counter` (1, 2, 3 ...). A version is the tag `v<version>`; the last one is the
-highest such tag. `make` tags the staging HEAD and fires `echo:new-version VERSION COMMIT`.
+highest such tag reachable from HEAD. `make` (on the staging branch, current with origin) fires
+`echo:new-version VERSION BASE` (subscribers prepare it and may commit), tags the resulting HEAD, pushes, then
+fires `echo:version-published VERSION COMMIT` (subscribers publish it: a GitHub release, a package).
 """
 import re
 import shlex
@@ -127,7 +129,9 @@ def release(root: Path, version: str | None = None) -> tuple[str, list[str]]:
     if version is None:
         new = bumped(old, max((check_migration(f)[0] for f in files), key=BUMPS.index))
     elif parse(version) <= parse(old):
-        raise EchoError(f"version {version} is not above VERSION {old}")
+        raise EchoError(f"version {version} (from the highest v* tag reachable from HEAD) is not above VERSION {old}: "
+                        f"the VERSION file is ahead of the tags; is the tag v{old} lost, unpushed or not fetched "
+                        f"(`git fetch --tags origin`)?")
     else:
         new = version
     dst = root / "migrations" / new
@@ -143,6 +147,7 @@ def release(root: Path, version: str | None = None) -> tuple[str, list[str]]:
 SCHEMES = {"semver": VERSION_RE, "calver": re.compile(r"^(\d{4})\.(\d{2})\.(\d{2})\.(\d+)$"),
            "counter": re.compile(r"^(\d+)$")}
 NEW_VERSION = "echo:new-version"
+PUBLISHED = "echo:version-published"
 
 
 def versioning(project) -> tuple[str, str | None]:
@@ -166,8 +171,9 @@ def _key(scheme: str, v: str) -> tuple[int, ...]:
 
 
 def tagged(project, scheme: str) -> list[str]:
-    """The project's versions: tags `v<version>` of the scheme, lowest first."""
-    tags = gitinfo._git(project.root, "tag", "--list", "v*").split()
+    """The project's versions: tags `v<version>` of the scheme reachable from HEAD, lowest first. A tag on a side
+    branch is not a version of this line."""
+    tags = gitinfo._git(project.root, "tag", "--list", "--merged", "HEAD", "v*").split()
     return sorted((t[1:] for t in tags if SCHEMES[scheme].match(t[1:])), key=lambda v: _key(scheme, v))
 
 
@@ -210,52 +216,106 @@ def next_version(project, bump: str | None = None, today: date | None = None) ->
                             "_echo/config.json")
         bump = project_bump(project, line)
         if bump is None:
-            raise EchoError(f"nothing to release ({line} printed no bump)")
+            raise NothingToRelease(f"nothing to release ({line} printed no bump)")
     return next_after(scheme, tagged(project, scheme), bump, today)
+
+
+class NothingToRelease(EchoError):
+    """No version to make: not a failure (`version next|make` exit with NOTHING_EXIT)."""
+
+
+NOTHING_EXIT = 3
 
 
 def _has_origin(root: Path) -> bool:
     return "origin" in gitinfo._git(root, "remote").split()
 
 
-def _on_origin(root: Path, tag: str) -> bool:
-    """True when origin has the tag, or when that cannot be told."""
-    if not _has_origin(root):
-        return False
-    r = subprocess.run(["git", "-C", str(root), "ls-remote", "--tags", "origin", f"refs/tags/{tag}"],
-                       capture_output=True, text=True)
-    return r.returncode != 0 or bool(r.stdout.strip())
+def _untracked(root: Path) -> set[str]:
+    return set(gitinfo._git(root, "ls-files", "--others", "--exclude-standard").splitlines())
 
 
-def make(project, bump: str | None = None, today: date | None = None) -> tuple[str, str, list[str]]:
-    """On the staging branch: tags HEAD v<next version>, fires echo:new-version VERSION COMMIT, then pushes the
-    staging branch and the tag to origin (when there is one). A subscriber that commits on top moves the tag to
-    its commit itself (`git tag -f`). Returns (version, commit, the subscribers' errors). With errors nothing is
-    pushed, and the tag is dropped again when HEAD and the tag did not move and origin does not have it."""
+def _fails(trigger: str, errors: list[str]) -> str:
+    return f"{len(errors)} {trigger} script(s) failed:\n" + "\n".join(f"FAIL {e}" for e in errors)
+
+
+def _undo(root: Path, base: str, before: set[str]) -> str:
+    """What the echo:new-version scripts left behind, and the exact commands that drop it."""
+    moved = gitinfo.head_sha(root) != base
+    dirty = bool(gitinfo._git(root, "status", "--porcelain", "--untracked-files=no"))
+    new = sorted(_untracked(root) - before)
+    if not (moved or dirty or new):
+        return "Nothing is tagged or pushed; the tree is as it was."
+    steps = [f"git reset --hard {base}"] if moved or dirty else []
+    steps += [f"git clean -f -- {shlex.join(new)}"] if new else []
+    left = ", ".join(x for x, on in (("commits on top of the base", moved), ("uncommitted changes", dirty),
+                                     (f"{len(new)} new file(s)", new)) if on)
+    return f"Nothing is tagged or pushed. The scripts left {left}; to drop them: `{' && '.join(steps)}`"
+
+
+def _publish_hint(staging: str, tag: str, version: str, commit: str) -> str:
+    return (f"push by hand: `git push origin {staging} refs/tags/{tag}`, then publish: "
+            f"`python _echo/echo.py trigger run {PUBLISHED} -- {version} {commit}`")
+
+
+def make(project, bump: str | None = None, today: date | None = None) -> tuple[str, str]:
+    """Makes the next version on the staging branch; returns (version, the tagged commit).
+
+    1. Refuses off the staging branch, with uncommitted changes, when HEAD already has a version, and (with an
+       origin) when the staging branch is behind origin's after `git fetch --tags`: nothing is touched.
+    2. Fires `echo:new-version VERSION BASE` (BASE: HEAD now). Subscribers prepare the version and may commit on
+       top, any number of them. A failure: nothing is tagged, the message says how to drop what they left.
+    3. Tags the resulting HEAD `v<version>` and pushes the staging branch and the tag to origin. A failed push
+       says how to push and publish by hand.
+    4. Fires `echo:version-published VERSION COMMIT` (COMMIT: the tagged one, on origin by now).
+    Every failure raises EchoError with the state and the recovery."""
     root = project.root
     staging, branch = project.branch("staging"), gitinfo._git(root, "branch", "--show-current")
     if branch != staging:
         raise EchoError(f"a version is made on the staging branch {staging!r}, not on {branch or 'a detached HEAD'!r}")
     if gitinfo._git(root, "status", "--porcelain", "--untracked-files=no"):
         raise EchoError("uncommitted changes")
+    origin = _has_origin(root)
+    if origin:
+        gitinfo._git(root, "fetch", "-q", "--tags", "origin", staging)
+        behind = gitinfo._git(root, "rev-list", "--count", f"HEAD..refs/remotes/origin/{staging}")
+        if int(behind):
+            raise EchoError(f"{staging} is {behind} commit(s) behind origin/{staging}: "
+                            f"`git pull --ff-only origin {staging}` first; nothing was done")
     scheme = versioning(project)[0]
-    commit = gitinfo.head_sha(root)
-    done = [t for t in gitinfo._git(root, "tag", "--points-at", commit).split()
+    base = gitinfo.head_sha(root)
+    done = [t for t in gitinfo._git(root, "tag", "--points-at", base).split()
             if t.startswith("v") and SCHEMES[scheme].match(t[1:])]
     if done:
-        raise EchoError(f"HEAD is already {done[0]}")
+        pushed = origin and gitinfo._git(root, "ls-remote", "--tags", "origin", f"refs/tags/{done[0]}")
+        hint = "" if pushed or not origin else (" and is not on origin: "
+                                                + _publish_hint(staging, done[0], done[0][1:], base))
+        raise EchoError(f"HEAD is already {done[0]}{hint}")
     version = next_version(project, bump, today)
     tag = f"v{version}"
-    gitinfo._git(root, "tag", tag, commit)
-    errors = triggers.run(project, NEW_VERSION, [version, commit])
+    if gitinfo._git(root, "tag", "--list", tag):
+        raise EchoError(f"tag {tag} already exists but is not reachable from HEAD (a side branch?): "
+                        f"`git tag -d {tag}` if it is a leftover")
+    before = _untracked(root)
+    errors = triggers.run(project, NEW_VERSION, [version, base])
     if errors:
-        at = gitinfo._git(root, "tag", "--points-at", commit).split()
-        if gitinfo.head_sha(root) == commit and tag in at and not _on_origin(root, tag):
-            gitinfo._git(root, "tag", "-d", tag)
-        return version, commit, errors
-    if _has_origin(root):
-        gitinfo._git(root, "push", "-q", "origin", staging, f"refs/tags/{tag}")
-    return version, commit, []
+        raise EchoError(f"v{version}: {_fails(NEW_VERSION, errors)}\n{_undo(root, base, before)}")
+    if gitinfo._git(root, "status", "--porcelain", "--untracked-files=no"):
+        raise EchoError(f"v{version}: the {NEW_VERSION} scripts left uncommitted changes\n{_undo(root, base, before)}")
+    commit = gitinfo.head_sha(root)
+    gitinfo._git(root, "tag", tag, commit)
+    if origin:
+        r = subprocess.run(["git", "-C", str(root), "push", "-q", "origin", staging, f"refs/tags/{tag}"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise EchoError(f"{tag} is tagged at {commit[:12]} but the push failed: {(r.stderr or r.stdout).strip()}\n"
+                            + _publish_hint(staging, tag, version, commit))
+    errors = triggers.run(project, PUBLISHED, [version, commit])
+    if errors:
+        pushed = " and pushed" if origin else ""
+        raise EchoError(f"{tag} is made at {commit[:12]}{pushed}; {_fails(PUBLISHED, errors)}\n"
+                        f"rerun them when fixed: `python _echo/echo.py trigger run {PUBLISHED} -- {version} {commit}`")
+    return version, commit
 
 
 # --- installed project ----------------------------------------------------------------------------------------

@@ -1,11 +1,13 @@
 """echo repo: its versions. echo's config: `versioning` semver, the bump from this script.
 
-`release.py`: release, on an up-to-date staging branch: `echo.py version make` (core) tags the next version and fires
-  echo:new-version, which runs this script's `new-version`.
-`release.py bump`: the biggest bump of migrations/unreleased/ (major beats minor beats patch); nothing when empty.
-`release.py new-version VERSION COMMIT` (echo:new-version): migrations/unreleased/ -> migrations/<VERSION>/, VERSION,
-  _echo/ refreshed, commit, the tag v<VERSION> moved to that commit; with origin: push, then a GitHub release with
-  the version's migrations as notes.
+`release.py`: release, on the staging branch: pull, then `echo.py version make` (core) as the project's GitHub
+  account (pr.gh_user), so the core's push and this script's `gh` act as it. Nothing to release: exit 3.
+`release.py bump` (versioning.bump): the biggest bump of migrations/unreleased/ (major beats minor beats patch);
+  nothing when it is empty.
+`release.py new-version VERSION BASE` (echo:new-version): migrations/unreleased/ -> migrations/<VERSION>/, VERSION,
+  _echo/ refreshed, one commit. The core then tags that commit and pushes.
+`release.py published VERSION COMMIT` (echo:version-published): with origin, a GitHub release v<VERSION> with the
+  version's migrations as notes.
 """
 import os
 import subprocess
@@ -23,22 +25,24 @@ from echo_lib.project import Project  # noqa: E402
 root = Path(os.environ.get("ECHO_ROOT") or Path.cwd())
 
 
-def git(*args: str, env: dict | None = None) -> str:
-    r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", env=env)
+def git(*args: str) -> str:
+    r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0:
         sys.exit(f"release: git {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
     return r.stdout.strip()
 
 
 def echo(*args: str) -> None:
-    subprocess.run([sys.executable, *args], cwd=root, check=True, stdout=subprocess.DEVNULL)
+    r = subprocess.run([sys.executable, *args], cwd=root, capture_output=True, text=True, encoding="utf-8")
+    if r.returncode != 0:
+        sys.exit(f"release: {' '.join(args)}: {(r.stderr or r.stdout).strip() or f'exit code {r.returncode}'}")
 
 
 def notes(version: str) -> str:
     parts = []
     for f in sorted((root / "migrations" / version).glob("*.md")):
-        text = f.read_text(encoding="utf-8-sig").split("\n", 1)[1].strip()
-        parts.append(f"### {f.stem}\n\n{text}")
+        text = f.read_text(encoding="utf-8-sig").partition("\n")[2].strip()
+        parts.append(f"### {f.stem}\n\n{text or 'Nothing to do.'}")
     return "Migrations (apply with `python _echo/echo.py migrations`):\n\n" + "\n\n".join(parts) + "\n"
 
 
@@ -49,12 +53,9 @@ def bump() -> None:
         sys.exit(f"release: {e}")
 
 
-def new_version(version: str, commit: str) -> None:
-    if git("rev-parse", "HEAD") != commit:
-        sys.exit(f"release: HEAD is not {commit}")
+def new_version(version: str) -> None:
     try:
         new, files = versions.release(root, version)
-        staging = Project(root).branch("staging")
     except EchoError as e:
         sys.exit(f"release: {e}")
     echo("echo.py", "install", ".")
@@ -62,31 +63,32 @@ def new_version(version: str, commit: str) -> None:
     paths = ("VERSION", "migrations", "_echo", ".claude/skills/echo", ".claude/skills/echo-hints")
     git("add", "-A", *[p for p in paths if (root / p).exists()])
     git("commit", "-q", "-m", f"release v{new}")
-    git("tag", "-f", f"v{new}")
-    print(f"released v{new}: {', '.join(files)}")
+    print(f"v{new}: {', '.join(files)}")
+
+
+def published(version: str) -> None:
     if "origin" not in git("remote").split():
         return
     try:
         env = gh_account.env(root)
     except gh_account.GhError as e:
         sys.exit(f"release: {e}")
-    git("push", "-q", "origin", staging, f"refs/tags/v{new}", env=env)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "notes.md"
-        path.write_text(notes(new), encoding="utf-8")
-        r = subprocess.run([*gh_account.gh(), "release", "create", f"v{new}", "--verify-tag", "--title", f"v{new}",
-                            "--notes-file", str(path)], cwd=root, capture_output=True, text=True, encoding="utf-8",
-                           env=env)
+        path.write_text(notes(version), encoding="utf-8")
+        r = subprocess.run([*gh_account.gh(), "release", "create", f"v{version}", "--verify-tag", "--title",
+                            f"v{version}", "--notes-file", str(path)], cwd=root, capture_output=True, text=True,
+                           encoding="utf-8", env=env)
     if r.returncode != 0:
-        sys.exit(f"release: v{new} is pushed, the GitHub release failed (rerun `gh release create v{new} "
-                 f"--verify-tag --notes-file ...`): {(r.stderr or r.stdout).strip()}")
-    print(f"GitHub release v{new}: {r.stdout.strip()}")
+        sys.exit(f"release: gh release create v{version}: {(r.stderr or r.stdout).strip()}")
+    print(f"GitHub release v{version}: {r.stdout.strip()}")
 
 
 def release() -> None:
     try:
         staging = Project(root).branch("staging")
-    except EchoError as e:
+        env = gh_account.env(root)
+    except (EchoError, gh_account.GhError) as e:
         sys.exit(f"release: {e}")
     if git("branch", "--show-current") != staging:
         sys.exit(f"release: only on the staging branch {staging}")
@@ -94,7 +96,7 @@ def release() -> None:
         sys.exit("release: uncommitted changes")
     if "origin" in git("remote").split():
         git("pull", "-q", "--ff-only", "origin", staging)
-    sys.exit(subprocess.run([sys.executable, "_echo/echo.py", "version", "make"], cwd=root).returncode)
+    sys.exit(subprocess.run([sys.executable, "_echo/echo.py", "version", "make"], cwd=root, env=env).returncode)
 
 
 if __name__ == "__main__":
@@ -102,8 +104,10 @@ if __name__ == "__main__":
     if cmd == "bump" and not rest:
         bump()
     elif cmd == "new-version" and len(rest) == 2:
-        new_version(*rest)
+        new_version(rest[0])
+    elif cmd == "published" and len(rest) == 2:
+        published(rest[0])
     elif cmd == "release" and not rest:
         release()
     else:
-        sys.exit("usage: release.py [bump | new-version VERSION COMMIT]")
+        sys.exit("usage: release.py [bump | new-version VERSION BASE | published VERSION COMMIT]")

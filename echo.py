@@ -36,8 +36,8 @@ def _parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("version", help="installed echo version and the version the project has migrated to; "
-                       "`next`: the project's next version; `make`: on the staging branch tag it and fire "
-                       "echo:new-version")
+                       "`next`: the project's next version; `make`: make it on the staging branch "
+                       "(echo:new-version, tag, push, echo:version-published); nothing to release: exit 3")
     s.add_argument("action", nargs="?", choices=["next", "make"])
     s.add_argument("--bump", choices=versions.BUMPS, help="semver: the bump (default: versioning.bump's script)")
     s = sub.add_parser("migrations", help="print the pending echo migrations; exit 1 if any")
@@ -182,17 +182,16 @@ def _migrations(proj, args) -> int:
 
 
 def _version(proj, args) -> int:
-    if args.action == "next":
-        print(versions.next_version(proj, args.bump))
-    elif args.action == "make":
-        version, commit, errors = versions.make(proj, args.bump)
-        for e in errors:
-            print(f"FAIL {e}\n")
-        if errors:
-            print(f"echo: v{version} at {commit[:12]}: {len(errors)} {versions.NEW_VERSION} script(s) failed")
-            return 1
-        print(f"v{version} at {commit[:12]}")
-    else:
+    try:
+        if args.action == "next":
+            print(versions.next_version(proj, args.bump))
+        elif args.action == "make":
+            version, commit = versions.make(proj, args.bump)
+            print(f"v{version} at {commit[:12]}")
+    except versions.NothingToRelease as e:
+        print(f"echo: {e}", file=sys.stderr)
+        return versions.NOTHING_EXIT
+    if not args.action:
         print(f"echo {versions.installed(proj) or '?'}, migrated to {versions.migrated(proj) or '?'}")
     return 0
 

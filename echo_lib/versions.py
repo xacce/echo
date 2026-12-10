@@ -235,7 +235,9 @@ def _untracked(root: Path) -> set[str]:
     """Untracked files, and folders whose whole content is untracked (`dir/`): a new folder is cleaned whole, so
     no empty folder stays behind (an empty migrations/<version>/ would stop the next try)."""
     files = gitinfo._git(root, "ls-files", "--others", "--exclude-standard").splitlines()
-    dirs = gitinfo._git(root, "ls-files", "--others", "--exclude-standard", "--directory").splitlines()
+    # empty folders are not listed: git does not track them (migrations/unreleased/ is empty after a release)
+    dirs = gitinfo._git(root, "ls-files", "--others", "--exclude-standard", "--directory",
+                        "--no-empty-directory").splitlines()
     return set(files) | set(dirs)
 
 

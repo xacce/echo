@@ -105,18 +105,21 @@ class StatusReporterTests(unittest.TestCase):
         journal(repo, {"test": "python:a", "commit": main, "result": "passed"})
         lines, data = status(repo)
         self.assertEqual(lines[-1], "  -> held: dev tests stale")
+        self.assertIn("      stale: 1 of 1 without a run at this code", lines)  # named in dev's card
         self.assertEqual(self.dev_tests(data)["state"], "stale")
         self.assertEqual(self.staging_tests(data)["state"], "green")  # its run is on staging's code
 
         journal(repo, {"test": "python:a", "commit": dev, "result": "passed"})
         lines, data = status(repo)
-        self.assertEqual(lines[-1], "  -> nothing holds it")
+        self.assertEqual(lines[-1], "  -> nothing holds it")  # green holds nothing
+        self.assertIn("      green: 1 test(s) passed at this code", lines)
         self.assertEqual(self.dev_tests(data)["state"], "green")
         self.assertEqual(self.dev_tests(data)["detail"], "1 test(s) passed at this code")
 
         journal(repo, {"test": "python:b", "commit": dev, "result": "failed"})
         lines, data = status(repo)
         self.assertEqual(lines[-1], "  -> held: dev red (1 failed)")
+        self.assertIn("      red: 1 of 2 failed", lines)
         self.assertEqual(self.dev_tests(data)["state"], "red")
         self.assertEqual(self.staging_tests(data)["state"], "stale")  # b has no run at staging's code
 

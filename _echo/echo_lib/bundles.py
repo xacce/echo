@@ -19,11 +19,11 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import changes, local, triggers
+from . import changes, gitinfo, local, triggers
 from .errors import EchoError, check_name, has_cyrillic
 from .gitinfo import head_sha_or_none as head_sha
 from .history import append_event
-from .project import ALL, parent, save_skill_lines, skill_lines, write_text
+from .project import ALL, Project, parent, save_skill_lines, skill_lines, write_text
 
 DEST_DIRS = ("checks", "scripts", "knowledge", "skills", "claude-skills")
 KIND_ORDER = ("area", "tag", "file", "skill", "link", "trigger")
@@ -45,6 +45,7 @@ class Bundle:
     includes: list[str]
     areas: dict[str, str]
     tags: dict[str, str]
+    requires: dict[str, str]
     bindings: list[triggers.Binding]
     skills: list[str]  # `NAME AREA TAG` lines for _echo/skills.txt
     files: dict[str, Path]  # path under _echo/ -> source file
@@ -68,6 +69,7 @@ def _load_one(d: Path) -> Bundle:
     return Bundle(
         name=meta["name"], version=str(meta["version"]), description=meta.get("description", ""),
         includes=list(meta.get("includes", [])), areas=dict(meta.get("areas", {})), tags=dict(meta.get("tags", {})),
+        requires={str(k): str(v) for k, v in (meta.get("requires") or {}).items()},
         bindings=[triggers.Binding(t[0], t[1], tuple(t[2:])) for t in meta.get("triggers", [])], files=files,
         skills=[" ".join(s) for s in meta.get("skills", [])], link=meta.get("link"),
         generated=list(meta.get("generated", [])),
@@ -148,6 +150,11 @@ def validate(src: Path) -> list[str]:
             errs.append(f"{w}: name {b.name!r} differs from the folder name")
         if not b.version or not b.description:
             errs.append(f"{w}: version and description are required")
+        for req, ver in b.requires.items():
+            if req not in cat:
+                errs.append(f"{w}: requires unknown bundle {req!r}")
+            if not re.fullmatch(r"\d+(\.\d+)*", ver):
+                errs.append(f"{w}: requires {req} {ver!r}: expected a version like 4 or 1.2")
         try:
             names = closure(cat, dname)
         except EchoError as e:
@@ -344,8 +351,38 @@ def _check_parents(project, name: str, items: dict[str, str], present: set[str] 
                             "project or of the bundle; add it first or map the bundle's area elsewhere")
 
 
+def _version(text: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", str(text)))
+
+
+def _core_has_branches() -> bool:
+    """The core code that bundles requiring core 4 read: Project.branch and the gitinfo helpers under it."""
+    return hasattr(Project, "branch") and hasattr(gitinfo, "main_branch") and hasattr(gitinfo, "fetch_branch")
+
+
+def _check_requires(project, plan: list[tuple[str, Bundle, dict[str, str]]]) -> None:
+    """Bundles name the versions they need (`requires`). Checked before anything changes: an old core with new
+    bundles stops here, at the upgrade, not later in a script that cannot run."""
+    rec = load_record(project)
+    planned = {n: b.version for n, b, _ in plan}
+    for name, b, _ in plan:
+        for req, need in b.requires.items():
+            have = planned.get(req, rec.get(req, {}).get("version"))
+            if have is None:
+                raise EchoError(f"bundle {name} {b.version} requires {req} {need}, which is not installed: "
+                                f"install {req} first")
+            if _version(have) < _version(need):
+                raise EchoError(f"bundle {name} {b.version} requires {req} {need}, but {req} {have} is installed: "
+                                f"upgrade {req} first")
+            if req == "core" and _version(need) >= (4,) and not _core_has_branches():
+                raise EchoError(f"bundle {name} {b.version} requires core {need}, but the installed core is older: "
+                                "run `python echo.py install <project>` first, then "
+                                "`python _echo/echo.py bundle upgrade`")
+
+
 def _preflight(project, src: Path, plan: list[tuple[str, Bundle, dict[str, str]]]) -> None:
     """What would stop `_sync` halfway through an install or upgrade fails here, before anything changes."""
+    _check_requires(project, plan)
     present = set()
     for name, b, amap in plan:
         check_mapping(b, amap)

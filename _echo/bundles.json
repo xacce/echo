@@ -46,7 +46,7 @@
    "tag:feature": "Task implements a concrete feature or ticket.",
    "trigger:git:pre-commit checks/core_validation.py": "bound"
   },
-  "version": "3"
+  "version": "4"
  },
  "matt-flow": {
   "includes": [
@@ -58,17 +58,17 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "36314dc38c9d5c50",
-   "file:scripts/mattflow.py": "d69537d730655892",
+   "file:knowledge/matt-flow.md": "1aca2fc87977cb93",
+   "file:scripts/mattflow.py": "a025eace5f5e9104",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
    "file:scripts/tasks.d/matt-flow.json": "09ee0c1ff7b68f80",
-   "file:skills/plan-tasks/SKILL.md": "496d782630cadfd7",
+   "file:skills/plan-tasks/SKILL.md": "8d8f37321eb9bfe5",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound"
   },
-  "version": "14"
+  "version": "15"
  },
  "mattpocock-skills": {
   "includes": [
@@ -162,17 +162,17 @@
    "catalog"
   ],
   "items": {
-   "file:checks/pr_push_guard.py": "4f3c61edfbde560c",
-   "file:knowledge/branches.md": "cccf3eb625d94832",
+   "file:checks/pr_push_guard.py": "c3b51eb4d603b75b",
+   "file:knowledge/branches.md": "0a228c9fbcfe2ffe",
    "file:knowledge/merging.md": "8a6c5b08e236cbd8",
    "file:knowledge/pull-requests.md": "d51abfb815e02ee9",
    "file:scripts/gh_account.py": "11d20af3434c266b",
-   "file:scripts/pr.py": "3ad88607dfdd3d86",
+   "file:scripts/pr.py": "abafcb8ea1ff71b2",
    "tag:merge": "Task reviews or merges pull requests.",
    "tag:pr": "Task opens a pull request.",
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"
   },
-  "version": "5"
+  "version": "6"
  },
  "problems": {
   "includes": [
@@ -209,11 +209,11 @@
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
    "file:knowledge/slots.md": "c389133a56af1ecf",
-   "file:scripts/slots.py": "48aea989f417c4bc",
+   "file:scripts/slots.py": "7bcf3c0f6baafb89",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "studio": {
   "includes": [],
@@ -256,13 +256,13 @@
   "items": {
    "file:knowledge/tests.md": "c1fd07aee663cde4",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "eb73ee6fec7640dc",
+   "file:scripts/tests.py": "271e3a6d08fbfee4",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "tests-python": {
   "includes": [

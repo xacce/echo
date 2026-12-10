@@ -1,6 +1,6 @@
 {
  "name": "matt-flow",
- "version": "14",
+ "version": "15",
  "description": "Workflow: plan with Matt's skills into a chain of tasks; work, test wishes, PR, owner check.",
  "includes": [
   "tasks",
@@ -9,6 +9,7 @@
   "catalog",
   "problems"
  ],
+ "requires": {"core": "4"},
  "skills": [
   [
    "grilling",

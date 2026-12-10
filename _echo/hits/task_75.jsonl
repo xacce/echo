@@ -1,1 +1,3 @@
 {"time": "2026-12-10T12:34:37+00:00", "sha": "959029d18b05ae6bf1a7fb830e9e4dac894b4501", "areas": ["tasks"], "tags": ["code", "tests", "migration"], "served": [["*", null], ["*", "code"], ["*", "tests"], ["*", "migration"], ["tasks", null]], "missing": []}
+{"time": "2026-12-10T14:33:34+00:00", "sha": "4f5532318b293227115ab16c2275d0fbbdf51e66", "areas": ["bundles", "tasks"], "tags": ["code", "tests"], "served": [["*", null], ["*", "code"], ["*", "tests"], ["bundles", null], ["bundles", "code"], ["tasks", null]], "missing": []}
+{"time": "2026-12-10T14:46:34+00:00", "sha": "622a2c5ef54f1114155ad77be936a3e687239657", "areas": ["problems"], "tags": ["tests"], "served": [["*", null], ["*", "tests"], ["problems", null]], "missing": []}

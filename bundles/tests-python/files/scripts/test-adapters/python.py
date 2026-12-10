@@ -7,8 +7,10 @@ arguments of a decorator named `tags` (`@tags("exclusive")`, `@helpers.tags("cpu
 on its class. Id: the unittest name, module.Class.method; the group (tests sharing setUpClass): module.Class.
 
 run: each group in its own `python` process (several at once: "jobs", default the CPU count up to 16), or each
-test ("isolate": "test"). Seconds per test: from setUp to tearDown; setUpClass is the group's. Load per test: the
-machine's CPU and disk load by others than the test over the same span (scripts/machine_load.py of bundle tests),
+test ("isolate": "test"). The ids' order is kept: a group's tests run in their order in its process, the groups
+start in the order of their first id (several at once, so they overlap). Seconds per test: from setUp to tearDown;
+setUpClass is the group's. Load per test: the machine's CPU and disk load by others than the test over the same
+span (scripts/machine_load.py of bundle tests),
 by which the runner scales the speed limit. The report adds "_groups": {GROUP: SECONDS}, each group process's wall
 time (under "isolate" the key is a test's id: no group process to time). The output of a group with failures is
 printed.

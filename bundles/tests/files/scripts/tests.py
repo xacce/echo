@@ -19,8 +19,9 @@
   deps                      install psutil for the load below (pip, user site), run on echo:bundles-changed;
                             when pip fails, a record in `problems` and limits work unscaled
   adapter check NAME        the adapter answers its contract: `list` prints valid JSON, every test an id and a
-                            file, the ids unique; `run` of one test writes its report; says what is wrong, each
-                            call bounded (list 10s, the test 120s)
+                            file, the ids unique; `run` of one test writes its report; says what is wrong. Each
+                            call is bounded (list 15s, the test the very-slow limit plus a minute) and its whole
+                            tree killed at the bound
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (tests in files the current branch
 changed since it left the dev branch: the task's tests), --id ID (only these tests, NAME:ID as `list` prints
@@ -105,10 +106,12 @@ with uncommitted changes (nothing would be recorded) or after the selected tests
 
 Adapters run the tests of one language or runner. Echo's own live in `_echo/scripts/test-adapters/NAME.py` and only a
 bundle may put a file there (one it did not deliver is refused by name, so a project's adapter is moved out, not
-copied); a project's own live in `echo-adapters/NAME.py` (`tests.adapters` in _echo/config.json: another folder;
-install and upgrade never touch it), and a `_`-prefixed file or `__init__.py` there is a helper, not an adapter. A
-name belongs to echo: a name in both folders is an error naming both files, and avoiding it means another name,
-whose test ids (NAME:ID) differ, so the journal, the actuality and the proof start over. From the repo root:
+copied; without that record, echo cannot tell); a project's own live in `echo-adapters/NAME.py` (`tests.adapters` in
+_echo/config.json: another folder, never inside _echo, which is refused; install and upgrade never touch it), and a
+`_`-prefixed file or `__init__.py` is a helper, not an adapter, in either folder. A name belongs to echo: a name in
+both folders is an error naming both files, and avoiding it means another name, whose test ids (NAME:ID) differ, so
+the journal, the actuality and the proof start over (an own `pytest` beside the installed `python` runs every test
+twice). From the repo root:
   NAME.py list              stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": G}, ...]
                             id: unique in the adapter; file: the test's file from the repo root, forward slashes
                             ("tests/test_x.py"); group: optional, a name of the group inside the adapter
@@ -123,8 +126,9 @@ whose test ids (NAME:ID) differ, so the journal, the actuality and the proof sta
                             Optional per test: "load": machine_load.between() over the test itself, in its
                             process; null: the adapter could not measure it (psutil missing). Without a load
                             the test's limit is not scaled.
-An adapter with no test yet is fine (`list` prints `[]`). `adapter check NAME` bounds both calls: list 10s, the one
-test 120s; over it is the problem it names.
+An adapter with no test yet is fine (`list` prints `[]`). `adapter check NAME` bounds both calls: list 15s, the one
+test the very-slow limit plus a minute; the whole process tree is killed at the bound (an adapter that starts a build
+holds the pipes, so the kill comes first and the reading after) and the timeout is the problem it names.
 Test ids are NAME:ID.
 """
 import argparse
@@ -151,7 +155,7 @@ ECHO = HERE.parent
 ROOT = ECHO.parent
 ADAPTERS = HERE / "test-adapters"  # echo's own, only what a bundle delivered; a project's live outside _echo
 PROJECT_ADAPTERS = "echo-adapters"  # the project's own folder: `tests.adapters` in _echo/config.json
-LIST_TIMEOUT, RUN_TIMEOUT = 10.0, 120.0  # `adapter check`: seconds for `list` and for the one test it runs
+LIST_TIMEOUT = 15.0  # `adapter check`: seconds its `list` gets; the one test gets the very-slow limit plus a minute
 
 import machine_load  # noqa: E402
 
@@ -327,12 +331,19 @@ def rel(p: Path) -> str:
 
 
 def project_adapters() -> Path:
-    """The project's own adapter folder: `tests.adapters` in _echo/config.json, default echo-adapters."""
+    """The project's own adapter folder: `tests.adapters` in _echo/config.json, default echo-adapters. It must lie
+    outside _echo: that folder is a bundle's, so a file there is refused as echo's and a setting pointing into it
+    leaves no way out."""
     name = settings().get("adapters", PROJECT_ADAPTERS)
     if not isinstance(name, str) or not name.strip():
         raise TestsError(f"tests.adapters in _echo/config.json must be a folder path, not {name!r}")
-    p = Path(name.strip())
-    return p if p.is_absolute() else ROOT / p
+    given = Path(name.strip())
+    p = (given if given.is_absolute() else ROOT / given).resolve()
+    echo = ECHO.resolve()
+    if p == echo or echo in p.parents:
+        raise TestsError(f"tests.adapters in _echo/config.json points into _echo ({rel(p)}); a project's adapters "
+                         f"live outside it, e.g. {PROJECT_ADAPTERS}/")
+    return p
 
 
 def adapter_dirs() -> list[Path]:
@@ -352,9 +363,10 @@ def delivered() -> set[str]:
 
 
 def echo_adapters() -> list[Path]:
-    """Echo's own adapters: a file no bundle delivered is a project's, written by hand where echo writes, and is
-    refused by name (a name in both folders would stop every tests command, the pre-commit lint too)."""
-    found = sorted(ADAPTERS.glob("*.py")) if ADAPTERS.exists() else []
+    """Echo's own adapters (`_`-prefixed files are helpers, as in the project's folder): a file no bundle delivered
+    is a project's, written by hand where echo writes, and is refused by name (a name in both folders would stop
+    every tests command, the pre-commit lint too)."""
+    found = sorted(p for p in ADAPTERS.glob("*.py") if not p.name.startswith("_")) if ADAPTERS.exists() else []
     known = delivered()
     for p in found:
         if known and f"scripts/test-adapters/{p.name}" not in known:
@@ -1368,6 +1380,28 @@ def cmd_deps() -> int:
     return 0
 
 
+def bounded(cmd: list[str], timeout: float) -> tuple[int, str, str] | None:
+    """`cmd` from the repo root with its whole process tree killed at `timeout`. None: no answer in time. The pipes
+    are read after the kill: a child the adapter started (dotnet's MSBuild, VBCSCompiler) holds them, and waiting for
+    the read first is no bound at all."""
+    extra = {} if os.name == "nt" else {"start_new_session": True}
+    p = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         encoding="utf-8", errors="replace", **extra)
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return p.returncode, out, err
+    except subprocess.TimeoutExpired:
+        kill_tree(p)
+        p.communicate()
+        return None
+
+
+def check_bound() -> float:
+    """The bound `adapter check` gives the one test it runs: the very-slow limit plus a minute, so a legal test is
+    not cut off."""
+    return limits_of(settings())["very-slow"] + 60.0
+
+
 def cmd_adapter_check(name: str) -> int:
     """`adapter check NAME`: the adapter answers its contract (`list` and `run`); says what is wrong."""
     found = [p for p in adapters() if p.stem == name]
@@ -1377,27 +1411,22 @@ def cmd_adapter_check(name: str) -> int:
     path = found[0]
     problems: list[str] = []
     items: list[dict] = []
-    try:
-        listed = subprocess.run([sys.executable, str(path), "list"], cwd=ROOT, capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=LIST_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        listed = None
-        problems.append(f"list: no answer in {LIST_TIMEOUT:g}s (a list that waits on stdin, on a lock or on a build?)")
+    listed = bounded([sys.executable, str(path), "list"], LIST_TIMEOUT)
     if listed is None:
-        pass
-    elif listed.returncode != 0:
-        problems.append(f"list: exit {listed.returncode}: {(listed.stderr or listed.stdout).strip()}")
+        problems.append(f"list: no answer in {LIST_TIMEOUT:g}s (a list that waits on stdin, on a lock or on a build?)")
+    elif listed[0] != 0:
+        problems.append(f"list: exit {listed[0]}: {(listed[2] or listed[1]).strip()}")
     else:
         try:
-            got = json.loads(listed.stdout)
+            printed = json.loads(listed[1])
         except ValueError as e:
             problems.append(f"list: stdout is not JSON: {e}")
-            got = None
-        if got is not None and not isinstance(got, list):
-            problems.append(f"list: JSON is {type(got).__name__}, not a list of tests")
-        items = [it for it in got if isinstance(it, dict)] if isinstance(got, list) else []
-        if isinstance(got, list) and len(items) != len(got):
-            problems.append(f"list: {len(got) - len(items)} item(s) are not objects")
+            printed = None
+        if printed is not None and not isinstance(printed, list):
+            problems.append(f"list: JSON is {type(printed).__name__}, not a list of tests")
+        items = [it for it in printed if isinstance(it, dict)] if isinstance(printed, list) else []
+        if isinstance(printed, list) and len(items) != len(printed):
+            problems.append(f"list: {len(printed) - len(items)} item(s) are not objects")
     ids: list[str] = []
     for i, it in enumerate(items):
         tid = it.get("id")
@@ -1408,7 +1437,7 @@ def cmd_adapter_check(name: str) -> int:
         f = it.get("file")
         if not isinstance(f, str) or not f.strip():
             problems.append(f"list: {tid}: no file (the test's file from the repo root)")
-        elif Path(f).is_absolute() or f.startswith("/") or "\\" in f:
+        elif Path(f).is_absolute() or f.startswith("/") or "\\" in f or Path(f).as_posix() != f:
             problems.append(f"list: {tid}: file {f!r} is not repo-relative with forward slashes (e.g. "
                             "'tests/test_x.py')")
         elif not (ROOT / f).exists():
@@ -1433,17 +1462,15 @@ def cmd_adapter_check(name: str) -> int:
 
 def check_run(path: Path, tid: str) -> list[str]:
     """`NAME.py run` of one test: writes REPORT in the contract's format; what is wrong with it."""
+    bound = check_bound()
     with tempfile.TemporaryDirectory() as d:
         ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
         ids.write_text(tid + "\n", encoding="utf-8")
-        try:
-            r = subprocess.run([sys.executable, str(path), "run", str(ids), str(report)], cwd=ROOT,
-                               capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=RUN_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            return [f"run {tid}: no report in {RUN_TIMEOUT:g}s (a test that waits on stdin, on a lock or on a build?)"]
-        if r.returncode != 0:
-            return [f"run {tid}: exit {r.returncode}: {(r.stderr or r.stdout).strip()}"]
+        got = bounded([sys.executable, str(path), "run", str(ids), str(report)], bound)
+        if got is None:
+            return [f"run {tid}: no report in {bound:g}s (a test that waits on stdin, on a lock or on a build?)"]
+        if got[0] != 0:
+            return [f"run {tid}: exit {got[0]}: {(got[2] or got[1]).strip()}"]
         if not report.exists():
             return [f"run {tid}: wrote no report ({report.name})"]
         try:

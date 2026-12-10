@@ -101,19 +101,75 @@ def adapter_printing(text: str) -> str:
 
 
 class AdapterCheckTests(unittest.TestCase):
+    def adapter_in(self, name: str, source: str) -> Path:
+        """A fixture repo with one project adapter; `check` points ROOT at it."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "echo-adapters").mkdir()
+        (root / f"echo-adapters/{name}.py").write_text(source, encoding="utf-8")
+        return root
+
+    def check(self, root: Path, name: str, **patches) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.multiple(script, ROOT=root, ADAPTERS=root / "_echo/scripts/test-adapters", **patches), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = script.cmd_adapter_check(name)
+        return rc, out.getvalue(), err.getvalue()
+
     def test_a_list_that_never_answers_is_named(self):
         """`adapter check` is bounded: the command whose job is a broken adapter may not hang on it."""
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            (root / "echo-adapters").mkdir()
-            (root / "echo-adapters/slow.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
-            out, err = io.StringIO(), io.StringIO()
-            with mock.patch.multiple(script, ROOT=root, ADAPTERS=root / "_echo/scripts/test-adapters",
-                                     LIST_TIMEOUT=0.5), contextlib.redirect_stdout(out), \
-                    contextlib.redirect_stderr(err):
-                rc = script.cmd_adapter_check("slow")
-        self.assertEqual(rc, 1, out.getvalue())
-        self.assertIn("list: no answer in 0.5s", err.getvalue())
+        root = self.adapter_in("slow", "import time\ntime.sleep(30)\n")
+        rc, _, err = self.check(root, "slow", LIST_TIMEOUT=0.5)
+        self.assertEqual(rc, 1)
+        self.assertIn("list: no answer in 0.5s", err)
+
+    def test_a_child_that_holds_the_pipes_is_killed_with_the_bound(self):
+        """The child an adapter starts (dotnet's MSBuild) holds the pipes: reading them first is no bound at all."""
+        root = self.adapter_in("holder", "import subprocess, sys, time\n"
+                                         "from pathlib import Path\n"
+                                         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                                         "Path('child.pid').write_text(str(child.pid))\n"
+                                         "time.sleep(60)\n")
+        started = time.monotonic()
+        rc, _, err = self.check(root, "holder", LIST_TIMEOUT=0.5)
+        took = time.monotonic() - started
+        self.assertEqual(rc, 1)
+        self.assertIn("list: no answer in 0.5s", err)
+        self.assertLess(took, 10.0)  # not the child's 60s
+        pid = int((root / "child.pid").read_text(encoding="utf-8"))
+        self.assertFalse(alive_within(pid, 5.0), f"the child {pid} outlived the bound")
+
+    def test_a_run_that_never_answers_is_named(self):
+        root = self.adapter_in("slowrun", "import json, sys, time\n"
+                                          "if sys.argv[1] == 'list':\n"
+                                          "    print(json.dumps([{'id': 'a', 'file': 'a.py'}]))\n"
+                                          "else:\n"
+                                          "    time.sleep(30)\n")
+        (root / "a.py").write_text("", encoding="utf-8")
+        rc, _, err = self.check(root, "slowrun", check_bound=lambda: 0.5)
+        self.assertEqual(rc, 1)
+        self.assertIn("run a: no report in 0.5s", err)
+
+    def test_the_one_test_gets_the_very_slow_limit_plus_a_minute(self):
+        with mock.patch.object(script, "settings", lambda: {"limits": {"very-slow": 200}}):
+            self.assertEqual(script.check_bound(), 260.0)
+        with mock.patch.object(script, "settings", lambda: {}):
+            self.assertEqual(script.check_bound(), script.LIMITS["very-slow"] + 60.0)
+
+
+def alive_within(pid: int, seconds: float) -> bool:
+    """True when `pid` is still running after up to `seconds`: psutil sees it; without psutil nothing does."""
+    try:
+        import psutil
+    except ImportError:
+        return False
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if not psutil.pid_exists(pid):
+            return False
+        time.sleep(0.05)
+    return True
 
 
 class AdapterFoldersTests(unittest.TestCase):
@@ -122,6 +178,16 @@ class AdapterFoldersTests(unittest.TestCase):
             with self.assertRaises(script.TestsError) as e:
                 script.project_adapters()
         self.assertIn("tests.adapters", str(e.exception))
+
+    def test_a_folder_inside_echo_is_refused(self):
+        """The first thing a migrating project tries: "I keep my adapters where they were". There is no way out of
+        _echo - a file there is refused as echo's - so the setting itself is refused."""
+        with mock.patch.multiple(script, ROOT=Path("C:/repo"), ECHO=Path("C:/repo/_echo"),
+                                 settings=lambda: {"adapters": "_echo/scripts/test-adapters"}):
+            with self.assertRaises(script.TestsError) as e:
+                script.project_adapters()
+        self.assertIn("points into _echo (_echo/scripts/test-adapters)", str(e.exception))
+        self.assertIn("live outside it", str(e.exception))
 
     def test_a_call_runs_the_tests_own_adapter_file(self):
         """`Run.call` builds the script from the test's path, not its adapter's name: in a borrowed slot a project's
@@ -815,6 +881,14 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("_lib", r.stdout)
 
+    def test_a_helper_in_echos_folder_is_no_adapter_either(self):
+        d = self.repo / "_echo/scripts/test-adapters"
+        d.mkdir(parents=True)
+        (d / "_helper.py").write_text("def shared():\n    return 1\n", encoding="utf-8")
+        r = self.run_tests("list")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("_helper", r.stdout)
+
     def test_adapter_check_passes_an_adapter_that_answers_its_contract(self):
         r = self.run_tests("adapter", "check", "fake")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -828,7 +902,8 @@ class TestsBundleTests(unittest.TestCase):
         self.assertIn("list 0 test(s): the contract holds", r.stdout)
 
     def test_adapter_check_names_a_path_that_is_not_repo_relative(self):
-        for bad in ("C:/a/b.py", "tests\\sub\\test_x.py"):
+        """`--task` and lint match `file` against `git diff --name-only`: a path that only looks right never does."""
+        for bad in ("C:/a/b.py", "tests\\sub\\test_x.py", "./tests/test_x.py", "tests//test_x.py"):
             r = self.check_of(adapter_printing(json.dumps([{"id": "d", "file": bad}])))
             self.assertEqual(r.returncode, 1, bad)
             self.assertIn("is not repo-relative with forward slashes", r.stderr)

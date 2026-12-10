@@ -420,11 +420,13 @@ order (.NET). Filler outcomes never change the exit code: the section starting w
 Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and optional
 group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in `run tests --help`).
 Only a bundle writes there: a file no bundle delivered is refused by name, so a project's own adapter is moved out,
-never copied. A project writes its own outside `_echo`, in `echo-adapters/NAME.py` (`tests.adapters` in
-`_echo/config.json` changes the folder; install and upgrade never touch it; a `_`-prefixed file there is a helper the
-adapter imports, not an adapter). A name belongs to echo — pick another and your ids (`NAME:ID`) change with it, so the
-journal and the proof start over. `run tests adapter check NAME` runs the adapter's `list` and one `run` (bounded: 10s
-and 120s) and says what breaks the contract. `tests-dotnet` reads the C# sources and runs `dotnet build` + `dotnet test`; the target
+never copied (without the bundle record echo cannot tell). A project writes its own outside `_echo`, in
+`echo-adapters/NAME.py` (`tests.adapters` in `_echo/config.json` changes the folder, never to a place inside `_echo`;
+install and upgrade never touch it; a `_`-prefixed file there is a helper the adapter imports, not an adapter). A name
+belongs to echo — pick another and your ids (`NAME:ID`) change with it, so the journal and the proof start over (an own
+`pytest` beside the installed `python` runs every test twice). `run tests adapter check NAME` runs the adapter's `list`
+and one `run` (bounded: 15s and the very-slow limit plus a minute; each call's process tree is killed at its bound) and
+says what breaks the contract. `tests-dotnet` reads the C# sources and runs `dotnet build` + `dotnet test`; the target
 `.sln`/`.csproj` goes in `_echo/tests-dotnet.txt` (default: the one in the repo root). `tests-python` reads the Python
 sources (tags: a decorator named `tags`, `@tags("exclusive")`) and runs each test class in its own process, several at
 once; where to look and how goes in `_echo/tests-python.json` (`dirs`, `jobs`, `isolate`: `test` for a process per

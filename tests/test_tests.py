@@ -464,7 +464,7 @@ class TestsBundleTests(unittest.TestCase):
 
     def test_a_speed_tag_in_a_source_is_ignored_and_reported(self):
         self.write("wip.fake", "t2 slow\n")  # not committed: the pre-commit lint refuses it
-        self.assertIn("fake:t2  new (no time yet)  []  never, 0 runs  UNCLASSIFIED: speed tag slow",
+        self.assertIn("fake:t2  new (no time yet)  []  never, 0 runs, actuality 0 on main  UNCLASSIFIED: speed tag slow",
                       self.run_tests("list").stdout)
         self.assertEqual(self.run_tests("list", "--tag", "slow").stdout.splitlines(), ["0 tests"])
         r = self.run_tests("lint")

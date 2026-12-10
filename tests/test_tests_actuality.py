@@ -89,7 +89,7 @@ class ActualityTests(unittest.TestCase):
             self.assertEqual(store.of("dev"), {"fake:a": 0.0, "fake:b": 1.0, "fake:c": 0.5})
             store.finished("", ["fake:a"])  # a detached HEAD: no branch, nothing kept
             store.finished("task/1", ["fake:a"])
-            self.assertEqual(store.merged("task/1", "dev", script.DECAY), 1)
+            self.assertEqual(store.merged("task/1", "dev", script.DECAY), 2)  # b and c; a ran
             self.assertEqual(store.of("dev"), {"fake:a": 1.0, "fake:b": 0.9, "fake:c": 0.4})
 
 
@@ -131,10 +131,15 @@ class PickTests(unittest.TestCase):
         # 4s: g1 leaves 3, half (1.5) holds g2 only; g3 ranks above x and y and time is left, yet it is passed over
         self.assertEqual(self.pick(tests, actual, 4.0), ["g1", "g2", "x", "y"])
 
+    def test_a_lone_group_still_gives_three_past_its_cap(self):
+        tests = [make(f"g{i}", "G") for i in range(5)]
+        got = self.pick(tests, {f"g{i}": i / 10 for i in range(5)}, 0.0)
+        self.assertEqual(got, ["g0", "g1", "g2"])  # nothing outside the group: its passed-over tests make up 3
+
     def test_the_group_preparation_counts_on_its_first_test(self):
         tests = [make("g1", "G"), make("g2", "G"), make("x")]
         prep = lambda t: 5.0 if t.group == "G" else 0.0  # noqa: E731
-        got = self.pick(tests + [make("y"), make("z")], {"g1": 0.1, "g2": 0.1, "x": 0.2, "y": 0.3, "z": 0.4}, 8.0,
+        got = self.pick(tests + [make("y"), make("z")], {"g1": 0.1, "g2": 0.15, "x": 0.2, "y": 0.3, "z": 0.4}, 8.0,
                         prep=prep)
         self.assertEqual(got, ["g1", "g2", "x"])  # g1 6s; g2 inside half of the 2s left; x the last second
 

@@ -786,8 +786,9 @@ def pick(pool: list[Test], actual: dict[str, float], cost, prep, left: float, rn
     """The filler's tests, in the order picked: the lowest actuality first (ties in random order), then other tests of
     its group, lowest first, while they fit in FILL_GROUP of the time left; the rest of that group is passed over;
     then the next lowest test outside it, and so on while the time lasts. cost(test): its time; prep(test): its
-    group's preparation, counted on the first test picked of a group. Fewer than FILL_MIN picked: a test is taken
-    whether it fits or not (the window grows for it)."""
+    group's preparation, counted on the first test picked of a group. Fewer than FILL_MIN picked: the next pick is
+    taken whether it fits or not (the window grows for it); group mates over the cap make up the minimum only when no
+    other test is left."""
     order = sorted(pool, key=lambda t: (actual.get(t.id, 0.0), rng.random()))
     picked, seen = [], set()
     for first in order:
@@ -804,10 +805,12 @@ def pick(pool: list[Test], actual: dict[str, float], cost, prep, left: float, rn
             if t.group_id != first.group_id or t.id in seen:
                 continue
             seen.add(t.id)
-            if cost(t) <= room or len(picked) < FILL_MIN:
+            if cost(t) <= room:
                 picked.append(t)
                 room -= cost(t)
                 left -= cost(t)
+    taken = {t.id for t in picked}
+    picked += [t for t in order if t.id not in taken][:max(0, FILL_MIN - len(picked))]
     return picked
 
 

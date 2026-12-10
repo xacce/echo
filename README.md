@@ -213,12 +213,12 @@ Nothing to release (the bump script printed nothing): exit code 3, apart from a 
 
 ## Status
 
-`python _echo/echo.py status` (`--json`: the same data; `-v`: every commit, migration and link) shows where work
-stands on the way chains -> dev -> staging -> version and what holds each next step: the chains in work as cards,
-then dev, staging and the version one line each, then problems. Core fills the dev and staging heads (origin's ref
-as of the last fetch), the commits dev has since the last version (and how many staging lacks), staging's since it, the last version
-and the unreleased migrations; bundles report the rest through scripts bound to `echo:status`. The contract for a
-reporter: [docs/design/status.md](docs/design/status.md).
+`python _echo/echo.py status` (`--json`: the same data; `-v`: every commit, migration and link) shows three
+blocks: the units in work (a card each, from the bundles' reporters), the branches dev lacks, and what dev has that
+is not in a version yet, then problems. Core knows only git and `branches` in _echo/config.json: a branch is in dev
+when its head is an ancestor of dev or every file it changes is found in a dev commit (a squash merge), by patch id;
+the answers are cached by commit in the git dir. Bundles report units through scripts bound to `echo:status`. The
+contract for a reporter: [docs/design/status.md](docs/design/status.md).
 
 ## Triggers and checks
 
@@ -673,7 +673,7 @@ install it.
 | `layout` | move the old shared files of `_echo/` into files of their own; after a merge, resolve the conflicts they give |
 | `migrate` | list what the project must change; exit 1 if anything |
 | `version` | installed echo version and the version the project migrated to |
-| `status [--json] [-v]` | where work stands, chains -> dev -> staging -> version, and what holds it (see Status) |
+| `status [--json] [-v]` | in work, not in dev, in dev and not in a version, and what holds it (see Status) |
 | `version next\|make [--bump B]` | the project's next version; `make`: on the staging branch `echo:new-version`, tag, push, `echo:version-published`; nothing to release: exit 3 |
 | `migrations [done]` | print the pending echo migrations (exit 1 if any); `done` marks them applied |
 | `new AREA [--tag T ..] [--file NAME.md]` | create `knowledge/AREA/TAG.md` per tag (or NAME.md with them all) |

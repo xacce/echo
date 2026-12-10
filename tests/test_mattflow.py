@@ -212,7 +212,7 @@ if sys.argv[1] == "list":
         for line in Path(f).read_text().splitlines():
             if line.strip():
                 tid, *tags = line.split()
-                items.append({"id": tid, "file": f, "tags": tags})
+                items.append({"id": tid, "file": f, "group": tid, "tags": tags})
     print(json.dumps(items))
 else:
     ids = Path(sys.argv[2]).read_text().split()
@@ -227,7 +227,7 @@ else:
         fail.append(once.read_text().strip())
         once.unlink()
     report = {i: {"result": "failed" if i in fail else "passed", "seconds": SECONDS.get(i, 0.1)} for i in ids}
-    report["_groups"] = {i: 0.1 for i in report}  # no adapter groups: each test its own, with a wall time
+    report["_groups"] = {i: 0.1 for i in report}  # each test its own group (its id), with a wall time
     Path(sys.argv[3]).write_text(json.dumps(report))
 """
 SECONDS = {"b1": 0.1, "t1": 0.1, "z1": 2.0, "s1": 10.0, "v1": 100.0}  # fast, fast, medium, slow, very-slow

@@ -80,26 +80,29 @@ new ones, and a branch name used again starts at 0 (the dev and staging branches
 branch (local or origin's) and has nothing kept is refused, as is a B that is no branch.
 
 Filler (run --fill): after the selected tests the time the budget has left is filled with other tests, never fewer
-than 3 (the window grows for them: with --fill the budget bounds the selected tests, the whole run may take longer). Pick: the test with the lowest actuality on the dev branch (ties in random
-order), then other tests of its group, lowest actuality first, up to 50% of the time left; then the next lowest test
-outside that group, and so on while the time lasts; when fewer than 3 fit, the next picks are taken anyway (the
-group's passed-over tests only when nothing else is left). A test's time: its last, else its speed's limit (its group's
-preparation counted on the first one). Never very-slow or unmeasured tests. The picks run in a shuffled order, in parallel
-when long, and are recorded like any run (one killed when the window ends is not recorded and keeps its actuality). A
-failed or too-slow one runs again alone, in the window, and that result is the one recorded (with "shuffled": what it
-gave first): too-slow again is too-slow, failed again is failed, failed and then passed alone is order-dependent (the
-record keeps "order_dependent"). .NET runs ignore the order, so there a test passing alone is flaky rather than
-order-dependent. Filler outcomes never
-change the exit code; the section that starts with the line `filler at COMMIT: ...` lists them, one per line:
-`  failed: ID`, `  order-dependent: ID`, `  too-slow: ID`. No filler on a run with uncommitted changes (nothing would
-be recorded) or after the selected tests went over the budget.
+than 3 (the window grows for them: with --fill the budget bounds the selected tests, the whole run may take
+longer). Pick: the test with the lowest actuality on the dev branch (ties in random order), then other tests of its
+group, lowest actuality first, up to 50% of the time left; then the next lowest test outside that group, and so on
+while the time lasts; when fewer than 3 fit, the next picks are taken anyway (the group's passed-over tests only
+when nothing else is left). A test's time: its last, else its speed's limit (its group's preparation counted on the
+first one). Never very-slow or unmeasured tests. The picks run in a shuffled order, in parallel when long, and are
+recorded like any run (one killed when the window ends is not recorded and keeps its actuality). A failed or
+too-slow one runs again alone, in the window, and that result is the one recorded (with "shuffled": what it gave
+first): too-slow again is too-slow, failed again is failed. Failed and then passed alone is order-dependent (the
+record keeps "order_dependent") when the adapter kept the shuffled order, else flaky ("flaky"). A too-slow the
+window left no time to run alone is not recorded (actuality kept), like a killed one; a failure stays a failure.
+Filler outcomes never change the exit code; the section that starts with the line `filler at COMMIT: ...` lists
+them, one per line: `  failed: ID`, `  order-dependent: ID`, `  flaky: ID`, `  too-slow: ID`. No filler on a run
+with uncommitted changes (nothing would be recorded) or after the selected tests went over the budget.
 
 Adapters run the tests of one language or runner: `_echo/scripts/test-adapters/NAME.py`, from the repo root:
   NAME.py list              stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": G}, ...]
                             group: optional, a name of the group inside the adapter
   NAME.py run IDS REPORT    IDS: a file, one ID per line, in the order to run them (as far as the framework can
-                            order tests: the filler's order is shuffled). Writes REPORT: JSON {ID: {"result": "passed" | "failed"
-                            | "skipped", "seconds": N}}. A test missing from the report did not run (an error).
+                            order tests: the filler's order is shuffled). Writes REPORT: JSON {ID: {"result":
+                            "passed" | "failed" | "skipped", "seconds": N}}. A test missing from the report did not
+                            run (an error). "$ordered": true when the tests ran in the order of the ids (without
+                            it a test of the filler that passes alone is flaky, not order-dependent).
                             The key "$groups" is optional: {GROUP: {"seconds": N, "setup": N}}, for each group the
                             call ran: its wall time in this call, and setup: what its fixtures took (optional). A
                             group run in several calls (an exclusive test is a call of its own) is summed.
@@ -147,6 +150,7 @@ LEVELS = ("low", "mid", "high")
 DEFAULT_IGNORE = ("*.md", "_echo/*")
 OK = ("passed", "skipped")
 GROUPS_KEY = "$groups"  # in an adapter's report: the groups' times
+ORDERED_KEY = "$ordered"  # in an adapter's report: true when the tests ran in the order of the ids
 GROUP_SHOWN, GROUPS_SHOWN = 1.0, 10  # a run prints the costliest groups, those with this many seconds of preparation
 PIP_FAILED = "tests: pip could not install psutil"
 NO_PSUTIL = "tests: psutil is missing"
@@ -414,7 +418,7 @@ class Runs:
                 if r.get("moved"):
                     rec.update(moved=r["moved"], speed=r["speed"])
                 if r.get("shuffled"):  # a filler test run again alone: what it gave in the shuffled order
-                    rec.update(shuffled=r["shuffled"], **({"order_dependent": True} if r.get("order_dependent") else {}))
+                    rec.update(shuffled=r["shuffled"], **{k: True for k in ("order_dependent", "flaky") if r.get(k)})
                 f.write(json.dumps(rec) + "\n")
 
     def read_groups(self) -> dict[str, dict]:
@@ -523,8 +527,9 @@ def merge(data: dict, branch: str, into: str, decay: float, keep: bool = False) 
     """`branch` merged into `into`: each test that ran on `branch` since its last merge at the higher of the two (what
     `branch` holds beyond its runs came from earlier merges and is handed in already); with a decay (a merge into the
     dev branch) every other test then loses it, floor 0; without, `into` takes over the runs (a task's runs count for
-    its chain), unless `branch` is kept (a sync from dev). Then `branch`'s record goes (its runs are handed in; a reused name starts at 0), unless `keep` (the dev
-    and staging branches live on): then only its runs are handed in. The tests decayed."""
+    its chain), unless `branch` is kept (a sync from dev). Then `branch`'s record goes (its runs are handed in; a
+    reused name starts at 0), unless `keep` (the dev and staging branches live on): then only its runs are handed
+    in. The tests decayed."""
     if branch == into:
         raise TestsError(f"{branch} merged into itself")
     src, dst = entry(data, branch), entry(data, into)
@@ -617,6 +622,7 @@ class Run:
         self.limits = limits
         self.cap = cap
         self.over = threading.Event()
+        self.unordered: set[str] = set()  # adapters whose report did not say the order of the ids was kept
 
     def left(self) -> float | None:
         return None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
@@ -641,6 +647,8 @@ class Run:
                     got = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
                 except ValueError:
                     got = {}
+        if got.pop(ORDERED_KEY, None) is not True:
+            self.unordered.add(adapter)
         walls = {}
         for g, w in (got.pop(GROUPS_KEY, None) or {}).items():
             if isinstance(w, dict) and isinstance(w.get("seconds"), (int, float)):
@@ -864,19 +872,29 @@ def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> None:
     print(f"filler: {len(picked)} test(s) by the lowest actuality on {dev}, shuffled{grown}", flush=True)
     results, walls = execute(picked, runs, window, clean=True)
     costs = group_costs(results, picked, walls)  # the shuffled call's: a rerun below is not its group's time
+    ordered = {t.adapter: t.adapter not in window.unordered for t in picked}  # the shuffled call's word
     for t in picked:  # alone, in no order but its own, without the parallel window's load: this result counts
         first = results[t.id]
-        if first["result"] in ("failed", TOO_SLOW) and not window.over.is_set():
-            again = window.call(ROOT, t.adapter, [t])[0][t.id]
-            if again["result"] != TIMEOUT:
-                results[t.id] = {**again, "shuffled": first["result"],
-                                 **({"order_dependent": True} if first["result"] == "failed" and again["result"] in OK
-                                    else {})}
+        if first["result"] in ("failed", TOO_SLOW):
+            again = None if window.over.is_set() else window.call(ROOT, t.adapter, [t])[0][t.id]
+            results[t.id] = confirmed(first, again, ordered[t.adapter])
     moved = settle(picked, runs, run.limits, results)
     report_moved(moved, runs, changed=[])
     keep_run(runs, picked, results, costs)
     for line in filler_lines(runs.head, [t.id for t in picked], results):
         print(line)
+
+
+def confirmed(first: dict, again: dict | None, ordered: bool) -> dict:
+    """A filler test's result in the shuffled window (failed or too-slow) and its run alone (None: the window had
+    ended) -> the result to keep. The run alone counts. A too-slow nothing confirmed alone is dropped like a killed
+    test (a moment of load is no finding); a failure stays a failure, with no verdict on the order. Failed and then
+    passed alone: order-dependent when the adapter kept the shuffled order, else flaky."""
+    if again is None or again["result"] == TIMEOUT:
+        return {"result": TIMEOUT, "unconfirmed": TOO_SLOW} if first["result"] == TOO_SLOW else first
+    verdict = {"order_dependent" if ordered else "flaky": True} if first["result"] == "failed" and again[
+        "result"] in OK else {}
+    return {**again, "shuffled": first["result"], **verdict}
 
 
 def filler_lines(head: str, ids: list[str], results: dict[str, dict]) -> list[str]:
@@ -886,16 +904,22 @@ def filler_lines(head: str, ids: list[str], results: dict[str, dict]) -> list[st
         r = results[tid]
         if r.get("order_dependent"):
             lines.append(f"  order-dependent: {tid} (failed in the shuffled order, passed alone)")
+        elif r.get("flaky"):
+            lines.append(f"  flaky: {tid} (failed with the others, passed alone; its runner ignores the order)")
         elif r["result"] == "failed":
             lines.append(f"  failed: {tid}")
         elif r["result"] == TOO_SLOW:
             lines.append(f"  too-slow: {tid}{why_slow(r)}")
-    killed = sum(results[tid]["result"] == TIMEOUT for tid in ids)
-    counts = [f"{len(ids) - killed} ran" + (", all passed" if len(ids) > killed and not lines else "")]
+    unconfirmed = sum(results[tid].get("unconfirmed") == TOO_SLOW for tid in ids)
+    killed = sum(results[tid]["result"] == TIMEOUT for tid in ids) - unconfirmed
+    ran = len(ids) - killed - unconfirmed
+    counts = [f"{ran} ran" + (", all passed" if ran and not lines else "")]
     if lines:
         counts.append(f"{len(lines)} to fix")
     if killed:
         counts.append(f"{killed} not run: the window ended (actuality kept)")
+    if unconfirmed:
+        counts.append(f"{unconfirmed} too-slow not confirmed alone: the window ended (not recorded, actuality kept)")
     return [f"{FILLER}{head}: {', '.join(counts)} (never red)", *lines]
 
 

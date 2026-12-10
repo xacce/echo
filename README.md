@@ -326,15 +326,17 @@ date. After the merge BRANCH's record is dropped (dev and staging keep theirs), 
 and a reused branch name starts at 0. A BRANCH that is neither a branch nor in the file is refused (a typo).
 
 The filler (`run --budget S --fill`; then the budget bounds the selected tests and the filler may run past it)
-spends what the budget has left after the selected tests on the tests nobody
-ran for longest: the lowest actuality on the dev branch first, then other tests of its group (their preparation is
-paid already) up to half of the time left, then the next lowest outside that group, while the time lasts (a test's
-time: its last, else its speed's limit). At least 3 tests always run: the window grows for them. Never very-slow or
-unmeasured tests. The picks run shuffled (adapters run ids in the order given where the framework can: tests-python
-does, dotnet test does not) and are recorded like any run; killed by the window a test is not recorded and keeps its
-actuality. A failed or too-slow one runs again alone and that result is recorded, so a moment of load in the shuffled
-window is not what counts; failed and then passed alone is order-dependent (on .NET, which ignores the order: flaky). Filler outcomes never change the exit code: the section starting with `filler at COMMIT:` lists the
-`failed`, `order-dependent` and `too-slow` ones for the caller to make draft tasks with the commit.
+spends what the budget has left after the selected tests on the tests nobody ran for longest: the lowest actuality
+on the dev branch first, then other tests of its group (their preparation is paid already) up to half of the time
+left, then the next lowest outside that group, while the time lasts (a test's time: its last, else its speed's
+limit). At least 3 tests always run: the window grows for them. Never very-slow or unmeasured tests. The picks run
+shuffled (adapters run ids in the order given where the framework can and say so in their report: tests-python
+does, dotnet test does not) and are recorded like any run; killed by the window a test is not recorded and keeps
+its actuality. A failed or too-slow one runs again alone and that result is recorded, so a moment of load in the
+shuffled window is not what counts: a too-slow the window left no time to confirm alone is not recorded either. A
+failure stays a failure; failed and then passed alone is order-dependent, or flaky where the adapter ignores the
+order (.NET). Filler outcomes never change the exit code: the section starting with `filler at COMMIT:` lists the
+`failed`, `order-dependent`, `flaky` and `too-slow` ones for the caller to make draft tasks with the commit.
 
 Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and optional
 group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in `run tests --help`). A

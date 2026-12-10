@@ -1,8 +1,10 @@
 import json
 import random
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.test_tests import script
 
@@ -132,10 +134,59 @@ class FillerLinesTests(unittest.TestCase):
             "  order-dependent: fake:c (failed in the shuffled order, passed alone)",
             "  too-slow: fake:d (6.0s > 5s)"])
 
+    def test_a_flaky_one_and_a_too_slow_left_unconfirmed(self):
+        results = {"fake:a": {"result": "passed", "shuffled": "failed", "flaky": True},
+                   "fake:b": {"result": "timeout", "unconfirmed": "too-slow"},
+                   "fake:c": {"result": "timeout"}}
+        self.assertEqual(script.filler_lines("c0ffee", list(results), results), [
+            "filler at c0ffee: 1 ran, 1 to fix, 1 not run: the window ended (actuality kept), 1 too-slow not confirmed"
+            " alone: the window ended (not recorded, actuality kept) (never red)",
+            "  flaky: fake:a (failed with the others, passed alone; its runner ignores the order)"])
+
     def test_a_clean_fill_says_so(self):
         results = {"fake:a": {"result": "passed"}, "fake:b": {"result": "skipped"}}
         self.assertEqual(script.filler_lines("c0ffee", list(results), results),
                          ["filler at c0ffee: 2 ran, all passed (never red)"])
+
+
+class ConfirmedTests(unittest.TestCase):
+    """A failed or too-slow filler test runs again alone; that run counts, and only a confirmed too-slow is kept."""
+
+    SLOW = {"result": "too-slow", "seconds": 9.0, "limit": 5.0, "multiplier": 1.9}
+
+    def test_the_run_alone_is_what_counts(self):
+        alone = {"result": "passed", "seconds": 2.0, "multiplier": 1.0}
+        self.assertEqual(script.confirmed(self.SLOW, alone, True), {**alone, "shuffled": "too-slow"})
+        again = {"result": "too-slow", "seconds": 6.0, "limit": 5.0, "multiplier": 1.0}
+        self.assertEqual(script.confirmed(self.SLOW, again, True), {**again, "shuffled": "too-slow"})
+
+    def test_failed_then_passed_alone_is_order_dependent_only_where_the_order_was_kept(self):
+        alone = {"result": "passed", "seconds": 0.1}
+        self.assertTrue(script.confirmed({"result": "failed"}, alone, True)["order_dependent"])
+        got = script.confirmed({"result": "failed"}, alone, False)
+        self.assertEqual((got.get("flaky"), got.get("order_dependent")), (True, None))
+
+    def test_without_a_run_alone_a_failure_stays_without_a_verdict(self):
+        for again in (None, {"result": "timeout"}):
+            self.assertEqual(script.confirmed({"result": "failed", "seconds": 1.0}, again, True),
+                             {"result": "failed", "seconds": 1.0})
+
+    def test_a_too_slow_the_window_left_unconfirmed_is_not_recorded_nor_listed(self):
+        """The window ended before the run alone: the shuffled window's too-slow is load noise until confirmed."""
+        results = {"fake:a": script.confirmed(self.SLOW, None, True),
+                   "fake:b": script.confirmed(self.SLOW, {"result": "timeout"}, True),
+                   "fake:c": {"result": "passed", "seconds": 0.1}}
+        appended, finished = [], []
+        runs = types.SimpleNamespace(append=appended.append, keep_groups=lambda *a: None,
+                                     actuality=types.SimpleNamespace(finished=lambda b, ids: finished.extend(ids)))
+        with mock.patch.object(script, "current_branch", return_value="task/1"):
+            script.keep_run(runs, [make("a"), make("b"), make("c")], results, [])
+        self.assertEqual(appended, [{"fake:c": {"result": "passed", "seconds": 0.1}}])
+        self.assertEqual(finished, ["fake:c"])  # a and b keep their actuality
+        self.assertEqual(script.settle([make("a"), make("b")], types.SimpleNamespace(by_test={}), {}, results), [])
+        lines = script.filler_lines("c0ffee", list(results), results)
+        self.assertNotIn("too-slow:", "\n".join(lines))
+        self.assertIn("1 ran, all passed, 2 too-slow not confirmed alone", lines[0])
 
 
 class PickTests(unittest.TestCase):

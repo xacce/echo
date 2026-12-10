@@ -30,7 +30,7 @@ spec.loader.exec_module(script)
 # FAKE_NO_LOAD: no load at all). The run log gets the ids of each call and the folder it ran in: a file per call
 # (calls in parallel folders appending to one file clobber each other on Windows), read back in time order.
 # A `group=G` word puts the test into the group G; FAKE_GROUP_SECONDS=G=N,... reports N as the wall time of G
-# in each call that ran it.
+# in each call that ran it. The report says the ids ran in their order ("$ordered").
 FAKE_ADAPTER = """import json, os, subprocess, sys, time
 from pathlib import Path
 from unittest import mock
@@ -68,6 +68,7 @@ else:
                   **({} if os.environ.get("FAKE_NO_LOAD") else {"load": {"cpu": float(load.get(i, 0)),
                                                                    "own": 1 - float(load.get(i, 0)), "disk": 0.0}})}
               for i in ids if i != os.environ.get("FAKE_DROP")}
+    report["$ordered"] = True
     ran = {group_of.get(i) for i in ids} & set(walls)
     if ran:
         report["$groups"] = {g: {"seconds": float(walls[g])} for g in ran}

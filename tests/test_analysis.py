@@ -317,6 +317,14 @@ class GateTest(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.root / "_echo" / "checks" / "analysis_gate.py")],
                               cwd=self.root, env=env, capture_output=True, text=True)
 
+    def test_the_gate_judges_the_worktree_not_echo_root(self):
+        other = make_git_dir(self)  # the main checkout: no _echo/analysis.json, nothing to analyze
+        self.commit(CODE.replace("return 1;", "return 2;"))  # clean changed lines: the worktree passes
+        env = {**os.environ, "ECHO_ROOT": str(other), "ECHO_PR_BASE": "main"}
+        r = subprocess.run([sys.executable, str(self.root / "_echo" / "checks" / "analysis_gate.py")],
+                           cwd=self.root, env=env, capture_output=True, text=True)
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+
     def commit(self, text):
         (self.root / "src" / "a.cs").write_text(text, encoding="utf-8")
         git(self.root, "commit", "-q", "-am", "change")

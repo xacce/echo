@@ -12,7 +12,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(os.environ.get("ECHO_ROOT") or Path(__file__).resolve().parents[2])
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # _echo/: echo_lib of the checkout the check is in
+from echo_lib import gitinfo  # noqa: E402
+
+ROOT = gitinfo.worktree()  # the worktree this check runs in, never a runner's ECHO_ROOT of the main checkout
 sys.path.insert(0, str(ROOT / "_echo" / "scripts"))
 import analysis  # noqa: E402
 

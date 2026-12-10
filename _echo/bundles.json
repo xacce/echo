@@ -12,11 +12,11 @@
   ],
   "includes": [],
   "items": {
-   "file:checks/catalog_check.py": "92313bb9a9d854ea",
+   "file:checks/catalog_check.py": "af1d44535e3939ae",
    "file:claude-skills/echo-hints/SKILL.md": "db6389e526f20a07",
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
    "file:knowledge/echo-failure.md": "93239048ffabaca1",
-   "file:scripts/catalog.py": "2d7d9b52fa99c7b9",
+   "file:scripts/catalog.py": "34c0cd8303363106",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "0bc3a76cb74c409f",
    "file:scripts/catalog_lib/changes.py": "4fdac61743a9c6fe",
@@ -38,17 +38,17 @@
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
    "trigger:git:pre-commit checks/catalog_check.py": "bound"
   },
-  "version": "9"
+  "version": "10"
  },
  "core": {
   "includes": [],
   "items": {
-   "file:checks/core_validation.py": "ffbf0df51ae0c99e",
+   "file:checks/core_validation.py": "ec05d5902e9ba71e",
    "tag:code": "Task writes or changes code.",
    "tag:feature": "Task implements a concrete feature or ticket.",
    "trigger:git:pre-commit checks/core_validation.py": "bound"
   },
-  "version": "3"
+  "version": "4"
  },
  "matt-flow": {
   "includes": [

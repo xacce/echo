@@ -3,7 +3,6 @@
 """
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -12,7 +11,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]  # _echo/ for echo_lib, scripts/ fo
 
 from catalog_lib import base, changes, index, layout, migrate, records, skills  # noqa: E402
 from catalog_lib.validate import validate  # noqa: E402
-from echo_lib import local, source, triggers  # noqa: E402
+from echo_lib import gitinfo, local, source, triggers  # noqa: E402
 from echo_lib.errors import EchoError  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
 
@@ -215,7 +214,9 @@ def main(argv: list[str] | None = None) -> int:
     sys.stderr.reconfigure(encoding="utf-8")
     args = _parser().parse_args(argv)
     try:
-        return run(Project(Path(os.environ.get("ECHO_ROOT") or Path.cwd())), args)
+        # the worktree this script runs in (`gitinfo.worktree`): a slot's knowledge is the slot's, never the main
+        # checkout's; echo.py starts it in the project root it serves
+        return run(Project(gitinfo.worktree()), args)
     except EchoError as e:
         print(f"echo: {e}", file=sys.stderr)
         return 1

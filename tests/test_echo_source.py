@@ -10,7 +10,9 @@ from pathlib import Path
 from echo_lib import source
 from echo_lib.errors import EchoError
 from echo_lib.install import install
-from tests.helpers import git
+from echo_lib.local import ensure_links
+from echo_lib.project import Project
+from tests.helpers import copy_of, git
 
 SOURCE = Path(__file__).resolve().parent.parent
 NL = chr(10)
@@ -301,3 +303,58 @@ class CommitCheckTests(FromTemplate, unittest.TestCase):
         rel = "_echo/knowledge/echo-failure.md"
         self.put((self.root / rel).read_text(encoding="utf-8").replace("Extra rule.", "Another rule."), rel)
         self.refused("Another rule.")
+
+
+class WorktreeCheckTests(FromTemplate, unittest.TestCase):
+    """A check judges the worktree it runs in, not the runner's ECHO_ROOT: the runner starts a slot's agent with the
+    main checkout's ECHO_ROOT, and a check run by hand there used to judge the main checkout instead of the slot."""
+
+    def setUp(self) -> None:
+        self.work = copy_of(self, self.template)
+        self.main = copy_of(self, self.template)
+        for root in (self.work, self.main):
+            ensure_links(Project(root))  # the catalog check wants the agent files' link to the index
+        self.break_main()
+
+    def break_main(self) -> None:
+        """The main checkout is broken in each check's own way; the worktree a check runs in is clean."""
+        rec = json.loads((self.main / "_echo/bundles.json").read_text(encoding="utf-8"))
+        rec["catalog"]["version"] = "0"
+        (self.main / "_echo/bundles.json").write_text(json.dumps(rec), encoding="utf-8")
+        (self.main / "_echo/areas").mkdir(exist_ok=True)
+        (self.main / "_echo/areas/ghost.json").write_text('{"description": ""}\n', encoding="utf-8")
+        (self.main / "_echo/knowledge/ghost.md").write_text("nowhere\n\n## code\nx\n", encoding="utf-8")
+        (self.main / "sub").mkdir()
+        (self.main / "sub/AGENTS.md").write_text("nested\n", encoding="utf-8")
+
+    def run_check(self, root: Path, script: str, echo_root: Path, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        env = {**os.environ, "ECHO_ROOT": str(echo_root), "PYTHONIOENCODING": "utf-8"}
+        return subprocess.run([sys.executable, str(root / "_echo/checks" / script)], cwd=cwd or root, env=env,
+                              capture_output=True, text=True, encoding="utf-8")
+
+    def test_echo_root_of_the_main_checkout_does_not_decide(self):
+        for script, planted in (("echo_source.py", "installed bundles differ from the source"),
+                                ("core_validation.py", "area 'ghost' has no description"),
+                                ("catalog_check.py", "nested")):
+            broken = self.run_check(self.main, script, self.main)
+            self.assertEqual(broken.returncode, 1, f"{script}: {broken.stdout}{broken.stderr}")
+            self.assertIn(planted, broken.stdout, script)  # the main checkout is broken in the check's own way
+            clean = self.run_check(self.work, script, self.main)
+            self.assertEqual(clean.returncode, 0, f"{script}: {clean.stdout}{clean.stderr}")
+
+    def test_a_check_from_a_subdirectory_judges_its_worktree(self):
+        (self.work / "src").mkdir()
+        r = self.run_check(self.work, "core_validation.py", self.main, cwd=self.work / "src")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_the_catalog_script_reads_the_knowledge_of_its_worktree(self):
+        def validate(cwd: Path, echo_root: Path) -> subprocess.CompletedProcess:
+            env = {**os.environ, "ECHO_ROOT": str(echo_root), "PYTHONIOENCODING": "utf-8"}
+            return subprocess.run([sys.executable, str(cwd / "_echo/scripts/catalog.py"), "validate"], cwd=cwd,
+                                  env=env, capture_output=True, text=True, encoding="utf-8")
+
+        broken = validate(self.main, self.work)
+        self.assertEqual(broken.returncode, 1, broken.stdout + broken.stderr)
+        self.assertIn("nowhere", broken.stdout)
+        clean = validate(self.work, self.main)
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)

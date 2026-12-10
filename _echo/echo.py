@@ -100,7 +100,8 @@ def _run_catalog(root: Path | None, args: list[str]) -> int:
                         "`python _echo/echo.py bundle install catalog`")
     sys.stdout.flush()
     env = {**os.environ, "ECHO_ROOT": str(proj.root), "PYTHONIOENCODING": "utf-8"}
-    return subprocess.run([sys.executable, str(script), *args], env=env).returncode
+    # the script reads the work tree from its cwd (`gitinfo.worktree`): start it in the project it serves
+    return subprocess.run([sys.executable, str(script), *args], env=env, cwd=str(proj.root)).returncode
 
 
 def _hook(root: Path | None, args: list[str]) -> int:
@@ -112,7 +113,8 @@ def _hook(root: Path | None, args: list[str]) -> int:
         if script.exists():
             sys.stdout.flush()
             env = {**os.environ, "ECHO_ROOT": str(proj.root), "PYTHONIOENCODING": "utf-8"}
-            r = subprocess.run([sys.executable, str(script), *args], env=env, capture_output=True)
+            r = subprocess.run([sys.executable, str(script), *args], env=env, capture_output=True,
+                               cwd=str(proj.root))
             if r.returncode == 0:
                 sys.stdout.buffer.write(r.stdout)
     except Exception:  # noqa: BLE001 - a hook never fails
@@ -218,7 +220,7 @@ def _run_script(proj, args) -> int:
     if not path.exists():
         raise EchoError(f"no script _echo/scripts/{args.name}.py")
     env = {**os.environ, "ECHO_ROOT": str(proj.root)}
-    return subprocess.run([sys.executable, str(path), *_rest(args.args)], env=env).returncode
+    return subprocess.run([sys.executable, str(path), *_rest(args.args)], env=env, cwd=str(proj.root)).returncode
 
 
 def run(args) -> int:

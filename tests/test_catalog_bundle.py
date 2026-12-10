@@ -62,7 +62,7 @@ class AreaMappingTests(unittest.TestCase):
         self.assertIn("Use the board.", self.prompt("--area", "board"))
 
     def test_prompt_fires_bundles_changed_no_hook_saw(self):
-        bundles.install(self.proj, self.src, "catalog")
+        bundles.install(self.proj, self.src, "kit")
         log = self.root / ".git" / "fired.log"
         script = self.root / "_echo" / "checks" / "fired.py"
         script.parent.mkdir(parents=True, exist_ok=True)
@@ -70,7 +70,7 @@ class AreaMappingTests(unittest.TestCase):
                           encoding="utf-8")
         triggers.add(self.proj, triggers.Binding("echo:bundles-changed", "checks/fired.py", (log.as_posix(),)))
         (self.root / ".git" / triggers.SEEN).unlink(missing_ok=True)  # as a fresh clone: no state seen
-        r = echo(self.root, "prompt", "--no-count")
+        r = echo(self.root, "prompt", "--no-count", "--area", "tests")
         self.assertEqual(r.returncode, 0, r.stderr)  # a failed script never fails prompt
         self.assertIn("echo: echo:bundles-changed failed (ignored): checks/fired.py: boom", r.stderr)
         self.prompt()

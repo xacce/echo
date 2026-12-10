@@ -147,6 +147,22 @@ print(sys.stdin.read().split("<notes>\\n")[1].split("- ")[1].splitlines()[0])
 class MattFlowTests(unittest.TestCase):
     DEV = "main"  # the project's dev branch (`branches.dev`); chains start from it and end in it
 
+    @classmethod
+    def setUpClass(cls):  # the install is the same for every test: made once, copied into each test's folder
+        cls.template = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls.template.cleanup)
+        repo = Path(cls.template.name).resolve() / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        cls.install_bundles(repo)
+        cls.installed = repo
+
+    @classmethod
+    def install_bundles(cls, repo: Path):
+        install(SOURCE, repo, ["matt-flow", "runner"])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
@@ -154,11 +170,7 @@ class MattFlowTests(unittest.TestCase):
         self.origin = self.tmp / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
         self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q", "-b", "main")
-        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
-            git(self.repo, "config", k, v)
-        install(SOURCE, self.repo, ["matt-flow", "runner"])
+        shutil.copytree(self.installed, self.repo)
         (self.tmp / "agent.py").write_text(FAKE_AGENT, encoding="utf-8")
         (self.tmp / "pick.py").write_text(PICK, encoding="utf-8")
         (self.repo / "_echo/scripts/on_merged.py").write_text(ON_MERGED, encoding="utf-8")
@@ -653,9 +665,13 @@ class MattFlowLocalChainTests(unittest.TestCase):
 class MattFlowTestsTests(MattFlowTests):
     """The chain with the tests bundle: the tests run as tasks, never in the agents' sessions."""
 
+    @classmethod
+    def install_bundles(cls, repo: Path):
+        super().install_bundles(repo)
+        install(SOURCE, repo, ["tests"])
+
     def setUp(self):
         super().setUp()
-        install(SOURCE, self.repo, ["tests"])
         adapters = self.repo / "_echo/scripts/test-adapters"
         adapters.mkdir(exist_ok=True)
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")

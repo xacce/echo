@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS runners (root TEXT PRIMARY KEY, name TEXT, host TEXT,
 """
 BEAT_FIELDS = ("name", "host", "pid", "started", "threads", "busy", "version", "python", "path")
 STATIC = Path(__file__).resolve().parent / "static"
-STATIC_FILES = {"studio.js": "text/javascript; charset=utf-8", "studio.css": "text/css; charset=utf-8"}
+STATIC_FILES = {"studio.js": "text/javascript; charset=utf-8", "tests_view.js": "text/javascript; charset=utf-8",
+                "studio.css": "text/css; charset=utf-8"}
 
 
 def now() -> str:
@@ -120,9 +121,9 @@ def tasks(r: dict) -> dict:
 
 
 def tests(r: dict) -> dict:
-    """Every test with its measured speed and the median it comes from (bundle tests)."""
+    """Every test: group, measured speed and its median, actuality on dev, last run and its commit (bundle tests)."""
     if not (Path(r["root"]) / "_echo" / "scripts" / "tests.py").exists():
-        return {"missing": True}
+        return {"tests": []}  # no tests bundle: nothing to list, not an error
     return {"tests": cli_json(r, "tests", "list", timeout=60)}
 
 

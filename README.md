@@ -143,10 +143,45 @@ Two branches are core settings, `branches` in `_echo/config.json`: `{"branches":
 The dev branch is where development goes: `pr start`, slots, `tests --task` and matt-flow chains start from it, and
 PRs go into it. The staging branch is the publishing one: what lands in it is a release. Both default to the repo's
 main branch, so a project that sets nothing works as before. A branch must exist on origin (a missing one is
-reported with the `git push` that creates it), and `branches` takes only `dev` and `staging`. For now only the dev
-branch is used; staging is read and validated but nothing moves work from dev to staging yet (that is the release
-step, built next), so with dev apart from main a release still publishes main as it was. Plain pushes (the
+reported with the `git push` that creates it), and `branches` takes only `dev` and `staging`. A version is made on
+the staging branch (see Versions); nothing moves work from dev to staging yet (that is the release step, built
+next), so with dev apart from main a release still publishes main as it was. Plain pushes (the
 pre-push check) are allowed to main and the dev branch, not to a staging branch other than main.
+
+## Versions
+
+A project's versions are the core's: `versioning` in `_echo/config.json`, `{"scheme": S, "bump": "SCRIPT [ARG ..]"}`.
+
+- `semver` (default): X.Y.Z. The bump (`patch|minor|major`) comes from the caller (`--bump`), else from the bump
+  script: a `.py` inside `_echo/` that prints the bump, or nothing when there is nothing to release.
+- `calver`: `YYYY.MM.DD.N`, N counts the versions of the day from 1.
+- `counter`: 1, 2, 3 ...
+
+A version is the tag `v<version>`; the last one is the highest tag of the scheme reachable from HEAD (a tag on a
+side branch does not count).
+
+```
+python _echo/echo.py version next [--bump B]   # print the next version
+python _echo/echo.py version make [--bump B]   # on the staging branch: make it
+```
+
+Nothing to release (the bump script printed nothing): exit code 3, apart from a failure (1). `make`:
+
+1. Refuses, touching nothing, off the staging branch, with uncommitted changes, when HEAD already has a version,
+   and (with an origin) when the staging branch is behind origin's after `git fetch --tags`.
+2. Fires `echo:new-version VERSION BASE` (BASE: HEAD now): subscribers prepare the version (a version file, a
+   changelog) and may commit on top, any number of them; what they write they commit. A failure, or uncommitted
+   changes or new files left: nothing is tagged or pushed, and the message gives the exact commands that drop what
+   they left (`git reset --hard BASE && git clean -fd -- PATHS`); after them `make` can run again.
+3. Tags the resulting HEAD `v<version>` and pushes the staging branch and the tag to origin. A failed push: the
+   message gives the push and publish commands to run by hand. Refused as non-fast-forward (another clone pushed
+   staging after the fetch): the version cannot go there; the message says how to drop it (`git tag -d`, reset to
+   BASE, pull) and make it again.
+4. Fires `echo:version-published VERSION COMMIT` (the tagged commit, on origin by now): subscribers publish (a
+   GitHub release, a package). A failure: the message gives the command that reruns them,
+   `python _echo/echo.py trigger run echo:version-published -- VERSION COMMIT`.
+
+`make` pushes with the environment it was started with: run it as the account that may push to staging.
 
 ## Triggers and checks
 
@@ -155,7 +190,8 @@ script path relative to `_echo/`. Triggers are git hooks (`git:pre-commit`, `git
 events run by echo scripts: `echo:pre-pr` (before `pr open` pushes; a failure stops it), `echo:post-pr`
 (after the PR is opened), `echo:dictionary-changed` (an area or tag was added, described or removed; args
 `KIND ACTION NAME [--ref=ID]`), `echo:bundles-changed` (after a bundle install, upgrade or remove) and
-`echo:knowledge-changed` (the catalog's `set`; args `AREA TAG PATH REF`, TAG and REF may be empty).
+`echo:knowledge-changed` (the catalog's `set`; args `AREA TAG PATH REF`, TAG and REF may be empty) and
+`echo:new-version` and `echo:version-published` (`version make`; args `VERSION COMMIT`, see Versions).
 
 ```
 python _echo/echo.py trigger add git:pre-commit checks/max_file_lines.py 800
@@ -429,7 +465,8 @@ that starts makes sure Studio runs and is not older than its project's, and inst
 with autostart at logon (Windows `HKCU\...\Run`, Linux a systemd user unit or `crontab @reboot`, macOS a
 LaunchAgent). Runners beat to it every 10 s; the page lists them all, running or not, shows a project's runs in
 work and last events; its tasks as a filtered table and as a dependency graph, the backlog as a list of its own (newest first, closed items with their chain), each task's card with sections,
-fields, findings and log; open problems of the project in red on top; and starts, stops or forgets a runner. It listens on 127.0.0.1 only and
+fields, findings and log (draft tasks included); a tests tab (id, group, measured speed, state, actuality on dev, last run and
+its commit; sortable, by actuality first); open problems of the project in red on top; and starts, stops or forgets a runner. It listens on 127.0.0.1 only and
 refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details in `run studio --help`.
 
 ### Compress
@@ -490,6 +527,7 @@ install it.
 | `layout` | move the old shared files of `_echo/` into files of their own; after a merge, resolve the conflicts they give |
 | `migrate` | list what the project must change; exit 1 if anything |
 | `version` | installed echo version and the version the project migrated to |
+| `version next\|make [--bump B]` | the project's next version; `make`: on the staging branch `echo:new-version`, tag, push, `echo:version-published`; nothing to release: exit 3 |
 | `migrations [done]` | print the pending echo migrations (exit 1 if any); `done` marks them applied |
 | `new AREA [--tag T ..] [--file NAME.md]` | create `knowledge/AREA/TAG.md` per tag (or NAME.md with them all) |
 | `set AREA [--tag T] TEXT [--ref ID] [--file NAME.md]` | replace a common/tag text in its own file (or NAME.md); AREA `*` = any area |
@@ -533,7 +571,11 @@ like in any project. Its own rules:
 - `checks/echo_pr.py` (`echo:pre-pr`): a PR that changes `echo.py`, `echo_lib/` or `bundles/` adds
   `migrations/unreleased/<name>.md` (first line `bump: patch|minor|major`, then steps); a changed bundle has a
   new version; released migrations and `VERSION` change only on release.
-- `python _echo/echo.py run release` on main: the biggest bump gives the version, `unreleased/` moves to
-  `migrations/<version>/`, commit, tag `v<version>`, push.
+- Versions: `versioning` semver, the bump from `_echo/scripts/release.py bump` (the biggest bump of
+  `migrations/unreleased/`: major beats minor beats patch). `python _echo/echo.py run release` on the staging
+  branch (main) pulls and runs `version make` as `pr.gh_user`. echo's `echo:new-version` subscriber
+  (`release.py new-version`) moves `unreleased/` to `migrations/<version>/`, writes `VERSION`, refreshes `_echo/`
+  and commits; the core tags that commit and pushes; the `echo:version-published` subscriber (`release.py
+  published`) makes a GitHub release with the version's migrations as notes. Nothing in `unreleased/`: exit 3.
 
 Tests: `python -m tests` runs the suite in parallel (`python -m unittest` still works, one test at a time).

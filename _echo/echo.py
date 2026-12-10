@@ -35,7 +35,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--root", type=Path, help="project root (default: git toplevel of cwd)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("version", help="installed echo version and the version the project has migrated to")
+    s = sub.add_parser("version", help="installed echo version and the version the project has migrated to; "
+                       "`next`: the project's next version; `make`: make it on the staging branch "
+                       "(echo:new-version, tag, push, echo:version-published); nothing to release: exit 3")
+    s.add_argument("action", nargs="?", choices=["next", "make"])
+    s.add_argument("--bump", choices=versions.BUMPS, help="semver: the bump (default: versioning.bump's script)")
     s = sub.add_parser("migrations", help="print the pending echo migrations; exit 1 if any")
     s.add_argument("action", nargs="?", choices=["done"], help="mark them applied")
     for kind in ("area", "tag"):
@@ -177,6 +181,21 @@ def _migrations(proj, args) -> int:
     return 1
 
 
+def _version(proj, args) -> int:
+    try:
+        if args.action == "next":
+            print(versions.next_version(proj, args.bump))
+        elif args.action == "make":
+            version, commit = versions.make(proj, args.bump)
+            print(f"v{version} at {commit[:12]}")
+    except versions.NothingToRelease as e:
+        print(f"echo: {e}", file=sys.stderr)
+        return versions.NOTHING_EXIT
+    if not args.action:
+        print(f"echo {versions.installed(proj) or '?'}, migrated to {versions.migrated(proj) or '?'}")
+    return 0
+
+
 def _run_script(proj, args) -> int:
     path = proj.scripts_dir / f"{args.name}.py"
     if not path.exists():
@@ -208,7 +227,7 @@ def run(args) -> int:
             print(f"wrote {f}")
         return 0
     if args.cmd == "version":
-        print(f"echo {versions.installed(proj) or '?'}, migrated to {versions.migrated(proj) or '?'}")
+        return _version(proj, args)
     elif args.cmd in ("area", "tag"):
         _dictionary(proj, args)
     return 0

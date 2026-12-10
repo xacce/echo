@@ -1,10 +1,10 @@
 """Slots: N prepared git worktrees that tasks reserve. Run through `python _echo/echo.py run slots ...`.
 
-  init                         create the missing slots (prepared worktrees), detached at the main branch
+  init                         create the missing slots (prepared worktrees), detached at the dev branch
   status                       list slots, who holds them and the slot scripts
   prepare [--slot N]           run the `echo:slot-created` scripts again on free slots (after adding a script)
   reserve TASK [--branch B] [--base BASE]
-                               take a free slot, start branch B (default task/TASK) from the current main (or
+                               take a free slot, start branch B (default task/TASK) from the current dev branch (or
                                BASE); a branch B that exists on origin is continued
   reserve TASK --detach COMMIT take a free slot that is made and prepared already, at COMMIT without a branch
                                (borrowed for a while, e.g. to run tests in parallel)
@@ -38,6 +38,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+
+import pr  # noqa: E402  (bundle pr: slots includes it)
 
 DEFAULT_COUNT = 3
 COUNT_RE = re.compile(r"^\s*echo-slots:\s*(\d+)\s*$", re.M)
@@ -108,22 +111,12 @@ class Repo:
     def has_origin(self) -> bool:
         return "origin" in git("remote", cwd=self.main).split()
 
-    def main_branch(self) -> str:
-        head = git("symbolic-ref", "--short", "refs/remotes/origin/HEAD", cwd=self.main, check=False)
-        if head:
-            return head.split("/", 1)[1]
-        for name in ("main", "master"):
-            if git("rev-parse", "--verify", "--quiet", f"refs/heads/{name}", cwd=self.main, check=False):
-                return name
-        return git("branch", "--show-current", cwd=self.main)
-
     def base(self, fetch: bool = True) -> str:
-        branch = self.main_branch()
-        if not self.has_origin():
-            return branch
-        if fetch:
-            git("fetch", "-q", "origin", branch, cwd=self.main)
-        return f"origin/{branch}"
+        """What a task branch starts from: the dev branch (origin's copy when there is origin)."""
+        try:
+            return pr.base(self.main, fetch)
+        except pr.PrError as e:
+            raise SlotError(str(e))
 
     def worktrees(self) -> set[Path]:
         lines = git("worktree", "list", "--porcelain", cwd=self.main).splitlines()
@@ -240,13 +233,13 @@ def reserve(repo: Repo, task: str, branch: str | None, base_branch: str | None =
     if detach:
         return borrow(repo, task, detach)
     branch = branch or f"task/{task}"
-    base = repo.base()
     if base_branch:
-        if repo.has_origin():
-            git("fetch", "-q", "origin", base_branch, cwd=repo.main)
-            base = f"origin/{base_branch}"
-        else:
-            base = base_branch
+        try:
+            base = pr.fetch_base(repo.main, base_branch)
+        except pr.PrError as e:
+            raise SlotError(str(e))
+    else:
+        base = repo.base()
     remote = repo.has_origin() and git("ls-remote", "--heads", "origin", branch, cwd=repo.main, check=False)
     if remote:
         git("fetch", "-q", "origin", branch, cwd=repo.main)

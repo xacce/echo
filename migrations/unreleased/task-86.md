@@ -1,6 +1,6 @@
 bump: minor
 
-Bundle `tests` 8, `tests-python` 5, `tests-dotnet` 3, `matt-flow` 13, `studio` 7: tests know their groups. An
+Bundle `tests` 9, `tests-python` 5, `tests-dotnet` 3, `matt-flow` 14, `studio` 7: tests know their groups. An
 adapter's `list` may report `group` (tests-python: the class; tests-dotnet: the fixture class; without it each test
 is its own). A parallel run hands whole groups to parts, never splits one; a group with an exclusive member runs in
 the exclusive pass, whole. Each measured group's cost is printed (wall time and its tests' sum; the ratio when the

@@ -199,7 +199,24 @@ class MattFlowTests(unittest.TestCase):
         self.assertTrue({"task1.txt", "test_task1.txt", "task4.txt"} <= set(files))
         self.assertEqual(self.task(3)["fields"]["rounds"], 2)
         self.assertEqual(self.task(1)["fields"]["merged"], True)
+        self.assertEqual(self.task(4)["fields"]["merged"], True)  # the OK check merged its work too
         self.assertIn("owner notes", [s["name"] for s in self.task(1)["sections"]])  # the check's notes
+
+    def test_migration_retypes_an_open_human_check_task(self):
+        old = "human" + "-check"  # the type before the owner-check rename
+        wid = json.loads(self.run_echo("tasks", "add", "Old work", "--type", "work", "--field", "chain=chain/old",
+                                       "--json"))["id"]
+        for status in ("open", "work", "done"):
+            self.run_echo("tasks", "move", str(wid), status)
+        cid = json.loads(self.run_echo("tasks", "add", "Old check", "--type", old, "--field", f"work={wid}",
+                                       "--dep", str(wid), "--json"))["id"]
+        self.run_echo("tasks", "move", str(cid), "open")  # a check left open before the rename
+        # The migration step (migrations/unreleased/task-77.md): the old type becomes owner-check.
+        self.run_echo("tasks", "edit", str(cid), "--type", "owner-check")
+        self.assertEqual(self.task(cid)["type"], "owner-check")
+        log = self.run_echo("runner", "start", "--once")
+        self.assertEqual(self.task(cid)["status"], "done", log)
+        self.assertEqual(self.task(cid)["fields"]["merged"], True)  # OK: the check finished and merged the work
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
@@ -326,6 +343,28 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertNotIn("pick tests", [s["name"] for s in self.task(1)["sections"]])
         # the task's tests; the project's (killed in z1); the picked one; the chain's slow ones
         self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "b1 z1", "b1", "s1"])
+
+
+class RenameTests(unittest.TestCase):
+    """The owner-check rename: the old name survives only in migrations."""
+
+    OLD = ("human" + "-check", "human" + " check")
+
+    def test_no_old_check_name_outside_migrations(self):
+        hits = []
+        for d, dirs, files in os.walk(SOURCE):
+            rel = Path(d).relative_to(SOURCE)
+            dirs[:] = [x for x in dirs if x not in (".git", "__pycache__") and not
+                       (rel in (Path("."), Path("_echo")) and x == "migrations")]
+            for name in files:
+                p = Path(d) / name
+                if p.suffix not in (".py", ".md", ".json", ".jsonl", ".txt", ".toml", ".yml", ".yaml", ".sh",
+                                    ".ps1"):
+                    continue
+                text = p.read_text(encoding="utf-8", errors="ignore").lower()
+                if any(old in text for old in self.OLD):
+                    hits.append((p.relative_to(SOURCE)).as_posix())
+        self.assertEqual(hits, [])
 
 
 if __name__ == "__main__":

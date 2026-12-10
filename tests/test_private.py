@@ -10,7 +10,7 @@ from pathlib import Path
 from catalog_lib import index
 from echo_lib.install import install
 from echo_lib.project import Project
-from tests.helpers import git, make_git_dir
+from tests.helpers import git, make_git_dir, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 TEAM = {"CLAUDE.md": "team rules\n", "AGENTS.md": "team agents\n", "game/CLAUDE.md": "nested rules\n"}
@@ -145,6 +145,7 @@ class PrivateModeTests(unittest.TestCase):
         self.assertIn("slot 2", r.stdout)
         self.assertNotIn("slot 3", r.stdout)
 
+    @tags("medium")
     def test_team_hooks_path_gets_no_stubs(self):
         hooks = self.repo / ".githooks"
         hooks.mkdir()

@@ -23,7 +23,7 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - **Group**: tests the framework runs together with one preparation (an NUnit fixture, a unittest class, a Rust
   test binary, a Unity assembly). The adapter reports it.
 - **Filler**: tests picked automatically into the time a run has left.
-- **Owner check**: the `human-check` stage renamed (see below).
+- **Owner check**: the stage that reads the work as the person who will own the code (see below).
 
 ## Decisions
 
@@ -99,12 +99,12 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - The runner makes a draft "make the tests faster" when fast and medium take over 70% of the release budget, or
   when groups' overhead grows.
 
-### Owner check (was `human-check`)
+### Owner check
 
 The stage is an agent that reads the work as the person who will own the code and writes OK or CHANGES with
 notes. The notes reach the work agent as a teammate's words (the wording rule in tasks.md stays). No person is
-involved; the old name said otherwise. Rename everywhere: task type `owner-check`, the work task's section
-`owner notes`, docs and knowledge. It also merges the work's PR into the chain's branch, as now.
+involved. It is task type `owner-check`, and its notes go into the work task's section `owner notes`. It also
+merges the work's PR into the chain's branch, as now.
 
 ### Studio
 

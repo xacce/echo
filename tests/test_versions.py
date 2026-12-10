@@ -222,7 +222,7 @@ class EchoReleaseTests(unittest.TestCase):
         git(repo, "push", "-q", "origin", branch, f"v{old}")
         tools = make_git_dir(self, commit=False)
         write(tools / "gh.py", FAKE_GH)
-        env = {**os.environ, "ECHO_GH": str(tools / "gh.py"), "FAKE_GH_LOG": str(tools / "gh.log")}
+        env = {**os.environ, "ECHO_ROOT": str(repo), "ECHO_GH": str(tools / "gh.py"), "FAKE_GH_LOG": str(tools / "gh.log")}
 
         new = versions.bumped(old, "minor")
         r = out(sys.executable, "_echo/scripts/release.py", cwd=repo, env=env)
@@ -238,7 +238,7 @@ class EchoReleaseTests(unittest.TestCase):
         self.assertTrue(published.startswith(f"release create v{new} --verify-tag --title v{new}\n"), published)
         self.assertIn("### a\n\nRun bundle upgrade.", published)
         self.assertIn("### b\n\nRename x.", published)
-        self.assertEqual(out(sys.executable, "_echo/scripts/release.py", "bump", cwd=repo).stdout.strip(), "")
+        self.assertEqual(out(sys.executable, "_echo/scripts/release.py", "bump", cwd=repo, env=env).stdout.strip(), "")
         git(repo, "commit", "-q", "--allow-empty", "-m", "no migration")
         again = out(sys.executable, "_echo/scripts/release.py", cwd=repo, env=env)
         self.assertNotEqual(again.returncode, 0)

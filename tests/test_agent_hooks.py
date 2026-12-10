@@ -84,7 +84,9 @@ class HookPlacementTests(unittest.TestCase):
                 {"hooks": [{"type": "command", "command": "echo my prompt"}]},  # the project's own, same event
             ]
             data["hooks"]["PreToolUse"] = [{"hooks": [{"type": "command", "command": "echo foreign"}]}]
-            (self.root / name).write_text(json.dumps(data, indent=2), encoding="utf-8")
+            # a Windows team's file: BOM and CRLF, kept through the upgrade
+            raw = b"\xef\xbb\xbf" + json.dumps(data, indent=2).replace("\n", "\r\n").encode("utf-8")
+            (self.root / name).write_bytes(raw)
         rec = bundles.load_record(self.proj)
         rec["catalog"]["version"] = "8"
         rec["catalog"]["items"][f"hook:{shlex.join(['UserPromptSubmit', '', 'hook prompt'])}"] = "present"
@@ -93,6 +95,9 @@ class HookPlacementTests(unittest.TestCase):
         out = bundles.upgrade(self.proj, SOURCE / "bundles")
         self.assertIn("upgraded catalog 8 -> 9", out)
         for name in local.HOOK_FILES:
+            raw = (self.root / name).read_bytes()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), name)  # BOM kept
+            self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"), name)  # CRLF kept
             data = read(self.root / name)
             # echo's per-prompt hook is gone; the project's own UserPromptSubmit hook stays
             self.assertEqual(commands(data, "UserPromptSubmit"), ["echo my prompt"], name)

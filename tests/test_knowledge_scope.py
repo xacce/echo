@@ -1,6 +1,9 @@
 """The matt-flow and tests knowledge tells an agent only what it does: the pipeline's budgets, rounds and test
 gates are docs/design/, not the text an agent reads (task 212)."""
 
+import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -52,6 +55,35 @@ class TestsKnowledgeTests(unittest.TestCase):
     def test_the_rules_for_writing_tests_stay(self):
         for kept in ("speed", "new test", "load", "exclusive", "staging", "group", "cleanup"):
             self.assertIn(kept, self.starts)
+
+
+class PromptTests(unittest.TestCase):
+    """What an agent is served: no pipeline text, and the lines it needs are there."""
+
+    def prompt(self, *args: str) -> str:
+        env = {**os.environ, "ECHO_ROOT": str(SOURCE)}
+        r = subprocess.run([sys.executable, str(SOURCE / "_echo/echo.py"), "--root", str(SOURCE), "prompt",
+                            "--no-count", *args], capture_output=True, text=True, encoding="utf-8", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_the_tasks_plan_prompt_has_no_pipeline(self):
+        text = self.prompt("--area", "tasks.plan")
+        for gone in ("99 rounds", "5 min", "10 min", "3 min", "mattflow pick", "budget_end", "budget_pick",
+                     "budget_release", "filler", "tests-refresh", "make the tests faster", "actuality"):
+            self.assertNotIn(gone, text)
+        self.assertIn("task: own slot + branch; test wishes; green -> PR -> chain branch; owner check merges", text)
+        self.assertIn("agents !run tests: build + `run tests lint`; very-slow (measured) runs only as the task's "
+                      "own tests", text)
+
+    def test_the_tests_tag_prompt_has_no_pipeline(self):
+        text = self.prompt("--tag", "tests")
+        for gone in ("budget: run over", "actuality: 0..1", "merge: after merging", "filler: `run",
+                     "tests merged"):
+            self.assertNotIn(gone, text)
+        for kept in ("speed: measured", "too-slow (over the NEXT speed's limit", "new test: put into existing group",
+                     "cleanup: test cleans up after itself"):
+            self.assertIn(kept, text)
 
 
 class MigrationNoteTests(unittest.TestCase):

@@ -263,7 +263,7 @@
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "10"
+  "version": "11"
  },
  "tests-python": {
   "includes": [

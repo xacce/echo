@@ -93,6 +93,19 @@ class CompressTests(unittest.TestCase):
         self.assertEqual([(t["type"], t["status"]) for t in self.tasks()], [("compress", "done"), ("keys", "done")])
         self.assertNotIn("tier", self.tasks()[0]["fields"])  # the type brings its model: no tier on the task
 
+    def test_a_bad_setting_is_refused_before_a_task_exists(self):
+        cfg = json.loads((self.repo / "_echo/config.json").read_text(encoding="utf-8"))
+        cfg["compress"] = {"agent": "script"}  # an agent alone: the model is missing
+        (self.repo / "_echo/config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        env = {**os.environ, "MODEL_SILENT": str(self.silent)}
+        for k in ("ECHO_ROOT", "ECHO_TASK_SCOPE"):
+            env.pop(k, None)
+        r = subprocess.run([sys.executable, "_echo/echo.py", "run", "compress", "add", "Some text."], cwd=self.repo,
+                           capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("alone", r.stderr)  # refused now, not when the task's prepare runs mid-chain
+        self.assertEqual(self.tasks(), [])
+
     def test_accepted_hint_joins_the_text_there(self):
         self.echo("set", "billing", "Old rule here. More.")
         self.run_once()  # its compress and keys tasks

@@ -81,6 +81,7 @@ def config() -> dict:
 # --- making tasks ---
 
 def add(text: str, then: list[list[str]], title: str = "") -> str:
+    config()  # a bad `compress` setting is refused here, not when the task's prepare runs
     tid = tasks("add", title or f"compress: {' '.join(text.split())[:60]}", "--type", "compress", "--body", text,
                 "--field", f"then={json.dumps(then, ensure_ascii=False)}")
     tasks("release", tid)
@@ -193,7 +194,12 @@ def main(argv: list[str]) -> int:
             finish(data["task"], data["run"])
         return 0
     if argv[:1] == ["changed"]:
-        changed(argv[1], argv[2], argv[3])
+        try:
+            config()  # a bad `compress` setting is refused here, not when a task's prepare runs
+            changed(argv[1], argv[2], argv[3])
+        except Failed as e:
+            print(f"compress: {e}", file=sys.stderr)
+            return 1
         return 0
     p = argparse.ArgumentParser(prog="compress", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)

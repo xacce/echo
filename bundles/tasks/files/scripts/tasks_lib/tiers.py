@@ -18,13 +18,13 @@ def config(root: Path) -> dict:
 
 
 def example(cfg: dict) -> str:
-    """The tiers block to add: the old `runner.agent` and `runner.model` (read before tiers existed) for every tier
-    when the project has them, else claude haiku, sonnet and opus."""
+    """The tiers block to add: junior stays the cheap claude haiku (it filters the findings and compresses
+    knowledge), middle and senior take the old `runner.agent`/`runner.model` (read before tiers existed) when the
+    project has them, else claude sonnet and opus."""
     run = cfg.get("runner") if isinstance(cfg.get("runner"), dict) else {}
-    if run.get("agent") and run.get("model"):
-        pairs = {t: (run["agent"], run["model"]) for t in TIERS}
-    else:
-        pairs = {"junior": ("claude", "haiku"), "middle": ("claude", "sonnet"), "senior": ("claude", "opus")}
+    old = (run["agent"], run["model"]) if run.get("agent") and run.get("model") else None
+    pairs = {"junior": ("claude", "haiku"), "middle": old or ("claude", "sonnet"),
+             "senior": old or ("claude", "opus")}
     return json.dumps({"tiers": {t: {"agent": a, "model": m} for t, (a, m) in pairs.items()}})
 
 
@@ -34,15 +34,17 @@ def load(root: Path) -> dict[str, dict]:
     cfg = config(root)
     p = Path(root) / "_echo" / "config.json"
     tiers = cfg.get("tiers")
+    run = cfg.get("runner") if isinstance(cfg.get("runner"), dict) else {}
     left = " (`runner.agent` and `runner.model` are not read any more: this block is built from them)" \
-        if isinstance(cfg.get("runner"), dict) and cfg["runner"].get("agent") else ""
+        if run.get("agent") or run.get("model") else ""
+    why = " `junior` filters the findings and compresses knowledge unless those name their own model: keep it cheap."
     if not isinstance(tiers, dict):
-        raise TaskError(f"{p} defines no model tiers. Add, for example, {example(cfg)}{left}")
+        raise TaskError(f"{p} defines no model tiers. Add, for example, {example(cfg)}{left}.{why}")
     for name in TIERS:
         t = tiers.get(name)
         if not isinstance(t, dict) or not t.get("agent") or not t.get("model"):
             raise TaskError(f"{p}: tier {name!r} is missing or has no agent and model. Each of "
-                            f"{', '.join(TIERS)} needs {{\"agent\": ..., \"model\": ...}}, for example {example(cfg)}")
+                            f"{', '.join(TIERS)} needs {{\"agent\": ..., \"model\": ...}}, for example {example(cfg)}.{why}")
     return {name: {"agent": str(tiers[name]["agent"]), "model": str(tiers[name]["model"])} for name in TIERS}
 
 
@@ -77,6 +79,19 @@ def fallbacks(fields: dict) -> list[dict]:
             raise TaskError(f"fallback {fb!r}: name the agent and its model, \"agent:model\"")
         out.append({"agent": str(fb["agent"]), "model": str(fb["model"]), "effort": fb.get("effort")})
     return out
+
+
+def assigned_model(root: Path, fields: dict) -> str | None:
+    """The model the task runs with: its direct pair's, else its tier's; None when it names neither (or the config
+    cannot give one)."""
+    try:
+        given = pair(fields)
+        if given:
+            return given[1]
+        tier = fields.get("tier")
+        return resolve(root, str(tier))["model"] if tier else None
+    except TaskError:
+        return None
 
 
 def check_given(root: Path, fields: dict, own: bool = False) -> None:

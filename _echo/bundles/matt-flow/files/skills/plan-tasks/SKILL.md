@@ -65,7 +65,9 @@ owner check of a task is never below middle, whatever the task's tier: it is the
 junior's work is not checked by a junior. A task that needs a particular agent and model may name both directly
 (`agent` and `model`) instead of a tier, never one of them alone and never together with a tier; the pair applies
 to the work only, its owner check is tier middle (whoever wants another reviewer sets the check's fields by hand
-after the plan).
+after the plan). The chain-end task, the one that fixes what the slow tests found and opens the PR, has the plan's
+own `tier` (default `senior`), never below the highest task's: a chain of senior tasks is not closed by a middle
+model.
 
 ## 5. Write each task
 
@@ -75,7 +77,8 @@ after the plan).
   decisions from the spec that matter here.
 - **test_wishes**: which behaviours the tests should pin down, the edge cases first. The agent gets them after it
   hands the work in, and then writes the tests.
-- Optional **effort** and **fallback** when the task needs them.
+- Optional **effort** and **fallback** when the task needs them; a fallback names its own agent and model,
+  `"agent:model"`.
 
 ## 6. Show the user
 
@@ -87,9 +90,10 @@ before that.
 ## 7. Make the tasks
 
 Only after the user's yes. Write the plan to a temporary file and run it. `unit` is the text you showed in step 2
-and the user agreed with; every task has a `tier`:
+and the user agreed with; every task has a `tier`; the plan's own `tier` (optional, default `senior`) is the
+chain-end task's:
 
-    {"name": "login", "title": "Login", "unit": "One result: ... One check: ... Reach: ...", "tasks": [
+    {"name": "login", "title": "Login", "unit": "One result: ... One check: ... Reach: ...", "tier": "senior", "tasks": [
       {"key": "api", "title": "Login API", "tier": "middle", "body": "...", "test_wishes": "..."},
       {"key": "form", "title": "Login form", "tier": "junior", "body": "...", "test_wishes": "...", "after": ["api"]}
     ]}

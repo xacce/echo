@@ -10,9 +10,12 @@
   backlog reopen ID                 a closed item lies there again
   backlog adopt                     tasks labelled `backlog` before the backlog existed become items (see below)
   release ID [--dynamic]            the task and every draft it depends on: draft -> open (the runner's pool); refused
-                                    while one of them has no model (see `add`), nothing is moved then
+                                    while one of them has no model (see `add`) or the config has no tiers, nothing is
+                                    moved then
   tier-missing TIER                 give TIER to every draft, open, repeat or blocked task that has no model (made
-                                    before tiers existed); backlog items and types with their own model are left alone
+                                    before tiers existed), rewrite a fallback that names an agent alone with the
+                                    model it inherited, and list what still needs a person; backlog items and types
+                                    with their own model are left alone
   chain ID [static|dynamic]         the mode of the chain released with ID; sets it (not from a task run)
   show ID [--all]                   the task: fields, sections, findings, time per status
   list [--status S] [--label L] [--type T] [--area A] [--dep-of ID] [--text X] [--ready] [--backlog]
@@ -63,7 +66,7 @@ sys.path.insert(0, str(HERE))
 
 from tasks_lib.hooks import fire, move, warn  # noqa: E402
 from tasks_lib.store import BACKLOG, CLOSED, CLOSED_BY, GONE, POOL, START, Store, TaskError, main_checkout  # noqa: E402
-from tasks_lib.tiers import TIERS, check_given  # noqa: E402
+from tasks_lib.tiers import TIERS, assigned_model, check_given, fallbacks, load  # noqa: E402
 
 
 def checkout() -> Path:
@@ -251,7 +254,7 @@ def run(args, root: Path, store: Store) -> int:
             if not sep:
                 raise TaskError(f"--field {kv!r}: expected KEY=VALUE")
             fields[k] = parse_value(v)
-        if args.tier:
+        if args.tier and not (args.backlog or BACKLOG in args.label):  # an item never runs: no model on it
             fields["tier"] = args.tier
         if not (args.backlog or BACKLOG in args.label):  # an item is never run: it has no model
             check_given(root, fields, args.type in store.workflow.own_model)
@@ -281,6 +284,8 @@ def run(args, root: Path, store: Store) -> int:
         emit(args, {"id": args.id, "from": old, "to": args.status}, f"#{args.id}: {old} -> {args.status}")
     elif c == "release":
         ids = store.release_order(args.id)
+        if ids:
+            load(root)  # the config is always required: refuse here, not at `runner start`
         for tid in ids:  # all of them first: a refusal moves none
             task = store.get(tid)
             if BACKLOG not in task["labels"]:
@@ -293,24 +298,42 @@ def run(args, root: Path, store: Store) -> int:
         store.released(args.id, "dynamic" if args.dynamic else "static")
         emit(args, ids, f"released: {' '.join('#' + str(t) for t in ids)}" if ids else "nothing to release")
     elif c == "tier-missing":
-        done = []
+        load(root)  # the tiers give the models the fallbacks inherit: no config, no command
+        given, rewrote, left = [], [], []
         for task in store.find(statuses=["draft", "open", "repeat", "blocked"]):
-            f = task["fields"]
-            if (BACKLOG in task["labels"] or task["type"] in store.workflow.own_model
-                    or f.get("tier") or f.get("agent") or f.get("model")):
+            if BACKLOG in task["labels"] or task["type"] in store.workflow.own_model:
                 continue
-            store.field(task["id"], "tier", args.tier)
-            done.append(task["id"])
-        bare = [task["id"] for task in store.find(statuses=["draft", "open", "repeat", "blocked"])
-                if BACKLOG not in task["labels"] and any(
-                    (":" not in x) if isinstance(x, str) else not (isinstance(x, dict) and x.get("model"))
-                    for x in task["fields"].get("fallback") or [])]
-        text = (f"tier {args.tier} given to: {' '.join('#' + str(t) for t in done)}" if done
+            fields = dict(task["fields"])
+            if not (fields.get("tier") or fields.get("agent") or fields.get("model")):
+                store.field(task["id"], "tier", args.tier)
+                fields["tier"] = args.tier
+                given.append(task["id"])
+            model = assigned_model(root, fields)
+            if model and fields.get("fallback"):
+                # a fallback made before tiers names an agent alone: it inherited the task's model
+                fb = []
+                for x in fields["fallback"]:
+                    if isinstance(x, dict):
+                        fb.append(f"{x['agent']}:{model}" if x.get("agent") and not x.get("model") else x)
+                    elif isinstance(x, str) and x and ":" not in x:
+                        fb.append(f"{x}:{model}")
+                    else:
+                        fb.append(x)
+                if fb != fields["fallback"]:
+                    store.field(task["id"], "fallback", fb)
+                    fields["fallback"] = fb
+                    rewrote.append(task["id"])
+            try:
+                check_given(root, fields)
+            except TaskError as e:
+                left.append((task["id"], str(e)))
+        text = (f"tier {args.tier} given to: {' '.join('#' + str(t) for t in given)}" if given
                 else "every task has a model already")
-        if bare:  # an old `fallback` names an agent alone: such a task waits with a problem until it is fixed
-            text += ("\nfallback entries without a model (name each 'agent:model'): "
-                     + " ".join(f"#{t}" for t in bare))
-        emit(args, done, text)
+        if rewrote:
+            text += f"\nfallbacks rewritten with their model: {' '.join('#' + str(t) for t in rewrote)}"
+        if left:  # what `release` refuses: the same check, so this list is what it would say
+            text += "\nneeds a person: " + "; ".join(f"#{tid}: {why}" for tid, why in left)
+        emit(args, given, text)
     elif c == "chain":
         mode = store.chain(args.id, args.mode)
         emit(args, {"root": args.id, "mode": mode}, f"chain #{args.id}: {mode}")
@@ -359,7 +382,10 @@ def change(args, store: Store) -> None:
             raise TaskError("give a VALUE or --remove")
         if args.key == "tier" and not args.remove and args.value not in TIERS:
             raise TaskError(f"unknown tier {args.value!r}: one of {', '.join(TIERS)}")
-        store.field(args.id, args.key, None if args.remove else parse_value(args.value), args.remove)
+        value = None if args.remove else parse_value(args.value)
+        if args.key == "fallback" and not args.remove:  # the same rule as `add`: a fallback names its model
+            fallbacks({args.key: value})
+        store.field(args.id, args.key, value, args.remove)
     elif c == "section":
         text = None if args.remove else read_text(args.text)
         store.section(args.id, args.name, text, args.opens_at, args.append)

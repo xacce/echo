@@ -257,12 +257,14 @@ print(json.dumps([agent_chain({{"id": 1, "fields": {{"tier": t}}}}, {{}}, root)[
         texts = [x["text"] for x in json.loads(self.echo("problems", "list", "--json").stdout)]
         self.assertEqual(len(texts), 1)
         self.assertIn("task #1: it has no tier and no agent and model", texts[0])
+        self.assertEqual(json.loads(self.echo("problems", "list", "--json").stdout)[0]["source"], "runner:model")
         self.run_once()  # a restart: the same problem is not added again
         self.assertEqual(len(json.loads(self.echo("problems", "list", "--json").stdout)), 1)
         self.tasks("field", "1", "tier", "junior")
         self.run_once()
         self.assertEqual((len(self.calls()), self.task(1)["status"]), (1, "done"))
         self.assertEqual(json.loads(self.echo("problems", "list", "--json").stdout), [])  # closed with the fix
+        self.assertIsNone(self.task(1)["fields"].get("model_wait"))  # and its marker goes
 
     def test_an_agent_alone_is_no_model(self):
         self.add("A")

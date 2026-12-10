@@ -22,7 +22,8 @@ the runner look gone. All its state is in the tasks database, so a restart conti
   There is no default agent or model: without all three tiers in the config the runner does not start (the message
   has the block to add, built from an old `runner.agent` and `runner.model` when there are any); a task with neither
   a tier nor an agent and model, or with only an agent or only a model, waits in `open` with a problem
-  (`run problems list`) until it is given one. A fallback names its own agent and model, "agent:model".
+  (`run problems list`, source `runner:model`) until it is given one. A fallback names its own agent and model,
+  "agent:model".
 - Type scripts: `{"types": {"TYPE": "scripts/x.py"}}` in `_echo/scripts/tasks.d/*.json`. Called as
   `python x.py prepare|finish` with JSON on stdin: prepare gets {task, deps, message, attempt} and prints JSON
   {input?, agent?, model?, effort?, cwd?, env?, wait?} (input default: the task itself; wait: ask again

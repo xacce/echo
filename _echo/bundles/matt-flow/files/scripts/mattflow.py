@@ -7,18 +7,19 @@ back to the agent's session.
     python _echo/echo.py run mattflow pick TASK ID ...    the tests a work task's agent chose to run instead of the
                                                           project's (when those did not fit the budget)
 
-Plan file: {"name": "login", "title": "Login", "unit": "the unit of work the user agreed on", "tasks": [{"key":
-"api", "title": "...", "tier": "middle", "body": "what to build, how we know it is done", "test_wishes": "...",
-"after": ["other key"]}]}. `unit` (a text) and a model for every task are required, or the plan is refused: a `tier`
-(junior, middle or senior: `"tiers"` in _echo/config.json) or a direct `agent` and `model`; optional `effort`,
-`fallback`; a tier and a direct agent/model together are refused. The unit goes into every work task and the last task
-as the section `unit`; the owner check reads it too.
+Plan file: {"name": "login", "title": "Login", "unit": "the unit of work the user agreed on", "tier": "senior",
+"tasks": [{"key": "api", "title": "...", "tier": "middle", "body": "what to build, how we know it is done",
+"test_wishes": "...", "after": ["other key"]}]}. `unit` (a text) and a model for every task are required, or the
+plan is refused: a `tier` (junior, middle or senior: `"tiers"` in _echo/config.json) or a direct `agent` and
+`model`; optional `effort`, `fallback`; a tier and a direct agent/model together are refused. The plan's own `tier`
+(default senior) is the chain-end task's, never below the highest task's. The unit goes into every work task and the
+last task as the section `unit`; the owner check reads it too.
 Every task becomes a `work` task, a `tests` task after it and an `owner-check` task after that (both with the field
 `work`); a task with `after` depends on the owner checks of those tasks; a `tests-slow` task depends on every owner
 check and the last `chain-end` task on it. Branch: chain/<name>. The owner check has its work's tier, at least middle
 (a junior's work is not checked by a junior; a direct agent and model apply to the work only, its check is
-tier middle); the chain-end task has tier
-middle; tests and tests-slow bring their own model (`own_model` in tasks.d).
+tier middle); the chain-end task has the plan's `tier` (default senior) and never less than any task's;
+tests and tests-slow bring their own model (`own_model` in tasks.d).
 
 Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepare|finish` with JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -74,7 +75,7 @@ NEVER = "very-slow"  # tests of this speed run here only as a work task's own te
 TESTS_AGENT = HERE / "mattflow_tests.py"
 BUDGET, BUDGET_PICK = 300, 180  # seconds: a tests run over it is killed
 OVER = 3  # `tests run` exit code: over the budget
-END_TIER = "middle"  # the chain-end task: no plan task to take a model from
+END_TIER = "senior"  # the chain-end task's tier, at least the highest of the plan; the plan may set "tier"
 CHECK_MIN = "middle"  # the owner check is the one who catches weak work: never weaker than this
 SHORT_TTL = "5m"  # one-prompt tasks: the cache is not read again an hour later
 IGNORED = ("_echo/hits.jsonl", "_echo/hits/")  # echo's usage stats: the old file, the branches' files
@@ -143,6 +144,8 @@ def plan(path: Path) -> dict:
         raise FlowError("task keys must be unique")
     if not str(p.get("unit") or "").strip():
         raise FlowError('the plan needs "unit": the unit of work derived and agreed with the user (plan-tasks skill)')
+    if p.get("tier") is not None and p["tier"] not in TIERS:
+        raise FlowError(f'the plan\'s "tier" is {p["tier"]!r}; one of {", ".join(TIERS)}')
     for t in items:
         direct = bool(t.get("agent") or t.get("model"))
         if t.get("tier") is None and not (t.get("agent") and t.get("model")):
@@ -154,6 +157,7 @@ def plan(path: Path) -> dict:
             raise FlowError(f"task {t['key']!r}: unknown tier {t['tier']!r}; one of {', '.join(TIERS)}")
     try:
         load_tiers(root())  # the chain-end task has a tier: refuse before a half chain is made
+        findings_model(config())  # a lone findings_agent or findings_model would block a work task later
     except TaskError as e:
         raise FlowError(str(e)) from None
     for t in items:
@@ -175,6 +179,7 @@ def plan(path: Path) -> dict:
     for k in keys:
         visit(k)
     unit = str(p["unit"]).strip()
+    end_tier = max([p.get("tier") or END_TIER] + [t["tier"] for t in items if t.get("tier")], key=TIERS.index)
     name = slug(p.get("name") or p.get("title") or "")
     chain = f"chain/{name}"
     label = f"chain:{name}"
@@ -211,7 +216,7 @@ def plan(path: Path) -> dict:
         slow_args += ["--dep", str(m["check"])]
     slow = tasks(*slow_args)["id"]
     end = tasks("add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
-                "--field", f"chain={chain}", "--tier", END_TIER, "--body", f"Bring {chain} to main.",
+                "--field", f"chain={chain}", "--tier", end_tier, "--body", f"Bring {chain} to main.",
                 "--dep", str(slow))["id"]
     tasks("section", str(end), "unit", unit)
     return {"chain": chain, "slow": slow, "end": end, "tasks": made,

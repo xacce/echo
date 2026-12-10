@@ -321,7 +321,7 @@ echo's own task system; tag `tasks` and its skill tell agents how to use it. Thr
 | `add TITLE --tier junior\|middle\|senior [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]` | make a draft task, print its id; refused without a tier or a direct `--field agent=A --field model=M` (a backlog item needs none) |
 | `backlog TITLE [--body TEXT]` / `backlog close ID --by CHAIN` / `backlog reopen ID` / `list --backlog` | write into the backlog; close an item into the chain made from it (status `closed`); undo that; the items still lying there, newest first |
 | `backlog adopt` | tasks labelled `backlog` before the backlog existed become items |
-| `release ID` | the task and every draft it depends on go to `open`, the runner's pool; refused, moving none, while one of them has no model |
+| `release ID` | the task and every draft it depends on go to `open`, the runner's pool; refused, moving none, while one of them has no model or the config has no tiers |
 | `show ID` / `list [--status S] [--label L] [--type T] [--text X] [--ready]` | read; `--ready`: open, dependencies done |
 | `move ID STATUS [--reason R]` | change the status; only allowed moves (`statuses` lists them) |
 | `dep ID ON`, `label`, `area`, `field ID KEY VALUE`, `section ID NAME TEXT [--opens-at S]`, `edit` | change a task |
@@ -347,11 +347,15 @@ Model tiers: `tiers` in `_echo/config.json` defines the agent and model of `juni
 (`{"tiers": {"junior": {"agent": "claude", "model": "haiku"}, "middle": {...}, "senior": {...}}}`); a project without
 them gets a clear error. A task made for an agent has a tier (the field `tier`) or a direct `agent` and `model`;
 `run tasks add`, `run tasks release` and `mattflow plan` refuse otherwise, and the runner resolves the tier when it
-starts the task; it does not start without the three tiers, and a task with no model waits in `open` with a problem. The
-agent and the model come together from one place, the tier or the task's own pair, never mixed. Tasks made before tiers
-existed: `run tasks tier-missing middle`. A task type whose `prepare` names the model (`own_model` in `tasks.d`: compress
-and the matt-flow tests types) needs none; the make-it-faster and the chain-end task have tier `middle`, an owner check
-has its work's tier but at least `middle`.
+starts the task; it does not start without the three tiers, and a task with no model waits in `open` with a problem
+(source `runner:model`). The three tiers are always required; a direct pair is a per-task override, so `release`
+refuses a chain whose project has no tiers too. The agent and the model come together from one place, the tier or the
+task's own pair, never mixed. A fallback names its own agent and model, `agent:model`. Tasks made before tiers
+existed: `run tasks tier-missing middle` gives a tier to the ones without a model, rewrites a fallback that named an
+agent alone with the model it inherited, and lists what still needs a person. A task type whose `prepare` names the
+model (`own_model` in `tasks.d`: compress and the matt-flow tests types) needs none; the make-it-faster task has tier
+`middle`, an owner check has its work's tier but at least `middle`, and the chain-end task has the plan's `tier`
+(default `senior`), never below any of its tasks.
 
 ### Matt's workflow
 
@@ -359,7 +363,8 @@ has its work's tier but at least `middle`.
 then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.json`). `plan-tasks` first derives the
 unit of work (one result, one check, its reach) and shows it, merges before it splits, lets same-code-path tasks merge,
 puts `after` only between tasks on the same functions, gives each task a tier and makes nothing before the user's yes;
-the plan file needs `unit` and a `tier` (or `agent` and `model`) per task; the unit is written into each work task, where
+the plan file needs `unit` and a `tier` (or `agent` and `model`) per task, and may name the chain-end's `tier` (default
+senior, never below its tasks); the unit is written into each work task, where
 its agent and its owner check read it. Released and run by the runner: each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then
 uncommitted changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each
 work task runs the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow

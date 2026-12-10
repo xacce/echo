@@ -108,6 +108,8 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.out("add", "Direct", "--field", "agent=codex", "--field", "model=gpt-5", model=False), "2")
         self.assertEqual(self.out("backlog", "An idea"), "3")  # an item is never run: no model
         self.assertEqual(self.out("add", "Idea", "--backlog", model=False), "4")
+        self.assertEqual(self.out("add", "Idea with a tier", "--backlog", "--tier", "middle", model=False), "5")
+        self.assertEqual(self.js("show", "5")["fields"], {})  # the tier is dropped for an item
 
     def test_the_agent_and_the_model_come_from_one_place(self):
         for args, why in ((("--field", "agent=codex"), "only an agent"), (("--field", "model=gpt-5"), "only a model"),
@@ -174,14 +176,59 @@ class TaskTests(unittest.TestCase):
 
     def test_tier_missing_lists_the_tasks_with_a_bare_fallback_agent(self):
         self.out("add", "Old", "--tier", "junior")
-        self.out("field", "1", "fallback", json.dumps(["codex"]))  # as made before a fallback named its model
         self.out("add", "Fine", "--tier", "junior", "--field", "fallback=" + json.dumps(["codex:gpt-5"]))
         self.out("add", "Dict", "--tier", "junior")
-        self.out("field", "3", "fallback", json.dumps([{"agent": "codex"}]))
+        db = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")  # as made before a fallback named its model
+        with db:
+            db.execute("INSERT OR REPLACE INTO fields VALUES (1, 'fallback', ?)", (json.dumps(["codex"]),))
+            db.execute("INSERT OR REPLACE INTO fields VALUES (3, 'fallback', ?)", (json.dumps([{"agent": "codex"}]),))
+        db.close()
         text = self.out("tier-missing", "middle")
         self.assertIn("every task has a model already", text)
-        self.assertIn("without a model", text)
-        self.assertTrue(text.endswith("#1 #3"), text)  # the ones to fix by hand, at once
+        self.assertIn("fallbacks rewritten with their model: #1 #3", text)  # as they would have inherited it
+        self.assertNotIn("needs a person", text)
+        self.assertEqual(self.js("show", "1")["fields"]["fallback"], ["codex:m-junior"])
+        self.assertEqual(self.js("show", "3")["fields"]["fallback"], ["codex:m-junior"])
+        self.assertEqual(self.js("show", "2")["fields"]["fallback"], ["codex:gpt-5"])  # already its own: untouched
+
+    def test_tier_missing_lists_what_still_needs_a_person(self):
+        self.out("add", "A")
+        self.out("field", "1", "tier", "--remove")  # as if made before tiers
+        self.out("field", "1", "agent", "codex")  # a lone agent: no tier is given, a person fixes it
+        self.out("add", "B")
+        self.out("field", "2", "tier", "--remove")
+        self.out("field", "2", "model", "gpt-5")  # a lone model
+        text = self.out("tier-missing", "middle")
+        self.assertIn("needs a person", text)
+        self.assertIn("#1: a task names only an agent", text)
+        self.assertIn("#2: a task names only a model", text)  # the same check release uses, so this is its list
+
+    def test_release_refuses_a_config_without_tiers_even_for_a_direct_pair(self):
+        self.set_tiers(None)
+        self.out("add", "Direct", "--field", "agent=codex", "--field", "model=gpt-5")
+        r = self.run_tasks("release", "1", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no model tiers", r.stderr)  # the runner would not start: refuse here, not there
+        self.assertEqual(self.js("show", "1")["status"], "draft")
+
+    def test_a_field_fallback_is_checked_like_add(self):
+        self.out("add", "A")
+        for fb in ('["claude"]', '[{"agent": "claude"}]', '[{"model": "x"}]'):
+            r = self.run_tasks("field", "1", "fallback", fb, check=False)
+            self.assertEqual(r.returncode, 1, fb)
+            self.assertIn("agent:model", r.stderr)
+        self.out("field", "1", "fallback", '["claude:sonnet"]')
+        self.assertEqual(self.js("show", "1")["fields"]["fallback"], ["claude:sonnet"])
+
+    def test_the_suggested_block_keeps_junior_cheap(self):
+        (self.repo / "_echo/config.json").write_text(
+            json.dumps({"runner": {"agent": "claude", "model": "opus"}}), encoding="utf-8")
+        r = self.run_tasks("add", "X", "--tier", "middle", check=False, model=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('"junior": {"agent": "claude", "model": "haiku"}', r.stderr)  # findings and compress stay cheap
+        self.assertIn('"middle": {"agent": "claude", "model": "opus"}', r.stderr)  # the old pair: middle and senior
+        self.assertIn('"senior": {"agent": "claude", "model": "opus"}', r.stderr)
+        self.assertIn("keep it cheap", r.stderr)
 
     def test_a_tier_is_one_of_three_and_the_config_defines_them(self):
         r = self.run_tasks("add", "X", "--tier", "genius", check=False, model=False)

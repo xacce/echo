@@ -16,12 +16,15 @@ It prints the new id. A new task is a `draft`: nothing runs it yet. One task = o
 finish in one session and check by itself. Say in the body what is done when it is done.
 
 - **Tier**: `--tier junior|middle|senior` is required: the model the runner gives the task (the project's
-  `"tiers"` in `_echo/config.json` say which agent and model each tier is). Junior for mechanical work, middle for
-  work along existing patterns, senior for open design or risky changes. Instead of a tier a task may name an agent
-  and model directly (`--field agent=codex --field model=gpt-5`), both, never one alone and never with a tier.
-  `add` and `release` refuse a task with neither (a release moves none of its tasks then); a backlog item needs none.
-  Tasks made before tiers existed: `run tasks tier-missing middle` gives a tier to each draft or open one without
-  a model. A task type that brings its own model (`own_model` in `tasks.d`) needs none.
+  `"tiers"` in `_echo/config.json` say which agent and model each tier is; the three are always required, a direct
+  pair below does not replace them). Junior for mechanical work, middle for work along existing patterns, senior for
+  open design or risky changes. Instead of a tier a task may name an agent and model directly
+  (`--field agent=codex --field model=gpt-5`), both, never one alone and never with a tier. `add` and `release`
+  refuse a task with neither (a release moves none of its tasks then); a backlog item needs none and takes no tier.
+  A fallback names its own agent and model, `"agent:model"`. Tasks made before tiers existed:
+  `run tasks tier-missing middle` gives a tier to each draft or open one without a model, rewrites a fallback that
+  names an agent alone with the model it inherited, and lists what still needs a person. A task type that brings
+  its own model (`own_model` in `tasks.d`) needs none.
 
 - **Order**: `--dep ID` (or `run tasks dep ID ON`): the task starts only after ID is done. Tasks without a path
   between them run in parallel, so add only the dependencies that are real.

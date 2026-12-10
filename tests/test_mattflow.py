@@ -214,7 +214,8 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual((self.task(3)["type"], self.task(3)["title"]), ("owner-check", "Owner check: Login API"))
         self.assertEqual(self.task(3)["fields"]["ttl"], "5m")
         self.assertEqual([self.task(t)["fields"]["tier"] for t in (1, 3, 4, 6, 8)],
-                         ["middle", "middle", "junior", "middle", "middle"])  # a check: its work's tier, not below middle
+                         ["middle", "middle", "junior", "middle", "senior"])  # a check: its work's tier, not below
+        # middle; the chain-end: the plan's tier, here the default senior
         self.assertEqual([[k for k in ("tier", "agent", "model") if k in self.task(t)["fields"]] for t in (2, 7)],
                          [[], []])  # the tests tasks bring their own model: no faked fields
         for t in (1, 4, 8):  # the unit goes into each work task and the chain's end
@@ -584,6 +585,34 @@ class PlanModelTests(unittest.TestCase):
         work = next(t for t in self.tasks() if t["type"] == "work")
         self.assertEqual([s["text"] for s in self.show(work["id"])["sections"] if s["name"] == "unit"],
                          ["one result, one check"])
+
+    def test_the_chain_end_is_senior_by_default(self):
+        r = self.plan(tasks=[{"key": "a", "title": "A", "tier": "junior"}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        end = next(t for t in self.tasks() if t["type"] == "chain-end")
+        self.assertEqual(end["fields"]["tier"], "senior")  # the one closing the chain, not a junior
+
+    def test_the_plan_names_the_chain_ends_tier(self):
+        r = self.plan(tier="middle", tasks=[{"key": "a", "title": "A", "tier": "junior"}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        end = next(t for t in self.tasks() if t["type"] == "chain-end")
+        self.assertEqual(end["fields"]["tier"], "middle")
+
+    def test_the_chain_end_is_never_below_the_highest_task(self):
+        r = self.plan(tier="middle", tasks=[{"key": "a", "title": "A", "tier": "senior"}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        end = next(t for t in self.tasks() if t["type"] == "chain-end")
+        self.assertEqual(end["fields"]["tier"], "senior")
+
+    def test_a_bad_plan_tier_is_refused(self):
+        self.refused(self.plan(tier="genius"), "genius")
+
+    def test_a_bad_findings_setting_is_refused_before_anything_is_made(self):
+        path = self.repo / "_echo/config.json"
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        cfg["mattflow"] = {"findings_agent": "claude"}
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.refused(self.plan(), "findings_agent", "alone")  # not later, as a blocked work task
 
 
 class OwnerCheckTierTests(unittest.TestCase):

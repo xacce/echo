@@ -1,14 +1,14 @@
-bump: major
+bump: minor
 
-Model tiers. `_echo/config.json` must define the models of `junior`, `middle` and `senior` (an agent and a model each), and every task made for an agent names a tier (`--tier`) or both a direct agent and model, never a mix. The runner has no default model any more (it was claude opus) and does not start without the three tiers; a task with no model waits in `open` with a problem (`run problems list`). plan-tasks is revised (unit first, a tier per task); the owner check has its work's tier, at least middle (middle for a direct pair). Compress and the mattflow findings use the tier junior unless `compress` / `mattflow` (`findings_agent`, `findings_model`) name both an agent and a model. A fallback names its own model, `"agent:model"`.
+Model tiers, breaking; minor (echo is 0.x; 1.0 is the releaser's call). `_echo/config.json` needs all three, `junior`, `middle` and `senior` (an agent and a model each), or `add`, `release`, `mattflow plan` and the runner refuse. Every task names a tier (`--tier`) or both a direct agent and model, never a mix; the pair is a per-task override, the config is always required. plan-tasks is revised (unit first, merge before split, a tier per task, the user's yes first); a plan needs `unit` and a tier per task, and may name the chain-end's `tier` (default senior). The owner check is its work's tier, at least middle. `junior` filters findings and compresses knowledge unless those name their own model: keep it cheap. A fallback names `agent:model` (it used to inherit the task's model).
 
-Add the tiers to `_echo/config.json` (`runner.agent` and `runner.model` are no longer read: `python _echo/echo.py run runner start` prints the block built from them):
+Add to `_echo/config.json` (junior stays haiku; middle and senior from the old `runner.agent`/`runner.model`, no longer read):
 
     "tiers": {"junior": {"agent": "claude", "model": "haiku"}, "middle": {"agent": "claude", "model": "sonnet"}, "senior": {"agent": "claude", "model": "opus"}}
 
-Then give the tasks made before a tier, and upgrade:
+Then upgrade and migrate old tasks:
 
     python _echo/echo.py bundle upgrade
     python _echo/echo.py run tasks tier-missing middle
 
-It lists tasks whose `fallback` has no model; fix those and tasks with an agent or a model alone by hand. Scripts that run `run tasks add` and plan files for `mattflow plan` must give `--tier` (or an agent and a model); a plan needs `"unit"`.
+It gives a tier to tasks without a model, rewrites a fallback that named an agent alone, and lists what needs a person (a lone agent or model); old plan files lack `unit` and a tier per task. An old draft chain cannot be released until this ran and those are fixed.

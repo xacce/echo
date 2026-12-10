@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import sys
 import unittest
@@ -8,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from catalog_lib import index
-from echo_lib import bundles, local
+from echo_lib import bundles, local, versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
@@ -16,10 +17,8 @@ from tests.helpers import git, make_git_dir
 
 SOURCE = Path(__file__).resolve().parent.parent
 SESSION = local.hook_command("hook session")
-PROMPT = local.hook_command("hook prompt")
 MINE = {"permissions": {"allow": ["Bash(ls)"]},
         "hooks": {"SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "echo mine"}]}]}}
-LONG = "fix the login page please"
 
 
 def read(p: Path) -> dict:
@@ -62,18 +61,57 @@ class HookPlacementTests(unittest.TestCase):
         self.assertEqual(claude["permissions"], MINE["permissions"])
         self.assertEqual(commands(claude, "SessionStart"), ["echo mine", SESSION])
         self.assertEqual(claude["hooks"]["SessionStart"][1]["matcher"], "startup|resume|clear|compact")
-        self.assertEqual(commands(claude, "UserPromptSubmit"), [PROMPT])
-        self.assertNotIn("matcher", claude["hooks"]["UserPromptSubmit"][0])
+        self.assertNotIn("UserPromptSubmit", claude["hooks"])  # the per-prompt hook is gone for good
         codex = read(self.root / ".codex/hooks.json")
-        self.assertEqual((commands(codex, "SessionStart"), commands(codex, "UserPromptSubmit")), ([SESSION], [PROMPT]))
+        self.assertEqual(commands(codex, "SessionStart"), [SESSION])
+        self.assertNotIn("UserPromptSubmit", codex["hooks"])
         self.assertEqual(bundles.upgrade(self.proj, SOURCE / "bundles"), ["everything is up to date"])
         bundles.upgrade(self.proj, SOURCE / "bundles", ["catalog"])
         local.ensure_hooks(self.proj)
         for name in local.HOOK_FILES:  # one copy each, however often echo places them
             data = read(self.root / name)
             self.assertEqual(commands(data, "SessionStart").count(SESSION), 1, name)
-            self.assertEqual(commands(data, "UserPromptSubmit"), [PROMPT], name)
+            self.assertNotIn("UserPromptSubmit", data.get("hooks", {}), name)
         self.assertEqual(commands(read(self.root / ".claude/settings.json"), "SessionStart"), ["echo mine", SESSION])
+
+    def test_upgrade_removes_the_prompt_hook_and_keeps_session_and_foreign(self):
+        # a project still on the old catalog: echo's SessionStart and UserPromptSubmit hooks, plus the project's own.
+        prompt = local.hook_command("hook prompt")
+        for name in local.HOOK_FILES:
+            data = read(self.root / name)
+            data["hooks"]["UserPromptSubmit"] = [
+                {"hooks": [{"type": "command", "command": prompt}]},          # echo's per-prompt hook
+                {"hooks": [{"type": "command", "command": "echo my prompt"}]},  # the project's own, same event
+            ]
+            data["hooks"]["PreToolUse"] = [{"hooks": [{"type": "command", "command": "echo foreign"}]}]
+            # a Windows team's file: BOM and CRLF, kept through the upgrade
+            raw = b"\xef\xbb\xbf" + json.dumps(data, indent=2).replace("\n", "\r\n").encode("utf-8")
+            (self.root / name).write_bytes(raw)
+        rec = bundles.load_record(self.proj)
+        rec["catalog"]["version"] = "8"
+        rec["catalog"]["items"][f"hook:{shlex.join(['UserPromptSubmit', '', 'hook prompt'])}"] = "present"
+        (self.proj.bundles_path).write_text(json.dumps(rec), encoding="utf-8")
+
+        out = bundles.upgrade(self.proj, SOURCE / "bundles")
+        self.assertIn("upgraded catalog 8 -> 9", out)
+        for name in local.HOOK_FILES:
+            raw = (self.root / name).read_bytes()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), name)  # BOM kept
+            self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"), name)  # CRLF kept
+            data = read(self.root / name)
+            # echo's per-prompt hook is gone; the project's own UserPromptSubmit hook stays
+            self.assertEqual(commands(data, "UserPromptSubmit"), ["echo my prompt"], name)
+            self.assertIn(SESSION, commands(data, "SessionStart"), name)  # the session hook stays
+            self.assertEqual(commands(data, "PreToolUse"), ["echo foreign"], name)  # the project's hook stays
+        # the user's own SessionStart hook sits next to echo's, untouched
+        self.assertEqual(commands(read(self.root / ".claude/settings.json"), "SessionStart"), ["echo mine", SESSION])
+
+    def test_the_migration_note_says_bundle_upgrade(self):
+        note = SOURCE / "migrations" / "unreleased" / "task-4.md"
+        bump, errs = versions.check_migration(note)
+        self.assertEqual(errs, [])
+        self.assertEqual(bump, "patch")
+        self.assertIn("python _echo/echo.py bundle upgrade", note.read_text(encoding="utf-8"))
 
     def test_a_matcher_the_project_changed_is_still_echos_hook(self):
         p = self.root / ".claude/settings.json"
@@ -99,12 +137,12 @@ class HookPlacementTests(unittest.TestCase):
         self.assertEqual(commands(read(self.root / ".claude/settings.json"), "SessionStart"), ["echo mine", SESSION])
 
         mine = read(self.root / ".claude/settings.json")
-        mine["hooks"]["UserPromptSubmit"].append({"hooks": [{"type": "command", "command": "echo also mine"}]})
+        mine["hooks"]["PreToolUse"] = [{"hooks": [{"type": "command", "command": "echo also mine"}]}]
         (self.root / ".claude/settings.json").write_text(json.dumps(mine), encoding="utf-8")
         bundles.remove(self.proj, "catalog")
         claude = read(self.root / ".claude/settings.json")
         self.assertEqual(claude["permissions"], MINE["permissions"])
-        self.assertEqual(claude["hooks"], {**MINE["hooks"], "UserPromptSubmit": [
+        self.assertEqual(claude["hooks"], {**MINE["hooks"], "PreToolUse": [
             {"hooks": [{"type": "command", "command": "echo also mine"}]}]})
         self.assertFalse((self.root / ".codex/hooks.json").exists())  # held only echo's hooks
         self.assertTrue((self.root / ".codex").is_dir())  # the project's: Codex is still used here
@@ -151,13 +189,9 @@ class HookPlacementTests(unittest.TestCase):
         self.assertEqual(echo(self.root, "hook", "session", job="task", stdin={"source": "resume"}), "")
         self.assertEqual(echo(self.root, "hook", "session", job="task", stdin={"source": "compact"}),
                          index.render(self.proj))
-        line = echo(self.root, "hook", "prompt", stdin={"hook_event_name": "UserPromptSubmit", "prompt": LONG})
-        self.assertEqual(line, index.PROMPT_LINE)
-        self.assertEqual(len(line.splitlines()), 1)
-        self.assertEqual(echo(self.root, "hook", "prompt", stdin={"prompt": "ok go on"}), "")  # a reply, not a task
-        self.assertEqual(echo(self.root, "hook", "prompt", job="task", stdin={"prompt": LONG}), "")
         self.assertEqual(echo(self.root, "hook", "session", job="tool"), "")
-        self.assertEqual(echo(self.root, "hook", "prompt", job="tool", stdin={"prompt": LONG}), "")
+        # an old stub still calling `hook prompt` prints nothing and never blocks the prompt
+        self.assertEqual(echo(self.root, "hook", "prompt", stdin={"prompt": "fix the login page please"}), "")
         # the first prompt of a codex/opencode task carries the index: not again on its start, but after a compaction
         given = {"ECHO_AGENT_INDEX": "prompt"}
         self.assertEqual(echo(self.root, "hook", "session", job="task", stdin={"source": "startup"}, **given), "")
@@ -169,16 +203,13 @@ class HookPlacementTests(unittest.TestCase):
         sub.mkdir(parents=True)
         r = shell(SESSION, sub, {"source": "startup"})
         self.assertEqual((r.returncode, r.stdout), (0, index.render(self.proj)), r.stderr)
-        r = shell(PROMPT, sub, {"prompt": LONG})
-        self.assertEqual((r.returncode, r.stdout), (0, index.PROMPT_LINE), r.stderr)
         elsewhere = make_git_dir(self)  # Claude Code says where the project is, wherever the hook runs
         r = shell(SESSION, elsewhere, {"source": "startup"}, CLAUDE_PROJECT_DIR=str(self.root))
         self.assertEqual((r.returncode, r.stdout), (0, index.render(self.proj)), r.stderr)
-        for cwd in (elsewhere, Path(self.root.anchor)):  # no echo.py: silent, exit 0; exit 2 would block the prompt
-            r = shell(PROMPT, cwd, {"prompt": LONG})
-            self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        r = shell(SESSION, elsewhere, {"source": "startup"})  # no echo.py there: silent, exit 0
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
         (self.root / "_echo/scripts/catalog.py").write_text("raise SystemExit(2)\n", encoding="utf-8")
-        r = shell(PROMPT, sub, {"prompt": LONG})
+        r = shell(SESSION, sub, {"source": "startup"})
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
 
     def test_validate_rejects_a_bad_hook(self):
@@ -225,7 +256,7 @@ class PrivateHookTests(unittest.TestCase):
         out = install(SOURCE, root, ["catalog"], private=True)
         self.assertIn("no agent hook in .codex/hooks.json: the team tracks it (private mode)", out)
         self.assertEqual((root / ".codex/hooks.json").read_text(encoding="utf-8"), '{"hooks": {}}\n')
-        self.assertEqual(commands(read(root / ".claude/settings.local.json"), "UserPromptSubmit"), [PROMPT])
+        self.assertEqual(commands(read(root / ".claude/settings.local.json"), "SessionStart"), [SESSION])
         self.assertEqual(bundles.upgrade(Project(root), SOURCE / "bundles"), ["everything is up to date"])
 
 

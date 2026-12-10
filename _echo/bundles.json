@@ -16,11 +16,11 @@
    "file:claude-skills/echo-hints/SKILL.md": "db6389e526f20a07",
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
    "file:knowledge/echo-failure.md": "93239048ffabaca1",
-   "file:scripts/catalog.py": "09c18ff220d10de9",
+   "file:scripts/catalog.py": "2d7d9b52fa99c7b9",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "0bc3a76cb74c409f",
    "file:scripts/catalog_lib/changes.py": "4fdac61743a9c6fe",
-   "file:scripts/catalog_lib/index.py": "749d185b3a583844",
+   "file:scripts/catalog_lib/index.py": "84f82fb5b37196e4",
    "file:scripts/catalog_lib/knowledge.py": "c5a31c0ac6c8b99c",
    "file:scripts/catalog_lib/layout.py": "6161afe1c984e594",
    "file:scripts/catalog_lib/limits.py": "39b98aeedea0179f",
@@ -33,13 +33,12 @@
    "file:scripts/prompts/compress.md": "a8993b7f6bb020ae",
    "file:scripts/prompts/keys.md": "92f7fa54b66bd9b3",
    "hook:SessionStart 'startup|resume|clear|compact' 'hook session'": "present",
-   "hook:UserPromptSubmit '' 'hook prompt'": "present",
    "link:The echo index (tags, areas) is printed into your context when a session starts; if you do not see it, run `python _echo/echo.py index` before any task and follow what it prints.": "present",
    "trigger:echo:bundles-changed scripts/catalog.py bundles-changed": "bound",
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
    "trigger:git:pre-commit checks/catalog_check.py": "bound"
   },
-  "version": "8"
+  "version": "9"
  },
  "core": {
   "includes": [],
@@ -264,13 +263,13 @@
   "items": {
    "file:knowledge/tests.md": "72f3bc917398b6ef",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "25a738c178dc64eb",
+   "file:scripts/tests.py": "5e0702e7aeaf6410",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "14"
+  "version": "15"
  },
  "tests-python": {
   "includes": [

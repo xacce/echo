@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from catalog_lib import index
+from echo_lib import triggers
 from echo_lib.install import install
 from echo_lib.project import Project
 from tests.helpers import git, make_git_dir
@@ -145,6 +146,18 @@ class PrivateModeTests(unittest.TestCase):
         self.assertIn("slot 2", r.stdout)
         self.assertNotIn("slot 3", r.stdout)
 
+    def test_shared_install_leaves_team_hooks_path_alone(self):
+        hooks = self.repo / ".githooks"
+        hooks.mkdir()
+        (hooks / "post-merge").write_text("#!/bin/sh\necho team\n", encoding="utf-8", newline="\n")
+        git(self.repo, "add", ".githooks")
+        git(self.repo, "commit", "-q", "--no-verify", "-m", "team hooks")
+        git(self.repo, "config", "core.hooksPath", ".githooks")
+        install(SOURCE, self.repo)  # shared, no git: binding: echo's own hooks stay out of the team's
+        self.assertEqual(sorted(p.name for p in hooks.iterdir()), ["post-merge"])
+        self.assertEqual((hooks / "post-merge").read_text(encoding="utf-8"), "#!/bin/sh\necho team\n")
+        self.assertEqual(triggers.missing_hooks(Project(self.repo)), [])  # and prompt does not ask for them
+
     def test_team_hooks_path_gets_no_stubs(self):
         hooks = self.repo / ".githooks"
         hooks.mkdir()
@@ -154,7 +167,8 @@ class PrivateModeTests(unittest.TestCase):
         self.assertTrue(any("holds the team's hooks" in l for l in out), out)
         self.assertIn("git:post-checkout echo.py local", (self.repo / "_echo/triggers.txt").read_text(encoding="utf-8"))
         self.assertTrue((self.repo / "_echo/bundles.json").exists())  # the install went on
-        self.assertEqual(sorted(p.name for p in hooks.iterdir()), ["README"])
+        self.assertEqual(sorted(p.name for p in hooks.iterdir()), ["README"])  # not even echo's post-merge
+        self.assertEqual(triggers.install_hooks(Project(self.repo)), [])
 
     def test_absolute_team_hooks_path_from_worktree_gets_no_stubs(self):
         self.install_and_commit()

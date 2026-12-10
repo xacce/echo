@@ -144,8 +144,8 @@ The dev branch is where development goes: `pr start`, slots, `tests --task` and 
 PRs go into it. The staging branch is the publishing one: what lands in it is a release. Both default to the repo's
 main branch, so a project that sets nothing works as before. A branch must exist on origin (a missing one is
 reported with the `git push` that creates it), and `branches` takes only `dev` and `staging`. A version is made on
-the staging branch (see Versions); nothing moves work from dev to staging yet (that is the release step, built
-next), so with dev apart from main a release still publishes main as it was. Plain pushes (the
+the staging branch (see Versions); the release task (matt-flow) brings dev into staging; `run release` by hand
+publishes the staging branch as it is. Plain pushes (the
 pre-push check) are allowed to main and the dev branch, not to a staging branch other than main.
 
 ## Versions
@@ -480,12 +480,16 @@ The release: a person makes and releases it, `python _echo/echo.py run tasks add
 senior unless another is named) and `run tasks release ID`; one release at a time. Its agent works in a slot on the
 dev branch: reads what came in since the last version, builds, lints and, for semver without a bump script, names
 the bump (`run tasks field ID bump minor`). After it hands in, every fast, medium and slow test and every test tagged
-`staging` (whatever its speed) run on dev within 30 minutes together (`mattflow.budget_release`); very-slow tests
-not tagged `staging` never. Over the budget its job is to make the tests faster in its slot and commit; 3 times,
-then blocked. Red goes back to it; too-slow only runs again alone, as at the hand-in. Green: its commits go to dev,
+`staging` (whatever its speed) run on dev within 30 minutes together (`mattflow.budget_release`), the tests not
+measured yet first; very-slow tests not tagged `staging` never. No test run is never green. Over the budget its job
+is to make the tests faster in its slot and commit; 3 times, then blocked. Red goes back to it, 5 times; too-slow
+only runs again alone, as at the hand-in. Green: its commits (written into the task: nobody reviews them; fewer
+tests than at the start blocks) go to dev,
 the tested commit is merged into the staging branch (in the folder that holds it, which must be clean, else in the
 slot; a conflict there blocks for a person), and core makes the version (`version make`: `echo:new-version`, the
-tag, the push, `echo:version-published`). Then the staging branch is merged back into dev.
+tag, the push, `echo:version-published`). Then the staging branch is merged back into dev. Dev checked out outside
+a slot makes it wait. Blocked, or to run the finish again: `python _echo/echo.py run mattflow finish-release TASK`.
+`run release` stays as it was, a manual release that bypasses this gate.
 
 ### Runner
 

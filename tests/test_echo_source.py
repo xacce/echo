@@ -351,23 +351,27 @@ class SlotCheckTests(FromTemplate, unittest.TestCase):
         (self.main / "sub/AGENTS.md").write_text("nested\n", encoding="utf-8")
 
     def test_a_check_in_the_slot_judges_the_slot(self):
-        for script, planted in (("checks/echo_source.py", "installed bundles differ from the source"),
-                                ("checks/core_validation.py", "area 'ghost' has no description"),
-                                ("checks/catalog_check.py", "nested")):
-            broken = self.run_script(self.main, script)
-            self.assertEqual(broken.returncode, 1, f"{script}: {broken.stdout}{broken.stderr}")
-            self.assertIn(planted, broken.stdout, script)  # the main checkout is broken in the check's own way
+        for script in ("checks/echo_source.py", "checks/core_validation.py", "checks/catalog_check.py"):
             clean = self.run_script(self.slot, script)  # ECHO_ROOT is the main checkout: the slot passes
             self.assertEqual(clean.returncode, 0, f"{script}: {clean.stdout}{clean.stderr}")
         (self.slot / "src").mkdir()  # the git toplevel of the cwd, not the cwd itself
         deep = self.run_script(self.slot, "checks/core_validation.py", cwd=self.slot / "src")
         self.assertEqual(deep.returncode, 0, deep.stdout + deep.stderr)
         # the catalog script reads the slot's knowledge: main's bad file is not the slot's
+        clean = self.run_script(self.slot, "scripts/catalog.py", "validate")
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+
+    def test_the_main_checkout_fails_the_checks_the_slot_passes(self):
+        """The main checkout behind ECHO_ROOT is broken for every check, so the slot's pass is the slot's own."""
+        for script, planted in (("checks/echo_source.py", "installed bundles differ from the source"),
+                                ("checks/core_validation.py", "area 'ghost' has no description"),
+                                ("checks/catalog_check.py", "nested")):
+            broken = self.run_script(self.main, script)
+            self.assertEqual(broken.returncode, 1, f"{script}: {broken.stdout}{broken.stderr}")
+            self.assertIn(planted, broken.stdout, script)  # the main checkout is broken in the check's own way
         broken = self.run_script(self.main, "scripts/catalog.py", "validate")
         self.assertEqual(broken.returncode, 1, broken.stdout + broken.stderr)
         self.assertIn("nowhere", broken.stdout)
-        clean = self.run_script(self.slot, "scripts/catalog.py", "validate")
-        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
 
     def test_the_pre_commit_of_a_slot_commit_judges_the_slot(self):
         (self.slot / "notes.txt").write_text("x\n", encoding="utf-8")

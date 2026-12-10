@@ -1,0 +1,11 @@
+{
+ "time": "2026-12-09T20:22:13.572323+00:00",
+ "event": "set",
+ "sha": "dfbc5b3fbeea90bbd82c763c37062b585eb9eccb",
+ "area": "*",
+ "tag": "feature",
+ "old": "",
+ "new": "echo is a product with consumers. An echo failure is a defect of echo for every consumer, whoever saw it: the user, you, the watcher, the runner, a task's finding, a red the task did not cause. At once: `python _echo/echo.py run problems add`, then name the cause in bundles/ (skill, script, default, rule). The fix's design goes to the user and waits for their yes: no task, no release before it. A local patch only unblocks, said as such; it is never the fix.",
+ "ref": null,
+ "path": "_echo/knowledge/_all/feature.md"
+}

@@ -98,3 +98,5 @@ button.chip.on { border-color: var(--accent); background: color-mix(in srgb, var
 .bar { height: 6px; border-radius: 3px; background: var(--c); min-width: 2px; }
 .kv td { vertical-align: middle; }
 .kv td:first-child { color: var(--dim); white-space: nowrap; width: 1%; }
+th.sort { cursor: pointer; user-select: none; white-space: nowrap; }
+th.sort:hover { color: var(--fg); }

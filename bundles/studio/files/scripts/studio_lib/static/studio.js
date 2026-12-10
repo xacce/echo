@@ -7,11 +7,12 @@ const url = new URLSearchParams(location.search);
 const S = {
   runners: [], selected: url.get("root") || localStorage.getItem("runner"), tab: url.get("tab") || "overview",
   task: Number(url.get("task")) || null, busy: false, output: "",
-  detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null, tests: null,
+  detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null, tests: null, testSort: null,
   f: {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false},
 };
 
-const COLORS = {draft: "#a8a29e", open: "#3b82f6", work: "#f59e0b", repeat: "#a855f7", blocked: "#ef4444",
+const COLORS = {passed: "#22c55e", failed: "#ef4444", "too-slow": "#f59e0b", skipped: "#a8a29e", missing: "#a855f7",
+                stale: "#eab308", never: "#78716c", draft: "#a8a29e", open: "#3b82f6", work: "#f59e0b", repeat: "#a855f7", blocked: "#ef4444",
                 done: "#22c55e", dropped: "#57534e", closed: "#14b8a6"};
 function color(status) {
   if (COLORS[status]) return COLORS[status];
@@ -69,7 +70,7 @@ async function loadList() {
 function select(root) {
   if (root === S.selected && $("head")) return;
   Object.assign(S, {selected: root, output: "", detail: null, data: null, dataKey: "", task: null, log: null, scale: null,
-                    tests: null});
+                    tests: null, testSort: null});
   S.f = {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false};
   root ? localStorage.setItem("runner", root) : localStorage.removeItem("runner");
   closeTask();
@@ -495,7 +496,8 @@ function renderTask() {
   d.scrollTop = top;
 }
 
-// --- tests: each with its measured speed and the median of the runs it comes from ---
+// --- tests: group, measured speed, state on HEAD, actuality on dev, last run and its commit; sortable. The
+// sorting and the page's HTML are in tests_view.js ---
 
 async function loadTests() {
   if (!S.selected || S.tab !== "tests" || document.hidden && S.tests) return;
@@ -510,18 +512,16 @@ async function loadTests() {
 function renderTests(body) {
   const d = S.tests;
   if (!d) { body.innerHTML = `<div class="empty dim">Loading…</div>`; loadTests(); return; }
-  if (d.missing) { body.innerHTML = `<div class="empty dim">No tests bundle in this project.</div>`; return; }
   if (d.tests && d.tests.error) { body.innerHTML = `<section class="part err">${esc(d.tests.error)}</section>`; return; }
-  const list = Array.isArray(d.tests) ? d.tests : [], counts = {};
-  for (const t of list) counts[t.speed || "new"] = (counts[t.speed || "new"] || 0) + 1;
-  body.innerHTML = `<div class="count dim">${list.length} tests · ${["fast", "medium", "slow", "very-slow", "new"]
-      .filter((s) => counts[s]).map((s) => `${s} ${counts[s]}`).join(" · ")}
-    · speed: the median of the last load-adjusted times</div>
-    <table class="tasks"><tr><th>Test</th><th>Speed</th><th>Median</th><th>Of runs</th><th>State</th><th>Tags</th></tr>
-    ${list.map((t) => `<tr><td class="mono">${esc(t.id)}${t.problems.length ? `<div class="dim" style="color:#ef4444">${esc(t.problems.join("; "))}</div>` : ""}</td>
-      <td>${esc(t.speed || "new")}</td><td class="dim">${t.median === null ? "" : `${t.median.toFixed(2)}s`}</td>
-      <td class="dim">${t.measured} of ${t.runs}</td><td class="dim">${esc(t.state)}</td>
-      <td>${t.tags.map((x) => `<span class="tag">${esc(x)}</span>`).join("")}</td></tr>`).join("")}</table>`;
+  const list = Array.isArray(d.tests) ? d.tests : [];
+  if (!list.length) { body.innerHTML = `<div class="empty dim">No tests in this project.</div>`; return; }
+  const [key, dir] = S.testSort || autoSort(list);
+  body.innerHTML = testsPage(list, [key, dir], {esc, pill, ago});
+  for (const th of body.querySelectorAll("th.sort")) th.onclick = () => {
+    const k = th.dataset.sort;
+    S.testSort = [k, k === key ? -dir : 1];
+    renderBody(false);
+  };
 }
 
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.task) closeTask(); });

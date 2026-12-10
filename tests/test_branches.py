@@ -144,10 +144,16 @@ class PrBranchTests(unittest.TestCase):
         r = subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "release/next"],
                            capture_output=True, text=True)
         self.assertIn("push of release/next only through", r.stdout + r.stderr)
+        (self.repo / "_echo/config.json").write_text('{"branches": {"dev": "-x"}}', encoding="utf-8")
+        git(self.repo, "switch", "-q", "-c", "task/free")
+        r = subprocess.run(["git", "-C", str(self.repo), "push", "-q", "origin", "task/free"],
+                           capture_output=True, text=True)  # a broken setting never blocks a push
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_branches_come_from_the_main_checkout_and_a_narrow_clone_fetches_dev(self):
         self.config("develop")
         pushed(self.repo, "main:refs/heads/develop")
+        pushed(self.repo, "main:refs/heads/release/base")
         wt = self.tmp / "wt"
         git(self.repo, "worktree", "add", "-q", "-b", "task/w", str(wt), "origin/main")
         (wt / "NOTE.md").write_text("x\n", encoding="utf-8")
@@ -163,6 +169,9 @@ class PrBranchTests(unittest.TestCase):
         r = self.echo("run", "pr", "start", "t1", cwd=narrow)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "branch task/t1 from origin/develop")
+        r = self.echo("run", "pr", "start", "t2", "--base", "release/base", cwd=narrow)
+        self.assertEqual(r.returncode, 0, r.stderr)  # an explicit base is fetched into a narrow clone too
+        self.assertEqual(r.stdout.strip(), "branch task/t2 from origin/release/base")
 
 
 class SlotBranchTests(unittest.TestCase):

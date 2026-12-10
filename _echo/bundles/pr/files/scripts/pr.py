@@ -91,6 +91,18 @@ def base(cwd: Path, fetch: bool = True, branch: str | None = None) -> str:
     return f"origin/{branch}"
 
 
+def fetch_base(cwd: Path, name: str) -> str:
+    """An explicit `--base` branch: origin's copy, fetched with the refspec a narrow clone needs."""
+    from echo_lib import gitinfo
+    from echo_lib.errors import EchoError
+    if "origin" not in git("remote", cwd=cwd).split():
+        return name
+    try:
+        return gitinfo.remote_ref(gh_account.main_checkout(cwd), name, f"the base branch '{name}'")
+    except EchoError as e:
+        raise PrError(str(e))
+
+
 def mark(branch: str) -> str:
     return f"<!-- echo-pr: branch={branch} -->"
 
@@ -117,10 +129,7 @@ def start(cwd: Path, task: str, branch: str | None, base_branch: str | None = No
     if git("status", "--porcelain", "--untracked-files=no", cwd=cwd):
         raise PrError("uncommitted changes: commit or stash them first")
     if base_branch:
-        b = base_branch
-        if has_origin(cwd):
-            git("fetch", "-q", "origin", base_branch, cwd=cwd)
-            b = f"origin/{base_branch}"
+        b = fetch_base(cwd, base_branch)
     else:
         b = base(cwd)
     if has_origin(cwd) and git("ls-remote", "--heads", "origin", branch, cwd=cwd, check=False):
@@ -146,11 +155,8 @@ def open_pr(cwd: Path, title: str, body: str, draft: bool, into: str | None = No
     into = into or git("config", f"branch.{branch}.echo-base", cwd=top, check=False) or dev
     if into == dev:
         b = base(top, branch=dev)
-    elif has_origin(top):
-        git("fetch", "-q", "origin", into, cwd=top)
-        b = f"origin/{into}"
     else:
-        b = into
+        b = fetch_base(top, into)
     if git("rev-list", "--count", f"{b}..HEAD", cwd=top) == "0":
         raise PrError(f"no commits on {branch} since {b}")
     gh_env = gh_account.env(top)

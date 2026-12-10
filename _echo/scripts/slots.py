@@ -234,11 +234,10 @@ def reserve(repo: Repo, task: str, branch: str | None, base_branch: str | None =
         return borrow(repo, task, detach)
     branch = branch or f"task/{task}"
     if base_branch:
-        if repo.has_origin():
-            git("fetch", "-q", "origin", base_branch, cwd=repo.main)
-            base = f"origin/{base_branch}"
-        else:
-            base = base_branch
+        try:
+            base = pr.fetch_base(repo.main, base_branch)
+        except pr.PrError as e:
+            raise SlotError(str(e))
     else:
         base = repo.base()
     remote = repo.has_origin() and git("ls-remote", "--heads", "origin", branch, cwd=repo.main, check=False)

@@ -13,17 +13,13 @@ except Exception as e:  # a broken or half-upgraded echo never blocks a push
 
 if os.environ.get(PUSH_ENV) == "1":
     sys.exit(0)
-# A guard that cannot read its settings guards nothing: main unreadable lets every push through, dev unreadable
-# leaves only main shared.
+# A guard that cannot read its settings guards nothing: a broken branches setting or an unreadable main lets every
+# push through, as documented.
 try:
-    shared = {f"refs/heads/{main_branch(Path.cwd())}"}
+    shared = {f"refs/heads/{main_branch(Path.cwd())}", f"refs/heads/{project_branch(Path.cwd(), 'dev')}"}
 except Exception as e:
     print(f"echo pr_push_guard: skipped, {e}", file=sys.stderr)
     sys.exit(0)
-try:
-    shared.add(f"refs/heads/{project_branch(Path.cwd(), 'dev')}")
-except Exception:
-    pass
 blocked = []
 for line in sys.stdin.read().splitlines():
     parts = line.split()

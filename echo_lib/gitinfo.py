@@ -77,23 +77,29 @@ def main_branch(root: Path) -> str:
     return _quiet(root, "branch", "--show-current")
 
 
-def fetch_branch(root: Path, branch: str, role: str = "dev") -> str:
-    """Fetches `branch` from origin into `origin/BRANCH` and returns that ref; says what to do when origin lacks it."""
+def remote_ref(root: Path, branch: str, what: str | None = None) -> str:
+    """Fetches `refs/heads/BRANCH` from origin into `origin/BRANCH` and returns it; says what to do when origin lacks it.
+    An explicit refspec is the only fetch that creates `origin/BRANCH` in a single-branch clone. `what` names the
+    branch in errors (`the base branch 'x'`)."""
+    what = what or f"the branch '{branch}'"
     try:
         r = subprocess.run(["git", "-C", str(root), "ls-remote", "--heads", "origin", branch],
                            capture_output=True, text=True)
     except FileNotFoundError:
         raise EchoError("git not found")
     if r.returncode != 0:  # offline, logged out, no such remote: pushing is the wrong fix
-        raise EchoError(f"cannot read origin while looking for the {role} branch '{branch}' "
-                        f"(`branches.{role}` in _echo/config.json): {(r.stderr or r.stdout).strip()}")
+        raise EchoError(f"cannot read origin while looking for {what}: {(r.stderr or r.stdout).strip()}")
     if not r.stdout.strip():
         start = f"origin/{origin_default(root) or '<the main branch>'}"
-        raise EchoError(f"the {role} branch '{branch}' (`branches.{role}` in _echo/config.json) is not on origin: "
+        raise EchoError(f"{what} is not on origin: "
                         f"`git fetch origin && git push origin {start}:refs/heads/{branch}` creates it")
-    # An explicit refspec also makes origin/<branch> in a single-branch clone, where `git fetch origin BRANCH` does not.
     r = subprocess.run(["git", "-C", str(root), "fetch", "-q", "origin",
                         f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], capture_output=True, text=True)
     if r.returncode != 0:
-        raise EchoError(f"cannot fetch the {role} branch '{branch}' from origin: {(r.stderr or r.stdout).strip()}")
+        raise EchoError(f"cannot fetch {what} from origin: {(r.stderr or r.stdout).strip()}")
     return f"origin/{branch}"
+
+
+def fetch_branch(root: Path, branch: str, role: str = "dev") -> str:
+    """`remote_ref` of the project's `dev`/`staging` branch; the error names the setting."""
+    return remote_ref(root, branch, f"the {role} branch '{branch}' (`branches.{role}` in _echo/config.json)")

@@ -296,7 +296,8 @@ Through `python _echo/echo.py run tests`:
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
 | `lint [--staged]` | every test is classified and has no speed tag |
 
-SELECT: `--tag T` (has all), `--not T` (has none), `--task` (tests in files the branch changed since main),
+SELECT: `--tag T` (has all), `--not T` (has none), `--task` (tests in files the branch changed since its base,
+the dev branch by default),
 `--id ID` (only these). A run that would take over 30s on a clean tree borrows free prepared slots at the same
 commit (`slots reserve --detach`), splits the tests between them by their last times and gives them back after
 (`tests.parallel`, default 4, 0: off).

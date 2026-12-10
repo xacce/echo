@@ -272,7 +272,7 @@ def fork_point() -> str:
     except pr.PrError as e:
         raise TestsError(str(e))
     if not mb:
-        raise TestsError(f"cannot find where this branch left {b}: fetch it or name its base in ECHO_PR_BASE")
+        raise TestsError(f"cannot find where this branch left {b}: fetch it")
     return mb
 
 

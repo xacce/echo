@@ -292,8 +292,13 @@ class Runs:
         self._same: dict[str, bool] = {self.head: True}
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    rec = json.loads(line)
+                try:
+                    rec = json.loads(line) if line.strip() else None
+                except ValueError:  # a line torn by a crash
+                    continue
+                # the journal is shared by the clone's worktrees: another version of this script may write other
+                # records (no "test"); they are not this version's runs
+                if isinstance(rec, dict) and isinstance(rec.get("test"), str) and rec.get("commit"):
                     self.by_test.setdefault(rec["test"], []).append(rec)
 
     def same_code(self, commit: str) -> bool:

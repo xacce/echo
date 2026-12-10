@@ -10,6 +10,7 @@ from pathlib import Path
 from tests.helpers import git, make_git_dir
 
 BUNDLES = Path(__file__).resolve().parents[1] / "bundles"
+ECHO_LIB = Path(__file__).resolve().parents[1] / "echo_lib"
 SCRIPTS = BUNDLES / "agentic-code-analysis" / "files" / "scripts"
 sys.path.insert(0, str(BUNDLES / "agents" / "files" / "scripts"))
 sys.path.insert(0, str(SCRIPTS))
@@ -299,6 +300,8 @@ class GateTest(unittest.TestCase):
         git(self.root, "branch", "-M", "main")
         echo = self.root / "_echo"
         shutil.copytree(SCRIPTS, echo / "scripts")
+        # the check takes the worktree from its cwd through echo_lib.gitinfo, as `install` delivers it
+        shutil.copytree(ECHO_LIB, echo / "echo_lib", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copy(BUNDLES / "agents" / "files" / "scripts" / "agents.py", echo / "scripts")
         (echo / "checks").mkdir()
         shutil.copy(BUNDLES / "analysis-gate" / "files" / "checks" / "analysis_gate.py", echo / "checks")

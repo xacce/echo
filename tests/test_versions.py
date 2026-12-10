@@ -205,8 +205,6 @@ class EchoReleaseTests(unittest.TestCase):
             shutil.copytree(SOURCE / d, repo / d, ignore=shutil.ignore_patterns("__pycache__"))
         write(repo / ".gitignore", "__pycache__/\n")
         old = versions.read_version(repo / "VERSION")
-        write(repo / "migrations/unreleased/a.md", "bump: patch\nRun bundle upgrade.\n")
-        write(repo / "migrations/unreleased/b.md", "bump: minor\nRename x.\n")
         install(repo, repo)
         (repo / "_echo/scripts").mkdir(exist_ok=True)
         for f in ("release.py", "gh_account.py"):
@@ -220,6 +218,11 @@ class EchoReleaseTests(unittest.TestCase):
         git(repo, "commit", "-q", "-m", "echo source")
         git(repo, "tag", f"v{old}")
         git(repo, "push", "-q", "origin", branch, f"v{old}")
+        write(repo / "migrations/unreleased/a.md", "bump: patch\nRun bundle upgrade.\n")
+        write(repo / "migrations/unreleased/b.md", "bump: minor\nRename x.\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "work since the last version")
+        git(repo, "push", "-q", "origin", branch)
         tools = make_git_dir(self, commit=False)
         write(tools / "gh.py", FAKE_GH)
         env = {**os.environ, "ECHO_ROOT": str(repo), "ECHO_GH": str(tools / "gh.py"), "FAKE_GH_LOG": str(tools / "gh.log")}

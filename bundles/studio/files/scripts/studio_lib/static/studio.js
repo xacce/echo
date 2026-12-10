@@ -20,6 +20,11 @@ function color(status) {
   return `hsl(${h} 55% 52%)`;
 }
 const pill = (s) => `<span class="status" style="--c:${color(s)}"><i></i>${esc(s)}</span>`;
+// a task of a suspended chain: the runner starts nothing of it (t.suspended: roots of those chains)
+const held = (t) => (t.suspended || []).length > 0;
+// priority: the more, the likelier the runner takes the task among the ready ones (0, the default, is not shown)
+const prioTag = (t) => t.priority ? `<span class="tag prio" title="priority ${t.priority}: the runner takes it ${t.priority > 0 ? "more" : "less"} often among the ready tasks">p${t.priority}</span>` : "";
+const heldTag = (t) => held(t) ? `<span class="tag held" title="chain ${t.suspended.map((r) => "#" + r).join(", ")} is suspended: the runner starts nothing of it">suspended</span>` : "";
 
 function ago(iso) {
   if (!iso) return "never";
@@ -165,6 +170,7 @@ const isBacklog = (t) => t.backlog === true;
 const allTasks = () => everyTask().filter((t) => !isBacklog(t));  // the backlog has its own tab
 const backlog = () => everyTask().filter(isBacklog).sort((a, b) => b.id - a.id);
 const byId = () => new Map(everyTask().map((t) => [t.id, t]));
+const suspendedRoots = () => [...new Set(allTasks().flatMap((t) => t.suspended || []))].sort((a, b) => a - b);
 function statusOrder() {
   const st = S.data && S.data.statuses && Array.isArray(S.data.statuses.statuses) ? S.data.statuses.statuses : [];
   const seen = new Set(st);
@@ -214,7 +220,8 @@ function renderOverview(body) {
       : `<span class="dim">${S.detail ? "Nothing runs." : "Loading…"}</span>`}</section>
     <section class="part"><h3>Tasks</h3>${allTasks().length ? `<div class="chips">${statusOrder().filter((s) => counts[s]).map((s) =>
       `<button class="chip" data-status="${esc(s)}">${pill(s)} <b>${counts[s]}</b></button>`).join("")}</div>`
-      : `<span class="dim">${S.data ? "No tasks." : "Loading…"}</span>`}</section>
+      : `<span class="dim">${S.data ? "No tasks." : "Loading…"}</span>`}
+      ${suspendedRoots().map((r) => `<div class="dim held-note"><span class="tag held">suspended</span> chain <a class="links" data-task="${r}">#${r}</a> (${allTasks().filter((t) => (t.suspended || []).includes(r)).length} tasks): the runner starts nothing of it</div>`).join("")}</section>
     <section class="part"><h3>Last events</h3>${events.length ? `<table>${events.slice().reverse().map((e) => {
       const rest = Object.entries(e).filter(([k, v]) => !["time", "task", "run", "event"].includes(k) && v !== null && v !== "")
         .map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(" ");
@@ -321,7 +328,7 @@ function renderTable() {
     ${list.map((t) => {
       const run = S.running.get(t.id);
       return `<tr class="t" data-task="${t.id}"><td>${t.id}</td>
-        <td class="${run ? "running" : ""}">${pill(t.status)}</td>
+        <td class="${run ? "running" : ""}">${pill(t.status)}${heldTag(t)}${prioTag(t)}</td>
         <td>${esc(t.title)}${t.labels.map((l) => `<span class="tag">${esc(l)}</span>`).join("")}
           ${run ? `<div class="dim" style="font-size:12px">${esc(run.backend)} ${esc(run.model || "")} · ${dur(run.seconds)}</div>` : ""}</td>
         <td class="dim">${esc(t.type)}</td><td class="dim">${t.deps.map((d) => "#" + d).join(" ")}</td>
@@ -392,12 +399,12 @@ function renderGraph() {
   }
   const nodes = tasks.map((t) => {
     const p = at.get(t.id), run = S.running.get(t.id);
-    return `<g class="node ${run ? "running" : ""}" data-task="${t.id}" transform="translate(${p.x},${p.y})">
-      <title>#${t.id} ${esc(t.title)}\n${esc(t.status)} · ${esc(t.type)}</title>
+    return `<g class="node ${run ? "running" : ""} ${held(t) ? "held" : ""}" data-task="${t.id}" transform="translate(${p.x},${p.y})">
+      <title>#${t.id} ${esc(t.title)}\n${esc(t.status)} · ${esc(t.type)}${held(t) ? " · suspended" : ""}</title>
       <rect class="box" width="${NODE_W}" height="${NODE_H}" rx="6"/>
       <rect width="5" height="${NODE_H}" rx="2" fill="${color(t.status)}"/>
       <text x="13" y="19">#${t.id} ${esc(cut(t.title, 25))}</text>
-      <text class="meta" x="13" y="36">${esc(t.status)} · ${esc(cut(t.type, 14))}${run ? " · " + esc(run.backend) + " " + dur(run.seconds) : ""}</text></g>`;
+      <text class="meta" x="13" y="36">${esc(t.status)} · ${esc(cut(t.type, 14))}${held(t) ? " · suspended" : ""}${run ? " · " + esc(run.backend) + " " + dur(run.seconds) : ""}</text></g>`;
   }).join("");
   const s = S.scale;
   const shown = new Set(tasks.map((t) => t.status));
@@ -470,7 +477,7 @@ function renderTask() {
     return `<tr><td class="dim" style="white-space:nowrap">${esc(ago(e.time))}</td><td>${esc(e.event)}</td><td class="dim mono">${esc(rest)}</td></tr>`;
   }).join("")}</table>`;
   d.innerHTML = `<div class="top"><h2><span>#${t.id} ${esc(t.title)}</span><button class="close" data-close title="Close (Esc)">×</button></h2>
-      <div class="meta">${pill(t.status)}<span class="tag">${esc(t.type)}</span>
+      <div class="meta">${pill(t.status)}${heldTag(t)}${prioTag(t)}<span class="tag">${esc(t.type)}</span>
         ${t.labels.map((l) => `<span class="tag">label ${esc(l)}</span>`).join("")}${t.areas.map((a) => `<span class="tag">area ${esc(a)}</span>`).join("")}
         <span class="dim" style="font-size:12px">created ${esc(ago(t.created))} · updated ${esc(ago(t.updated))}</span></div></div>
     ${run ? `<section class="part running"><h3>Running now</h3>${esc(run.backend)} ${esc(run.model || "")} · ${dur(run.seconds)}

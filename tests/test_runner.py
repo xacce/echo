@@ -165,9 +165,10 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("#1 #2", self.tasks("release", "2"))
         self.run_once()
         self.assertEqual([c["task"] for c in self.calls()], [1, 2])
-        self.assertEqual([self.task(t)["status"] for t in (1, 2, 3)], ["done", "done", "draft"])
+        listed = json.loads(self.tasks("list", "--json"))  # one call for the three of them
+        self.assertEqual([t["status"] for t in listed], ["done", "done", "draft"])
         self.assertIn("You work on task #1", self.calls()[0]["prompt"])
-        t = self.task(1)
+        t = listed[0]
         self.assertEqual(t["fields"]["session"], self.calls()[0]["session"])
         self.assertEqual(t["sections"][0]["text"], "done by the fake agent")
         self.assertEqual(self.events(1), ["took", "started", "ended"])
@@ -364,6 +365,160 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.status()["finishing"], [])
         calls = [c["task"] for c in self.calls()]
         self.assertGreater(calls.index(3), calls.index(4))
+
+    def test_the_runner_asks_for_a_tasks_bundle_that_knows_suspended_chains(self):
+        store = self.repo / "_echo/scripts/tasks_lib/store.py"
+        store.write_text(store.read_text(encoding="utf-8").replace("def suspended_tasks", "def old_suspended_tasks"),
+                         encoding="utf-8")
+        r = self.echo("runner", "status", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("needs a newer tasks bundle", r.stderr)
+
+    def pick_counts(self, setup: str, draws: int) -> dict:
+        """`pick_ready` called `draws` times on the ready tasks that `setup` (Python, makes `ready`) builds, with a
+        seeded generator (the same counts every run); {id: how often it was picked}."""
+        code = "\n".join([
+            "import json, random, sys",
+            "sys.path.insert(0, '_echo/scripts')",
+            "from runner_lib.loop import pick_ready",
+            setup,
+            "rng, count = random.Random(7), {}",
+            f"for _ in range({draws}):",
+            "    t = pick_ready(ready, rng)['id']",
+            "    count[t] = count.get(t, 0) + 1",
+            "print(json.dumps(count))"])
+        r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return {int(k): v for k, v in json.loads(r.stdout).items()}
+
+    def test_a_higher_priority_is_picked_more_often_and_none_is_left_out(self):
+        count = self.pick_counts("ready = [{'id': i, 'fields': {'priority': p}} for i, p in enumerate((0, 4, -4, 10))]",
+                                 20000)
+        self.assertTrue(all(count.get(i, 0) > 0 for i in range(4)), count)  # nothing starves, -4 included
+        self.assertGreater(count[1], 3 * count[0])  # 1.5 ** 4 = 5 times the default's weight
+        self.assertGreater(count[0], 3 * count[2])  # and the default 5 times a -4
+        self.assertAlmostEqual(count[3] / count[1], 1.5 ** 6, delta=1.5 ** 6 / 4)
+        self.assertGreater(count[3], count[0] + count[1] + count[2])  # the highest is taken first in most picks
+
+    def test_a_priority_does_not_fade_in_a_long_queue(self):
+        # one p3 task among 30 p0 tasks: the level weighs 1.5 ** 3 against 1, whatever the number of tasks in it
+        count = self.pick_counts("ready = [{'id': i, 'fields': {'priority': 3 if i == 0 else 0}} for i in range(31)]",
+                                 4000)
+        self.assertAlmostEqual(count[0] / 4000, 3.375 / 4.375, delta=0.04)  # 77%, not 3.375 / 33.375 = 10%
+        self.assertEqual(max(i for i in count), 1)  # of the p0 level the lowest id goes: 1; no other
+
+    def test_equal_priorities_go_lowest_id_first(self):
+        for fields in ("{}", "{'priority': 3}", "{'priority': 'high'}", "{'priority': 11}"):  # all equal to each other
+            count = self.pick_counts(f"ready = [{{'id': i, 'fields': {fields}}} for i in (4, 7, 9)]", 200)
+            self.assertEqual(count, {4: 200}, fields)
+
+    def test_the_runner_takes_its_places_by_the_pick(self):
+        # one place, two ready tasks (p0, p5), a held p10 task and a p10 task whose dependency is not done
+        self.add("Plain")
+        self.add("High", "--field", "priority=5")
+        self.add("Held", "--field", "priority=10")
+        self.add("Dep")
+        self.add("Waits", "--field", "priority=10", "--dep", "4")
+        for tid in "1235":
+            self.tasks("release", tid)
+        self.tasks("move", "4", "work")  # taken by someone: Waits has to wait for it
+        self.tasks("chain", "3", "suspend")
+        code = "\n".join([
+            "import json, os, random, sys",
+            "sys.path.insert(0, '_echo/scripts')",
+            "from pathlib import Path",
+            "from runner_lib.loop import Runner",
+            "from tasks_lib.store import Store, main_checkout",
+            "class Probe(Runner):",
+            "    taken = []",
+            "    def launch(self, tid, message='', resume=False):",
+            "        self.taken.append(tid)",
+            "        return True",
+            "root = Path('.').resolve()",
+            "store = Store(main_checkout(root))",
+            "store.claim = lambda tid: True  # nothing changes: the same tasks are ready at every call",
+            "r = Probe(root, store, {'threads': 1}, out=open(os.devnull, 'w'), rng=random.Random(11))",
+            "for _ in range(600):",
+            "    r.take()",
+            "print(json.dumps(r.taken))"])
+        r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, timeout=120,
+                           env=self.env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        taken = json.loads(r.stdout)
+        self.assertEqual(len(taken), 600)  # one place, one launch per call
+        self.assertEqual(set(taken), {1, 2})  # not the held task, not the one waiting for its dependency
+        self.assertGreater(taken.count(2), 3 * taken.count(1))  # 1.5 ** 5 = 7.6 times the weight; and 1 is still taken
+        self.assertGreater(taken.count(1), 0)
+
+    def test_suspended_chain_starts_nothing(self):
+        self.add("A")
+        self.add("B", "--dep", "1")
+        self.add("C")
+        self.tasks("release", "2")
+        self.tasks("release", "3")
+        self.tasks("chain", "1", "suspend")
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [3])
+        self.assertEqual([self.task(t)["status"] for t in (1, 2, 3)], ["open", "open", "done"])
+        st = self.status()
+        self.assertEqual(st["suspended"], {"2": [1, 2]})
+        self.assertIn("chain #2 suspended", self.echo("runner", "status").stdout)
+        self.tasks("chain", "2", "resume")
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [3, 1, 2])
+        self.assertEqual([self.task(t)["status"] for t in (1, 2, 3)], ["done"] * 3)
+
+    def test_running_task_finishes_its_step_then_the_chain_waits(self):
+        self.slow_type()
+        self.add("A", "--type", "slow")
+        self.add("B", "--dep", "1")
+        self.tasks("release", "2")
+        p = self.bg()
+        self.wait(lambda: self.holding(), "the finish of A to start")
+        self.tasks("chain", "2", "suspend")
+        self.gate.touch()
+        self.wait(lambda: self.task(1)["fields"].get("finished") == 1 and not self.status()["finishing"],
+                  "A's finish to end")
+        time.sleep(2)  # B would be taken within a poll or two
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(2)["status"], "open")
+        self.tasks("chain", "2", "resume")
+        self.wait(lambda: self.task(2)["status"] == "done", "B to run after the resume")
+        self.echo("runner", "stop")
+        p.wait(timeout=60)
+
+    def test_reminder_of_a_suspended_chain_waits_for_the_resume_even_after_a_restart(self):
+        self.slow_type()
+        self.add("A", "--type", "slow", "--field", "mode=lazy")  # its agent ends without moving the task
+        self.tasks("release", "1")
+        p = self.bg("--once")
+        self.wait(lambda: self.holding(), "the finish to start")
+        self.tasks("chain", "1", "suspend")
+        self.gate.touch()
+        p.wait(timeout=60)  # --once does not wait for a session that waits for the resume
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.task(1)["status"], "work")
+        self.bg("--once").wait(timeout=60)  # a new runner: still suspended, nothing starts
+        self.assertEqual(len(self.calls()), 1)
+        self.tasks("chain", "1", "resume")
+        self.bg("--once").wait(timeout=60)
+        self.assertEqual(len(self.calls()), 3)  # reminded twice more, then three in a row
+        self.assertEqual(self.task(1)["status"], "blocked")
+
+    def test_restart_reminds_a_task_whose_session_ended_unfinished(self):
+        self.slow_type()
+        self.add("A", "--type", "slow", "--field", "mode=lazy")  # its agent ends without moving the task
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: self.holding(), "the finish to start")
+        self.echo("runner", "stop")  # the reminder would be made after the loop ended: it is lost with the runner
+        self.gate.touch()
+        p.wait(timeout=60)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.task(1)["status"], "work")
+        self.bg("--once").wait(timeout=60)  # the new runner reminds it, as it would without the restart
+        self.assertEqual(len(self.calls()), 3)  # the three unfinished sessions in a row are counted across it
+        self.assertEqual(self.task(1)["status"], "blocked")
 
     def test_long_prepare_keeps_the_heartbeat(self):
         self.slow_type()

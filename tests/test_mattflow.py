@@ -2781,6 +2781,12 @@ class MattFlowPlanTests(unittest.TestCase):
         got = self.priorities({"name": "p", "tasks": [{"key": "a", "title": "A"}]})
         self.assertEqual((got["Finish: p"], got["Merge into dev: p"]), (None, None))  # no priority anywhere: none written
 
+    def test_a_real_plan_file_still_plans(self):
+        code, err, calls = self.plan_calls({"name": "p", "unit": "u", "tasks": [
+            {"key": "a", "title": "A", "tier": "middle", "body": "x"}]})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(calls[0][:2], ["add", "A"])
+
     def test_plan_priority_is_checked_before_any_task_is_made(self):
         for bad in ("high", 11, True):
             code, err, calls = self.plan_calls({"name": "q", "unit": "u", "tasks": [
@@ -2812,7 +2818,8 @@ class MattFlowHelpTests(unittest.TestCase):
             code, out, err = self.capture(flag)
             self.assertEqual((code, err), (0, ""), flag)
             self.assertIn("plan FILE.json", out)
-            self.assertIn("finish-release TASK", out)
+            for name in self.flow.COMMANDS:  # every command is listed
+                self.assertIn(name, out)
 
     def test_each_command_help_prints_its_own_usage(self):
         for name, (usage, what) in self.flow.COMMANDS.items():
@@ -2831,7 +2838,7 @@ class MattFlowHelpTests(unittest.TestCase):
             missing = Path(tmp) / "missing.json"
             code, out, err = self.capture("plan", str(missing))
         self.assertEqual((code, out), (1, ""))
-        self.assertEqual(err, f"mattflow: plan file not found: {missing}\n")
+        self.assertEqual(err, f"mattflow: plan file not found: {missing}\n")  # one line, no traceback
 
 
 if __name__ == "__main__":

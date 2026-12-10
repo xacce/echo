@@ -323,7 +323,7 @@ class Runner:
         return [p for p in self.pending if p[0] not in held and not ex.waits(p[0])]
 
     def excludes(self, ex, tid: int, skip: set) -> bool:
-        """The task may not go now: another task, chain or segment holds one of its exclusion keys, or a waiting task
+        """The task may not go now: another task or a chain holds one of its exclusion keys, or a waiting task
         ahead of it needs the key. Said once in the log per reason."""
         w = ex.waits(tid, skip)
         if w is None:

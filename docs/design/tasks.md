@@ -56,9 +56,9 @@ runner to run it; the runner walks the graph, calling each task's type script ar
   starves (the weakest level has 1/57 of the strongest), and without priorities nothing changes. It is a chance, not an
   order: a strict order is dependencies. `list` prints `pN`, Studio a tag; the runner needs tasks 9 (it says so and
   stops otherwise).
-- **Exclusion keys**: tasks, chains and chain segments that never run at the same time, by a shared key declared by a
-  task type, a task, a chain or a segment; the runner enforces them in `take()` and the held state is read from the
-  store. See [exclusion.md](exclusion.md).
+- **Exclusion keys**: tasks and chains that never run at the same time, by a shared key declared by a task type, a
+  task or a chain; a task hands its key over to a task depending on it with the same key, with no gap. The runner
+  enforces them in `take()` and the held state is read from the store. See [exclusion.md](exclusion.md).
 - **Fields**: free key-value data. A task carries its model: a `tier` (junior, middle or senior; the agent and model
   of each are `tiers` in `_echo/config.json`) or a direct `agent` and `model`, never a mix; `add` and `release` refuse
   a task with neither, except for a type that brings its own model (`own_model` in `tasks.d`). It also carries the

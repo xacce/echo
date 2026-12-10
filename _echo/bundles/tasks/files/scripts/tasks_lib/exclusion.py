@@ -1,15 +1,17 @@
 """Exclusion keys: tasks and chains that never run at the same time (docs/design/exclusion.md).
 
 A key is a string. A holder declares keys: a task (its type's keys from tasks.d `"exclusive": {"TYPE": [...]}` plus
-its field `exclusive`), a chain (`chain ID exclusive KEY...`, `release ID --exclusive KEY`) or a segment of a chain
-(`chain ID exclusive KEY... --tasks T...`). A task holds its keys from its first start until it is done or dropped
-(rounds, repeats, retries and its finish included; blocked keeps holding); a chain or a segment from the first start
-of one of its tasks until its last task is done or dropped (a chain: its root). Two holders conflict on a key unless
-one holds the other's tasks (a task of a chain with the same key is inside it). Of two conflicting holders that both
-hold, the one that started first keeps the key; a candidate (a task the runner could start, repeat or continue)
-waits while a conflicting holder holds a key it needs, and of the candidates waiting for a free key the highest
-priority, then the lowest id, goes first. Everything here is read from the store (statuses, the log, the runner's
-runs), so a restarted runner sees the same.
+its field `exclusive`) or a chain (`chain ID exclusive KEY...`, `release ID --exclusive KEY`). A task holds its keys
+from its first start until it is done or dropped (rounds, repeats, retries and its finish included; blocked keeps
+holding); a chain from the first start of one of its tasks until its root is done or dropped. Handoff: a task that
+depends on a task with the same key (directly or along any dependency path) takes the key over when that one ends,
+with no gap: it holds it from then on, started or not, so N tasks in a row with a key hold it from the first's start
+to the last's done. Two holders conflict on a key unless one holds the other's tasks (a task of a chain with the
+same key is inside it) or one task depends on the other (they never run together anyway). Of two conflicting
+holders that both hold, the one that began first keeps the key (the same moment: the lower id); a candidate (a task
+the runner could start, repeat or continue) waits while a conflicting holder holds a key it needs, and of the
+candidates waiting for a free key the highest priority, then the lowest id, goes first. Everything here is read from
+the store (statuses, the log, the runner's runs), so a restarted runner sees the same.
 """
 import json
 from dataclasses import dataclass, field
@@ -21,34 +23,47 @@ CANDIDATES = ("open", "repeat", "work")  # statuses of a task the runner may sta
 
 @dataclass
 class Span:
-    """A task's hold: when it first started, when its current span began (None: it holds nothing now)."""
+    """A task's hold: when it first started, when its current span began (None: it holds nothing now), when its last
+    span ended."""
     first: tuple | None = None
     since: tuple | None = None
     running: bool = False  # a session or a finish of it runs
+    end: tuple | None = None
 
 
 @dataclass
 class Holder:
-    kind: str  # task | chain | segment
-    id: int  # the task, the chain's root, the segment
+    kind: str  # task (one per task and key: one key can be handed over to it, another not) | chain
+    id: int  # the task, the chain's root
     keys: set
     members: set
-    root: int | None = None  # a segment's chain
     since: tuple | None = None  # (time, seq) its hold began; None: it holds nothing now
+    after: set = field(default_factory=set)  # a task's: every task it depends on, directly or not
+    handed: int | None = None  # a task's: the task it took the key over from (it holds the key, started or not)
+    started: bool = True  # False: a task holding a key only because it was handed over, not started since
 
     def name(self) -> str:
-        if self.kind == "task":
-            return f"#{self.id}"
-        if self.kind == "chain":
-            return f"chain #{self.id}"
-        return f"segment {' '.join('#' + str(t) for t in sorted(self.members))} of chain #{self.root}"
+        return f"#{self.id}" if self.kind == "task" else f"chain #{self.id}"
 
     def nested(self, other: "Holder") -> bool:
-        return self.members <= other.members or other.members <= self.members
+        """Never against each other: one holds the other's tasks, or one task depends on the other."""
+        return self.members <= other.members or other.members <= self.members \
+            or self.id in other.after or other.id in self.after
+
+    def ahead(self, other: "Holder") -> bool:
+        """This one holds and began holding before `other` (the same moment: the lower id). A holder that started
+        comes before one only handed the key (one started by hand in the gap, against the order: it is not taken
+        back)."""
+        if self.since is None:
+            return False
+        if other.since is None or self.started != other.started:
+            return other.since is None or self.started
+        return (self.since, self.id) < (other.since, other.id)
 
     def info(self) -> dict:
         return {"kind": self.kind, "id": self.id, "name": self.name(), "keys": sorted(self.keys),
-                "tasks": sorted(self.members), "root": self.root, "since": self.since[0] if self.since else None}
+                "tasks": sorted(self.members), "since": self.since[0] if self.since else None,
+                "handed": self.handed}
 
 
 @dataclass
@@ -65,7 +80,7 @@ class Exclusion:
         return sorted(set().union(*(h.keys for h in self.claims(tid))))
 
     def holds(self, tid: int) -> list[str]:
-        """The keys `tid` holds now, through itself, its chain or its segment."""
+        """The keys `tid` holds now, through itself (its own or handed over) or its chain."""
         return sorted(set().union(*(h.keys for h in self.claims(tid) if h.since is not None)))
 
     def held_by(self, tid: int) -> tuple[str, Holder] | None:
@@ -75,7 +90,7 @@ class Exclusion:
                 if other is h or other.since is None or tid in other.members or h.nested(other):
                     continue
                 common = h.keys & other.keys
-                if common and (h.since is None or other.since < h.since):
+                if common and other.ahead(h):
                     return min(common), other
         return None
 
@@ -117,8 +132,10 @@ class Exclusion:
         return None
 
     def of(self, tid: int, skip=()) -> dict:
-        """What `show` and `list` print about the task: its keys, the keys it holds, why it waits."""
-        return {"keys": self.keys(tid), "holds": self.holds(tid), "waits": self.waits(tid, skip)}
+        """What `show` and `list` print about the task: its keys, the keys it holds (and from whom it took one over),
+        why it waits."""
+        handed = {k: h.handed for h in self.claims(tid) if h.handed and h.since is not None for k in h.keys}
+        return {"keys": self.keys(tid), "holds": self.holds(tid), "handed": handed, "waits": self.waits(tid, skip)}
 
     def table(self) -> list[dict]:
         """Every key declared: who holds it now, who waits for it."""
@@ -152,10 +169,10 @@ def spans(db, tids, statuses: dict) -> dict[int, Span]:
             if start and span.since is None:
                 span.since = last = (time, seq)
                 span.first = span.first or span.since
-            elif moved.get("new") in ENDS:
-                span.since = None
-        if statuses.get(tid) in ENDS:
-            span.since = None
+            elif moved.get("new") in ENDS and span.since is not None:
+                span.since, span.end = None, (time, seq)
+        if statuses.get(tid) in ENDS and span.since is not None:
+            span.since, span.end = None, span.end or span.since
         if running and span.since is None and span.first is not None:
             span.since = last  # done, but its session or its finish still runs: the span goes on
         span.running = running
@@ -177,11 +194,7 @@ def build(store) -> Exclusion:
     chain_keys: dict[int, set] = {}
     for root, key in db.execute("SELECT root, key FROM chain_keys"):
         chain_keys.setdefault(root, set()).add(key)
-    segments = {}
-    for sid, root, keys in db.execute("SELECT id, root, keys FROM segments"):
-        segments[sid] = (root, set(json.loads(keys)), {r[0] for r in db.execute(
-            "SELECT task FROM segment_tasks WHERE segment=?", (sid,))})
-    if not (wf or fields or chain_keys or segments):
+    if not (wf or fields or chain_keys):
         return Exclusion()
     status = {r[0]: r[1] for r in db.execute("SELECT id, status FROM tasks")}
     types = {r[0]: r[1] for r in db.execute("SELECT id, type FROM tasks")}
@@ -190,32 +203,49 @@ def build(store) -> Exclusion:
         keys = set(wf.get(type_, [])) | set(keys_of(json.loads(fields[tid])) if tid in fields else [])
         if keys:
             own[tid] = keys
+    deps: dict[int, set] = {}
+    for tid, on in db.execute("SELECT task, on_task FROM deps"):
+        deps.setdefault(tid, set()).add(on)
+
+    def ancestors(tid: int) -> set:
+        seen, todo = set(), list(deps.get(tid, ()))
+        while todo:
+            t = todo.pop()
+            if t not in seen:
+                seen.add(t)
+                todo.extend(deps.get(t, ()))
+        return seen
+
     released = {r[0] for r in db.execute("SELECT root FROM chains")}  # a root's keys wait for its release
     chains = {root: store.members(root) for root in chain_keys if root in status and root in released}
-    members = set(own) | set().union(*chains.values(), *(s[2] for s in segments.values()))
+    members = set(own) | set().union(*chains.values())
     span = spans(db, sorted(members & set(status)), status)
     started = lambda tids: [span[t].first for t in tids if t in span and span[t].first]  # noqa: E731
     running = lambda tids: any(t in span and span[t].running for t in tids)  # noqa: E731
     ex = Exclusion(status=status)
     for tid, keys in sorted(own.items()):
-        if status[tid] not in ENDS or running([tid]):
-            ex.holders.append(Holder("task", tid, keys, {tid}, since=span[tid].since))
+        if status[tid] in ENDS and not running([tid]):
+            continue
+        after = ancestors(tid)
+        for key in sorted(keys):  # handoff: a task it depends on with the key held it, until now or until it ended
+            given = [(span[p].since or span[p].end, p) for p in after
+                     if key in own.get(p, ()) and p in span and (span[p].since or span[p].end)]
+            since, handed = span[tid].since, None
+            if given and (since is None or min(given)[0] < since):
+                since, handed = min(given)
+            ex.holders.append(Holder("task", tid, {key}, {tid}, since=since, after=after, handed=handed,
+                                     started=span[tid].since is not None or since is None))
     for root, tids in sorted(chains.items()):  # going until its root is done or dropped and nothing of it runs
         if status[root] not in ENDS or running(tids):
             first = started(tids)
             ex.holders.append(Holder("chain", root, chain_keys[root], tids, since=min(first) if first else None))
-    for sid, (root, keys, tids) in sorted(segments.items()):  # going until its last task is done or dropped
-        if any(status.get(t) not in ENDS for t in tids) or running(tids):
-            first = started(tids)
-            ex.holders.append(Holder("segment", sid, keys, tids, root=root, since=min(first) if first else None))
     held = store.suspended_tasks()
     claimed = set().union(*(h.members for h in ex.holders)) if ex.holders else set()
     prio = {r[0]: r[1] for r in db.execute("SELECT task, value FROM fields WHERE key='priority'")}
     from .store import priority_of  # here: store imports this module
     for tid in sorted(claimed):
         if status.get(tid) in ("open", "repeat") and tid not in held and not store.is_backlog(tid) \
-                and (status[tid] == "repeat" or all(status.get(d) == "done" for (d,) in db.execute(
-                    "SELECT on_task FROM deps WHERE task=?", (tid,)))):
+                and (status[tid] == "repeat" or all(status.get(d) == "done" for d in deps.get(tid, ()))):
             ex.ready.add(tid)
             ex.rank[tid] = (-priority_of({"priority": json.loads(prio[tid])} if tid in prio else {}), tid)
     return ex

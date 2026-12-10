@@ -9,7 +9,8 @@ resumes when that task's workflow says it is synced, unless it was suspended by 
 Statuses and the moves between them come from `_echo/scripts/tasks.d/*.json` (one file per bundle or the project's own).
 A backlog item is a task labelled `backlog`: it takes no dependencies, is never released, opened or taken by the
 runner, and is closed into a chain (status `closed`, field `closed_by`) or dropped.
-Exclusion keys (tasks_lib/exclusion.py): tasks, chains and segments of a chain that never run at the same time.
+Exclusion keys (tasks_lib/exclusion.py): tasks and chains that never run at the same time; a task hands its keys
+over to a task depending on it with the same key.
 """
 import json
 import os
@@ -39,9 +40,6 @@ CREATE TABLE IF NOT EXISTS suspended (root INTEGER PRIMARY KEY, time TEXT NOT NU
 CREATE TABLE IF NOT EXISTS joined (task INTEGER NOT NULL, root INTEGER NOT NULL, PRIMARY KEY (task, root));
 CREATE TABLE IF NOT EXISTS syncs (root INTEGER PRIMARY KEY, task INTEGER NOT NULL, held INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS chain_keys (root INTEGER NOT NULL, key TEXT NOT NULL, PRIMARY KEY (root, key));
-CREATE TABLE IF NOT EXISTS segments (id INTEGER PRIMARY KEY, root INTEGER NOT NULL, keys TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS segment_tasks (segment INTEGER NOT NULL, task INTEGER NOT NULL,
-    PRIMARY KEY (segment, task));
 """
 START = "draft"  # a new task; outside the runner's pool
 POOL = "open"  # a task the runner may take once its dependencies are done
@@ -318,19 +316,17 @@ class Store:
         self._log(root, "chain_suspended" if on else "chain_resumed")
         return True
 
-    # --- exclusion keys: tasks, chains and segments that never run at the same time ---
+    # --- exclusion keys: tasks and chains that never run at the same time ---
 
     def exclusion(self) -> excl.Exclusion:
         """Who holds which key now and who waits, read from the store (a restarted runner sees the same)."""
         return excl.build(self)
 
-    def exclusive(self, tid: int, keys: list[str], tasks: list[int] | None = None, remove: bool = False,
-                  root: int | None = None) -> dict:
-        """Keys of the chain `tid` heads or belongs to (a task not released yet: the chain it will head), or, with
-        `tasks`, of a segment of it: those tasks hold the keys together, from the first start among them until the
-        last is done or dropped. `remove`: the keys go (all when none named), from the chain or from the segments of
-        exactly `tasks`. `root`: the chain's root, given (`release ID --exclusive`). Returns what the chain declares
-        then."""
+    def exclusive(self, tid: int, keys: list[str], remove: bool = False, root: int | None = None) -> dict:
+        """Keys of the chain `tid` heads or belongs to (a task not released yet: the chain it will head). `remove`:
+        the keys go (all when none named). `root`: the chain's root, given (`release ID --exclusive`). Returns what
+        the chain declares then. Tasks in a row holding a key together need no chain: each task's own keys are handed
+        over to the next one with the same key."""
         if self.scope is not None:
             raise TaskError("a chain's exclusion keys are the user's or the plan's call, not set from a task run")
         for k in keys:
@@ -341,46 +337,23 @@ class Store:
             raise TaskError(f"task {tid} is in several chains ({', '.join('#' + str(r) for r in roots)}); "
                             "name the root of the one to give keys")
         root = roots[0] if roots else tid
-        held = self.members(root)
-        for t in tasks or []:
-            self._get(t)
-            if t not in held:
-                raise TaskError(f"task {t} is not in chain #{root}: a segment is tasks of one chain")
+        self._get(root)
         with self.db:
-            if tasks and not remove:
-                if not keys:
-                    raise TaskError("a segment needs a key: `chain ID exclusive KEY... --tasks T...`")
-                sid = self.db.execute("INSERT INTO segments (root, keys) VALUES (?,?)",
-                                      (root, json.dumps(sorted(set(keys))))).lastrowid
-                self.db.executemany("INSERT OR IGNORE INTO segment_tasks VALUES (?,?)", [(sid, t) for t in tasks])
-            elif not remove:
+            if not remove:
                 if not keys:
                     raise TaskError("name the keys: `chain ID exclusive KEY...`")
                 self.db.executemany("INSERT OR IGNORE INTO chain_keys VALUES (?,?)", [(root, k) for k in keys])
-            elif tasks:
-                for seg in self.exclusive_of(root)["segments"]:
-                    if set(seg["tasks"]) != set(tasks):
-                        continue
-                    left = [k for k in seg["keys"] if keys and k not in keys]
-                    if left:
-                        self.db.execute("UPDATE segments SET keys=? WHERE id=?", (json.dumps(left), seg["id"]))
-                    else:
-                        self.db.execute("DELETE FROM segments WHERE id=?", (seg["id"],))
-                        self.db.execute("DELETE FROM segment_tasks WHERE segment=?", (seg["id"],))
             else:
                 self.db.executemany("DELETE FROM chain_keys WHERE root=? AND key=?", [(root, k) for k in keys])
                 if not keys:
                     self.db.execute("DELETE FROM chain_keys WHERE root=?", (root,))
-            self._log(root, "chain_exclusive", keys=keys, tasks=tasks or [], remove=remove)
+            self._log(root, "chain_exclusive", keys=keys, remove=remove)
         return self.exclusive_of(root)
 
     def exclusive_of(self, root: int) -> dict:
-        """The keys the chain headed by `root` declares, and its segments."""
-        segs = [{"id": sid, "keys": json.loads(keys), "tasks": [r[0] for r in self.db.execute(
-            "SELECT task FROM segment_tasks WHERE segment=? ORDER BY task", (sid,))]}
-            for sid, keys in self.db.execute("SELECT id, keys FROM segments WHERE root=? ORDER BY id", (root,))]
+        """The keys the chain headed by `root` declares."""
         return {"root": root, "keys": [r[0] for r in self.db.execute(
-            "SELECT key FROM chain_keys WHERE root=? ORDER BY key", (root,))], "segments": segs}
+            "SELECT key FROM chain_keys WHERE root=? ORDER BY key", (root,))]}
 
     def mark_started(self, tid: int, run: int) -> None:
         """The runner started a session of the task: its exclusion keys are held from the first one on."""

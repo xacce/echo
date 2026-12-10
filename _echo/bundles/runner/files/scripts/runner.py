@@ -17,9 +17,9 @@ the runner look gone. All its state is in the tasks database, so a restart conti
 `finish` it did not see to the end again.
 A suspended chain (`run tasks chain ID suspend`) is left alone: no task and no next step of it starts (a session
 running finishes its current step and its `finish`, then waits); `resume` continues. `status` lists suspended chains.
-Exclusion keys (`run tasks --help`, docs/design/exclusion.md): a task whose key another task, chain or segment holds
-is not started, repeated or continued (a step running finishes); when the key frees, the waiting task with the highest
-priority goes, then the lowest id. The log says `excluded #N why=waits for KEY held by #M` once per reason; `status`
+Exclusion keys (`run tasks --help`, docs/design/exclusion.md): a task whose key another task or a chain holds is not
+started, repeated or continued (a step running finishes); a task hands its key over to a task depending on it with the
+same key, with no gap; when the key frees, the waiting task with the highest priority goes, then the lowest id. The log says `excluded #N why=waits for KEY held by #M` once per reason; `status`
 lists the keys held and who waits.
 - Agent: the task's field `tier` (junior, middle, senior) gives the agent and model, from `"tiers"` in
   _echo/config.json ({"junior": {"agent": "claude", "model": "haiku"}, ...}, all three needed); or the fields `agent`

@@ -30,7 +30,8 @@ tests and owner-check tasks; the chain-end and merge-dev tasks take the highest 
 not wait at the finish.
 Exclusion keys (optional, docs/design/exclusion.md): "exclusive" of the plan (`{..., "exclusive": ["db"]}`) are the
 chain's keys (held from the first start of one of its tasks until the merge-dev task is done or dropped); a task's own
-(`"exclusive": ["schema"]`) make its work, tests and owner-check tasks a segment holding them together. Nothing else
+(`"exclusive": ["schema"]`) go into the field `exclusive` of its work, tests and owner-check tasks, which hand the key
+over to each other with no gap (and on to the next plan task with the same key that comes `after` it). Nothing else
 holding one of those keys runs at the same time.
 
 Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepare|finish` with JSON on stdin):
@@ -323,6 +324,9 @@ def plan(path: Path) -> dict:
         t = next(x for x in items if x["key"] == k)
         prio = plan_priority(t, f"task {k!r}", default)
         extra = ["--field", f"priority={prio}"] if prio else []
+        keys = plan_keys(t, f"task {k!r}")
+        if keys:  # its work, tests and owner check hold them in a row: each hands them over to the next
+            extra += ["--field", "exclusive=" + json.dumps(keys)]
         args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra,
                 "--body", t.get("body") or t["title"]]
         for d in t.get("after", []):
@@ -361,10 +365,6 @@ def plan(path: Path) -> dict:
                   "--body", f"Merge the PR of {chain} into the dev branch.")["id"]
     if chain_keys:  # the chain's root is the merge-dev task: its keys hold until it is done
         tasks("chain", str(merge), "exclusive", *chain_keys)
-    for k, m in made.items():
-        own = plan_keys(next(x for x in items if x["key"] == k), "")
-        if own:
-            tasks("chain", str(merge), "exclusive", *own, "--tasks", str(m["work"]), str(m["tests"]), str(m["check"]))
     return {"chain": chain, "end": end, "merge": merge, "tasks": made,
             "release": f"python _echo/echo.py run tasks release {merge}"}
 

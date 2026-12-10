@@ -181,27 +181,98 @@ class ExclusionTests(unittest.TestCase):
         r.take()
         self.assertEqual(r.taken[-1], other)
 
-    def test_a_segment_holds_between_its_tasks_and_not_against_its_chain(self):
-        x = self.add("X")
-        y = self.add("Y", deps=[x])
-        root = self.add("Root", deps=[y])
-        other = self.add("Other", exclusive="schema")
-        self.store.exclusive(root, ["deploy"])
-        d = self.store.exclusive(x, ["schema", "deploy"], tasks=[x, y], root=root)
-        self.assertEqual(d["segments"][0]["tasks"], [x, y])
-        self.release(root)
-        self.release(other)
+    def handoff(self, n):
+        """N tasks in a row with key db, each also waiting for a gate (no key) kept shut: between two of them the
+        next is not ready for a while, and a waiter of a higher priority never gets in."""
+        gates = {i: self.add(f"Gate {i}") for i in range(1, n)}
+        row = [self.add("T0", exclusive="db")]
+        for i in range(1, n):
+            row.append(self.add(f"T{i}", deps=[row[-1], gates[i]], exclusive="db"))
+        self.release(row[-1])
+        for g in gates.values():
+            self.store.move(g, "blocked")  # shut: the runner does not take it
         r = self.runner()
         r.take()
-        self.assertEqual(sorted(r.taken), [x])  # Other comes after X (the lower id)
-        self.done(r, x)
-        self.assertEqual(self.waits(other), f"waits for schema held by segment #{x} #{y} of chain #{root}")
+        self.assertEqual(r.taken, [row[0]])
+        waiter = self.add("Waiter", exclusive="db", priority=10)
+        self.release(waiter)
+        for i in range(1, n):
+            self.done(r, row[i - 1])
+            if i == n // 2:
+                r = self.runner()  # a restart in the middle of the gap: the store says who holds the key
+            r.take()
+            self.assertNotIn(waiter, r.taken)
+            self.assertEqual(self.waits(waiter), f"waits for db held by #{row[i]}")
+            self.assertEqual(self.store.get(row[i])["exclusive"]["handed"], {"db": row[0]})
+            for status in ("open", "work", "done"):  # the gate opens: the next one is ready and goes
+                self.store.move(gates[i], status)
+            r.take()
+            self.assertEqual(r.taken[-1], row[i])
+            self.assertNotIn(waiter, r.taken)
+        self.done(r, row[-1])
         r.take()
-        self.assertEqual(r.taken, [x, y])  # the chain and its segment share deploy: nested, no conflict
-        self.done(r, y)
+        self.assertEqual(r.taken[-1], waiter)  # the last one is done: the key is free
+
+    def test_three_tasks_in_a_row_hand_the_key_over_with_no_gap(self):
+        self.handoff(3)
+
+    def test_five_tasks_in_a_row_hand_the_key_over_with_no_gap(self):
+        self.handoff(5)
+
+    def test_two_tasks_handed_the_same_key_go_one_after_the_other(self):
+        a = self.add("A", exclusive="db")
+        b = self.add("B", deps=[a], exclusive="db")
+        c = self.add("C", deps=[a], exclusive="db")
+        self.release(b)
+        self.release(c)
+        r = self.runner()
         r.take()
-        self.assertEqual(sorted(r.taken[2:]), sorted([root, other]))  # the segment is over; the chain holds deploy only
-        self.assertEqual(self.store.exclusive(root, [], tasks=[x, y], remove=True)["segments"], [])
+        self.done(r, a)
+        r.take()
+        self.assertEqual(r.taken, [a, b])  # the lower id first
+        self.assertEqual(self.waits(c), f"waits for db held by #{b}")
+        self.done(r, b)
+        r.take()
+        self.assertEqual(r.taken, [a, b, c])
+
+    def test_a_task_s_own_key_adds_to_its_type_s_and_different_keys_run_together(self):
+        (self.repo / "_echo/scripts/tasks.d/deploy.json").write_text(
+            json.dumps({"exclusive": {"deploy": ["target"]}}), encoding="utf-8")
+        a = self.add("A", "deploy", exclusive="db")
+        b = self.add("B", exclusive="db")
+        c = self.add("C", "deploy")
+        d = self.add("D", exclusive="cache")
+        for t in (a, b, c, d):
+            self.release(t)
+        self.assertEqual(self.store.get(a)["exclusive"]["keys"], ["db", "target"])
+        r = self.runner()
+        r.take()
+        self.assertEqual(sorted(r.taken), sorted([a, d]))  # cache is no one else's: D runs beside A
+        self.assertEqual(self.waits(b), f"waits for db held by #{a}")
+        self.assertEqual(self.waits(c), f"waits for target held by #{a}")
+        self.done(r, a)
+        r.take()
+        self.assertEqual(sorted(r.taken), sorted([a, d, b, c]))  # db and target: different keys, both go
+
+    def test_a_task_of_a_chain_waits_while_another_chain_with_its_key_is_going(self):
+        a1 = self.add("A1")
+        ra = self.add("A root", deps=[a1])
+        b1 = self.add("B1")
+        rb = self.add("B root", deps=[b1])
+        self.store.exclusive(ra, ["env"])
+        self.store.exclusive(rb, ["env"])
+        self.release(ra)
+        self.release(rb)
+        r = self.runner()
+        r.take()
+        self.assertEqual(r.taken, [a1])
+        self.assertEqual(self.waits(b1), f"waits for env held by chain #{ra}")
+        self.done(r, a1)
+        r.take()
+        self.assertEqual(r.taken, [a1, ra])  # between A's tasks B gets nothing
+        self.done(r, ra)
+        r.take()
+        self.assertEqual(r.taken, [a1, ra, b1])
 
     def test_a_running_step_holds_after_its_task_is_done(self):
         a = self.add("A", exclusive="db")
@@ -233,7 +304,6 @@ class ExclusionTests(unittest.TestCase):
         self.assertIn("chain #2: db, deploy", self.cli("chain", "1", "exclusive").stdout)
         self.cli("chain", "2", "exclusive", "db", "--remove")
         self.assertEqual(json.loads(self.cli("chain", "2", "exclusive", "--json").stdout)["keys"], ["deploy"])
-        self.cli("chain", "2", "exclusive", "db", "--tasks", "1", "2")
         self.cli("move", "1", "work")  # started by hand: its keys are held
         listed = self.cli("list").stdout
         self.assertIn("[waits for db held by #1]", next(x for x in listed.splitlines() if x.startswith("#3 ")))
@@ -241,6 +311,9 @@ class ExclusionTests(unittest.TestCase):
         self.assertIn("exclusive: db", shown)
         self.assertIn("waits for db held by #1", shown)
         self.assertIn("db: held by #1", self.cli("exclusive").stdout)
+        self.cli("add", "D", "--tier", "middle", "--dep", "1", "--field", "exclusive=db")
+        self.cli("release", "4")
+        self.assertIn("db handed over from #1", self.cli("show", "4").stdout)  # A started: D holds db after it
         table = json.loads(self.cli("exclusive", "--json").stdout)
         self.assertEqual(next(k for k in table if k["key"] == "db")["waiting"], [3])
         scoped = self.cli("chain", "2", "exclusive", "x", scope=1, check=False)

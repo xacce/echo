@@ -1113,6 +1113,8 @@ def keep_run(runs: Runs, tests: list[Test], results: dict[str, dict], costs: lis
 def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = None,
             pool: list[Test] | None = None, rng: random.Random | None = None) -> int:
     """pool: the tests the filler picks from (--fill), None: no filler."""
+    if importlib.util.find_spec("psutil") is not None:
+        close(NO_PSUTIL)  # psutil is importable again: an open "psutil is missing" problem is stale
     bad = unclassified(tests)
     if bad:
         raise TestsError("tests without classification; tag them first:\n  " + "\n  ".join(bad))
@@ -1215,6 +1217,19 @@ def record(prefix: str, text: str) -> bool:
         return False
     if not any(p["text"].startswith(prefix) for p in problems.items()):
         problems.add(text, source="tests", echo=True, kind=prefix)
+    return True
+
+
+def close(prefix: str) -> bool:
+    """Close every open problem whose text starts with `prefix` (the cause went away: psutil is importable
+    again); False without the problems bundle."""
+    try:
+        import problems
+    except ImportError:
+        return False
+    for p in problems.items():
+        if (p.get("text") or "").startswith(prefix):
+            problems.close([p["id"]])
     return True
 
 

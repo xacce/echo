@@ -56,6 +56,16 @@ class ActualityTests(unittest.TestCase):
         script.merge(data, "chain", "dev", script.DECAY)
         self.assertEqual(data["dev"]["tests"], {"fake:a": 0.9, "fake:b": 1.0})
 
+    def test_branches_do_not_see_each_other_until_merged(self):
+        store = {}
+        script.ran(store, "task/1", ["fake:a"])
+        script.ran(store, "task/2", ["fake:b"])
+        self.assertEqual(store["task/1"]["tests"], {"fake:a": 1.0})
+        self.assertEqual(store["task/2"]["tests"], {"fake:b": 1.0})
+        script.merge(store, "task/1", "dev", script.DECAY)
+        self.assertEqual(store["dev"]["tests"], {"fake:a": 1.0})
+        self.assertEqual(store["task/2"]["tests"], {"fake:b": 1.0})  # dev's gain is not task/2's
+
     def test_a_branch_merged_into_itself_is_refused(self):
         with self.assertRaises(script.TestsError):
             script.merge({}, "dev", "dev", script.DECAY)
@@ -106,6 +116,12 @@ class PickTests(unittest.TestCase):
         self.assertEqual(self.pick(tests, actual, 9.0), ["g1", "g3", "g4", "g2", "x", "y"])
         # 5s: g1 leaves 4, mates get 2: g3, g4; g2 is passed over for good, though time is left after y
         self.assertEqual(self.pick(tests, actual, 5.0), ["g1", "g3", "g4", "x", "y"])
+
+    def test_past_the_group_cap_the_next_pick_comes_from_another_group(self):
+        tests = [make("g1", "G"), make("g2", "G"), make("g3", "G"), make("x"), make("y")]
+        actual = {"g1": 0.1, "g2": 0.2, "g3": 0.3, "x": 0.7, "y": 0.8}
+        # 4s: g1 leaves 3, half (1.5) holds g2 only; g3 ranks above x and y and time is left, yet it is passed over
+        self.assertEqual(self.pick(tests, actual, 4.0), ["g1", "g2", "x", "y"])
 
     def test_the_group_preparation_counts_on_its_first_test(self):
         tests = [make("g1", "G"), make("g2", "G"), make("x")]

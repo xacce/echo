@@ -408,6 +408,7 @@ class TestsBundleTests(unittest.TestCase):
         self.assertIn("over budget: the run took longer than 2s and was killed", r.stdout)
         self.assertIn("timeout: fake:t1", r.stdout)
         self.assertIn("fake:t1  new (no time yet)  []  never, 0 runs", self.run_tests("list").stdout)  # not a run
+        self.assertFalse((self.repo / ".git/echo-tests/actuality.json").exists())  # killed: actuality untouched
 
     def test_selection_by_id(self):
         self.commit("more.fake", "t1\nt2\n")

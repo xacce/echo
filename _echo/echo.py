@@ -104,7 +104,7 @@ def _run_catalog(root: Path | None, args: list[str]) -> int:
 
 
 def _hook(root: Path | None, args: list[str]) -> int:
-    """An agent's hook (`hook session|prompt`): whatever goes wrong, nothing printed and exit 0. A hook that fails
+    """An agent's hook (`hook session`): whatever goes wrong, nothing printed and exit 0. A hook that fails
     shows the person an error, and exit 2 on a prompt hook blocks their prompt."""
     try:
         proj = Project(root or _git_root())

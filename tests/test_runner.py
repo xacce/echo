@@ -111,7 +111,10 @@ if step == "finish":
 """
 
 
-class RunnerTests(unittest.TestCase):
+class RunnerRepo:
+    """A repo with the runner installed, its stand-in agent and helpers. The runner's tests are split into classes
+    (groups) by what they look at, so a parallel run carries them side by side; each class installs once."""
+
     @classmethod
     def setUpClass(cls):  # the install is the same for every test: made once, copied into each test's folder
         cls.template = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -200,6 +203,36 @@ class RunnerTests(unittest.TestCase):
             return []
         finally:
             c.close()
+
+    def slow_type(self) -> None:
+        (self.repo / "_echo/scripts/slow_type.py").write_text(SLOW_TYPE, encoding="utf-8")
+        (self.repo / "_echo/scripts/tasks.d/slow.json").write_text(
+            json.dumps({"types": {"slow": "scripts/slow_type.py"}}), encoding="utf-8")
+        self.finish_log, self.gate = self.tmp / "finish.jsonl", self.tmp / "gate"
+
+    def holding(self) -> list[dict]:
+        if not self.finish_log.exists():
+            return []
+        return [json.loads(x) for x in self.finish_log.read_text(encoding="utf-8").splitlines()]
+
+    def status(self) -> dict:
+        return json.loads(self.echo("runner", "status", "--json").stdout)
+
+    def bg(self, *args) -> subprocess.Popen:
+        e = {**self.env(), "FINISH_LOG": str(self.finish_log), "FINISH_GATE": str(self.gate)}
+        p = subprocess.Popen([sys.executable, "_echo/echo.py", "run", "runner", "start", *args], cwd=self.repo,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=e)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        return p
+
+    def assert_beats(self) -> None:
+        first = self.status()["heartbeat"]
+        self.wait(lambda: self.status()["heartbeat"] != first, "a fresh heartbeat")
+        self.assertTrue(self.status()["alive"])
+
+
+class RunnerTests(RunnerRepo, unittest.TestCase):
+    """The graph, tiers and models."""
 
     def test_runs_the_graph_in_order(self):
         self.add("A")
@@ -308,6 +341,10 @@ class RunnerTests(unittest.TestCase):
         self.run_once()
         self.assertEqual([c["task"] for c in self.calls()], [2])
         self.assertEqual(self.task(1)["status"], "open")
+
+
+class AgentTests(RunnerRepo, unittest.TestCase):
+    """Agents that fail, hit limits, stall or are cancelled; sessions that continue."""
 
     def test_fallback_agent(self):
         self.add("A", "--field", f"model={self.tmp / 'fail.py'}", "--field", f'fallback=["script:{self.agent.as_posix()}"]')
@@ -451,31 +488,9 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual([self.task(t)["status"] for t in (1, 2)], ["done", "done"])
         self.assertEqual(self.task(2)["fields"]["rounds"], 2)
 
-    def slow_type(self) -> None:
-        (self.repo / "_echo/scripts/slow_type.py").write_text(SLOW_TYPE, encoding="utf-8")
-        (self.repo / "_echo/scripts/tasks.d/slow.json").write_text(
-            json.dumps({"types": {"slow": "scripts/slow_type.py"}}), encoding="utf-8")
-        self.finish_log, self.gate = self.tmp / "finish.jsonl", self.tmp / "gate"
 
-    def holding(self) -> list[dict]:
-        if not self.finish_log.exists():
-            return []
-        return [json.loads(x) for x in self.finish_log.read_text(encoding="utf-8").splitlines()]
-
-    def status(self) -> dict:
-        return json.loads(self.echo("runner", "status", "--json").stdout)
-
-    def bg(self, *args) -> subprocess.Popen:
-        e = {**self.env(), "FINISH_LOG": str(self.finish_log), "FINISH_GATE": str(self.gate)}
-        p = subprocess.Popen([sys.executable, "_echo/echo.py", "run", "runner", "start", *args], cwd=self.repo,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=e)
-        self.addCleanup(lambda: p.poll() is None and p.kill())
-        return p
-
-    def assert_beats(self) -> None:
-        first = self.status()["heartbeat"]
-        self.wait(lambda: self.status()["heartbeat"] != first, "a fresh heartbeat")
-        self.assertTrue(self.status()["alive"])
+class HandInTests(RunnerRepo, unittest.TestCase):
+    """Finish in the background; done only after it; stop and its survivors."""
 
     def test_finish_runs_in_the_background(self):
         self.slow_type()
@@ -674,6 +689,10 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("needs a newer tasks bundle", r.stderr)
 
+
+class PickTests(RunnerRepo, unittest.TestCase):
+    """Which ready task goes first; suspended chains; restarts and the heartbeat."""
+
     def pick_counts(self, setup: str, draws: int) -> dict:
         """`pick_ready` called `draws` times on the ready tasks that `setup` (Python, makes `ready`) builds, with a
         seeded generator (the same counts every run); {id: how often it was picked}."""
@@ -832,6 +851,10 @@ class RunnerTests(unittest.TestCase):
         p.wait(timeout=60)
         self.assertEqual(self.task(1)["status"], "done")
 
+
+class StepTests(RunnerRepo, unittest.TestCase):
+    """`prepare` and `finish` steps: failures, stops, dead runners, cache TTL."""
+
     def test_stop_waits_for_the_finish(self):
         self.slow_type()
         self.add("A", "--type", "slow")
@@ -928,6 +951,10 @@ r.check_ttl(t, {{}}, {{**last, "backend": "script"}})  # no cache: no problem
                          [("runner", 1, 1, "ttl-missed")])  # echo's own, and named: one report title for all
         self.assertIn("past its cache TTL 1m", got[0]["text"])
         self.assertIn("ttl-missed", self.events(1))
+
+
+class ProblemsTests(RunnerRepo, unittest.TestCase):
+    """Problems: recorded, listed, sent only on the owner's word."""
 
     def test_problems_add_list_close(self):
         self.echo("problems", "add", "first", "--source", "me")

@@ -222,6 +222,79 @@ class TaskTests(unittest.TestCase):
         self.assertEqual([self.js("show", t)["priority"] for t in ("6", "7")], [0, 0])
         self.assertNotIn("priority", self.js("show", "7")["fields"])
 
+    def sync_type(self):
+        """A workflow that gives the type sync its steps (matt-flow does)."""
+        (self.repo / "_echo/scripts/tasks.d/sync.json").write_text('{"types": {"sync": "scripts/sync.py"}}',
+                                                                   encoding="utf-8")
+
+    def test_sync_needs_a_workflow_with_the_type(self):
+        self.out("add", "API")
+        self.out("release", "1")
+        r = self.run_tasks("chain", "1", "sync", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no workflow gives the task type 'sync'", r.stderr)
+        self.assertEqual(self.js("chains")[0]["suspended"], False)
+        self.assertEqual(len(self.js("list")), 1)  # no task made
+
+    def test_sync_suspends_the_chain_and_resumes_it_when_synced(self):
+        self.sync_type()
+        self.out("add", "API")
+        self.out("add", "Login", "--dep", "1")
+        self.out("release", "2")
+        self.assertIn("not from a task run", self.run_tasks("chain", "2", "sync", scope=2, check=False).stderr)
+        self.assertEqual(self.js("chain", "1", "sync"), {"root": 2, "sync": 3, "held": False})
+        sync = self.js("show", "3")
+        self.assertEqual((sync["type"], sync["status"], sync["fields"]["sync_of"], sync["priority"], sync["suspended"]),
+                         ("sync", "open", 2, 10, []))  # outside the chain: the runner may take it
+        self.assertEqual([t["sync"] for t in self.js("list")][:2], [{"2": 3}, {"2": 3}])
+        self.assertIn("[suspended #2 for sync #3]", self.out("list"))
+        self.assertIn("suspended: chain #2 for sync #3", self.out("show", "1"))
+        self.assertEqual(self.out("chains"), "#2 static, suspended for sync #3: #1 #2")
+        self.assertEqual(self.js("chains")[0]["sync"], 3)
+        r = self.run_tasks("chain", "2", "sync", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("being synced by task 3", r.stderr)
+        self.assertIn("not from a task run", self.run_tasks("chain", "2", "synced", scope=3, check=False).stderr)
+        self.assertEqual(self.out("chain", "2", "synced"), "chain #2: synced, resumed")
+        self.assertEqual([t["suspended"] for t in self.js("list")], [[], [], []])
+        self.assertIn("not being synced", self.run_tasks("chain", "2", "synced", check=False).stderr)
+        self.assertEqual([e["event"] for e in self.js("log", "2")][-4:],
+                         ["chain_suspended", "chain_sync", "chain_resumed", "chain_synced"])
+
+    def test_a_chain_suspended_by_hand_stays_suspended_after_its_sync(self):
+        self.sync_type()
+        self.out("add", "API")
+        self.out("release", "1")
+        self.out("chain", "1", "suspend")
+        self.assertEqual(self.js("chain", "1", "sync")["held"], True)
+        self.assertEqual(self.out("chain", "1", "synced"), "chain #1: synced, stays suspended (`chain 1 resume` "
+                                                           "continues it)")
+        self.assertEqual(self.js("chains")[0]["suspended"], True)
+        self.out("chain", "1", "resume")
+        # changed during the sync: resume lets it go on after it, suspend keeps it out
+        self.out("chain", "1", "sync")
+        self.assertEqual(self.out("chain", "1", "suspend"),
+                         "chain #1: suspended for sync #3; it stays suspended after the sync")
+        self.assertEqual(self.out("chain", "1", "resume"), "chain #1: suspended for sync #3; it resumes when the "
+                                                           "sync is done")
+        self.assertEqual(self.js("chains")[0]["suspended"], True)  # still out until it is synced
+        self.assertEqual(self.out("chain", "1", "synced"), "chain #1: synced, resumed")
+
+    def test_a_dropped_sync_leaves_the_chain_suspended(self):
+        self.sync_type()
+        self.out("add", "API")
+        self.out("release", "1")
+        self.out("chain", "1", "sync")
+        self.out("move", "2", "dropped", "--reason", "not now")
+        self.assertEqual(self.js("chains")[0], {"root": 1, "mode": "static", "suspended": True, "sync": None,
+                                               "tasks": [1]})
+        self.assertNotIn("sync", self.out("list").splitlines()[0])
+        self.assertEqual(self.js("chain", "1", "sync")["sync"], 3)  # a new sync may start
+        self.out("move", "1", "work")
+        self.out("move", "1", "done")  # the chain is over: nothing held, nothing to sync
+        self.assertEqual(self.js("show", "3")["fields"]["sync_of"], 1)
+        self.assertIn("nothing to mark synced", self.run_tasks("chain", "1", "synced", check=False).stderr)
+
     def test_suspend_names_one_chain(self):
         self.out("add", "API")
         self.out("add", "Login", "--dep", "1")

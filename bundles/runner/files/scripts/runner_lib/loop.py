@@ -595,4 +595,5 @@ def status(store: Store) -> dict:
     return {"alive": db.alive(), "pid": r["pid"] if r else None, "host": r["host"] if r else None,
             "started": r["started"] if r else None, "heartbeat": r["heartbeat"] if r else None,
             "threads": r["threads"] if r else None, "runs": runs, "finishing": finishing,
-            "limits": db.limits(), "suspended": {str(root): sorted(held) for root, held in store.suspended().items()}}
+            "limits": db.limits(), "suspended": {str(root): sorted(held) for root, held in store.suspended().items()},
+            "syncs": {str(root): task for root, task in store.syncs().items()} if hasattr(store, "syncs") else {}}

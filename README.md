@@ -333,6 +333,12 @@ reached that status. The database is `_echo/tasks/tasks.db` in the main checkout
 starts no task and no next step of it, a task running finishes its current step and waits, statuses stay, slots stay
 reserved (`run slots status`: held by a suspended chain); `list`, `show`, `chains`, `run runner status` and Studio mark it.
 `release ID --suspended` releases a chain that stays out until `chain ID resume`.
+`chain ID sync` pulls dev into a running chain on request (the exception: normally a chain meets dev when it is
+merged): the chain is suspended for a new open task of the type `sync` (priority 10, outside the chain), which a
+workflow bundle gives its steps (matt-flow); when that workflow calls `chain ID synced` the chain resumes by itself,
+unless it was suspended by hand before (or with `suspend` during the sync): then it stays suspended, synced. `list`,
+`show`, `chains`, `run runner status` and Studio show it suspended for sync #N; the sync task dropped leaves the chain
+suspended.
 The field `priority` (an integer from -10 to 10, 0 by default; `field ID priority N`, `release ID --priority N` for
 every unfinished task of the chain, `priority` per task or per plan in `mattflow plan`) makes a task more likely to be
 taken: among the ready open tasks the runner draws a priority level at random, each level weighing 1.5 ** priority
@@ -358,6 +364,12 @@ rounds: blocked), green opens a PR into the chain's branch (5 refused PRs: block
 `tests-slow` task runs the chain's tests and every slow test, its failures go to the last task, which brings
 `chain/<name>` to main with a PR. Findings of the chain reach the next tasks through a cheap model (`mattflow` in
 `_echo/config.json`: `findings_agent`, `findings_model`).
+A `sync` task (`run tasks chain ID sync`, by hand) waits until no step of the chain runs, then its agent merges dev
+(`mattflow.dev`; default: main) into `chain/<name>` and into the branches of the chain's work tasks still in progress,
+resolves the conflicts and refreshes the installed echo copy (`python echo.py install .` + `bundle upgrade` in echo's
+own repo, `bundle upgrade` where the chain changes `_echo/`). After hand-in every branch must hold dev with nothing
+left uncommitted, the chain's tests run against dev (red: back to the agent), the branches are pushed and the chain
+resumes.
 
 ### Runner
 

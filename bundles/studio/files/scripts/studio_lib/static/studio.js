@@ -24,7 +24,9 @@ const pill = (s) => `<span class="status" style="--c:${color(s)}"><i></i>${esc(s
 const held = (t) => (t.suspended || []).length > 0;
 // priority: the more, the likelier the runner takes the task among the ready ones (0, the default, is not shown)
 const prioTag = (t) => t.priority ? `<span class="tag prio" title="priority ${t.priority}: the runner takes it ${t.priority > 0 ? "more" : "less"} often among the ready tasks">p${t.priority}</span>` : "";
-const heldTag = (t) => held(t) ? `<span class="tag held" title="chain ${t.suspended.map((r) => "#" + r).join(", ")} is suspended: the runner starts nothing of it">suspended</span>` : "";
+// a chain suspended for a sync (`run tasks chain ID sync`): t.sync maps its root to the sync task pulling dev into it
+const syncOf = (t, r) => (t.sync || {})[String(r)];
+const heldTag = (t) => held(t) ? `<span class="tag held" title="chain ${t.suspended.map((r) => "#" + r + (syncOf(t, r) ? " (for sync #" + syncOf(t, r) + ")" : "")).join(", ")} is suspended: the runner starts nothing of it">${t.suspended.some((r) => syncOf(t, r)) ? "suspended for sync" : "suspended"}</span>` : "";
 
 function ago(iso) {
   if (!iso) return "never";
@@ -221,7 +223,11 @@ function renderOverview(body) {
     <section class="part"><h3>Tasks</h3>${allTasks().length ? `<div class="chips">${statusOrder().filter((s) => counts[s]).map((s) =>
       `<button class="chip" data-status="${esc(s)}">${pill(s)} <b>${counts[s]}</b></button>`).join("")}</div>`
       : `<span class="dim">${S.data ? "No tasks." : "Loading…"}</span>`}
-      ${suspendedRoots().map((r) => `<div class="dim held-note"><span class="tag held">suspended</span> chain <a class="links" data-task="${r}">#${r}</a> (${allTasks().filter((t) => (t.suspended || []).includes(r)).length} tasks): the runner starts nothing of it</div>`).join("")}</section>
+      ${suspendedRoots().map((r) => {
+        const members = allTasks().filter((t) => (t.suspended || []).includes(r));
+        const sync = members.map((t) => syncOf(t, r)).find((x) => x);
+        return `<div class="dim held-note"><span class="tag held">${sync ? "suspended for sync" : "suspended"}</span> chain <a class="links" data-task="${r}">#${r}</a> (${members.length} tasks): the runner starts nothing of it${sync ? `; sync <a class="links" data-task="${sync}">#${sync}</a> pulls dev into it, then it resumes` : ""}</div>`;
+      }).join("")}</section>
     <section class="part"><h3>Last events</h3>${events.length ? `<table>${events.slice().reverse().map((e) => {
       const rest = Object.entries(e).filter(([k, v]) => !["time", "task", "run", "event"].includes(k) && v !== null && v !== "")
         .map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(" ");

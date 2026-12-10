@@ -28,6 +28,11 @@ finish in one session and check by itself. Say in the body what is done when it 
   stay as they are; `list` and `show` mark the chain's tasks `suspended`. `run tasks chain ID resume` goes on where
   it stopped; `run tasks chains` lists the chains going. A chain that should not start at all: `release ID --suspended`.
   A task added to a dynamic chain is held too. Never move open tasks back to draft for this. Only on the user's word.
+- **Sync a chain with dev**: `run tasks chain ID sync`, only on the user's word (in the normal flow a chain meets dev
+  when it is merged). It suspends the chain and opens a task of the type `sync` outside it (a workflow bundle's,
+  matt-flow) that pulls dev into the chain; `list`, `show` and `chains` mark the chain suspended for sync #N. When the
+  sync is done the chain resumes by itself, unless it was suspended by hand before (`suspend` during the sync keeps it
+  out after, `resume` lets it go on after). The sync task dropped: the chain stays suspended.
 - **Priority**: the field `priority`, an integer from -10 to 10, 0 by default (`run tasks field ID priority N`,
   `--field priority=N` on `add`; other values are refused). `release ID --priority N` sets it on every unfinished
   task of the chain once, replacing what a task had (0 removes the field); a task added to the chain later starts at 0.

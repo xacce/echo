@@ -199,6 +199,61 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual(self.task(3)["fields"]["rounds"], 2)
         self.assertEqual(self.task(1)["fields"]["merged"], True)
 
+    def step(self, step: str, tid: int):
+        """The type's prepare or finish of task `tid`, as the runner calls it."""
+        r = subprocess.run([sys.executable, "_echo/scripts/mattflow.py", step], input=json.dumps({"task": self.task(tid)}),
+                           cwd=self.repo, capture_output=True, text=True, encoding="utf-8", env=self.env(), timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout) if step == "prepare" else None
+
+    def hand_in(self, tid: int) -> None:
+        for status in ("work", "done"):
+            self.run_echo("tasks", "move", str(tid), status)
+        self.step("finish", tid)
+
+    def test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress(self):
+        plan = self.tmp / "plan.json"
+        plan.write_text(json.dumps({"name": "login", "tasks": [{"key": "api", "title": "Login API", "body": "x"}]}),
+                        encoding="utf-8")
+        self.run_echo("mattflow", "plan", str(plan))  # work 1, tests 2, check 3, slow 4, end 5
+        self.run_echo("tasks", "release", "5")
+        mine = Path(self.step("prepare", 1)["cwd"])  # task 1 in progress: its slot on task/1
+        (mine / "task1.txt").write_text("work\n", encoding="utf-8")
+        git(mine, "add", "task1.txt")
+        git(mine, "commit", "-q", "-m", "work")
+        (self.clone / "dev.txt").write_text("dev\n", encoding="utf-8")  # dev moves on
+        git(self.clone, "add", "dev.txt")
+        git(self.clone, "commit", "-q", "-m", "dev")
+        git(self.clone, "push", "-q", "origin", "main")
+
+        self.assertIn("suspended for sync #6", self.run_echo("tasks", "chain", "1", "sync"))
+        prep = self.step("prepare", 6)
+        cwd = Path(prep["cwd"])
+        self.assertIn("with dev (origin/main)", prep["input"])
+        self.assertIn(f"- chain/login in {cwd}", prep["input"])
+        self.assertIn(f"- task/1 in {mine} (task #1, still in progress)", prep["input"])
+        self.assertIn("nothing to do: the chain does not change _echo/", prep["input"])
+        git(cwd, "merge", "-q", "--no-edit", "origin/main")
+        self.hand_in(6)  # task/1 not merged yet: back to the agent
+        sync = self.task(6)
+        self.assertEqual(sync["status"], "repeat")
+        self.assertIn("task/1", next(s["text"] for s in sync["sections"] if s["name"] == "sync"))
+        self.assertEqual(self.task(1)["suspended"], [5])
+        git(mine, "merge", "-q", "--no-edit", "origin/main")
+        self.hand_in(6)
+
+        self.assertEqual(self.task(6)["status"], "done")
+        self.assertNotIn("sync", [s["name"] for s in self.task(6)["sections"]])
+        self.assertEqual([self.task(t)["suspended"] for t in (1, 5)], [[], []])  # the chain resumed by itself
+        for branch, files in (("chain/login", {"dev.txt"}), ("task/1", {"dev.txt", "task1.txt"})):
+            pushed = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", branch],
+                                    capture_output=True, text=True).stdout.split()
+            self.assertTrue(files <= set(pushed), (branch, pushed))
+        worktrees = subprocess.run(["git", "-C", str(self.repo), "worktree", "list", "--porcelain"],
+                                   capture_output=True, text=True).stdout
+        self.assertNotIn("refs/heads/chain/login", worktrees)  # the slot the sync reserved is free again
+        self.assertIn("refs/heads/task/1", worktrees)  # the task's stays for its agent
+
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
 # FAKE_SLEEP=id=N,... sleeps that long on them; each reports the seconds of SECONDS (its measured speed).
@@ -271,6 +326,7 @@ class MattFlowTestsTests(MattFlowTests):
                 "FAKE_FAIL_ONCE": str(self.tmp / "once"), **getattr(self, "extra_env", {})}
 
     test_chain_from_plan_to_main = None  # covered without the tests bundle
+    test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress = None
 
     def test_tests_run_as_tasks(self):
         plan = self.tmp / "plan.json"

@@ -12,4 +12,6 @@ project tests over budget: agent picks `run mattflow pick ID ...` (ids from `run
 agents !run tests: build + `run tests lint`; very-slow (measured) runs only as the task's own tests
 slow: `tests-slow` task before last; failures -> section `slow tests` of chain-end task
 last task: fixes slow failures; tests rerun on its changes; chain PR -> main; user merges
+sync (`run tasks chain ID sync`, user's word): waits till no step of chain runs; agent merges dev (`mattflow.dev`, default main) into chain branch + branches of work tasks in progress (dirty ones skipped), resolves conflicts (others' unfinished work: keep its intent, !finish it), builds + lint, !run tests, !push
+sync _echo: echo repo `python echo.py install .` + `bundle upgrade`; consumer chain changing _echo: `bundle upgrade`; after hand-in: every branch holds dev, nothing uncommitted, chain's tests vs dev (red -> back), push, chain resumes
 needs: runner running (area `tasks.runner`); free slots (`run slots status`); `gh` logged in

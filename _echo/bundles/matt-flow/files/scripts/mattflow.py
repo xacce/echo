@@ -40,8 +40,16 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
 - chain-end: in the same slot the agent makes sure everything works together and fixes what `slow tests` says;
   then the chain's tests run again if it changed anything (red: back to it) and the PR of the chain's branch into
   main. very-slow tests never run here.
+- sync (`run tasks chain ID sync`, by hand: in the normal flow a chain meets dev when it is merged): the chain is
+  suspended; prepare waits until no step of it runs (session or finish), then in the folder of the chain's branch
+  (its slot, else one reserved) the agent merges dev into the chain's branch and into the branches of its work tasks
+  still in progress (not merged yet, in a slot), resolves the conflicts, refreshes the installed echo copy (echo's own
+  repo: `python echo.py install .` + `bundle upgrade`; a consumer's chain that carries _echo changes: `bundle
+  upgrade`). finish: every branch must hold dev, nothing uncommitted or half merged (else back to the agent); the
+  chain's tests (`--task` against dev, but very-slow) run; red goes back to it. Green: the branches are pushed, the
+  slot it reserved freed, `run tasks chain ROOT synced`: the chain resumes by itself unless it was suspended by hand.
 Settings: "mattflow" in _echo/config.json: findings_agent (claude), findings_model (haiku), budget (300 seconds),
-budget_pick (180 seconds).
+budget_pick (180 seconds), dev (the branch a sync pulls; default: origin's HEAD, else main).
 """
 import json
 import os
@@ -705,11 +713,176 @@ def finish_end(data: dict) -> None:
         echo("slots", "release", "--force", cwd=cwd, check=False)
 
 
+# --- type: sync ---
+
+def dev_branch(cwd: Path) -> str:
+    """The project's dev branch (config `dev`, else origin's HEAD, else main), fetched: the ref to merge."""
+    name = config().get("dev")
+    if not name:
+        head = git("symbolic-ref", "--short", "refs/remotes/origin/HEAD", cwd=cwd, check=False)
+        name = head.split("/", 1)[1] if head else "main"
+    if has_origin(cwd):
+        git("fetch", "-q", "origin", name, cwd=cwd)
+        return f"origin/{name}"
+    return name
+
+
+def chain_members(root: int) -> list[dict]:
+    """The tasks of the chain going with root `root` (`tasks chains`)."""
+    chain = next((c for c in tasks("chains") or [] if c["root"] == root), None)
+    if chain is None:
+        raise FlowError(f"chain #{root} is not going any more (its root is done or dropped): nothing to sync")
+    return [tasks("show", str(t)) for t in chain["tasks"]]
+
+
+def chain_busy(members: set[int]) -> list[int]:
+    """Tasks of the chain with a session or a finish running (the runner's status): their step ends before a sync."""
+    r = echo("runner", "status", "--json", check=False)
+    try:
+        s = json.loads(r.stdout) if r.returncode == 0 else {}
+    except ValueError:
+        s = {}
+    return sorted({x["task"] for x in s.get("runs", []) + s.get("finishing", [])} & members)
+
+
+def in_progress(members: list[dict]) -> list[dict]:
+    """The branches of the chain's work tasks still in progress: not merged into the chain, held by a folder."""
+    out = []
+    for t in members:
+        if t["type"] != "work" or t["status"] == "dropped" or t["fields"].get("merged"):
+            continue
+        path = worktree_of(f"task/{t['id']}")
+        if path:
+            out.append({"task": t["id"], "branch": f"task/{t['id']}", "folder": str(path), "dirty": bool(dirty(path))})
+    return out
+
+
+def refresh_echo(cwd: Path, dev: str) -> str:
+    """How the agent refreshes the installed echo copy in a merged folder."""
+    if (cwd / "echo.py").exists() and (cwd / "echo_lib").is_dir():  # echo's own repo: _echo is built from the sources
+        return ("echo's own repo: `python echo.py install .` then `python _echo/echo.py bundle upgrade`; conflicts "
+                "inside _echo/ are settled by these two commands, not by hand")
+    carries = git("diff", "--name-only", f"{dev}...HEAD", "--", "_echo", cwd=cwd, check=False)
+    return ("the chain changes _echo/: `python _echo/echo.py bundle upgrade`" if carries
+            else "nothing to do: the chain does not change _echo/")
+
+
+def prepare_sync(data: dict) -> dict:
+    task = data["task"]
+    root = task["fields"].get("sync_of")
+    if root is None:
+        raise FlowError("the sync task has no field sync_of (the chain's root)")
+    members = chain_members(root)
+    busy = chain_busy({t["id"] for t in members})
+    if busy:
+        return {"wait": f"chain #{root}: {', '.join('#' + str(t) for t in busy)} still running its step"}
+    branch = next((t["fields"]["chain"] for t in members if t["fields"].get("chain")), None)
+    if not branch:
+        raise FlowError(f"chain #{root} has no branch (no task with the field chain): not a matt-flow chain")
+    ensure_chain(branch)
+    cwd = worktree_of(branch)  # the slot of its tests-slow or chain-end task, when one holds it
+    if cwd is None:
+        cwd = slot_for(f"sync{task['id']}", branch, "main")
+        if isinstance(cwd, str):
+            return {"wait": cwd}
+        tasks("field", str(task["id"]), "own_slot", "true")
+    tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
+    tasks("field", str(task["id"]), "chain", json.dumps(branch))
+    if data.get("resume"):
+        return {"cwd": str(cwd), "env": KEEP}
+    if has_origin(cwd):
+        git("pull", "-q", "--ff-only", "origin", branch, cwd=cwd, check=False)  # the merged PRs live on origin
+    dev = dev_branch(cwd)
+    others = in_progress(members)
+    tasks("field", str(task["id"]), "dev", json.dumps(dev))
+    tasks("field", str(task["id"]), "sync_branches", json.dumps(
+        [{k: b[k] for k in ("task", "branch", "folder")} for b in others if not b["dirty"]]))
+    return {"cwd": str(cwd), "env": KEEP, "input": sync_input(task, root, cwd, branch, dev, others)}
+
+
+def sync_input(task: dict, root: int, cwd: Path, branch: str, dev: str, others: list[dict]) -> str:
+    tid, run = task["id"], "python _echo/echo.py run tasks"
+    lines = [f"- {branch} in {cwd} (the chain's branch)"]
+    for b in others:
+        lines.append(f"- {b['branch']} in {b['folder']} (task #{b['task']}, still in progress)" +
+                     (": its agent left uncommitted changes there; leave it alone, it is not merged now"
+                      if b["dirty"] else ""))
+    return (f"You sync chain #{root} with dev ({dev}): task #{tid}. The chain is suspended meanwhile: no agent works "
+            f"in these folders now.\nMerge dev into each branch below, in its folder (`git merge {dev}`; never "
+            "rebase, never force), resolve the conflicts and commit the merge:\n" + "\n".join(lines) + "\n"
+            "The branches of tasks still in progress are others' unfinished work: resolve their conflicts the way "
+            f"that task is going (`{run} show ID` says what it is for), keep the intent of both sides, do not finish "
+            "or rewrite their work. In each merged folder refresh the installed echo copy from the merged branch: "
+            f"{refresh_echo(cwd, dev)}; commit what that changes.\n"
+            "Then build the project" + (" and run `python _echo/echo.py run tests lint`" if has_tests() else "") +
+            " in each merged folder and fix what the merge broke. Do not run the tests, do not push and do not give "
+            "any folder back: after you hand in, the chain's tests run (red comes back to you here, and is yours to "
+            "fix), then the branches are pushed and the chain resumes.\n"
+            f"When it is done and committed: `{run} section {tid} result \"what conflicted, how you resolved it\"`, "
+            f"then `{run} move {tid} done`. When you cannot go on: `{run} move {tid} blocked --reason \"...\"`.\n")
+
+
+def sync_folders(task: dict) -> list[tuple[str, Path]]:
+    """(branch, folder) of what the sync merges: the chain's branch first, then the tasks' still in progress."""
+    return [(task["fields"]["chain"], Path(task["fields"]["slot"]))] + [
+        (b["branch"], Path(b["folder"])) for b in task["fields"].get("sync_branches", [])]
+
+
+def sync_left(task: dict) -> list[str]:
+    """What keeps the sync from being done: a branch without dev, a merge half done, uncommitted changes."""
+    dev, left = task["fields"]["dev"], []
+    for branch, cwd in sync_folders(task):
+        if not cwd.exists():
+            continue
+        if git("rev-parse", "-q", "--verify", "MERGE_HEAD", cwd=cwd, check=False):
+            left.append(f"{branch} ({cwd}): the merge is not finished; resolve it and commit")
+        elif subprocess.run(["git", "merge-base", "--is-ancestor", dev, "HEAD"], cwd=cwd,
+                            capture_output=True).returncode != 0:
+            left.append(f"{branch} ({cwd}): does not hold {dev} yet (`git merge {dev}`)")
+        changes = dirty(cwd)
+        if changes:
+            left.append(f"{branch} ({cwd}): uncommitted changes:\n  " + "\n  ".join(changes[:10]))
+    return left
+
+
+def finish_sync(data: dict) -> None:
+    task = tasks("show", str(data["task"]["id"]))
+    if task["status"] != "done" or not task["fields"].get("dev"):
+        return
+    tid, cwd = task["id"], Path(task["fields"]["slot"])
+    left = sync_left(task)
+    if left:
+        send_back(tid, "sync", "The sync is not done; finish it, then move the task to done again:\n" + "\n".join(left))
+        return
+    settled(task, "sync")
+    rc, out = suite(cwd, "--task", base=task["fields"]["dev"])  # the chain's tests: what it changes against dev
+    if rc:
+        rounds = task["fields"].get("test_rounds", 0) + 1
+        tasks("field", str(tid), "test_rounds", str(rounds))
+        if rounds >= MAX_TEST_ROUNDS:
+            tasks("move", str(tid), "blocked", "--reason", f"the tests failed {rounds} times")
+        else:
+            send_back(tid, "tests", "The chain's tests fail after the sync. " + FIX + out)
+        return
+    settled(task, "tests")
+    try:
+        for branch, folder in sync_folders(task):
+            if folder.exists() and has_origin(folder):
+                git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=folder, env={"ECHO_PR_PUSH": "1"})
+    except FlowError as e:  # the chain stays suspended for the sync: a person looks at it
+        tasks("move", str(tid), "blocked", "--reason", str(e)[-500:])
+        return
+    if task["fields"].get("own_slot") and cwd.exists():
+        echo("slots", "release", "--force", cwd=cwd, check=False)
+    tasks("chain", str(task["fields"]["sync_of"]), "synced")
+
+
 STEPS = {("work", "prepare"): prepare_work, ("work", "finish"): finish_work,
          ("tests", "prepare"): prepare_tests,
          ("human-check", "prepare"): prepare_check, ("human-check", "finish"): finish_check,
          ("tests-slow", "prepare"): prepare_slow,
-         ("chain-end", "prepare"): prepare_end, ("chain-end", "finish"): finish_end}
+         ("chain-end", "prepare"): prepare_end, ("chain-end", "finish"): finish_end,
+         ("sync", "prepare"): prepare_sync, ("sync", "finish"): finish_sync}
 
 
 def pick(tid: str, ids: list[str]) -> None:

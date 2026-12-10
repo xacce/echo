@@ -6,7 +6,7 @@ from catalog_lib.base import build, prompt
 from echo_lib.errors import EchoError
 from catalog_lib.migrate import catalog_problems
 from echo_lib.project import Project
-from tests.helpers import make_repo, tags, write_md
+from tests.helpers import make_repo, write_md
 
 
 def make_skill(root: Path, name: str, description: str = "Does things.", body: str = "Steps.\n") -> Path:
@@ -23,7 +23,6 @@ class SkillTests(unittest.TestCase):
         write_md(self.root, "server.md", "server\nServer code.\n\n## code\nShort rule.\n")
         build(self.proj)
 
-    @tags("fast")
     def test_add_bind_and_prompt(self):
         long_body = "x" * 5000 + "\n"  # no size limit for skills
         self.assertEqual(skills.add(self.proj, make_skill(self.root, "tdd", body=long_body)), "tdd")
@@ -40,7 +39,6 @@ class SkillTests(unittest.TestCase):
         self.assertNotIn("review", prompt(self.proj, [], ["merge"]))
         self.assertEqual(skills.validate(self.proj), [])
 
-    @tags("fast")
     def test_bind_errors(self):
         skills.add(self.proj, make_skill(self.root, "tdd"))
         for bd, part in ((skills.Binding("tdd"), "bind it to an area, a tag or both"),
@@ -51,13 +49,11 @@ class SkillTests(unittest.TestCase):
                 skills.bind(self.proj, bd)
             self.assertIn(part, str(cm.exception))
 
-    @tags("fast")
     def test_add_needs_description(self):
         with self.assertRaises(EchoError):
             skills.add(self.proj, make_skill(self.root, "bare", description=""))
         self.assertEqual(skills.names(self.proj), [])
 
-    @tags("fast")
     def test_remove_drops_bindings_and_core_check_sees_broken_ones(self):
         skills.add(self.proj, make_skill(self.root, "tdd"))
         skills.bind(self.proj, skills.Binding("tdd", "*", "code"))

@@ -1,5 +1,5 @@
 {
- "statuses": ["draft", "open", "work", "repeat", "blocked", "done", "dropped"],
+ "statuses": ["draft", "open", "work", "repeat", "blocked", "done", "dropped", "closed"],
  "moves": [
   ["draft", "open"], ["open", "draft"],
   ["open", "work"], ["open", "blocked"],
@@ -7,6 +7,7 @@
   ["repeat", "work"], ["repeat", "blocked"],
   ["done", "repeat"], ["done", "open"], ["done", "blocked"],
   ["blocked", "open"], ["blocked", "repeat"],
+  ["draft", "closed"], ["closed", "draft"],
   ["*", "dropped"], ["dropped", "draft"], ["dropped", "open"]
  ]
 }

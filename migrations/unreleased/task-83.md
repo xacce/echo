@@ -9,7 +9,7 @@ ignored, so an older core runs a newer config; names of `dev` and `staging` are 
 main checkout's `_echo/config.json`, like `pr.gh_user`, not in a slot's older copy. The pre-push check lets main and
 dev through; a broken setting never blocks a push.
 
-Bundles pr 6, slots 10, tests 7 and matt-flow 12 require core 4. Update the core first (`python echo.py install .`),
+Bundles pr 6, slots 10, tests 9 and matt-flow 14 require core 4. Update the core first (`python echo.py install .`),
 then the bundles; `bundle upgrade` on an older core stops before changing anything:
 
     python _echo/echo.py bundle upgrade

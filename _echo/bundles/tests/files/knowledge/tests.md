@@ -9,10 +9,12 @@ too-slow (over the NEXT speed's limit, max 4x own: slow -> 60s): 1 run = maybe n
 under load: limit x min(5, 1/(1-u)), u = CPU|disk busy share by others while the test ran (psutil, adapter reports it per test); runs.jsonl keeps load+multiplier
 load: optional; cpu-|gpu-|disk- low|mid|high (none = low)
 perf: proves performance
-exclusive: runs alone
+exclusive: its group runs in the exclusive pass, after the parallel parts (alone, not in a shared part)
+group: tests prepared together (a unittest class, an NUnit/xUnit fixture) are one group; a parallel run never splits one (an exclusive member takes the whole group to the exclusive pass); a new test goes into the group whose preparation it uses; tests clean up after themselves
+group cost: printed after a run: wall time and the sum of its tests' times, ratio only when the tests took >=0.5s (interpreter startup is not "preparation"); runs.jsonl keeps a group record (adapter, group, wall, sum) -> the next split weighs a group by max(sum, last wall); wall times share the run's load, compare within one quiet run; adapter reports no wall time -> no line
 run: python _echo/echo.py run tests run [--tag T] [--not T] [--task] [--id ID] [--budget S]; same-code passed tests !rerun
 budget: run over S seconds -> killed, exit 3; long runs borrow free slots in parallel by themselves
-run list: python _echo/echo.py run tests list; shows measured speed + median/tags/state/runs
+run list: python _echo/echo.py run tests list [--json]; shows measured speed + median/tags/group/state/runs; --json has id/file/tags/group/speed/median/measured/state/runs/problems
 help: run tests --help
 
 ## code

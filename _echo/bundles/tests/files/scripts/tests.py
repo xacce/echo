@@ -316,7 +316,7 @@ def moved_here(tests: list[Test], runs: "Runs") -> list[str]:
 class Runs:
     """The run journal and what it proves about HEAD. Besides a test's runs it keeps each group's records (no
     "test" key: the group's wall time and the sum of its tests' times, by commit), so a group's cost survives the
-    run that measured it."""
+    run that measured it. It may hold records of other kinds; those are ignored."""
 
     def __init__(self, globs: list[str]):
         common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
@@ -328,12 +328,18 @@ class Runs:
         self._same: dict[str, bool] = {self.head: True}
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
+                if not line.strip():
+                    continue
+                try:
                     rec = json.loads(line)
-                    if not rec.get("test"):
-                        self.by_group.setdefault((rec.get("adapter", ""), rec.get("group", "")), []).append(rec)
-                        continue
-                    self.by_test.setdefault(rec["test"], []).append(rec)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if not rec.get("test"):
+                    self.by_group.setdefault((rec.get("adapter", ""), rec.get("group", "")), []).append(rec)
+                    continue
+                self.by_test.setdefault(rec["test"], []).append(rec)
 
     def wall(self, adapter: str, group: str) -> float:
         """The group's last recorded wall time; 0 when no run measured one."""

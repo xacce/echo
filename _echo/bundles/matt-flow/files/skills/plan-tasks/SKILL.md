@@ -6,7 +6,7 @@ description: Turn an agreed spec into a chain of draft tasks (vertical slices wi
 # Plan tasks
 
 Turns a spec or plan the user agreed on into a chain of tasks in echo's task system. Each task is worked by an
-agent, gets its test wishes after hand-in, goes to a PR into the chain's branch and through a human check; the
+agent, gets its test wishes after hand-in, goes to a PR into the chain's branch and through an owner check; the
 last task brings the chain to main. All of that is done by the workflow; you only shape the tasks.
 
 ## 1. Derive the unit of work

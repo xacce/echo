@@ -1,0 +1,8 @@
+{
+ "time": "2026-12-10T01:08:45.537843+00:00",
+ "event": "resolved",
+ "sha": "2f1cdf46c1659c1fef0bb57e573a8ab878dfa0e8",
+ "id": "20261210-004437-fb95",
+ "decision": "rejected",
+ "comment": "Superseded by hint 20261210-005834-c22a: it described the old #63 contract (subscriber moves the tag and pushes)."
+}

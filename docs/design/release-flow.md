@@ -76,9 +76,12 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   picks the bump from what came into dev, unless a project script gives it), `calver` (date, plus a counter
   within a day), `counter` (1, 2, 3...). The version is the tag `v<version>` on staging. echo: `semver`, the
   bump from its migrations, as `release.py` does now.
-- Projects subscribe to `echo:merged-dev` and `echo:new-version` with their scripts (triggers, like
-  `echo:pre-pr`). echo's own script: what `scripts/release.py` does today (migrations/unreleased -> the
-  version's folder, tag) plus a GitHub release with the migrations.
+- Projects subscribe to `echo:merged-dev`, `echo:new-version` and `echo:version-published` with their scripts
+  (triggers, like `echo:pre-pr`). Order (built, #63): `echo:new-version VERSION BASE` first (prepare, may
+  commit), then core tags the resulting HEAD and pushes, then `echo:version-published VERSION COMMIT` (publish).
+  The tag comes after the prepare step so it marks the release commit without subscribers moving it. echo's own
+  scripts: what `scripts/release.py` did (migrations/unreleased -> the version's folder, commit) on
+  new-version, a GitHub release with the migrations on version-published.
 
 ### Actuality tasks (task type `tests-refresh`)
 

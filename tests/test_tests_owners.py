@@ -120,6 +120,20 @@ class OwnersCatalogTests(unittest.TestCase):
         self.assertFalse((self.repo / "_echo/tests/owners").exists())
         self.assertIn("no owner catalog in _echo/tests/owners/ yet", self.run_tests("owners").stderr)
 
+    def test_without_base_json_task_is_the_old_file_rule_and_says_so(self):
+        """Refusing would stop every project without a catalog at its PR check: --task falls back to the files the
+        branch changed (task 50's case with it), never silently; seeded, the line goes."""
+        git(self.repo, "switch", "-q", "-c", "t")
+        self.commit("base.fake", "b1\nn1\n")
+        r = self.run_tests("list", "--task", "--json", "--branch", "main")
+        self.assertEqual(sorted(t["id"] for t in json.loads(r.stdout)), ["fake:b1", "fake:n1"])
+        self.assertIn("no owner catalog (_echo/tests/owners/base.json): --task takes the tests in the files the branch "
+                      "changed, the old rule; `python _echo/echo.py run tests owners base` on the dev branch", r.stderr)
+        self.assertIn("no owner catalog", self.run_tests("check", "--task").stderr)  # nothing runs: the lister can't
+        git(self.repo, "switch", "-q", "main")
+        self.seed_owners()
+        self.assertNotIn("no owner catalog", self.run_tests("list", "--task", "--json", "--branch", "main").stderr)
+
     def test_without_a_base_to_compare_with_record_refuses(self):
         """A new test is told from an unowned one by the branch's base: no base, no telling them."""
         self.seed_owners()

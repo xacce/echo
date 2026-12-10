@@ -35,8 +35,11 @@
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (the task's tests by the owner catalog
 below: its chain's and its new ones not recorded yet; a test it only edited that another task or base.json owns is
-not the task's), --id ID (only these tests, NAME:ID as `list` prints them). ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs some speed, e.g. very-slow, sets it
-for the PR check). A speed selects by the measured speed below. --unmeasured: only the tests without a measured
+not the task's; without base.json it says so on stderr), --id ID (only these tests, NAME:ID as `list` prints them),
+--edited (with the selection, the tests in a file the branch changed since its base, ECHO_PR_BASE else the dev
+branch, that are not its own by --task's rule: another task or base.json owns them; every speed, so a test the task
+fixed that nobody measured yet runs too; the output names them). ECHO_TESTS_NOT=T,T adds `--not` for each (a
+pipeline that never runs some speed, e.g. very-slow, sets it for the PR check; it holds for --edited and --id too). A speed selects by the measured speed below. --unmeasured: only the tests without a measured
 run, each with the very-slow limit (a fresh clone measures them once); a selection that leaves unmeasured tests out
 (they count as very-slow) says how many.
 
@@ -153,8 +156,10 @@ its file. Without base.json `record` refuses (every test would be new): `owners 
 --task: the tests of each catalog file (not base.json) that changed between the branch's fork from the dev branch and
 HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file and those merged into the chain's
 branch before it), plus the new tests `record` would take now. Areas are recorded only; no selection reads them.
-Without base.json every test is unrecorded, so only that new-test rule decides, as `record` would; `owners base`
-on the dev branch starts the catalog.
+Without base.json every test is unrecorded, so only that new-test rule decides: --task is then the tests in the files
+the branch changed, the old rule, and says so on stderr each time; `owners base` on the dev branch starts the catalog.
+--edited: the tests in those files that --task leaves out (another task's or base.json's), so an edited test still
+runs, with whatever selection is given (matt-flow's: the project's fast and medium tests after the task's own).
 """
 import argparse
 import contextlib
@@ -184,6 +189,9 @@ LIST_TIMEOUT = 15.0  # `adapter check`: seconds its `list` gets; the one test ge
 OWNERS = ECHO / "tests" / "owners"  # the owner catalog, tracked in git: TASK.json per task and base.json
 BASE = "base"  # owners/base.json: the tests there before the catalog, no owner
 UNOWNED = "owners: unowned "  # the line of `owners record` naming listed ids in no catalog file that are not the task's
+NO_CATALOG = ("no owner catalog ({}): --task takes the tests in the files the branch changed, the old rule; "
+              "`python _echo/echo.py run tests owners base` on the dev branch starts it")  # stderr, each --task
+EDITED = "edited, not the task's: "  # the line naming the tests --edited added
 
 import machine_load  # noqa: E402
 
@@ -471,14 +479,16 @@ def task_files() -> set[str]:
 
 def chain_records() -> set[str]:
     """The catalog files (their stems, not base.json) the branch brought since it left the dev branch: its chain's
-    tasks', on a task's branch also those merged into the chain's branch before it started."""
+    tasks', on a task's branch also those merged into the chain's branch before it started. Against the dev branch,
+    never ECHO_PR_BASE (fork_point): a task's base is its chain's branch, which already holds task 1's file, so that
+    diff would drop task 1's tests from task 2."""
     import pr
     try:
         dev = pr.base(ROOT, fetch=False)
     except pr.PrError as e:
         dev = os.environ.get("ECHO_PR_BASE")  # no dev branch to read: the base it was given
         if not dev:
-            raise TestsError(str(e))
+            raise TestsError(f"--task: {e}")
     mb = git("merge-base", dev, "HEAD", check=False)
     if not mb:
         return set()
@@ -498,6 +508,13 @@ def task_tests(tests: list[Test]) -> set[str]:
     """--task: the tests of the chain's catalog files and the branch's new tests not recorded yet."""
     cat = catalog()
     return {t for name in chain_records() & set(cat) for t in cat[name]["tests"]} | unrecorded(tests, cat)[0]
+
+
+def edited_tests(tests: list[Test], mine: set[str]) -> set[str]:
+    """--edited: the tests in a file the branch changed that are not its own (MINE, task_tests): another task's or
+    base.json's. The file is all an adapter gives, so a test beside an edited one counts too."""
+    files = task_files()
+    return {t.id for t in tests if t.file in files} - mine
 
 
 def moved_here(tests: list[Test], runs: "Runs") -> list[str]:
@@ -1678,6 +1695,7 @@ def main(argv: list[str] | None = None) -> int:
         s.add_argument("--not", dest="nots", action="append", default=[])
         s.add_argument("--task", action="store_true")
         s.add_argument("--id", dest="ids", action="append", default=[])
+        s.add_argument("--edited", action="store_true")
         if name == "list":
             s.add_argument("--json", action="store_true")
             s.add_argument("--branch")
@@ -1725,16 +1743,29 @@ def main(argv: list[str] | None = None) -> int:
         if not adapters():
             print("no test adapters in " + " or ".join(f"{rel(d)}/" for d in adapter_dirs()) + "; install one "
                   "(e.g. bundle tests-dotnet) or write your own in " + f"{rel(project_adapters())}/")
-        nots = args.nots + [t for t in os.environ.get("ECHO_TESTS_NOT", "").split(",") if t.strip()]
+        never = [t for t in os.environ.get("ECHO_TESTS_NOT", "").split(",") if t.strip()]
+        nots = args.nots + never
         runs = Runs(ignore_globs())
         tests = everything = runs.measure(tests, limits_of(settings()))
         if args.unmeasured:  # each once, with the very-slow limit, whatever a speed selection says
             tests = [t for t in tests if t.speed.name is None]
-        mine = task_tests(tests) if args.task else None
+        if args.task and not (OWNERS / f"{BASE}.json").exists():  # the fallback is the old rule: never silent
+            print(NO_CATALOG.format(f"{rel(OWNERS)}/{BASE}.json"), file=sys.stderr)
+        own = task_tests(tests) if args.task or args.edited else set()
+        mine = own if args.task else None
         chosen = select(tests, args.tag, nots, mine, args.ids, new_free=args.unmeasured)
         hidden = "" if args.unmeasured else hidden_new(tests, chosen, args.tag, nots, mine, args.ids)
         if hidden:  # never silent: a fresh clone would otherwise select nothing and pass
             print(hidden, file=sys.stderr if args.cmd == "list" else sys.stdout)
+        edited = edited_tests(tests, own) if args.edited else set()
+        added = {t.id for t in select(tests, [], never, None, sorted(edited), new_free=True)} if edited else set()
+        added -= {t.id for t in chosen}
+        if added:
+            print(EDITED + f"{len(added)} test(s) another task or base.json owns, in files the branch changed, run "
+                  "with these, every speed: " + ", ".join(sorted(added)), file=sys.stderr if args.cmd == "list"
+                  else sys.stdout)
+            added |= {t.id for t in chosen}
+            chosen = [t for t in tests if t.id in added]
         tests = chosen
         if args.cmd == "list":
             return cmd_list(tests, runs, args.json, args.branch)

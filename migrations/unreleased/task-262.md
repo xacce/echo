@@ -1,12 +1,14 @@
 bump: minor
 
-tests 19: `--task` selects by the owner catalog (`_echo/tests/owners/`), no longer by file. A task's tests are those of every catalog file the branch brought since it left the dev branch (on a task's branch off its chain's branch: its own and those of the chain's tasks merged before it; on the chain's branch: every task's), plus its new tests not recorded yet (what `tests owners record` takes). A test the branch only edited that another task or `base.json` owns is not the task's: matt-flow runs it with the project's fast and medium tests after the task's own (or the agent's pick), not as the task's. Every caller of `--task` (the pre-pr check, matt-flow's steps, the tests refresh) follows with no change. matt-flow 24: its help says so. Areas are recorded only; no selection reads them.
+tests 19: `--task` selects by the owner catalog (`_echo/tests/owners/`), no longer by file: the tests of every catalog file the branch brought since it left the dev branch (a task's branch: its own and those of its chain's tasks merged before it; the chain's branch: every task's), plus its new tests not recorded yet (what `tests owners record` takes). A test the branch only edited that another task or `base.json` owns is not the task's; the new `--edited` adds those to any selection, every speed. Callers of `--task` (pre-pr check, matt-flow, tests refresh) need no change. Areas are recorded only.
+
+matt-flow 24: after the task's own tests, the project's fast and medium ones run with `--edited`, so an edited test runs at the task's step whatever its speed, under that part's budget (over it: the agent picks); with tests older than 19, without `--edited`.
 
 Update the bundles:
 
     python _echo/echo.py bundle upgrade
 
-A project that never seeded the catalog (no `_echo/tests/owners/base.json`) has every test unrecorded, so only the new-test rule of `owners record` decides `--task` until it seeds it, once, on the dev branch with every chain you care about merged:
+Without `_echo/tests/owners/base.json` every test is unrecorded: `--task` is then the tests in the files the branch changed, as before, and says so on stderr each time. Seed the catalog once, on the dev branch with every chain you care about merged:
 
     python _echo/echo.py run tests owners base
     git add _echo/tests/owners/base.json

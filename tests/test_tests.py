@@ -1,3 +1,4 @@
+import ast
 import contextlib
 import importlib.util
 import io
@@ -371,6 +372,14 @@ def logged(path: Path) -> list[str]:
     return [f.read_text() for f in sorted(path.parent.glob(path.name + ".*"))]
 
 
+def flow_fast() -> tuple[str, ...]:
+    """matt-flow's FAST, the selection its tests step runs after a work's own tests: read from its source (importing
+    mattflow needs an installed project around it)."""
+    tree = ast.parse((SOURCE / "bundles/matt-flow/files/scripts/mattflow.py").read_text(encoding="utf-8"))
+    return next(ast.literal_eval(n.value) for n in tree.body
+                if isinstance(n, ast.Assign) and [getattr(t, "id", None) for t in n.targets] == ["FAST"])
+
+
 def configure(repo: Path) -> None:
     for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
         git(repo, "config", k, v)
@@ -708,8 +717,11 @@ class TestsBundleTests(unittest.TestCase):
         r = self.run_tests("run", "--task")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.ran(), ["n1"])  # not the file's eight old ones: base.json owns them
-        self.assertEqual(self.run_tests("run").returncode, 0)  # the project's part runs them
-        self.assertEqual(sorted(self.ran()[-1].split()), ["b1", *(f"o{i}" for i in range(1, 9))])
+        r = self.run_tests("run", *flow_fast(), ECHO_PR_BASE="main")  # matt-flow's FAST, as its tests step runs it
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("edited, not the task's: 8 test(s) another task or base.json owns", r.stdout)
+        self.assertEqual(sorted(self.ran()[-1].split()), [f"o{i}" for i in range(1, 9)])  # unmeasured, yet they run;
+        # b1, unmeasured and not edited, counts as very-slow: FAST leaves it out
 
     def test_a_chain_s_second_task_runs_the_first_task_s_tests_too(self):
         self.seed_owners()

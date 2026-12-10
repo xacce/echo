@@ -1,6 +1,8 @@
 """Tasks: echo's task system. Run through `python _echo/echo.py run tasks ...`; add --json to any read for JSON.
 
-  add TITLE [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]   make a draft, print its id
+  add TITLE [--tier TIER] [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]
+                                    make a draft, print its id; the model is a tier (junior|middle|senior, defined by
+                                    "tiers" in _echo/config.json) or a direct --field agent=A --field model=M
   backlog [add] TITLE [--body TEXT] write into the backlog: `add --backlog`, no chain, no dependencies, no model
   backlog close ID --by CHAIN       the item went into chain CHAIN (a task, not dropped): status closed, `closed_by`
                                     = CHAIN (not planned after all: `move ID dropped --reason "..."`)
@@ -57,6 +59,7 @@ sys.path.insert(0, str(HERE))
 
 from tasks_lib.hooks import fire, move, warn  # noqa: E402
 from tasks_lib.store import BACKLOG, CLOSED, CLOSED_BY, GONE, POOL, START, Store, TaskError, main_checkout  # noqa: E402
+from tasks_lib.tiers import TIERS, check_given  # noqa: E402
 
 
 def checkout() -> Path:
@@ -189,6 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
         return s
 
     s = cmd("add"); s.add_argument("title"); s.add_argument("--type", default="task")
+    s.add_argument("--tier", choices=TIERS, help="the model tier the runner gives the task (or a direct agent and model)")
     for flag in ("--label", "--area", "--field"):
         s.add_argument(flag, action="append", default=[])
     s.add_argument("--dep", action="append", type=int, default=[]); s.add_argument("--body")
@@ -242,6 +246,10 @@ def run(args, root: Path, store: Store) -> int:
             if not sep:
                 raise TaskError(f"--field {kv!r}: expected KEY=VALUE")
             fields[k] = parse_value(v)
+        if args.tier:
+            fields["tier"] = args.tier
+        if not (args.backlog or BACKLOG in args.label):  # an item is never run: it has no model
+            check_given(root, fields)
         tid = make(store, root, args.title, type_=args.type, labels=args.label, areas=args.area, deps=args.dep,
                    fields=fields, body=args.body, backlog=args.backlog)
         emit(args, {"id": tid}, str(tid))

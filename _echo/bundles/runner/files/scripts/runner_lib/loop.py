@@ -14,10 +14,11 @@ import problems
 from studio_lib.client import Beacon
 from tasks_lib.hooks import move
 from tasks_lib.store import POOL, SCOPE_ENV, Store, TaskError, now
+from tasks_lib.tiers import resolve
 
 from .db import RunnerDB, ago
 
-DEFAULTS = {"agent": "claude", "model": "opus", "threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
+DEFAULTS = {"threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
             "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30, "finish_minutes": 120,
             "limit_minutes": 15, "ttl": "1h", "network_retries": 3}
 TTL_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"  # claude's prompt cache: 5m or 1h
@@ -54,13 +55,20 @@ class Finishing:
     began: float = field(default_factory=time.time)
 
 
-def agent_chain(task: dict, chosen: dict, cfg: dict) -> list[dict]:
+def agent_chain(task: dict, chosen: dict, root: Path) -> list[dict]:
     """Preferred agent then fallbacks: [{"backend", "model", "effort"}]. Task fields `agent`, `model`, `effort`,
-    `fallback` (a list of "backend", "backend:model" or {"agent", "model", "effort"}); `prepare` overrides the first."""
+    `fallback` (a list of "backend", "backend:model" or {"agent", "model", "effort"}); `prepare` overrides the first.
+    What none of them names comes from the task's `tier` (`"tiers"` in _echo/config.json); a task with neither a tier
+    nor an agent and model is an error."""
     f = task["fields"]
-    first = {"backend": chosen.get("agent") or f.get("agent") or cfg["agent"],
-             "model": chosen.get("model") or f.get("model") or cfg["model"],
-             "effort": chosen.get("effort") or f.get("effort")}
+    agent, model = chosen.get("agent") or f.get("agent"), chosen.get("model") or f.get("model")
+    if not (agent and model):
+        if not f.get("tier"):
+            raise TaskError(f"task #{task['id']} has no tier and no agent and model: "
+                            f"`python _echo/echo.py run tasks field {task['id']} tier middle`")
+        tier = resolve(root, str(f["tier"]))
+        agent, model = agent or tier["agent"], model or tier["model"]
+    first = {"backend": agent, "model": model, "effort": chosen.get("effort") or f.get("effort")}
     out = [first]
     for fb in f.get("fallback") or []:
         if isinstance(fb, str):
@@ -173,7 +181,11 @@ class Runner:
         chosen = json.loads(out) if out else {}
         if chosen.get("wait"):
             return self.wait(tid, chosen["wait"])
-        chain = agent_chain(task, chosen, self.cfg)
+        try:
+            chain = agent_chain(task, chosen, self.root)
+        except TaskError as e:
+            self.block(tid, str(e))
+            return True
         limits = self.db.limits()
         if resume and last and last["session"] and last["backend"] in agents.SESSION_BACKENDS \
                 and last["backend"] not in limits and (not last["chat"] or Path(last["chat"]).exists()):

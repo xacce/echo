@@ -33,9 +33,15 @@ class TaskTests(unittest.TestCase):
         for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
             git(self.repo, "config", k, v)
         install(SOURCE, self.repo, ["tasks"])
+        self.set_tiers({t: {"agent": "claude", "model": "m-" + t} for t in ("junior", "middle", "senior")})
         self.hook_log = self.tmp / "hooks.jsonl"
 
-    def run_tasks(self, *args, cwd=None, scope=None, check=True, env=None) -> subprocess.CompletedProcess:
+    def set_tiers(self, tiers) -> None:
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers} if tiers else {}), encoding="utf-8")
+
+    def run_tasks(self, *args, cwd=None, scope=None, check=True, env=None, model=True) -> subprocess.CompletedProcess:
+        if args[:1] == ("add",) and model and not {"--tier", "--backlog", "backlog"} & set(args)                 and not any(a.startswith("model=") for a in args):
+            args = (*args, "--tier", "middle")  # most tests are not about the model
         e = {**os.environ, "HOOK_LOG": str(self.hook_log), **(env or {})}
         e.pop("ECHO_ROOT", None)
         e.pop("ECHO_TASK_SCOPE", None)
@@ -66,7 +72,7 @@ class TaskTests(unittest.TestCase):
 
     def test_graph_ready_and_moves(self):
         self.assertEqual(self.out("add", "Form", "--label", "ui", "--body", "Posts to /login."), "1")
-        self.out("add", "API", "--field", "agent=codex", "--field", 'fallback=["claude"]')
+        self.out("add", "API", "--field", "agent=codex", "--field", "model=gpt-5", "--field", 'fallback=["claude"]')
         self.out("add", "Login", "--type", "feature", "--dep", "1", "--dep", "2")
         self.out("dep", "1", "2")
         self.assertEqual([t["id"] for t in self.js("list", "--ready")], [])  # drafts
@@ -74,7 +80,7 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("show", "3")["status"], "draft")
         self.assertEqual([t["id"] for t in self.js("list", "--ready")], [2])
         t = self.js("show", "2")
-        self.assertEqual(t["fields"], {"agent": "codex", "fallback": ["claude"]})
+        self.assertEqual(t["fields"], {"agent": "codex", "model": "gpt-5", "fallback": ["claude"]})
         self.assertEqual(t["dependents"], [1, 3])
         self.assertEqual(self.js("show", "1")["sections"][0]["text"], "Posts to /login.")
 
@@ -87,6 +93,33 @@ class TaskTests(unittest.TestCase):
         self.assertIn("dependency cycle", self.run_tasks("dep", "2", "3", check=False).stderr)
         self.assertEqual([e["event"] for e in self.js("log", "2")], ["created", "moved", "moved", "moved"])
         self.assertEqual(set(self.js("show", "2")["times"]), {"draft", "open", "work", "done"})
+
+    def test_a_task_needs_a_tier_or_an_agent_and_model(self):
+        for args in (("add", "No model"), ("add", "Half", "--field", "agent=codex"), ("add", "Half", "--field", "model=x")):
+            r = self.run_tasks(*args, check=False, model=False)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("--tier junior|middle|senior", r.stderr)
+        self.assertEqual(self.js("list"), [])  # nothing was made
+        self.assertEqual(self.out("add", "Tiered", "--tier", "senior", model=False), "1")
+        self.assertEqual(self.js("show", "1")["fields"], {"tier": "senior"})
+        self.assertEqual(self.out("add", "Direct", "--field", "agent=codex", "--field", "model=gpt-5", model=False), "2")
+        self.assertEqual(self.out("backlog", "An idea"), "3")  # an item is never run: no model
+        self.assertEqual(self.out("add", "Idea", "--backlog", model=False), "4")
+
+    def test_a_tier_is_one_of_three_and_the_config_defines_them(self):
+        r = self.run_tasks("add", "X", "--tier", "genius", check=False, model=False)
+        self.assertEqual(r.returncode, 2)  # not a tier
+        self.set_tiers(None)
+        r = self.run_tasks("add", "X", "--tier", "middle", check=False, model=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no model tiers", r.stderr)
+        self.set_tiers({"junior": {"agent": "claude", "model": "haiku"}})
+        r = self.run_tasks("add", "X", "--tier", "junior", check=False, model=False)
+        self.assertIn("'middle'", r.stderr)  # the tier that is missing, named
+        self.set_tiers({t: {"agent": "claude"} for t in ("junior", "middle", "senior")})
+        r = self.run_tasks("add", "X", "--tier", "junior", check=False, model=False)
+        self.assertIn("'junior' is missing or has no agent and model", r.stderr)
+        self.assertEqual(self.js("list"), [])
 
     def test_sections_open_at_a_status(self):
         self.out("add", "API")

@@ -104,9 +104,10 @@ class RunnerTests(unittest.TestCase):
         self.agent_log = self.tmp / "agent.jsonl"
         self.configure()
 
-    def configure(self, **cfg):
-        settings = {"agent": "script", "model": str(self.agent), "poll_seconds": 0.2, "stuck_minutes": 10, **cfg}
-        (self.repo / "_echo/config.json").write_text(json.dumps({"runner": settings}), encoding="utf-8")
+    def configure(self, tiers=None, **cfg):
+        settings = {"poll_seconds": 0.2, "stuck_minutes": 10, **cfg}
+        tiers = tiers or {t: {"agent": "script", "model": str(self.agent)} for t in ("junior", "middle", "senior")}
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers, "runner": settings}), encoding="utf-8")
 
     def env(self) -> dict:
         e = {**os.environ, "AGENT_LOG": str(self.agent_log)}
@@ -128,6 +129,8 @@ class RunnerTests(unittest.TestCase):
         return json.loads(self.tasks("show", str(tid), "--json"))
 
     def add(self, title, *args) -> str:
+        if not {"backlog", "--backlog", "--tier"} & set(args):
+            args = (*args, "--tier", "middle")  # a task has a model; the tests here are not about which
         return self.tasks("add", title, *args)
 
     def run_once(self) -> str:
@@ -180,6 +183,46 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(t["sections"][0]["text"], "done by the fake agent")
         self.assertEqual(self.events(1), ["took", "started", "ended"])
         self.assertFalse(json.loads(self.echo("runner", "status", "--json").stdout)["alive"])
+
+    def test_a_tier_gives_the_agent_and_model(self):
+        tiers = {"junior": {"agent": "script", "model": str(self.agent)},
+                 "middle": {"agent": "script", "model": str(self.tmp / "fail.py")},
+                 "senior": {"agent": "script", "model": str(self.agent)}}
+        self.configure(tiers=tiers)
+        self.add("Easy", "--tier", "junior")
+        self.add("Medium", "--tier", "middle", "--field", f'fallback=["script:{self.agent.as_posix()}"]')
+        self.tasks("release", "2")
+        self.tasks("release", "1")
+        log = self.run_once()
+        self.assertEqual({c["task"]: c["mode"] for c in self.calls()}, {1: "ok", 2: "ok"})  # 2 failed, then fell back
+        self.assertIn("fail.py", log.split("#2", 1)[1])  # the middle tier's model started task 2
+        self.assertEqual([self.task(t)["status"] for t in (1, 2)], ["done", "done"])
+
+    def test_a_field_overrides_what_the_tier_gives(self):
+        self.configure(tiers={t: {"agent": "script", "model": str(self.tmp / "fail.py")}
+                              for t in ("junior", "middle", "senior")})
+        self.add("A", "--tier", "senior", "--field", f"model={self.agent}")
+        self.tasks("release", "1")
+        self.run_once()
+        self.assertEqual([c["mode"] for c in self.calls()], ["ok"])
+
+    def test_no_tier_and_no_model_blocks_with_the_reason(self):
+        self.add("A")
+        self.tasks("field", "1", "tier", "--remove")  # made before tiers: an open task with no model
+        self.tasks("release", "1")
+        log = self.run_once()
+        self.assertEqual(self.calls(), [])  # no silent default agent
+        self.assertEqual(self.task(1)["status"], "blocked")
+        self.assertIn("no tier", log)
+
+    def test_a_config_without_tiers_blocks_with_the_reason(self):
+        self.add("A")
+        (self.repo / "_echo/config.json").write_text(json.dumps({"runner": {"poll_seconds": 0.2}}), encoding="utf-8")
+        self.tasks("release", "1")
+        log = self.run_once()
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.task(1)["status"], "blocked")
+        self.assertIn("no model tiers", log)
 
     def test_the_runner_leaves_a_backlog_item_alone(self):
         self.add("Old backlog item", "--label", "backlog")

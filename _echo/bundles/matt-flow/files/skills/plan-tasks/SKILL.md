@@ -1,73 +1,102 @@
 ---
 name: plan-tasks
-description: Turn an agreed spec into a chain of draft tasks (vertical slices with test wishes) for the runner.
+description: Turn an agreed spec into a chain of draft tasks (a unit of work, a tier per task, test wishes) for the runner.
 ---
 
 # Plan tasks
 
 Turns a spec or plan the user agreed on into a chain of tasks in echo's task system. Each task is worked by an
 agent, gets its test wishes after hand-in, goes to a PR into the chain's branch and through an owner check; the
-last task brings the chain to main. All of that is done by the workflow; you only shape the tasks.
+last task brings the chain to the dev branch. All of that is done by the workflow; you only shape the tasks.
 
-## 1. Derive the unit of work
+Never run `mattflow plan` before the user has said yes to the table of step 4. The tasks it makes are drafts, but
+they are real tasks in the user's system.
+
+## 1. What a task costs
+
+Every task is its own session with its own slot, its own tests, its own PR and its own owner check, on top of the
+work. That fixed cost is paid per task, whatever its size. Too many small tasks cost more than the work in them;
+one oversized task fails in the middle and costs a round per failure. Plan so that each task pays for itself.
+
+## 2. Derive the unit of work
 
 Work from the spec in the conversation or the file the user names. Read the code it touches. The user may name
 backlog items instead (`python _echo/echo.py run tasks list --backlog`, `show ID`): they are the spec, and what they
 leave open you ask about.
 
-A task is one unit of work: what one agent session can finish and check by itself. Before slicing, derive what
-that unit is for this spec in this code, from what you read:
+Before slicing, derive what one task is for this spec in this code, from what you read:
 
 - **one result**: one thing that works when the task is done, from the user's side;
 - **one check**: the test or manual check that shows it, and what one build-and-check cycle costs here;
 - **its reach**: the projects, areas and files one such result touches.
 
-Write the unit as two or three lines with an example task from this spec, and show it to the user. Slice only
-after the user agrees with it.
+Write the unit as two or three lines with an example task from this spec, and **show it to the user first**,
+before any slicing. Slice only after the user agrees with it.
 
-## 2. Slice
+## 3. Slice
 
-Every task is exactly one unit.
+Every task is exactly one unit. **Merge before you split.**
 
-- Each task is a **vertical slice**: a narrow but complete path through every layer it needs (data, logic, API,
-  UI), working and checkable on its own. Not one layer of many features.
-- Bigger than a unit (two results, "and ... and ..." in it, more reach than the unit): split it. Smaller (no
-  result of its own, nothing to check by itself): merge it into the task it serves.
+- Each task is a **vertical slice**: a narrow but complete path through every layer it needs, working and
+  checkable on its own. Not one layer of many features.
+- Smaller than a unit (no result of its own, nothing to check by itself): merge it into the task it serves.
+- Two tasks that change the same code path (the same functions, the same files for the same result): merge them,
+  never two tasks fighting over one place.
+- Bigger than a unit (two results, "and ... and ..." in it, more reach than the unit): split it, but only after
+  merging was tried and the pieces still have a result and a check of their own.
 - Prefactoring that makes the rest easy comes first, when it is a unit of its own.
-- **after**: the tasks that must be merged before this one can start. Only real ones: tasks without a path
-  between them run at the same time.
+- **after**: the tasks that must be merged before this one can start. Only for tasks that touch the same
+  functions. Tasks without a path between them run at the same time, so an `after` for "it feels like the order"
+  is a defect.
 - A wide mechanical change (a rename across the codebase) goes expand, migrate in batches, contract.
 
-## 3. Write each task
+## 4. Pick the tier of each task
+
+Every task needs a tier: the model the runner gives it (`"tiers"` in `_echo/config.json`: junior, middle, senior,
+each an agent and a model). The tier is required; without it the plan is refused.
+
+- **junior**: mechanical and well specified: a rename, a config change, a test that copies a neighbour, a doc.
+- **middle**: along existing patterns: a field, a command, a check built like the ones next to it.
+- **senior**: new design, a change many places depend on, a bug nobody has found the cause of, a risky migration.
+
+When unsure between two tiers, take the lower one and say so in the table; a task that fails goes back to its
+agent anyway. A task that needs a particular agent and model may name them directly (`agent` and `model`) instead
+of a tier.
+
+## 5. Write each task
 
 - **title**: short, in the project's own terms.
+- **tier**: junior, middle or senior.
 - **body**: what works when it is done, from the user's side, and how we know it works. Constraints and the
   decisions from the spec that matter here.
 - **test_wishes**: which behaviours the tests should pin down, the edge cases first. The agent gets them after it
   hands the work in, and then writes the tests.
-- Optional **agent**, **model**, **effort**, **fallback** when the task needs a particular one.
+- Optional **effort** and **fallback** when the task needs them.
 
-## 4. Show the user
+## 6. Show the user
 
-A table, one row per task: title, after, its result, how it is checked, files it touches (real paths from the
-code you read). A row that is not one unit gets split or merged before you show it. Ask whether the `after`
-edges are real and what to merge or split. Iterate until the user agrees.
+A table, one row per task: title, tier, after, its result, how it is checked, files it touches (real paths from the
+code you read). A row that is not one unit gets merged or split before you show it. Ask whether the tiers fit,
+whether the `after` edges are real, and what to merge or split. Iterate until the user says yes. Nothing is made
+before that.
 
-## 5. Make the tasks
+## 7. Make the tasks
 
-Write the plan to a temporary file and run it:
+Only after the user's yes. Write the plan to a temporary file and run it. `unit` is the text you showed in step 2
+and the user agreed with; every task has a `tier`:
 
-    {"name": "login", "title": "Login", "tasks": [
-      {"key": "api", "title": "Login API", "body": "...", "test_wishes": "..."},
-      {"key": "form", "title": "Login form", "body": "...", "test_wishes": "...", "after": ["api"]}
+    {"name": "login", "title": "Login", "unit": "One result: ... One check: ... Reach: ...", "tasks": [
+      {"key": "api", "title": "Login API", "tier": "middle", "body": "...", "test_wishes": "..."},
+      {"key": "form", "title": "Login form", "tier": "junior", "body": "...", "test_wishes": "...", "after": ["api"]}
     ]}
 
     python _echo/echo.py run mattflow plan plan.json
 
-It prints the ids and the release command. The tasks are drafts: nothing runs yet. Run the release command only
-when the user says to start.
+A plan without `unit`, a task without a tier (or a direct agent and model), or a config without the three tiers is
+refused with the reason. It prints the ids and the release command. The tasks are drafts: nothing runs yet. Run
+the release command only when the user says to start.
 
-## 6. Close the backlog items
+## 8. Close the backlog items
 
 When the spec came from backlog items, close each of them as soon as the tasks are made: the chain's last task
 is the chain,

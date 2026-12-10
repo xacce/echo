@@ -68,9 +68,15 @@ def config() -> dict:
 
 # --- making tasks ---
 
+def own_model() -> list[str]:
+    """The compress tasks carry their own model (the settings above), not a tier."""
+    cfg = config()
+    return ["--field", f"agent={cfg['agent']}", "--field", f"model={cfg['model']}"]
+
+
 def add(text: str, then: list[list[str]], title: str = "") -> str:
     tid = tasks("add", title or f"compress: {' '.join(text.split())[:60]}", "--type", "compress", "--body", text,
-                "--field", f"then={json.dumps(then, ensure_ascii=False)}")
+                "--field", f"then={json.dumps(then, ensure_ascii=False)}", *own_model())
     tasks("release", tid)
     return tid
 
@@ -105,7 +111,8 @@ def changed(area: str, tag: str, rel: str) -> None:
     if any({k: t["fields"].get(k) for k in want} == want for t in waiting):
         return  # not started yet: it reads the text when it starts
     title = ("compress knowledge: " if kind == "compress" else "search keys: ") + area + (f" / {tag}" if tag else "")
-    tid = tasks("add", title, "--type", kind, *[f for k, v in want.items() for f in ("--field", f"{k}={json.dumps(v)}")])
+    tid = tasks("add", title, "--type", kind, *own_model(),
+                *[f for k, v in want.items() for f in ("--field", f"{k}={json.dumps(v)}")])
     tasks("release", tid)
 
 

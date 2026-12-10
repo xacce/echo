@@ -7,11 +7,15 @@ fails goes back to the agent's session.
     python _echo/echo.py run mattflow pick TASK ID ...    the tests a work task's agent chose to run instead of the
                                                           project's (when those did not fit the budget)
 
-Plan file: {"name": "login", "title": "Login", "tasks": [{"key": "api", "title": "...", "body": "what to build,
-how we know it is done", "test_wishes": "...", "after": ["other key"], "agent": "...", "model": "..."}]}.
+Plan file: {"name": "login", "title": "Login", "unit": "the unit of work the user agreed on", "tasks": [{"key":
+"api", "title": "...", "tier": "middle", "body": "what to build, how we know it is done", "test_wishes": "...",
+"after": ["other key"]}]}. `unit` (a text) and a model for every task are required, or the plan is refused: a `tier`
+(junior, middle or senior: `"tiers"` in _echo/config.json) or a direct `agent` and `model`; optional `effort`,
+`fallback`. The unit goes into the last task as the section `unit`.
 Every task becomes a `work` task, a `tests` task after it and an `owner-check` task after that (both with the field
 `work`); a task with `after` depends on the owner checks of those tasks; a `tests-slow` task depends on every owner
-check and the last `chain-end` task on it. Branch: chain/<name>.
+check and the last `chain-end` task on it. Branch: chain/<name>. The owner check has the model of its work task, the
+chain-end task has tier middle; tests and tests-slow run no model.
 
 Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepare|finish` with JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -58,6 +62,8 @@ sys.path.insert(0, str(HERE))
 
 import gh_account  # noqa: E402  (bundle pr, through slots)
 import pr  # noqa: E402
+from tasks_lib.store import TaskError  # noqa: E402  (bundle tasks)
+from tasks_lib.tiers import TIERS, load as load_tiers  # noqa: E402
 from gh_account import gh  # noqa: E402
 
 ECHO =HERE.parent / "echo.py"
@@ -68,6 +74,7 @@ NEVER = "very-slow"  # tests of this speed run here only as a work task's own te
 TESTS_AGENT = HERE / "mattflow_tests.py"
 BUDGET, BUDGET_PICK = 300, 180  # seconds: a tests run over it is killed
 OVER = 3  # `tests run` exit code: over the budget
+END_TIER = "middle"  # the chain-end task: no plan task to take a model from
 SHORT_TTL = "5m"  # one-prompt tasks: the cache is not read again an hour later
 IGNORED = ("_echo/hits.jsonl", "_echo/hits/")  # echo's usage stats: the old file, the branches' files
 KEEP = {"ECHO_PR_KEEP_SLOT": "1"}  # the work's slot stays until its owner check accepts it
@@ -122,12 +129,27 @@ def section(task: dict, name: str) -> str:
 
 # --- plan ---
 
+NO_MODEL = ["--field", "agent=script", "--field", f"model={TESTS_AGENT}"]  # tests tasks run no model: a script
+
+
 def plan(path: Path) -> dict:
     p = json.loads(path.read_text(encoding="utf-8-sig"))
     items = p.get("tasks") or []
     keys = [t["key"] for t in items]
     if len(set(keys)) != len(keys):
         raise FlowError("task keys must be unique")
+    if not str(p.get("unit") or "").strip():
+        raise FlowError('the plan needs "unit": the unit of work derived and agreed with the user (plan-tasks skill)')
+    for t in items:
+        if t.get("tier") is None and not (t.get("agent") and t.get("model")):
+            raise FlowError(f"task {t['key']!r} needs a \"tier\" ({', '.join(TIERS)}) or a direct \"agent\" and "
+                            "\"model\"")
+        if t.get("tier") is not None and t["tier"] not in TIERS:
+            raise FlowError(f"task {t['key']!r}: unknown tier {t['tier']!r}; one of {', '.join(TIERS)}")
+    try:
+        load_tiers(root())  # the chain-end task has a tier: refuse before a half chain is made
+    except TaskError as e:
+        raise FlowError(str(e)) from None
     for t in items:
         for k in t.get("after", []):
             if k not in keys:
@@ -156,28 +178,34 @@ def plan(path: Path) -> dict:
                 "--body", t.get("body") or t["title"]]
         for d in t.get("after", []):
             args += ["--dep", str(made[d]["check"])]
-        for f in ("agent", "model", "effort"):
+        own = ["--tier", t["tier"]] if t.get("tier") else []  # the work's model, the owner check's too
+        for f in ("agent", "model"):
             if t.get(f):
-                args += ["--field", f"{f}={t[f]}"]
+                own += ["--field", f"{f}={t[f]}"]
+        args += own
+        if t.get("effort"):
+            args += ["--field", f"effort={t['effort']}"]
         if t.get("fallback"):
             args += ["--field", "fallback=" + json.dumps(t["fallback"])]
         w = tasks(*args)["id"]
         if t.get("test_wishes"):
             tasks("section", str(w), "test wishes", t["test_wishes"], "--opens-at", "done")
         ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", "--label", label, "--field", f"chain={chain}",
-                   "--field", f"work={w}", "--dep", str(w))["id"]
+                   "--field", f"work={w}", *NO_MODEL, "--dep", str(w))["id"]
         tasks("field", str(w), "tests", str(ts))
         h = tasks("add", f"Owner check: {t['title']}", "--type", "owner-check", "--label", label,
-                  "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
+                  "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}", *own,
                   "--dep", str(ts))["id"]
         made[k] = {"work": w, "tests": ts, "check": h}
     slow_args = ["add", f"Slow tests: {p.get('title') or name}", "--type", "tests-slow", "--label", label,
-                 "--field", f"chain={chain}"]
+                 "--field", f"chain={chain}", *NO_MODEL]
     for m in made.values():
         slow_args += ["--dep", str(m["check"])]
     slow = tasks(*slow_args)["id"]
     end = tasks("add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
-                "--field", f"chain={chain}", "--body", f"Bring {chain} to the dev branch.", "--dep", str(slow))["id"]
+                "--field", f"chain={chain}", "--tier", END_TIER, "--body", f"Bring {chain} to the dev branch.",
+                "--dep", str(slow))["id"]
+    tasks("section", str(end), "unit", str(p["unit"]).strip())
     return {"chain": chain, "slow": slow, "end": end, "tasks": made,
             "release": f"python _echo/echo.py run tasks release {end}"}
 

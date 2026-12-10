@@ -17,6 +17,10 @@ the runner look gone. All its state is in the tasks database, so a restart conti
 `finish` it did not see to the end again.
 - Agent: task fields `agent` (claude, codex, opencode, script), `model`, `effort`, `fallback` (list of "agent",
   "agent:model" or {"agent", "model", "effort"}); `prepare` may override them. A failing agent: the next fallback.
+  The field `tier` (junior, middle, senior) gives the agent and model that `agent` and `model` leave open: the
+  project's `"tiers"` in _echo/config.json, {"junior": {"agent": "claude", "model": "haiku"}, ...}, all three needed.
+  There is no default agent or model: a task with neither a tier nor an agent and model, or a config without the
+  tiers, is blocked with the reason.
 - Type scripts: `{"types": {"TYPE": "scripts/x.py"}}` in `_echo/scripts/tasks.d/*.json`. Called as
   `python x.py prepare|finish` with JSON on stdin: prepare gets {task, deps, message, attempt} and prints JSON
   {input?, agent?, model?, effort?, cwd?, env?, wait?} (input default: the task itself; wait: ask again
@@ -39,7 +43,7 @@ the runner look gone. All its state is in the tasks database, so a restart conti
 - Log: events in the database and agents' output in _echo/tasks/runs/; older than `log_days` (30) are deleted.
 - Studio (bundle `studio`): the runner beats to the machine's Studio page (http://echo.localhost:4747) and
   installs or updates Studio when it does not answer; `run studio open`.
-Settings: "runner" in _echo/config.json: agent, model, threads, poll_seconds, stuck_minutes, command_hours,
+Settings: "runner" in _echo/config.json: threads, poll_seconds, stuck_minutes, command_hours,
 log_days, unfinished_limit, finish_minutes, limit_minutes, ttl, network_retries.
 """
 import argparse

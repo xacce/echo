@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -125,7 +126,8 @@ class MattFlowTests(unittest.TestCase):
         (self.repo / "_echo/config.json").write_text(json.dumps({
             "slots": 3, "pr": {"gh_user": "owner"},
             **({"branches": {"dev": self.DEV, "staging": "no-such-staging"}} if self.DEV != "main" else {}),
-            "runner": {"agent": "script", "model": str(self.tmp / "agent.py"), "poll_seconds": 0.2},
+            "tiers": {t: {"agent": "script", "model": str(self.tmp / "agent.py")} for t in ("junior", "middle", "senior")},
+            "runner": {"poll_seconds": 0.2},
             "mattflow": {"findings_agent": "script", "findings_model": str(self.tmp / "pick.py")}}), encoding="utf-8")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "echo")
@@ -166,9 +168,10 @@ class MattFlowTests(unittest.TestCase):
 
     def test_chain_from_plan_to_main(self):
         plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "login", "title": "Login", "tasks": [
-            {"key": "form", "title": "Login form", "body": "A form that posts.", "after": ["api"]},
-            {"key": "api", "title": "Login API", "body": "POST /login.", "test_wishes": "An empty password."},
+        plan.write_text(json.dumps({"name": "login", "title": "Login", "unit": "one endpoint or form", "tasks": [
+            {"key": "form", "title": "Login form", "tier": "junior", "body": "A form that posts.", "after": ["api"]},
+            {"key": "api", "title": "Login API", "tier": "middle", "body": "POST /login.",
+             "test_wishes": "An empty password."},
         ]}), encoding="utf-8")
         made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
         self.assertEqual(made["tasks"], {"api": {"work": 1, "tests": 2, "check": 3},
@@ -176,6 +179,10 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual((made["chain"], made["slow"], made["end"]), ("chain/login", 7, 8))
         self.assertEqual([self.task(t)["deps"] for t in (2, 3, 4, 7, 8)], [[1], [2], [3], [3, 6], [7]])
         self.assertEqual(self.task(3)["fields"]["ttl"], "5m")
+        self.assertEqual([self.task(t)["fields"]["tier"] for t in (1, 3, 4, 6, 8)],
+                         ["middle", "middle", "junior", "junior", "middle"])  # the owner check: its work's tier
+        self.assertEqual([self.task(t)["fields"]["agent"] for t in (2, 7)], ["script", "script"])  # no model
+        self.assertEqual([x["text"] for x in self.task(8)["sections"] if x["name"] == "unit"], ["one endpoint or form"])
         self.assertEqual([self.task(t)["type"] for t in (3, 6)], ["owner-check", "owner-check"])
         self.run_echo("tasks", "release", "8")
         log = self.run_echo("runner", "start", "--once")
@@ -218,8 +225,9 @@ class MattFlowTests(unittest.TestCase):
         # the project's state before the upgrade: the check has the old type and the work its old section; then the
         # steps of migrations/unreleased/task-42.md: retype, move the section, and the runner runs the chain to the end
         plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "login", "title": "Login", "tasks": [
-            {"key": "api", "title": "Login API", "body": "POST /login.", "test_wishes": "An empty password."}]}),
+        plan.write_text(json.dumps({"name": "login", "title": "Login", "unit": "one endpoint", "tasks": [
+            {"key": "api", "title": "Login API", "tier": "middle", "body": "POST /login.",
+             "test_wishes": "An empty password."}]}),
             encoding="utf-8")
         made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
         check, work = made["tasks"]["api"]["check"], made["tasks"]["api"]["work"]
@@ -415,7 +423,8 @@ class MattFlowTestsTests(MattFlowTests):
 
     def test_tests_run_as_tasks(self):
         plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "t", "tasks": [{"key": "a", "title": "Tested", "body": "x"}]}),
+        plan.write_text(json.dumps({"name": "t", "unit": "u", "tasks": [{"key": "a", "title": "Tested", "tier": "middle",
+                                                                    "body": "x"}]}),
                         encoding="utf-8")
         made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
         self.assertEqual((made["tasks"]["a"], made["slow"], made["end"]), ({"work": 1, "tests": 2, "check": 3}, 4, 5))
@@ -455,7 +464,8 @@ class MattFlowTestsTests(MattFlowTests):
         git(self.repo, "push", "-q", "origin", "main")
         self.extra_env = {"FAKE_SLEEP": "z1=30", "FAKE_FAIL": ""}
         plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "t", "tasks": [{"key": "a", "title": "Tested", "body": "x"}]}),
+        plan.write_text(json.dumps({"name": "t", "unit": "u", "tasks": [{"key": "a", "title": "Tested", "tier": "middle",
+                                                                    "body": "x"}]}),
                         encoding="utf-8")
         self.run_echo("mattflow", "plan", str(plan))
         self.run_echo("tasks", "release", "5")
@@ -469,6 +479,79 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertNotIn("pick tests", [s["name"] for s in self.task(1)["sections"]])
         # the task's tests; the project's (killed in z1); the picked one; the chain's slow ones
         self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "b1 z1", "b1", "s1"])
+
+
+class PlanModelTests(unittest.TestCase):
+    """A plan names its unit and a model for every task; a project without the tiers cannot plan."""
+
+    @classmethod
+    def setUpClass(cls):  # the install is the same for every test: made once, copied into each test's folder
+        cls.template = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls.template.cleanup)
+        repo = Path(cls.template.name).resolve() / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        install(SOURCE, repo, ["matt-flow"])
+        cls.installed = repo
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.repo = self.tmp / "repo"
+        shutil.copytree(self.installed, self.repo)
+        self.config({t: {"agent": "claude", "model": "m-" + t} for t in ("junior", "middle", "senior")})
+
+    def config(self, tiers):
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers} if tiers else {}), encoding="utf-8")
+
+    def plan(self, **over) -> subprocess.CompletedProcess:
+        body = {"name": "p", "unit": "one result", "tasks": [{"key": "a", "title": "A", "tier": "junior", "body": "x"}]}
+        body.update(over)
+        (self.tmp / "plan.json").write_text(json.dumps(body), encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE")}
+        return subprocess.run([sys.executable, "_echo/echo.py", "run", "mattflow", "plan", str(self.tmp / "plan.json")],
+                              cwd=self.repo, capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
+
+    def tasks(self) -> list[dict]:
+        env = {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE")}
+        r = subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", "list", "--json"], cwd=self.repo,
+                           capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
+        return json.loads(r.stdout)
+
+    def refused(self, r, *words):
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        for w in words:
+            self.assertIn(w, r.stderr)
+        self.assertEqual(self.tasks(), [])  # nothing half made
+
+    def test_a_plan_without_a_unit_is_refused(self):
+        self.refused(self.plan(unit=""), "unit")
+        self.refused(self.plan(unit=None), "unit")
+
+    def test_a_task_without_a_tier_is_refused(self):
+        self.refused(self.plan(tasks=[{"key": "a", "title": "A"}]), "needs a", "tier")
+
+    def test_an_agent_without_a_model_is_no_model(self):
+        self.refused(self.plan(tasks=[{"key": "a", "title": "A", "agent": "codex"}]), "tier")
+
+    def test_an_unknown_tier_is_refused(self):
+        self.refused(self.plan(tasks=[{"key": "a", "title": "A", "tier": "genius"}]), "genius")
+
+    def test_a_config_without_tiers_is_refused_before_anything_is_made(self):
+        self.config(None)
+        self.refused(self.plan(), "no model tiers", "junior")
+
+    def test_a_config_missing_a_tier_names_it(self):
+        self.config({"junior": {"agent": "claude", "model": "haiku"}, "middle": {"agent": "claude"}})
+        self.refused(self.plan(), "middle")
+
+    def test_a_direct_agent_and_model_is_enough(self):
+        r = self.plan(tasks=[{"key": "a", "title": "A", "agent": "codex", "model": "gpt-5"}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        work = self.tasks()[0]
+        self.assertEqual(work["fields"]["agent"], "codex")
+        self.assertNotIn("tier", work["fields"])
 
 
 class OwnerCheckWordTests(unittest.TestCase):

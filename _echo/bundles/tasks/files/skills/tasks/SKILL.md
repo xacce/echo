@@ -10,11 +10,16 @@ output as JSON. The database is shared by the main checkout and every slot; neve
 
 ## Make tasks
 
-    run tasks add "Title" --type task --label backend --area server --body "What and why; how we know it is done."
+    run tasks add "Title" --tier middle --type task --label backend --area server --body "What and why; how we know it is done."
 
 It prints the new id. A new task is a `draft`: nothing runs it yet. One task = one piece of work an agent can
 finish in one session and check by itself. Say in the body what is done when it is done.
 
+- **Tier**: `--tier junior|middle|senior` is required: the model the runner gives the task (the project's
+  `"tiers"` in `_echo/config.json` say which agent and model each tier is). Junior for mechanical work, middle for
+  work along existing patterns, senior for open design or risky changes. Instead of a tier a task may name an agent
+  and model directly (`--field agent=codex --field model=gpt-5`). `add` refuses a task with neither; a backlog
+  item needs none.
 - **Order**: `--dep ID` (or `run tasks dep ID ON`): the task starts only after ID is done. Tasks without a path
   between them run in parallel, so add only the dependencies that are real.
 - **Chains**: no epics; a bigger piece of work is tasks with dependencies, and its last task depends on the
@@ -25,7 +30,7 @@ finish in one session and check by itself. Say in the body what is done when it 
   grow (a task added to it starts `open`); `run tasks chain ID dynamic` switches it later, on the user's word.
 - **Type**: a plain word (`task` by default). Workflow bundles give some types their own steps; use the type
   they tell you to.
-- **Fields**: `--field agent=codex --field fallback='["claude"]' --field model=opus` or `run tasks field ID KEY VALUE`.
+- **Fields**: `--field agent=codex --field fallback='["claude"]' --field model=gpt-5` or `run tasks field ID KEY VALUE`.
   The value is JSON if it parses, else a string. Free form: any key a workflow needs.
 - **Sections**: `run tasks section ID NAME TEXT` (`--append` adds to it). `--opens-at STATUS` keeps a section out
   of view until the task reaches that status.

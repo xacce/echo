@@ -1,7 +1,7 @@
 {
  "name": "tests",
- "version": "8",
- "description": "A test's speed is measured from its runs, never tagged; load tags; limits scale with the machine's load; passed runs are kept per commit and not repeated; a PR needs its task's tests passed.",
+ "version": "9",
+ "description": "A test's speed is measured from its runs, never tagged; load tags; limits scale with the machine's load; passed runs are kept per commit and not repeated; a PR needs its task's tests passed; each test's actuality per branch, decayed by merges into dev; a filler spends a run's spare budget on the least actual tests.",
  "includes": ["pr"],
  "tags": {
   "tests": "Task writes, runs or fixes tests."

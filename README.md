@@ -289,9 +289,10 @@ Through `python _echo/echo.py run tests`:
 
 | Command | What |
 |---|---|
-| `list [SELECT] [--json]` | tests, measured speed and the median it comes from, group, tags, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs |
+| `list [SELECT] [--json] [--branch B]` | tests, measured speed and the median it comes from, group, tags, state on HEAD (`passed`, `failed`, `stale`, `never`, ...), number of runs, actuality on branch B (default: the dev branch) |
 | `groups [SELECT] [--all]` | the last cost of the selected tests' groups (the costliest; `--all`: every one) |
-| `run [SELECT] [--force] [--budget S]` | run the selected tests not yet passed on this code; exclusive ones alone, one by one, last; over the budget (seconds) the run is killed, exit code 3 |
+| `run [SELECT] [--force] [--budget S] [--fill]` | run the selected tests not yet passed on this code; exclusive ones alone, one by one, last; over the budget (seconds) the run is killed, exit code 3; `--fill`: the time the budget has left goes to the filler |
+| `merged BRANCH --into B [--conflicts]` | BRANCH was merged into B: B takes each test's higher actuality; into the dev branch, every test that did not run on BRANCH then loses 0.1 (0.2 with conflicts) |
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
 | `lint [--staged]` | every test is classified and has no speed tag |
 
@@ -312,6 +313,30 @@ A test passed on this code when its latest run on a commit that differs from HEA
 Ignored files: `_echo/tests-ignore.txt`, one glob per line; default `*.md` and `_echo/*`. Runs with other
 uncommitted changes are not recorded. Runs are kept in `<git-common-dir>/echo-tests/runs.jsonl`: local to the
 clone, shared by its worktrees and slots.
+
+Every test has an actuality per branch, 0..1, kept in `actuality.json` next to the runs: local to the clone like
+them, so another clone (a colleague's, CI) has its own actuality and decay. A recorded run that finished a test
+(passed, failed or too-slow) sets it to 1 on the current branch; a test killed by the budget, a run with uncommitted
+changes and a detached HEAD change nothing. Whoever merges a branch calls `merged BRANCH --into B` (a squash merge
+leaves no ancestry to read it from): each test that ran on BRANCH since its last merge is at the higher of the two
+on B, and when B is the dev branch every other test then loses 0.1 (0.2 with `--conflicts`), floor 0, so a test no
+pipeline runs sinks by 0.1 a merge. Merges into other branches never decay; they hand the branch's runs on (a task's
+runs count for its chain's merge), except a merge out of the dev or staging branch, which only brings a branch up to
+date. After the merge BRANCH's record is dropped (dev and staging keep theirs), so its old values never come back
+and a reused branch name starts at 0. A BRANCH that is neither a branch nor in the file is refused (a typo).
+
+The filler (`run --budget S --fill`; then the budget bounds the selected tests and the filler may run past it)
+spends what the budget has left after the selected tests on the tests nobody ran for longest: the lowest actuality
+on the dev branch first, then other tests of its group (their preparation is paid already) up to half of the time
+left, then the next lowest outside that group, while the time lasts (a test's time: its last, else its speed's
+limit). At least 3 tests always run: the window grows for them. Never very-slow or unmeasured tests. The picks run
+shuffled (adapters run ids in the order given where the framework can and say so in their report: tests-python
+does, dotnet test does not) and are recorded like any run; killed by the window a test is not recorded and keeps
+its actuality. A failed or too-slow one runs again alone and that result is recorded, so a moment of load in the
+shuffled window is not what counts: a too-slow the window left no time to confirm alone is not recorded either. A
+failure stays a failure; failed and then passed alone is order-dependent, or flaky where the adapter ignores the
+order (.NET). Filler outcomes never change the exit code: the section starting with `filler at COMMIT:` lists the
+`failed`, `order-dependent`, `flaky` and `too-slow` ones for the caller to make draft tasks with the commit.
 
 Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and optional
 group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in `run tests --help`). A

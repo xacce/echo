@@ -916,8 +916,10 @@ class MergeDevTests(unittest.TestCase):
     def setUp(self):
         self.flow = f = load_flow()
         self.calls, self.runs, self.tested, self.after, self.triggered = [], [], [], [], []
+        slot = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # a folder that exists: its slot is released
+        self.addCleanup(slot.cleanup)
         self.task = {"id": 8, "status": "done", "deps": [7], "sections": [],
-                     "fields": {"slot": "slot", "chain": "chain/login", "before": "aaa"}}
+                     "fields": {"slot": slot.name, "chain": "chain/login", "before": "aaa"}}
         self.end = {"id": 7, "type": "chain-end", "fields": {"pr": "https://x/pr/1"}}
         self.head, self.state, self.green, self.why, self.files, self.trigger_code = "aaa", "OPEN", True, None, [], 0
         f.tasks = self.tasks

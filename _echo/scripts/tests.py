@@ -281,7 +281,8 @@ def moved_here(tests: list[Test], runs: "Runs") -> list[str]:
 
 
 class Runs:
-    """The run journal and what it proves about HEAD."""
+    """The run journal and what it proves about HEAD. It may hold records of other kinds (a newer echo's group
+    costs, written to the same clone); those are ignored."""
 
     def __init__(self, globs: list[str]):
         common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
@@ -292,8 +293,13 @@ class Runs:
         self._same: dict[str, bool] = {self.head: True}
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
+                if not line.strip():
+                    continue
+                try:
                     rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and "test" in rec:
                     self.by_test.setdefault(rec["test"], []).append(rec)
 
     def same_code(self, commit: str) -> bool:

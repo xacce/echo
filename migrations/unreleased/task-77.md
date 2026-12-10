@@ -3,7 +3,9 @@ bump: minor
 Bundle `matt-flow` 12: the task type `human-check` is `owner-check`, and the notes a check sends back live in the
 work task's section `owner notes` instead of `human check`. The stage reads the work as the person who will own the
 code; no person is involved, and the name now says so. Behaviour is unchanged. This version keeps `human-check` as
-an alias, so a check planned before the rename still prepares and finishes until it is retyped.
+an alias, so a check planned before the rename still prepares and finishes until it is retyped. Bundle `tests` 7:
+`runs.jsonl` may hold records of another kind (a newer echo's group costs in the same clone); the reader skips them
+instead of failing the run.
 
 1. `python _echo/echo.py run runner stop` (a session that spans the upgrade must not lose its finish).
 2. `python _echo/echo.py bundle upgrade`.

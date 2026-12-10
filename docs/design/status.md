@@ -14,16 +14,18 @@ In order; the branch names come from `branches` in `_echo/config.json` (both def
 | stage   | core fills                                                              | the next step     |
 |---------|-------------------------------------------------------------------------|-------------------|
 | chains  | nothing: work in flight is the bundles' (tasks, matt-flow)              | into dev          |
-| dev     | its head, the commits dev has that staging lacks                        | into staging      |
+| dev     | its head, the commits dev has since the last version (in dev, not released), how many staging lacks | into staging |
 | staging | its head, the commits staging has since the last version                | the next version  |
 | version | the last version (tag `v<version>` on staging, the project's scheme), migrations/unreleased/ on dev and the next version they make | published |
 
 A branch is read at origin's ref when the clone has one (`origin/dev`, as of the last fetch; status never
 fetches), else at the local branch. Merge commits are not listed: the commits they bring are. When dev and
-staging are one branch, the dev stage says so and lists nothing.
+staging are one branch, the dev stage says so, lists nothing and ends with staging's hold. Empty dev reads
+`dev = vX -> nothing to release`.
 
 Every stage ends with one plain line, its hold: what holds the next step (the reporters' holds, joined), or that
-nothing does (`nothing holds it`, `nothing to move into staging`, `nothing to release`, `nothing in work`).
+nothing does (`nothing holds it`, `nothing to move into staging`, `nothing to release`, `nothing in work`,
+`nothing reported` when no reporter is bound).
 
 ## Output
 
@@ -35,8 +37,8 @@ A card: `  ID TITLE [#####-----] 5/10 · STATE: DETAIL · AGE` (the parts an ite
 `since`: `4m`, `3h`, `2d`). `-v` adds the link under it.
 
 JSON: `{"stages": [STAGE, ...], "problems": [TEXT, ...]}`, STAGE =
-`{name, branch, ref, head, summary, count, items, holds, hold}` (`count`: how many commits the stage lists in all;
-the version stage adds `version`, the chains stage `reporters`). Every item carries `source`: `core` or the
+`{name, branch, ref, head, summary, count, items, holds, hold}` (`count`: how many commits the stage lists in all,
+`null` when unknown; dev adds `not_in_staging`, the version stage `version`, the chains stage `reporters`). Every item carries `source`: `core` or the
 reporter's script line.
 
 ## Adding a reporter (bundle authors)

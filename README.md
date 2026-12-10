@@ -216,7 +216,7 @@ Nothing to release (the bump script printed nothing): exit code 3, apart from a 
 `python _echo/echo.py status` (`--json`: the same data; `-v`: every commit, migration and link) shows where work
 stands on the way chains -> dev -> staging -> version and what holds each next step: the chains in work as cards,
 then dev, staging and the version one line each, then problems. Core fills the dev and staging heads (origin's ref
-as of the last fetch), the commits dev has that staging lacks, the commits since the last version, the last version
+as of the last fetch), the commits dev has since the last version (and how many staging lacks), staging's since it, the last version
 and the unreleased migrations; bundles report the rest through scripts bound to `echo:status`. The contract for a
 reporter: [docs/design/status.md](docs/design/status.md).
 

@@ -1,9 +1,9 @@
 """`echo.py status`: one picture of the pipeline, chains -> dev -> staging -> version (docs/design/status.md).
 
 Core owns the picture and fills what it knows: the dev and staging heads (`branches` in _echo/config.json, origin's
-ref when the clone has one, as of the last fetch), the commits dev has that staging lacks, the commits staging has
-since the last version, the last version and the migrations/unreleased/ files waiting for the next one. Bundles
-report the rest: a script bound to the `echo:status` trigger prints JSON, `{stage, items, holds}` or a list of them;
+ref when the clone has one, as of the last fetch), the commits dev has since the last version (and how many staging
+lacks), the commits staging has since it, the last version and the migrations/unreleased/ files waiting for the
+next one. Bundles report the rest: a script bound to the `echo:status` trigger prints JSON, `{stage, items, holds}` or a list of them;
 core puts the items and holds under that stage. A missing, failing, slow or garbled reporter is one problem line,
 never a crash. Every stage ends with its hold: what holds the next step, or that nothing does.
 """
@@ -120,13 +120,17 @@ def _commits(root, base: str | None, ref: str) -> tuple[int, list[dict]]:
     """(how many, the newest LISTED) commits `ref` has that `base` lacks; merges are left out: a merge of dev into
     staging or back brings nothing of its own, the commits it brings are listed."""
     span = f"{base}..{ref}" if base else ref
-    count = int(gitinfo._git(root, "rev-list", "--count", "--no-merges", span))
+    count = _count(root, base, ref)
     log = gitinfo._git(root, "log", "--no-merges", f"-n{LISTED}", "--format=%h%x1f%s%x1f%cI", span)
     items = []
     for line in log.splitlines():
         sha, subject, when = line.split("\x1f")
         items.append({"id": sha, "title": subject, "since": when, "source": CORE})
     return count, items
+
+
+def _count(root, base: str | None, ref: str) -> int:
+    return int(gitinfo._git(root, "rev-list", "--count", "--no-merges", f"{base}..{ref}" if base else ref))
 
 
 def _unreleased(root, ref: str) -> list[dict]:
@@ -163,24 +167,31 @@ def _missing(role: str, branch: str | None) -> str:
             else f"no {role} branch: see the problem below")
 
 
-def _dev(project, dev: str | None, staging: str | None, problems: list[str]) -> dict:
-    st = _stage("dev", branch=dev)
+def _dev(project, dev: str | None, staging: str | None, staging_ref: str | None, last: str | None,
+         problems: list[str]) -> dict:
+    """In dev, not released: the commits dev has that the last version lacks (no version yet: that staging lacks),
+    and how many of them staging lacks (`not_in_staging`), what the next move into staging takes."""
+    st = _stage("dev", branch=dev, not_in_staging=0)
     if dev and dev == staging:
-        st["summary"] = "the staging branch itself"
+        st.update(summary="the staging branch itself", same_as_staging=True)
         return st
-    ref, base = (_ref(project.root, dev) if dev else None), (_ref(project.root, staging) if staging else None)
+    ref = _ref(project.root, dev) if dev else None
     if not ref:
         st["summary"] = _missing("dev", dev)
         return st
     try:
         st.update(ref=ref, head=_head(project.root, ref))
-        st["count"], st["items"] = _commits(project.root, base, ref)
+        st["count"], st["items"] = _commits(project.root, f"v{last}" if last else staging_ref, ref)
+        st["not_in_staging"] = _count(project.root, staging_ref, ref) if staging_ref and last else st["count"]
     except EchoError as e:
         problems.append(f"dev: {e}")
         st["count"] = None
-    st["summary"] = f"{ref} @{st['head']}: " + ("unknown: see the problem below" if st["count"] is None
-                                                 else f"{st['count']} commit(s) staging lacks" if st["count"]
-                                                 else "staging has all of it")
+    n, lack = st["count"], st["not_in_staging"]
+    st["summary"] = f"{ref} @{st['head']}: " + (
+        "unknown: see the problem below" if n is None
+        else (f"dev = v{last}" if last else "staging has all of it") if not n
+        else f"{n} commit(s) since v{last}, {lack} not in staging" if last
+        else f"{n} commit(s) staging lacks, no version yet")
     return st
 
 
@@ -191,7 +202,7 @@ def _staging(project, staging: str | None, dev_ref: str | None, problems: list[s
     ref = _ref(project.root, staging) if staging else None
     if not ref:
         st["summary"] = _missing("staging", staging)
-        ver["summary"] = "unknown: no staging branch"
+        ver.update(summary="unknown: no staging branch", version=None)
         return st, ver
     last = None
     try:
@@ -232,6 +243,8 @@ def _hold(st: dict) -> str:
     if name == "chains":
         return "nothing holds them" if st["items"] else "nothing reported" if not st["reporters"] else "nothing in work"
     if name == "dev" and st["ref"] and st["count"] == 0:
+        return "nothing to release"
+    if name == "dev" and st["ref"] and st["not_in_staging"] == 0:
         return "nothing to move into staging"
     if name == "staging" and st["ref"] and st["count"] == 0:
         return "nothing to release"
@@ -240,13 +253,16 @@ def _hold(st: dict) -> str:
 
 def collect(project, timeout: float = TIMEOUT) -> dict:
     """The picture: {"stages": [stage, ...] in STAGES order, "problems": [text]}; a stage is {name, branch, ref,
-    head, summary, count (None: unknown), items, holds, hold}. Never raises for a git, config or reporter fault: it is a problem."""
+    head, summary, count (None: unknown), items, holds, hold}; dev adds not_in_staging, version its version. Never
+    raises for a git, config or reporter fault: it is a problem."""
     problems: list[str] = []
     with ThreadPoolExecutor(max_workers=1) as pool:  # reporters run while git is asked
         pending = pool.submit(reporters, project, timeout)
         dev, staging = _branch(project, "dev", problems), _branch(project, "staging", problems)
-        stages = {"chains": _stage("chains", reporters=0), "dev": _dev(project, dev, staging, problems)}
-        stages["staging"], stages["version"] = _staging(project, staging, stages["dev"]["ref"], problems)
+        dev_ref = _ref(project.root, dev) if dev and dev != staging else None
+        stages = {"chains": _stage("chains", reporters=0)}
+        stages["staging"], stages["version"] = _staging(project, staging, dev_ref, problems)
+        stages["dev"] = _dev(project, dev, staging, stages["staging"]["ref"], stages["version"]["version"], problems)
         bound, reports, failed = pending.result()
     stages["chains"]["reporters"] = bound
     for source, rep in reports:
@@ -260,6 +276,8 @@ def collect(project, timeout: float = TIMEOUT) -> dict:
                                    else "none in work")
     for st in stages.values():
         st["hold"] = _hold(st)
+    if stages["dev"].get("same_as_staging") and not stages["dev"]["holds"]:
+        stages["dev"]["hold"] = stages["staging"]["hold"]
     return {"stages": [stages[n] for n in STAGES], "problems": problems + failed}
 
 

@@ -12,7 +12,7 @@ Three kinds of bundles, each knows only what is below it:
 |---|---|---|
 | `tasks` | tasks, dependencies, fields, sections, statuses, findings, hooks, the `tasks` tag and skill | who runs tasks and how |
 | runner | tasks: dependencies, statuses, fields (agent, fallback, session); task types and their scripts | workflows, slots, git, PRs, skills |
-| a workflow (first: Matt's skills + human check) | its task types and their scripts, its statuses, prompts, branches and PRs; its dialog builds the graph | the runner |
+| a workflow (first: Matt's skills + owner check) | its task types and their scripts, its statuses, prompts, branches and PRs; its dialog builds the graph | the runner |
 
 echo's own task tracker is the main backend: agents work only with it. External trackers (GitHub, Jira, ...)
 come later as sync and import/export.
@@ -59,7 +59,7 @@ runner to run it; the runner walks the graph, calling each task's type script ar
 Tasks form a graph built in advance (a dynamic graph, built by scripts, comes later); the runner walks it.
 
 - **Type**: every task has a type, a plain string. Bundles register a script for a type; the first workflow
-  registers `human-check`. Everything a workflow does is types and their scripts.
+  registers `owner-check`. Everything a workflow does is types and their scripts.
 - **Type script**, called twice:
   - `prepare`, before the agent: gets the context (the task, the tasks it depends on with their sections, fields
     and results, the attempt, whether the session is continued) and returns the agent's input, and optionally the
@@ -108,29 +108,29 @@ slots, git or PRs.
 - `ECHO_TASK_SCOPE=<id>` (`ECHO_TASK` is taken by slots): `tasks` commands see only that task, the tasks it made
   and what they depend on, and change only that task and the tasks it made.
 
-## First workflow: Matt's skills + human check (bundle `matt-flow`)
+## First workflow: Matt's skills + owner check (bundle `matt-flow`)
 
 - Area `tasks.plan` (a child of the tasks bundle's area `tasks`) with grilling, domain-modeling, to-spec and
   plan-tasks bound. plan-tasks (Matt's to-tickets rewritten) slices the spec into vertical slices with `after` edges and test wishes, shows them to the user, then
-  `run mattflow plan FILE.json` makes the chain: per slice a `work` task and a `human-check` task depending on it;
-  a slice with `after` depends on those slices' human checks; a `chain-end` task depends on every human check.
+  `run mattflow plan FILE.json` makes the chain: per slice a `work` task and an `owner-check` task depending on it;
+  a slice with `after` depends on those slices' owner checks; a `chain-end` task depends on every owner check.
   All drafts; the user's word releases the chain.
 - Branches: `chain/<name>` from main; each work task on `task/<id>` from it, in a slot that stays reserved until
-  the human check accepts the work (so `repeat` continues the same session in the same folder).
+  the owner check accepts the work (so `repeat` continues the same session in the same folder).
 - `work`: prepare reserves the slot (all taken: wait) and gives the task, the folder and the chain's findings a
   cheap model picked for it (logged in the field `findings_selected`). finish on `done`: the test wishes (a
   section opening at `done`) go back to the same session; then uncommitted changes, the tests (`tests check
   --task` with the tests bundle) and `pr open` into the chain's branch; what fails goes back to the session; 5
   refused PRs: `blocked`.
-- `human-check`: the agent reads the work and writes `opinion`: OK or CHANGES with notes in the first person.
-  CHANGES: the notes go into the work task as section `human check`, the work task repeats, the check reopens;
+- `owner-check`: the agent reads the work and writes `opinion`: OK or CHANGES with notes in the first person.
+  CHANGES: the notes go into the work task as section `owner notes`, the work task repeats, the check reopens;
   at most 3 rounds. Then the work PR is merged into the chain's branch and the slot freed.
 - `chain-end`: a slot on the chain's branch; the agent makes everything work together; then the PR into main,
   same retries. Merging it is the user's.
 
 Wording rule: what the working agent sees never says "critic", "reviewer", "review stage", "acceptance test"
 and the like, and the test wishes are never presented as hidden or as a check on the agent. Words: "test
-wishes", "hand in", "findings", "human check".
+wishes", "hand in", "findings", "owner check".
 
 ## Open questions
 

@@ -91,7 +91,7 @@ if t["type"] == "work":
     else:
         commit("task" + tid + ".txt", "changed after the notes")
     tasks("section", tid, "result", "made " + t["title"])
-elif t["type"] == "human-check":
+elif t["type"] == "owner-check":
     first = t["fields"].get("rounds", 0) == 0 and "Login API" in t["title"]
     tasks("section", tid, "opinion", "CHANGES\\nI'd rather name the handler login." if first else "OK")
 tasks("move", tid, "done")
@@ -176,6 +176,7 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual((made["chain"], made["slow"], made["end"]), ("chain/login", 7, 8))
         self.assertEqual([self.task(t)["deps"] for t in (2, 3, 4, 7, 8)], [[1], [2], [3], [3, 6], [7]])
         self.assertEqual(self.task(3)["fields"]["ttl"], "5m")
+        self.assertEqual([self.task(t)["type"] for t in (3, 6)], ["owner-check", "owner-check"])
         self.run_echo("tasks", "release", "8")
         log = self.run_echo("runner", "start", "--once")
 
@@ -189,6 +190,7 @@ class MattFlowTests(unittest.TestCase):
         w1 = [c for c in calls if c["task"] == 1]
         self.assertIn("An empty password.", w1[1]["prompt"])
         self.assertIn("I'd rather name the handler login.", w1[2]["prompt"])
+        self.assertIn("owner notes", [x["name"] for x in self.task(1)["sections"]])  # CHANGES went there
         self.assertEqual(len({c["cwd"] for c in w1}), 1)  # the same slot all along
         self.assertIn("the session cache is global", calls[5]["prompt"])
         self.assertIn(".gitignore", calls[6]["prompt"])  # the uncommitted file went back to the agent
@@ -211,6 +213,33 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual("dev-only.txt" in files, self.DEV != "main")
         self.assertEqual(self.task(3)["fields"]["rounds"], 2)
         self.assertEqual(self.task(1)["fields"]["merged"], True)
+
+    def test_a_human_check_from_before_is_retyped_and_still_finishes(self):
+        # the project's state before the upgrade: the check has the old type and the work its old section; then the
+        # steps of migrations/unreleased/task-42.md: retype, move the section, and the runner runs the chain to the end
+        plan = self.tmp / "plan.json"
+        plan.write_text(json.dumps({"name": "login", "title": "Login", "tasks": [
+            {"key": "api", "title": "Login API", "body": "POST /login.", "test_wishes": "An empty password."}]}),
+            encoding="utf-8")
+        made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
+        check, work = made["tasks"]["api"]["check"], made["tasks"]["api"]["work"]
+        self.run_echo("tasks", "edit", str(check), "--type", "human-check")
+        self.run_echo("tasks", "section", str(work), "human check", "I'd rather name the handler login.")
+        self.run_echo("tasks", "edit", str(check), "--type", "owner-check")
+        self.run_echo("tasks", "section", str(work), "owner notes", "I'd rather name the handler login.")
+        self.run_echo("tasks", "section", str(work), "human check", "--remove")
+        self.run_echo("tasks", "release", str(made["end"]))
+        self.run_echo("runner", "start", "--once")
+
+        self.assertEqual({t: self.task(t)["status"] for t in range(1, made["end"] + 1)},
+                         dict.fromkeys(range(1, made["end"] + 1), "done"))
+        self.assertEqual(self.task(check)["type"], "owner-check")
+        names = [s["name"] for s in self.task(work)["sections"]]
+        self.assertIn("owner notes", names)
+        self.assertNotIn("human check", names)
+        calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn(check, {c["task"] for c in calls if c["type"] == "owner-check"})  # ran as the owner check
+        self.assertEqual(json.loads((self.tmp / "gh.json").read_text(encoding="utf-8"))["task/1"]["state"], "MERGED")
 
 
 # Tests are lines `ID TAG ...` in *.fake files; ids in FAKE_FAIL always fail, the id in the file FAKE_FAIL_ONCE once;
@@ -440,6 +469,21 @@ class MattFlowTestsTests(MattFlowTests):
         self.assertNotIn("pick tests", [s["name"] for s in self.task(1)["sections"]])
         # the task's tests; the project's (killed in z1); the picked one; the chain's slow ones
         self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1 v1", "b1 z1", "b1", "s1"])
+
+
+class OwnerCheckWordTests(unittest.TestCase):
+    def test_no_human_check_is_left_outside_the_released_migrations(self):
+        # allowed: released migrations (their own text), this task's migration (it retypes the old names) and this
+        # file (the retype test names them)
+        r = subprocess.run(["git", "grep", "-l", "-i", "-E", "human[ -]check", "--", "."], cwd=SOURCE,
+                           capture_output=True, text=True, encoding="utf-8")
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        def released(f: str) -> bool:
+            parts = f.removeprefix("_echo/").split("/")
+            return parts[0] == "migrations" and parts[1][:1].isdigit()
+        left = [f for f in r.stdout.split() if not (
+            released(f) or f in ("migrations/unreleased/task-42.md", "tests/test_mattflow.py"))]
+        self.assertEqual(left, [])
 
 
 if __name__ == "__main__":

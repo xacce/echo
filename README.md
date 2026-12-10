@@ -209,7 +209,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
 | `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
 | `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's tasks with filters and its task graph; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
-| `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, its tests run as a task (red: back to the agent), a PR into the chain's branch and a human check; slow tests on the whole chain; the chain starts from the dev branch and ends with a PR into it |
+| `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, its tests run as a task (red: back to the agent), a PR into the chain's branch and an owner check; slow tests on the whole chain; the chain starts from the dev branch and ends with a PR into it |
 | `problems` | (+catalog) area `problems`: `run problems add|list|close`: red flags any script records (a session resumed past its cache TTL); Studio shows the open ones in red |
 | `mattpocock-skills` | (+catalog) [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
@@ -362,9 +362,9 @@ changes go back to the agent. Agents never run tests (they build and lint): a `t
 the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow (measured) (5
 minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
 then on; `mattflow.budget`, `budget_pick`); the work also gets the costliest groups of its tests as a note, section
-`group cost`, never red (the agent reads it when the work comes back, the human check after green); red goes back to
+`group cost`, never red (the agent reads it when the work comes back, the owner check after green); red goes back to
 the same agent session and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch (5
-refused PRs: blocked); a `human-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3
+refused PRs: blocked); an `owner-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3
 rounds (the tests run again), then merges the PR; a `tests-slow` task runs the chain's tests and every slow test, its
 failures go to the last task, which brings `chain/<name>` to the dev branch with a PR. Findings of the chain reach the
 next tasks through a cheap model (`mattflow` in `_echo/config.json`: `findings_agent`, `findings_model`).

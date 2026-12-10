@@ -319,14 +319,6 @@ class TestsTaskBranchTests(unittest.TestCase):
         git(self.repo, "add", name)
         git(self.repo, "commit", "-q", "-m", name)
 
-    def test_the_run_journal_tolerates_a_group_record(self):
-        runs = self.repo / ".git/echo-tests/runs.jsonl"
-        runs.parent.mkdir(parents=True, exist_ok=True)
-        runs.write_text(json.dumps({"adapter": "python", "group": "tests.x", "commit": "0" * 40, "wall": 1.0,
-                                    "tests": 0.5}) + "\n", encoding="utf-8")
-        r = self.run_echo("tests", "list")
-        self.assertEqual(r.returncode, 0, r.stderr)
-
     def test_task_uses_dev_and_refuses_a_base_it_cannot_resolve(self):
         self.commit("_echo/config.json", '{"branches": {"dev": "develop"}}')
         git(self.repo, "switch", "-q", "-c", "develop")
@@ -349,6 +341,12 @@ class TestsTaskBranchTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("the dev branch 'no-such-dev' (`branches.dev` in _echo/config.json) is not on origin", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
+
+        runs = self.repo / ".git/echo-tests/runs.jsonl"  # a newer version's group record is no test's run
+        runs.parent.mkdir(parents=True, exist_ok=True)
+        runs.write_text(json.dumps({"adapter": "python", "group": "tests.x", "commit": "0" * 40, "wall": 1.0,
+                                    "tests": 0.5}) + "\n", encoding="utf-8")
+        self.assertEqual(self.run_echo("tests", "list").returncode, 0)
 
 
 if __name__ == "__main__":

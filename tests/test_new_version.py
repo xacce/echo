@@ -175,6 +175,7 @@ class EchoReleaseTests(unittest.TestCase):
         write(self.root / "VERSION", "1.2.3\n")
         write(self.root / "migrations/1.2.3/old.md", "bump: patch\nOld step.\n")
         subprocess.run([sys.executable, "echo.py", "install", "."], cwd=self.root, check=True, capture_output=True)
+        (self.root / "_echo/scripts").mkdir(exist_ok=True)  # an install without bundles has no scripts
         for s in ("release.py", "gh_account.py"):
             shutil.copy2(SOURCE / "_echo/scripts" / s, self.root / "_echo/scripts" / s)
         Project(self.root).save_config({"versioning": {"scheme": "semver", "bump": "scripts/release.py bump"}})

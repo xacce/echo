@@ -55,6 +55,17 @@ a run journal and a check.
 - First language: .NET (`tests-dotnet`), tests found by reading the C# sources (no build needed for `list` and
   the pre-commit lint), run with `dotnet test --filter FullyQualifiedName~ID`, results from TRX. `~` is a
   substring match: a test whose name starts with another's may run too; only the requested ids are recorded.
+- A test's owner is the task that added it, in a catalog tracked in git, `_echo/tests/owners/`: a file per task
+  (`TASK.json`: task, chain, areas, test ids), so parallel tasks never write the same file and never conflict,
+  plus `base.json`, every id there when the catalog shipped (`tests owners base`, on the dev branch), no owner. At
+  hand-in, before the tests step, matt-flow runs `tests owners record`: the adapters `list` the tests on the task's
+  branch, as for any run, and every id in no catalog file is new and written to the task's file with its chain and
+  areas, committed on the task branch by echo, not the agent (only that file, so an agent's leftovers never ride
+  along). It travels with the branch into dev. Ids, not code: a renamed test is a new id (the old one stays where it
+  was), adapters are unchanged and nothing is read from test code, so an engine adapter (Unity, Unreal, Godot) needs
+  only `list`. Without `base.json` `record` refuses: every test would be the first task's. A record that fails is
+  the work's section `owners`, never red: ownership is bookkeeping, not a gate. `tests owners [--task N|--chain
+  C|--area A]` reads the files only. Selection (`--task`) still goes by the files the branch changed.
 
 ## Not done
 

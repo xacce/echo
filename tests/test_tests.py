@@ -76,6 +76,12 @@ else:
 """
 
 
+def git_status(repo: Path) -> str:
+    """The tracked files' changes, staged or not."""
+    return subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"],
+                          capture_output=True, text=True).stdout.strip()
+
+
 def make(tid: str, group: str = "") -> "script.Test":
     return script.Test(f"fake:{tid}", "fake", "f.fake", frozenset(), script.Speed("fast", 0.1, 5), group)
 
@@ -952,6 +958,84 @@ class TestsBundleTests(unittest.TestCase):
         r = self.run_tests("adapter", "check", "nothing")
         self.assertEqual(r.returncode, 1)
         self.assertIn("no adapter nothing in ", r.stderr)
+
+    def owners_file(self, name: str) -> dict:
+        return json.loads((self.repo / f"_echo/tests/owners/{name}.json").read_text(encoding="utf-8"))
+
+    def head(self) -> tuple[str, list[str]]:
+        """HEAD's subject and the files it changed."""
+        out = subprocess.run(["git", "-C", str(self.repo), "show", "--name-only", "--format=%s", "HEAD"],
+                             capture_output=True, text=True).stdout.split("\n")
+        return out[0], [l for l in out[1:] if l]
+
+    def seed_owners(self) -> None:
+        """The catalog as it ships: every test there before it in base.json, committed."""
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("owners: 1 test(s) into _echo/tests/owners/base.json", r.stdout)
+        git(self.repo, "add", "_echo/tests/owners/base.json")
+        git(self.repo, "commit", "-q", "-m", "owners base")
+
+    def test_without_base_json_record_refuses_and_writes_nothing(self):
+        """Every test would be the first task's: the catalog starts with base.json, on the dev branch."""
+        r = self.run_tests("owners", "record", "--task", "7")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("owners base` on the dev branch", r.stderr)
+        self.assertFalse((self.repo / "_echo/tests/owners").exists())
+        self.assertIn("no owner catalog in _echo/tests/owners/ yet", self.run_tests("owners").stderr)
+
+    def test_new_tests_go_to_the_task_s_file_committed_by_echo(self):
+        self.seed_owners()
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
+        self.commit("more.fake", "t1\nt2\n")
+        r = self.run_tests("owners", "record", "--task", "7", "--chain", "chain/x", "--area", "api", "--area", "db")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("7"), {"task": 7, "chain": "chain/x", "areas": ["api", "db"],
+                                                 "tests": ["fake:t1", "fake:t2"]})
+        self.assertEqual(self.head(), ("#7 tests: owner of 2 new test(s)", ["_echo/tests/owners/7.json"]))
+        self.assertEqual(git_status(self.repo), "")
+        self.assertIn("no new test on this branch", self.run_tests("owners", "record", "--task", "7").stdout)
+        self.commit("more.fake", "t1\nt2\nt3\n")  # the work came back and added one
+        self.write("half.txt", "not the agent's commit to make\n")
+        self.run_tests("owners", "record", "--task", "7", "--chain", "chain/x", "--area", "api", "--area", "db")
+        self.assertEqual(self.owners_file("7")["tests"], ["fake:t1", "fake:t2", "fake:t3"])
+        self.assertEqual(self.head()[1], ["_echo/tests/owners/7.json"])  # only the catalog's file
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
+
+    def test_another_task_writes_its_own_file_and_a_renamed_test_is_new(self):
+        self.seed_owners()
+        self.commit("more.fake", "t1\n")
+        self.run_tests("owners", "record", "--task", "7", "--chain", "chain/x")
+        self.commit("more.fake", "t1b\n")  # renamed
+        self.commit("other.fake", "o1\n")
+        r = self.run_tests("owners", "record", "--task", "8", "--chain", "chain/y")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("8")["tests"], ["fake:o1", "fake:t1b"])
+        self.assertEqual(self.owners_file("7")["tests"], ["fake:t1"])  # the old id stays where it was
+
+    def test_owners_reads_by_task_chain_and_area(self):
+        self.seed_owners()
+        self.commit("more.fake", "t1\n")
+        self.run_tests("owners", "record", "--task", "7", "--chain", "chain/x", "--area", "api")
+        self.commit("other.fake", "o1\n")
+        self.run_tests("owners", "record", "--task", "8", "--chain", "chain/y")
+        out = self.run_tests("owners").stdout.splitlines()
+        self.assertEqual(out, ["fake:b1  base", "fake:o1  #8  chain/y  -", "fake:t1  #7  chain/x  api", "3 tests"])
+        ids = lambda *a: [r["id"] for r in json.loads(self.run_tests("owners", "--json", *a).stdout)]  # noqa: E731
+        self.assertEqual(ids("--task", "8"), ["fake:o1"])
+        self.assertEqual(ids("--chain", "x"), ["fake:t1"])  # the short name too
+        self.assertEqual(ids("--chain", "chain/y"), ["fake:o1"])
+        self.assertEqual(ids("--area", "api"), ["fake:t1"])
+        self.assertEqual(ids("--area", "api", "--task", "8"), [])
+        (base,) = [r for r in json.loads(self.run_tests("owners", "--json").stdout) if r["id"] == "fake:b1"]
+        self.assertEqual(base, {"id": "fake:b1", "task": None, "chain": None, "areas": []})
+
+    def test_a_torn_catalog_file_is_named(self):
+        self.seed_owners()
+        self.write("_echo/tests/owners/9.json", "<<<<<<< HEAD\n")
+        r = self.run_tests("owners")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("_echo/tests/owners/9.json: not JSON", r.stderr)
 
 
 if __name__ == "__main__":

@@ -29,10 +29,10 @@ def commands(data: dict, event: str) -> list[str]:
     return [h["command"] for g in data.get("hooks", {}).get(event, []) for h in g["hooks"]]
 
 
-def echo(root: Path, *args: str, job: str | None = None) -> str:
+def echo(root: Path, *args: str, job: str | None = None, stdin: dict | None = None) -> str:
     env = {k: v for k, v in os.environ.items() if k != "ECHO_AGENT_JOB"} | ({"ECHO_AGENT_JOB": job} if job else {})
     r = subprocess.run([sys.executable, str(root / "_echo/echo.py"), *args], cwd=root, capture_output=True,
-                       text=True, encoding="utf-8", env=env)
+                       text=True, encoding="utf-8", env=env, input=json.dumps(stdin or {}))
     assert r.returncode == 0, r.stdout + r.stderr
     return r.stdout
 
@@ -55,7 +55,12 @@ class HookPlacementTests(unittest.TestCase):
         codex = read(self.root / ".codex/hooks.json")
         self.assertEqual((commands(codex, "SessionStart"), commands(codex, "UserPromptSubmit")), ([SESSION], [PROMPT]))
         self.assertEqual(bundles.upgrade(self.proj, SOURCE / "bundles"), ["everything is up to date"])
+        bundles.upgrade(self.proj, SOURCE / "bundles", ["catalog"])
         local.ensure_hooks(self.proj)
+        for name in local.HOOK_FILES:  # one copy each, however often echo places them
+            data = read(self.root / name)
+            self.assertEqual(commands(data, "SessionStart").count(SESSION), 1, name)
+            self.assertEqual(commands(data, "UserPromptSubmit"), [PROMPT], name)
         self.assertEqual(commands(read(self.root / ".claude/settings.json"), "SessionStart"), ["echo mine", SESSION])
 
     def test_upgrade_puts_back_a_hook_the_file_lost_and_remove_takes_only_ours(self):
@@ -87,9 +92,13 @@ class HookPlacementTests(unittest.TestCase):
         self.assertEqual((self.root / ".claude/settings.json").read_text(encoding="utf-8"), "{ not json")
 
     def test_hook_command_prints_by_job(self):
-        self.assertEqual(echo(self.root, "hook", "session"), index.render(self.proj))
+        for source in ("startup", "resume", "clear", "compact"):  # what the agent sends on stdin
+            self.assertEqual(echo(self.root, "hook", "session", stdin={"hook_event_name": "SessionStart",
+                                                                       "source": source}), index.render(self.proj))
         self.assertEqual(echo(self.root, "hook", "session", job="task"), index.render(self.proj))
-        self.assertEqual(echo(self.root, "hook", "prompt"), index.PROMPT_LINE)
+        line = echo(self.root, "hook", "prompt", stdin={"hook_event_name": "UserPromptSubmit", "prompt": "fix x"})
+        self.assertEqual(line, index.PROMPT_LINE)
+        self.assertEqual(len(line.splitlines()), 1)
         self.assertEqual(echo(self.root, "hook", "session", job="tool"), "")
         self.assertEqual(echo(self.root, "hook", "prompt", job="tool"), "")
 
@@ -162,8 +171,9 @@ class AgentJobTests(unittest.TestCase):
             self.assertEqual(log.read_text(encoding="utf-8").strip(), want)
 
     def test_codex_task_trusts_the_project_hooks(self):
-        argv, _ = self.agents.command(self.job(backend="codex", job="task"))
+        argv, stdin = self.agents.command(self.job(backend="codex", job="task"))
         self.assertIn("--dangerously-bypass-hook-trust", argv)
+        self.assertEqual(stdin, "PROMPT\n")  # codex has a hook: the index comes from it, not twice
         argv, _ = self.agents.command(self.job(backend="codex"))
         self.assertNotIn("--dangerously-bypass-hook-trust", argv)
 

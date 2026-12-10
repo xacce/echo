@@ -234,6 +234,25 @@ class TaskTests(unittest.TestCase):
         self.out("field", "4", "k", "v", scope=2)
         self.assertEqual([t["id"] for t in self.js("list", scope=2)], [1, 2, 4])
 
+    def test_scope_reads_deps_made_and_the_backlog(self):
+        self.out("add", "base")  # 1: a dependency of my task
+        self.out("add", "mine", "--dep", "1")  # 2: the task I work on
+        self.out("add", "unrelated")  # 3: in no way mine
+        self.assertEqual(self.out("add", "filed by a run of the dep", scope=1), "4")
+        self.assertEqual(self.out("backlog", "a bug seen on the side"), "5")
+        self.assertEqual([t["id"] for t in self.js("list", scope=2)], [1, 2, 4, 5])
+        self.assertEqual(self.js("show", "4", scope=2)["title"], "filed by a run of the dep")
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog", scope=2)], [5])
+        self.assertEqual(self.js("show", "5", scope=2)["title"], "a bug seen on the side")
+        self.assertIn("no task 3", self.run_tasks("show", "3", scope=2, check=False).stderr)
+        for args in (("label", "1", "x"), ("label", "4", "x"), ("label", "5", "x"), ("move", "5", "dropped"),
+                     ("section", "5", "result", "done"), ("finding", "5", "text")):
+            r = self.run_tasks(*args, scope=2, check=False)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("only it and the tasks you made", r.stderr)
+        self.out("label", "2", "x", scope=2)  # my own task still changes
+        self.out("label", "4", "x", scope=1)  # and so does what my run made
+
     def test_static_chain_takes_no_new_tasks(self):
         self.out("add", "API")
         self.out("add", "Login", "--dep", "1")

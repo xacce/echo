@@ -49,8 +49,8 @@ Storage: _echo/tasks/tasks.db in the main checkout (not committed); slots and wo
 Statuses and moves: _echo/scripts/tasks.d/*.json, {"statuses": [...], "moves": [[from, to], ...]}, `*` = any;
 also {"types": {"TYPE": "scripts/x.py"}}: a task type's script, for the runner.
 A section with --opens-at shows only once the task has reached that status.
-ECHO_TASK_SCOPE=ID: the caller works on task ID; it sees that task, the tasks it made and their dependencies,
-and changes only those.
+ECHO_TASK_SCOPE=ID: the caller works on task ID; it reads that task, what it depends on, the tasks those made in turn,
+and every backlog item, and changes only task ID and the tasks it made.
 Backlog: a backlog item is a task labelled `backlog` (however it got the label: `add --label backlog` and `label`
 follow the same rules). It takes no dependencies and no dependents, `release`, `move ID open` and the runner leave it
 alone (it is not runnable as it is), and it lies there until someone sorts it out: plans it into a chain

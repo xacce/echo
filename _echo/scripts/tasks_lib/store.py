@@ -148,8 +148,8 @@ class Store:
         scope = os.environ.get(SCOPE_ENV)
         self.scope = int(scope) if scope else None
 
-    # --- scope: an agent run on one task sees that task, the tasks it made and what they depend on;
-    # it changes only that task and the tasks it made ---
+    # --- scope: an agent run on one task changes only that task and the tasks it made; it reads those, what they
+    # depend on, what those made in turn, and every backlog item ---
 
     def own(self) -> set[int] | None:
         if self.scope is None:
@@ -157,6 +157,8 @@ class Store:
         return {self.scope, *(r[0] for r in self.db.execute("SELECT id FROM tasks WHERE origin=?", (self.scope,)))}
 
     def visible(self) -> set[int] | None:
+        """What the run reads: its own tasks, everything those depend on, every task any of them made, and every
+        backlog item. Changing is `own()` alone."""
         own = self.own()
         if own is None:
             return None
@@ -165,7 +167,10 @@ class Store:
             t = todo.pop()
             if t not in seen:
                 seen.add(t)
-                todo += [r[0] for r in self.db.execute("SELECT on_task FROM deps WHERE task=?", (t,))]
+                todo += [r[0] for r in self.db.execute(  # what it waits for and what it made
+                    "SELECT on_task FROM deps WHERE task=? UNION SELECT id FROM tasks WHERE origin=?", (t, t))]
+        seen |= {r[0] for r in self.db.execute(  # every backlog item, whatever its status: `show` reads a closed one
+            "SELECT task FROM labels WHERE label=?", (BACKLOG,))}
         return seen
 
     def _get(self, tid: int) -> sqlite3.Row:

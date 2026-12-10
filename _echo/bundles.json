@@ -58,11 +58,11 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "e5b1eb2cd21c40e3",
-   "file:scripts/mattflow.py": "fd1aa89929b08657",
+   "file:knowledge/matt-flow.md": "af2e7d02042ace6e",
+   "file:scripts/mattflow.py": "f6a0b6a2791cc30e",
    "file:scripts/mattflow_tests.py": "3ad65258b9cd3ba0",
-   "file:scripts/tasks.d/matt-flow.json": "38e6b3418111f921",
-   "file:skills/plan-tasks/SKILL.md": "66bc6badfc9a6e70",
+   "file:scripts/tasks.d/matt-flow.json": "ff602b546ea900b7",
+   "file:skills/plan-tasks/SKILL.md": "e96ad191518f5d96",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
@@ -195,10 +195,10 @@
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "d0c511862a6f0f6c",
-   "file:scripts/runner.py": "d503f0354d074db6",
+   "file:knowledge/runner.md": "4bdfb43ea2367154",
+   "file:scripts/runner.py": "24ac7cc39b02050b",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "2c01fdef96b4b874"
+   "file:scripts/runner_lib/loop.py": "8cb66fd795b5b4b7"
   },
   "version": "12"
  },
@@ -238,14 +238,14 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "e7075f9d1153384c",
+   "file:knowledge/tasks.md": "6a6db255f1bbb170",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "b2cf1f39ff070531",
+   "file:scripts/tasks.py": "3641d519b07849f3",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "c4b78355d9bd5531",
-   "file:scripts/tasks_lib/tiers.py": "3a73ea83d3d15929",
-   "file:skills/tasks/SKILL.md": "029f6ac847ba0eb1",
+   "file:scripts/tasks_lib/store.py": "279e6f06eea91888",
+   "file:scripts/tasks_lib/tiers.py": "565740628beb7aef",
+   "file:skills/tasks/SKILL.md": "57e16b5a878d23b1",
    "skill:tasks tasks *": "bound"
   },
   "version": "9"

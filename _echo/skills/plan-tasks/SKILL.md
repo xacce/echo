@@ -59,9 +59,11 @@ each an agent and a model). The tier is required; without it the plan is refused
 - **middle**: along existing patterns: a field, a command, a check built like the ones next to it.
 - **senior**: new design, a change many places depend on, a bug nobody has found the cause of, a risky migration.
 
-When unsure between two tiers, take the lower one and say so in the table; a task that fails goes back to its
-agent anyway. A task that needs a particular agent and model may name them directly (`agent` and `model`) instead
-of a tier.
+When unsure between two tiers, take the higher one and say so in the table: a task that fails costs a round
+(its tests, a send-back, the owner check again), and a round of a cheap model costs more than the difference. The
+owner check of a task is never below middle, whatever the task's tier: it is the one who catches weak work, so a
+junior's work is not checked by a junior. A task that needs a particular agent and model may name both directly
+(`agent` and `model`) instead of a tier, never one of them alone and never together with a tier.
 
 ## 5. Write each task
 
@@ -92,8 +94,9 @@ and the user agreed with; every task has a `tier`:
 
     python _echo/echo.py run mattflow plan plan.json
 
-A plan without `unit`, a task without a tier (or a direct agent and model), or a config without the three tiers is
-refused with the reason. It prints the ids and the release command. The tasks are drafts: nothing runs yet. Run
+A plan without `unit`, a task without a tier (or a direct agent and model), and a config without the three tiers are
+refused with the reason. The unit is written into every work task and read by its owner check, who judges whether
+the work is one such unit. It prints the ids and the release command. The tasks are drafts: nothing runs yet. Run
 the release command only when the user says to start.
 
 ## 8. Close the backlog items

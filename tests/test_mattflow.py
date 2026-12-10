@@ -180,9 +180,12 @@ class MattFlowTests(unittest.TestCase):
         self.assertEqual([self.task(t)["deps"] for t in (2, 3, 4, 7, 8)], [[1], [2], [3], [3, 6], [7]])
         self.assertEqual(self.task(3)["fields"]["ttl"], "5m")
         self.assertEqual([self.task(t)["fields"]["tier"] for t in (1, 3, 4, 6, 8)],
-                         ["middle", "middle", "junior", "junior", "middle"])  # the owner check: its work's tier
-        self.assertEqual([self.task(t)["fields"]["agent"] for t in (2, 7)], ["script", "script"])  # no model
-        self.assertEqual([x["text"] for x in self.task(8)["sections"] if x["name"] == "unit"], ["one endpoint or form"])
+                         ["middle", "middle", "junior", "middle", "middle"])  # a check: its work's tier, not below middle
+        self.assertEqual([[k for k in ("tier", "agent", "model") if k in self.task(t)["fields"]] for t in (2, 7)],
+                         [[], []])  # the tests tasks bring their own model: no faked fields
+        for t in (1, 4, 8):  # the unit goes into each work task and the chain's end
+            self.assertEqual([x["text"] for x in self.task(t)["sections"] if x["name"] == "unit"],
+                             ["one endpoint or form"])
         self.assertEqual([self.task(t)["type"] for t in (3, 6)], ["owner-check", "owner-check"])
         self.run_echo("tasks", "release", "8")
         log = self.run_echo("runner", "start", "--once")
@@ -553,6 +556,55 @@ class PlanModelTests(unittest.TestCase):
         work = self.tasks()[0]
         self.assertEqual(work["fields"]["agent"], "codex")
         self.assertNotIn("tier", work["fields"])
+
+
+    def test_a_tier_with_an_agent_or_a_model_is_refused(self):
+        for extra in ({"agent": "codex"}, {"model": "gpt-5"}, {"agent": "codex", "model": "gpt-5"}):
+            self.refused(self.plan(tasks=[{"key": "a", "title": "A", "tier": "junior", **extra}]), "tier")
+
+    def test_a_direct_pair_is_checked_by_the_same_pair(self):
+        r = self.plan(tasks=[{"key": "a", "title": "A", "agent": "codex", "model": "gpt-5"}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        check = next(t for t in self.tasks() if t["type"] == "owner-check")
+        self.assertEqual((check["fields"]["agent"], check["fields"]["model"]), ("codex", "gpt-5"))
+
+    def test_the_owner_check_is_never_below_middle(self):
+        r = self.plan(tasks=[{"key": "a", "title": "A", "tier": "junior"}, {"key": "b", "title": "B", "tier": "senior"}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        by_type = {}
+        for t in self.tasks():
+            by_type.setdefault(t["type"], []).append(t["fields"].get("tier"))
+        self.assertEqual(by_type["work"], ["junior", "senior"])
+        self.assertEqual(by_type["owner-check"], ["middle", "senior"])
+
+    def test_the_unit_is_in_each_work_task(self):
+        r = self.plan(unit="one result, one check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        work = next(t for t in self.tasks() if t["type"] == "work")
+        self.assertEqual([s["text"] for s in self.show(work["id"])["sections"] if s["name"] == "unit"],
+                         ["one result, one check"])
+
+    def show(self, tid) -> dict:
+        env = {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE")}
+        r = subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", "show", str(tid), "--json"], cwd=self.repo,
+                           capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
+        return json.loads(r.stdout)
+
+
+class OwnerCheckTierTests(unittest.TestCase):
+    def setUp(self):
+        self.flow = load_flow()
+
+    def test_the_check_is_the_works_tier_but_at_least_middle(self):
+        self.assertEqual([self.flow.check_tier(t) for t in ("junior", "middle", "senior")],
+                         ["middle", "middle", "senior"])
+
+    def test_the_owner_check_reads_the_unit(self):
+        work = {"id": 1, "title": "W", "fields": {"chain": "chain/x", "slot": "s"},
+                "sections": [{"name": "unit", "text": "ONE-UNIT-TEXT"}]}
+        text = self.flow.check_input({"id": 2, "fields": {}}, work)
+        self.assertIn("ONE-UNIT-TEXT", text)
+        self.assertIn("one unit", text)
 
 
 class OwnerCheckWordTests(unittest.TestCase):

@@ -3,7 +3,7 @@ tasks
 tasks: echo task system; !files, !issue tracker
 cmd: `python _echo/echo.py run tasks ...`; read `tasks` skill before 1st cmd
 new: draft; nothing runs until `run tasks release ID`; release only when user says so
-model: every task for an agent needs `--tier junior|middle|senior` (models: `tiers` in `_echo/config.json`) or a direct `--field agent=A --field model=M`; `run tasks add` refuses otherwise (backlog items exempt)
+model: every task for an agent needs `--tier junior|middle|senior` (models: `tiers` in `_echo/config.json`) or a direct `--field agent=A --field model=M` (both, never mixed with a tier); `add` and `release` refuse otherwise (backlog items, types w/ `own_model` exempt); old tasks: `run tasks tier-missing TIER`
 type: `task` (default) = 1 agent session w/ task text; workflow bundles add types; `run tasks statuses` lists statuses, moves, types
 released: runner runs if project has one (area `tasks.runner`); else by hand
 backlog: work found outside your task (bug, risk, idea) or person says "put it in the backlog" -> `run tasks backlog "title" [--body TEXT]`; !new task, !chain, !fix on the side

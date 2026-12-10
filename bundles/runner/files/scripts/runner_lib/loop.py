@@ -14,7 +14,7 @@ import problems
 from studio_lib.client import Beacon
 from tasks_lib.hooks import move
 from tasks_lib.store import POOL, SCOPE_ENV, Store, TaskError, now
-from tasks_lib.tiers import resolve
+from tasks_lib.tiers import fallbacks, pair, resolve
 
 from .db import RunnerDB, ago
 
@@ -56,27 +56,25 @@ class Finishing:
 
 
 def agent_chain(task: dict, chosen: dict, root: Path) -> list[dict]:
-    """Preferred agent then fallbacks: [{"backend", "model", "effort"}]. Task fields `agent`, `model`, `effort`,
-    `fallback` (a list of "backend", "backend:model" or {"agent", "model", "effort"}); `prepare` overrides the first.
-    What none of them names comes from the task's `tier` (`"tiers"` in _echo/config.json); a task with neither a tier
-    nor an agent and model is an error."""
+    """Preferred agent then fallbacks: [{"backend", "model", "effort"}]. The first agent and model: what `prepare`
+    names, else the task's fields `agent` and `model`, else the model of the task's `tier` (`"tiers"` in
+    _echo/config.json); an agent without a model, a model without an agent, or none of the three is an error: a pair
+    is never mixed from two places. Task fields `effort` and `fallback` (each "agent:model" or {"agent", "model",
+    "effort"}) as before."""
     f = task["fields"]
-    agent, model = chosen.get("agent") or f.get("agent"), chosen.get("model") or f.get("model")
-    if not (agent and model):
-        if not f.get("tier"):
-            raise TaskError(f"task #{task['id']} has no tier and no agent and model: "
-                            f"`python _echo/echo.py run tasks field {task['id']} tier middle`")
-        tier = resolve(root, str(f["tier"]))
-        agent, model = agent or tier["agent"], model or tier["model"]
-    first = {"backend": agent, "model": model, "effort": chosen.get("effort") or f.get("effort")}
-    out = [first]
-    for fb in f.get("fallback") or []:
-        if isinstance(fb, str):
-            backend, _, model = fb.partition(":")
-            fb = {"agent": backend, "model": model or None}
-        out.append({"backend": fb.get("agent"), "model": fb.get("model") or first["model"],
-                    "effort": fb.get("effort")})
-    return out
+    try:
+        given = pair(chosen) or pair(f)
+        if given is None:
+            if not f.get("tier"):
+                raise TaskError(f"it has no tier and no agent and model: `python _echo/echo.py run tasks field "
+                                f"{task['id']} tier middle`")
+            tier = resolve(root, str(f["tier"]))
+            given = tier["agent"], tier["model"]
+        rest = fallbacks(f)
+    except TaskError as e:
+        raise TaskError(f"task #{task['id']}: {e}") from None
+    out = [{"backend": given[0], "model": given[1], "effort": chosen.get("effort") or f.get("effort")}]
+    return out + [{"backend": fb["agent"], "model": fb["model"], "effort": fb["effort"]} for fb in rest]
 
 
 def ttl_of(task: dict, chosen: dict, cfg: dict) -> str:
@@ -183,9 +181,11 @@ class Runner:
             return self.wait(tid, chosen["wait"])
         try:
             chain = agent_chain(task, chosen, self.root)
-        except TaskError as e:
-            self.block(tid, str(e))
-            return True
+        except TaskError as e:  # nothing wrong with the task's work: it waits, open, until someone fixes the model
+            if self.waiting.get(tid, ("",))[0] != str(e):
+                problems.add(f"{e} (the task waits; `python _echo/echo.py run tasks show {tid}`)", source="runner",
+                             task=tid, root=self.root)
+            return self.wait(tid, str(e))
         limits = self.db.limits()
         if resume and last and last["session"] and last["backend"] in agents.SESSION_BACKENDS \
                 and last["backend"] not in limits and (not last["chat"] or Path(last["chat"]).exists()):

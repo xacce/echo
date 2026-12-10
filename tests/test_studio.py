@@ -189,7 +189,9 @@ class StudioWithRunnerTests(unittest.TestCase):
         self.repo.mkdir()
         git(self.repo, "init", "-q", "-b", "main")
         install(SOURCE, self.repo, ["runner"])
-        (self.repo / "_echo/config.json").write_text(json.dumps({"runner": {"poll_seconds": 0.2}}), encoding="utf-8")
+        tiers = {t: {"agent": "claude", "model": "m"} for t in ("junior", "middle", "senior")}
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers, "runner": {"poll_seconds": 0.2}}),
+                                                     encoding="utf-8")
         self.port = free_port()
         self.studio_env = {"ECHO_STUDIO": "1", "ECHO_STUDIO_PORT": str(self.port),
                            "ECHO_STUDIO_HOME": str(self.tmp / "studio"), "ECHO_STUDIO_AUTOSTART": "0"}

@@ -18,8 +18,10 @@ finish in one session and check by itself. Say in the body what is done when it 
 - **Tier**: `--tier junior|middle|senior` is required: the model the runner gives the task (the project's
   `"tiers"` in `_echo/config.json` say which agent and model each tier is). Junior for mechanical work, middle for
   work along existing patterns, senior for open design or risky changes. Instead of a tier a task may name an agent
-  and model directly (`--field agent=codex --field model=gpt-5`). `add` refuses a task with neither; a backlog
-  item needs none.
+  and model directly (`--field agent=codex --field model=gpt-5`), both, never one alone and never with a tier.
+  `add` and `release` refuse a task with neither (a release moves none of its tasks then); a backlog item needs none.
+  Tasks made before tiers existed: `run tasks tier-missing middle` gives a tier to each draft or open one without
+  a model. A task type that brings its own model (`own_model` in `tasks.d`) needs none.
 - **Order**: `--dep ID` (or `run tasks dep ID ON`): the task starts only after ID is done. Tasks without a path
   between them run in parallel, so add only the dependencies that are real.
 - **Chains**: no epics; a bigger piece of work is tasks with dependencies, and its last task depends on the
@@ -30,7 +32,7 @@ finish in one session and check by itself. Say in the body what is done when it 
   grow (a task added to it starts `open`); `run tasks chain ID dynamic` switches it later, on the user's word.
 - **Type**: a plain word (`task` by default). Workflow bundles give some types their own steps; use the type
   they tell you to.
-- **Fields**: `--field agent=codex --field fallback='["claude"]' --field model=gpt-5` or `run tasks field ID KEY VALUE`.
+- **Fields**: `--field agent=codex --field fallback='["claude:sonnet"]' --field model=gpt-5` or `run tasks field ID KEY VALUE`.
   The value is JSON if it parses, else a string. Free form: any key a workflow needs.
 - **Sections**: `run tasks section ID NAME TEXT` (`--append` adds to it). `--opens-at STATUS` keeps a section out
   of view until the task reaches that status.

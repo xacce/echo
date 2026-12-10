@@ -1,21 +1,14 @@
 bump: major
 
-Model tiers. `_echo/config.json` must define the models of `junior`, `middle` and `senior` (an agent and a model each), and every task made for an agent names a tier (`--tier`) or a direct agent and model. The runner has no default model any more (it was claude opus): it resolves the task's tier from the config. plan-tasks has a revised text (unit of work shown first, merge before split, a tier per task, `mattflow plan` only after the user's yes).
+Model tiers. `_echo/config.json` must define the models of `junior`, `middle` and `senior` (an agent and a model each), and every task made for an agent names a tier (`--tier`) or both a direct agent and model, never a mix. The runner has no default model any more (it was claude opus) and does not start without the three tiers; a task with no model waits in `open` with a problem (`run problems list`). plan-tasks has a revised text (unit first, merge before split, a tier per task); the owner check has its work's tier, at least middle. Compress uses the tier junior unless `compress` in the config names both an agent and a model. A fallback must name its own model, `"agent:model"`.
 
-Add the tiers to the project's `_echo/config.json`. A `runner.agent` / `runner.model` there is no longer read: move it into the tiers.
+Add the tiers to `_echo/config.json` (`runner.agent` and `runner.model` are no longer read: `python _echo/echo.py run runner start` prints the block built from them):
 
-    "tiers": {
-      "junior": {"agent": "claude", "model": "haiku"},
-      "middle": {"agent": "claude", "model": "sonnet"},
-      "senior": {"agent": "claude", "model": "opus"}
-    }
+    "tiers": {"junior": {"agent": "claude", "model": "haiku"}, "middle": {"agent": "claude", "model": "sonnet"}, "senior": {"agent": "claude", "model": "opus"}}
 
-Then:
+Then give the tasks made before a tier, and upgrade:
 
     python _echo/echo.py bundle upgrade
+    python _echo/echo.py run tasks tier-missing middle
 
-The runner blocks a task that names neither a tier nor an agent and model, with the reason. Give each draft or open task of the project one:
-
-    python _echo/echo.py run tasks field ID tier middle
-
-Project scripts that run `run tasks add`, or write plan files for `mattflow plan`, must give `--tier` (or `--field agent=A --field model=M`); a plan file also needs `"unit"` and a `"tier"` per task. Backlog items need nothing.
+Fix by hand what it leaves: tasks with an agent or a model alone, `fallback` entries without a model. Project scripts that run `run tasks add`, and plan files for `mattflow plan`, must give `--tier` (or an agent and a model); a plan also needs `"unit"`.

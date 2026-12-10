@@ -15,12 +15,14 @@ One runner per project. It takes `open` tasks whose dependencies are done and ta
 not started again, tasks depending on it wait. The heartbeat has a thread of its own: a long `prepare` does not make
 the runner look gone. All its state is in the tasks database, so a restart continues the same sessions and runs a
 `finish` it did not see to the end again.
-- Agent: task fields `agent` (claude, codex, opencode, script), `model`, `effort`, `fallback` (list of "agent",
-  "agent:model" or {"agent", "model", "effort"}); `prepare` may override them. A failing agent: the next fallback.
-  The field `tier` (junior, middle, senior) gives the agent and model that `agent` and `model` leave open: the
-  project's `"tiers"` in _echo/config.json, {"junior": {"agent": "claude", "model": "haiku"}, ...}, all three needed.
-  There is no default agent or model: a task with neither a tier nor an agent and model, or a config without the
-  tiers, is blocked with the reason.
+- Agent: the task's field `tier` (junior, middle, senior) gives the agent and model, from `"tiers"` in
+  _echo/config.json ({"junior": {"agent": "claude", "model": "haiku"}, ...}, all three needed); or the fields `agent`
+  (claude, codex, opencode, script) and `model` together, never a mix; `prepare` may name the pair itself. Also
+  `effort` and `fallback` (list of "agent:model" or {"agent", "model", "effort"}). A failing agent: the next fallback.
+  There is no default agent or model: without all three tiers in the config the runner does not start (the message
+  has the block to add, built from an old `runner.agent` and `runner.model` when there are any); a task with neither
+  a tier nor an agent and model, or with only an agent or only a model, waits in `open` with a problem
+  (`run problems list`) until it is given one. A fallback names its own agent and model, "agent:model".
 - Type scripts: `{"types": {"TYPE": "scripts/x.py"}}` in `_echo/scripts/tasks.d/*.json`. Called as
   `python x.py prepare|finish` with JSON on stdin: prepare gets {task, deps, message, attempt} and prints JSON
   {input?, agent?, model?, effort?, cwd?, env?, wait?} (input default: the task itself; wait: ask again
@@ -61,6 +63,7 @@ from runner_lib.db import RunnerDB  # noqa: E402
 from runner_lib.loop import DEFAULTS, Runner, status  # noqa: E402
 from studio_lib.detach import start as start_detached  # noqa: E402
 from tasks_lib.store import Store, TaskError, main_checkout  # noqa: E402
+from tasks_lib.tiers import load as load_tiers  # noqa: E402
 
 
 def checkout() -> Path:
@@ -122,6 +125,7 @@ def main(argv: list[str] | None = None) -> int:
         main_dir = main_checkout(root)
         store = Store(main_dir)
         if args.cmd == "start":
+            load_tiers(main_dir)  # no tiers, no runner: a refused start leaves every task open
             if args.detach:
                 return detach(main_dir, [a for a in argv if a != "--detach"])
             cfg = {**DEFAULTS, **config(main_dir)}

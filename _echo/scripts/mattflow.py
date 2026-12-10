@@ -11,11 +11,13 @@ Plan file: {"name": "login", "title": "Login", "unit": "the unit of work the use
 "api", "title": "...", "tier": "middle", "body": "what to build, how we know it is done", "test_wishes": "...",
 "after": ["other key"]}]}. `unit` (a text) and a model for every task are required, or the plan is refused: a `tier`
 (junior, middle or senior: `"tiers"` in _echo/config.json) or a direct `agent` and `model`; optional `effort`,
-`fallback`. The unit goes into the last task as the section `unit`.
+`fallback`; a tier and a direct agent/model together are refused. The unit goes into every work task and the last task
+as the section `unit`; the owner check reads it too.
 Every task becomes a `work` task, a `tests` task after it and an `owner-check` task after that (both with the field
 `work`); a task with `after` depends on the owner checks of those tasks; a `tests-slow` task depends on every owner
-check and the last `chain-end` task on it. Branch: chain/<name>. The owner check has the model of its work task, the
-chain-end task has tier middle; tests and tests-slow run no model.
+check and the last `chain-end` task on it. Branch: chain/<name>. The owner check has its work's tier, at least middle
+(a junior's work is not checked by a junior; with a direct agent and model it has the same pair); the chain-end task
+has tier middle; tests and tests-slow bring their own model (`own_model` in tasks.d).
 
 Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepare|finish` with JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -75,6 +77,7 @@ TESTS_AGENT = HERE / "mattflow_tests.py"
 BUDGET, BUDGET_PICK = 300, 180  # seconds: a tests run over it is killed
 OVER = 3  # `tests run` exit code: over the budget
 END_TIER = "middle"  # the chain-end task: no plan task to take a model from
+CHECK_MIN = "middle"  # the owner check is the one who catches weak work: never weaker than this
 SHORT_TTL = "5m"  # one-prompt tasks: the cache is not read again an hour later
 IGNORED = ("_echo/hits.jsonl", "_echo/hits/")  # echo's usage stats: the old file, the branches' files
 KEEP = {"ECHO_PR_KEEP_SLOT": "1"}  # the work's slot stays until its owner check accepts it
@@ -129,7 +132,9 @@ def section(task: dict, name: str) -> str:
 
 # --- plan ---
 
-NO_MODEL = ["--field", "agent=script", "--field", f"model={TESTS_AGENT}"]  # tests tasks run no model: a script
+def check_tier(tier: str) -> str:
+    """The tier of the owner check of a work task of `tier`: the work's, at least CHECK_MIN."""
+    return TIERS[max(TIERS.index(tier), TIERS.index(CHECK_MIN))]
 
 
 def plan(path: Path) -> dict:
@@ -141,9 +146,12 @@ def plan(path: Path) -> dict:
     if not str(p.get("unit") or "").strip():
         raise FlowError('the plan needs "unit": the unit of work derived and agreed with the user (plan-tasks skill)')
     for t in items:
+        direct = bool(t.get("agent") or t.get("model"))
         if t.get("tier") is None and not (t.get("agent") and t.get("model")):
             raise FlowError(f"task {t['key']!r} needs a \"tier\" ({', '.join(TIERS)}) or a direct \"agent\" and "
                             "\"model\"")
+        if t.get("tier") is not None and direct:
+            raise FlowError(f"task {t['key']!r}: a tier gives the agent and model; name the tier or the pair, not both")
         if t.get("tier") is not None and t["tier"] not in TIERS:
             raise FlowError(f"task {t['key']!r}: unknown tier {t['tier']!r}; one of {', '.join(TIERS)}")
     try:
@@ -168,6 +176,7 @@ def plan(path: Path) -> dict:
 
     for k in keys:
         visit(k)
+    unit = str(p["unit"]).strip()
     name = slug(p.get("name") or p.get("title") or "")
     chain = f"chain/{name}"
     label = f"chain:{name}"
@@ -178,7 +187,7 @@ def plan(path: Path) -> dict:
                 "--body", t.get("body") or t["title"]]
         for d in t.get("after", []):
             args += ["--dep", str(made[d]["check"])]
-        own = ["--tier", t["tier"]] if t.get("tier") else []  # the work's model, the owner check's too
+        own = ["--tier", t["tier"]] if t.get("tier") else []
         for f in ("agent", "model"):
             if t.get(f):
                 own += ["--field", f"{f}={t[f]}"]
@@ -188,24 +197,25 @@ def plan(path: Path) -> dict:
         if t.get("fallback"):
             args += ["--field", "fallback=" + json.dumps(t["fallback"])]
         w = tasks(*args)["id"]
+        tasks("section", str(w), "unit", unit)
         if t.get("test_wishes"):
             tasks("section", str(w), "test wishes", t["test_wishes"], "--opens-at", "done")
         ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", "--label", label, "--field", f"chain={chain}",
-                   "--field", f"work={w}", *NO_MODEL, "--dep", str(w))["id"]
+                   "--field", f"work={w}", "--dep", str(w))["id"]
         tasks("field", str(w), "tests", str(ts))
         h = tasks("add", f"Owner check: {t['title']}", "--type", "owner-check", "--label", label,
-                  "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}", *own,
-                  "--dep", str(ts))["id"]
+                  "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
+                  *(["--tier", check_tier(t["tier"])] if t.get("tier") else own), "--dep", str(ts))["id"]
         made[k] = {"work": w, "tests": ts, "check": h}
     slow_args = ["add", f"Slow tests: {p.get('title') or name}", "--type", "tests-slow", "--label", label,
-                 "--field", f"chain={chain}", *NO_MODEL]
+                 "--field", f"chain={chain}"]
     for m in made.values():
         slow_args += ["--dep", str(m["check"])]
     slow = tasks(*slow_args)["id"]
     end = tasks("add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
                 "--field", f"chain={chain}", "--tier", END_TIER, "--body", f"Bring {chain} to the dev branch.",
                 "--dep", str(slow))["id"]
-    tasks("section", str(end), "unit", str(p["unit"]).strip())
+    tasks("section", str(end), "unit", unit)
     return {"chain": chain, "slow": slow, "end": end, "tasks": made,
             "release": f"python _echo/echo.py run tasks release {end}"}
 
@@ -603,11 +613,14 @@ def check_input(task: dict, work: dict) -> str:
     tid, wid, run = task["id"], work["id"], "python _echo/echo.py run tasks"
     chain, slot = work["fields"]["chain"], work["fields"].get("slot", "")
     rounds = task["fields"].get("rounds", 0)
+    unit = section(work, "unit")
     text = (f"Owner check of task #{wid}: {work['title']}.\n"
             f"The work is in the folder {slot}, branch task/{wid}, made from {chain}"
             + (f" (PR {work['fields']['pr']})" if work["fields"].get("pr") else "") + ".\n"
             f"Look at it as the person who will own this code: the task (`{run} show {wid}`), its result and the "
-            f"diff (`git -C {slot} diff origin/{chain}...HEAD`, or `{chain}...HEAD` without a remote). Be "
+            f"diff (`git -C {slot} diff origin/{chain}...HEAD`, or `{chain}...HEAD` without a remote). "
+            + (f"A task of this feature is exactly one unit of work: {unit}\nJudge too whether this work is one such "
+               "unit (one result, one check, that reach): more is a reason for CHANGES. " if unit else "") + "Be "
             "critical and concrete: what to change and how. Put architectural and compatibility problems on the "
             "table even when they are big. Do not change any file.\n"
             f"Write your opinion into your task: `{run} section {tid} opinion \"...\"`. Its first line is exactly "

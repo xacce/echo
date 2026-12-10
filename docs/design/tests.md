@@ -64,9 +64,11 @@ a run journal and a check.
   the file had), committed on the task branch by echo, not the agent (only that file, so an agent's leftovers never
   ride along). It travels with the branch into dev. "In no catalog file" alone would hand the next task on a branch
   every id nobody recorded (a record that failed, a chain from before the catalog), and a wrong owner is never
-  fixed: so such an id stays unowned and is named (the section `owners`) until `owners base` takes it. Ids, not code: a renamed test is a new id (the old one stays where it
-  was), adapters are unchanged and nothing is read from test code, so an engine adapter (Unity, Unreal, Godot) needs
-  only `list`. Without `base.json` `record` refuses: every test would be the first task's. A record that fails is
+  fixed: so such an id stays unowned and is named (the section `owners`) until `owners base` takes it. The rule
+  goes by the file, not the line: a task that edits a file holding another task's unrecorded tests (that record
+  failed) takes them too. Rare (it needs a failed record first), and an adapter gives only ids and files. Ids, not
+  code: a renamed test is a new id (the old one stays where it was), adapters are unchanged and nothing is read from
+  test code, so an engine adapter (Unity, Unreal, Godot) needs only `list`. Without `base.json` `record` refuses: every test would be the first task's. A record that fails is
   the work's section `owners`, never red: ownership is bookkeeping, not a gate. `tests owners [--task N|--chain
   C|--area A]` reads the files only. Selection (`--task`) still goes by the files the branch changed.
 

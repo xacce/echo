@@ -244,6 +244,16 @@ class UnscaledTests(unittest.TestCase):
         self.assertTrue(self.records[0]["echo"])  # echo's own failure
         self.assertEqual(self.records[0]["kind"], tests_script.NO_PSUTIL)  # one report title for every consumer
 
+    def test_without_the_problems_bundle_the_warning_still_prints(self):
+        # no problems bundle: the record is skipped, the warning line still comes out and nothing crashes
+        results = {self.tests["python"].id: self.run_.judge(self.tests["python"],
+                                                            {"result": "passed", "seconds": 1, "load": None})}
+        with mock.patch.dict(sys.modules, {"problems": None}):
+            lines = tests_script.unscaled([self.tests["python"]], results)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("psutil is missing for", lines[0])
+        self.assertIn("run tests deps", lines[0])
+
     def test_only_passed_tests_count(self):
         # a group that died in setUpClass: failed, seconds 0, no load; a limit does not apply to it
         lines = self.unscaled({"python": {"result": "failed", "seconds": 0},

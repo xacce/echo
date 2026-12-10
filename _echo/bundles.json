@@ -201,11 +201,11 @@
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
    "file:knowledge/runner.md": "fc09ae4df0a69521",
-   "file:scripts/runner.py": "c9e26d8e446f7f8c",
+   "file:scripts/runner.py": "68a6b297592e0ac7",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "8c1849ac930ee0ee"
+   "file:scripts/runner_lib/loop.py": "74dec375b8b29294"
   },
-  "version": "17"
+  "version": "18"
  },
  "slots": {
   "includes": [
@@ -246,15 +246,16 @@
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
    "file:knowledge/tasks.md": "59225aa9e61b0161",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "67aad67444c46e5c",
+   "file:scripts/tasks.py": "5137a27f54b2be06",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
+   "file:scripts/tasks_lib/exclusion.py": "bdf0cb10829006de",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "bc6ccbbb9f1723da",
+   "file:scripts/tasks_lib/store.py": "1924166ba8645ce6",
    "file:scripts/tasks_lib/tiers.py": "565740628beb7aef",
    "file:skills/tasks/SKILL.md": "d01db34d5c29f946",
    "skill:tasks tasks *": "bound"
   },
-  "version": "14"
+  "version": "15"
  },
  "tests": {
   "includes": [

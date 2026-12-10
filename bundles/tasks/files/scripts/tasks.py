@@ -10,11 +10,13 @@
                                     = CHAIN (not planned after all: `move ID dropped --reason "..."`)
   backlog reopen ID                 a closed item lies there again
   backlog adopt                     tasks labelled `backlog` before the backlog existed become items (see below)
-  release ID [--dynamic] [--suspended] [--priority N]   the task and every draft it depends on: draft -> open (the runner's pool);
+  release ID [--dynamic] [--suspended] [--priority N] [--exclusive KEY]...
+                                    the task and every draft it depends on: draft -> open (the runner's pool);
                                     refused while one of them has no model (see `add`), nothing is moved then;
                                     --suspended: the chain starts out suspended, nothing runs before `chain ID resume`;
                                     --priority N: the priority of every unfinished task of the chain, all or none; it
-                                    replaces a priority set on a task before; 0 removes the field
+                                    replaces a priority set on a task before; 0 removes the field;
+                                    --exclusive KEY: the chain holds KEY (see Exclusion below)
   tier-missing TIER                 give TIER to every draft, open, repeat or blocked task that has no model (made
                                     before tiers existed); backlog items and types with their own model are left alone
   chain ID [static|dynamic]         the mode of the chain released with ID; sets it (not from a task run)
@@ -22,7 +24,13 @@
   chain ID sync                     pull dev into the chain: suspend it and open a task of the type `sync` (a workflow
                                     bundle's, matt-flow) that does it; the chain resumes when it is synced
   chain ID synced                   the sync is over (its workflow says so): resume, unless suspended by hand
+  chain ID exclusive [KEY...] [--tasks T...] [--remove]
+                                    the chain's exclusion keys (ID: its root or any task of it; a task not released
+                                    yet: the chain it will head); --tasks: a segment of those tasks of the chain holds
+                                    the keys; --remove: the keys go (all when none named) from the chain or from the
+                                    segment of exactly those tasks; no KEY, no --remove: print them
   chains [--suspended]              the chains going: root, mode, suspended or not, their tasks
+  exclusive                         every exclusion key: who holds it now, who waits for it
   show ID [--all]                   the task: fields, sections, findings, time per status
   list [--status S] [--label L] [--type T] [--area A] [--dep-of ID] [--text X] [--ready] [--backlog]
                                     --backlog: the items still lying there, newest first (`--status closed` the others)
@@ -68,6 +76,15 @@ chain for a new open task of the type `sync`, outside the chain, field `sync_of`
 `list`, `show` and `chains` mark the chain suspended for sync #N. When the sync's workflow calls `chain ID synced` the
 chain resumes by itself; one suspended by hand before (or with `suspend` during the sync) stays suspended, synced;
 `resume` during the sync lets it go on after. The sync task dropped: the chain stays suspended (resume it by hand).
+Exclusion (docs/design/exclusion.md): tasks or chains that never run at the same time. A key is a string (no spaces
+or commas). A task holds the keys of its type (tasks.d: {"exclusive": {"TYPE": ["KEY", ...]}}) and of its field
+`exclusive` (a key or a list), from its first start until it is done or dropped (every round, repeat, retry and its
+finish; blocked keeps holding: moving it releases them). A chain (`chain ID exclusive KEY...`, `release --exclusive`)
+or a segment of it (`--tasks`) holds its keys from the first start of one of its tasks until its last task is done or
+dropped. A task inside a chain or segment with the key does not wait for it. The runner starts, repeats and continues
+no task whose key another holds (a step running finishes); when a key frees, the waiting task with the highest
+priority goes, then the lowest id. `list` and `show` say `waits for KEY held by #N`; `show --json` has `exclusive`
+{keys, holds, waits}.
 Triggers (bind with `python _echo/echo.py trigger add`); scripts get ECHO_TASK_ID:
   echo:task-created    after `add`
   echo:task-changed    after edit, label, area, dep, field, section; ECHO_TASK_CHANGE names the command
@@ -125,6 +142,11 @@ def show(t: dict) -> str:
         out.append(f"waits for suspended chain {', '.join('#' + str(r) for r in t['waits_for_suspended'])}")
     if t["suspended"]:
         out.append(f"suspended: chain {', '.join(held(t))} (the runner starts nothing of it)")
+    ex = t.get("exclusive") or {}
+    if ex.get("keys"):
+        out.append(f"exclusive: {', '.join(ex['keys'])}" + (f" (holds {', '.join(ex['holds'])})" if ex["holds"] else ""))
+    if ex.get("waits"):
+        out.append(ex["waits"]["text"])
     for k in ("labels", "areas"):
         if t[k]:
             out.append(f"{k}: {', '.join(t[k])}")
@@ -159,6 +181,8 @@ def line(t: dict) -> str:
     if "priority" in t["fields"] and priority_problem(t["fields"]["priority"]):
         prio = f"  [priority {json.dumps(t['fields']['priority'], ensure_ascii=False)} ignored: counts as 0]"
     hold = f"  [suspended {', '.join(held(t))}]" if t["suspended"] else ""
+    if (t.get("exclusive") or {}).get("waits"):
+        hold += f"  [{t['exclusive']['waits']['text']}]"
     return f"#{t['id']:<4} {t['status']:<8} {t['type']:<12} {t['title']}{labels}{prio}{deps}{hold}"
 
 
@@ -242,6 +266,17 @@ def sync_chain(args, root: Path, store: Store) -> None:
          ("it stays suspended after it (suspended by hand before)" if held else "it resumes by itself when synced"))
 
 
+def exclusive_chain(args, store: Store) -> None:
+    """`chain ID exclusive [KEY...] [--tasks T...] [--remove]`: the keys of the chain or of a segment of it."""
+    if args.keys or args.remove:
+        d = store.exclusive(args.id, args.keys, args.tasks, args.remove)
+    else:
+        roots = store.chain_roots(args.id)
+        d = store.exclusive_of(roots[0] if len(roots) == 1 else args.id)
+    emit(args, d, f"chain #{d['root']}: " + (", ".join(d["keys"]) or "no keys") + "".join(
+        f"\n  segment {' '.join('#' + str(t) for t in s['tasks'])}: {', '.join(s['keys'])}" for s in d["segments"]))
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="tasks", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -285,8 +320,12 @@ def build_parser() -> argparse.ArgumentParser:
     s = cmd("release", "id"); s.add_argument("--dynamic", action="store_true", help="the chain may grow")
     s.add_argument("--suspended", action="store_true", help="the chain starts out suspended")
     s.add_argument("--priority", type=int, help="set this priority on every unfinished task of the chain")
+    s.add_argument("--exclusive", action="append", default=[], metavar="KEY", help="the chain holds this key")
     s = cmd("tier-missing"); s.add_argument("tier", choices=TIERS)
-    s = cmd("chain", "id"); s.add_argument("mode", nargs="?")
+    s = cmd("chain", "id"); s.add_argument("mode", nargs="?"); s.add_argument("keys", nargs="*")
+    s.add_argument("--tasks", nargs="+", type=int, help="exclusive: a segment of these tasks of the chain")
+    s.add_argument("--remove", action="store_true", help="exclusive: the keys go")
+    cmd("exclusive")
     s = cmd("chains"); s.add_argument("--suspended", action="store_true", help="only the suspended ones")
     s = cmd("dep", "id", "on"); s.add_argument("--remove", action="store_true")
     for name in ("label", "area"):
@@ -358,6 +397,9 @@ def run(args, root: Path, store: Store) -> int:
         if args.priority is not None:  # before the moves: the runner must not take a task at its old priority
             store.set_priority([tid for tid in sorted(store.members(args.id) | set(ids))
                                 if store.get(tid)["status"] not in FINISHED], args.priority)
+        if args.exclusive:  # before the moves: the runner must not start a task of it without the keys
+            store.exclusive(args.id, args.exclusive, root=args.id)
+            store.released(args.id, mode)
         if args.suspended:  # before the moves: the runner must not see them open and the chain not yet held
             store.released(args.id, mode, suspended=True)
         for tid in ids:
@@ -398,6 +440,8 @@ def run(args, root: Path, store: Store) -> int:
                 text = f"chain #{root}: {state}" if changed else f"chain #{root}: already {state if on else 'running'}"
             emit(args, {"root": root, "suspended": on or sync is not None, "changed": changed,
                         **({"sync": sync} if sync is not None else {})}, text)
+        elif args.mode == "exclusive":
+            exclusive_chain(args, store)
         elif args.mode == "sync":
             sync_chain(args, root, store)
         elif args.mode == "synced":
@@ -405,6 +449,9 @@ def run(args, root: Path, store: Store) -> int:
             emit(args, {"root": r, "suspended": stays},
                  f"chain #{r}: synced, " + (f"stays suspended (`chain {r} resume` continues it)" if stays else "resumed"))
         else:
+            if args.keys or args.tasks or args.remove:
+                raise TaskError(f"chain ID {args.mode or ''}: takes no keys, --tasks or --remove (those are for "
+                                "`chain ID exclusive`)")
             mode = store.chain(args.id, args.mode)
             held = args.id in store.suspended()
             emit(args, {"root": args.id, "mode": mode, "suspended": held},
@@ -415,6 +462,14 @@ def run(args, root: Path, store: Store) -> int:
             f"#{c['root']} {c['mode']}{', suspended' if c['suspended'] else ''}"
             f"{' for sync #' + str(c['sync']) if c['sync'] else ''}: " + " ".join("#" + str(t) for t in c["tasks"])
             for c in chains) or "no chains")
+    elif c == "exclusive":
+        if store.scope is not None:
+            raise TaskError("exclusion keys are listed by the user, not from a task run (`show` has your task's)")
+        table = store.exclusion().table()
+        emit(args, table, "\n".join(
+            f"{k['key']}: " + (f"held by {', '.join(h['name'] for h in k['held_by'])}" if k["held_by"] else "free")
+            + (f"; waiting: {' '.join('#' + str(t) for t in k['waiting'])}" if k["waiting"] else "")
+            for k in table) or "no exclusion keys")
     elif c == "finding":
         fid = store.finding(args.id, args.text)
         warn(fire(root, "echo:finding-added", args.id, ECHO_FINDING_ID=fid))

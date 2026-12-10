@@ -35,6 +35,7 @@
   finding ID TEXT                   a note found while working, kept on the task
   log ID                            every change of the task
   statuses                          statuses, allowed moves and task types
+  status                            the `echo:status` report (JSON): every chain in flight, its step and what waits
   export [FILE] | import FILE       JSONL, one task per line
 
 Priority: the field `priority`, an integer from -10 to 10, default 0 (`field ID priority N`, `--field priority=N` on
@@ -298,6 +299,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = cmd("finding", "id"); s.add_argument("text")
     cmd("log", "id")
     cmd("statuses")
+    cmd("status")
     s = cmd("export"); s.add_argument("file", nargs="?")
     s = cmd("import"); s.add_argument("file")
     return p
@@ -431,6 +433,9 @@ def run(args, root: Path, store: Store) -> int:
             f"{s}: -> {', '.join(sorted(b for a, b in wf.moves if a in (s, '*') and b != s)) or 'nothing'}"
             for s in wf.statuses) + "\ntypes: task (default: one agent session with the task's text)" +
             "".join(f", {t} ({script})" for t, script in sorted(wf.types.items())))
+    elif c == "status":
+        from tasks_lib.status import report  # the reporter runs as the person, not as a task run
+        print(json.dumps(report(store), ensure_ascii=False, indent=1 if args.json else None))
     elif c == "export":
         text = "".join(json.dumps(t, ensure_ascii=False) + "\n" for t in store.export())
         if args.file:
@@ -475,7 +480,11 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         root = checkout()
-        return run(args, root, Store(main_checkout(root)))
+        main_dir = main_checkout(root)
+        if args.cmd == "status" and not (main_dir / "_echo/tasks/tasks.db").exists():
+            print("[]")  # a status reporter reads: a project that never ran a task has no DB to open
+            return 0
+        return run(args, root, Store(main_dir))
     except TaskError as e:
         print(f"tasks: {e}", file=sys.stderr)
         return 1

@@ -1,10 +1,13 @@
 {
  "name": "tasks",
- "version": "14",
+ "version": "15",
  "description": "Task system: tasks with dependencies, extensible statuses, findings, log and triggers.",
  "includes": [
   "core",
   "catalog"
+ ],
+ "triggers": [
+  ["echo:status", "scripts/tasks.py", "status"]
  ],
  "skills": [
   [

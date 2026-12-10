@@ -151,6 +151,11 @@ class Store:
     # --- scope: an agent run on one task sees that task, the tasks it made and what they depend on;
     # it changes only that task and the tasks it made ---
 
+    def as_user(self) -> "Store":
+        """The whole store, not the one task a run sees: what a person sees (a status reporter runs as the person)."""
+        self.scope = None
+        return self
+
     def own(self) -> set[int] | None:
         if self.scope is None:
             return None
@@ -656,6 +661,17 @@ class Store:
             out[status] = out.get(status, 0) + spent
             status, since = m["new"], m["time"]
         return out
+
+    def brief(self, tid: int) -> dict:
+        """A task as a status reporter reads many: id, type, title, status, fields, deps, backlog, without sections,
+        findings or the log (what `get` adds for a person reading one task)."""
+        row = self._get(tid)
+        fields = {r["key"]: json.loads(r["value"]) for r in
+                  self.db.execute("SELECT key, value FROM fields WHERE task=? ORDER BY key", (tid,))}
+        return {"id": tid, "type": row["type"], "title": row["title"], "status": row["status"], "fields": fields,
+                "deps": [r[0] for r in self.db.execute("SELECT on_task FROM deps WHERE task=? ORDER BY on_task",
+                                                       (tid,))],
+                "backlog": self.is_backlog(tid)}
 
     def get(self, tid: int, all_sections: bool = False, suspended: dict[int, set[int]] | None = None) -> dict:
         """`suspended`: what `suspended()` answers, when the caller reads many tasks and has it already."""

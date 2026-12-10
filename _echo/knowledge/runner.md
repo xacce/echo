@@ -3,6 +3,7 @@ tasks.runner
 runner: runs released tasks; agents claude|codex|opencode; several at once; one per project; spends tokens -> start only when user says so
 start: `python _echo/echo.py run runner start --detach` (bg); `--once`: stop when nothing left
 status: `run runner status` (`--json` programs); shows alive, running, durations, sessions, chats, running finishes
+status view: `runner_lib/live.py` (read only) = for `echo status`: runs in flight (agent+model+minutes) and the last `waiting` reason per task, alive from the heartbeat, limits
 finish: type's `finish` runs in bg (tests, PR); task busy till it ends, deps wait; output `_echo/tasks/runs/<run>.finish.log`; over `finish_minutes` (120) killed; stop waits for it; restart reruns it
 threads: max agent sessions + finishes at once (processes, not threads)
 log: `run runner log [--task ID]`

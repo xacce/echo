@@ -15,14 +15,16 @@ class WorktreeTests(unittest.TestCase):
     """`gitinfo.worktree`: the checkout a command runs in, never the runner's ECHO_ROOT of the main checkout."""
 
     def test_the_toplevel_of_the_start_even_under_another_echo_root(self):
-        root, other = make_git_dir(self), make_git_dir(self)
+        root = make_git_dir(self, commit=False)  # a toplevel needs no commit
         sub = root / "src"
         sub.mkdir()
-        with mock.patch.dict(os.environ, {"ECHO_ROOT": str(other)}):
+        other = tempfile.TemporaryDirectory()  # the foreign ECHO_ROOT: no repo, and never read
+        self.addCleanup(other.cleanup)
+        with mock.patch.dict(os.environ, {"ECHO_ROOT": other.name}):
             self.assertTrue(worktree(sub).samefile(root))  # git prints the long path, the temp dir may be short
 
     def test_the_cwd_by_default(self):
-        root = make_git_dir(self)
+        root = make_git_dir(self, commit=False)
         sub = root / "src"
         sub.mkdir()
         old = os.getcwd()

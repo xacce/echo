@@ -382,8 +382,7 @@ SELECT: `--tag T` (has all), `--not T` (has none), `--task` (the tests its chain
 catalog: of every catalog file the branch brought since it left the dev branch, plus its new tests not recorded yet,
 what `owners record` would take; a test it only edited that another task owns is not its own; without
 `_echo/tests/owners/base.json` it is the tests in the files the branch changed and says so on stderr),
-`--id ID` (only these), `--edited` (with the selection, the tests in a file the branch changed that `--task` leaves
-out, every speed: the ones it edited that another task or `base.json` owns; the output names them). A run that would take over 30s on a clean tree borrows free prepared slots at the same
+`--id ID` (only these). A run that would take over 30s on a clean tree borrows free prepared slots at the same
 commit (`slots reserve --detach`), splits the tests between them by their last times and gives them back after
 (`tests.parallel`, default 4, 0: off). The split is by groups: tests that share their preparation (a unittest class,
 a .NET fixture; the adapter reports it, without one a test is its own group) go whole to one part, never divided
@@ -519,8 +518,7 @@ its agent and its owner check read it. Released and run by the runner:
 each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then uncommitted
 changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each work task runs
 the work's tests, those its chain owns in the owner catalog and its new ones (every speed, 5 minutes in all; over
-it: back to the agent), then the project's tests but slow and very-slow (measured) and the tests the work edited that
-another task owns, every speed (`--edited`; 5 minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
+it: back to the agent), then the project's tests but slow and very-slow (measured; 5 minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
 then on; `mattflow.budget`, `budget_pick`); the work also gets the costliest groups of its tests as a note, section
 `group cost`, never red (the agent reads it when the work comes back, the owner check after green); red goes back to
 the same agent session and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch (5

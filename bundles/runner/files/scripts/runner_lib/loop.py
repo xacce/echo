@@ -475,7 +475,10 @@ class Runner:
             self.next_agent(task, a.agents_left, {}, prompt if not a.job.get("resume") else "", a.job["message"])
             return
         self.retries.pop(a.task, None)
-        self.db.end_run(a.rid, "ended", code)
+        # one write: between the session's end and its finish the task (done, say) must not look idle, its exclusion
+        # keys free for a moment to `show` and the others reading the store
+        mark = {"finish": "running", "finish_started": now()} if self.store.workflow.types.get(task["type"]) else {}
+        self.db.update_run(a.rid, ended=now(), state="ended", code=code, note="", **mark)
         self.start_finish(task, a.rid, code)
 
     def limited(self, a: Active, task: dict, code: int) -> bool:
@@ -524,11 +527,11 @@ class Runner:
         payload.write_text(json.dumps({"task": task, "run": self.db.run(rid)}, ensure_ascii=False), encoding="utf-8")
         log = self.runs_dir / f"{rid}.finish.log"
         out = open(log, "w", encoding="utf-8", errors="replace")
+        self.db.update_run(rid, finish="running", finish_started=now())  # before it starts: its keys stay held
         with open(payload, encoding="utf-8") as stdin:
             proc = subprocess.Popen([sys.executable, str(self.store.echo / script), "finish"], stdin=stdin, stdout=out,
                                     stderr=subprocess.STDOUT, cwd=self.root, env=self.script_env(),
                                     start_new_session=os.name != "nt")
-        self.db.update_run(rid, finish="running", finish_started=now())
         self.finishing[rid] = Finishing(rid, task["id"], code, proc, out, log)
         self.event("finishing", task["id"], rid)
 

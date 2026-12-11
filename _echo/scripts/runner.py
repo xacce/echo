@@ -10,11 +10,24 @@
   log [--task ID] [--tail N] [--json]       the runner's events
 
 One runner per project. It takes `open` tasks whose dependencies are done and tasks in `repeat`; moves a task to
-`work`; calls its type's script `prepare`; starts the agent with ECHO_TASK_SCOPE=<id>; after the session starts
-`finish` in the background and, when it ends, looks at the task's status. A task whose `finish` runs is busy: it is
-not started again, tasks depending on it wait. The heartbeat has a thread of its own: a long `prepare` does not make
-the runner look gone. All its state is in the tasks database, so a restart continues the same sessions and runs a
-`finish` it did not see to the end again.
+`work`; calls its type's script `prepare`; starts the agent with ECHO_TASK_SCOPE=<id> and ECHO_TASK_RUN=<run>; after
+the session starts `finish` in the background and, when it ends, looks at the task's status. A task whose `finish`
+runs is busy: it is not started again, tasks depending on it wait. The heartbeat has a thread of its own: a long
+`prepare` does not make the runner look gone. All its state is in the tasks database, so a restart continues the same
+sessions and runs a `finish` it did not see to the end again.
+- Hand-in: the agent moving its task to done hands it in when the task's type is in `"hand_in": [...]` of its
+  tasks.d file (matt-flow's are) (`run tasks show` says so, the log has `handed-in`): the
+  task stays in `work`; the session ends (its agent is stopped `handin_seconds`, 60, after the hand-in if it has not
+  ended by then), the type's `finish` runs (it sees `handed_in` on the task) and when it passes, leaving the task in
+  work, the runner moves it to done (`done` in the log); a failing finish blocks it and records a problem. A finish
+  that moves the task itself (back to the agent, blocked) decides. A start runs the finish of every hand-in that has
+  none running or done (one whose runs were pruned is blocked). A type not in `hand_in` keeps the old order: the
+  agent moves it to done, then its finish runs.
+- Stop: agents are killed with their process tree and every process of their session (found by the session id after
+  a session flag in the command line, `--resume ID` / `--session-id ID` / `--session ID`, so a shell or an editor with
+  the transcript path is left alone; in a thread: without psutil a lookup takes seconds, and a resume of the same
+  session waits for it; codex picks its own session id, so a codex process outside the tree is not found); a run
+  that is over refuses every change from its agent, so a survivor cannot move its task.
 A suspended chain (`run tasks chain ID suspend`) is left alone: no task and no next step of it starts (a session
 running finishes its current step and its `finish`, then waits); `resume` continues. `status` lists suspended chains.
 Exclusion keys (`run tasks --help`, docs/design/exclusion.md): a task whose key another task or a chain holds is not
@@ -35,7 +48,9 @@ lists the keys held and who waits.
   helper run the agent's hooks leave without echo's index, default `task`; wait: ask again later); a failure
   blocks the task. finish gets
   {task, run} and may change any task through `run tasks`; its output goes to _echo/tasks/runs/<run>.finish.log;
-  over `finish_minutes` (120) it is stopped. A finish must bear a second run (after a restart).
+  over `finish_minutes` (120) it is stopped. A finish must bear a second run (after a restart). A handed-in task
+  is in `work` with `handed_in` set (tasks 17): a finish checks that, not the status done; only then name its type
+  in `"hand_in": ["TYPE"]`.
 - `repeat`: the same session continues with the task's new notes; the session ended with the task still in
   `work`: it continues with a reminder, 3 times in a row -> `blocked`.
 - Usage limit: an agent that stops on its account's limit (claude `hit your session limit · resets 2:40pm`, codex
@@ -53,7 +68,7 @@ lists the keys held and who waits.
 - Studio (bundle `studio`): the runner beats to the machine's Studio page (http://echo.localhost:4747) and
   installs or updates Studio when it does not answer; `run studio open`.
 Settings: "runner" in _echo/config.json: threads, poll_seconds, stuck_minutes, command_hours,
-log_days, unfinished_limit, finish_minutes, limit_minutes, ttl, network_retries.
+log_days, unfinished_limit, finish_minutes, limit_minutes, ttl, network_retries, handin_seconds.
 """
 import argparse
 import json
@@ -69,7 +84,7 @@ sys.path.insert(0, str(HERE))
 from runner_lib.db import RunnerDB  # noqa: E402
 from runner_lib.loop import DEFAULTS, Runner, status  # noqa: E402
 from studio_lib.detach import start as start_detached  # noqa: E402
-from tasks_lib.store import Store, TaskError, main_checkout  # noqa: E402
+from tasks_lib.store import RUN_ENV, SCOPE_ENV, Store, TaskError, main_checkout  # noqa: E402
 from tasks_lib.tiers import load as load_tiers  # noqa: E402
 
 
@@ -134,6 +149,9 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("log"); s.add_argument("--task", type=int); s.add_argument("--tail", type=int, default=50)
     s.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
+    if args.cmd == "start":  # started from an agent's session: the runner is no agent of that task or run
+        for k in (SCOPE_ENV, RUN_ENV):
+            os.environ.pop(k, None)
     try:
         root = checkout()
         main_dir = main_checkout(root)

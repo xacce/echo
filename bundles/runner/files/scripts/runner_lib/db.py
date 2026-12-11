@@ -127,6 +127,9 @@ class RunnerDB:
     def run(self, rid: int) -> dict:
         return dict(self.db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone())
 
+    def has_run(self, rid: int) -> bool:
+        return self.db.execute("SELECT 1 FROM runs WHERE id=?", (rid,)).fetchone() is not None
+
     def open_runs(self) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM runs WHERE ended IS NULL ORDER BY id")]
 

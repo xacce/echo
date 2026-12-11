@@ -1,6 +1,7 @@
 {
  "own_model": ["tests", "tests-slow", "tests-refresh"],
  "default_tier": {"release": "senior", "sync": "senior"},
+ "hand_in": ["work", "owner-check", "chain-end", "merge-dev", "release", "sync"],
  "types": {
   "work": "scripts/mattflow.py",
   "tests": "scripts/mattflow.py",

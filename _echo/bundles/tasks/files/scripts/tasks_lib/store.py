@@ -6,6 +6,9 @@ chain: it and everything it depends on, and what joined a dynamic chain later; a
 links until its root is done. A chain can be suspended: the runner starts nothing of it, statuses stay as they are.
 A chain can be synced with dev on request: it is suspended for a task of the type `sync` (from a workflow bundle) and
 resumes when that task's workflow says it is synced, unless it was suspended by hand before.
+A task the runner runs is handed in, not done, when its agent moves it to done: it stays in `work` with the hand-in
+recorded until the runner's `finish` of its type passed, then the runner moves it to done. An agent of a run that is
+over (stopped, ended) changes nothing any more.
 Statuses and the moves between them come from `_echo/scripts/tasks.d/*.json` (one file per bundle or the project's own).
 A backlog item is a task labelled `backlog`: it takes no dependencies, is never released, opened or taken by the
 runner, and is closed into a chain (status `closed`, field `closed_by`) or dropped.
@@ -39,11 +42,13 @@ CREATE TABLE IF NOT EXISTS chains (root INTEGER PRIMARY KEY, mode TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS suspended (root INTEGER PRIMARY KEY, time TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS joined (task INTEGER NOT NULL, root INTEGER NOT NULL, PRIMARY KEY (task, root));
 CREATE TABLE IF NOT EXISTS syncs (root INTEGER PRIMARY KEY, task INTEGER NOT NULL, held INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS handins (task INTEGER PRIMARY KEY, run INTEGER NOT NULL, time TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chain_keys (root INTEGER NOT NULL, key TEXT NOT NULL, PRIMARY KEY (root, key));
 """
 START = "draft"  # a new task; outside the runner's pool
 POOL = "open"  # a task the runner may take once its dependencies are done
 SCOPE_ENV = "ECHO_TASK_SCOPE"  # set by whoever runs an agent on one task: the agent then sees only that task
+RUN_ENV = "ECHO_TASK_RUN"  # set by the runner with the scope: the run (its `runs` table) the agent belongs to
 MODES = ("static", "dynamic")  # a chain's plan is fixed once released, or may grow
 FINISHED = ("done", "dropped")  # a chain whose root is here holds nothing any more
 BACKLOG = "backlog"  # the label of a backlog item: a draft with no chain, no dependencies; it lies there until sorted out
@@ -100,10 +105,13 @@ def main_checkout(cwd: Path) -> Path:
 class Workflow:
     """Statuses, allowed moves and task type scripts, merged from every `tasks.d/*.json`:
     {"statuses": [...], "moves": [[from, to]], "types": {"TYPE": "scripts/x.py"}, "own_model": ["TYPE"],
-    "default_tier": {"TYPE": "TIER"}, "exclusive": {"TYPE": ["KEY"]}}; `*` as `from` means any status. A type in
-    `own_model` brings its model itself (its `prepare` names the agent and model), so its tasks need no tier. A type in
-    `default_tier` gets that tier when it is made with no model named. A type in `exclusive` holds those exclusion keys
-    (its tasks' own field `exclusive` adds to them)."""
+    "default_tier": {"TYPE": "TIER"}, "exclusive": {"TYPE": ["KEY"]}, "hand_in": ["TYPE"]}; `*` as `from` means any
+    status. A type in `own_model` brings its model itself (its `prepare` names the agent and model), so its tasks need
+    no tier. A type in `default_tier` gets that tier when it is made with no model named. A type in `exclusive` holds
+    those exclusion keys (its tasks' own field `exclusive` adds to them). A type in `hand_in` has a `finish` that knows
+    the hand-in: its agent's move to done in a runner run hands the task in, done when the finish passed; any other
+    type is moved to done by its agent, then its finish runs (a finish gated on the status done would pass a hand-in
+    in work)."""
 
     def __init__(self, files: list[Path]):
         self.statuses: list[str] = []
@@ -111,6 +119,7 @@ class Workflow:
         self.types: dict[str, str] = {}
         self.own_model: set[str] = set()
         self.default_tier: dict[str, str] = {}
+        self.hand_in: set[str] = set()
         self.exclusive: dict[str, list[str]] = {}
         for f in sorted(files):
             try:
@@ -122,6 +131,7 @@ class Workflow:
                 self.types.update(d.get("types", {}))
                 self.own_model |= set(d.get("own_model", []))
                 self.default_tier.update(d.get("default_tier", {}))
+                self.hand_in |= set(d.get("hand_in", []))
                 for type_, keys in d.get("exclusive", {}).items():
                     for k in keys:
                         if excl.key_problem(k):
@@ -160,6 +170,8 @@ class Store:
         self.workflow = Workflow(list((self.echo / "scripts" / "tasks.d").glob("*.json")))
         scope = os.environ.get(SCOPE_ENV)
         self.scope = int(scope) if scope else None
+        run = os.environ.get(RUN_ENV)
+        self.run = int(run) if run else None
 
     # --- scope: an agent run on one task sees that task, the tasks it made and what they depend on;
     # it changes only that task and the tasks it made ---
@@ -192,7 +204,51 @@ class Store:
         row = self._get(tid)
         if self.scope is not None and tid not in self.own():
             raise TaskError(f"task {tid}: you work on task {self.scope}; only it and the tasks you made can be changed")
+        self._live()
         return row
+
+    # --- runs: an agent the runner started carries its run; once the run is over the agent changes nothing ---
+
+    def _run_row(self) -> sqlite3.Row | None:
+        """The caller's run (RUN_ENV) in the runner's table; None without one, or with no runner tables."""
+        if self.run is None:
+            return None
+        try:
+            return self.db.execute("SELECT task, ended, state FROM runs WHERE id=?", (self.run,)).fetchone()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e):  # no runner has made its tables here
+                return None
+            raise TaskError(f"the runner's table `runs` is not as the tasks bundle reads it ({e}): the hand-in and the "
+                            "guard against an ended run cannot work; upgrade the tasks and runner bundles together")
+
+    def _live(self) -> None:
+        """Refuses a change from an agent whose run is over: one that outlived the runner's stop or its kill."""
+        row = self._run_row()
+        if row is not None and row["ended"] is not None:
+            raise TaskError(f"run {self.run} of task {row['task']} is over ({row['state']}): this process changes no "
+                            "task any more; the runner continues the task in a run of its own")
+
+    def hands_in(self, tid: int, status: str) -> bool:
+        """Whether moving `tid` to `status` is a hand-in: done, asked by the agent of the task's open run, the task of
+        a type in `hand_in` (Workflow)."""
+        if status != "done" or self._get(tid)["type"] not in self.workflow.hand_in:
+            return False
+        row = self._run_row()
+        return row is not None and row["task"] == tid and row["ended"] is None
+
+    def hand_in(self, tid: int, reason: str = "") -> str:
+        """Records the agent's move to done: the task stays in work until the runner's finish of its type passed.
+        Returns the status (work)."""
+        old = self.check_move(tid, "done")
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO handins VALUES (?,?,?)", (tid, self.run, now()))
+            self._log(tid, "handed_in", run=self.run, reason=reason)
+        return old
+
+    def handed_in(self, tid: int) -> dict | None:
+        """The task's hand-in waiting for its finish: {run, time}; None when there is none."""
+        row = self.db.execute("SELECT run, time FROM handins WHERE task=?", (tid,)).fetchone()
+        return dict(row) if row else None
 
     # --- chains: a released task and everything it depends on ---
 
@@ -462,6 +518,7 @@ class Store:
         labels = list(labels)
         for k, v in (fields or {}).items():
             check_field(k, v)
+        self._live()
         roots = []
         if backlog or BACKLOG in labels:  # a backlog item however it was asked for: no links, no chain is touched
             if deps:
@@ -523,6 +580,8 @@ class Store:
             if old == CLOSED and status != CLOSED:  # reopened: the link to the chain goes
                 self.db.execute("DELETE FROM fields WHERE task=? AND key=?", (tid, CLOSED_BY))
             self._log(tid, "moved", old=old, new=status, reason=reason)
+            if status != old:  # a hand-in waits in work only: any move settles it
+                self.db.execute("DELETE FROM handins WHERE task=?", (tid,))
             if status in FINISHED:  # a chain that is over is not suspended; a reopened root does not come back so
                 self.db.execute("DELETE FROM suspended WHERE root=?", (tid,))
                 self.db.execute("DELETE FROM syncs WHERE root=?", (tid,))
@@ -709,10 +768,12 @@ class Store:
     # --- reading ---
 
     def reached(self, tid: int) -> set[str]:
-        """Statuses the task has been in, now or before."""
+        """Statuses the task has been in, now or before; a hand-in counts as done (a section opening at done opens
+        for the round its finish sends back)."""
         out = {START, self._get(tid)["status"]}
-        for (data,) in self.db.execute("SELECT data FROM log WHERE task=? AND event='moved'", (tid,)):
-            out.add(json.loads(data)["new"])
+        for event, data in self.db.execute("SELECT event, data FROM log WHERE task=? AND event IN ('moved', "
+                                           "'handed_in')", (tid,)):
+            out.add(json.loads(data)["new"] if event == "moved" else "done")
         return out
 
     def times(self, tid: int) -> dict[str, float]:
@@ -755,6 +816,7 @@ class Store:
             "labels": q("SELECT label FROM labels WHERE task=? ORDER BY label"),
             "areas": q("SELECT area FROM areas WHERE task=? ORDER BY area"),
             "suspended": held,
+            "handed_in": self.handed_in(tid),
             "sync": {str(root): syncs[root] for root in held if root in syncs},  # suspended for these sync tasks
             "waits_for_suspended": self._waits_for(tid, suspended),
             "deps": q("SELECT on_task FROM deps WHERE task=? ORDER BY on_task"),
@@ -827,6 +889,7 @@ class Store:
             t.pop("suspended")
             t.pop("sync")
             t.pop("waits_for_suspended")
+            t.pop("handed_in")
             t["log"] = self.log(tid)
             out.append(t)
         return out

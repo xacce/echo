@@ -2420,6 +2420,18 @@ def status_ref(name: str) -> str | None:
     return gitinfo.branch_ref(root(), name)
 
 
+MERGE_PR = re.compile(r"^Merge pull request #(\d+) from [^/\s]+/(\S+)$")  # a real merge commit's subject
+
+
+def chain_of(task: dict) -> str | None:
+    """The chain a task belongs to: the field, else its `chain:` label (as `chain/NAME`)."""
+    chain = task["fields"].get("chain")
+    if not chain:
+        label = next((l.split(":", 1)[1] for l in task["labels"] if l.startswith("chain:")), "")
+        chain = f"chain/{label}" if label else None
+    return chain
+
+
 def pr_link(number: str) -> str:
     """The PR's page on GitHub, when origin is a GitHub remote; empty otherwise."""
     m = re.search(r"github\.com[:/](.+?)(?:\.git)?/?$", git("remote", "get-url", "origin", cwd=root(), check=False))
@@ -2449,20 +2461,25 @@ def status_report() -> list[dict]:
         for line in git("log", "--first-parent", "--format=%H%x1f%cI%x1f%s", f"{staging_ref}..{dev_ref}",
                         cwd=root()).splitlines():
             sha, when, subject = line.split("\x1f", 2)
-            m = re.match(r"#(\d+)\s+(.*)$", subject)
-            if not m:  # a direct commit: core's own first-parent list shows it
+            m, merge = re.match(r"#(\d+)\s+(.*)$", subject), MERGE_PR.match(subject)
+            if m:  # a squash merge's PR title
+                tid, title = int(m.group(1)), m.group(2)
+                task = known.get(tid)
+                chain = chain_of(task) if task else None
+                pm = re.search(r"\s*\(#(\d+)\)$", title)  # GitHub adds the PR's number at the end
+                link = pr_link(pm.group(1)) if pm else ""
+                if pm:
+                    title = title[:pm.start()].rstrip()
+                item = f"#{tid}"
+            elif merge:  # a real merge commit: "Merge pull request #93 from owner/chain-or-task"
+                title, head = subject, merge.group(2)
+                tid = int(head[5:]) if head.startswith("task/") and head[5:].isdigit() else None
+                task = known.get(tid) if tid else None
+                chain = (chain_of(task) if task else None) or (head if head.startswith("chain/") else None)
+                link, item = pr_link(merge.group(1)), (f"#{tid}" if tid else head)
+            else:  # a direct commit: core's own first-parent list shows it
                 continue
-            tid, title = int(m.group(1)), m.group(2)
-            task = known.get(tid)
-            chain = task["fields"].get("chain") if task else None
-            if not chain and task:
-                label = next((l.split(":", 1)[1] for l in task["labels"] if l.startswith("chain:")), "")
-                chain = f"chain/{label}" if label else None
-            pm = re.search(r"\s*\(#(\d+)\)$", title)  # GitHub adds the PR's number to a squash merge's subject
-            link = pr_link(pm.group(1)) if pm else ""
-            if pm:
-                title = title[:pm.start()].rstrip()
-            merged.append({"id": f"#{tid}", "title": title, "state": "in dev", "commit": sha,
+            merged.append({"id": item, "title": title, "state": "in dev", "commit": sha,
                            "detail": (f"{chain}, " if chain else "") + "not in staging", "since": when,
                            **({"link": link} if link else {})})
     releases = []

@@ -115,7 +115,7 @@ class StatusReporterTests(unittest.TestCase):
         journal(repo, {"test": "python:a", "commit": main, "result": "passed"})
         lines, data = status(repo)
         self.assertEqual(lines[-1], "  -> nothing holds it")  # stale is not a hold
-        self.assertIn("    stale: 1 of 1 without a run at this code", lines)  # named in dev's card
+        self.assertIn("    stale: 1 of 1 without proof at this code", lines)  # named in dev's card
         self.assertEqual(self.dev_tests(data)["state"], "stale")
         self.assertEqual(self.staging_tests(data)["state"], "green")  # its run is on staging's code
 
@@ -148,6 +148,26 @@ class StatusReporterTests(unittest.TestCase):
         self.assertEqual(lines[-1], "  -> nothing holds it")
         self.assertEqual(self.dev_tests(data)["state"], "stale")  # skipped proves nothing
 
+    def test_a_run_on_another_branch_does_not_clear_devs_red(self):
+        repo = copy_of(self, self.repo)
+        dev, main = out(repo, "rev-parse", "dev"), out(repo, "rev-parse", "main")
+        journal(repo, {"test": "python:a", "commit": dev, "result": "failed"})
+        lines, data = status(repo)
+        self.assertEqual(lines[-1], "  -> held: dev red (1 failed)")
+        journal(repo, {"test": "python:a", "commit": main, "result": "passed"})  # newer, but another tree
+        lines, data = status(repo)
+        self.assertEqual(lines[-1], "  -> held: dev red (1 failed)")  # the run elsewhere proves nothing at dev
+        self.assertEqual(self.dev_tests(data)["state"], "red")
+
+    def test_another_branchs_shorter_test_list_is_not_believed(self):
+        repo = copy_of(self, self.repo)
+        journal(repo, {"test": "python:a", "commit": out(repo, "rev-parse", "dev"), "result": "passed"})
+        p = common(repo) / "echo-tests" / "tests.json"
+        p.write_text(json.dumps({"commit": "x" * 40, "code": "not this tree", "tests": ["python:gone"]}),
+                     encoding="utf-8")
+        lines, data = status(repo)
+        self.assertEqual(self.dev_tests(data)["state"], "green")  # the journal's ids, not the other branch's list
+
     def test_mattflow_hangs_the_chain_and_the_link_on_the_merge_line(self):
         repo = copy_of(self, self.repo)
         work = echo(repo, "run", "tasks", "add", "Do the work", "--tier", "middle")
@@ -169,6 +189,17 @@ class StatusReporterTests(unittest.TestCase):
         verbose = status_lib.render(data, verbose=True)
         self.assertIn("  #1 Finish: feature B (#42) · 2001-01-02 · chain/login, not in staging · "
                       "https://github.com/acme/demo/pull/42", verbose)
+
+    def test_a_real_merge_commit_is_named_too(self):
+        repo = copy_of(self, self.repo)
+        commit(repo, "Merge pull request #77 from acme/chain/login", 4, {"merge.txt": "m\n"})
+        lines, data = status(repo)
+        item = next(i for i in data["in_dev"]["items"] if i["id"] == "chain/login")
+        self.assertEqual((item["title"], item["detail"], item["link"]),
+                         ("Merge pull request #77 from acme/chain/login", "chain/login, not in staging",
+                          "https://github.com/acme/demo/pull/77"))
+        self.assertIn("  Merge pull request #77 from acme/chain/login · 2001-01-04 · chain/login, not in staging",
+                      lines)
 
     def test_a_blocked_release_shows_its_reason(self):
         repo = copy_of(self, self.repo)
@@ -211,7 +242,9 @@ class MigrationNoteTests(unittest.TestCase):
         self.assertIn("echo:status", text)
         self.assertIn("matt-flow", text)
         self.assertIn("Nothing to do by hand", text)
+        self.assertIn("echo.py install .", text)
         self.assertIn("bundle upgrade matt-flow tests", text)
+        self.assertIn("does nothing before the refresh", text)
         self.assertIn("one unit by the owner's call", text)
 
 

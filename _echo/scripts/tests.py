@@ -13,7 +13,8 @@
   status                    the journal's verdict at the dev and staging heads for `echo status` (JSON): green
                             when every test the last discovery listed passed on that code, red when some failed,
                             stale when a test has no run at it; holds the release when the dev branch has work to
-                            move into staging and its tests are stale or red
+                            move into staging and its tests are red (failed or over the limit); stale stays in
+                            the card and holds nothing
   merged BRANCH --into B [--conflicts] [--no-decay]
                             BRANCH was merged into B: B takes each test's higher actuality; into the dev branch,
                             then every test that did not run on BRANCH loses 0.1 (0.2 with --conflicts; --no-decay:
@@ -549,6 +550,38 @@ def tree_code(commit: str, globs: list[str]) -> str:
     return hashlib.sha256("\n".join(keep).encode("utf-8")).hexdigest()
 
 
+class CodeCache:
+    """commit -> tree hash, kept in codes.json next to the runs: a journal line without `code` costs one hash per
+    new commit, not one per status call (the journal is never pruned)."""
+
+    def __init__(self, folder: Path, globs: list[str]):
+        self.path = folder / "codes.json"
+        self.globs = globs
+        try:
+            got = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            got = {}
+        self.codes = ({k: v for k, v in got.items() if isinstance(k, str) and isinstance(v, str)}
+                      if isinstance(got, dict) else {})
+        self.changed = False
+
+    def of(self, commit: str) -> str:
+        if commit not in self.codes:
+            try:
+                self.codes[commit] = tree_code(commit, self.globs)
+            except TestsError:  # a line another bundle version wrote with no commit here: it proves nothing
+                self.codes[commit] = ""
+            self.changed = True
+        return self.codes[commit]
+
+    def save(self) -> None:
+        if self.changed:
+            try:
+                replace_json(self.path, self.codes)
+            except OSError:  # a read-only clone keeps hashing old commits
+                pass
+
+
 class Runs:
     """The run journal and what it proves about HEAD."""
 
@@ -561,6 +594,7 @@ class Runs:
         self._same: dict[tuple[str, str], bool] = {}
         self._head_code: str | None = None
         self.known_path = self.path.with_name("tests.json")
+        self.known_code: str | None = None
         self.known = self.read_known()  # the last discovery's ids: the journal keeps runs of tests that are gone
         self.groups_path = self.path.with_name("groups.json")
         self.by_group: dict[str, dict] = {}  # the last cost of each group
@@ -616,25 +650,33 @@ class Runs:
                 f.write(json.dumps(rec) + "\n")
 
     def read_known(self) -> list[str] | None:
-        """The tests the last discovery listed, or None without the file (a clone that never ran a tests command)."""
+        """The tests the last discovery listed and the tree it listed them on, or None without the file (a clone
+        that never ran a tests command, or a list from another tree: a branch may list fewer tests)."""
         try:
             data = json.loads(self.known_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         ids = data.get("tests") if isinstance(data, dict) else data
-        return [i for i in ids if isinstance(i, str)] if isinstance(ids, list) else None
+        if not isinstance(ids, list):
+            return None
+        self.known_code = data.get("code") if isinstance(data, dict) and isinstance(data.get("code"), str) else None
+        return [i for i in ids if isinstance(i, str)]
 
     def keep_known(self, ids: list[str]) -> None:
-        """Remembers what discovery listed: status counts these, so a test removed from the sources stops counting
-        (its runs stay in the journal). A read-only clone keeps the old list."""
+        """Remembers what discovery listed and the tree it listed it on: status counts these there, so a test
+        removed from the sources stops counting (its runs stay in the journal) and another branch's shorter list
+        is not believed at this head. A read-only clone keeps the old list."""
         ids = sorted(set(ids))
-        if not ids or ids == self.known:
+        if not ids:
+            return
+        code = self.head_code()
+        if ids == self.known and code == self.known_code:
             return
         try:
-            replace_json(self.known_path, {"tests": ids})
+            replace_json(self.known_path, {"commit": self.head, "code": code, "tests": ids})
         except OSError:
             return
-        self.known = ids
+        self.known, self.known_code = ids, code
 
     def read_groups(self) -> dict[str, dict]:
         try:
@@ -1633,23 +1675,16 @@ def ref_of(name: str) -> str | None:
     return gitinfo.branch_ref(ROOT, name)
 
 
-def journal_state(runs: "Runs", code: str, globs: list[str]) -> dict:
+def journal_state(runs: "Runs", code: str, ids: list[str], codes: "CodeCache") -> dict:
     """What the journal proves at the tree `code`: green (every test it knows passed there), red (some failed or went
     over their limit), stale (a test has no run at it, or the journal knows no test at all). A skipped run is not
-    proof, as actuality reads it. Old lines have no `code`: their commit's tree is hashed once, not diffed."""
-    ids = sorted(runs.known) if runs.known is not None else sorted(runs.by_test)
-    commit_codes: dict[str, str] = {}
-
-    def code_of(commit: str) -> str:
-        if commit not in commit_codes:
-            commit_codes[commit] = tree_code(commit, globs)
-        return commit_codes[commit]
-
+    proof, as actuality reads it. The newest run at the head's tree is the one that counts, whatever ran after it on
+    other branches: a run elsewhere proves nothing here (same rule as `Runs.state`)."""
     failed, over, stale = [], [], []
     for tid in ids:
-        recs = runs.by_test.get(tid, [])
-        rec = recs[-1] if recs else None  # the latest run is what the test stands on now
-        if rec is None or (rec["code"] if "code" in rec else code_of(rec["commit"])) != code                 or rec["result"] == "skipped":
+        rec = next((r for r in reversed(runs.by_test.get(tid, []))
+                    if ((r["code"] == code) if "code" in r else codes.of(r["commit"]) == code)), None)
+        if rec is None or rec["result"] == "skipped":
             stale.append(tid)
         elif rec["result"] == "failed":
             failed.append(tid)
@@ -1676,7 +1711,7 @@ def head_item(branch: str, ref: str, verdict: dict) -> dict:
         else:
             detail = f"{verdict['over']} of {n} over the limit"
     else:
-        detail = f"{verdict['stale']} of {n} without a run at this code" if n else "no runs in the journal"
+        detail = f"{verdict['stale']} of {n} without proof at this code" if n else "no runs in the journal"
     return {"id": "tests", "title": f"{branch} @{git('rev-parse', '--short', ref)}", "state": verdict["state"],
             "detail": detail}
 
@@ -1686,12 +1721,20 @@ def cmd_status() -> int:
     only: stale stays in the card, it does not hold)."""
     globs = ignore_globs()
     runs = Runs(globs)
+    codes = CodeCache(runs.path.parent, globs)
     dev, staging = dev_branch(), dev_branch("staging")
     dev_ref, staging_ref = ref_of(dev), ref_of(staging)
     dev_sha = git("rev-parse", dev_ref) if dev_ref else ""
     staging_sha = git("rev-parse", staging_ref) if staging_ref else ""
-    dev_at = journal_state(runs, tree_code(dev_sha, globs), globs) if dev_ref else None
-    staging_at = journal_state(runs, tree_code(staging_sha, globs), globs) if staging_ref else None
+    dev_code = codes.of(dev_sha) if dev_ref else ""
+    staging_code = codes.of(staging_sha) if staging_ref else ""
+    dev_ids = (runs.known if runs.known is not None and runs.known_code == dev_code
+               else sorted(runs.by_test))
+    staging_ids = (runs.known if runs.known is not None and runs.known_code == staging_code
+                   else sorted(runs.by_test))
+    dev_at = journal_state(runs, dev_code, dev_ids, codes) if dev_ref else None
+    staging_at = journal_state(runs, staging_code, staging_ids, codes) if staging_ref else None
+    codes.save()
     holds = []
     if dev_ref and staging_ref and dev != staging and dev_at:  # dev has nothing staging lacks: nothing to hold
         ahead = int(git("rev-list", "--count", "--first-parent", f"{staging_ref}..{dev_ref}"))

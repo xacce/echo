@@ -29,7 +29,7 @@ in dev, not in a version: 3 since v1.0.0, 2 not in staging
   staging:
     #123 Release
       blocked: the tests fail at dev
-  -> held: dev tests stale
+  -> held: dev red (1 failed)
 ! status reporter scripts/x.py: timed out after 10s
 ```
 
@@ -105,7 +105,7 @@ Contract:
  "items": [{"id": "#72", "title": "status-core", "state": "#73 blocked", "detail": "needs a review",
             "branch": "chain/status", "link": "https://...", "since": "2026-12-10T12:00:00+00:00",
             "progress": {"done": 5, "total": 10}}],
- "holds": ["dev tests stale"]}
+ "holds": ["dev red (1 failed)"]}
 ```
 
 - `stage`: `work` (the units in work: block 1), `dev` (block 3: chains merged into dev, not yet in staging) or

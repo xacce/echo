@@ -1257,6 +1257,7 @@ class MergeDevGitTests(unittest.TestCase):
         f.dev_branch = lambda: "main"
 
     def write(self, name, text):
+        (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
         (self.repo / name).write_text(text, encoding="utf-8")
 
     def on_dev(self, name, text):
@@ -1304,6 +1305,103 @@ class MergeDevGitTests(unittest.TestCase):
         git(self.repo, "commit", "-q", "-am", "chain's two")
         self.on_dev("a.txt", "one\ndev's two\nthree\n")
         self.flow.bring_dev(self.task, self.repo)
+
+    def by_script(self, merge=None):
+        f = self.flow
+        f.tasks = lambda *a: (self.calls.append(a), {"id": 20} if a[0] == "spawn" else None)[1]
+        f.bundle_version = lambda *a: 18
+        f.config = lambda: {"merge": merge or {}}
+        self.task.setdefault("labels", ["chain:x"])
+        return f.merge_by_script(self.task, self.repo, f.bring_dev(self.task, self.repo))
+
+    def both(self, name, chain, dev):
+        self.write(name, chain)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "chain's")
+        self.on_dev(name, dev)
+
+    def base(self, name, text):
+        git(self.repo, "switch", "-q", "main")
+        self.write(name, text)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "base " + name)
+        git(self.repo, "switch", "-q", "chain/x")
+        git(self.repo, "merge", "-q", "--no-edit", "main")
+
+    def test_the_script_unions_append_only_files_and_bumps_versions_with_no_agent(self):
+        self.base("_echo/hits/dev.jsonl", "{\"a\": 0}\n")
+        self.base("b/bundle.json", "{\n \"name\": \"b\",\n \"version\": \"3\"\n}\n")
+        self.write("b/bundle.json", "{\n \"name\": \"b\",\n \"version\": \"4\"\n}\n")
+        self.both("_echo/hits/dev.jsonl", "{\"a\": 0}\n{\"chain\": 1}\n", "{\"a\": 0}\n{\"dev\": 1}\n")
+        git(self.repo, "switch", "-q", "main")
+        self.write("b/bundle.json", "{\n \"name\": \"b\",\n \"version\": \"5\"\n}\n")
+        git(self.repo, "commit", "-q", "-am", "dev bumps")
+        git(self.repo, "switch", "-q", "chain/x")
+        session = self.by_script()
+        self.assertEqual(session["agent"], "script")
+        self.assertFalse(self.flow.merging(self.repo))  # committed
+        self.assertEqual((self.repo / "_echo/hits/dev.jsonl").read_text(encoding="utf-8"),
+                         "{\"a\": 0}\n{\"chain\": 1}\n{\"dev\": 1}\n")
+        self.assertIn("\"version\": \"6\"", (self.repo / "b/bundle.json").read_text(encoding="utf-8"))
+        self.assertEqual(self.task["fields"]["changed_on_purpose"], ["b/bundle.json"])
+        self.assertIn("_echo/hits/dev.jsonl: both sides' lines", self.task["fields"]["mechanical"])
+        self.assertEqual(self.task["fields"]["merge_head"], self.rev("HEAD"))
+        self.assertFalse([c for c in self.calls if c[0] == "spawn"])
+
+    def test_a_clean_merge_needs_no_agent(self):
+        self.on_dev("dev.txt", "dev\n")
+        self.assertEqual(self.by_script()["agent"], "script")
+        self.assertEqual(self.task["fields"]["mechanical"], "no conflicts")
+
+    def test_what_is_left_goes_to_a_spawned_agent_at_the_tier_of_its_files(self):
+        self.base("_echo/hits/dev.jsonl", "")
+        self.both("_echo/hits/dev.jsonl", "{\"chain\": 1}\n", "{\"dev\": 1}\n")
+        self.task["fields"].update({"post_merge": 9, "land": 10})
+        self.task["sections"] = [{"name": "description", "text": "d"}, {"name": "tests", "text": "red"}]
+        self.write("a.txt", "one\nchain's two\nthree\n")
+        git(self.repo, "commit", "-q", "-am", "chain's two")
+        self.on_dev("a.txt", "one\ndev's two\nthree\n")
+        session = self.by_script({"tiers": [{"glob": "a.*", "tier": "junior"}]})
+        self.assertEqual(session["agent"], "script")  # this one is done: the spawned one merges
+        (spawn,) = [c for c in self.calls if c[0] == "spawn"]
+        self.assertEqual(spawn[:2], ("spawn", "8"))
+        self.assertEqual(spawn[spawn.index("--tier") + 1], "junior")
+        self.assertIn("spawned_by=8", spawn)
+        self.assertIn("post_merge=9", spawn)
+        self.assertIn("--label", spawn)
+        (plan,) = [c for c in self.calls if c[:3] == ("section", "20", "merge plan")]
+        self.assertIn("_echo/hits/dev.jsonl: both sides' lines", plan[3])
+        self.assertIn("Left to you:\n- a.txt", plan[3])
+        self.assertIn(("section", "20", "tests", "red"), self.calls)
+        self.assertNotIn(("section", "20", "description", "d"), self.calls)
+        self.assertIn(("field", "9", "merge", "20"), self.calls)
+        self.assertIn(("field", "10", "merge", "20"), self.calls)
+        self.assertEqual(self.task["fields"]["resolved_by"], 20)
+        self.assertTrue(self.flow.merging(self.repo))  # left as it is for the agent
+
+    def test_unmatched_files_are_senior_and_many_conflicts_go_one_up(self):
+        self.write("a.txt", "one\nchain's two\nthree\n")
+        git(self.repo, "commit", "-q", "-am", "chain's two")
+        self.on_dev("a.txt", "one\ndev's two\nthree\n")
+        self.by_script({"default": "junior", "escalate_hunks": 0})
+        cfg = {**self.flow.MERGE_DEFAULTS, "default": "junior", "escalate_hunks": 1}
+        self.assertEqual(self.flow.merge_tier(self.repo, ["a.txt"], cfg), "junior")
+        (self.repo / "a.txt").write_text("<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n" * 2, encoding="utf-8")
+        self.assertEqual(self.flow.merge_tier(self.repo, ["a.txt"], cfg), "middle")
+        self.assertEqual(self.flow.merge_tier(self.repo, ["a.txt"], self.flow.MERGE_DEFAULTS), "senior")
+
+    def test_a_spawned_merge_and_an_old_tasks_bundle_are_the_agent_s(self):
+        self.task["fields"]["spawned_by"] = 7
+        self.assertIsNone(self.by_script())
+        del self.task["fields"]["spawned_by"]
+        self.flow.bundle_version = lambda *a: 17
+        self.assertIsNone(self.flow.merge_by_script(self.task, self.repo, []))
+
+    def test_a_script_merge_that_came_back_goes_to_an_agent(self):
+        self.task["fields"]["mechanical"] = "no conflicts"
+        self.by_script()
+        (spawn,) = [c for c in self.calls if c[0] == "spawn"]
+        self.assertEqual(spawn[spawn.index("--tier") + 1], "senior")
 
     def test_a_merge_not_concluded_goes_back(self):
         self.conflict()

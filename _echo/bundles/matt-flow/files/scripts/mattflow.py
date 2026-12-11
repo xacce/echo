@@ -83,6 +83,14 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   inside, no conflict marker in the files that were in conflict) and no change lost, the chain's or dev's (a file one
   side changed may not end as the other's version, every line either side added must still be there; a file the agent
   names in `changed_on_purpose` is spared), or back to the agent. The slot stays for the two tasks after it.
+  By a script first (tasks 18): after the merge, rules from `mattflow.merge` in _echo/config.json resolve what they
+  can (`union`: both sides' lines; `version`: a lone `"version": "N"` conflict takes the higher plus one;
+  `regenerate`: files made again by commands once nothing else is open). Nothing left: the merge is committed, the
+  task done with no agent (field `mechanical`; its finish checks it as an agent's). Else, and when such a merge comes
+  back (tests red, dev moved with conflicts), it spawns a merge-dev task for an agent in its place (`tasks spawn`:
+  its fields, the notes, a section `merge plan`; post-merge-tests and land name it as their merge; field
+  `resolved_by` here) and is done. The tier: the highest of the files left by `tiers` rules ([{"glob", "tier"}],
+  else `default`, senior), one up past `escalate_hunks` conflicts.
 - post-merge-tests: no model; a script session in merge-dev's slot. Dev is fetched again before the tests and after
   them: what came in meanwhile is merged (conflicts: back to merge-dev) and tested. The tests run when the merge moved
   the chain, under chain-end's rules (budget_end, too-slow alone, the rounds: counted here, blocked here); the filler
@@ -156,6 +164,7 @@ Settings: "mattflow" in _echo/config.json: findings_agent and findings_model (bo
 filters the findings), budget (300 seconds), budget_pick (180 seconds), budget_end (600 seconds),
 merge_retry_seconds (60), budget_release (1800 seconds); mattrefresh.py has its own.
 """
+import fnmatch
 import json
 import os
 import re
@@ -1256,6 +1265,173 @@ def merge_input(task: dict, cwd: Path, url: str, files: list[str]) -> str:
             f"`{run} move {tid} blocked --reason \"...\"` (a person decides).\n")
 
 
+# --- merge-dev by a script: what it can merge it merges, the rest it hands to an agent task it spawns ---
+
+LEVELS = ("junior", "middle", "senior")
+MERGE_DEFAULTS = {"union": ["_echo/hits/*.jsonl", "_echo/history/*"], "version": ["*.json"], "regenerate": {},
+                  "tiers": [], "default": MERGE_TIER, "escalate_hunks": 0}
+VERSION_LINE = re.compile(r'^(\s*"version"\s*:\s*")(\d+)(".*)$')
+
+
+def merge_config() -> dict:
+    """`mattflow.merge` in _echo/config.json over MERGE_DEFAULTS: `union` (globs: append-only files, both sides' lines
+    kept), `version` (globs: a conflict where each side holds only a `"version": "N"` line takes the higher N plus
+    one), `regenerate` ({"paths": [globs], "run": [[argv], ...]}: files made by commands, made again once nothing
+    else is left), `tiers` ([{"glob", "tier"}], the first that matches a file left over), `default` (the tier of a
+    file no rule matches), `escalate_hunks` (more conflicts than this: one tier up; 0: never)."""
+    return {**MERGE_DEFAULTS, **(config().get("merge") or {})}
+
+
+def matches(path: str, globs) -> bool:
+    return any(fnmatch.fnmatch(path, g) for g in globs or ())
+
+
+def blocks(text: str) -> list | None:
+    """The file as a list of plain lines and conflicts (ours, theirs); None when it holds no conflict."""
+    out, state, ours, theirs, found = [], None, [], [], False
+    for line in text.splitlines(keepends=True):
+        if line.startswith("<<<<<<<"):
+            state, ours, theirs, found = "ours", [], [], True
+        elif state == "ours" and line.startswith("|||||||"):
+            state = "base"
+        elif state in ("ours", "base") and line.startswith("======="):
+            state = "theirs"
+        elif state == "theirs" and line.startswith(">>>>>>>"):
+            out.append((ours, theirs))
+            state = None
+        elif state == "ours":
+            ours.append(line)
+        elif state == "theirs":
+            theirs.append(line)
+        elif state is None:
+            out.append(line)
+    return out if found and state is None else None
+
+
+def union(parts: list) -> str:
+    return "".join(p if isinstance(p, str) else "".join(p[0] + [l for l in p[1] if l not in p[0]]) for p in parts)
+
+
+def version(parts: list) -> str | None:
+    """Each conflict a lone version line on both sides: the higher version plus one; None when any conflict is not."""
+    out = []
+    for p in parts:
+        if isinstance(p, str):
+            out.append(p)
+            continue
+        found = [VERSION_LINE.match(side[0].rstrip("\r\n")) if len(side) == 1 else None for side in p]
+        if not all(found):
+            return None
+        n = max(int(m.group(2)) for m in found)
+        end = p[0][0][len(p[0][0].rstrip("\r\n")):]
+        out.append(f"{found[0].group(1)}{n + 1}{found[0].group(3)}{end}")
+    return "".join(out)
+
+
+def resolve_mechanically(cwd: Path, files: list[str], cfg: dict) -> tuple[list[str], list[str], list[str]]:
+    """The conflicts a rule resolves, staged. -> (files left, lines saying what was done, files changed on purpose:
+    a version both sides bumped, a file made again)."""
+    done, left, purpose = [], [], []
+    for f in files:
+        path = cwd / f
+        parts = blocks(path.read_text(encoding="utf-8", errors="replace")) if path.is_file() else None
+        text, how = None, ""
+        if parts is not None and matches(f, cfg["union"]):
+            text, how = union(parts), "both sides' lines"
+        elif parts is not None and matches(f, cfg["version"]):
+            text, how = version(parts), "the higher version plus one"
+            purpose += [f] * (text is not None)
+        if text is None:
+            left.append(f)
+            continue
+        path.write_bytes(text.encode("utf-8"))
+        git("add", "--", f, cwd=cwd)
+        done.append(f"- {f}: {how}")
+    regen = cfg["regenerate"] or {}
+    made = [f for f in left if matches(f, regen.get("paths"))]
+    if made and len(made) == len(left):  # made again only from sources that merged: nothing else may be open
+        for f in made:
+            git("checkout", "--ours", "--", f, cwd=cwd, check=False)
+        for argv in regen.get("run") or []:
+            argv = [sys.executable if a == "python" else a for a in argv]
+            r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8")
+            if r.returncode != 0:
+                done.append(f"- `{' '.join(argv)}` failed: {(r.stdout + r.stderr).strip()[-300:]}")
+                return left, done, purpose
+        git("add", "-A", "--", *sorted({f.split("/")[0] for f in made}), cwd=cwd, check=False)
+        left = [f for f in made if f in unmerged(cwd)]
+        purpose += [f for f in made if f not in left]
+        run = "; ".join(" ".join(a) for a in regen.get("run") or [])
+        done += [f"- {f}: made again ({run})" for f in made if f not in left]
+    return left, done, purpose
+
+
+def merge_tier(cwd: Path, files: list[str], cfg: dict) -> str:
+    """The tier for what is left: the highest its files' rules give (`tiers`, else `default`); more conflicts than
+    `escalate_hunks`: one up."""
+    level = 0
+    for f in files:
+        rule = next((r for r in cfg["tiers"] if fnmatch.fnmatch(f, r["glob"])), None)
+        level = max(level, LEVELS.index(rule["tier"] if rule else cfg["default"]))
+    hunks = sum(len(MARKER_OPEN.findall((cwd / f).read_text(encoding="utf-8", errors="replace")))
+                for f in files if (cwd / f).is_file())
+    if cfg["escalate_hunks"] and hunks > cfg["escalate_hunks"]:
+        level = min(level + 1, len(LEVELS) - 1)
+    return LEVELS[level]
+
+
+HANDED_ON = ("chain", "post_merge", "land", "before", "dev_at", "merge_head", "conflicts", "conflict_files", "slot",
+             "changed_on_purpose", "tested")
+
+
+def spawn_merge(task: dict, cwd: Path, tier: str, plan: str) -> dict:
+    """An agent's merge-dev task in this one's place (`tasks spawn`): it takes the merge where this one left it, the
+    notes that came back and a `merge plan`; post-merge-tests and land name it as their merge. This one is done."""
+    tid, f = str(task["id"]), task["fields"]
+    extra = [a for k in HANDED_ON if k in f for a in ("--field", f"{k}={json.dumps(f[k])}")]
+    extra += [a for label in task["labels"] for a in ("--label", label)]
+    new = tasks("spawn", tid, f"Resolve the merge into {dev_branch()}: {f['chain']}", "--type", "merge-dev",
+                "--tier", tier, "--field", f"spawned_by={tid}", *extra)["id"]
+    for s in task["sections"]:
+        if s["name"] not in ("description", "result"):
+            tasks("section", str(new), s["name"], s["text"])
+    tasks("section", str(new), "merge plan", plan)
+    for field in ("post_merge", "land"):
+        if f.get(field):
+            tasks("field", str(f[field]), "merge", str(new))
+    set_field(task, "resolved_by", new)
+    tasks("section", tid, "result", f"handed to #{new} (tier {tier}):\n{plan}")
+    return script_session(task, cwd, f"handed to #{new}", 0)
+
+
+def merge_by_script(task: dict, cwd: Path, files: list[str]) -> dict | None:
+    """The script's turn at merge-dev: rules resolve what they can; nothing left, the merge is committed and the task
+    is done without an agent (its finish checks it, the tests run after it). Else, or when the merge came back from
+    its finish (tests red, dev moved), an agent task is spawned for it. None: an agent works on this task itself (a
+    task spawned for it, or tasks older than 18: no spawn)."""
+    if task["fields"].get("spawned_by") or (bundle_version(root(), "tasks") or 0) < 18:
+        return None
+    cfg = merge_config()
+    if task["fields"].get("mechanical") is not None:  # it came back: what is wrong now is an agent's to fix
+        return spawn_merge(task, cwd, merge_tier(cwd, files, cfg) if files else cfg["default"],
+                           "The script merged it and it came back: see the notes above.")
+    if files and files[0].startswith("("):  # the merge stopped without a conflict
+        return spawn_merge(task, cwd, cfg["default"], files[0])
+    left, done, purpose = resolve_mechanically(cwd, files, cfg) if files else ([], [], [])
+    if purpose:
+        set_field(task, "changed_on_purpose", sorted({*(task["fields"].get("changed_on_purpose") or []), *purpose}))
+    if left:
+        plan = ("Resolved by the script:\n" + "\n".join(done) + "\n" if done else "") + "Left to you:\n" + \
+            "\n".join(f"- {f}" for f in left)
+        return spawn_merge(task, cwd, merge_tier(cwd, left, cfg), plan)
+    if merging(cwd):
+        git("commit", "--no-edit", "-q", cwd=cwd)
+        set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
+    set_field(task, "mechanical", "\n".join(done) or "no conflicts")
+    tasks("section", str(task["id"]), "result", "Merged by the script, no agent:\n" + task["fields"]["mechanical"])
+    return script_session(task, cwd, "merged by the script", 0)
+
+
 def script_session(task: dict, cwd: Path | str, why: str, wait: float) -> dict:
     """A session without a model (mattflow_tests.py): it waits, then moves the task to done, so its finish runs again
     with no agent's round spent."""
@@ -1284,9 +1460,15 @@ def prepare_merge(data: dict) -> dict:
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
     if retry:
         return script_session(task, cwd, retry["why"], retry.get("wait", 0))
+    if task["fields"].get("resolved_by"):  # handed on already; its finish has not run yet
+        return script_session(task, cwd, f"handed to #{task['fields']['resolved_by']}", 0)
+    files = bring_dev(task, cwd)
+    by_script = merge_by_script(task, cwd, files)
+    if by_script is not None:
+        return by_script
     if data.get("resume"):
         return {"cwd": str(cwd), "env": KEEP}
-    text = merge_input(task, cwd, url, bring_dev(task, cwd))
+    text = merge_input(task, cwd, url, files)
     for s in task["sections"]:
         if s["name"] != "description":
             text += f"\n## {s['name']}\n{s['text'].rstrip()}\n"
@@ -1320,6 +1502,7 @@ def finish_again(tid: str) -> None:
 
 
 MARKER = re.compile(r"^(<{7}|>{7})( |$)", re.M)
+MARKER_OPEN = re.compile(r"^<{7}( |$)", re.M)
 
 
 def merge_ready(task: dict, cwd: Path) -> bool:
@@ -1414,7 +1597,7 @@ NO_AGENT = re.compile(r"(?i)\b(401|403|forbidden|permission|not authori[sz]ed|au
 
 def finish_merge(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
-    if not handed(task):
+    if not handed(task) or task["fields"].get("resolved_by"):  # the task it spawned merges from here on
         return
     tid, chain = str(task["id"]), task["fields"]["chain"]
     _, url = chain_pr(task)

@@ -15,7 +15,7 @@ from tests.helpers import git
 SOURCE = Path(__file__).resolve().parent.parent
 NL = chr(10)
 CHECK = SOURCE / "_echo/checks/echo_source.py"
-RULE = "An echo failure is a defect of echo for every consumer"
+RULE = "echo failure (a skill, script, default or rule of echo failed)"
 KNOWLEDGE = "_echo/knowledge"
 
 

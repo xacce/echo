@@ -33,15 +33,22 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
   the task, the folder and the findings of the chain that matter for it (chosen by a cheap model). finish, when
   the task is done: first the test wishes (a section opening at `done`) go back to the same session; then
-  uncommitted changes go back to it.
-- tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the tests of the
-  work's files (`run tests run --task`, every speed), within the budget (5 min); then the project's tests but slow
-  and very-slow (measured; an unmeasured test counts as very-slow outside its task), within the budget too. Every
+  uncommitted changes go back to it; then, before the tests, the tests on the task's branch that are in no owner
+  catalog file and in a file the branch changed since the chain's branch become the task's, with its chain and areas
+  (`run tests owners record`: echo writes _echo/tests/owners/<id>.json and commits it on the branch, not the agent);
+  a failure, or ids in no catalog file that are not the task's (they stay unowned), is the work's section `owners`,
+  never red. It needs the tests bundle 18 (`tests owners`): an older one is that note too.
+- tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the work's own tests
+  (`run tests run --task`: those its chain owns in the owner catalog and its new ones, every speed), within the
+  budget (5 min); then the project's tests but slow and very-slow (measured; an unmeasured test counts as very-slow
+  outside its task) and the tests the work edited that another task owns, every speed (`--edited`: in files it
+  changed; tests 19, an older bundle runs those only when fast or medium), within the budget too. Every
   test also has the time limit of its measured speed (bundle tests). Red: the failures go into the work task
   (`tests` / `other tests`), the work repeats in its session, this task reopens and runs again when the work is
   done; 99 rounds: blocked. The work's own tests over the budget: red (make them
   faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
-  (`mattflow pick`, section `pick tests`) and from then on those run instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
+  (`mattflow pick`, section `pick tests`, the edited ones among them if they matter) and from then on those run
+  instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
   back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR. After the work's own tests
   ran (green or red; not when killed) the work gets the section `group cost`: the costliest groups of its tests
   (wall time against the sum of the tests' times, and the groups' setup); a note, never red. The agent reads it when
@@ -72,8 +79,8 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   side added must still be there; a file the agent names in `changed_on_purpose` is spared), or back to the agent.
   Dev is fetched again before the tests and after them: what came in meanwhile is merged (conflicts: back to the
   agent) and tested. The tests run when the merge moved the chain, under chain-end's rules (budget_end, too-slow
-  alone, the rounds); the filler only when the agent changed something. They are `--task`: the tests the chain added
-  or changed; a dev test over code the chain changed runs only when the filler picks it. Then the branch is pushed
+  alone, the rounds); the filler only when the agent changed something. They are `--task`: the tests the chain owns
+  (its tasks' catalog files); a dev test over code the chain changed runs only when the filler picks it. Then the branch is pushed
   and the PR squash-merged (merge-dev's result as the body; `--match-head-commit`: only the commit tested lands; dev
   moving after the last fetch is closed only by branch protection, "require branches to be up to date"). Refused:
   closed, or a permission or review a person gives: blocked; dev moved with conflicts: back to the agent; else (dev moved cleanly, a status check, git or gh failing): the finish runs
@@ -163,10 +170,15 @@ MAX_SLOW_ROUNDS = 3  # chain-end red only for too-slow, too-slow alone as well, 
 RERUN_FLOOR = 15.0  # seconds: less left in budget_end and a too-slow test is not run again alone (the slow limit)
 TAIL = 3000  # of a tests run's output, what goes back to an agent
 NEVER = "very-slow"  # tests of this speed run here only as a work task's own tests
+OWNERS_FROM = 18  # the tests bundle's version that brought `tests owners`
+UNOWNED = "owners: unowned "  # `tests owners record`'s line naming ids in no catalog file that are not the task's
 TESTS_AGENT = HERE / "mattflow_tests.py"
 BUDGET, BUDGET_PICK, BUDGET_END = 300, 180, 600  # seconds: a tests run over it is killed
 BUDGET_RELEASE = 1800  # seconds: the release's tests together
 RELEASE_SELECT = (("--unmeasured",), ("--not", "very-slow"), ("--tag", "staging"))  # 3 runs, 1 budget: no union
+FAST = ("--not", "slow", "--not", "very-slow", "--edited")  # after a work's own tests: the project's fast and medium
+# ones, and the tests it edited that another task owns, every speed
+EDITED_FROM = 19  # the tests bundle's version that brought `--edited` (and --task by the owner catalog)
 NOTHING = 3  # `version next|make` exit code: nothing to release
 END_NOT = ("slow", "very-slow")  # chain-end runs the chain's fast and medium tests; slow ones run at release
 FILLER = "filler at "  # tests.py: the first line of the filler's section, `filler at COMMIT: ...`
@@ -588,7 +600,10 @@ def finish_work(data: dict) -> None:
         tasks("move", str(task["id"]), "repeat")  # the test wishes opened at `done` go to the same session
         return
     cwd = Path(task["fields"]["slot"])
-    if not uncommitted(task, cwd) or task["fields"].get("tests"):
+    if not uncommitted(task, cwd):
+        return
+    record_owners(task, cwd)
+    if task["fields"].get("tests"):
         return  # its tests task runs the tests and opens the PR
     # a chain planned before the tests tasks: the tests and the PR here
     rc, out = suite(cwd, "--task", base=chain_base(cwd, task["fields"]["chain"]))
@@ -599,6 +614,41 @@ def finish_work(data: dict) -> None:
     why = open_pr(task, cwd, keep_slot=True)
     if why and refused(task, why):
         tasks("move", str(task["id"]), "blocked", "--reason", f"the PR was refused {MAX_PR} times")
+
+
+def record_owners(task: dict, cwd: Path) -> None:
+    """At hand-in, before the tests: the tests on the task's branch in no owner catalog file are the task's (`tests
+    owners record`, echo commits the task's file there). A failure is the section `owners` (never red, the hand-in
+    goes on); it goes when a later hand-in records."""
+    if not has_tests():
+        return
+    tid, chain = str(task["id"]), task["fields"]["chain"]
+    have = bundle_version(cwd, "tests")
+    if have is not None and have < OWNERS_FROM:
+        tasks("section", tid, "owners", f"echo could not record the owners of this task's new tests (not your work to "
+              f"fix, the hand-in goes on): the tests bundle here is version {have}, `tests owners` came with "
+              f"{OWNERS_FROM}; a person upgrades it: `python _echo/echo.py bundle upgrade`")
+        return
+    areas = [a for x in task.get("areas") or [] for a in ("--area", x)]
+    r = echo("tests", "owners", "record", "--task", tid, "--chain", chain, *areas, cwd=cwd,
+             env={"ECHO_PR_BASE": chain_base(cwd, chain)}, check=False)
+    if r.returncode:
+        tasks("section", tid, "owners", "echo could not record the owners of this task's new tests "
+              "(not your work to fix, the hand-in goes on):\n" + (r.stdout + r.stderr).strip()[-TAIL:])
+    elif UNOWNED in r.stdout:
+        tasks("section", tid, "owners", "Tests in no owner catalog file and in no file this task changed are not this "
+              "task's: they stay unowned (not your work to fix, the hand-in goes on):\n"
+              + "\n".join(l for l in r.stdout.splitlines() if l.startswith(UNOWNED))[-TAIL:])
+    else:
+        settled(task, "owners")
+
+
+def bundle_version(cwd: Path, name: str) -> int | None:
+    """The version of an installed bundle in the folder (_echo/bundles.json); None when unknown."""
+    try:
+        return int(json.loads((cwd / "_echo" / "bundles.json").read_text(encoding="utf-8-sig"))[name]["version"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def work_of(task: dict) -> dict | None:
@@ -682,12 +732,15 @@ def run_tests(tid: int) -> None:
         if picked:
             rc, out = suite(cwd, *(a for i in picked for a in ("--id", i)), budget=budget_pick)
         else:
-            rc, out = suite(cwd, "--not", "slow", "--not", "very-slow", budget=budget)
+            have = bundle_version(cwd, "tests")
+            fast = FAST if have is None or have >= EDITED_FROM else FAST[:-1]  # an older bundle: no --edited
+            rc, out = suite(cwd, *fast, base=base, budget=budget, never=())  # base: what the work edited
         if rc == OVER:
             red(task, work, "pick tests", (
                 f"The tests you chose took over {budget_pick:g}s and were killed: choose fewer"
-                if picked else f"The project's tests (but slow and very-slow) took over {budget:g}s and were killed; "
-                "that is not your fault. Choose the tests that matter for your change") +
+                if picked else f"The project's tests (but slow and very-slow) and the tests you edited that other "
+                f"tasks own took over {budget:g}s and were killed; that is not your fault. Choose the tests that "
+                "matter for your change, those you edited too (from now on only your choice runs here)") +
                 f" (`python _echo/echo.py run tests list` shows them; do not run them) and give them: "
                 f"`python _echo/echo.py run mattflow pick {work['id']} ID ID ...`; they must run within "
                 f"{budget_pick:g}s. Then move the task to done again. What ran before the kill:\n" + out)

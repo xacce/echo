@@ -88,3 +88,13 @@ def resolve(project, rid: str, decision: str, comment: str) -> dict:
     _save(project, record)
     append_event(project, "resolved", sha, id=rid, decision=decision, comment=comment)
     return record
+
+
+def apply_ref(project, ref: str | None, what: str) -> None:
+    """A knowledge, area or tag change made with `--ref <record id>` (or `hint:<id>`) applies that open record: the
+    only way a record becomes applied, so an applied record always has its change in knowledge."""
+    rid = (ref or "").removeprefix("hint:")
+    if not rid or not (project.echo_dir / "hints" / f"{rid}.json").exists():
+        return
+    if _load(project, rid)["status"] == "open":
+        resolve(project, rid, "applied", what)

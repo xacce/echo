@@ -747,6 +747,7 @@ class TestsStepTests(unittest.TestCase):
         self.flow.accept = lambda work: self.accepted.append(work["id"])
         self.flow.bring_chain = lambda work, cwd: self.merge_note
         self.flow.chain_moved = lambda work, cwd: self.moved
+        self.flow.slot_for = lambda name, branch, base: Path("slot")
         self.merge_note, self.moved = "", False
 
     def step(self, *codes: int) -> None:
@@ -834,6 +835,25 @@ class TestsStepTests(unittest.TestCase):
         self.moved = True
         self.step(0, 0)
         self.assertEqual((moves, self.prs, self.accepted, self.backs), ([("move", "8", "open")], [], [], []))
+
+    def test_a_work_s_slot_holding_another_branch_is_reserved_again_for_the_check_and_the_tests(self):
+        """The slot went back (a step cut short after an old hand-in freed it) and holds another task's branch now:
+        the check and the tests get a folder that holds the work's branch, and the work's field slot says it."""
+        self.work["status"] = "done"
+        asked, fields = [], []
+        self.flow.slot_for = lambda name, branch, base: asked.append((name, branch, base)) or Path("slot2")
+        tasks = self.flow.tasks
+        self.flow.tasks = lambda *a: fields.append(a) if a[0] == "field" else tasks(*a)
+        self.flow.check_input = lambda task, work: f"review {work['fields']['slot']}"
+        got = self.flow.prepare_check({"task": {"id": 9, "fields": {"work": 7}}})
+        self.assertEqual((got["cwd"], got["input"]), (str(Path("slot2")), f"review {Path('slot2')}"))
+        self.assertEqual(asked, [("t7", "task/7", "chain/x")])
+        self.assertEqual(fields, [("field", "7", "slot", json.dumps(str(Path("slot2"))))])
+        self.assertEqual(self.flow.prepare_tests({"task": {"id": 8, "fields": {"work": 7, "check": 9}}})["cwd"],
+                         str(Path("slot2")))
+        self.flow.slot_for = lambda name, branch, base: "all slots are taken"
+        self.assertEqual(self.flow.prepare_check({"task": {"id": 9, "fields": {"work": 7}}}),
+                         {"wait": "all slots are taken"})
 
     def test_the_tests_wait_for_the_owner_check(self):
         self.work["status"] = "done"
@@ -954,6 +974,7 @@ class ArcStepTests(unittest.TestCase):
         f.tasks = self.tasks
         f.echo = lambda *a, **k: self.echoes.append((a, k)) or self.answer
         f.git = lambda *a, **k: self.gits.append(a) or "c1ea2c0mmit"
+        f.slot_for = lambda name, branch, base: Path("slot7")
 
     def tasks(self, *a):
         self.calls.append(a)

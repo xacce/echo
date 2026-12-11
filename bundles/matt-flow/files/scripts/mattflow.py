@@ -804,14 +804,28 @@ def work_of(task: dict) -> dict | None:
 
 def prepare_tests(data: dict) -> dict:
     work = work_of(data["task"])
-    if work is None or not work["fields"].get("slot"):
-        raise FlowError("the tests task has no work task with a slot")
+    if work is None or not work["fields"].get("chain"):
+        raise FlowError("the tests task has no work task of a chain")
     if work["status"] != "done":  # one an ARC task made waits for it on no dependency: the work is back with its agent
         return {"wait": f"the work #{work['id']} is {work['status']}"}
     check = check_of(data["task"], work)
     if check["status"] != "done":  # one an ARC task made follows it, not the check: the check reviews first
         return {"wait": f"the owner check #{check['id']} is {check['status']}"}
-    return {"agent": "script", "model": str(TESTS_AGENT), "cwd": work["fields"]["slot"], "input": "tests"}
+    cwd = work_folder(work)
+    if isinstance(cwd, str):
+        return {"wait": cwd}
+    return {"agent": "script", "model": str(TESTS_AGENT), "cwd": str(cwd), "input": "tests"}
+
+
+def work_folder(work: dict) -> Path | str:
+    """The folder holding the work's branch, for a step after the work (its owner check, its tests): its slot while
+    that still holds the branch, else one reserved for it again (the slot went back and may hold another task's branch
+    now: a step cut short after an old hand-in freed it, a chain moved to another machine), its field slot set to it;
+    a str says why to wait."""
+    cwd = slot_for(f"t{work['id']}", f"task/{work['id']}", work["fields"]["chain"])
+    if isinstance(cwd, Path) and work["fields"].get("slot") != str(cwd):
+        set_field(work, "slot", str(cwd))
+    return cwd
 
 
 RESHAPE = "python _echo/echo.py run mattflow reshape"
@@ -1145,8 +1159,10 @@ def prepare_check(data: dict) -> dict:
     if work is None:
         return {}
     check_of(task, work)  # a chain of the old shape: refused before a model is spent
-    slot = work["fields"].get("slot")
-    return {"input": check_input(task, work), "ttl": SHORT_TTL, **({"cwd": slot} if slot else {})}
+    cwd = work_folder(work) if work["fields"].get("chain") else None
+    if isinstance(cwd, str):
+        return {"wait": cwd}
+    return {"input": check_input(task, work), "ttl": SHORT_TTL, **({"cwd": str(cwd)} if cwd else {})}
 
 
 def accept(work: dict) -> None:

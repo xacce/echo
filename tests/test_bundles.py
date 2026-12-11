@@ -54,6 +54,10 @@ class CatalogTests(unittest.TestCase):
             self.assertIn(part, errs)
 
 
+def version(name: str) -> str:
+    return json.loads((SOURCE / "bundles" / name / "bundle.json").read_text(encoding="utf-8"))["version"]
+
+
 def own_triggers(proj) -> list[str]:
     """Trigger lines, the catalog's left out."""
     return [b.line() for b in triggers.load(proj) if "catalog" not in b.script]
@@ -191,7 +195,8 @@ class ProjectInstallTests(unittest.TestCase):
         repo = make_git_dir(self)
         out = install(SOURCE, repo, ["slots", "unity-limits"])
         self.assertEqual([l for l in out if l.startswith("installed ")][:6], [
-            "installed core 3", "installed catalog 9", "installed pr 6", "installed slots 14",
+            "installed core 3", f"installed catalog {version('catalog')}", f"installed pr {version('pr')}",
+            f"installed slots {version('slots')}",
             "installed file-limits 2", "installed unity-limits 2"])
         self.assertEqual(out.count("no agent hook in .codex/hooks.json: no .codex/ in the project"), 1)
         for p in ("_echo/bundles/slots/bundle.json", "_echo/scripts/slots.py", "_echo/checks/slot_guard.py",
@@ -202,7 +207,7 @@ class ProjectInstallTests(unittest.TestCase):
             self.assertTrue((repo / p).exists(), p)
         proj = Project(repo)
         self.assertEqual(proj.tags().active, ["code", "feature", "merge", "pr"])
-        self.assertEqual(len(triggers.load(proj)), 9)
+        self.assertEqual(len(triggers.load(proj)), 10)
         self.assertEqual(triggers.run(proj, "git:pre-commit", []), [])
 
 

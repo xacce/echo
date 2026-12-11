@@ -117,7 +117,7 @@ class StudioServerTests(unittest.TestCase):
         for k, v in (("user.email", "t@t"), ("user.name", "t")):
             git(repo, "config", k, v)
         install(SOURCE, repo, ["tests"])
-        adapters = repo / "_echo/scripts/test-adapters"
+        adapters = repo / "echo-adapters"
         adapters.mkdir()
         (adapters / "fake.py").write_text('print(\'[{"id": "t1", "file": "a.fake", "tags": ["fast", "perf"]}, '
                                           '{"id": "t2", "file": "a.fake", "tags": []}]\')\n', encoding="utf-8")

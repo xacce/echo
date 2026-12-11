@@ -7,7 +7,7 @@ task depending on it with the same key, with no gap between them (not when it is
 The runner starts, repeats or continues no task whose key is held elsewhere; `run tasks list|show` say `waits for KEY
 held by #N`, `run tasks exclusive` lists held keys, Studio shows a tag.
 
-Run `python _echo/echo.py bundle upgrade` (tasks 15, runner 18, studio 13). The runner needs tasks 15
+Run `python _echo/echo.py bundle upgrade` (tasks 16, runner 19, studio 13). The runner needs tasks 16
 and says so otherwise. The store gets a new table on its first open; nothing to do by hand. Nothing changes for a
 project that declares no key.
 

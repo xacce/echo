@@ -36,7 +36,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         r = run("prompt", "--no-count", "--tag", "zone")
         self.assertEqual(r.returncode, 0, r.stderr)  # the alias starts catalog.py in the project, so rel resolves
-        self.assertIn("echo is a product with consumers", r.stdout)
+        self.assertIn("echo failure (a skill, script, default or rule of echo failed)", r.stdout)
         self.assertIn("It judges the worktree", r.stdout)  # the catalog's new rule, served with no tags
         r = run("run", "where")  # the script is started in the project root, not the caller's folder
         self.assertEqual(r.returncode, 0, r.stderr)

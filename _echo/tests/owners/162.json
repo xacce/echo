@@ -1,0 +1,24 @@
+{
+ "task": 162,
+ "chain": "chain/no-squash",
+ "areas": [],
+ "tests": [
+  "python:tests.test_mattflow.MattFlowBundleBudgetTests.test_project_tests_over_the_budget_the_agent_picks",
+  "python:tests.test_mattflow.MattFlowBundleConflictMergeTests.test_a_conflicted_merge_is_resolved_its_tests_rerun_red_goes_back_and_decays_a_fifth",
+  "python:tests.test_mattflow.MattFlowBundleMergeTests.test_a_clean_merge_into_dev_decays_a_tenth_and_fires_once",
+  "python:tests.test_mattflow.MattFlowBundleSlowTests.test_a_chain_planned_with_its_slow_tests_task_still_ends",
+  "python:tests.test_mattflow.MattFlowBundleSyncSendsBackTests.test_sync_sends_back_only_what_it_turned_red_in_a_task_branch",
+  "python:tests.test_mattflow.MattFlowBundleSyncTests.test_sync_red_goes_back_to_its_agent_and_a_chain_suspended_by_hand_stays_suspended",
+  "python:tests.test_mattflow.MattFlowBundleTests.test_tests_run_as_tasks",
+  "python:tests.test_mattflow.MattFlowCheckTests.test_a_human_check_from_before_is_retyped_and_still_finishes",
+  "python:tests.test_mattflow.MattFlowSyncLocalTests.test_a_dropped_sync_leaves_no_folder_behind",
+  "python:tests.test_mattflow.MattFlowSyncNoOriginTests.test_sync_without_origin_merges_the_local_dev_branch",
+  "python:tests.test_mattflow.MattFlowSyncNoSlotTests.test_sync_without_a_free_slot_skips_and_reports_what_it_cannot_merge",
+  "python:tests.test_mattflow.MattFlowSyncTests.test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress",
+  "python:tests.test_mattflow.MattFlowTestsTestsCheck.test_a_human_check_from_before_is_retyped_and_still_finishes",
+  "python:tests.test_mattflow.MergePrCommandTests.test_a_refused_merge_is_reported",
+  "python:tests.test_mattflow.MergePrCommandTests.test_gh_only_failing_on_the_branch_the_slot_holds_is_merged",
+  "python:tests.test_mattflow.MergePrCommandTests.test_the_chain_is_merged_with_a_merge_commit_and_its_branch_deleted",
+  "python:tests.test_mattflow.NoSquashTests.test_no_squash_is_left_in_matt_flow"
+ ]
+}

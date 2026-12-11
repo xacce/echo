@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS chain_keys (root INTEGER NOT NULL, key TEXT NOT NULL,
 """
 START = "draft"  # a new task; outside the runner's pool
 POOL = "open"  # a task the runner may take once its dependencies are done
-SCOPE_ENV = "ECHO_TASK_SCOPE"  # set by whoever runs an agent on one task: the agent then sees only that task
+SCOPE_ENV = "ECHO_TASK_SCOPE"  # set by whoever runs an agent on one task: it reads what concerns that task and
+# changes only that task and the tasks it made (see Store.own/listed/readable)
 RUN_ENV = "ECHO_TASK_RUN"  # set by the runner with the scope: the run (its `runs` table) the agent belongs to
 MODES = ("static", "dynamic")  # a chain's plan is fixed once released, or may grow
 FINISHED = ("done", "dropped")  # a chain whose root is here holds nothing any more
@@ -173,15 +174,18 @@ class Store:
         run = os.environ.get(RUN_ENV)
         self.run = int(run) if run else None
 
-    # --- scope: an agent run on one task sees that task, the tasks it made and what they depend on;
-    # it changes only that task and the tasks it made ---
+    # --- scope: an agent run on one task changes only that task and the tasks it made; it reads those, what they
+    # depend on, what those made in turn, and any backlog item by id or through `list --backlog` ---
 
     def own(self) -> set[int] | None:
+        """What the run may change: its task and the tasks that task made; None outside a task run."""
         if self.scope is None:
             return None
         return {self.scope, *(r[0] for r in self.db.execute("SELECT id FROM tasks WHERE origin=?", (self.scope,)))}
 
-    def visible(self) -> set[int] | None:
+    def listed(self) -> set[int] | None:
+        """What `list` and `export` show the run: its own tasks, everything those depend on, and every task any of
+        them made (however deep). The backlog is not here: it is read on purpose, `list --backlog` or `show`."""
         own = self.own()
         if own is None:
             return None
@@ -190,12 +194,21 @@ class Store:
             t = todo.pop()
             if t not in seen:
                 seen.add(t)
-                todo += [r[0] for r in self.db.execute("SELECT on_task FROM deps WHERE task=?", (t,))]
+                todo += [r[0] for r in self.db.execute(  # what it waits for and what it made
+                    "SELECT on_task FROM deps WHERE task=? UNION SELECT id FROM tasks WHERE origin=?", (t, t))]
         return seen
+
+    def readable(self) -> set[int] | None:
+        """What the run may read: `listed()` and every backlog item (closed ones too, so `show` reads them).
+        Changing is `own()` alone: `readable` is wider than `own` on purpose."""
+        listed = self.listed()
+        if listed is None:
+            return None
+        return listed | {r[0] for r in self.db.execute("SELECT task FROM labels WHERE label=?", (BACKLOG,))}
 
     def _get(self, tid: int) -> sqlite3.Row:
         row = self.db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
-        vis = self.visible()
+        vis = self.readable()
         if row is None or vis is not None and tid not in vis:
             raise TaskError(f"no task {tid}")
         return row
@@ -840,7 +853,7 @@ class Store:
         sections = [{"name": r["name"], "text": r["text"], "opens_at": r["opens_at"]} for r in
                     self.db.execute("SELECT * FROM sections WHERE task=? ORDER BY pos", (tid,))
                     if all_sections or r["opens_at"] is None or r["opens_at"] in reached]
-        vis = self.visible()
+        vis = self.readable()
         held = [root for root, members in suspended.items() if tid in members]
         syncs = self.syncs() if held else {}
         fields = {r["key"]: json.loads(r["value"]) for r in
@@ -877,8 +890,9 @@ class Store:
             "SELECT d.on_task FROM deps d JOIN tasks t ON t.id = d.on_task WHERE d.task=? AND t.status != 'done'", (tid,))}
         return sorted(root for root, held in suspended.items() if deps & held)
 
-    def ids(self) -> list[int]:
-        vis = self.visible()
+    def ids(self, backlog: bool = False) -> list[int]:
+        """The ids `list` goes through: what the run may list, and with `backlog` every backlog item as well."""
+        vis = self.readable() if backlog else self.listed()
         return [r[0] for r in self.db.execute("SELECT id FROM tasks ORDER BY id") if vis is None or r[0] in vis]
 
     def ready(self, tid: int) -> bool:
@@ -889,11 +903,12 @@ class Store:
             "SELECT t.status FROM deps d JOIN tasks t ON t.id = d.on_task WHERE d.task=?", (tid,)))
 
     def find(self, statuses=(), labels=(), types=(), areas=(), text: str = "", ready: bool = False,
-             depends_on: int | None = None, exclusion: bool = False) -> list[dict]:
-        """`exclusion`: each task gets `exclusive` (see `get`)."""
+             depends_on: int | None = None, exclusion: bool = False, backlog: bool = False) -> list[dict]:
+        """`exclusion`: each task gets `exclusive` (see `get`). `backlog`: also the backlog items the run does not
+        work with (`list --backlog`)."""
         out = []
         suspended, exclusion = self.suspended(), self.exclusion() if exclusion else False
-        for tid in self.ids():
+        for tid in self.ids(backlog):
             t = self.get(tid, all_sections=True, suspended=suspended, exclusion=exclusion)
             if statuses and t["status"] not in statuses or types and t["type"] not in types:
                 continue

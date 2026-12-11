@@ -224,14 +224,18 @@ brought other bundles, see below) and
 `echo:merged-dev` (matt-flow's merge-dev task merged a chain into the dev branch; args `CHAIN COMMIT`, COMMIT: the
 PR's merge commit, or the dev branch's head when gh cannot name it).
 
-A pull, merge, rebase pull, branch checkout or the commit that concludes a conflicted merge that changed
-`_echo/bundles.json` or `_echo/bundles/` fires `echo:bundles-changed` once, from echo's own `post-merge`,
-`post-checkout` and `post-commit` stubs (written whether bound or not; with no bundle change they start no Python).
-Its scripts must be idempotent: `commit --amend` of such a merge fires again. A rebase pull fires on the upstream's
-tree before the local commits are replayed, so a local commit's bundle change fires nothing. A squash merge, `reset`
-or a fresh clone fires nothing, and neither does a project whose `core.hooksPath` holds the team's tracked hooks
-(echo writes its own stubs there only for a hook a trigger binds): run
-`python _echo/echo.py trigger run echo:bundles-changed`.
+`echo:bundles-changed` fires once whenever the bundle state of HEAD (`_echo/bundles.json` and `_echo/bundles/`)
+differs from the last one this worktree saw (kept in `git rev-parse --git-path echo-bundles-seen`). echo's own
+`post-merge`, `post-checkout` and `post-commit` stubs (written whether bound or not) compare it in shell, so with the
+same state they start no Python; every echo command (but `trigger`; `trigger check` runs it alone) runs the same
+check first, for what runs no hook: `reset --hard`, a fresh clone, a project whose `core.hooksPath` holds the team's
+tracked hooks (echo writes its own stubs there only for a hook a trigger binds). The agent's hook never waits for
+the scripts: it starts `trigger check` detached and says nothing. A pull, merge, squash merge, rebase, branch
+checkout or commit that leaves HEAD with other bundles fires it; so does the first check in a worktree that has no
+state yet, which makes that first command wait for the scripts. Its scripts must be idempotent: committing a bundle
+change made by `bundle install|upgrade|remove` fires it again. The state is written only once every script passed: a
+failure (a `triggers.txt` that cannot be read too) is printed (never failing git or the command) and fires again on
+the next check. A lock file next to the state keeps a second check from starting the scripts while one runs.
 
 ```
 python _echo/echo.py trigger add git:pre-commit checks/max_file_lines.py 800
@@ -504,8 +508,9 @@ taken: among the ready open tasks the runner draws a priority level at random, e
 however many tasks it holds, and takes the lowest id of the level, so a low-priority task still gets its turn and
 equal priorities go by id as before. Sessions to continue and `repeat` tasks go first, whatever their priority.
 `list` shows `pN`, Studio a tag.
-With `ECHO_TASK_SCOPE=ID` a caller sees and changes only task ID and the tasks it made (plus reads their
-dependencies). Triggers: `echo:task-created`, `echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
+With `ECHO_TASK_SCOPE=ID` a caller changes only task ID and the tasks it made; it reads those, what they depend on,
+the tasks those made in turn, and every backlog item (`list --backlog`, `show ID`). Triggers: `echo:task-created`,
+`echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
 (a failure refuses the move), `echo:task-moved`; scripts get `ECHO_TASK_ID` and, for moves, `ECHO_TASK_FROM`,
 `ECHO_TASK_TO`.
 
@@ -703,7 +708,7 @@ install it.
 | `hint list [--all]`, `hint resolve ID applied\|rejected COMMENT` | review |
 | `stats [--low N]` | hits per section, lowest first; requested sections with no text; searches, searches that found nothing, sections no search found |
 | `skill add PATH`, `skill remove NAME`, `skill bind\|unbind NAME [--area A] [--tag T]`, `skill list` | catalog skills |
-| `trigger add\|remove TRIGGER SCRIPT [ARG ..]`, `trigger list\|install`, `trigger run TRIGGER [-- ARG ..]` | triggers |
+| `trigger add\|remove TRIGGER SCRIPT [ARG ..]`, `trigger list\|install\|check`, `trigger run TRIGGER [-- ARG ..]` | triggers; `check`: echo:bundles-changed if the bundles in HEAD changed |
 | `bundle list\|validate`, `bundle install NAME [--area FROM=TO ..]`, `bundle remove NAME`, `bundle upgrade [NAME ..]` (`--keep`/`--take`) | bundles |
 | `run NAME [ARG ..]` | run `_echo/scripts/NAME.py` |
 | `install REPO [--private] [--bundle NAME ..] [--area FROM=TO ..]` | install into a repo |

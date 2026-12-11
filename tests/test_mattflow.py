@@ -747,7 +747,7 @@ class TestsStepTests(unittest.TestCase):
         self.assertEqual(self.suites, [
             (("--task",), {"base": "origin/chain/x", "budget": 300.0, "never": ()}),  # every speed, its own
             (("--not", "slow", "--not", "very-slow"),  # FAST: the rest; nothing added by the files it edited
-             {"base": "origin/chain/x", "budget": 300.0, "never": ()})])
+             {"base": "origin/chain/x", "budget": 300.0, "never": (), "whole": True})])
         self.assertEqual((self.reds, len(self.prs)), ([], 1))
 
     def test_own_tests_over_the_budget_go_back_to_the_agent_and_fast_waits(self):
@@ -767,8 +767,24 @@ class TestsStepTests(unittest.TestCase):
         self.work["fields"]["tests_pick"] = ["fake:b1", "fake:b2"]
         self.suites, self.reds = [], []
         self.step(0, 0)
-        self.assertEqual(self.suites[1], (("--id", "fake:b1", "--id", "fake:b2"), {"budget": 180.0}))
+        self.assertEqual(self.suites[1], (("--id", "fake:b1", "--id", "fake:b2"), {"budget": 180.0, "whole": True}))
         self.assertEqual(self.reds, [])
+
+    def test_other_tests_red_go_to_an_arc_task_with_the_arc_bundle(self):
+        """Not the work's own tests: ARC checks them on the commit the work started from; without the bundle: red."""
+        arcs = []
+        self.flow.to_arc = lambda task, work, cwd, base, ids, out: arcs.append((task["id"], base, ids, out))
+        outs = ["", "x\nfailed: fake:b2\ntoo-slow: fake:b1 (6.0s > 5s)\nfailed: fake:b2\n2 passed, 2 failed"]
+        self.flow.suite = lambda cwd, *select, **kw: self.suites.append((select, kw)) or (self.codes.pop(0), outs.pop(0))
+        self.flow.arc_on = lambda: True
+        self.step(0, 1)
+        self.assertEqual([(t, b, i) for t, b, i, _ in arcs], [(8, "origin/chain/x", ["fake:b1", "fake:b2"])])
+        self.assertEqual((self.reds, self.prs), ([], []))
+        self.flow.arc_on = lambda: False
+        outs[:] = ["", "failed: fake:b2"]
+        self.step(0, 1)
+        self.assertEqual([n for n, _ in self.reds], ["other tests"])
+        self.assertEqual(len(arcs), 1)
 
     def test_a_work_given_tests_runs_only_its_own(self):
         """A chain that fixes given tests (perma red): those and its new ones, no project's tests."""
@@ -776,6 +792,83 @@ class TestsStepTests(unittest.TestCase):
         self.step(0)
         self.assertEqual(self.suites, [(("--task",), {"base": "origin/chain/x", "budget": 300.0, "never": ()})])
         self.assertEqual((self.reds, len(self.prs)), ([], 1))
+
+
+class ArcStepTests(unittest.TestCase):
+    """matt-flow as ARC's first user: the tests task hands the other tests that failed to an ARC task in its place;
+    the ARC task's callback sends the work back for those that passed before its change and marks the others perma
+    red; a new tests task runs once the work is done again."""
+
+    def setUp(self):
+        self.flow = f = load_flow()
+        self.calls, self.echoes, self.gits = [], [], []
+        self.answer = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.shown = {
+            7: {"id": 7, "title": "Login", "status": "done", "labels": ["chain:x"], "sections": [],
+                "fields": {"slot": "slot7", "chain": "chain/x", "tests": 8}},
+            8: {"id": 8, "title": "Tests: Login", "labels": ["chain:x"], "sections": [],
+                "fields": {"chain": "chain/x", "work": 7, "priority": 2, "rounds": 1}}}
+        f.tasks = self.tasks
+        f.echo = lambda *a, **k: self.echoes.append((a, k)) or self.answer
+        f.git = lambda *a, **k: self.gits.append(a) or "c1ea2c0mmit"
+
+    def tasks(self, *a):
+        self.calls.append(a)
+        if a[0] == "show":
+            return self.shown[int(a[1])]
+        if a[0] == "spawn":
+            return {"id": 30 if a[1] == "8" else 31}
+        return None
+
+    def test_the_tests_task_hands_the_failures_to_an_arc_task_in_its_place(self):
+        self.flow.to_arc(self.shown[8], self.shown[7], Path("slot7"), "origin/chain/x", ["fake:b1"], "out")
+        self.assertIn(("merge-base", "HEAD", "origin/chain/x"), self.gits)
+        spawn = next(c for c in self.calls if c[0] == "spawn")
+        self.assertEqual(spawn[1:5], ("8", "ARC: other tests of #7", "--type", "arc"))
+        fields = dict(spawn[i + 1].split("=", 1) for i, x in enumerate(spawn) if x == "--field")
+        self.assertEqual(json.loads(fields["tests"]), ["fake:b1"])
+        self.assertEqual(fields["commit"], "c1ea2c0mmit")
+        self.assertEqual(json.loads(fields["callback"]), ["scripts/mattflow.py", "arc-result"])
+        self.assertEqual(json.loads(fields["data"]), {"work": 7, "tests_task": 8, "out": "out"})
+        self.assertIn("--label", spawn)
+        self.assertEqual(self.calls[-1], ("move", "8", "done"))
+
+    def result(self, **results) -> str:
+        arc = {"id": 30, "fields": {"data": {"work": 7, "tests_task": 8, "out": "the run's tail"}}}
+        req = {"commit": "c1ea2c0mmit", "tests": list(results), "results": results}
+        return self.flow.arc_result({"task": arc, "request": req})
+
+    def test_passed_before_the_change_goes_back_to_the_work_failed_before_is_perma_red(self):
+        said = self.result(**{"fake:b1": "passed", "fake:b2": "failed"})
+        (args, kw), = self.echoes
+        self.assertEqual(args[:4], ("tests", "perma", "add", "fake:b2"))
+        self.assertIn("before the change of #7 (ARC #30)", args[-1])
+        self.assertEqual(kw["cwd"], Path("slot7"))
+        self.assertEqual(self.gits[0], ("add", "_echo/tests/perma_red.json"))
+        self.assertEqual(self.gits[1][:3], ("commit", "-q", "-m"))
+        back = [c for c in self.calls if c[:3] == ("section", "7", "other tests")]
+        self.assertIn("pass without it", back[0][3])
+        self.assertIn("fake:b1", back[0][3])
+        self.assertIn(("move", "7", "repeat"), self.calls)
+        spawn = next(c for c in self.calls if c[0] == "spawn")
+        self.assertEqual(spawn[1:5], ("30", "Tests: Login", "--type", "tests"))
+        fields = dict(spawn[i + 1].split("=", 1) for i, x in enumerate(spawn) if x == "--field")
+        self.assertEqual({k: json.loads(v) for k, v in fields.items()},
+                         {"chain": "chain/x", "work": 7, "priority": 2, "rounds": 2})
+        self.assertIn(("field", "7", "tests", "31"), self.calls)
+        self.assertIn("perma red", said)
+
+    def test_none_the_work_s_no_round_and_the_tests_run_again(self):
+        self.result(**{"fake:b2": "failed"})
+        self.assertNotIn(("move", "7", "repeat"), self.calls)
+        spawn = next(c for c in self.calls if c[0] == "spawn")
+        self.assertIn("rounds=1", spawn)
+
+    def test_a_tests_task_waits_while_its_work_is_back_with_the_agent(self):
+        self.shown[7]["status"] = "repeat"
+        self.assertEqual(self.flow.prepare_tests({"task": self.shown[8]}), {"wait": "the work #7 is repeat"})
+        self.shown[7]["status"] = "done"
+        self.assertEqual(self.flow.prepare_tests({"task": self.shown[8]})["agent"], "script")
 
 
 class MattFlowLocalChainTests(unittest.TestCase):

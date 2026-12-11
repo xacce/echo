@@ -99,6 +99,34 @@ class SlotTests(unittest.TestCase):
         git(where, "add", name)
         return subprocess.run(["git", "-C", str(where), "commit", "-q", "-m", name], capture_output=True, text=True)
 
+    def test_tagged_slots_serve_only_their_tag(self):
+        """slot_tags: the last slots carry a tag (TestsOnly); a task takes only TaskRunner ones, --tag only its own."""
+        r = self.slots_cmd("tags", "TestsOnly", "2")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("TaskRunner keeps at least one", r.stderr)
+        r = self.slots_cmd("tags", "TestsOnly", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("slot 1: TaskRunner\nslot 2: TestsOnly", r.stdout)
+        self.assertEqual(json.loads((self.repo / "_echo/config.json").read_text(encoding="utf-8"))["slot_tags"],
+                         {"TestsOnly": 1})
+        r = self.slots_cmd("reserve", "arc-1", "--detach", "HEAD", "--tag", "TestsOnly")
+        self.assertIn("all slots of the tag TestsOnly are taken", r.stderr)  # not made yet: `init` makes them
+        self.assertEqual(self.slots_cmd("init").returncode, 0)
+        self.assertEqual(self.slots_cmd("reserve", "t1").returncode, 0)
+        r = self.slots_cmd("reserve", "t2")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("all slots are taken, the task cannot start now (1: t1)", r.stderr)
+        r = self.slots_cmd("reserve", "arc-1", "--detach", "HEAD", "--tag", "TestsOnly")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("reserved slot 2 for arc-1", r.stdout)
+        self.assertIn("slot 2 [TestsOnly]: reserved: arc-1", self.slots_cmd("status").stdout)
+        r = self.slots_cmd("reserve", "arc-2", "--detach", "HEAD", "--tag", "TestsOnly")
+        self.assertIn("all slots of the tag TestsOnly are taken", r.stderr)
+        r = self.slots_cmd("reserve", "x", "--detach", "HEAD", ECHO_SLOT_TAG="Other")
+        self.assertIn("no slot has the tag Other", r.stderr)
+        self.assertEqual(self.slots_cmd("tags", "TestsOnly", "0").returncode, 0)
+        self.assertNotIn("slot_tags\": {\"", (self.repo / "_echo/config.json").read_text(encoding="utf-8"))
+
     def test_full_cycle(self):
         r = self.pr_cmd("start", "t1")
         self.assertEqual(r.returncode, 0, r.stderr)

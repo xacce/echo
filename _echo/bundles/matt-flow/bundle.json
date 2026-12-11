@@ -1,7 +1,7 @@
 {
  "name": "matt-flow",
- "version": "34",
- "description": "Workflow: plan with Matt's skills into a chain of tasks; work, test wishes, its new tests recorded to it (owner catalog), PR, owner check; the chain's hand-in runs its tests and the filler; the last three tasks merge dev in (a script; an agent task it spawns for what is left; a sync the same), test the merge and land it into dev, one chain at a time (key dev), no person involved; after a merge, stale tests get a draft refresh task; a release task runs the tests at release and brings dev into staging as a version.",
+ "version": "35",
+ "description": "Workflow: plan with Matt's skills into a chain of tasks; work, test wishes, its new tests recorded to it (owner catalog), PR, owner check; other tests red go to an ARC task (bundle arc), which sends the work back or marks them perma red; the chain's hand-in runs its tests and the filler; the last three tasks merge dev in (a script; an agent task it spawns for what is left; a sync the same), test the merge and land it into dev, one chain at a time (key dev), no person involved; after a merge, stale tests get a draft refresh task; a release task runs the tests at release and brings dev into staging as a version.",
  "includes": [
   "tasks",
   "slots",

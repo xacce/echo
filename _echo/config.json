@@ -24,5 +24,37 @@
  },
  "pr": {
   "gh_user": "xacce"
+ },
+ "mattflow": {
+  "merge": {
+   "regenerate": {
+    "paths": [
+     "_echo/VERSION",
+     "_echo/bundles.json",
+     "_echo/echo.py",
+     "_echo/bundles/*",
+     "_echo/echo_lib/*",
+     "_echo/scripts/*",
+     "_echo/skills/*",
+     "_echo/claude-skills/*",
+     "_echo/migrations/*"
+    ],
+    "run": [
+     [
+      "python",
+      "echo.py",
+      "install",
+      "."
+     ],
+     [
+      "python",
+      "_echo/echo.py",
+      "bundle",
+      "upgrade",
+      "--take"
+     ]
+    ]
+   }
+  }
  }
 }

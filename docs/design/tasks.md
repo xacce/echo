@@ -197,7 +197,9 @@ slots, git or PRs.
   at most 3 rounds. Then the work PR is merged into the chain's branch and the slot freed.
 - `chain-end`: a slot on the chain's branch; the agent makes everything work together; then the PR into the dev
   branch, same retries.
-- `merge-dev`: the agent merges that PR into the dev branch, no person involved (docs/design/release-flow.md).
+- `merge-dev`: a script merges the dev branch into the chain and resolves what its rules can (`mattflow.merge` in
+  _echo/config.json: union, version, regenerate); what is left goes to an agent task it spawns in its place, the
+  tier by the files left (`tiers`, `default`, `escalate_hunks`); no person involved (docs/design/release-flow.md).
 
 Wording rule: what the working agent sees never says "critic", "reviewer", "review stage", "acceptance test"
 and the like, and the test wishes are never presented as hidden or as a check on the agent. Words: "test

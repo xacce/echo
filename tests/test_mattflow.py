@@ -2601,19 +2601,31 @@ class ReleaseGitTests(unittest.TestCase):
     allows it (the folder holding it, else the slot), the version made there, staging merged back into dev. The slot
     holds the release's branch release/5 made from dev; without origin dev is the local branch."""
 
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):  # the two folders are the same for every test: made once, copied into each test's folder
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(tmp.cleanup)
-        self.main = main = Path(tmp.name).resolve() / "main"
-        self.slot = Path(tmp.name).resolve() / "slot"
+        cls.addClassCleanup(tmp.cleanup)
+        cls.template = Path(tmp.name).resolve()
+        main, slot = cls.template / "main", cls.template / "slot"
         main.mkdir()
         git(main, "init", "-q", "-b", "main")
         for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
             git(main, "config", k, v)
-        self.commit(main, "a.txt", "one\n")
+        cls.commit(main, "a.txt", "one\n")
         git(main, "branch", "dev")
-        git(main, "worktree", "add", "-q", "-b", "release/5", str(self.slot), "dev")
-        self.commit(self.slot, "dev.txt", "dev\n")
+        git(main, "worktree", "add", "-q", "-b", "release/5", str(slot), "dev")
+        cls.commit(slot, "dev.txt", "dev\n")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        here = Path(tmp.name).resolve()
+        shutil.copytree(self.template, here, dirs_exist_ok=True)
+        self.main = main = here / "main"
+        self.slot = here / "slot"
+        (admin,) = (main / ".git/worktrees").iterdir()  # the copy's worktree links name the template: re-aimed here
+        (self.slot / ".git").write_text(f"gitdir: {admin.as_posix()}\n", encoding="utf-8")
+        (admin / "gitdir").write_text(f"{(self.slot / '.git').as_posix()}\n", encoding="utf-8")
         self.flow = f = load_flow()
         self.calls, self.made, self.make_code = [], [], 0
         self.task = {"id": 5, "fields": {"slot": str(self.slot)}, "sections": []}
@@ -2624,7 +2636,8 @@ class ReleaseGitTests(unittest.TestCase):
         f.echo = lambda *a, **k: self.calls.append(("echo", *a))
         f.version_cmd = self.version_make
 
-    def commit(self, where, name, text):
+    @staticmethod
+    def commit(where, name, text):
         (where / name).write_text(text, encoding="utf-8")
         git(where, "add", "-A")
         git(where, "commit", "-q", "-m", name)

@@ -184,6 +184,24 @@ class AgentsTest(unittest.TestCase):
         argv, _ = agents.command({"backend": "codex", "model": "gpt", "prompt_file": p, "tools": False})
         self.assertIn("read-only", argv)
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
+        argv, _ = agents.command({"backend": "opencode", "model": "x/y", "prompt_file": p, "tools": False})
+        self.assertEqual(["--format", "json", "-f"], argv[6:9])  # a plain answer: its text parts, not the terminal's
+        argv, _ = agents.command({"backend": "opencode", "model": "x/y", "prompt_file": p})
+        self.assertNotIn("--format", argv)  # a task session keeps its readable chat log
+
+    def test_reply_is_the_answer_only(self):
+        # 2026-12-11: the findings filter got opencode's banner ("> build · model") as its answer when it said nothing
+        log = make_git_dir(self, commit=False) / "out.log"
+        event = lambda kind, **part: json.dumps({"type": kind, "part": {"type": kind, **part}})
+        banner = ["\x1b[0m", "> build \u00b7 deepseek"]
+        log.write_text("\n".join(banner + [event("step_start"), event("text", text="- keep this"),
+                                            event("text", text="\n- and this"), event("step_finish", reason="stop")]),
+                       encoding="utf-8")
+        self.assertEqual(agents.reply({"backend": "opencode", "log": log}), "- keep this\n- and this")
+        log.write_text("\n".join(banner + [event("step_finish", reason="stop")]), encoding="utf-8")
+        self.assertEqual(agents.reply({"backend": "opencode", "log": log}), "")  # said nothing: no answer
+        log.write_text("\n  the answer\n\n", encoding="utf-8")
+        self.assertEqual(agents.reply({"backend": "claude", "log": log}), "the answer")
 
     def test_sessions_of_codex_and_opencode(self):
         d = make_git_dir(self, commit=False)

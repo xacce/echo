@@ -511,7 +511,10 @@ def select_findings(task: dict, findings: list[str]) -> str:
            "tools": False, "env": {"CLAUDE_CODE_PROMPT_CACHE_TTL": SHORT_TTL}}
     if agents.call(job)["code"] != 0:
         return ""
-    text = Path(job["log"]).read_text(encoding="utf-8", errors="replace").strip()
+    if hasattr(agents, "reply"):  # agents 12: the answer only; opencode's log also holds its banner and tool lines
+        text = agents.reply(job)
+    else:
+        text = Path(job["log"]).read_text(encoding="utf-8", errors="replace").strip()
     if text:
         tasks("field", str(task["id"]), "findings_selected", json.dumps(text))
     return text

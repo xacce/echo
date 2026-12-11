@@ -2,9 +2,9 @@
  "agents": {
   "includes": [],
   "items": {
-   "file:scripts/agents.py": "ce22ea27d87fe3dc"
+   "file:scripts/agents.py": "3454859e9d6bbaff"
   },
-  "version": "11"
+  "version": "12"
  },
  "catalog": {
   "generated": [
@@ -63,7 +63,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "5e0505193752eb6b",
-   "file:scripts/mattflow.py": "8b44fb4a3b198686",
+   "file:scripts/mattflow.py": "f189935f21ec3210",
    "file:scripts/mattflow_tests.py": "6ab71833c8139503",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "57710eb1cbe4ceb2",
@@ -74,7 +74,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "27"
+  "version": "28"
  },
  "mattpocock-skills": {
   "includes": [

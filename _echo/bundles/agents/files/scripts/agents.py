@@ -7,7 +7,8 @@
 A job is a dict with the call's fields: backend, model, effort, prompt_file, message, cwd, timeout, log; for
 sessions also session (start a new session with this id) or resume (continue that session with the message only);
 `"tools": false` for a plain answer with no tools (claude: none; codex: read-only sandbox; opencode and script: as
-usual, so give them an empty cwd).
+usual, so give them an empty cwd); `reply(job)` reads that answer from the log (opencode: `--format json`, its text
+parts only, without the terminal's banner and tool lines).
 `job`: what the run is for, set as ECHO_AGENT_JOB for the agent's hooks (the catalog's print echo's index into
 its context): `task` for a runner task session (the index), `tool` for a helper call (nothing); default `tool`,
 and always `tool` with `"tools": false`. Claude Code's hook prints the index. opencode has no command hooks, and
@@ -127,7 +128,7 @@ def command(job: dict, head: str | None = None) -> tuple[list[str], str | None]:
         m = f"{model}#{effort}" if effort else model
         sid = job.get("resume") or job.get("session")
         argv = ["opencode", "run", "--standalone", "-m", m, "--auto"] + (["--session", sid] if sid else [])
-        argv += ["-f", str(task)]
+        argv += (["--format", "json"] if plain else []) + ["-f", str(task)]
         return argv + ["Execute the task in the attached file."], None
     if backend == "script":
         return [sys.executable, model], stdin
@@ -381,6 +382,23 @@ def call(job: dict) -> dict:
             out.write(f"\n[agents] killed after {timeout}s\n")
             code = TIMEOUT_CODE
     return {**res, "code": code, "seconds": round(time.monotonic() - began, 1)}
+
+
+def reply(job: dict) -> str:
+    """The plain answer of a finished `"tools": false` job, read from its log: opencode's text parts (its JSON
+    events), every other backend's whole output. "" when the model said nothing."""
+    text = Path(job["log"]).read_text(encoding="utf-8", errors="replace")
+    if job["backend"] != "opencode":
+        return text.strip()
+    parts = []
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "text":
+            parts.append((event.get("part") or {}).get("text") or "")
+    return "".join(parts).strip()
 
 
 def worktree_changes(repo: str) -> set[str]:

@@ -246,6 +246,37 @@ class RunnerRepo:
 
 
 class RunnerTests(RunnerRepo, unittest.TestCase):
+    def test_spend_per_run_round_task_model_and_chain(self):
+        self.add("A")
+        self.add("B", "--dep", "1")
+        self.add("C")
+        self.tasks("release", "2")
+        self.tasks("release", "3")
+        self.run_once()
+        self.assertIn("no spend recorded", self.echo("runner", "spend").stdout)  # the script backend tells none
+        c = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")
+        spent = lambda n, cost=None: json.dumps({"input": n, "output": 1, "reasoning": 0, "cache_read": 2,
+                                                 "cache_write": 0, "messages": 1, "cost": cost})
+        with c:
+            c.execute("UPDATE runs SET backend='claude', model='opus', spend=? WHERE task=1", (spent(10),))
+            c.execute("UPDATE runs SET backend='opencode', model='flash', spend=? WHERE task=2", (spent(5, 0.5),))
+            c.execute("UPDATE runs SET spend=? WHERE task=3", (json.dumps({"error": "boom"}),))
+            c.execute("INSERT INTO runs (task, backend, model, started, state, spend) VALUES (1, 'claude', 'opus', "
+                      "'2026-12-11T09:00:00+00:00', 'ended', ?)", (spent(20),))
+        c.close()
+        got = json.loads(self.echo("runner", "spend", "2", "--json").stdout)  # chain 2: tasks 1 and 2
+        self.assertEqual([(r["task"], r["round"]) for r in got["runs"]], [(1, 1), (2, 1), (1, 2)])
+        self.assertEqual((got["tasks"]["1"]["input"], got["tasks"]["1"]["runs"], got["tasks"]["1"]["cost"]),
+                         (30, 2, None))
+        self.assertEqual((got["models"]["flash"]["cost"], got["total"]["input"], got["total"]["cache_read"]),
+                         (0.5, 35, 6))
+        self.assertEqual([r["task"] for r in json.loads(self.echo("runner", "spend", "1", "--json").stdout)["runs"]],
+                         [1, 1])  # not a chain's root: the task alone
+        text = self.echo("runner", "spend").stdout
+        self.assertIn("#3 round 1 run", text)
+        self.assertIn("boom", text)
+        self.assertIn("all: in 35 out 3 reasoning 0 cache read 6 write 0 $0.5000 (3 runs)", text)
+
     def test_runs_the_graph_in_order(self):
         self.add("A")
         self.add("B", "--dep", "1")

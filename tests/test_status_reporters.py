@@ -139,9 +139,9 @@ class StatusReporterTests(unittest.TestCase):
                 {"test": "python:b", "commit": dev, "result": "too-slow"})
         lines, data = status(repo)
         self.assertEqual(lines[-1], "  -> held: dev red (1 over the limit)")
-        self.assertIn("    red: 1 over the limit of 2", lines)
+        self.assertIn("    red: 1 of 2 over the limit", lines)
         self.assertEqual((self.dev_tests(data)["state"], self.dev_tests(data)["detail"]),
-                         ("red", "1 over the limit of 2"))
+                         ("red", "1 of 2 over the limit"))
 
         journal(repo, {"test": "python:b", "commit": dev, "result": "passed"})  # only the skip is left
         lines, data = status(repo)

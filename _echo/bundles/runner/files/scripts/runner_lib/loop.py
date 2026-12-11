@@ -549,7 +549,10 @@ class Runner:
     def end_finish(self, f: Finishing, rc: int, why: str = "") -> None:
         f.out.close()
         del self.finishing[f.rid]
-        (self.runs_dir / f"{f.rid}.finish.json").unlink(missing_ok=True)
+        try:
+            (self.runs_dir / f"{f.rid}.finish.json").unlink(missing_ok=True)
+        except OSError:  # Windows: a process the finish started still holds it (its stdin); a leftover, never a crash
+            pass
         out = f.log.read_text(encoding="utf-8", errors="replace").strip()
         self.after_finish(f.task, f.rid, f.code, rc, why or out)
 

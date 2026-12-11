@@ -74,7 +74,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "25"
+  "version": "26"
  },
  "mattpocock-skills": {
   "includes": [
@@ -205,10 +205,10 @@
    "file:knowledge/runner.md": "6917245c2cfdb7cb",
    "file:scripts/runner.py": "87ff34bead8b2950",
    "file:scripts/runner_lib/db.py": "709d7c8049064ff5",
-   "file:scripts/runner_lib/loop.py": "6ea8880c2ae270ba",
+   "file:scripts/runner_lib/loop.py": "7dc37de089aa024a",
    "file:scripts/runner_lib/procs.py": "0f231fdb5dc268d3"
   },
-  "version": "19"
+  "version": "20"
  },
  "slots": {
   "includes": [

@@ -6,6 +6,7 @@ import argparse
 import os
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -106,10 +107,13 @@ def _bundles_check_later(proj) -> None:
     try:
         if not triggers.bundles_changed(proj):
             return
-        flags = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}             if os.name == "nt" else {"start_new_session": True}
-        subprocess.Popen([sys.executable, str(proj.echo_dir / "echo.py"), "--root", str(proj.root), "trigger", "check"],
-                         cwd=proj.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         **flags)  # cwd: never the caller's folder, which it would hold
+        flags = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+                 if os.name == "nt" else {"start_new_session": True})
+        with warnings.catch_warnings():  # never waited for: its Popen dropped while it runs says nothing
+            warnings.simplefilter("ignore", ResourceWarning)
+            subprocess.Popen([sys.executable, str(proj.echo_dir / "echo.py"), "--root", str(proj.root), "trigger",
+                              "check"], cwd=proj.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, **flags)  # cwd: never the caller's folder, which it would hold
     except Exception:  # noqa: BLE001 - a hook never fails
         pass
 

@@ -62,19 +62,19 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "e578b1498d151a1d",
-   "file:scripts/mattflow.py": "3e41f4aff544c2c6",
-   "file:scripts/mattflow_tests.py": "a5a8a882c268690a",
+   "file:knowledge/matt-flow.md": "5e0505193752eb6b",
+   "file:scripts/mattflow.py": "8b44fb4a3b198686",
+   "file:scripts/mattflow_tests.py": "6ab71833c8139503",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
-   "file:scripts/tasks.d/matt-flow.json": "138529c44e46d101",
-   "file:skills/plan-tasks/SKILL.md": "b99e65ea329cff6c",
+   "file:scripts/tasks.d/matt-flow.json": "57710eb1cbe4ceb2",
+   "file:skills/plan-tasks/SKILL.md": "ac949ef73ac438b3",
    "skill:domain-modeling tasks.plan *": "bound",
    "skill:grilling tasks.plan *": "bound",
    "skill:plan-tasks tasks.plan *": "bound",
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "25"
+  "version": "27"
  },
  "mattpocock-skills": {
   "includes": [
@@ -187,10 +187,10 @@
   "items": {
    "area:problems": "Red flags of echo's machinery for a person.",
    "file:knowledge/problems.md": "379142ae7dbfe41a",
-   "file:scripts/problems.py": "3a45454ae8dfd7da",
+   "file:scripts/problems.py": "2298c625110af793",
    "link:echo itself failed (its runner, a pipeline step, a skill, a default; not the project's own code): record it as echo's, never work around it silently: `python _echo/echo.py run problems add \"what failed, the command, the output\" --source S --echo` (no secrets, paths or project data in the text); never send records on your own, only the owner sends them.": "present"
   },
-  "version": "3"
+  "version": "4"
  },
  "runner": {
   "includes": [
@@ -203,11 +203,12 @@
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
    "file:knowledge/runner.md": "6917245c2cfdb7cb",
-   "file:scripts/runner.py": "c9e26d8e446f7f8c",
-   "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "6b5472f4cd29c887"
+   "file:scripts/runner.py": "dc6e56b696c76ef7",
+   "file:scripts/runner_lib/db.py": "709d7c8049064ff5",
+   "file:scripts/runner_lib/loop.py": "732a1c08133496a5",
+   "file:scripts/runner_lib/procs.py": "cc4b29cd3708465f"
   },
-  "version": "19"
+  "version": "21"
  },
  "slots": {
   "includes": [
@@ -234,10 +235,10 @@
    "file:scripts/studio_lib/server.py": "04989b9add552866",
    "file:scripts/studio_lib/static/index.html": "603ea95d85253d34",
    "file:scripts/studio_lib/static/studio.css": "f13a3850ea401530",
-   "file:scripts/studio_lib/static/studio.js": "e9831cb9dd293886",
+   "file:scripts/studio_lib/static/studio.js": "9a51b7b46f5217c0",
    "file:scripts/studio_lib/static/tests_view.js": "b03778e4673a78b3"
   },
-  "version": "12"
+  "version": "13"
  },
  "tasks": {
   "includes": [
@@ -246,17 +247,18 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "cd950cc478450250",
+   "file:knowledge/tasks.md": "d574659098695679",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "67aad67444c46e5c",
+   "file:scripts/tasks.py": "b820b2395b2e4230",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
-   "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/store.py": "bc6ccbbb9f1723da",
+   "file:scripts/tasks_lib/exclusion.py": "f0343efaf9b34937",
+   "file:scripts/tasks_lib/hooks.py": "4cb324d41ea0550d",
+   "file:scripts/tasks_lib/store.py": "87ffb9d85b29c749",
    "file:scripts/tasks_lib/tiers.py": "565740628beb7aef",
-   "file:skills/tasks/SKILL.md": "d01db34d5c29f946",
+   "file:skills/tasks/SKILL.md": "58214324ed92db51",
    "skill:tasks tasks *": "bound"
   },
-  "version": "15"
+  "version": "17"
  },
  "tests": {
   "includes": [

@@ -1,13 +1,15 @@
 """Matt's workflow: a plan becomes a chain of tasks; each task is worked, gets its test wishes, its tests run, goes
 to a PR into the chain's branch and through an owner check; the chain's hand-in runs the chain's tests, fills the
-time left with other tests and opens the PR into the dev branch; the last task merges it there, no person involved.
+time left with other tests and opens the PR into the dev branch; the last three tasks merge it there (merge-dev,
+post-merge-tests, land), no person involved.
 Agents never run tests: they build and lint; the tests run here and what fails goes back to the agent's session.
 A release, made by a person, runs the tests at release on dev and brings dev into the staging branch as a version.
 
     python _echo/echo.py run mattflow plan FILE.json      make the chain's draft tasks; prints their ids as JSON
     python _echo/echo.py run mattflow pick TASK ID ...    the tests a work task's agent chose to run instead of the
                                                           project's (when those did not fit the budget)
-    python _echo/echo.py run mattflow finish-merge TASK   a merge-dev task (done or blocked) runs its finish again
+    python _echo/echo.py run mattflow finish-merge TASK   a merge-dev task of the old shape (planned before matt-flow
+                                                          26; done or blocked) runs its finish again
     python _echo/echo.py run mattflow finish-release TASK a release (done or blocked) runs its finish again
     python _echo/echo.py run tasks add "Release" --type release    a release (tier senior unless one is named)
 
@@ -19,15 +21,19 @@ Plan file: {"name": "login", "title": "Login", "unit": "the unit of work the use
 task as the section `unit`; the owner check reads it too.
 Every task becomes a `work` task, a `tests` task after it and an `owner-check` task after that (both with the field
 `work`); a task with `after` depends on the owner checks of those tasks; the last `chain-end` task depends on every
-owner check; a `merge-dev` task (tier senior) depends on the chain-end task and is the one to release.
+owner check; then a `merge-dev` task (tier senior) depends on the chain-end task, a `post-merge-tests` task on it and
+a `land` task on that (both no model, the field `merge`; merge-dev names them in its fields `post_merge` and `land`,
+`land` last): land is the chain's root, the one to release. The three hold the key `dev` (tasks.d `exclusive`), handed
+from one to the next with no gap: merges into dev go one at a time, a release (keys `dev`, `staging`) apart from them.
+plan, merge-dev's and the release's prepare refuse an installed runner older than 20 (it keeps no keys).
 Branch: chain/<name>. The owner check has its work's tier, at least middle
 (a junior's work is not checked by a junior; a direct agent and model apply to the work only, its check is
 tier middle); the chain-end task has tier
-middle; tests and tests-slow bring their own model (`own_model` in tasks.d).
+middle; tests, tests-slow, post-merge-tests and land bring their own model (`own_model` in tasks.d).
 Priority (optional, an integer from -10 to 10, default 0; the runner takes a higher one more often): "priority" of
 the plan (`{..., "priority": 1}`) is for every task without its own; a task's own (`"priority": 3`) is for its work,
-tests and owner-check tasks; the chain-end and merge-dev tasks take the highest of them all, so an urgent chain does
-not wait at the finish.
+tests and owner-check tasks; the chain-end, merge-dev, post-merge-tests and land tasks take the highest of them all,
+so an urgent chain does not wait at the finish.
 
 Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepare|finish` with JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -69,29 +75,38 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   blocks; its lines go into the section `filler`, and so does a filler that did not run. Then the PR of the chain's
   branch into the dev branch (its pre-pr check skips slow and very-slow). Slow tests run at release (the type
   release below), not in a chain.
-- merge-dev: the agent (tier senior: alone on a shared branch, it must not lose a change) merges the chain-end's PR
-  into the dev branch. One at a time: while another merge-dev task is between its prepare and its merge, prepare
-  waits. prepare: a slot on the chain's branch; the dev branch is merged into it there (a merge commit, never a
-  rebase); conflicts are left for the agent to resolve, keeping both sides. finish: the merge concluded (no merge
-  under way, nothing uncommitted, dev's commit inside, no conflict marker in the files that were in conflict) and no
-  change lost, the chain's or dev's (a file one side changed may not end as the other's version, every line either
-  side added must still be there; a file the agent names in `changed_on_purpose` is spared), or back to the agent.
-  Dev is fetched again before the tests and after them: what came in meanwhile is merged (conflicts: back to the
-  agent) and tested. The tests run when the merge moved the chain, under chain-end's rules (budget_end, too-slow
-  alone, the rounds); the filler only when the agent changed something. They are `--task`: the tests the chain owns
-  (its tasks' catalog files); a dev test over code the chain changed runs only when the filler picks it. Then the branch is pushed
-  and the PR squash-merged (merge-dev's result as the body; `--match-head-commit`: only the commit tested lands; dev
-  moving after the last fetch is closed only by branch protection, "require branches to be up to date"). Refused:
-  closed, or a permission or review a person gives: blocked; dev moved with conflicts: back to the agent; else (dev moved cleanly, a status check, git or gh failing): the finish runs
-  again after a wait (merge_retry_seconds times the attempts) in a script session, no model; 5 attempts in all, then
-  blocked. After the merge, each once: `run tests merged CHAIN --into DEV` (--conflicts when there were any), the
-  event `echo:merged-dev CHAIN COMMIT` (the PR's merge commit, from gh; dev's head when gh cannot name it), then the
-  chain's branch deleted; each step is written into the task, a failing one never undoes the merge. A PR merged
-  already, or a finish cut short: `mattflow finish-merge TASK` (done or blocked) runs the finish again, only what is
-  left.
+- merge-dev: the agent (tier senior: alone on a shared branch, it must not lose a change) merges the dev branch into
+  the chain's branch for the chain-end's PR into dev. One at a time, against a release too: the key `dev` (the
+  runner starts no task whose key another holds; a blocked one keeps holding it). prepare: a slot on the chain's
+  branch; the dev branch is merged into it there (a merge commit, never a rebase); conflicts are left for the agent to
+  resolve, keeping both sides. finish: the merge concluded (no merge under way, nothing uncommitted, dev's commit
+  inside, no conflict marker in the files that were in conflict) and no change lost, the chain's or dev's (a file one
+  side changed may not end as the other's version, every line either side added must still be there; a file the agent
+  names in `changed_on_purpose` is spared), or back to the agent. The slot stays for the two tasks after it.
+- post-merge-tests: no model; a script session in merge-dev's slot. Dev is fetched again before the tests and after
+  them: what came in meanwhile is merged (conflicts: back to merge-dev) and tested. The tests run when the merge moved
+  the chain, under chain-end's rules (budget_end, too-slow alone, the rounds: counted here, blocked here); the filler
+  only when the agent changed something. They are `--task`: the tests the chain owns (its tasks' catalog files); a dev
+  test over code the chain changed runs only when the filler picks it. Red, over the budget or too-slow: back to merge-dev with
+  the reason (its section `tests`), this task and land open again and run after it. Dev moving on 3 times during the
+  tests, or git failing: again later (as land's retries).
+- land: no model; a script session. Dev is fetched once more: moved with conflicts, back to merge-dev; moved cleanly,
+  post-merge-tests runs again first (an attempt). Then the branch is pushed and the PR squash-merged (merge-dev's
+  result as the body; `--match-head-commit`: only the commit tested lands; dev moving after the last fetch is closed
+  only by branch protection, "require branches to be up to date"). Refused: closed, or a permission or review a
+  person gives: blocked; dev moved with conflicts: back to merge-dev; else (dev moved cleanly, a status check, git or
+  gh failing): it runs again after a wait (merge_retry_seconds times the attempts); 5 attempts in all, then blocked.
+  After the merge (merge-dev's field `merged`, its slot freed), each once: `run tests merged CHAIN --into DEV`
+  (--conflicts when there were any), the event `echo:merged-dev CHAIN COMMIT` (the PR's merge commit, from gh; dev's
+  head when gh cannot name it), then the chain's branch deleted; each step is written into land, a failing one never
+  undoes the merge. A PR merged already, or a land cut short: move land to open, only what is left runs.
+- merge-dev of the old shape (a chain planned before matt-flow 27, no field `land`): the merge, the tests and the
+  landing above all in its own finish, retried in a script session; `mattflow finish-merge TASK` (done or blocked)
+  runs that finish again, only what is left.
 - release: made and released by a person (`run tasks add "Release" --type release`, tier senior by default:
-  `default_tier` in tasks.d); one at a time: another with a slot holds it, a blocked one too (the waiting task says
-  so in its section `waits`: finish that one or drop it). prepare: a slot on its own branch release/<id> made from
+  `default_tier` in tasks.d); it holds the keys `dev` and `staging` from its start until done or dropped (blocked too:
+  `run tasks show` of the next says `waits for dev held by #N`; finish that one or drop it), so releases go one at a
+  time and no merge into dev runs meanwhile. prepare: a slot on its own branch release/<id> made from
   dev (dev itself may be checked out anywhere, e.g. main in the person's checkout). Staging not in dev (a merge back
   that failed): merged in first, conflicts to the agent. The commit and the number of tests at the start are kept
   (fields start, test_count). The agent reads what came into dev since the last version, builds and lints, names the
@@ -107,8 +122,7 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   Red: back, 5 times, then blocked (a blocked count starts again). Green: the commits the release adds to dev go into
   the section `commits` (nobody reviews them); fewer tests than at the start: blocked; else the branch becomes dev
   (pushed to origin's dev; no origin: the local dev moves on; dev moved meanwhile: merged in and tested again,
-  MAX_DEV_ROUNDS, then blocked), its runs count for dev (`tests merged`) and the commit is kept (field tested). A
-  merge-dev waits from a release's prepare to that push. The tested commit is merged into the staging branch in the
+  MAX_DEV_ROUNDS, then blocked), its runs count for dev (`tests merged`) and the commit is kept (field tested). The tested commit is merged into the staging branch in the
   folder that holds it (clean, e.g. the main checkout), else in the slot (a failure there leaves the slot on its
   branch again); a conflict there aborts that merge and blocks (a person merges); then `version make` there (core:
   echo:new-version, the tag, the push, echo:version-published; the version is the tag's; nothing to release: the
@@ -132,8 +146,9 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   that passed at prepare, before the merge (a task's unfinished work is not the sync's). Green: the branches are pushed,
   each task learns what happened to its branch (section "dev merged" / "dev not merged"), the result lists the
   skipped ones and the tasks' tests red before and after, the slot or worktree it took freed (a dropped sync's: by
-  the next prepare that takes a folder), `run tasks chain ROOT synced`: the chain resumes by itself unless it was
-  suspended by hand.
+  the next prepare that takes a folder), the sync moved to done (tasks 17 keeps a handed-in task in work until its
+  finish passed; a chain is marked synced only once its sync is done), `run tasks chain ROOT synced`: the chain
+  resumes by itself unless it was suspended by hand.
 - tests-refresh: stale tests (see mattrefresh.py): a draft after a merge into dev, a script session, no model.
 The dev branch is `branches.dev` in _echo/config.json (default: the main branch): chains start from it and their
 last PR goes into it; a sync pulls it.
@@ -261,6 +276,23 @@ def plan_priority(item: dict, what: str, default: int = 0) -> int:
     return item["priority"]
 
 
+KEYS_RUNNER = 20  # the runner keeping exclusion keys, a done task's ones from its session's end into its finish
+
+
+def keys_kept(what: str) -> None:
+    """Refuses unless the tasks bundle has exclusion keys and an installed runner keeps them (KEYS_RUNNER; none
+    installed: nothing runs the tasks yet): matt-flow has no lock of its own since 26, so an older runner would merge
+    two chains into dev at once, or one during a release."""
+    try:
+        from tasks_lib import exclusion  # noqa: F401  (bundle tasks 16: the key `dev` keeps merges into dev apart)
+    except ImportError:
+        raise FlowError(f"{what} needs a newer tasks bundle (exclusion keys): `python _echo/echo.py bundle upgrade`")
+    have = bundle_version(root(), "runner")
+    if have is not None and have < KEYS_RUNNER:
+        raise FlowError(f"{what} needs the runner bundle {KEYS_RUNNER} or newer (it keeps the exclusion keys; "
+                        f"installed: {have}): `python _echo/echo.py bundle upgrade`")
+
+
 def plan(path: Path) -> dict:
     if not path.is_file():
         raise FlowError(f"plan file not found: {path}")
@@ -284,6 +316,7 @@ def plan(path: Path) -> dict:
         load_tiers(root())  # the chain-end task has a tier: refuse before a half chain is made
     except TaskError as e:
         raise FlowError(str(e)) from None
+    keys_kept("a plan")
     for t in items:
         for k in t.get("after", []):
             if k not in keys:
@@ -347,11 +380,21 @@ def plan(path: Path) -> dict:
         end_args += ["--dep", str(m["check"])]
     end = tasks(*end_args)["id"]
     tasks("section", str(end), "unit", unit)
-    merge = tasks("add", f"Merge into dev: {p.get('title') or name}", "--type", "merge-dev", "--label", label,
+    # into dev: three tasks holding the key `dev` (tasks.d), handed along with no gap from the merge to the landing
+    title = p.get("title") or name
+    merge = tasks("add", f"Merge into dev: {title}", "--type", "merge-dev", "--label", label,
                   "--field", f"chain={chain}", "--tier", MERGE_TIER, *extra, "--dep", str(end),
-                  "--body", f"Merge the PR of {chain} into the dev branch.")["id"]
-    return {"chain": chain, "end": end, "merge": merge, "tasks": made,
-            "release": f"python _echo/echo.py run tasks release {merge}"}
+                  "--body", f"Merge the dev branch into {chain} for its PR into the dev branch.")["id"]
+    tested = tasks("add", f"Tests after the merge: {title}", "--type", "post-merge-tests", "--label", label,
+                   "--field", f"chain={chain}", "--field", f"merge={merge}", *extra, "--dep", str(merge),
+                   "--body", f"The chain's tests on {chain} with the dev branch merged in.")["id"]
+    land = tasks("add", f"Land: {title}", "--type", "land", "--label", label, "--field", f"chain={chain}",
+                 "--field", f"merge={merge}", *extra, "--dep", str(tested),
+                 "--body", f"Push {chain} and squash-merge its PR into the dev branch.")["id"]
+    tasks("field", str(merge), "post_merge", str(tested))  # the new shape: its tests and its landing are tasks of their
+    tasks("field", str(merge), "land", str(land))  # own; `land` last, the mark of that shape (split)
+    return {"chain": chain, "end": end, "merge": merge, "post_merge": tested, "land": land, "tasks": made,
+            "release": f"python _echo/echo.py run tasks release {land}"}
 
 
 # --- git: the chain's branch and the slots ---
@@ -584,9 +627,15 @@ def refused(task: dict, why: str) -> bool:
     return False
 
 
+def handed(task: dict) -> bool:
+    """The agent handed the task in: the runner keeps it in work until this finish passed (tasks 17), or an older
+    tasks bundle, or a person, moved it to done."""
+    return task["status"] == "done" or bool(task.get("handed_in"))
+
+
 def finish_work(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
-    if task["status"] != "done" or not task["fields"].get("chain"):
+    if not handed(task) or not task["fields"].get("chain"):
         return
     wishes = any(s["name"] == "test wishes" for s in task["sections"])
     if wishes and task["fields"].get("stage") is None:
@@ -793,7 +842,8 @@ def run_as_agent() -> int:
     tid = int(os.environ["ECHO_TASK_SCOPE"])
     kind = tasks("show", str(tid))["type"]
     try:
-        {"tests": run_tests, "merge-dev": retry_merge, "release": retry_merge}.get(kind, run_slow)(tid)
+        {"tests": run_tests, "merge-dev": retry_merge, "release": retry_merge, "post-merge-tests": run_post,
+         "land": run_land}.get(kind, run_slow)(tid)
     except FlowError as e:
         tasks("move", str(tid), "blocked", "--reason", str(e)[-500:])
     return 0
@@ -866,7 +916,7 @@ def pr_state(url: str) -> str:
 
 def finish_check(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
-    if task["status"] != "done":
+    if not handed(task):
         return
     work = work_of(task)
     if work is None:
@@ -925,7 +975,7 @@ def prepare_end(data: dict) -> dict:
 def finish_end(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
     slot = task["fields"].get("slot")
-    if task["status"] != "done" or not slot:
+    if not handed(task) or not slot:
         return
     cwd = Path(slot)
     if not uncommitted(task, cwd):
@@ -942,12 +992,13 @@ def finish_end(data: dict) -> None:
         echo("slots", "release", "--force", cwd=cwd, check=False)
 
 
-def hand_in_tests(task: dict, cwd: Path, fill: bool = True) -> bool:
-    """The hand-in rules (chain-end's, and merge-dev's after a merge changed the chain): the chain's tests (`--task`
-    against the dev branch, named), fast and medium only, within budget_end; only too-slow: each runs again alone;
-    over the budget, too-slow alone or red: back to the agent (or blocked after their rounds). Green: the filler in
-    the time left (fill=False: none). True when green."""
-    tid = str(task["id"])
+def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = None) -> bool:
+    """The hand-in rules (chain-end's, and post-merge-tests' after a merge changed the chain): the chain's tests
+    (`--task` against the dev branch, named), fast and medium only, within budget_end; only too-slow: each runs again
+    alone; over the budget, too-slow alone or red: back to the agent of `to` (default: `task`; post-merge-tests: its
+    merge-dev, give_back), or `task` blocked after its rounds (counted on `task`). Green: the filler in the time left
+    (fill=False: none). True when green."""
+    tid, to = str(task["id"]), to or task
     budget = float(config().get("budget_end", BUDGET_END))
     began = time.monotonic()
     left = lambda: budget - (time.monotonic() - began)  # noqa: E731
@@ -965,7 +1016,7 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True) -> bool:
             tasks("move", tid, "blocked", "--reason", f"the chain's tests went over {budget:g}s {rounds} times: a "
                   "person decides (faster tests, a larger budget_end, or fewer tests in the chain)")
         else:
-            send_back(task["id"], "tests", f"The chain's tests (fast and medium) took over {budget:g}s together and "
+            give_back(to, "tests", f"The chain's tests (fast and medium) took over {budget:g}s together and "
                       "were killed. The chain owns its tests: make them (or the code they run) faster, never skip or "
                       "loosen one, commit, then move the task to done again:\n" + out[-TAIL:])
         return False
@@ -977,7 +1028,7 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True) -> bool:
             tasks("move", tid, "blocked", "--reason", f"the chain's tests came back only too-slow {rounds} times, "
                   "also run alone: other tasks loading the machine can do that; a person looks first")
         else:
-            send_back(task["id"], "tests", "The chain's tests are too-slow, also when run again alone (what each run "
+            give_back(to, "tests", "The chain's tests are too-slow, also when run again alone (what each run "
                       "gave is below). Other tasks run on this machine beside the hand-in, so this can be load: when "
                       "the test is not slow by its code, say so in your result; it goes to a person when it comes "
                       "back again. " + FIX + out[-TAIL:])
@@ -988,9 +1039,9 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True) -> bool:
         if rounds >= MAX_TEST_ROUNDS:
             tasks("move", tid, "blocked", "--reason", f"the tests failed {rounds} times")
         else:
-            send_back(task["id"], "tests", "The chain's tests fail. " + FIX + out[-TAIL:])
+            give_back(to, "tests", "The chain's tests fail. " + FIX + out[-TAIL:])
         return False
-    settled(task, "tests")
+    settled(to, "tests")
     if fill:
         fill_end(task, cwd, base, left())
     return True
@@ -1183,8 +1234,12 @@ def merge_input(task: dict, cwd: Path, url: str, files: list[str]) -> str:
                 "\n".join(f"- {f}" for f in files) + "\n" + RESOLVE + "Then conclude the merge with a commit.\n")
     else:
         what = f"{dev} is merged into {chain} in this folder without conflicts (or it had nothing new).\n"
-    return (f"You bring the chain {chain} into {dev}: its PR {url} is merged for you when you hand in and no person "
-            f"looks at it, so nothing may be lost. Work only in the folder {cwd} (branch {chain}).\n" + what +
+    after = task["fields"].get("post_merge")
+    landed = (f"after you hand in, task #{after} runs the chain's tests and task #{task['fields'].get('land')} merges "
+              f"its PR {url}; no person looks at it" if split(task) else
+              f"its PR {url} is merged for you when you hand in and no person looks at it")
+    return (f"You bring the chain {chain} into {dev}: {landed}, so nothing may be lost. Work only in the folder {cwd} "
+            f"(branch {chain}).\n" + what +
             "Build the project, run its checks and `python _echo/echo.py run tests lint`; fix what the merge broke "
             "and commit. Do not push, do not merge the PR, do not rebase or reset, and do not run the tests: when the "
             f"merge changed the chain, its tests (fast and medium) run after you hand in, within {budget:g}s, and "
@@ -1196,22 +1251,6 @@ def merge_input(task: dict, cwd: Path, url: str, files: list[str]) -> str:
             f"what you found and did (each conflict and how you resolved it), `{run} section {tid} result \"...\"`, "
             f"then `{run} move {tid} done`. When you cannot resolve it without losing a side's change: "
             f"`{run} move {tid} blocked --reason \"...\"` (a person decides).\n")
-
-
-HOLDING = ("work", "repeat", "done")  # with a slot: a merge-dev task between its prepare and its merge
-
-
-def merge_holder(task: dict) -> dict | None:
-    """Another merge-dev task merging into dev now: prepared (it has a slot), not merged yet, not blocked or dropped
-    (done but not merged: its finish runs, or was cut short: `mattflow finish-merge`). One at a time: two chains
-    tested against the same dev must not both land unseen by each other. An open one (a retry waiting, or one moved
-    back from blocked) holds only against a later id: two of them never wait for each other."""
-    for t in tasks("list", "--type", "merge-dev") or []:
-        f = t["fields"]
-        if t["id"] != task["id"] and f.get("slot") and not f.get("merged") and \
-                (t["status"] in HOLDING or t["status"] == "open" and int(t["id"]) < int(task["id"])):
-            return t
-    return None
 
 
 def script_session(task: dict, cwd: Path | str, why: str, wait: float) -> dict:
@@ -1226,13 +1265,8 @@ def prepare_merge(data: dict) -> dict:
     chain = task["fields"].get("chain")
     if not chain:
         return {}
-    holder = merge_holder(task)
-    if holder:
-        return {"wait": f"merge-dev #{holder['id']} is merging into the dev branch"}
-    release = None if task["fields"].get("merged") else release_gate(task)
-    if release:
-        return {"wait": f"release #{release['id']} tests the dev branch for staging"}
-    end, url = chain_pr(task)
+    keys_kept("a merge into dev")
+    end, url = chain_pr(task)  # one at a time, against a release too: the key `dev` (tasks.d), the runner keeps it
     if not url:
         raise FlowError(f"no PR of {chain} into the dev branch to merge (the chain-end task"
                         + (f" #{end['id']}" if end else "") + " has none)")
@@ -1273,6 +1307,10 @@ def finish_again(tid: str) -> None:
         raise FlowError(f"#{tid} is not a merge-dev task")
     if task["status"] not in ("done", "blocked"):
         raise FlowError(f"#{tid} is {task['status']}: only a done or blocked merge-dev task is finished again")
+    if split(task):  # planned with its tests and its landing as tasks: those run again by a move
+        raise FlowError(f"#{tid} hands its merge to task #{task['fields'].get('post_merge')} (tests) and task "
+                        f"#{task['fields']['land']} (land): move the one to run again to open (`python _echo/echo.py "
+                        f"run tasks move ID open`)")
     set_field(task, "retry", {"why": "by hand", "wait": 0})
     tasks("move", tid, "open")
     print(f"#{tid}: its finish runs again when the runner takes it")
@@ -1373,12 +1411,22 @@ NO_AGENT = re.compile(r"(?i)\b(401|403|forbidden|permission|not authori[sz]ed|au
 
 def finish_merge(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
-    if task["status"] != "done":
+    if not handed(task):
         return
     tid, chain = str(task["id"]), task["fields"]["chain"]
     _, url = chain_pr(task)
     if not url:
         tasks("move", tid, "blocked", "--reason", f"no PR of {chain} into the dev branch to merge")
+        return
+    if split(task):  # its tests (post-merge-tests) and its landing (land) are tasks of their own
+        if task["fields"].get("merged") or pr_state(url) == "MERGED":
+            return
+        slot = task["fields"].get("slot")
+        if not slot:  # post-merge-tests would test and land a fresh folder: without the merge, never checked
+            tasks("move", tid, "blocked", "--reason", f"no folder of the merge (field slot): the merge of {chain} is "
+                  f"not to be found; a person decides (`python _echo/echo.py run tasks move {tid} open` merges again)")
+            return
+        merge_ready(task, Path(slot))
         return
     if not task["fields"].get("merged"):
         state = pr_state(url)
@@ -1409,55 +1457,95 @@ def finish_merge(data: dict) -> None:
     after_merge(task, url)
 
 
-def tested_on_dev(task: dict, cwd: Path) -> bool:
+def tested_on_dev(task: dict, cwd: Path, tester: dict | None = None) -> bool:
     """The dev branch is inside the chain's branch and the chain's tests are green on it. Dev is fetched before the
     tests and again after them: what came in meanwhile is merged and the tests run again (MAX_DEV_ROUNDS, then later);
     conflicts go back to the agent. The tests run when the chain moved from `before` and HEAD was not tested yet;
-    the filler only when the agent changed something (conflicts, or commits past the merge): chain-end filled already."""
+    the filler only when the agent changed something (conflicts, or commits past the merge): chain-end filled already.
+    `task` is the merge-dev task (its fields: before, merge_head, tested); `tester` the task the tests run in (its
+    post-merge-tests task: the rounds and the retries are its own; default: `task`)."""
+    tester = tester or task
     for _ in range(MAX_DEV_ROUNDS):
         files = bring_dev(task, cwd)
         if files:
-            send_back(task["id"], "merge", f"{dev_branch()} moved on and is merged into the chain again, with "
-                      "conflicts in:\n" + "\n".join(files) + "\n" + RESOLVE + "Build, lint, commit, then move the task "
-                      "to done again.")
+            give_back(task, "merge", f"{dev_branch()} moved on and is merged into the chain again, with conflicts "
+                      "in:\n" + "\n".join(files) + "\n" + RESOLVE + "Build, lint, commit, then move the task to done "
+                      "again.")
             return False
         head = git("rev-parse", "HEAD", cwd=cwd)
-        if head != task["fields"].get("before") and task["fields"].get("tested") != head:
+        if untested(task, head):
             agent = bool(task["fields"].get("conflicts")) or head != task["fields"].get("merge_head")
-            if not hand_in_tests(task, cwd, fill=agent):
+            if not hand_in_tests(tester, cwd, fill=agent, to=task):
                 return False
             set_field(task, "tested", head)
         if contains(cwd, git("rev-parse", chain_base(cwd, dev_branch()), cwd=cwd)):
             return True
-    later(task, f"the dev branch moved on {MAX_DEV_ROUNDS} times while the chain's tests ran")
+    later(tester, f"the dev branch moved on {MAX_DEV_ROUNDS} times while the chain's tests ran",
+          "" if tester is task else "the chain's tests could not finish on the dev branch")
     return False
 
 
-def attempt(task: dict, why: str) -> bool:
-    """One more failed merge attempt; True when that was the MAX_PR-th: the task is blocked."""
+def untested(merge: dict, head: str) -> bool:
+    """The chain moved from what it handed in (`before`: a merge of dev, the agent's commits) and `head` was not
+    tested since: the chain's tests run on it before it lands."""
+    return head != merge["fields"].get("before") and merge["fields"].get("tested") != head
+
+
+def split(merge: dict) -> bool:
+    """A merge-dev task planned with its tests and its landing as tasks of their own (post-merge-tests, land): its
+    field `land`, which plan writes last, so a plan cut short between its fields reads as the old shape only."""
+    return merge.get("type") == "merge-dev" and bool(merge["fields"].get("land"))
+
+
+def give_back(task: dict, name: str, text: str) -> None:
+    """The work goes back to `task`'s agent (send_back). A merge-dev task planned with its tests and its landing as
+    tasks (split): those open again too, to run after it is done again (back_to_merge)."""
+    if split(task):
+        back_to_merge(task, name, text)
+    else:
+        send_back(task["id"], name, text)
+
+
+def back_to_merge(merge: dict, name: str, text: str) -> None:
+    """The merge goes back to merge-dev's agent; its post-merge-tests and land tasks open again (done ones too; not
+    one open, a draft, dropped or closed), so each runs again in its turn after the merge is done again, never before
+    it. They keep the key `dev` meanwhile."""
+    send_back(merge["id"], name, text)
+    for field in ("post_merge", "land"):
+        tid = merge["fields"].get(field)
+        if tid and tasks("show", str(tid))["status"] not in ("open", "draft", "dropped", "closed"):
+            tasks("move", str(tid), "open")
+
+
+def attempt(task: dict, why: str, what: str = "") -> bool:
+    """One more failed merge attempt; True when that was the MAX_PR-th: the task is blocked (`what` failed, default:
+    the PR's merge)."""
     attempts = task["fields"].get("merge_attempts", 0) + 1
     set_field(task, "merge_attempts", attempts)
     if attempts >= MAX_PR:
         tasks("section", str(task["id"]), "merge", why[-TAIL:])
-        tasks("move", str(task["id"]), "blocked", "--reason", f"the PR could not be merged {attempts} times")
+        tasks("move", str(task["id"]), "blocked", "--reason", f"{what or 'the PR could not be merged'} {attempts} "
+              "times")
         return True
     return False
 
 
-def later(task: dict, why: str) -> None:
-    """Nothing for the agent to do: the finish runs again after a wait, in a script session (no model)."""
-    if attempt(task, why):
+def later(task: dict, why: str, what: str = "") -> None:
+    """Nothing for the agent to do: the finish (a post-merge-tests or land task: the task) runs again after a wait,
+    in a script session (no model)."""
+    if attempt(task, why, what):
         return
     wait = float(config().get("merge_retry_seconds", MERGE_RETRY)) * task["fields"].get("merge_attempts", 1)
     set_field(task, "retry", {"why": why[-TAIL:], "wait": min(wait, 600.0)})
     tasks("move", str(task["id"]), "open")
 
 
-def merge_refused(task: dict, cwd: Path, url: str, why: str) -> None:
+def merge_refused(task: dict, cwd: Path, url: str, why: str, merge: dict | None = None) -> None:
     """The PR was not merged. Closed, or a refusal a person fixes (permission, a review): blocked at once. Dev moved
     on with conflicts: back to the agent. Dev moved on cleanly, or anything else (a status check, gh failing): the
-    finish runs again later without the agent (the clean merge is tested then)."""
-    tid = str(task["id"])
+    finish runs again later without the agent (the clean merge is tested then). `task` is the one merging (merge-dev
+    of the old shape, or land), `merge` the merge-dev task (default: `task`)."""
+    tid, merge = str(task["id"]), merge or task
     if pr_state(url) == "CLOSED":
         tasks("move", tid, "blocked", "--reason", f"the PR {url} is closed: a person decides")
         return
@@ -1466,13 +1554,13 @@ def merge_refused(task: dict, cwd: Path, url: str, why: str) -> None:
         tasks("move", tid, "blocked", "--reason", "the merge was refused for a reason a person fixes (see `merge`)")
         return
     try:
-        files = bring_dev(task, cwd)
+        files = bring_dev(merge, cwd)
     except FlowError as e:
         later(task, f"{why}\n{e}")
         return
     if files:
         if not attempt(task, why):
-            send_back(task["id"], "merge", "The PR could not be merged:\n" + why[-TAIL:] + f"\n\n{dev_branch()} moved "
+            give_back(merge, "merge", "The PR could not be merged:\n" + why[-TAIL:] + f"\n\n{dev_branch()} moved "
                       "on and is merged into the chain again, with conflicts in:\n" + "\n".join(files) + "\n" + RESOLVE
                       + "Build, lint, commit, then move the task to done again.")
         return
@@ -1517,15 +1605,17 @@ def merge_commit(url: str) -> str:
         return ""
 
 
-def after_merge(task: dict, url: str) -> None:
-    """What follows the merge into dev, each step once (`mattflow finish-merge` runs what a cut finish left): the
+def after_merge(task: dict, url: str, merge: dict | None = None) -> None:
+    """What follows the merge into dev, each step once (a land task moved to open, or `mattflow finish-merge` for a
+    merge-dev of the old shape, runs what a cut one left; `task` keeps the steps, `merge` the merge-dev task): the
     actuality merge (`tests merged CHAIN --into DEV`, --conflicts when the merge had any), the event
     `echo:merged-dev CHAIN COMMIT` (COMMIT: the PR's merge commit; dev's head just fetched when gh cannot name it;
     neither known: not fired, written down), then the chain's branch deleted. Each step is written into the task; a
     failing one never undoes the merge."""
     tid, chain, dev, main = str(task["id"]), task["fields"]["chain"], dev_branch(), root()
+    again = f"run tasks move {tid} open" if task.get("type") == "land" else f"run mattflow finish-merge {tid}"
     if has_tests() and not task["fields"].get("actuality"):
-        conflicts = ("--conflicts",) if task["fields"].get("conflicts") else ()
+        conflicts = ("--conflicts",) if (merge or task)["fields"].get("conflicts") else ()
         r = echo("tests", "merged", chain, "--into", dev, *conflicts, check=False)
         if r.returncode != 0:
             tasks("section", tid, "actuality", "`run tests merged` failed; the merge stands:\n"
@@ -1539,8 +1629,8 @@ def after_merge(task: dict, url: str) -> None:
                                    encoding="utf-8")
                 if r.returncode != 0:
                     tasks("section", tid, "merged-dev", f"{MERGED_DEV} not fired: gh did not name the merge commit and "
-                          f"fetching {dev} failed; the merge stands. When fixed: `python _echo/echo.py run mattflow "
-                          f"finish-merge {tid}`\n" + (r.stderr or r.stdout).strip()[-TAIL:])
+                          f"fetching {dev} failed; the merge stands. When fixed: `python _echo/echo.py {again}`\n"
+                          + (r.stderr or r.stdout).strip()[-TAIL:])
                     return
             commit = git("rev-parse", f"origin/{dev}" if has_origin(main) else dev, cwd=main)
             note = f" (gh did not name the merge commit: {dev}'s head after the merge)"
@@ -1560,6 +1650,144 @@ def after_merge(task: dict, url: str) -> None:
         git("push", "-q", "origin", "--delete", chain, cwd=main, check=False)
     if not worktree_of(chain):
         git("branch", "-D", chain, cwd=main, check=False)
+
+
+# --- types: post-merge-tests, land (after merge-dev; each holds the key `dev`, handed on with no gap) ---
+
+def old_shape(task: dict, merge: dict) -> bool:
+    """merge-dev without the field `land` (a plan cut short before it): it merges, tests and lands in its own finish;
+    this task has nothing to do and is done."""
+    if split(merge):
+        return False
+    tasks("section", str(task["id"]), "result", f"merge-dev #{merge['id']} has no field land: it tests and lands the "
+          "chain in its own finish")
+    tasks("move", str(task["id"]), "done")
+    return True
+
+
+def merge_of(task: dict) -> dict:
+    """The merge-dev task of a post-merge-tests or land task (its field `merge`)."""
+    mid = task["fields"].get("merge")
+    if not mid:
+        raise FlowError(f"#{task['id']} names no merge-dev task (field merge)")
+    return tasks("show", str(mid))
+
+
+def landed(merge: dict, url: str) -> bool:
+    """The chain's PR is in dev already: merged by its land task, by a person, or by a merge cut short."""
+    return bool(merge["fields"].get("merged")) or bool(url) and pr_state(url) == "MERGED"
+
+
+def prepare_after(data: dict) -> dict:
+    """post-merge-tests and land: a script session (no model). The folder of merge-dev's chain is held (its slot, or
+    one reserved again: all taken, wait); post-merge-tests runs in it, land in the root (it frees that slot)."""
+    task = data["task"]
+    merge = merge_of(task)
+    chain = merge["fields"]["chain"]
+    _, url = chain_pr(merge)
+    cwd: Path | str = root()
+    if not landed(merge, url):
+        cwd = slot_for(f"merge{merge['id']}", chain, dev_branch())
+        if isinstance(cwd, str):
+            return {"wait": cwd}
+        if merge["fields"].get("slot") != str(cwd):
+            set_field(merge, "slot", str(cwd))
+    if task["type"] == "land":
+        cwd = root()
+    return {"agent": "script", "model": str(TESTS_AGENT), "cwd": str(cwd), "input": task["type"]}
+
+
+def pause(task: dict) -> None:
+    """A retry's wait (later), then the retry is gone."""
+    retry = task["fields"].get("retry")
+    if retry:
+        time.sleep(max(0.0, float(retry.get("wait", 0))))
+        tasks("field", str(task["id"]), "retry", "--remove")
+
+
+def run_post(tid: int) -> None:
+    """post-merge-tests: the chain's tests on merge-dev's merge, as merge-dev's finish ran them before (tested_on_dev:
+    dev fetched again, the hand-in rules and budgets). Red, over the budget or too-slow: back to merge-dev with the
+    reason, this task and land open again (back_to_merge); the rounds are this task's. Green: done."""
+    task = tasks("show", str(tid))
+    pause(task)
+    merge = merge_of(task)
+    if old_shape(task, merge):
+        return
+    _, url = chain_pr(merge)
+    if landed(merge, url):
+        tasks("section", str(tid), "result", "The PR is in the dev branch already: nothing to test")
+        tasks("move", str(tid), "done")
+        return
+    cwd = Path(merge["fields"]["slot"])
+    try:
+        if not tested_on_dev(merge, cwd, tester=task):
+            return
+    except FlowError as e:  # git failing (the network, most likely): nothing for the agent to fix
+        later(task, str(e), "the chain's tests could not run on the dev branch")
+        return
+    head = git("rev-parse", "HEAD", cwd=cwd)
+    tasks("section", str(tid), "result", f"The chain's tests passed on {head[:12]}" if merge["fields"].get("tested")
+          == head else f"Nothing to test: {head[:12]} is what the chain handed in")
+    tasks("move", str(tid), "done")
+
+
+def run_land(tid: int) -> None:
+    """land: dev fetched once more (moved with conflicts: back to merge-dev; moved cleanly: the tests run again
+    first), then the push and the squash merge of the tested commit (merge_pr); a refusal as merge_refused, retries
+    on this task. Merged: merge-dev's slot freed, after_merge (each step once), done."""
+    task = tasks("show", str(tid))
+    pause(task)
+    merge = merge_of(task)
+    if old_shape(task, merge):
+        return
+    chain = merge["fields"]["chain"]
+    _, url = chain_pr(merge)
+    if not url:
+        tasks("move", str(tid), "blocked", "--reason", f"no PR of {chain} into the dev branch to merge")
+        return
+    if not merge["fields"].get("merged"):
+        state = pr_state(url)
+        if state == "CLOSED":
+            tasks("move", str(tid), "blocked", "--reason", f"the PR {url} is closed: a person decides")
+            return
+        if state != "MERGED":
+            cwd = Path(merge["fields"]["slot"])
+            try:
+                files = bring_dev(merge, cwd)
+                if files:
+                    back_to_merge(merge, "merge", f"{dev_branch()} moved on after the chain's tests and is merged into "
+                                  "the chain again, with conflicts in:\n" + "\n".join(files) + "\n" + RESOLVE +
+                                  "Build, lint, commit, then move the task to done again.")
+                    return
+                if untested(merge, git("rev-parse", "HEAD", cwd=cwd)):
+                    retest(task, merge)
+                    return
+                why = merge_pr(merge, cwd, url)
+            except FlowError as e:  # git or gh failed (the network, most likely): nothing for the agent to fix
+                later(task, str(e))
+                return
+            if why:
+                merge_refused(task, cwd, url, why, merge)
+                return
+        set_field(merge, "merged", True)
+        slot = merge["fields"].get("slot")
+        if slot and Path(slot).exists():
+            echo("slots", "release", "--force", cwd=Path(slot), check=False)
+        if slot:
+            tasks("field", str(merge["id"]), "slot", "--remove")
+    after_merge(task, url, merge)
+    tasks("section", str(tid), "result", f"{chain} is merged into {dev_branch()}: {url}")
+    tasks("move", str(tid), "done")
+
+
+def retest(land: dict, merge: dict) -> None:
+    """Dev moved on cleanly after the tests: they run again on the new merge before it lands (post-merge-tests and
+    this task open again; an attempt: dev moving on and on blocks after MAX_PR)."""
+    if attempt(land, f"{dev_branch()} moved on after the chain's tests, each time before the merge"):
+        return
+    tasks("move", str(merge["fields"]["post_merge"]), "open")
+    tasks("move", str(land["id"]), "open")
 
 
 # --- type: release ---
@@ -1583,34 +1811,6 @@ def release_branch(task: dict) -> str:
     """The release's own branch, made from dev in its slot: dev itself may be checked out anywhere (a person's
     checkout on main when dev is main), and a release blocked or dropped never leaves its commits in another's folder."""
     return f"release/{task['id']}"
-
-
-def release_holder(task: dict) -> dict | None:
-    """Another release with a slot, not finished: one release at a time. A blocked one holds too: its commits and
-    its tested commit wait for `mattflow finish-release`, and two releases must never both reach staging."""
-    for t in tasks("list", "--type", "release") or []:
-        if t["id"] != task["id"] and t["fields"].get("slot") and t["status"] in (*HOLDING, "open", "blocked"):
-            return t
-    return None
-
-
-def release_gate(task: dict) -> dict | None:
-    """A release between its prepare and the push of its tested commit to dev: a merge into dev meanwhile would make
-    it merge dev and run its whole gate again (MAX_DEV_ROUNDS, then blocked). An open one holds only against a later
-    id, as merge_holder; a blocked one does not hold chains back."""
-    for t in tasks("list", "--type", "release") or []:
-        f = t["fields"]
-        if f.get("slot") and not f.get("tested") and \
-                (t["status"] in HOLDING or t["status"] == "open" and int(t["id"]) < int(task["id"])):
-            return t
-    return None
-
-
-def waiting(task: dict, why: str) -> dict:
-    """A wait a person must end: written into the task (section `waits`) as well as the runner's log."""
-    if section(task, "waits") != why:
-        tasks("section", str(task["id"]), "waits", why)
-    return {"wait": why}
 
 
 def branch_of(cwd: Path) -> str:
@@ -1693,23 +1893,14 @@ def release_input(task: dict, cwd: Path, dev: str, staging: str, conflicts: list
 
 
 def prepare_release(data: dict) -> dict:
-    task = data["task"]
-    holder = release_holder(task)
-    if holder and holder["status"] == "blocked":
-        return waiting(task, f"release #{holder['id']} is blocked and holds its slot: finish it (`{FINISH} "
-                             f"{holder['id']}`) or drop it (`python _echo/echo.py run tasks move {holder['id']} "
-                             "dropped --reason ...`)")
-    if holder:
-        return {"wait": f"release #{holder['id']} is under way"}
-    merging_dev = merge_holder(task)
-    if merging_dev:
-        return {"wait": f"merge-dev #{merging_dev['id']} is merging into the dev branch"}
+    task = data["task"]  # one at a time, apart from merges into dev: the keys `dev` and `staging` (tasks.d)
+    keys_kept("a release")
     dev = dev_branch()
     cwd = slot_for(f"release{task['id']}", release_branch(task), dev)
     if isinstance(cwd, str):
         return {"wait": cwd}
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
-    if section(task, "waits"):
+    if section(task, "waits"):  # written by a matt-flow before 26, when a release waited in its prepare
         tasks("section", str(task["id"]), "waits", "--remove")
     retry = task["fields"].get("retry")
     if retry:  # `mattflow finish-release`: the finish again, no agent
@@ -1769,7 +1960,7 @@ def block(task: dict, why: str) -> None:
 def finish_release(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
     slot = task["fields"].get("slot")
-    if task["status"] != "done" or not slot or task["fields"].get("released"):
+    if not handed(task) or not slot or task["fields"].get("released"):
         return
     tid, cwd, dev, branch = str(task["id"]), Path(slot), dev_branch(), release_branch(task)
     on = branch_of(cwd)
@@ -2358,7 +2549,7 @@ def tell_tasks(task: dict, kept: dict[str, list[str]]) -> None:
 
 def finish_sync(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
-    if task["status"] != "done" or not task["fields"].get("dev"):
+    if not handed(task) or not task["fields"].get("dev"):
         return
     tid = task["id"]
     left = sync_left(task)
@@ -2385,6 +2576,8 @@ def finish_sync(data: dict) -> None:
         return
     tell_tasks(task, kept)
     release_sync(task)
+    if task["status"] != "done":  # handed in (tasks 17): the store marks a chain synced only after its sync's done
+        tasks("move", str(tid), "done")
     tasks("chain", str(task["fields"]["sync_of"]), "synced")
 
 
@@ -2394,6 +2587,7 @@ STEPS = {("work", "prepare"): prepare_work, ("work", "finish"): finish_work,
          ("tests-slow", "prepare"): prepare_slow,
          ("chain-end", "prepare"): prepare_end, ("chain-end", "finish"): finish_end,
          ("merge-dev", "prepare"): prepare_merge, ("merge-dev", "finish"): finish_merge,
+         ("post-merge-tests", "prepare"): prepare_after, ("land", "prepare"): prepare_after,
          ("release", "prepare"): prepare_release, ("release", "finish"): finish_release,
          ("sync", "prepare"): prepare_sync, ("sync", "finish"): finish_sync}
 

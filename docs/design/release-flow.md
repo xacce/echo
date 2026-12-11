@@ -92,10 +92,17 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - As built (#53): three tasks after chain-end instead of one, each holding the exclusion key `dev` (a type key in
   matt-flow's tasks.d; docs/design/exclusion.md). A key is handed along dependencies with no gap, so the key is
   held from merge-dev's start to land's done, and the runner starts no other holder of `dev` meanwhile: no prepare
-  waits, no lock read from the tasks' fields. A blocked one keeps holding (finish it or drop it).
+  waits, no lock read from the tasks' fields. A blocked one keeps holding (finish it or drop it): before #53 a
+  blocked merge-dev held nothing and a blocked release held no chain back; now one blocked merge-dev,
+  post-merge-tests or land (five refusals of a flaky status check are enough), or one blocked release, stops every
+  merge into dev in the project until a person acts: fix the cause and `run tasks move ID open`, or `run tasks move
+  ID dropped`. A release holds `dev` through its staging merge and `version make` too, not only up to its push to
+  dev: chains wait longer. plan, merge-dev's and the release's prepare refuse a tasks bundle without exclusion keys
+  or an installed runner older than 20 (matt-flow has no lock of its own any more).
   - `merge-dev` (agent, tier senior): merges dev into the chain's branch in its slot, resolves conflicts keeping
-    both sides; its finish is only the concluded-merge and lost-change check (back to the agent). Fields `tests`
-    and `land` name the two tasks after it; the slot stays for them.
+    both sides; its finish is only the concluded-merge and lost-change check (back to the agent; no slot: blocked). Fields
+    `post_merge` and `land` name the two tasks after it, `land` written last: it marks the shape, so a plan cut
+    short between them is the old shape; the slot stays for them.
   - `post-merge-tests` (no model, a script session in merge-dev's slot): the tests above (dev fetched before and
     after, `--task`, chain-end's rules and budgets, filler only when the agent changed something). Red, over the
     budget or too-slow: back to merge-dev with the reason (its section `tests`), post-merge-tests and land open again
@@ -105,8 +112,8 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
     above (counted on land), then merge-dev's slot freed, `run tests merged`, `echo:merged-dev`, the branch
     deleted. A land cut short or blocked runs again when moved to open, only what is left. Land is the chain's root:
     `run tasks release <land id>`.
-  - Chains planned before keep their single merge-dev, which still does it all in its finish (`finish-merge` stays
-    for it) and holds `dev` too.
+  - Chains planned before (no field `land`) keep their single merge-dev, which still does it all in its finish
+    (`finish-merge` stays for it) and holds `dev` too.
 
 ### Release (task type `release`)
 

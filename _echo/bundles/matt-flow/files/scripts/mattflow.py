@@ -22,9 +22,10 @@ task as the section `unit`; the owner check reads it too.
 Every task becomes a `work` task, a `tests` task after it and an `owner-check` task after that (both with the field
 `work`); a task with `after` depends on the owner checks of those tasks; the last `chain-end` task depends on every
 owner check; then a `merge-dev` task (tier senior) depends on the chain-end task, a `post-merge-tests` task on it and
-a `land` task on that (both no model, the field `merge`; merge-dev names them in its fields `tests` and `land`): land
-is the chain's root, the one to release. The three hold the key `dev` (tasks.d `exclusive`), handed from one to the
-next with no gap: merges into dev go one at a time, a release (keys `dev`, `staging`) apart from them.
+a `land` task on that (both no model, the field `merge`; merge-dev names them in its fields `post_merge` and `land`,
+`land` last): land is the chain's root, the one to release. The three hold the key `dev` (tasks.d `exclusive`), handed
+from one to the next with no gap: merges into dev go one at a time, a release (keys `dev`, `staging`) apart from them.
+plan, merge-dev's and the release's prepare refuse an installed runner older than 20 (it keeps no keys).
 Branch: chain/<name>. The owner check has its work's tier, at least middle
 (a junior's work is not checked by a junior; a direct agent and model apply to the work only, its check is
 tier middle); the chain-end task has tier
@@ -99,7 +100,7 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   (--conflicts when there were any), the event `echo:merged-dev CHAIN COMMIT` (the PR's merge commit, from gh; dev's
   head when gh cannot name it), then the chain's branch deleted; each step is written into land, a failing one never
   undoes the merge. A PR merged already, or a land cut short: move land to open, only what is left runs.
-- merge-dev of the old shape (a chain planned before matt-flow 26, no field `tests`): the merge, the tests and the
+- merge-dev of the old shape (a chain planned before matt-flow 26, no field `land`): the merge, the tests and the
   landing above all in its own finish, retried in a script session; `mattflow finish-merge TASK` (done or blocked)
   runs that finish again, only what is left.
 - release: made and released by a person (`run tasks add "Release" --type release`, tier senior by default:
@@ -215,18 +216,12 @@ def root() -> Path:
 
 
 def echo(*args: str, cwd: Path | None = None, env: dict | None = None, check: bool = True):
-    """`echo.py run NAME ARGS` in `cwd` (a project's or slot's root), done as echo.py does it: the script with ECHO_ROOT,
-    without echo.py's own process and its `git rev-parse` (a chain makes hundreds of these calls)."""
     e = {**os.environ, "PYTHONIOENCODING": "utf-8", **(env or {})}
     e.pop("ECHO_TASK_SCOPE", None)
+    e.pop("ECHO_ROOT", None)
     where = cwd or root()
-    script = where / "_echo" / "scripts" / f"{args[0]}.py"
-    if script.exists():
-        cmd, e["ECHO_ROOT"] = [sys.executable, str(script), *args[1:]], str(where)
-    else:  # echo.py says what is missing
-        cmd = [sys.executable, str(where / "_echo" / "echo.py"), "run", *args]
-        e.pop("ECHO_ROOT", None)
-    r = subprocess.run(cmd, cwd=where, capture_output=True, text=True, encoding="utf-8", env=e)
+    r = subprocess.run([sys.executable, str(where / "_echo" / "echo.py"), "run", *args], cwd=where,
+                       capture_output=True, text=True, encoding="utf-8", env=e)
     if check and r.returncode != 0:
         raise FlowError(f"{' '.join(args[:2])}: {(r.stdout + r.stderr).strip()}")
     return r
@@ -280,6 +275,23 @@ def plan_priority(item: dict, what: str, default: int = 0) -> int:
     return item["priority"]
 
 
+KEYS_RUNNER = 20  # the runner keeping exclusion keys, a done task's ones from its session's end into its finish
+
+
+def keys_kept(what: str) -> None:
+    """Refuses unless the tasks bundle has exclusion keys and an installed runner keeps them (KEYS_RUNNER; none
+    installed: nothing runs the tasks yet): matt-flow has no lock of its own since 26, so an older runner would merge
+    two chains into dev at once, or one during a release."""
+    try:
+        from tasks_lib import exclusion  # noqa: F401  (bundle tasks 16: the key `dev` keeps merges into dev apart)
+    except ImportError:
+        raise FlowError(f"{what} needs a newer tasks bundle (exclusion keys): `python _echo/echo.py bundle upgrade`")
+    have = bundle_version(root(), "runner")
+    if have is not None and have < KEYS_RUNNER:
+        raise FlowError(f"{what} needs the runner bundle {KEYS_RUNNER} or newer (it keeps the exclusion keys; "
+                        f"installed: {have}): `python _echo/echo.py bundle upgrade`")
+
+
 def plan(path: Path) -> dict:
     if not path.is_file():
         raise FlowError(f"plan file not found: {path}")
@@ -303,10 +315,7 @@ def plan(path: Path) -> dict:
         load_tiers(root())  # the chain-end task has a tier: refuse before a half chain is made
     except TaskError as e:
         raise FlowError(str(e)) from None
-    try:
-        from tasks_lib import exclusion  # noqa: F401  (bundle tasks 16: the key `dev` keeps merges into dev apart)
-    except ImportError:
-        raise FlowError("a plan needs a newer tasks bundle (exclusion keys): `python _echo/echo.py bundle upgrade`")
+    keys_kept("a plan")
     for t in items:
         for k in t.get("after", []):
             if k not in keys:
@@ -381,8 +390,8 @@ def plan(path: Path) -> dict:
     land = tasks("add", f"Land: {title}", "--type", "land", "--label", label, "--field", f"chain={chain}",
                  "--field", f"merge={merge}", *extra, "--dep", str(tested),
                  "--body", f"Push {chain} and squash-merge its PR into the dev branch.")["id"]
-    tasks("field", str(merge), "tests", str(tested))  # the new shape: its tests and its landing are tasks of their own
-    tasks("field", str(merge), "land", str(land))
+    tasks("field", str(merge), "post_merge", str(tested))  # the new shape: its tests and its landing are tasks of their
+    tasks("field", str(merge), "land", str(land))  # own; `land` last, the mark of that shape (split)
     return {"chain": chain, "end": end, "merge": merge, "post_merge": tested, "land": land, "tasks": made,
             "release": f"python _echo/echo.py run tasks release {land}"}
 
@@ -1218,9 +1227,9 @@ def merge_input(task: dict, cwd: Path, url: str, files: list[str]) -> str:
                 "\n".join(f"- {f}" for f in files) + "\n" + RESOLVE + "Then conclude the merge with a commit.\n")
     else:
         what = f"{dev} is merged into {chain} in this folder without conflicts (or it had nothing new).\n"
-    after = task["fields"].get("tests")
+    after = task["fields"].get("post_merge")
     landed = (f"after you hand in, task #{after} runs the chain's tests and task #{task['fields'].get('land')} merges "
-              f"its PR {url}; no person looks at it" if after else
+              f"its PR {url}; no person looks at it" if split(task) else
               f"its PR {url} is merged for you when you hand in and no person looks at it")
     return (f"You bring the chain {chain} into {dev}: {landed}, so nothing may be lost. Work only in the folder {cwd} "
             f"(branch {chain}).\n" + what +
@@ -1249,6 +1258,7 @@ def prepare_merge(data: dict) -> dict:
     chain = task["fields"].get("chain")
     if not chain:
         return {}
+    keys_kept("a merge into dev")
     end, url = chain_pr(task)  # one at a time, against a release too: the key `dev` (tasks.d), the runner keeps it
     if not url:
         raise FlowError(f"no PR of {chain} into the dev branch to merge (the chain-end task"
@@ -1290,8 +1300,8 @@ def finish_again(tid: str) -> None:
         raise FlowError(f"#{tid} is not a merge-dev task")
     if task["status"] not in ("done", "blocked"):
         raise FlowError(f"#{tid} is {task['status']}: only a done or blocked merge-dev task is finished again")
-    if task["fields"].get("land"):  # planned with its tests and its landing as tasks: those run again by a move
-        raise FlowError(f"#{tid} hands its merge to task #{task['fields']['tests']} (tests) and task "
+    if split(task):  # planned with its tests and its landing as tasks: those run again by a move
+        raise FlowError(f"#{tid} hands its merge to task #{task['fields'].get('post_merge')} (tests) and task "
                         f"#{task['fields']['land']} (land): move the one to run again to open (`python _echo/echo.py "
                         f"run tasks move ID open`)")
     set_field(task, "retry", {"why": "by hand", "wait": 0})
@@ -1401,10 +1411,15 @@ def finish_merge(data: dict) -> None:
     if not url:
         tasks("move", tid, "blocked", "--reason", f"no PR of {chain} into the dev branch to merge")
         return
-    if task["fields"].get("tests"):  # its tests (post-merge-tests) and its landing (land) are tasks of their own
+    if split(task):  # its tests (post-merge-tests) and its landing (land) are tasks of their own
+        if task["fields"].get("merged") or pr_state(url) == "MERGED":
+            return
         slot = task["fields"].get("slot")
-        if slot and not task["fields"].get("merged") and pr_state(url) != "MERGED":
-            merge_ready(task, Path(slot))
+        if not slot:  # post-merge-tests would test and land a fresh folder: without the merge, never checked
+            tasks("move", tid, "blocked", "--reason", f"no folder of the merge (field slot): the merge of {chain} is "
+                  f"not to be found; a person decides (`python _echo/echo.py run tasks move {tid} open` merges again)")
+            return
+        merge_ready(task, Path(slot))
         return
     if not task["fields"].get("merged"):
         state = pr_state(url)
@@ -1469,10 +1484,16 @@ def untested(merge: dict, head: str) -> bool:
     return head != merge["fields"].get("before") and merge["fields"].get("tested") != head
 
 
+def split(merge: dict) -> bool:
+    """A merge-dev task planned with its tests and its landing as tasks of their own (post-merge-tests, land): its
+    field `land`, which plan writes last, so a plan cut short between its fields reads as the old shape only."""
+    return merge.get("type") == "merge-dev" and bool(merge["fields"].get("land"))
+
+
 def give_back(task: dict, name: str, text: str) -> None:
     """The work goes back to `task`'s agent (send_back). A merge-dev task planned with its tests and its landing as
-    tasks (fields `tests`, `land`): those open again too, to run after it is done again (back_to_merge)."""
-    if task.get("type") == "merge-dev" and task["fields"].get("tests"):
+    tasks (split): those open again too, to run after it is done again (back_to_merge)."""
+    if split(task):
         back_to_merge(task, name, text)
     else:
         send_back(task["id"], name, text)
@@ -1483,7 +1504,7 @@ def back_to_merge(merge: dict, name: str, text: str) -> None:
     one open, a draft, dropped or closed), so each runs again in its turn after the merge is done again, never before
     it. They keep the key `dev` meanwhile."""
     send_back(merge["id"], name, text)
-    for field in ("tests", "land"):
+    for field in ("post_merge", "land"):
         tid = merge["fields"].get(field)
         if tid and tasks("show", str(tid))["status"] not in ("open", "draft", "dropped", "closed"):
             tasks("move", str(tid), "open")
@@ -1601,7 +1622,8 @@ def after_merge(task: dict, url: str, merge: dict | None = None) -> None:
                                    encoding="utf-8")
                 if r.returncode != 0:
                     tasks("section", tid, "merged-dev", f"{MERGED_DEV} not fired: gh did not name the merge commit and "
-                          f"fetching {dev} failed; the merge stands. When fixed: `python _echo/echo.py {again}`\n" + (r.stderr or r.stdout).strip()[-TAIL:])
+                          f"fetching {dev} failed; the merge stands. When fixed: `python _echo/echo.py {again}`\n"
+                          + (r.stderr or r.stdout).strip()[-TAIL:])
                     return
             commit = git("rev-parse", f"origin/{dev}" if has_origin(main) else dev, cwd=main)
             note = f" (gh did not name the merge commit: {dev}'s head after the merge)"
@@ -1624,6 +1646,17 @@ def after_merge(task: dict, url: str, merge: dict | None = None) -> None:
 
 
 # --- types: post-merge-tests, land (after merge-dev; each holds the key `dev`, handed on with no gap) ---
+
+def old_shape(task: dict, merge: dict) -> bool:
+    """merge-dev without the field `land` (a plan cut short before it): it merges, tests and lands in its own finish;
+    this task has nothing to do and is done."""
+    if split(merge):
+        return False
+    tasks("section", str(task["id"]), "result", f"merge-dev #{merge['id']} has no field land: it tests and lands the "
+          "chain in its own finish")
+    tasks("move", str(task["id"]), "done")
+    return True
+
 
 def merge_of(task: dict) -> dict:
     """The merge-dev task of a post-merge-tests or land task (its field `merge`)."""
@@ -1672,6 +1705,8 @@ def run_post(tid: int) -> None:
     task = tasks("show", str(tid))
     pause(task)
     merge = merge_of(task)
+    if old_shape(task, merge):
+        return
     _, url = chain_pr(merge)
     if landed(merge, url):
         tasks("section", str(tid), "result", "The PR is in the dev branch already: nothing to test")
@@ -1697,6 +1732,8 @@ def run_land(tid: int) -> None:
     task = tasks("show", str(tid))
     pause(task)
     merge = merge_of(task)
+    if old_shape(task, merge):
+        return
     chain = merge["fields"]["chain"]
     _, url = chain_pr(merge)
     if not url:
@@ -1742,7 +1779,7 @@ def retest(land: dict, merge: dict) -> None:
     this task open again; an attempt: dev moving on and on blocks after MAX_PR)."""
     if attempt(land, f"{dev_branch()} moved on after the chain's tests, each time before the merge"):
         return
-    tasks("move", str(merge["fields"]["tests"]), "open")
+    tasks("move", str(merge["fields"]["post_merge"]), "open")
     tasks("move", str(land["id"]), "open")
 
 
@@ -1850,6 +1887,7 @@ def release_input(task: dict, cwd: Path, dev: str, staging: str, conflicts: list
 
 def prepare_release(data: dict) -> dict:
     task = data["task"]  # one at a time, apart from merges into dev: the keys `dev` and `staging` (tasks.d)
+    keys_kept("a release")
     dev = dev_branch()
     cwd = slot_for(f"release{task['id']}", release_branch(task), dev)
     if isinstance(cwd, str):

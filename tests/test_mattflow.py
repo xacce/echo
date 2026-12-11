@@ -162,7 +162,8 @@ class EndToEnd(unittest.TestCase):
     the classes below split the end-to-end tests, so that each class (one process, run beside the others) runs
     only a few."""
     # the project's dev branch (`branches.dev`); chains start from it and end in it. The chain and the syncs run with
-    # develop, a dev branch ahead of main (main as dev: the tests-bundle classes and the human check land in it)
+    # develop, a dev branch ahead of main; main as dev: the tests-bundle classes land in it, and one sync runs with it
+    # (MattFlowHumanCheckTests)
     DEV = "main"
 
     @classmethod
@@ -319,7 +320,7 @@ class MattFlowTests(EndToEnd):
         self.assertEqual([got[t]["type"] for t in (9, 10)], ["post-merge-tests", "land"])
         self.assertEqual([{k: got[t]["fields"].get(k) for k in ("merge", "tier", "agent", "model")} for t in (9, 10)],
                          [{"merge": 8, "tier": None, "agent": None, "model": None}] * 2)  # no model: own_model
-        self.assertEqual({k: got[8]["fields"][k] for k in ("tests", "land")}, {"tests": 9, "land": 10})
+        self.assertEqual({k: got[8]["fields"][k] for k in ("post_merge", "land")}, {"post_merge": 9, "land": 10})
         self.assertEqual(got[3]["fields"]["ttl"], "5m")
         self.assertEqual([got[t]["fields"]["tier"] for t in (1, 3, 4, 6, 7)],
                          ["middle", "middle", "junior", "middle", "middle"])  # a check: its work's tier, not below middle
@@ -385,7 +386,10 @@ class MattFlowTests(EndToEnd):
 
 
 class MattFlowHumanCheckTests(EndToEnd):
-    """A check of the old type human-check, from before the upgrade."""
+    """main as the dev branch: a check of the old type human-check, from before the upgrade; the sync."""
+
+    def test_sync_with_main_as_dev(self):  # MattFlowSyncTests' with develop; dev is the main branch here
+        MattFlowSyncTests.test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress(self)
 
     def test_a_human_check_from_before_is_retyped_and_still_finishes(self):
         # the project's state before the upgrade: the check has the old type and the work its old section; then the
@@ -1643,7 +1647,7 @@ class MergeDevTests(unittest.TestCase):
         self.assertNotIn("list", [c[0] for c in self.calls])  # no other task is looked at
 
     def test_the_new_shape_tells_the_agent_who_tests_and_who_lands(self):
-        self.task["fields"].update(tests=9, land=10)
+        self.task["fields"].update(post_merge=9, land=10)
         out = self.prepare()
         self.assertIn("task #9 runs the chain's tests and task #10 merges its PR https://x/pr/1", out["input"])
         self.assertNotIn("is merged for you", out["input"])
@@ -1674,14 +1678,14 @@ class MergeDevTests(unittest.TestCase):
             self.flow.finish_again("8")
 
     def test_finish_merge_refuses_the_new_shape_and_names_the_move(self):
-        self.task["fields"].update(tests=9, land=10)
+        self.task["fields"].update(post_merge=9, land=10)
         with self.assertRaises(self.flow.FlowError) as e:
             self.flow.finish_again("8")
         self.assertIn("run tasks move ID open", str(e.exception))
         self.assertEqual(self.moves(), [])
 
     def test_the_new_shape_s_finish_is_only_the_merge_check(self):
-        self.task["fields"].update(tests=9, land=10)
+        self.task["fields"].update(post_merge=9, land=10)
         checked = []
         self.flow.merge_ready = lambda task, cwd: checked.append(cwd) or True
         self.head = "bbb"  # moved: the old shape would test it here
@@ -1691,9 +1695,41 @@ class MergeDevTests(unittest.TestCase):
         self.assertFalse(self.merged())
         self.assertNotIn(("field", "8", "slot", "--remove"), self.calls)  # the slot stays for tests and land
 
+    def test_the_new_shape_without_the_merge_s_folder_is_blocked_never_handed_on(self):
+        self.task["fields"].update(post_merge=9, land=10)
+        del self.task["fields"]["slot"]
+        checked = []
+        self.flow.merge_ready = lambda task, cwd: checked.append(cwd) or True
+        self.finish()
+        (move,) = self.moves()
+        self.assertEqual(move[:3], ("move", "8", "blocked"))  # its tests would run on a fresh folder, not the merge
+        self.assertIn("field slot", move[4])
+        self.assertEqual(checked, [])
+
+    def test_without_the_field_land_it_is_the_old_shape(self):
+        # a plan cut short between merge-dev's fields post_merge and land: merge-dev tests and lands it itself
+        self.task["fields"]["post_merge"] = 9
+        self.assertIn("is merged for you when you hand in", self.prepare()["input"])
+        self.task["status"], self.task["fields"]["slot"] = "done", self.slot
+        self.head, self.task["fields"]["merge_head"] = "bbb", "bbb"
+        self.finish()
+        self.assertEqual(self.tested, [False])
+        self.assertTrue(self.merged())
+        self.flow.finish_again("8")  # not refused as the new shape
+        self.assertEqual(self.moves()[-1], ("move", "8", "open"))
+
+    def test_prepare_refuses_a_runner_that_keeps_no_keys_before_taking_a_slot(self):
+        self.flow.bundle_version = lambda cwd, name: 19 if name == "runner" else None
+        taken = []
+        self.flow.slot_for = lambda *a: taken.append(a) or Path(self.slot)
+        with self.assertRaises(self.flow.FlowError) as e:
+            self.prepare()
+        self.assertIn("needs the runner bundle 20 or newer", str(e.exception))
+        self.assertEqual((taken, self.brought), ([], 0))
+
 
 class AfterMergeTests(unittest.TestCase):
-    """post-merge-tests #9 and land #10 after merge-dev #8 (fields tests, land), on MergeDevTests' stand-ins: red or
+    """post-merge-tests #9 and land #10 after merge-dev #8 (fields post_merge, land), on MergeDevTests' stand-ins: red or
     conflicts go back to merge-dev and open both again; retries and the attempts are theirs; land merges the tested
     commit and does what follows."""
 
@@ -1704,7 +1740,7 @@ class AfterMergeTests(unittest.TestCase):
 
     def setUp(self):
         self.setUp_stand_ins()
-        self.task["fields"].update(tests=9, land=10, before="aaa", merge_head="aaa")
+        self.task["fields"].update(post_merge=9, land=10, before="aaa", merge_head="aaa")
         self.task["type"] = "merge-dev"
         self.post = {"id": 9, "type": "post-merge-tests", "status": "work", "deps": [8], "sections": [],
                      "fields": {"chain": "chain/login", "merge": 8}}
@@ -1785,6 +1821,17 @@ class AfterMergeTests(unittest.TestCase):
         self.states = ["MERGED"]
         self.flow.run_post(9)
         self.assertEqual((self.handed, self.brought, self.moves()), ([], 0, [("move", "9", "done")]))
+
+    def test_merge_dev_without_the_field_land_leaves_both_nothing_to_do(self):
+        # a plan cut short before merge-dev's field land: merge-dev of the old shape tested and landed it itself
+        del self.task["fields"]["land"]
+        self.head, self.task["fields"]["conflicts"] = "bbb", True
+        landed = []
+        self.flow.merge_pr = lambda *a: landed.append(a)
+        self.flow.run_post(9)
+        self.run_land()
+        self.assertEqual((self.handed, self.brought, landed, self.runs, self.triggered), ([], 0, [], [], []))
+        self.assertEqual(self.moves(), [("move", "9", "done"), ("move", "10", "done")])
 
     def test_both_are_script_sessions_land_in_the_root(self):
         post = self.flow.prepare_after({"task": self.post})
@@ -2723,6 +2770,13 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(("field", "5", "start", '"h1"'), self.calls)
         self.assertIn(("field", "5", "test_count", "3"), self.calls)
         self.assertNotIn("list", [c[0] for c in self.calls])
+
+    def test_prepare_refuses_a_runner_that_keeps_no_keys_before_taking_a_slot(self):
+        self.flow.bundle_version = lambda cwd, name: 19 if name == "runner" else None
+        with self.assertRaises(self.flow.FlowError) as e:
+            self.flow.prepare_release({"task": self.task})
+        self.assertIn("needs the runner bundle 20 or newer", str(e.exception))
+        self.assertNotIn("slot_for", [c[0] for c in self.calls])
 
     def test_a_waits_note_of_an_older_matt_flow_goes(self):
         self.task["sections"] = [{"name": "waits", "text": "release #4 is blocked: finish-release 4"}]

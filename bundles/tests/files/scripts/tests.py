@@ -8,7 +8,8 @@
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
   run   [SELECT] [--force] [--budget SECONDS] [--fill]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
-                            --budget: the whole run's wall clock; over it the run is killed (exit code 3).
+                            --budget: the whole run's clean seconds (below); spent, the run is killed (exit
+                            code 3).
                             --fill (needs --budget): the time the budget has left after them goes to the filler
   merged BRANCH --into B [--conflicts] [--no-decay]
                             BRANCH was merged into B: B takes each test's higher actuality; into the dev branch,
@@ -88,6 +89,16 @@ Parallel: on a clean working tree, a run that would take over 30s (by the tests'
 borrows free prepared slots (bundle slots, `slots reserve --detach`) at the same commit, splits the tests between
 them and this folder and gives the slots back after. "tests": {"parallel": N} caps the slots (default 4, 0: off).
 A killed run (budget) kills the adapters' whole process trees.
+
+Budget: in clean seconds, never for the time the machine's load took. While the run goes its process samples the
+load by others (scripts/machine_load.py Budget: every second, CPU of everything but the run's own process tree,
+ended processes included; not disk, which has no per-process split) and each wall second spends
+1 / min(cap, 1 / (1 - u)) of the budget, the multiplier the limits use: an idle machine spends it at wall speed, a
+loaded one up to cap times slower. The run is killed only when the clean seconds are spent. Without psutil clean
+seconds are wall seconds. A run with a budget ends with its verdict, one line: `budget: Cs clean of Bs spent in Ws
+wall; load by others: cpu (mean and peak), the multiplier`; with --fill it comes after the filler and counts its
+window too, and the time between (the report, the filler's pick) spends the run's budget before the filler takes
+what is left; a window grown for the filler's minimum shows in it: `of Bs + Gs for the filler`.
 
 Groups: tests that share their preparation (a unittest class, a .NET fixture) are one group. A parallel run gives
 whole groups to the parts, never part of one (exclusive tests are the exception: each runs alone). A test without a
@@ -790,18 +801,60 @@ def kill_tree(p: subprocess.Popen) -> None:
 
 
 class Run:
-    """One `run`: its deadline (budget) and the limits; over the deadline every adapter still running is killed."""
+    """One `run`: its budget of clean seconds (machine_load.Budget: spent at the machine's load, sampled while the run
+    goes) and the limits; when the budget is spent every adapter still running is killed."""
 
-    def __init__(self, budget: float | None, limits: dict[str, float], cap: float = machine_load.CAP):
+    def __init__(self, budget: float | None, limits: dict[str, float], cap: float = machine_load.CAP,
+                 clock: "machine_load.Budget | None" = None, tick: float = machine_load.TICK):
         self.budget = budget
-        self.deadline = None if budget is None else time.monotonic() + budget
         self.limits = limits
         self.cap = cap
         self.over = threading.Event()
         self.unordered: set[str] = set()  # adapters whose report did not say the order of the ids was kept
+        self.clock = None if budget is None else clock or machine_load.Budget(budget, cap)
+        self.lock = threading.Lock()  # an adapter starts only while the budget lasts; spent: every one is killed
+        self.procs: set[subprocess.Popen] = set()
+        self.done = threading.Event()
+        self.ticker = None
+        if self.clock is not None:
+            self.ticker = threading.Thread(target=self.spend, args=(tick,), daemon=True)
+            self.ticker.start()
+
+    def spend(self, tick: float) -> None:
+        """The budget's clock: a load sample every tick, sooner when less is left (a clean second takes at least a
+        wall second); spent: over, every adapter killed."""
+        left = self.clock.left()
+        while not self.done.wait(min(tick, max(left, 0.01))):
+            left = self.clock.tick()
+            if left <= 0:
+                with self.lock:
+                    self.over.set()
+                    for p in list(self.procs):
+                        kill_tree(p)
+                return
+
+    def finish(self) -> None:
+        """The clock stops (once); the verdict counts the run up to now."""
+        if self.done.is_set():
+            return
+        self.done.set()
+        if self.ticker is not None:
+            self.ticker.join()
+            if not self.over.is_set():
+                self.clock.tick()
 
     def left(self) -> float | None:
-        return None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
+        """The clean seconds the budget has left (None: no budget)."""
+        return None if self.clock is None else self.clock.left()
+
+    def start(self, args: list[str], folder: Path, **extra) -> subprocess.Popen | None:
+        """An adapter started; None when the budget is spent."""
+        with self.lock:
+            if self.over.is_set():
+                return None
+            p = subprocess.Popen(args, cwd=folder, **extra)
+            self.procs.add(p)
+            return p
 
     def call(self, folder: Path, adapter: str, tests: list[Test]) -> tuple[dict[str, dict], dict[str, dict]]:
         """The adapter of `folder` on the tests: (the tests' results, the groups' times by group id). Over the budget:
@@ -813,12 +866,11 @@ class Run:
                 ids.write_text("".join(t.local_id + "\n" for t in tests), encoding="utf-8")
                 script = folder / tests[0].path
                 extra = {} if os.name == "nt" else {"start_new_session": True}
-                p = subprocess.Popen([sys.executable, str(script), "run", str(ids), str(report)], cwd=folder, **extra)
-                try:
-                    p.wait(timeout=self.left())
-                except subprocess.TimeoutExpired:
-                    self.over.set()
-                    kill_tree(p)
+                p = self.start([sys.executable, str(script), "run", str(ids), str(report)], folder, **extra)
+                if p is not None:
+                    p.wait()  # the clock kills it when the budget is spent
+                    with self.lock:
+                        self.procs.discard(p)
                 try:
                     got = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
                 except ValueError:
@@ -1030,35 +1082,45 @@ def filler_pool(tests: list[Test], chosen: list[Test], perma: set[str] = frozens
     return [t for t in tests if t.id not in ids and t.speed.name not in (None, SPEED[-1]) and not t.problems()]
 
 
-def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> None:
+def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> Run | None:
     """The filler: after the selected tests, the time `run` has left goes to tests of `pool` by pick(), in a shuffled
-    order. Recorded like any run; prints its section (FILLER); never changes the exit code."""
+    order. Recorded like any run; prints its section (FILLER); never changes the exit code. Its window (None: no
+    test to fill with)."""
     dev = dev_branch()
     cost = lambda t: estimate(t, runs, run.limits)  # noqa: E731
+    if run.clock is not None:  # the report after the selected tests is the run's time too, as is the pick below
+        run.clock.tick()
     left = run.left() or 0.0
     picked = pick(pool, runs.actuality.of(dev), cost, lambda t: overhead(t, runs), left, rng)
     if not picked:
         print(f"{FILLER}{runs.head}: no test to fill with")
-        return
+        return None
     need = sum(map(cost, picked)) + sum(overhead(g[0], runs) for g in by_group(picked))
-    window = Run(None, run.limits, run.cap)
-    window.deadline = time.monotonic() + max(left, need)
+    if run.clock is not None:
+        run.clock.tick()
+        left = run.left() or 0.0
+        run.clock.grow(max(0.0, need - left))  # the verdict names it: "of Bs + Gs for the filler"
+    window = Run(max(left, need), run.limits, run.cap)
     grown = f"; the window grows by {need - left:.1f}s for {FILL_MIN} tests" if need > left else ""
     rng.shuffle(picked)
     print(f"filler: {len(picked)} test(s) by the lowest actuality on {dev}, shuffled{grown}", flush=True)
-    results, walls = execute(picked, runs, window, clean=True)
-    costs = group_costs(results, picked, walls)  # the shuffled call's: a rerun below is not its group's time
-    ordered = {t.adapter: t.adapter not in window.unordered for t in picked}  # the shuffled call's word
-    for t in picked:  # alone, in no order but its own, without the parallel window's load: this result counts
-        first = results[t.id]
-        if first["result"] in ("failed", TOO_SLOW):
-            again = None if window.over.is_set() else window.call(ROOT, t.adapter, [t])[0][t.id]
-            results[t.id] = confirmed(first, again, ordered[t.adapter])
+    try:
+        results, walls = execute(picked, runs, window, clean=True)
+        costs = group_costs(results, picked, walls)  # the shuffled call's: a rerun below is not its group's time
+        ordered = {t.adapter: t.adapter not in window.unordered for t in picked}  # the shuffled call's word
+        for t in picked:  # alone, in no order but its own, without the parallel window's load: this result counts
+            first = results[t.id]
+            if first["result"] in ("failed", TOO_SLOW):
+                again = None if window.over.is_set() else window.call(ROOT, t.adapter, [t])[0][t.id]
+                results[t.id] = confirmed(first, again, ordered[t.adapter])
+    finally:
+        window.finish()
     moved = settle(picked, runs, run.limits, results)
     report_moved(moved, runs, changed=[])
     keep_run(runs, picked, results, costs)
     for line in filler_lines(runs.head, [t.id for t in picked], results):
         print(line)
+    return window
 
 
 def confirmed(first: dict, again: dict | None, ordered: bool) -> dict:
@@ -1296,20 +1358,31 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     changed = dirty(runs.globs)
     cfg = settings()
     run = Run(budget, limits_of(cfg), load_cap(cfg))
-    code = run_selected(todo, runs, run, changed) if todo else 0
-    if pool is not None:
-        if changed:
-            print("no filler: uncommitted changes (nothing it ran would be recorded)")
-        elif run.over.is_set():
-            print("no filler: the selected tests went over the budget")
-        else:
-            fill(pool, runs, run, rng or random.Random())
+    try:
+        code = run_selected(todo, runs, run, changed, verdict=pool is None) if todo else 0
+    finally:
+        run.finish()  # the filler takes the clean seconds left
+    if pool is None:
+        return code
+    window = None
+    if changed:
+        print("no filler: uncommitted changes (nothing it ran would be recorded)")
+    elif run.over.is_set():
+        print("no filler: the selected tests went over the budget")
+    else:
+        window = fill(pool, runs, run, rng or random.Random())
+    if run.clock is not None:  # one verdict, after the filler: what the whole run spent
+        if window is not None and window.clock is not None:
+            run.clock.absorb(window.clock)
+        print(run.clock.verdict() + ("; the filler's window included" if window is not None else ""))
     return code
 
 
-def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str]) -> int:
-    """The selected tests run, reported and recorded: the exit code."""
+def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], verdict: bool = True) -> int:
+    """The selected tests run, reported and recorded: the exit code. verdict: the budget's line ends the report
+    (False: the caller prints it after the filler)."""
     results, walls = execute(todo, runs, run, clean=not changed)
+    run.finish()
     moved = settle(todo, runs, run.limits, results)
     bad = {tid: r for tid, r in results.items() if r["result"] not in OK}
     for tid, r in results.items():
@@ -1328,11 +1401,13 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str]) -> 
     for line in unscaled(todo, results):
         print(line)
     if run.over.is_set():
-        print(f"over budget: the run took longer than {run.budget:g}s and was killed")
+        print(f"over budget: the run spent its {run.budget:g}s of clean time and was killed")
         slowest = sorted(((r["seconds"], tid) for tid, r in results.items()
                           if isinstance(r.get("seconds"), (int, float))), reverse=True)[:10]
         if slowest:
             print("slowest: " + ", ".join(f"{tid} {sec:.1f}s" for sec, tid in slowest))
+    if verdict and run.clock is not None:
+        print(run.clock.verdict())
     if changed:
         print(f"not recorded: uncommitted changes ({', '.join(changed[:5])}{', ...' if len(changed) > 5 else ''}); "
               "commit and run again to prove these tests")

@@ -465,7 +465,8 @@ class BudgetTests(unittest.TestCase):
         b = (1.0, WinCpu(3, 0, 1, 0, 0), None, {(1, 1.0): 5.5, (3, 3.0): 2.5, (4, 9.0): 1.0})  # 2 ended, 4 is new
         self.assertEqual(machine_load.between(a, b), {"cpu": 0.25, "own": 0.5, "disk": 0.0})
 
-    def test_a_failed_sample_is_no_load_and_the_clock_goes_on_and_the_verdict_names_it(self):
+    def test_a_failed_sample_is_no_load_and_the_clock_goes_on(self):
+        """The verdict counts the failed samples and names the first error: a bug is not hidden as no load."""
         def broken():
             raise AttributeError("'NoneType' object has no attribute 'cpu_times'")  # a bug, not a load
         clock = Clock()

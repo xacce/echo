@@ -10,6 +10,7 @@ from pathlib import Path
 from tests.helpers import git, make_git_dir
 
 BUNDLES = Path(__file__).resolve().parents[1] / "bundles"
+ECHO_LIB = Path(__file__).resolve().parents[1] / "echo_lib"
 SCRIPTS = BUNDLES / "agentic-code-analysis" / "files" / "scripts"
 sys.path.insert(0, str(BUNDLES / "agents" / "files" / "scripts"))
 sys.path.insert(0, str(SCRIPTS))
@@ -374,6 +375,8 @@ class GateTest(unittest.TestCase):
         git(self.root, "branch", "-M", "main")
         echo = self.root / "_echo"
         shutil.copytree(SCRIPTS, echo / "scripts")
+        # the check takes the worktree from its cwd through echo_lib.gitinfo, as `install` delivers it
+        shutil.copytree(ECHO_LIB, echo / "echo_lib", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copy(BUNDLES / "agents" / "files" / "scripts" / "agents.py", echo / "scripts")
         (echo / "checks").mkdir()
         shutil.copy(BUNDLES / "analysis-gate" / "files" / "checks" / "analysis_gate.py", echo / "checks")
@@ -391,6 +394,34 @@ class GateTest(unittest.TestCase):
         env = {**os.environ, "ECHO_ROOT": str(self.root), "ECHO_PR_BASE": "main"}
         return subprocess.run([sys.executable, str(self.root / "_echo" / "checks" / "analysis_gate.py")],
                               cwd=self.root, env=env, capture_output=True, text=True)
+
+    def test_the_gate_judges_the_worktree_not_echo_root(self):
+        other = make_git_dir(self)  # the main checkout: no _echo/analysis.json, nothing to analyze
+        self.commit(CODE.replace("return 1;", "return 2;"))  # clean changed lines: the worktree passes
+        env = {**os.environ, "ECHO_ROOT": str(other), "ECHO_PR_BASE": "main"}
+        r = subprocess.run([sys.executable, str(self.root / "_echo" / "checks" / "analysis_gate.py")],
+                           cwd=self.root, env=env, capture_output=True, text=True)
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+
+    def test_the_analysis_script_with_an_older_core_says_how_to_update_it(self):
+        git_info = self.root / "_echo/echo_lib/gitinfo.py"
+        git_info.write_text(git_info.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("),
+                            encoding="utf-8")
+        r = subprocess.run([sys.executable, str(self.root / "_echo/scripts/analysis.py"), "profiles"], cwd=self.root,
+                           capture_output=True, text=True)
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertIn("python echo.py install <project>", r.stderr)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+
+    def test_a_bundle_with_an_older_core_says_how_to_update_it(self):
+        git_info = self.root / "_echo/echo_lib/gitinfo.py"
+        git_info.write_text(git_info.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("),
+                            encoding="utf-8")
+        r = subprocess.run([sys.executable, str(self.root / "_echo/checks/analysis_gate.py")], cwd=self.root,
+                           env={**os.environ, "ECHO_ROOT": str(self.root)}, capture_output=True, text=True)
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertIn("python echo.py install <project>", r.stdout)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
 
     def commit(self, text):
         (self.root / "src" / "a.cs").write_text(text, encoding="utf-8")

@@ -128,6 +128,38 @@ class CompressTests(unittest.TestCase):
         self.run_once()
         self.assertEqual([t["type"] for t in self.tasks()], ["compress", "keys"])
 
+    def test_set_in_a_slot_compresses_the_slot_and_never_lands_in_main(self):
+        """A `set` in a slot queues a task the runner starts in the main checkout: it must compress the slot's file."""
+        slot = self.tmp / "slot"
+        git(self.repo, "worktree", "add", "-q", "-b", "task/slot", str(slot))
+        env = {**os.environ, "MODEL_SILENT": str(self.silent), "MODEL_JOBS": str(self.jobs),
+               "ECHO_ROOT": str(self.repo)}  # a slot's agent runs with the runner's ECHO_ROOT of the main checkout
+        r = subprocess.run([sys.executable, "_echo/echo.py", "set", "billing", "Slot text about money. Not float.",
+                            "--tag", "code"], cwd=slot, capture_output=True, text=True, encoding="utf-8", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        slot_file = slot / "_echo/knowledge/billing/code.md"
+        self.assertIn("Slot text about money", slot_file.read_text(encoding="utf-8"))  # raw until the runner runs
+        self.run_once()  # the runner runs in the main checkout
+        text = slot_file.read_text(encoding="utf-8")
+        self.assertIn("slot text about money", text)  # compressed where the change was, not in the runner's checkout
+        self.assertNotIn("Not float", text)
+        self.assertFalse((self.repo / "_echo/knowledge/billing/code.md").exists())
+        status = subprocess.run(["git", "-C", str(self.repo), "status", "--porcelain", "--", "_echo/knowledge"],
+                                capture_output=True, text=True, encoding="utf-8").stdout
+        self.assertEqual(status, "")  # the main checkout is left clean
+        self.assertTrue((slot / "_echo/search/billing/code.json").exists())  # its keys are the slot's too
+        self.assertEqual([(t["type"], t["status"]) for t in self.tasks()], [("compress", "done"), ("keys", "done")])
+
+    def test_an_older_core_says_how_to_update_it(self):
+        git_info = self.repo / "_echo/echo_lib/gitinfo.py"
+        git_info.write_text(git_info.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("),
+                            encoding="utf-8")
+        r = subprocess.run([sys.executable, "_echo/scripts/compress.py", "add", "Text."], cwd=self.repo,
+                           capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("python echo.py install <project>", r.stderr)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+
     def test_add_any_text_with_then(self):
         tid = self.echo("run", "compress", "add", "Some long text. Rest.", "--then",
                         json.dumps(["set", "billing", "{text}"]))

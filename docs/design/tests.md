@@ -25,11 +25,8 @@ a run journal and a check.
   they are ordinary tests, selected by tags.
 - matt-flow's tests step: the task's own tests (`--task`, every speed) within its budget (300 s; over: the task's
   problem, back to the agent); green, then the project's fast and medium tests within the budget (over: not the
-  task's problem, the agent picks the tests that matter, run within budget_pick, 180 s). The tests the task edited
-  that another task owns run there too, every speed (`--edited`: those in the files it changed that `--task` leaves
-  out), as the project's, not the task's: an agent that fixes a slow or never-measured test still sees it fail at its
-  own step, never first at the chain's end; over the budget they are not its fault either, and it picks them if they
-  matter.
+  task's problem, the agent picks the tests that matter, run within budget_pick, 180 s). Nothing is added by file:
+  a test the task edited that another task owns is an ordinary test (fast or medium: in that second run).
 - Proof: a test passed on HEAD when its latest run on a commit whose diff to HEAD touches only ignored files
   passed. Any other change makes it stale. Dependency tracking per test is not attempted.
 - Runs are local: `<git-common-dir>/echo-tests/runs.jsonl`, shared by worktrees and slots, never pushed.

@@ -13,19 +13,20 @@
   "includes": [],
   "items": {
    "file:checks/catalog_check.py": "92313bb9a9d854ea",
-   "file:claude-skills/echo-hints/SKILL.md": "db6389e526f20a07",
+   "file:checks/catalog_knowledge_guard.py": "94178df722bce3ce",
+   "file:claude-skills/echo-hints/SKILL.md": "3fd7717d5c4829f1",
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
-   "file:knowledge/echo-failure.md": "93239048ffabaca1",
-   "file:scripts/catalog.py": "2d7d9b52fa99c7b9",
+   "file:knowledge/echo-failure.md": "a057f98022a3bb2e",
+   "file:scripts/catalog.py": "fb8977165abd7458",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "0bc3a76cb74c409f",
-   "file:scripts/catalog_lib/changes.py": "4fdac61743a9c6fe",
+   "file:scripts/catalog_lib/changes.py": "0f59e392e44b088b",
    "file:scripts/catalog_lib/index.py": "84f82fb5b37196e4",
    "file:scripts/catalog_lib/knowledge.py": "c5a31c0ac6c8b99c",
    "file:scripts/catalog_lib/layout.py": "6161afe1c984e594",
    "file:scripts/catalog_lib/limits.py": "39b98aeedea0179f",
    "file:scripts/catalog_lib/migrate.py": "c98a6eacb1f349e0",
-   "file:scripts/catalog_lib/records.py": "ad6e6af26d59047e",
+   "file:scripts/catalog_lib/records.py": "450164eb8f43414a",
    "file:scripts/catalog_lib/search.py": "2fcbb8d28c53e71a",
    "file:scripts/catalog_lib/skills.py": "8bd1e1302ffda959",
    "file:scripts/catalog_lib/stats.py": "c9bbbfa739c03e01",
@@ -36,9 +37,10 @@
    "link:The echo index (tags, areas) is printed into your context when a session starts; if you do not see it, run `python _echo/echo.py index` before any task and follow what it prints.": "present",
    "trigger:echo:bundles-changed scripts/catalog.py bundles-changed": "bound",
    "trigger:echo:dictionary-changed scripts/catalog.py dictionary-changed": "bound",
-   "trigger:git:pre-commit checks/catalog_check.py": "bound"
+   "trigger:git:pre-commit checks/catalog_check.py": "bound",
+   "trigger:git:pre-commit checks/catalog_knowledge_guard.py": "bound"
   },
-  "version": "9"
+  "version": "11"
  },
  "core": {
   "includes": [],
@@ -60,8 +62,8 @@
   ],
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
-   "file:knowledge/matt-flow.md": "2698ffc4f28148b6",
-   "file:scripts/mattflow.py": "5b3a25c5689e463c",
+   "file:knowledge/matt-flow.md": "e578b1498d151a1d",
+   "file:scripts/mattflow.py": "0ea69171d81ac222",
    "file:scripts/mattflow_tests.py": "a5a8a882c268690a",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "138529c44e46d101",
@@ -72,7 +74,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "21"
+  "version": "24"
  },
  "mattpocock-skills": {
   "includes": [
@@ -167,16 +169,16 @@
   ],
   "items": {
    "file:checks/pr_push_guard.py": "184ca84e5f8e7c0d",
-   "file:knowledge/branches.md": "35f1935c2c3062fa",
+   "file:knowledge/branches.md": "317743d338f61b97",
    "file:knowledge/merging.md": "8a6c5b08e236cbd8",
-   "file:knowledge/pull-requests.md": "d51abfb815e02ee9",
+   "file:knowledge/pull-requests.md": "4656b54aebf33e95",
    "file:scripts/gh_account.py": "11d20af3434c266b",
    "file:scripts/pr.py": "878e1c7a5b837fea",
    "tag:merge": "Task reviews or merges pull requests.",
    "tag:pr": "Task opens a pull request.",
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"
   },
-  "version": "6"
+  "version": "7"
  },
  "problems": {
   "includes": [
@@ -184,11 +186,11 @@
   ],
   "items": {
    "area:problems": "Red flags of echo's machinery for a person.",
-   "file:knowledge/problems.md": "29cabbeb7365a2de",
+   "file:knowledge/problems.md": "379142ae7dbfe41a",
    "file:scripts/problems.py": "3a45454ae8dfd7da",
    "link:echo itself failed (its runner, a pipeline step, a skill, a default; not the project's own code): record it as echo's, never work around it silently: `python _echo/echo.py run problems add \"what failed, the command, the output\" --source S --echo` (no secrets, paths or project data in the text); never send records on your own, only the owner sends them.": "present"
   },
-  "version": "2"
+  "version": "3"
  },
  "runner": {
   "includes": [
@@ -200,12 +202,12 @@
   ],
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
-   "file:knowledge/runner.md": "fc09ae4df0a69521",
+   "file:knowledge/runner.md": "6917245c2cfdb7cb",
    "file:scripts/runner.py": "c9e26d8e446f7f8c",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
    "file:scripts/runner_lib/loop.py": "8c1849ac930ee0ee"
   },
-  "version": "17"
+  "version": "18"
  },
  "slots": {
   "includes": [
@@ -213,12 +215,12 @@
   ],
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
-   "file:knowledge/slots.md": "d46b05eeccd9bc89",
+   "file:knowledge/slots.md": "64eca5b28d30850f",
    "file:scripts/slots.py": "c5187e6927a25bb5",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "14"
+  "version": "15"
  },
  "studio": {
   "includes": [],
@@ -244,7 +246,7 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "9a510ffc05cddd82",
+   "file:knowledge/tasks.md": "bcfa267d3d5e1917",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
    "file:scripts/tasks.py": "1d7aa1c1a009a6d7",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
@@ -254,31 +256,31 @@
    "file:skills/tasks/SKILL.md": "a11577abc2df9703",
    "skill:tasks tasks *": "bound"
   },
-  "version": "15"
+  "version": "16"
  },
  "tests": {
   "includes": [
    "pr"
   ],
   "items": {
-   "file:knowledge/tests.md": "72f3bc917398b6ef",
+   "file:knowledge/tests.md": "e42d7d243e50f2b7",
    "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "5e0702e7aeaf6410",
+   "file:scripts/tests.py": "e7941f3e7373f6df",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "15"
+  "version": "19"
  },
  "tests-python": {
   "includes": [
    "tests"
   ],
   "items": {
-   "file:knowledge/tests-python.md": "115a9e9bcf97e82c",
+   "file:knowledge/tests-python.md": "cc5e8be6bc77a4c9",
    "file:scripts/test-adapters/python.py": "be5d616ca36525ce"
   },
-  "version": "5"
+  "version": "6"
  }
 }

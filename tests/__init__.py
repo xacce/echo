@@ -7,6 +7,11 @@ from pathlib import Path
 # (ECHO_PR_KEEP_SLOT), its tasks are scoped to ours (ECHO_TASK_SCOPE). A test that needs one passes it.
 for name in [n for n in os.environ if n.upper().startswith("ECHO_")]:
     del os.environ[name]
+# a repo a test makes is nobody's project, and its commits are its owner's: the knowledge guard reads these as "an
+# agent session" and would refuse the knowledge, areas and tags a fixture's install, upgrade or merge writes
+# (bundles/catalog/files/checks/catalog_knowledge_guard.py; test_knowledge_guard.py passes the env it wants itself)
+for name in ("CLAUDECODE", "AI_AGENT", "CODEX_SANDBOX", "OPENCODE"):
+    os.environ.pop(name, None)
 # runners in tests never reach the machine's Studio (tests/test_studio.py runs its own)
 os.environ["ECHO_STUDIO"] = "0"
 

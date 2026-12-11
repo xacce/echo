@@ -377,9 +377,17 @@ Through `python _echo/echo.py run tests`:
 | `merged BRANCH --into B [--conflicts] [--no-decay]` | BRANCH was merged into B: B takes each test's higher actuality; into the dev branch, every test that did not run on BRANCH then loses 0.1 (0.2 with conflicts; `--no-decay`: nothing, for a run on a side branch that merged no code) |
 | `check [SELECT]` | exit 1 unless every selected test is classified and passed on this code |
 | `lint [--staged]` | every test is classified and has no speed tag |
+| `adapter check NAME` | the adapter answers its contract: `list` prints JSON with an id and a file per test, the ids unique, `run` of one test writes its report; what is wrong is printed and the exit code is 1 |
+| `owners [--task N] [--chain C] [--area A] [--json]` | each test's owner from the catalog in git: the task that added it, its chain and areas, or `base`; nothing is listed or run |
+| `owners base` | every listed test in no catalog file goes into `base.json` (no owner): once on the dev branch when the catalog ships, then commit it |
+| `owners record --task N [--chain C] [--area A ...]` | the listed tests in no catalog file and in a file the branch changed since its base (`ECHO_PR_BASE`) are task N's: added to its file and committed on the current branch (only that file); other ids in no file stay unowned and are named; a workflow runs it at hand-in |
 
-SELECT: `--tag T` (has all), `--not T` (has none), `--task` (tests in files the branch changed since main),
-`--id ID` (only these). A run that would take over 30s on a clean tree borrows free prepared slots at the same
+SELECT: `--tag T` (has all), `--not T` (has none), `--task` (the tests its chain owns in the owner
+catalog: of every catalog file the branch brought since it left the dev branch, plus its new tests not recorded yet,
+what `owners record` would take; a test it only edited that another task owns is not its own; without
+`_echo/tests/owners/base.json` it is the tests in the files the branch changed and says so on stderr),
+`--id ID` (only these), `--edited` (with the selection, the tests in a file the branch changed that `--task` leaves
+out, every speed: the ones it edited that another task or `base.json` owns; the output names them). A run that would take over 30s on a clean tree borrows free prepared slots at the same
 commit (`slots reserve --detach`), splits the tests between them by their last times and gives them back after
 (`tests.parallel`, default 4, 0: off). The split is by groups: tests that share their preparation (a unittest class,
 a .NET fixture; the adapter reports it, without one a test is its own group) go whole to one part, never divided
@@ -420,9 +428,27 @@ failure stays a failure; failed and then passed alone is order-dependent, or fla
 order (.NET). Filler outcomes never change the exit code: the section starting with `filler at COMMIT:` lists the
 `failed`, `order-dependent`, `flaky` and `too-slow` ones for the caller to make draft tasks with the commit.
 
+Owners: a test's owner is the task that added it, kept in git in `_echo/tests/owners/`: a file per task,
+`TASK.json` (`task`, `chain`, `areas`, `tests`), so tasks in parallel never write the same file and never conflict,
+and `base.json`, the tests there before the catalog, with no owner. At hand-in, before the tests, the workflow
+(matt-flow) runs `owners record` on the task's branch: every listed test in no catalog file and in a file the branch
+changed since the chain's branch is new and goes into the task's file with its chain and areas, which echo commits
+there, not the agent; the file travels with the branch into dev like any change. Any other id in no catalog file (a
+record that failed, a branch from before the catalog) is not the task's: it stays unowned and is named, in the work's
+section `owners`, until `owners base` takes it. A renamed test is a new id. Nothing is read from test code: an adapter
+only lists an id and its file. Without `base.json` `record` refuses (every test would be new) and matt-flow writes the
+work's section `owners`, never red; so it does with a tests bundle older than 18.
+
 Languages come as adapters, `_echo/scripts/test-adapters/NAME.py` (`list` prints the tests with file, tags and optional
-group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in `run tests --help`). A
-project can write its own. `tests-dotnet` reads the C# sources and runs `dotnet build` + `dotnet test`; the target
+group, `run IDS REPORT` runs them and may report each group's wall time and setup; contract in `run tests --help`).
+Only a bundle writes there: a file no bundle delivered is refused by name, so a project's own adapter is moved out,
+never copied (without the bundle record echo cannot tell). A project writes its own outside `_echo`, in
+`echo-adapters/NAME.py` (`tests.adapters` in `_echo/config.json` changes the folder, never to a place inside `_echo`;
+install and upgrade never touch it; a `_`-prefixed file there is a helper the adapter imports, not an adapter). A name
+belongs to echo — pick another and your ids (`NAME:ID`) change with it, so the journal and the proof start over (an own
+`pytest` beside the installed `python` runs every test twice). `run tests adapter check NAME` runs the adapter's `list`
+and one `run` (bounded: 15s and the very-slow limit plus a minute; each call's process tree is killed at its bound) and
+says what breaks the contract. `tests-dotnet` reads the C# sources and runs `dotnet build` + `dotnet test`; the target
 `.sln`/`.csproj` goes in `_echo/tests-dotnet.txt` (default: the one in the repo root). `tests-python` reads the Python
 sources (tags: a decorator named `tags`, `@tags("exclusive")`) and runs each test class in its own process, several at
 once; where to look and how goes in `_echo/tests-python.json` (`dirs`, `jobs`, `isolate`: `test` for a process per
@@ -497,8 +523,9 @@ the plan file needs `unit` and a `tier` (or `agent` and `model`) per task; the u
 its agent and its owner check read it. Released and run by the runner:
 each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then uncommitted
 changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each work task runs
-the work's tests (every speed, 5 minutes in all), then the project's tests but slow and very-slow (measured) (5
-minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
+the work's tests, those its chain owns in the owner catalog and its new ones (every speed, 5 minutes in all; over
+it: back to the agent), then the project's tests but slow and very-slow (measured) and the tests the work edited that
+another task owns, every speed (`--edited`; 5 minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
 then on; `mattflow.budget`, `budget_pick`); the work also gets the costliest groups of its tests as a note, section
 `group cost`, never red (the agent reads it when the work comes back, the owner check after green); red goes back to
 the same agent session and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch (5

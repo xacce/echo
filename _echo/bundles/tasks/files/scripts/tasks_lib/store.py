@@ -545,8 +545,8 @@ class Store:
     def spawn(self, tid: int, title: str, type_: str = "task", labels=(), areas=(), fields=None) -> tuple[int, bool]:
         """A task made on the fly by `tid` (its own run, or a script with no scope, as a type's script): the new one
         depends on `tid` and takes its place, so what waited for `tid` waits for the new one; a chain `tid` heads is
-        headed by the new one (its mode, suspension, sync, keys). Allowed in a static chain too: the plan does not
-        grow, the step does. Returns the new id and whether it opens at once (`tid` is in a chain going)."""
+        headed by the new one (its mode, suspension, sync, keys); a chain `tid` syncs is synced by the new one. Allowed
+        in a static chain too: the plan does not grow, the step does. Returns the new id and whether it opens at once (`tid` is in a chain going)."""
         task = self._writable(tid)
         if self.scope is not None and self.scope != tid:
             raise TaskError(f"task {tid}: only its own run spawns from it; you work on task {self.scope}")
@@ -572,6 +572,7 @@ class Store:
             if heads:
                 for table in ("chains", "suspended", "syncs", "chain_keys", "joined"):
                     self.db.execute(f"UPDATE {table} SET root=? WHERE root=?", (new, tid))
+            self.db.execute("UPDATE syncs SET task=? WHERE task=?", (new, tid))  # a sync's: the chain waits for the new one
             self._log(new, "created", type=type_, title=title, labels=list(labels), areas=list(areas), deps=[tid],
                       fields=fields or {}, spawned_by=tid)
             self._log(tid, "spawned", task=new, took_over=waiting, chain=bool(heads))

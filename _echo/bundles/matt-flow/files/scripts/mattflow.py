@@ -966,16 +966,13 @@ def run_as_agent() -> int:
 def check_input(task: dict, work: dict) -> str:
     tid, wid, run = task["id"], work["id"], "python _echo/echo.py run tasks"
     chain, slot = work["fields"]["chain"], work["fields"].get("slot", "")
-    unit = section(work, "unit")
     text = (f"Owner check of task #{wid}: {work['title']}.\n"
             f"The work is in the folder {slot}, branch task/{wid}, made from {chain}"
             + (f" (PR {work['fields']['pr']})" if work["fields"].get("pr") else "") + ".\n"
             f"Look at it as the person who will own this code: the task (`{run} show {wid}`), its result and the "
             f"diff (`git -C {slot} diff origin/{chain}...HEAD`, or `{chain}...HEAD` without a remote). "
-            + (f"A task of this feature is exactly one unit of work: {unit}\nJudge too whether this work is one such "
-               "unit (one result, one check, that reach): more is a reason for CHANGES. " if unit else "") + "Be "
-            "critical and concrete: what to change and how. Put architectural and compatibility problems on the "
-            "table even when they are big. Do not change any file.\n"
+            "Review it from every side and put every problem on the table, architectural and compatibility ones too, "
+            "even when they are big. Be critical and concrete: what to change and how. Do not change any file.\n"
             f"Write your opinion into your task: `{run} section {tid} opinion \"...\"`. Its first line is exactly "
             "OK (nothing to change) or CHANGES; then your notes in the first person, the way a teammate says "
             "them (\"I'd rather...\", \"this breaks when...\"). Then `" + f"{run} move {tid} done`.\n")

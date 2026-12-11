@@ -2738,12 +2738,13 @@ class OwnerCheckTierTests(unittest.TestCase):
         self.assertEqual([self.flow.check_tier(t) for t in ("junior", "middle", "senior")],
                          ["middle", "middle", "senior"])
 
-    def test_the_owner_check_reads_the_unit(self):
+    def test_the_owner_check_reviews_every_side_and_not_the_unit(self):
         work = {"id": 1, "title": "W", "fields": {"chain": "chain/x", "slot": "s"},
                 "sections": [{"name": "unit", "text": "ONE-UNIT-TEXT"}]}
         text = self.flow.check_input({"id": 2, "fields": {}}, work)
-        self.assertIn("ONE-UNIT-TEXT", text)
-        self.assertIn("one unit", text)
+        self.assertIn("from every side and put every problem on the table", text)
+        self.assertNotIn("ONE-UNIT-TEXT", text)
+        self.assertNotIn("unit", text)
 
 
 class FindingsModelTests(unittest.TestCase):

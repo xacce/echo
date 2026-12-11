@@ -75,7 +75,7 @@
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound",
    "trigger:echo:status scripts/mattflow.py status": "bound"
   },
-  "version": "25"
+  "version": "26"
  },
  "mattpocock-skills": {
   "includes": [
@@ -273,7 +273,7 @@
    "trigger:echo:status scripts/tests.py status": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "20"
+  "version": "21"
  },
  "tests-python": {
   "includes": [

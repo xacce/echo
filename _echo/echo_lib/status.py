@@ -5,8 +5,9 @@ Core knows units of work only as reporters report them, and branches from `branc
 ref when the clone has one, as of the last fetch). It fills what git says: the branches dev lacks (not merged into
 it), the dev and staging heads, dev's commits since the last version tag on staging, the next version and the
 migrations/unreleased/ files waiting for it. Bundles report the rest: a script bound to the `echo:status` trigger
-prints JSON, `{stage, items, holds}` or a list of them, `stage` being `work` (the units in work) or `dev` (the next
-release). A missing, failing, slow or garbled reporter is one problem line, never a crash.
+prints JSON, `{stage, items, holds}` or a list of them, `stage` being `work` (the units in work), `dev` (chains merged
+into dev, not yet in staging) or `staging` (the release task and what the staging head holds). A missing, failing,
+slow or garbled reporter is one problem line, never a crash.
 """
 import json
 import shlex
@@ -17,10 +18,10 @@ from concurrent.futures import ThreadPoolExecutor
 from . import gitinfo, triggers, versions
 from .errors import EchoError
 
-STAGES = ("work", "dev")  # what a reporter reports on: the units in work, the next release
+STAGES = ("work", "dev", "staging")  # what a reporter reports on: the units in work, dev's next release, staging
 TRIGGER = "echo:status"
 TIMEOUT = 10.0  # seconds one reporter may take
-ITEM_TEXT = ("id", "title", "state", "detail", "link", "since", "branch")
+ITEM_TEXT = ("id", "title", "state", "detail", "link", "since", "branch", "commit")
 
 
 # --- reporters ------------------------------------------------------------------------------------------------
@@ -107,13 +108,7 @@ def reporters(project, timeout: float = TIMEOUT) -> tuple[int, list[tuple[str, d
 
 def _ref(root, branch: str) -> str | None:
     """origin's ref of the branch when the clone has one (what the team sees), else the local branch."""
-    for ref, name in ((f"refs/remotes/origin/{branch}", f"origin/{branch}"), (f"refs/heads/{branch}", branch)):
-        try:
-            gitinfo.read(root, "rev-parse", "--verify", "--quiet", ref)
-            return name
-        except EchoError:
-            pass
-    return None
+    return gitinfo.branch_ref(root, branch)
 
 
 def _branch(project, role: str, problems: list[str]) -> str | None:
@@ -158,9 +153,9 @@ def not_in_dev(root, dev_ref: str | None, skip: set[str], problems: list[str]) -
 def _commits(root, base: str | None, ref: str) -> list[dict]:
     """Every first-parent commit `ref` has that `base` lacks, newest first: one per merged branch or squashed
     unit; a merge stands for all it brings."""
-    log = gitinfo.read(root, "log", "--first-parent", "--format=%h%x1f%s%x1f%cI",
+    log = gitinfo.read(root, "log", "--first-parent", "--format=%H%x1f%h%x1f%s%x1f%cI",
                        f"{base}..{ref}" if base else ref)
-    return [dict(zip(("id", "title", "since"), line.split("\x1f"))) for line in log.splitlines()]
+    return [dict(zip(("commit", "id", "title", "since"), line.split("\x1f"))) for line in log.splitlines()]
 
 
 def _migrations(root, ref: str) -> list[dict]:
@@ -190,7 +185,8 @@ def in_dev(project, dev: str | None, staging: str | None, problems: list[str]) -
     block = {"dev": {"branch": dev, "ref": dev_ref, "head": None},
              "staging": {"branch": staging, "ref": staging_ref, "head": None}, "same_as_staging": same,
              "version": None, "next": None, "count": None, "not_in_staging": 0, "commits": [], "migrations": [],
-             "items": [], "holds": [], "summary": "", "hold": "", "version_known": False}
+             "items": [], "holds": [], "staging_report": {"items": [], "holds": []}, "summary": "", "hold": "",
+             "version_known": False}
     if staging and not staging_ref:
         problems.append(f"staging: {_missing('staging', staging)}")
     if staging_ref:
@@ -231,9 +227,10 @@ def in_dev(project, dev: str | None, staging: str | None, problems: list[str]) -
 
 
 def _in_dev_hold(block: dict) -> str:
-    """The next release's hold."""
-    if block["holds"]:
-        return "held: " + "; ".join(block["holds"])
+    """The next release's hold: what dev's and staging's reporters say holds it, or that nothing does."""
+    holds = block["holds"] + block["staging_report"]["holds"]
+    if holds:
+        return "held: " + "; ".join(holds)
     if block["count"] == 0:
         return "nothing to release"
     if block["count"] and not block["same_as_staging"] and block["not_in_staging"] == 0:
@@ -245,8 +242,9 @@ def collect(project, timeout: float = TIMEOUT) -> dict:
     """The picture, the three blocks as the text shows them: {"in_work", "not_in_dev", "in_dev", "problems"}.
 
     in_work: {summary, reporters (how many are bound), items, holds, hold}; not_in_dev: see `not_in_dev`, an
-    item's `unit` is the reported unit whose `branch` it is; in_dev: see `in_dev`, plus the reporters' `dev` items,
-    holds and the hold. Never raises for a git, config or reporter fault: it is a problem."""
+    item's `unit` is the reported unit whose `branch` it is; in_dev: see `in_dev`, plus the reporters' `dev` items
+    and holds, their `staging` items in `staging_report`, and the hold. Never raises for a git, config or reporter
+    fault: it is a problem."""
     problems: list[str] = []
     dev, staging = _branch(project, "dev", problems), _branch(project, "staging", problems)
     with ThreadPoolExecutor(max_workers=1) as pool:  # reporters run while git is asked
@@ -255,7 +253,7 @@ def collect(project, timeout: float = TIMEOUT) -> dict:
         lacked = not_in_dev(project.root, dev_block["dev"]["ref"], {b for b in (dev, staging) if b}, problems)
         bound, reports, failed = pending.result()
     work = {"summary": "", "reporters": bound, "items": [], "holds": [], "hold": ""}
-    blocks = {"work": work, "dev": dev_block}
+    blocks = {"work": work, "dev": dev_block, "staging": dev_block["staging_report"]}
     for source, rep in reports:
         block = blocks[rep["stage"]]
         block["items"] += [{**{k: it.get(k) for k in ITEM_TEXT}, **({"progress": it["progress"]}
@@ -285,11 +283,12 @@ def _bar(p: dict) -> str:
     return f"[{'#' * full}{'-' * (10 - full)}] {done}/{total}"
 
 
-def card(it: dict, verbose: bool = False) -> list[str]:
+def card(it: dict, verbose: bool = False, indent: int = 2) -> list[str]:
     """A unit: its id, title and progress, then one line of what happens now (state: detail); -v adds its link."""
-    lines = [f"  {it['id']} {it['title']}" + (f" {_bar(it['progress'])}" if it.get("progress") else "")]
+    pad = " " * indent
+    lines = [f"{pad}{it['id']} {it['title']}" + (f" {_bar(it['progress'])}" if it.get("progress") else "")]
     now = ": ".join(x for x in (it.get("state"), it.get("detail")) if x)
-    return lines + [f"    {x}" for x in (now, verbose and it.get("link")) if x]
+    return lines + [f"{pad}  {x}" for x in (now, verbose and it.get("link")) if x]
 
 
 def _where(block: dict) -> str:
@@ -328,9 +327,20 @@ def render(data: dict, verbose: bool = False) -> list[str]:
         out += ["  " + " · ".join(x for x in (b["branch"], b["unit"], b["since"][:10]) if x) for b in lacked["items"]]
 
     out += [f"in dev, not in a version: {dev['summary']}", f"  {_where(dev)}"]
-    for it in dev["items"]:
-        out += card(it, verbose)
-    out += [f"  {c['title']} · {c['since'][:10]}" for c in dev["commits"]]
+    commits = {c["commit"] for c in dev["commits"]}
+    named = {it["commit"]: it for it in dev["items"] if it.get("commit") in commits}
+    for c in dev["commits"]:  # a reported unit on a commit hangs on its line: one line per merge
+        it = named.get(c["commit"])
+        parts = [c["title"], c["since"][:10], it and it.get("detail"), verbose and it and it.get("link")]
+        out.append("  " + " · ".join(p for p in parts if p))
     out += [f"  migration {m['id']}: {m['title']} ({m['bump']})" for m in dev["migrations"]]
+    for it in dev["items"]:
+        if it.get("commit") in named:
+            continue
+        out += card(it, verbose)
+    if dev["staging_report"]["items"]:
+        out.append("  staging:")
+        for it in dev["staging_report"]["items"]:
+            out += card(it, verbose, 4)
     out.append(f"  -> {dev['hold']}")
     return out + [f"! {p}" for p in data["problems"]]

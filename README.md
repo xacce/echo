@@ -217,7 +217,9 @@ Nothing to release (the bump script printed nothing): exit code 3, apart from a 
 work (a card each, from the bundles' reporters), the branches done and not in dev (local and origin's with commits
 dev lacks, by git alone), and dev's commits since the last version tag, with the next version and the unreleased
 migrations; then problems. Branch names come from `branches` in _echo/config.json. Bundles report units through
-scripts bound to `echo:status`. The contract for a reporter: [docs/design/status.md](docs/design/status.md).
+scripts bound to `echo:status`: the `matt-flow` bundle lists the chains merged into dev and not yet in staging and
+the release task, the `tests` bundle the tests' actuality at the dev and staging heads and what holds the release.
+The contract for a reporter: [docs/design/status.md](docs/design/status.md).
 
 ## Triggers and checks
 

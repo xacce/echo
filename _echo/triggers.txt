@@ -13,4 +13,6 @@ echo:bundles-changed scripts/tests.py deps
 echo:new-version scripts/release.py new-version
 echo:version-published scripts/release.py published
 echo:merged-dev scripts/mattrefresh.py merged-dev
+echo:status scripts/mattflow.py status
+echo:status scripts/tests.py status
 git:pre-commit checks/catalog_knowledge_guard.py

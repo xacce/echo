@@ -45,6 +45,11 @@ class ExclusionTests(unittest.TestCase):
                 self.taken.append(tid)
                 return True
 
+            def busy_tasks(self):
+                """The runner's sessions and finishes are the runs it holds open; here, the open runs of its table
+                (else a done dependency whose session still runs would let its dependent go, by the random pick)."""
+                return {r["task"] for r in self.db.open_runs() + self.db.finishing()}
+
         cls.Store, cls.Probe, cls.TaskError, cls.excl = Store, Probe, TaskError, exclusion
 
     def setUp(self):

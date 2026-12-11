@@ -83,13 +83,13 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   inside, no conflict marker in the files that were in conflict) and no change lost, the chain's or dev's (a file one
   side changed may not end as the other's version, every line either side added must still be there; a file the agent
   names in `changed_on_purpose` is spared), or back to the agent. The slot stays for the two tasks after it.
-  By a script first (tasks 18): after the merge, rules from `mattflow.merge` in _echo/config.json resolve what they
+  On the merge rail first (tasks 20; see the rail's functions, sync rides it too): after the merge, rules from `mattflow.merge` in _echo/config.json resolve what they
   can (`union`: both sides' lines; `version`: a lone `"version": "N"` conflict takes the higher plus one;
   `regenerate`: files made again by commands once nothing else is open). Nothing left: the merge is committed, the
   task done with no agent (field `mechanical`; its finish checks it as an agent's). Else, and when such a merge comes
   back (tests red, dev moved with conflicts), it spawns a merge-dev task for an agent in its place (`tasks spawn`:
-  its fields, the notes, a section `merge plan`; post-merge-tests and land name it as their merge; field
-  `resolved_by` here) and is done. The tier: the highest of the files left by `tiers` rules ([{"glob", "tier"}],
+  its fields, the notes, a section `merge plan`; field `resolved_by` here, which post-merge-tests and land follow
+  to their merge) and is done. The tier: the highest of the files left by `tiers` rules ([{"glob", "tier"}],
   else `default`, senior), one up past `escalate_hunks` conflicts.
 - post-merge-tests: no model; a script session in merge-dev's slot. Dev is fetched again before the tests and after
   them: what came in meanwhile is merged (conflicts: back to merge-dev) and tested. The tests run when the merge moved
@@ -149,7 +149,7 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   branch and into the branches of its work tasks still in progress held by a clean folder, resolves the conflicts,
   refreshes the installed echo copy (echo's own repo: `python echo.py install .` + `bundle upgrade`; a consumer's
   chain that carries _echo changes: `bundle upgrade`). Branches with uncommitted changes or no folder are skipped.
-  The script goes first (tasks 19): it merges dev into each branch by merge-dev's rules (`mattflow.merge`), commits,
+  The merge rail goes first (tasks 20): it merges dev into each branch by merge-dev's rules (`mattflow.merge`), commits,
   refreshes the echo copy; all merged, the sync is done without an agent (its finish below). Else, or when its finish
   sends it back, it spawns the agent's sync task (the tier from what is left; the chain waits for that one) which
   takes the folders as they are, and is done.
@@ -1217,16 +1217,13 @@ def bring_dev(task: dict, cwd: Path) -> list[str]:
         if not task["fields"].get("merge_head"):
             set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
         return []
-    r = subprocess.run(["git", "merge", "--no-ff", "--no-edit", "-m", f"Merge {dev_branch()} into {chain}", at],
-                       cwd=cwd, capture_output=True, text=True, encoding="utf-8")
-    files = unmerged(cwd)
+    files = start_merge(cwd, at, f"Merge {dev_branch()} into {chain}")
+    if stopped(files):
+        return files
     if files:
         tasks("field", tid, "conflicts", "true")
         task["fields"]["conflicts"] = True
         set_field(task, "conflict_files", sorted(set(task["fields"].get("conflict_files") or []) | set(files)))
-    elif merging(cwd) or not contains(cwd, at):  # stopped for another reason (a hook, a file in the way)
-        return [f"(the merge of {at[:12]} stopped without a conflict; git said: "
-                f"{(r.stderr or r.stdout).strip()[-500:]})"]
     else:
         set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
     return files
@@ -1387,56 +1384,119 @@ def merge_tier(cwd: Path, files: list[str], cfg: dict) -> str:
     return LEVELS[level]
 
 
-HANDED_ON = ("chain", "post_merge", "land", "before", "dev_at", "merge_head", "conflicts", "conflict_files", "slot",
-             "changed_on_purpose", "tested")
+# --- the merge rail: the script merges by the rules; an agent task it spawns takes what is left ---
+
+def start_merge(cwd: Path, ref: str, message: str) -> list[str]:
+    """Merges `ref` into the folder's HEAD (a merge commit, never a rebase: what the branch holds stays as it is),
+    unless it holds `ref` already or a merge is under way. -> the files in conflict ([]: clean, or nothing to merge),
+    or one line "(...)" when git stopped without a conflict (a hook, a file in the way)."""
+    if not merging(cwd):
+        if contains(cwd, ref):
+            return []
+        r = subprocess.run(["git", "merge", "--no-ff", "--no-edit", "-m", message, ref], cwd=cwd,
+                           capture_output=True, text=True, encoding="utf-8")
+        if not unmerged(cwd) and (merging(cwd) or not contains(cwd, ref)):
+            return [f"(the merge of {ref[:12] if SHA.fullmatch(ref) else ref} stopped without a conflict; git said: "
+                    f"{(r.stderr or r.stdout).strip()[-500:]})"]
+    return unmerged(cwd)
 
 
-def spawn_merge(task: dict, cwd: Path, tier: str, plan: str) -> dict:
-    """An agent's merge-dev task in this one's place (`tasks spawn`): it takes the merge where this one left it, the
-    notes that came back and a `merge plan`; post-merge-tests and land name it as their merge. This one is done."""
-    tid, f = str(task["id"]), task["fields"]
-    extra = [a for k in HANDED_ON if k in f for a in ("--field", f"{k}={json.dumps(f[k])}")]
+SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def stopped(files: list[str]) -> bool:
+    """start_merge's answer is why git stopped, not files."""
+    return bool(files) and files[0].startswith("(")
+
+
+def settle(cwd: Path, files: list[str], cfg: dict) -> tuple[list[str], list[str], list[str]]:
+    """The rules resolve what they can (resolve_mechanically); nothing left, the merge is committed. -> (files left,
+    or start_merge's line; lines saying what was done; files changed on purpose)."""
+    if stopped(files):
+        return files, [], []
+    left, done, purpose = resolve_mechanically(cwd, files, cfg) if files else ([], [], [])
+    if not left and merging(cwd):
+        git("commit", "--no-edit", "-q", cwd=cwd)
+    return left, done, purpose
+
+
+Merged = list[tuple[str, Path, list[str], list[str]]]  # (branch, folder, left, done) per branch the task merges
+
+CAME_BACK = "The script merged it and its finish sent it back: see the notes above."
+NOT_HANDED = ("retry", "mechanical", "resolved_by", "spawned_by", "released", "tier", "agent", "model")
+
+
+def scripted(task: dict) -> bool:
+    """The rail merges for this task: not one it spawned (an agent's), and tasks 20 (spawn: the new task takes the
+    place, a chain's sync, and opens when its parent is not a draft)."""
+    return not task["fields"].get("spawned_by") and (bundle_version(root(), "tasks") or 0) >= 20
+
+
+def due(task: dict, cwd: Path) -> dict | None:
+    """The script session a rail task still owes: the retry its finish asked for, or its end once handed off."""
+    f = task["fields"]
+    if f.get("retry"):
+        return script_session(task, cwd, f["retry"]["why"], f["retry"].get("wait", 0))
+    if f.get("resolved_by"):  # handed off already; its finish has not run yet
+        return script_session(task, cwd, f"handed to #{f['resolved_by']}", 0)
+    return None
+
+
+def by_script(task: dict, cwd: Path, merge) -> dict:
+    """The rail's turn at a task that merges (scripted): `merge(cfg)` merges what the task merges and settles it
+    -> Merged. Nothing left: the task is done without an agent (a script session; its finish checks it as an agent's
+    merge). Something left, or the task came back from its finish: hand_off."""
+    cfg = merge_config()
+    came_back = task["fields"].get("mechanical") is not None
+    done, left, level = [], [], 0
+    for branch, folder, files, did in merge(cfg):
+        done += [f"- {branch}: {d[2:]}" for d in did]
+        left += [f"- {branch} ({folder}): {f}" for f in files]
+        if files:
+            tier = cfg["default"] if stopped(files) else merge_tier(folder, files, cfg)
+            level = max(level, LEVELS.index(tier))
+    if left or came_back:
+        plan = ([CAME_BACK] if came_back else []) + (["Done by the script:", *done] if done else []) + (
+            ["Left to you:", *left] if left else [])
+        return hand_off(task, cwd, LEVELS[level] if left else cfg["default"], "\n".join(plan))
+    set_field(task, "mechanical", "\n".join(done) or "no conflicts")
+    tasks("section", str(task["id"]), "result", "Merged by the script, no agent:\n" + task["fields"]["mechanical"])
+    return script_session(task, cwd, "merged by the script", 0)
+
+
+def hand_off(task: dict, cwd: Path, tier: str, plan: str) -> dict:
+    """An agent task of the same type in this one's place (`tasks spawn`): every field but the session's
+    (NOT_HANDED), the labels, the notes that came back and the `merge plan`; it takes the folders as they are. Tasks
+    naming this one follow `resolved_by` (merge_of). This one is done (a script session)."""
+    tid = str(task["id"])
+    f = tasks("show", tid)["fields"]  # the store's: prepare set some on the way
+    extra = [a for k, v in f.items() if k not in NOT_HANDED for a in ("--field", f"{k}={json.dumps(v)}")]
     extra += [a for label in task["labels"] for a in ("--label", label)]
-    new = tasks("spawn", tid, f"Resolve the merge into {dev_branch()}: {f['chain']}", "--type", "merge-dev",
+    new = tasks("spawn", tid, f"Resolve what the script left: {task['title']}", "--type", task["type"],
                 "--tier", tier, "--field", f"spawned_by={tid}", *extra)["id"]
-    for s in task["sections"]:
-        if s["name"] not in ("description", "result"):
-            tasks("section", str(new), s["name"], s["text"])
+    for sec in task["sections"]:
+        if sec["name"] not in ("description", "result"):
+            tasks("section", str(new), sec["name"], sec["text"])
     tasks("section", str(new), "merge plan", plan)
-    for field in ("post_merge", "land"):
-        if f.get(field):
-            tasks("field", str(f[field]), "merge", str(new))
     set_field(task, "resolved_by", new)
     tasks("section", tid, "result", f"handed to #{new} (tier {tier}):\n{plan}")
     return script_session(task, cwd, f"handed to #{new}", 0)
 
 
-def merge_by_script(task: dict, cwd: Path, files: list[str]) -> dict | None:
-    """The script's turn at merge-dev: rules resolve what they can; nothing left, the merge is committed and the task
-    is done without an agent (its finish checks it, the tests run after it). Else, or when the merge came back from
-    its finish (tests red, dev moved), an agent task is spawned for it. None: an agent works on this task itself (a
-    task spawned for it, or tasks older than 18: no spawn)."""
-    if task["fields"].get("spawned_by") or (bundle_version(root(), "tasks") or 0) < 18:
-        return None
-    cfg = merge_config()
-    if task["fields"].get("mechanical") is not None:  # it came back: what is wrong now is an agent's to fix
-        return spawn_merge(task, cwd, merge_tier(cwd, files, cfg) if files else cfg["default"],
-                           "The script merged it and it came back: see the notes above.")
-    if files and files[0].startswith("("):  # the merge stopped without a conflict
-        return spawn_merge(task, cwd, cfg["default"], files[0])
-    left, done, purpose = resolve_mechanically(cwd, files, cfg) if files else ([], [], [])
+def notes(task: dict) -> str:
+    """The task's sections but its description, for its agent's prompt."""
+    return "".join(f"\n## {sec['name']}\n{sec['text'].rstrip()}\n" for sec in task["sections"]
+                   if sec["name"] != "description")
+
+
+def merge_dev_merges(task: dict, cwd: Path, files: list[str], cfg: dict) -> Merged:
+    """merge-dev on the rail: bring_dev merged already; the rules settle it."""
+    left, done, purpose = settle(cwd, files, cfg)
     if purpose:
         set_field(task, "changed_on_purpose", sorted({*(task["fields"].get("changed_on_purpose") or []), *purpose}))
-    if left:
-        plan = ("Resolved by the script:\n" + "\n".join(done) + "\n" if done else "") + "Left to you:\n" + \
-            "\n".join(f"- {f}" for f in left)
-        return spawn_merge(task, cwd, merge_tier(cwd, left, cfg), plan)
-    if merging(cwd):
-        git("commit", "--no-edit", "-q", cwd=cwd)
+    if not left:
         set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
-    set_field(task, "mechanical", "\n".join(done) or "no conflicts")
-    tasks("section", str(task["id"]), "result", "Merged by the script, no agent:\n" + task["fields"]["mechanical"])
-    return script_session(task, cwd, "merged by the script", 0)
+    return [(task["fields"]["chain"], cwd, left, done)]
 
 
 def script_session(task: dict, cwd: Path | str, why: str, wait: float) -> dict:
@@ -1465,21 +1525,15 @@ def prepare_merge(data: dict) -> dict:
     if isinstance(cwd, str):
         return {"wait": cwd}
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
-    if retry:
-        return script_session(task, cwd, retry["why"], retry.get("wait", 0))
-    if task["fields"].get("resolved_by"):  # handed on already; its finish has not run yet
-        return script_session(task, cwd, f"handed to #{task['fields']['resolved_by']}", 0)
+    pending = due(task, cwd)
+    if pending:
+        return pending
     files = bring_dev(task, cwd)
-    by_script = merge_by_script(task, cwd, files)
-    if by_script is not None:
-        return by_script
+    if scripted(task):
+        return by_script(task, cwd, lambda cfg: merge_dev_merges(task, cwd, files, cfg))
     if data.get("resume"):
         return {"cwd": str(cwd), "env": KEEP}
-    text = merge_input(task, cwd, url, files)
-    for s in task["sections"]:
-        if s["name"] != "description":
-            text += f"\n## {s['name']}\n{s['text'].rstrip()}\n"
-    return {"cwd": str(cwd), "env": KEEP, "input": text}
+    return {"cwd": str(cwd), "env": KEEP, "input": merge_input(task, cwd, url, files) + notes(task)}
 
 
 def retry_merge(tid: int) -> None:
@@ -1863,7 +1917,10 @@ def merge_of(task: dict) -> dict:
     mid = task["fields"].get("merge")
     if not mid:
         raise FlowError(f"#{task['id']} names no merge-dev task (field merge)")
-    return tasks("show", str(mid))
+    merge = tasks("show", str(mid))
+    while merge["fields"].get("resolved_by"):  # handed off on the merge rail: the task that took it
+        merge = tasks("show", str(merge["fields"]["resolved_by"]))
+    return merge
 
 
 def landed(merge: dict, url: str) -> bool:
@@ -2536,107 +2593,51 @@ def in_progress(members: list[dict]) -> tuple[list[dict], list[dict]]:
     return merge, skip
 
 
-def refresh_echo(cwd: Path, dev: str) -> str:
-    """How the agent refreshes the installed echo copy in a merged folder."""
+def echo_refresh(cwd: Path, dev: str) -> tuple[list[list[str]], str]:
+    """How a merged folder's installed echo copy is refreshed: (the commands, what the agent is told)."""
     if (cwd / "echo.py").exists() and (cwd / "echo_lib").is_dir():  # echo's own repo: _echo is built from the sources
-        return ("echo's own repo: `python echo.py install .` then `python _echo/echo.py bundle upgrade`; conflicts "
-                "inside _echo/ are settled by these two commands, not by hand")
-    carries = git("diff", "--name-only", f"{dev}...HEAD", "--", "_echo", cwd=cwd, check=False)
-    return ("the chain changes _echo/: `python _echo/echo.py bundle upgrade`" if carries
-            else "nothing to do: the chain does not change _echo/")
-
-
-def refresh_runs(cwd: Path, dev: str) -> list[list[str]]:
-    """The commands of refresh_echo, for the script."""
-    if (cwd / "echo.py").exists() and (cwd / "echo_lib").is_dir():
-        return (merge_config()["regenerate"] or {}).get("run") or [
+        runs = (merge_config()["regenerate"] or {}).get("run") or [
             ["python", "echo.py", "install", "."], ["python", "_echo/echo.py", "bundle", "upgrade"]]
+        return runs, ("echo's own repo: " + " then ".join(f"`{' '.join(a)}`" for a in runs) +
+                      "; conflicts inside _echo/ are settled by these commands, not by hand")
     if git("diff", "--name-only", f"{dev}...HEAD", "--", "_echo", cwd=cwd, check=False):
-        return [["python", "_echo/echo.py", "bundle", "upgrade"]]
-    return []
+        return [["python", "_echo/echo.py", "bundle", "upgrade"]], \
+            "the chain changes _echo/: `python _echo/echo.py bundle upgrade`"
+    return [], "nothing to do: the chain does not change _echo/"
 
 
-def sync_one(branch: str, cwd: Path, dev: str, cfg: dict) -> tuple[list[str], list[str]]:
-    """The script merges dev into one branch of the sync: rules resolve what they can; nothing left, the merge is
-    committed and the installed echo copy refreshed (committed too). -> (files left to an agent, or one line saying
-    why the merge stopped; lines saying what was done)."""
-    if not merging(cwd):
-        if contains(cwd, dev):
-            return [], []
-        r = subprocess.run(["git", "merge", "--no-ff", "--no-edit", "-m", f"Merge {dev} into {branch}", dev],
-                           cwd=cwd, capture_output=True, text=True, encoding="utf-8")
-        if not unmerged(cwd) and (merging(cwd) or not contains(cwd, dev)):
-            return [f"(the merge of {dev} stopped without a conflict; git said: "
-                    f"{(r.stderr or r.stdout).strip()[-500:]})"], []
-    left, done, _ = resolve_mechanically(cwd, unmerged(cwd), cfg)
-    if left:
-        return left, done
-    if merging(cwd):
-        git("commit", "--no-edit", "-q", cwd=cwd)
-    for argv in refresh_runs(cwd, dev):
+def refresh_echo(cwd: Path, dev: str) -> str:
+    return echo_refresh(cwd, dev)[1]
+
+
+def run_refresh(cwd: Path, dev: str) -> tuple[list[str], list[str]]:
+    """The script refreshes the installed echo copy and commits it. -> (one line "(...)" when a command failed,
+    lines saying what was done)."""
+    for argv in echo_refresh(cwd, dev)[0]:
         argv = [sys.executable if a == "python" else a for a in argv]
         r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8")
         if r.returncode != 0:
-            return [f"(`{' '.join(argv)}` failed after the merge: {(r.stdout + r.stderr).strip()[-300:]})"], done
+            return [f"(`{' '.join(argv)}` failed after the merge: {(r.stdout + r.stderr).strip()[-300:]})"], []
     git("add", "-A", cwd=cwd)
-    if git("diff", "--cached", "--name-only", cwd=cwd):
-        git("commit", "-q", "-m", "Refresh the installed echo after merging dev", cwd=cwd)
-        done.append("- the installed echo copy refreshed")
-    return [], done
+    if not git("diff", "--cached", "--name-only", cwd=cwd):
+        return [], []
+    git("commit", "-q", "-m", "Refresh the installed echo after merging dev", cwd=cwd)
+    return [], ["- the installed echo copy refreshed"]
 
 
-def sync_by_script(task: dict, cwd: Path) -> dict | None:
-    """The script's turn at a sync: dev into each branch (sync_one); every branch merged, the task is done without an
-    agent (its finish runs the tests and pushes). Else, or when it came back from its finish, an agent sync task is
-    spawned for what is left. None: an agent works on this task itself (a task spawned for it, tasks older than 19)."""
-    if task["fields"].get("spawned_by") or (bundle_version(root(), "tasks") or 0) < 19:
-        return None
-    cfg, dev = merge_config(), task["fields"]["dev"]
-    if task["fields"].get("mechanical") is not None:
-        return spawn_sync(task, cwd, cfg["default"], "The script merged it and it came back: see the notes above.")
-    done, left, level = [], [], 0
-    for branch, folder in sync_folders(task):
+def sync_merges(folders: list[tuple[str, Path]], dev: str, cfg: dict) -> Merged:
+    """sync on the rail: dev into each branch, settled by the rules; merged clean, the echo copy refreshed."""
+    out = []
+    for branch, folder in folders:
         if not folder.exists():
             continue
-        files, did = sync_one(branch, folder, dev, cfg)
-        done += [f"- {branch}: {d[2:]}" for d in did]
-        if files and files[0].startswith("("):
-            left.append(f"- {branch} ({folder}): {files[0]}")
-            level = max(level, LEVELS.index(cfg["default"]))
-        elif files:
-            left += [f"- {branch} ({folder}): {f}" for f in files]
-            level = max(level, LEVELS.index(merge_tier(folder, files, cfg)))
-    if left:
-        plan = ("Done by the script:\n" + "\n".join(done) + "\n" if done else "") + "Left to you:\n" + "\n".join(left)
-        return spawn_sync(task, cwd, LEVELS[level], plan)
-    set_field(task, "mechanical", "\n".join(done) or "nothing new on dev")
-    tasks("section", str(task["id"]), "result", "Synced by the script, no agent:\n" + task["fields"]["mechanical"])
-    return script_session(task, cwd, "synced by the script", 0)
-
-
-SYNC_HANDED_ON = ("sync_of", "slot", "chain", "own_slot", "own_worktree", "dev", "sync_branches", "sync_skipped",
-                  "test_rounds")
-
-
-def spawn_sync(task: dict, cwd: Path, tier: str, plan: str) -> dict:
-    """An agent's sync task in this one's place (`tasks spawn`): the chain waits for it (tasks 19), it takes the
-    folders and merges as this one left them, the notes that came back and a `merge plan`. This one is done."""
-    tid = str(task["id"])
-    f = {**tasks("show", tid)["fields"], **task["fields"]}  # own_slot / own_worktree: set while preparing
-    extra = [a for k in SYNC_HANDED_ON if k in f for a in ("--field", f"{k}={json.dumps(f[k])}")]
-    extra += [a for label in task["labels"] for a in ("--label", label)]
-    made = tasks("spawn", tid, f"Resolve the sync of chain #{f['sync_of']} with dev", "--type", "sync",
-                 "--tier", tier, "--field", f"spawned_by={tid}", *extra)
-    new = made["id"]
-    for s in task["sections"]:
-        if s["name"] not in ("description", "result"):
-            tasks("section", str(new), s["name"], s["text"])
-    tasks("section", str(new), "merge plan", plan)
-    if made["status"] == "draft":  # a sync is no member of the chain: nothing opened it
-        tasks("move", str(new), "open")
-    set_field(task, "resolved_by", new)
-    tasks("section", tid, "result", f"handed to #{new} (tier {tier}):\n{plan}")
-    return script_session(task, cwd, f"handed to #{new}", 0)
+        fresh = not contains(folder, dev)
+        left, done, _ = settle(folder, start_merge(folder, dev, f"Merge {dev} into {branch}"), cfg)
+        if fresh and not left:
+            left, more = run_refresh(folder, dev)
+            done += more
+        out.append((branch, folder, left, done))
+    return out
 
 
 def release_sync(task: dict) -> None:
@@ -2719,35 +2720,25 @@ def prepare_sync(data: dict) -> dict:
     tasks("field", str(tid), "slot", json.dumps(str(cwd)))
     tasks("field", str(tid), "chain", json.dumps(branch))
     f = task["fields"]
-    f.update(slot=str(cwd), chain=branch)
-    if f.get("retry"):
-        return script_session(task, cwd, f["retry"]["why"], f["retry"].get("wait", 0))
-    if f.get("resolved_by"):  # handed on already; its finish has not run yet
-        return script_session(task, cwd, f"handed to #{f['resolved_by']}", 0)
-    if f.get("mechanical") is not None:  # the script's merge came back from its finish
-        return sync_by_script(task, cwd)
+    pending = due(task, cwd)
+    if pending:
+        return pending
     if data.get("resume"):
         return {"cwd": str(cwd), "env": KEEP}
-    if f.get("spawned_by"):  # the script's sync handed on: dev and the merges are where it left them
-        text = sync_input(task, root_id, cwd, branch, f["dev"], f.get("sync_branches", []), f.get("sync_skipped", []))
-        for s in task["sections"]:
-            if s["name"] != "description":
-                text += f"\n## {s['name']}\n{s['text'].rstrip()}\n"
-        return {"cwd": str(cwd), "env": KEEP, "input": text}
-    if has_origin(cwd):
-        git("pull", "-q", "--ff-only", "origin", branch, cwd=cwd)  # the merged PRs live on origin
-    dev = sync_dev(cwd)
-    merge, skip = in_progress(members)
-    for b in merge:  # before the merge: what of a task's unfinished work is red already is not the sync's to fix
-        b["red_before"] = failing(Path(b["folder"]), dev)[0]
-    tasks("field", str(tid), "dev", json.dumps(dev))
-    tasks("field", str(tid), "sync_branches", json.dumps(merge))
-    tasks("field", str(tid), "sync_skipped", json.dumps(skip))
-    f.update(dev=dev, sync_branches=merge, sync_skipped=skip)
-    by_script = sync_by_script(task, cwd)
-    if by_script is not None:
-        return by_script
-    return {"cwd": str(cwd), "env": KEEP, "input": sync_input(task, root_id, cwd, branch, dev, merge, skip)}
+    if f.get("dev") is None:  # the first turn: what to merge, and what was red before it (a spawned task has it)
+        if has_origin(cwd):
+            git("pull", "-q", "--ff-only", "origin", branch, cwd=cwd)  # the merged PRs live on origin
+        f["dev"] = sync_dev(cwd)
+        f["sync_branches"], f["sync_skipped"] = in_progress(members)
+        for b in f["sync_branches"]:  # before the merge: what of a task's unfinished work is red already is not the sync's
+            b["red_before"] = failing(Path(b["folder"]), f["dev"])[0]
+        for k in ("dev", "sync_branches", "sync_skipped"):
+            tasks("field", str(tid), k, json.dumps(f[k]))
+    dev, merge, skip = f["dev"], f.get("sync_branches", []), f.get("sync_skipped", [])
+    if scripted(task):
+        folders = [(branch, cwd)] + [(b["branch"], Path(b["folder"])) for b in merge]
+        return by_script(task, cwd, lambda cfg: sync_merges(folders, dev, cfg))
+    return {"cwd": str(cwd), "env": KEEP, "input": sync_input(task, root_id, cwd, branch, dev, merge, skip) + notes(task)}
 
 
 def sync_input(task: dict, root_id: int, cwd: Path, branch: str, dev: str, merge: list[dict],

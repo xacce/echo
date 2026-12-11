@@ -260,6 +260,11 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return json.loads(r.stdout) if step == "prepare" else None
 
+    def script_turn(self, tid: int) -> None:
+        """The script session prepare gave the task, as the runner runs it: its wait cleared, then handed in."""
+        self.run_echo("tasks", "field", str(tid), "retry", "--remove")
+        self.hand_in(tid)
+
     def hand_in(self, tid: int) -> None:
         """Task `tid` handed in by the agent of its run, its finish, then done if the finish left it in work: as the
         runner does it."""
@@ -473,7 +478,7 @@ class MattFlowSyncTests(EndToEnd):
         plan = next(s["text"] for s in spawned["sections"] if s["name"] == "merge plan")
         self.assertIn(f"- task/1 ({mine}): shared.txt", plan)
         self.assertNotIn("chain/login (", plan)
-        self.hand_in(8)  # its finish leaves the rest to #9
+        self.script_turn(8)  # its finish leaves the rest to #9
         self.assertEqual((self.task(8)["status"], self.task(1)["suspended"]), ("done", [5]))
         prep = self.step("prepare", 9)
         self.assertEqual(Path(prep["cwd"]), cwd)  # the folder the script merged in
@@ -543,12 +548,12 @@ class MattFlowSyncTests(EndToEnd):
         self.assertEqual(cwd.resolve(), (self.tmp / "repo.sync" / "11").resolve())  # all slots taken: a worktree beside the project
         self.assertEqual(prep["agent"], "script")  # the chain's branch merged clean, the rest skipped: no agent
         self.assertEqual(self.task(11)["fields"]["dev"], "origin/develop")
-        self.hand_in(11)
+        self.script_turn(11)
 
         self.assertEqual(self.task(11)["status"], "done")
         self.assertEqual(self.task(1)["suspended"], [])
         result = next(s["text"] for s in self.task(11)["sections"] if s["name"] == "result")
-        self.assertIn("Synced by the script, no agent", result)
+        self.assertIn("Merged by the script, no agent", result)
         self.assertIn("Not synced: task/1 (task #1)", result)
         self.assertIn("task/4 (task #4): no folder holds it", result)
         for tid in (1, 4):
@@ -596,7 +601,7 @@ class MattFlowSyncEdgeTests(EndToEnd):
         self.run_echo("tasks", "chain", "1", "sync")
         prep = self.step("prepare", 8)  # both merge clean: the script's
         self.assertEqual((prep["agent"], self.task(8)["fields"]["dev"]), ("script", self.DEV))
-        self.hand_in(8)
+        self.script_turn(8)
         self.assertEqual((self.task(8)["status"], self.task(1)["suspended"]), ("done", []))
         files = subprocess.run(["git", "-C", str(self.repo), "ls-tree", "--name-only", "chain/login"],
                                capture_output=True, text=True).stdout.split()
@@ -991,7 +996,8 @@ class MattFlowConflictedMergeTests(TestsBundleEndToEnd):
         self.assertEqual([(c["task"], c["resume"]) for c in calls], [(8, False), (8, True)])  # spawned by merge-dev 5
         self.assertEqual((self.task(8)["fields"]["spawned_by"], self.task(8)["status"]), (5, "done"))
         self.assertEqual(self.task(5)["fields"]["resolved_by"], 8)
-        self.assertIn("Left to you:\n- task1.txt", calls[0]["prompt"])  # the merge plan
+        self.assertIn("Left to you:\n- chain/", calls[0]["prompt"])  # the merge plan
+        self.assertIn("): task1.txt", calls[0]["prompt"])
         self.assertIn("with conflicts in:\n- task1.txt", calls[0]["prompt"])
         self.assertIn("The chain's tests fail", calls[1]["prompt"])  # red after the conflict: back to merge-dev
         self.assertIn("t1", calls[1]["prompt"])
@@ -1022,14 +1028,13 @@ class MattFlowSyncTestsTests(TestsBundleEndToEnd):
         self.push_to("main", "dev.txt", "dev\n")
         self.assertIn("stays suspended after it", self.run_echo("tasks", "chain", "5", "sync"))
         self.assertEqual(self.step("prepare", 8)["agent"], "script")  # both branches merge clean
-        self.run_echo("tasks", "field", "8", "retry", "--remove")  # as the script session does
-        self.hand_in(8)
+        self.script_turn(8)
         sync = self.task(8)
         self.assertEqual(sync["status"], "repeat")  # red: back
         self.assertIn("t1", next(s["text"] for s in sync["sections"] if s["name"] == "tests"))
         self.assertEqual(self.task(1)["sync"], {"5": 8})
         self.step("prepare", 8)  # the script's merge came back: an agent's sync takes it
-        self.hand_in(8)
+        self.script_turn(8)
         self.assertEqual((self.task(8)["status"], self.task(1)["sync"]), ("done", {"5": 9}))
         self.assertIn("## tests", self.step("prepare", 9)["input"])  # the note that came back goes with it
         self.hand_in(9)
@@ -1049,14 +1054,13 @@ class MattFlowSyncTestsTests(TestsBundleEndToEnd):
         self.assertEqual(self.step("prepare", 8)["agent"], "script")  # both merge clean
         self.assertEqual(self.task(8)["fields"]["sync_branches"][0]["red_before"], ["fake:w1"])
         self.extra_env = {"FAKE_FAIL": "s1,w1,w2"}  # the merge broke w2
-        self.run_echo("tasks", "field", "8", "retry", "--remove")  # as the script session does
-        self.hand_in(8)
+        self.script_turn(8)
         self.assertEqual(self.task(8)["status"], "repeat")
         back = next(s["text"] for s in self.task(8)["sections"] if s["name"] == "tests")
         self.assertIn("fake:w2", back)
         self.assertIn("failing before the merge too, that task's unfinished work, not yours: fake:w1", back)
         self.step("prepare", 8)  # back to the script: an agent's sync (#9) takes it
-        self.hand_in(8)
+        self.script_turn(8)
         self.extra_env = {"FAKE_FAIL": "s1,w1"}  # the sync's agent fixed w2; w1 is still the task's
         self.hand_in(9)
         self.assertEqual((self.task(9)["status"], self.task(1)["suspended"]), ("done", []))
@@ -1318,11 +1322,17 @@ class MergeDevGitTests(unittest.TestCase):
 
     def by_script(self, merge=None):
         f = self.flow
-        f.tasks = lambda *a: (self.calls.append(a), {"id": 20} if a[0] == "spawn" else None)[1]
-        f.bundle_version = lambda *a: 18
+        f.tasks = lambda *a: (self.calls.append(a), {"id": 20} if a[0] == "spawn" else
+                              self.task if a[0] == "show" else None)[1]
+        f.bundle_version = lambda *a: 20
         f.config = lambda: {"merge": merge or {}}
         self.task.setdefault("labels", ["chain:x"])
-        return f.merge_by_script(self.task, self.repo, f.bring_dev(self.task, self.repo))
+        self.task.setdefault("title", "Merge")
+        self.task.setdefault("type", "merge-dev")
+        files = f.bring_dev(self.task, self.repo)
+        if not f.scripted(self.task):
+            return None
+        return f.by_script(self.task, self.repo, lambda cfg: f.merge_dev_merges(self.task, self.repo, files, cfg))
 
     def both(self, name, chain, dev):
         self.write(name, chain)
@@ -1375,17 +1385,17 @@ class MergeDevGitTests(unittest.TestCase):
         self.assertEqual(session["agent"], "script")  # this one is done: the spawned one merges
         (spawn,) = [c for c in self.calls if c[0] == "spawn"]
         self.assertEqual(spawn[:2], ("spawn", "8"))
+        self.assertEqual(spawn[spawn.index("--type") + 1], "merge-dev")
         self.assertEqual(spawn[spawn.index("--tier") + 1], "junior")
         self.assertIn("spawned_by=8", spawn)
         self.assertIn("post_merge=9", spawn)
         self.assertIn("--label", spawn)
         (plan,) = [c for c in self.calls if c[:3] == ("section", "20", "merge plan")]
         self.assertIn("_echo/hits/dev.jsonl: both sides' lines", plan[3])
-        self.assertIn("Left to you:\n- a.txt", plan[3])
+        self.assertIn(f"Left to you:\n- chain/x ({self.repo}): a.txt", plan[3])
         self.assertIn(("section", "20", "tests", "red"), self.calls)
         self.assertNotIn(("section", "20", "description", "d"), self.calls)
-        self.assertIn(("field", "9", "merge", "20"), self.calls)
-        self.assertIn(("field", "10", "merge", "20"), self.calls)
+        self.assertFalse([c for c in self.calls if c[:3] == ("field", "9", "merge")])  # land follows resolved_by
         self.assertEqual(self.task["fields"]["resolved_by"], 20)
         self.assertTrue(self.flow.merging(self.repo))  # left as it is for the agent
 
@@ -1404,14 +1414,22 @@ class MergeDevGitTests(unittest.TestCase):
         self.task["fields"]["spawned_by"] = 7
         self.assertIsNone(self.by_script())
         del self.task["fields"]["spawned_by"]
-        self.flow.bundle_version = lambda *a: 17
-        self.assertIsNone(self.flow.merge_by_script(self.task, self.repo, []))
+        self.flow.bundle_version = lambda *a: 19
+        self.assertFalse(self.flow.scripted(self.task))
 
     def test_a_script_merge_that_came_back_goes_to_an_agent(self):
         self.task["fields"]["mechanical"] = "no conflicts"
         self.by_script()
         (spawn,) = [c for c in self.calls if c[0] == "spawn"]
         self.assertEqual(spawn[spawn.index("--tier") + 1], "senior")
+        self.assertFalse([a for a in spawn if a.startswith("mechanical=")])  # the session's fields stay here
+        (plan,) = [c for c in self.calls if c[:3] == ("section", "20", "merge plan")]
+        self.assertTrue(plan[3].startswith(self.flow.CAME_BACK))
+
+    def test_the_merge_of_land_follows_a_handed_off_merge(self):
+        shown = {"7": {"fields": {"merge": 8}}, "8": {"fields": {"resolved_by": 20}}, "20": {"id": 20, "fields": {}}}
+        self.flow.tasks = lambda *a: shown[a[1]]
+        self.assertEqual(self.flow.merge_of({"id": 7, **shown["7"]})["id"], 20)
 
     def test_a_merge_not_concluded_goes_back(self):
         self.conflict()

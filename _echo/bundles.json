@@ -63,7 +63,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "5e0505193752eb6b",
-   "file:scripts/mattflow.py": "292c0dddb31c2585",
+   "file:scripts/mattflow.py": "28379f2a738118f3",
    "file:scripts/mattflow_tests.py": "6ab71833c8139503",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "57710eb1cbe4ceb2",
@@ -74,7 +74,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "30"
+  "version": "31"
  },
  "mattpocock-skills": {
   "includes": [
@@ -249,16 +249,16 @@
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
    "file:knowledge/tasks.md": "d574659098695679",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "250397c27b479e73",
+   "file:scripts/tasks.py": "4407f75472d91fa0",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/exclusion.py": "f0343efaf9b34937",
    "file:scripts/tasks_lib/hooks.py": "4cb324d41ea0550d",
-   "file:scripts/tasks_lib/store.py": "7767f6fa180ea563",
+   "file:scripts/tasks_lib/store.py": "8e5a864628f65da2",
    "file:scripts/tasks_lib/tiers.py": "565740628beb7aef",
    "file:skills/tasks/SKILL.md": "58214324ed92db51",
    "skill:tasks tasks *": "bound"
   },
-  "version": "19"
+  "version": "20"
  },
  "tests": {
   "includes": [

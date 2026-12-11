@@ -71,9 +71,9 @@ json.dump(state, open(path, "w", encoding="utf-8"))
 FAKE_AGENT = """import json, os, subprocess, sys
 prompt = sys.stdin.read()
 tid = os.environ["ECHO_TASK_SCOPE"]
-def tasks(*a):
-    r = subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", *a], capture_output=True, text=True,
-                       encoding="utf-8")
+def tasks(*a):  # as `echo.py run tasks` runs it, without echo.py's own process
+    r = subprocess.run([sys.executable, "_echo/scripts/tasks.py", *a], capture_output=True, text=True,
+                       encoding="utf-8", env={**os.environ, "ECHO_ROOT": os.getcwd()})
     return r.stdout
 def commit(name, text):
     with open(name, "a", encoding="utf-8") as f:
@@ -198,17 +198,17 @@ class EndToEnd(unittest.TestCase):
             "tiers": {t: {"agent": "script", "model": str(tmp / "agent.py")} for t in ("junior", "middle", "senior")},
             "runner": {"poll_seconds": 0.2},
             "mattflow": {"findings_agent": "script", "findings_model": str(tmp / "pick.py")}}), encoding="utf-8")
-        git(repo, "add", "-A")
-        git(repo, "commit", "-q", "-m", "echo")
+        git(repo, "add", "-A")  # the template's own commits and pushes skip the hooks: they test nothing of them
+        git(repo, "commit", "-q", "--no-verify", "-m", "echo")
         git(repo, "remote", "add", "origin", str(origin))
-        git(repo, "push", "-q", "-u", "origin", "main")
+        git(repo, "push", "-q", "--no-verify", "-u", "origin", "main")
         git(repo, "remote", "set-head", "origin", "main")
         if cls.DEV != "main":  # the dev branch is ahead of main: a chain made from main would miss its file
             git(repo, "switch", "-q", "-c", cls.DEV)
             (repo / "dev-only.txt").write_text("x\n", encoding="utf-8")
             git(repo, "add", "dev-only.txt")
-            git(repo, "commit", "-q", "-m", "dev")
-            git(repo, "push", "-q", "origin", cls.DEV)
+            git(repo, "commit", "-q", "--no-verify", "-m", "dev")
+            git(repo, "push", "-q", "--no-verify", "origin", cls.DEV)
             git(repo, "switch", "-q", "main")
         clone = tmp / "clone"
         subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
@@ -242,8 +242,12 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout
 
-    def task(self, tid: int) -> dict:
-        return json.loads(self.run_echo("tasks", "show", str(tid), "--json"))
+    def task(self, tid: int) -> dict:  # a read: tasks.py as `echo.py run` runs it, without echo.py's own process
+        r = subprocess.run([sys.executable, "_echo/scripts/tasks.py", "show", str(tid), "--json"], cwd=self.repo,
+                           capture_output=True, text=True, encoding="utf-8",
+                           env={**self.env(), "ECHO_ROOT": str(self.repo)}, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout)
 
     def step(self, step: str, tid: int, fails: bool = False):
         """The type's prepare or finish of task `tid`, as the runner calls it; fails: its error text."""
@@ -782,8 +786,8 @@ class TestsBundleEndToEnd(EndToEnd):
         cfg["tests"] = {"parallel": 0}  # one folder: the run log in a fixed order
         config.write_text(json.dumps(cfg), encoding="utf-8")
         git(repo, "add", "-A")
-        git(repo, "commit", "-q", "-m", "tests")
-        git(repo, "push", "-q", "origin", "main")
+        git(repo, "commit", "-q", "--no-verify", "-m", "tests")
+        git(repo, "push", "-q", "--no-verify", "origin", "main")
 
     def setUp(self):
         super().setUp()

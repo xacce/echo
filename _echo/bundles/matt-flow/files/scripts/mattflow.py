@@ -215,12 +215,18 @@ def root() -> Path:
 
 
 def echo(*args: str, cwd: Path | None = None, env: dict | None = None, check: bool = True):
+    """`echo.py run NAME ARGS` in `cwd` (a project's or slot's root), done as echo.py does it: the script with ECHO_ROOT,
+    without echo.py's own process and its `git rev-parse` (a chain makes hundreds of these calls)."""
     e = {**os.environ, "PYTHONIOENCODING": "utf-8", **(env or {})}
     e.pop("ECHO_TASK_SCOPE", None)
-    e.pop("ECHO_ROOT", None)
     where = cwd or root()
-    r = subprocess.run([sys.executable, str(where / "_echo" / "echo.py"), "run", *args], cwd=where,
-                       capture_output=True, text=True, encoding="utf-8", env=e)
+    script = where / "_echo" / "scripts" / f"{args[0]}.py"
+    if script.exists():
+        cmd, e["ECHO_ROOT"] = [sys.executable, str(script), *args[1:]], str(where)
+    else:  # echo.py says what is missing
+        cmd = [sys.executable, str(where / "_echo" / "echo.py"), "run", *args]
+        e.pop("ECHO_ROOT", None)
+    r = subprocess.run(cmd, cwd=where, capture_output=True, text=True, encoding="utf-8", env=e)
     if check and r.returncode != 0:
         raise FlowError(f"{' '.join(args[:2])}: {(r.stdout + r.stderr).strip()}")
     return r

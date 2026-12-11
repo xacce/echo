@@ -1,6 +1,6 @@
 # Exclusion keys
 
-Status: implemented (tasks 15, runner 18, studio 13). Part of [tasks.md](tasks.md).
+Status: implemented (tasks 16, runner 19, studio 13). Part of [tasks.md](tasks.md).
 
 ## Concept
 
@@ -78,7 +78,7 @@ the runner does, so they give the runner's reason.
   `list`, `find(exclusion=True)`): the runner reads tasks often and needs none of it there.
 - The runner checks `take()`: sessions to continue, `repeat` tasks and ready tasks alike; a waiting one is logged once
   per reason as the event `excluded` (`why: waits for KEY held by #N`). `run runner status` lists held keys and
-  waiters. The runner needs tasks 15 (it says so and stops otherwise).
+  waiters. The runner needs tasks 16 (it says so and stops otherwise).
 - `run tasks list` appends `[waits for KEY held by #N]`, `run tasks show` prints the task's keys, those it holds (and
   `KEY handed over from #N`) and why it waits; `--json` gives `exclusive: {keys, holds, handed, waits}`. Studio shows a
   `waits for KEY` tag. `run tasks exclusive` lists each declared key: who holds it, who waits.

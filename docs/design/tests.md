@@ -89,6 +89,17 @@ a run journal and a check.
   project without a catalog at its PR check). `chain_records` diffs against the dev branch, never `ECHO_PR_BASE`: a
   task's base is its chain's branch, which already holds task 1's file. Areas are recorded only: no selection reads
   them until the owner says how.
+- Perma red: a test that failed outside the responsibility of whoever ran it is marked in `_echo/tests/perma_red.json`
+  (tracked in git; `tests perma add ID --why TEXT`, not committed). It is never selected, nor picked by the filler,
+  so it stops coming back to agents that never touched it; only the task that fixes it runs it (--task) or a person
+  names it (--id). The fix is deterministic: a `tests-repair` task (bundle tests-repair), started by a person, takes
+  the perma red tests no work task still going was given, one work task per test file, and plans a matt-flow chain
+  with the tests in the plan (`tests`). Each work task gets them bound at its start (`tests owners bind`: its catalog
+  file, committed on its branch), so --task runs them whatever their speed, and its tests step runs only those and
+  its new ones (an edited test of another owner is never the task's, so without the bind a chain that fixes tests
+  would never run them). `owners record` at hand-in drops the ids the task deleted from its file and takes its
+  tests, and those it deleted, out of perma red on its branch: they leave perma red on dev with the chain's merge.
+  Who marks a test perma red is the test runner's part, not done here.
 
 ## Not done
 

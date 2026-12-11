@@ -523,7 +523,9 @@ notes. Agents never run tests (they build and lint): a `tests` task after each o
 the work's tests, those its chain owns in the owner catalog and its new ones (every speed, 5 minutes in all; over
 it: back to the agent), then the project's tests but slow and very-slow (measured; 5 minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
 then on; `mattflow.budget`, `budget_pick`); the work also gets the costliest groups of its tests as a note, section
-`group cost`, never red. Then one answer: CHANGES (up to 3 rounds) or red goes back to the same agent session as one
+`group cost`, never red. Before the tests the chain's branch is merged into the work's (what other tasks merged into
+the chain since; a conflict the merge rules leave goes back to the agent, the merge under way in its folder), so the
+tests run on what the PR merges; the chain moved during the tests: they run again. Then one answer: CHANGES (up to 3 rounds) or red goes back to the same agent session as one
 section `answer`, the check's notes and below them what the tests found, and the check and the tests run again (99
 rounds of red: blocked); OK and green open a PR into the chain's branch (5 refused PRs: blocked) and merge it. Findings of the chain reach the next tasks through a cheap model
 (the tier junior, or `findings_agent` and `findings_model` together in the `mattflow` settings of `_echo/config.json`).

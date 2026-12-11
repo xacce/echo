@@ -745,6 +745,9 @@ class TestsStepTests(unittest.TestCase):
         self.flow.back_to_work = lambda task, work, check, changes, failed: self.backs.append((changes, failed))
         self.flow.open_pr = lambda *a, **k: self.prs.append(a) and None
         self.flow.accept = lambda work: self.accepted.append(work["id"])
+        self.flow.bring_chain = lambda work, cwd: self.merge_note
+        self.flow.chain_moved = lambda work, cwd: self.moved
+        self.merge_note, self.moved = "", False
 
     def step(self, *codes: int) -> None:
         self.codes = list(codes)
@@ -819,11 +822,70 @@ class TestsStepTests(unittest.TestCase):
         self.step(0, 0)
         self.assertEqual((self.backs, self.accepted), ([], [7]))
 
+    def test_conflicts_with_the_chain_go_back_in_the_answer_and_no_test_runs(self):
+        self.merge_note = "chain/x moved on ... conflicts in: echo.py"
+        self.step()
+        self.assertEqual((self.suites, self.backs, self.prs), ([], [("", "chain/x moved on ... conflicts in: echo.py")], []))
+
+    def test_the_chain_moved_during_the_tests_they_run_again_and_no_pr(self):
+        moves = []
+        tasks = self.flow.tasks
+        self.flow.tasks = lambda *a: moves.append(a) if a[0] == "move" else tasks(*a)
+        self.moved = True
+        self.step(0, 0)
+        self.assertEqual((moves, self.prs, self.accepted, self.backs), ([("move", "8", "open")], [], [], []))
+
     def test_the_tests_wait_for_the_owner_check(self):
         self.work["status"] = "done"
         self.check["status"] = "open"
         self.assertEqual(self.flow.prepare_tests({"task": {"id": 8, "fields": {"work": 7, "check": 9}}}),
                          {"wait": "the owner check #9 is open"})
+
+
+class BringChainTests(unittest.TestCase):
+    """The chain's branch merged into a work's branch before its tests, in a real folder."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.repo = repo = Path(tmp.name).resolve()
+        git(repo, "init", "-q", "-b", "chain/x")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        self.commit("echo.py", "def run():\n    return Project(root)\n")
+        git(repo, "switch", "-q", "-c", "task/7")
+        self.flow = f = load_flow()
+        f.config = lambda: {}
+        self.work = {"id": 7, "fields": {"chain": "chain/x"}}
+
+    def commit(self, name, text):
+        (self.repo / name).write_text(text, encoding="utf-8")
+        git(self.repo, "add", name)
+        git(self.repo, "commit", "-q", "-m", name)
+
+    def on_chain(self, name, text):  # a sibling task merged into the chain meanwhile
+        git(self.repo, "switch", "-q", "chain/x")
+        self.commit(name, text)
+        git(self.repo, "switch", "-q", "task/7")
+
+    def test_a_sibling_s_other_file_merges_and_nothing_is_said(self):
+        self.commit("echo.py", "def run():\n    return _project(root)\n")
+        self.on_chain("other.py", "x\n")
+        self.assertTrue(self.flow.chain_moved(self.work, self.repo))
+        self.assertEqual(self.flow.bring_chain(self.work, self.repo), "")
+        self.assertFalse(self.flow.chain_moved(self.work, self.repo))
+        self.assertEqual((self.repo / "other.py").read_text(encoding="utf-8"), "x\n")
+        self.assertEqual(self.flow.bring_chain(self.work, self.repo), "")  # nothing new: no merge
+
+    def test_the_same_lines_stay_under_way_for_the_agent(self):
+        self.commit("echo.py", "def run():\n    return _project(root)\n")
+        self.on_chain("echo.py", "def run():\n    _bundles_check()\n    return Project(root)\n")
+        note = self.flow.bring_chain(self.work, self.repo)
+        self.assertIn("chain/x moved on", note)
+        self.assertIn("conflicts in: echo.py", note)
+        self.assertIn("your change and the chain's both stay", note)
+        self.assertEqual(self.flow.unmerged(self.repo), ["echo.py"])  # the agent resolves it in its folder
+        self.assertEqual(self.flow.bring_chain(self.work, self.repo), note)  # not merged again over it
 
 
 class AnswerTests(unittest.TestCase):

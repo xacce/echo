@@ -255,6 +255,35 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("show", self.out("add", "Sub", scope=1))["status"], "open")
         self.out("dep", "3", "1")
 
+    def test_a_running_task_spawns_one_in_its_place(self):
+        self.out("add", "API")
+        self.out("add", "Merge", "--dep", "1")
+        self.out("add", "Land", "--dep", "2")
+        self.out("add", "Elsewhere")
+        self.out("release", "3")
+        self.out("chain", "3", "exclusive", "dev")
+        self.assertIn("only its own run", self.run_tasks("spawn", "2", "x", scope=1, check=False).stderr)
+        self.assertIn("--tier", self.run_tasks("spawn", "2", "x", check=False).stderr)  # a task with no model refused
+
+        r = self.js("spawn", "2", "Resolve", "--tier", "senior", "--body", "what is left", scope=2)  # static: allowed
+        self.assertEqual(r, {"id": 5, "status": "open"})
+        new = self.js("show", "5")
+        self.assertEqual((new["deps"], new["fields"]["tier"]), ([2], "senior"))
+        self.assertEqual(self.js("show", "3")["deps"], [5])  # what waited for 2 waits for the new one
+        self.out("field", "5", "k", "v", scope=2)  # the spawner's own
+        self.assertEqual([e["event"] for e in self.js("log", "2")][-1], "spawned")
+
+        self.out("chain", "3", "suspend")
+        self.assertEqual(self.js("spawn", "3", "Tail", "--tier", "junior"), {"id": 6, "status": "open"})
+        self.assertEqual([(c["root"], c["mode"], c["suspended"]) for c in self.js("chains")], [(6, "static", True)])
+        self.assertEqual(self.js("chain", "6", "exclusive")["keys"], ["dev"])
+        self.assertIn("6", [str(t) for t in self.js("show", "1")["suspended"]])
+
+        self.assertEqual(self.js("spawn", "4", "Draft one", "--tier", "junior"), {"id": 7, "status": "draft"})
+        self.out("move", "4", "dropped", "--reason", "no")
+        self.assertIn("finished task spawns nothing", self.run_tasks("spawn", "4", "x", "--tier", "junior",
+                                                                     check=False).stderr)
+
     def test_suspend_and_resume_a_chain(self):
         self.out("add", "API")
         self.out("add", "Login", "--dep", "1")

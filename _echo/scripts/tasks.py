@@ -5,6 +5,9 @@
                                     "tiers" in _echo/config.json) or a direct --field agent=A --field model=M, not a
                                     mix of the two; a type that brings its own model (`own_model` in tasks.d) needs none;
                                     a type with a `default_tier` in tasks.d gets it when no model is named
+  spawn ID TITLE [--tier TIER] [--type T] [--label L] [--area A] [--field K=V] [--body TEXT]
+                                    ID makes a task on the fly (its own run, or a type's script): it depends on ID and
+                                    takes ID's place, in a static chain too (see Spawn below); prints its id
   backlog [add] TITLE [--body TEXT] write into the backlog: `add --backlog`, no chain, no dependencies, no model
   backlog close ID --by CHAIN       the item went into chain CHAIN (a task, not dropped): status closed, `closed_by`
                                     = CHAIN (not planned after all: `move ID dropped --reason "..."`)
@@ -72,6 +75,11 @@ alone (it is not runnable as it is), and it lies there until someone sorts it ou
 Chains: a released task heads a chain, it and everything it depends on. Until its root is done or dropped, a static
 chain (the default) takes no new task or link: `add` with a dependency on it or from a task run on it, and `dep`
 touching it, are refused. A dynamic chain takes them; a task added to it starts open.
+Spawn: a running task hands part of its step to a new task: `spawn ID TITLE`. What waited for ID waits for the new one,
+which depends on ID; a chain ID heads is headed by the new one (mode, suspension, sync, exclusion keys); the keys go on
+along the dependency as always. Allowed in a static chain: the plan does not grow, the step does. The new task opens at
+once when ID is in a chain going, else it is a draft. ID then finishes as usual (e.g. the merge script spawns the agent
+that resolves what it could not, and completes itself).
 A suspended chain: the runner starts no task of it and no next step (a task running finishes its current step, then
 waits); statuses stay as they are. `list` and `show` mark its tasks `suspended`. A task in several suspended chains
 waits for all of them to resume; with its id given, suspend and resume refuse when it sits in more than one chain.
@@ -306,6 +314,11 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument(flag, action="append", default=[])
     s.add_argument("--dep", action="append", type=int, default=[]); s.add_argument("--body")
     s.add_argument("--backlog", action="store_true", help="a backlog item: no chain, no dependencies")
+    s = cmd("spawn", "id"); s.add_argument("title"); s.add_argument("--type", default="task")
+    s.add_argument("--tier", choices=TIERS)
+    for flag in ("--label", "--area", "--field"):
+        s.add_argument(flag, action="append", default=[])
+    s.add_argument("--body")
     b = sub.add_parser("backlog", description="Work found outside a task and ideas wait here until someone sorts "
                                                "them out. `backlog TITLE` is `backlog add TITLE`.")
     bs = b.add_subparsers(dest="action", required=True)
@@ -353,24 +366,40 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def given_fields(args, root: Path, store: Store, check: bool = True) -> dict:
+    """--field, --tier and the type's default tier of `add` and `spawn`; `check`: the model is named and known."""
+    fields = {}
+    for kv in args.field:
+        k, sep, v = kv.partition("=")
+        if not sep:
+            raise TaskError(f"--field {kv!r}: expected KEY=VALUE")
+        fields[k] = parse_value(v)
+    if args.tier:
+        fields["tier"] = args.tier
+    elif args.type in store.workflow.default_tier and not (fields.get("agent") or fields.get("model")):
+        fields["tier"] = store.workflow.default_tier[args.type]
+    if check:
+        check_given(root, fields, args.type in store.workflow.own_model)
+    return fields
+
+
 def run(args, root: Path, store: Store) -> int:
     c = args.cmd
     if c == "add":
-        fields = {}
-        for kv in args.field:
-            k, sep, v = kv.partition("=")
-            if not sep:
-                raise TaskError(f"--field {kv!r}: expected KEY=VALUE")
-            fields[k] = parse_value(v)
-        if args.tier:
-            fields["tier"] = args.tier
-        elif args.type in store.workflow.default_tier and not (fields.get("agent") or fields.get("model")):
-            fields["tier"] = store.workflow.default_tier[args.type]
-        if not (args.backlog or BACKLOG in args.label):  # an item is never run: it has no model
-            check_given(root, fields, args.type in store.workflow.own_model)
+        # an item is never run: it has no model
+        fields = given_fields(args, root, store, check=not (args.backlog or BACKLOG in args.label))
         tid = make(store, root, args.title, type_=args.type, labels=args.label, areas=args.area, deps=args.dep,
                    fields=fields, body=args.body, backlog=args.backlog)
         emit(args, {"id": tid}, str(tid))
+    elif c == "spawn":
+        fields = given_fields(args, root, store)
+        tid, opens = store.spawn(args.id, args.title, args.type, args.label, args.area, fields)
+        if args.body is not None:
+            store.section(tid, "description", read_text(args.body))
+        warn(fire(root, "echo:task-created", tid))
+        if opens:
+            move(store, root, tid, POOL, f"spawned by #{args.id}")
+        emit(args, {"id": tid, "status": POOL if opens else START}, str(tid))
     elif c == "backlog":
         backlog(args, root, store)
     elif c == "show":

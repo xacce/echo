@@ -34,6 +34,13 @@ runner to run it; the runner walks the graph, calling each task's type script ar
   refused, and the refusal sends an agent to `finding`. Dynamic (`release ID --dynamic`): such a task starts
   `open`, so the chain does not wait on a draft nobody releases. `run tasks chain ID [static|dynamic]` reads or
   switches the mode; a task run cannot switch it.
+- **Spawn on the fly**: `run tasks spawn ID TITLE [...]`, from ID's own run or a script with no scope (a type's
+  script), makes a task that depends on ID and takes its place: every task that depended on ID depends on the new
+  one, and a chain ID heads is headed by it (the `chains`, `suspended`, `syncs`, `chain_keys` and `joined` rows move).
+  It works in a static chain too: the plan does not grow, one step is split. The new task opens at once when ID is in
+  a chain going (else a draft); its origin is ID, so ID's run may change it. Membership, suspension and exclusion keys
+  follow from the dependency by the usual rules. ID is then finished as usual. First consumer: the merge script
+  (`merge-dev`) merges what it can by itself and spawns an agent task for the rest.
 - **Suspended chains**: `run tasks chain ID suspend|resume` (ID: the root or any task of the chain) puts a whole
   chain out and back. The runner starts no task, no `repeat` and no reminder of its tasks; a session running
   finishes its current step and its `finish`, then waits. Nothing changes in statuses (no task goes back to draft).

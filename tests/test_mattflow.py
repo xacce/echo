@@ -3835,6 +3835,39 @@ class ReshapeTests(unittest.TestCase):
         self.assertEqual(chain["mode"], "static")  # static again after the rewiring
         self.assertIn("no chain of the old shape", self.run_echo("mattflow", "reshape"))  # once is enough
 
+    def test_an_old_merge_into_dev_becomes_merge_dev_post_merge_tests_and_land(self):
+        (self.repo / "plan.json").write_text(json.dumps({"name": "login", "title": "Login", "unit": "u", "priority": 2,
+                                                         "tasks": [{"key": "api", "title": "Login API",
+                                                                    "tier": "middle"}]}), encoding="utf-8")
+        made = json.loads(self.run_echo("mattflow", "plan", "plan.json"))
+        merge, tested, land = made["merge"], made["post_merge"], made["land"]
+        new = {t: self.task(t)["deps"] for t in (tested, land)}
+        # the graph planned before the split: merge-dev heads the chain, it tests and lands in its own finish
+        self.run_echo("tasks", "dep", str(land), str(tested), "--remove")
+        self.run_echo("tasks", "dep", str(tested), str(merge), "--remove")
+        for name in ("post_merge", "land"):
+            self.run_echo("tasks", "field", str(merge), name, "--remove")
+        for t in (tested, land):
+            self.run_echo("tasks", "move", str(t), "dropped", "--reason", "planned before the split")
+        self.run_echo("tasks", "release", str(merge), "--suspended")
+
+        out = self.run_echo("mattflow", "reshape")
+        m = self.task(merge)
+        tested2, land2 = m["fields"]["post_merge"], m["fields"]["land"]
+        self.assertIn(f"#{merge}: merge-dev, then tests after the merge #{tested2}, then land #{land2}", out)
+        self.assertEqual([self.task(tested2)["deps"], self.task(land2)["deps"]], [[merge], [tested2]])
+        for t, kind, title in ((tested2, "post-merge-tests", "Tests after the merge: Login"), (land2, "land",
+                                                                                         "Land: Login")):
+            got = self.task(t)
+            self.assertEqual((got["type"], got["title"], got["status"]), (kind, title, "open"))
+            self.assertEqual({k: got["fields"].get(k) for k in ("chain", "merge", "priority")},
+                             {"chain": "chain/login", "merge": merge, "priority": 2})
+        self.assertEqual(new[tested], [merge])  # the graph a plan makes
+        (chain,) = json.loads(self.run_echo("tasks", "chains", "--json"))
+        self.assertEqual((chain["root"], chain["mode"], chain["suspended"]), (land2, "static", True))  # it heads it
+        self.assertIn(merge, chain["tasks"])
+        self.assertIn("no chain of the old shape", self.run_echo("mattflow", "reshape"))  # once is enough
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -550,8 +550,8 @@ class MigrationNoteTests(unittest.TestCase):
         note = Path(__file__).resolve().parent.parent / "migrations/unreleased/task-201.md"
         text = note.read_text(encoding="utf-8-sig")
         self.assertTrue(text.startswith("bump: minor\n"), text[:30])
-        self.assertIn("tests` 20", text)
-        self.assertIn("matt-flow` 25", text)
+        self.assertIn("tests` 21", text)
+        self.assertIn("matt-flow` 26", text)
         self.assertIn("bundle upgrade", text)
         self.assertIn("clean seconds", text)
 

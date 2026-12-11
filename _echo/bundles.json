@@ -74,7 +74,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "25"
+  "version": "26"
  },
  "mattpocock-skills": {
   "includes": [
@@ -271,7 +271,7 @@
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "20"
+  "version": "21"
  },
  "tests-python": {
   "includes": [

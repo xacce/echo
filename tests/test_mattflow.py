@@ -1022,6 +1022,7 @@ class MattFlowSyncTestsTests(TestsBundleEndToEnd):
         self.push_to("main", "dev.txt", "dev\n")
         self.assertIn("stays suspended after it", self.run_echo("tasks", "chain", "5", "sync"))
         self.assertEqual(self.step("prepare", 8)["agent"], "script")  # both branches merge clean
+        self.run_echo("tasks", "field", "8", "retry", "--remove")  # as the script session does
         self.hand_in(8)
         sync = self.task(8)
         self.assertEqual(sync["status"], "repeat")  # red: back
@@ -1048,6 +1049,7 @@ class MattFlowSyncTestsTests(TestsBundleEndToEnd):
         self.assertEqual(self.step("prepare", 8)["agent"], "script")  # both merge clean
         self.assertEqual(self.task(8)["fields"]["sync_branches"][0]["red_before"], ["fake:w1"])
         self.extra_env = {"FAKE_FAIL": "s1,w1,w2"}  # the merge broke w2
+        self.run_echo("tasks", "field", "8", "retry", "--remove")  # as the script session does
         self.hand_in(8)
         self.assertEqual(self.task(8)["status"], "repeat")
         back = next(s["text"] for s in self.task(8)["sections"] if s["name"] == "tests")

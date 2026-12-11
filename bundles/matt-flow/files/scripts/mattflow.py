@@ -2621,7 +2621,8 @@ SYNC_HANDED_ON = ("sync_of", "slot", "chain", "own_slot", "own_worktree", "dev",
 def spawn_sync(task: dict, cwd: Path, tier: str, plan: str) -> dict:
     """An agent's sync task in this one's place (`tasks spawn`): the chain waits for it (tasks 19), it takes the
     folders and merges as this one left them, the notes that came back and a `merge plan`. This one is done."""
-    tid, f = str(task["id"]), task["fields"]
+    tid = str(task["id"])
+    f = {**tasks("show", tid)["fields"], **task["fields"]}  # own_slot / own_worktree: set while preparing
     extra = [a for k in SYNC_HANDED_ON if k in f for a in ("--field", f"{k}={json.dumps(f[k])}")]
     extra += [a for label in task["labels"] for a in ("--label", label)]
     made = tasks("spawn", tid, f"Resolve the sync of chain #{f['sync_of']} with dev", "--type", "sync",

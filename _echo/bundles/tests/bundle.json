@@ -1,15 +1,35 @@
 {
  "name": "tests",
- "version": "16",
+ "version": "20",
  "description": "A test's speed is measured from its runs, never tagged; load tags; limits scale with the machine's load; passed runs are kept per commit and not repeated; a PR needs its task's tests passed; each test's actuality per branch, decayed by merges into dev; a filler spends a run's spare budget on the least actual tests.",
- "includes": ["pr"],
+ "includes": [
+  "pr"
+ ],
  "tags": {
   "tests": "Task writes, runs or fixes tests."
  },
  "triggers": [
-  ["git:pre-commit", "scripts/tests.py", "lint", "--staged"],
-  ["echo:pre-pr", "scripts/tests.py", "check", "--task"],
-  ["echo:bundles-changed", "scripts/tests.py", "deps"],
-  ["echo:status", "scripts/tests.py", "status"]
+  [
+   "git:pre-commit",
+   "scripts/tests.py",
+   "lint",
+   "--staged"
+  ],
+  [
+   "echo:pre-pr",
+   "scripts/tests.py",
+   "check",
+   "--task"
+  ],
+  [
+   "echo:bundles-changed",
+   "scripts/tests.py",
+   "deps"
+  ],
+  [
+   "echo:status",
+   "scripts/tests.py",
+   "status"
+  ]
  ]
 }

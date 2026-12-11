@@ -598,7 +598,7 @@ class GroupNoteTests(unittest.TestCase):
         self.answer.stdout = "fake:g1: 3.0s wall, 1.0s in its 2 tests, 2.0s overhead\n"
         self.note()
         (args, kwargs), = self.asked
-        self.assertEqual(args, ("tests", "groups", "--task"))  # the groups of the tests of the work's files only
+        self.assertEqual(args, ("tests", "groups", "--task"))  # the groups of the work's own tests only
         self.assertEqual((kwargs["cwd"], kwargs["env"]), (Path("slot"), {"ECHO_PR_BASE": "origin/chain/x"}))
         (call,) = self.calls
         self.assertEqual(call[:3], ("section", "7", "group cost"))
@@ -615,6 +615,57 @@ class GroupNoteTests(unittest.TestCase):
         self.sections = ["group cost", "other"]
         self.note()
         self.assertEqual(self.calls, [("show", "7"), ("section", "7", "group cost", "--remove")])
+
+
+class TestsStepTests(unittest.TestCase):
+    """The tests step: the task's own tests (`--task`: its chain's by the owner catalog), then FAST, the project's fast
+    and medium tests (nothing added by file), or the agent's pick."""
+
+    def setUp(self):
+        self.flow = load_flow()
+        self.suites, self.reds, self.codes, self.prs = [], [], [], []
+        self.work = {"id": 7, "fields": {"slot": "slot", "chain": "chain/x"}, "sections": []}
+        self.flow.tasks = lambda *a: ({"id": 8, "fields": {"work": 7}, "sections": []} if a[:2] == ("show", "8")
+                                      else self.work if a[0] == "show" else None)
+        self.flow.has_tests = lambda: True
+        self.flow.config = lambda: {}
+        self.flow.chain_base = lambda cwd, chain: f"origin/{chain}"
+        self.flow.group_note = lambda *a: None
+        self.flow.suite = lambda cwd, *select, **kw: self.suites.append((select, kw)) or (self.codes.pop(0), "out")
+        self.flow.red = lambda task, work, name, text: self.reds.append((name, text))
+        self.flow.open_pr = lambda *a, **k: self.prs.append(a) and None
+
+    def step(self, *codes: int) -> None:
+        self.codes = list(codes)
+        self.flow.run_tests(8)
+
+    def test_own_tests_then_fast_then_the_pr(self):
+        self.step(0, 0)
+        self.assertEqual(self.suites, [
+            (("--task",), {"base": "origin/chain/x", "budget": 300.0, "never": ()}),  # every speed, its own
+            (("--not", "slow", "--not", "very-slow"),  # FAST: the rest; nothing added by the files it edited
+             {"base": "origin/chain/x", "budget": 300.0, "never": ()})])
+        self.assertEqual((self.reds, len(self.prs)), ([], 1))
+
+    def test_own_tests_over_the_budget_go_back_to_the_agent_and_fast_waits(self):
+        self.step(self.flow.OVER)
+        self.assertEqual(len(self.suites), 1)
+        ((name, text),) = self.reds
+        self.assertEqual(name, "tests")
+        self.assertIn("The tests of your task took over 300s together and were killed. Make them faster", text)
+
+    def test_fast_over_the_budget_is_not_the_task_s_the_agent_picks_within_180s(self):
+        self.step(0, self.flow.OVER)
+        ((name, text),) = self.reds
+        self.assertEqual(name, "pick tests")
+        self.assertIn("that is not your fault", text)
+        self.assertNotIn("edited", text)
+        self.assertIn("they must run within 180s", text)
+        self.work["fields"]["tests_pick"] = ["fake:b1", "fake:b2"]
+        self.suites, self.reds = [], []
+        self.step(0, 0)
+        self.assertEqual(self.suites[1], (("--id", "fake:b1", "--id", "fake:b2"), {"budget": 180.0}))
+        self.assertEqual(self.reds, [])
 
 
 class MattFlowDevBranchTests(MattFlowTests):
@@ -656,7 +707,7 @@ class MattFlowTestsTests(MattFlowTests):
     def setUp(self):
         super().setUp()
         install(SOURCE, self.repo, ["tests"])
-        adapters = self.repo / "_echo/scripts/test-adapters"
+        adapters = self.repo / "echo-adapters"
         adapters.mkdir(exist_ok=True)
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
         (self.repo / "base.fake").write_text("b1\ns1\n", encoding="utf-8")
@@ -1949,7 +2000,7 @@ class MergedDevEndToEndTests(unittest.TestCase):
         (repo / "_echo/config.json").write_text(json.dumps(
             {"tiers": {t: {"agent": "claude", "model": "m-" + t} for t in ("junior", "middle", "senior")}}),
             encoding="utf-8")
-        adapters = repo / "_echo/scripts/test-adapters"
+        adapters = repo / "echo-adapters"
         adapters.mkdir(exist_ok=True)
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
         (repo / "t.fake").write_text("t1\nt2\n", encoding="utf-8")
@@ -2464,7 +2515,7 @@ class ReleaseSelectionTests(unittest.TestCase):
         for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
             git(repo, "config", k, v)
         install(SOURCE, repo, ["tests"])
-        adapters = repo / "_echo/scripts/test-adapters"
+        adapters = repo / "echo-adapters"
         adapters.mkdir(exist_ok=True)
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
         (repo / "_echo/config.json").write_text(json.dumps({"tests": {"parallel": 0}}), encoding="utf-8")

@@ -63,7 +63,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "e578b1498d151a1d",
-   "file:scripts/mattflow.py": "3e41f4aff544c2c6",
+   "file:scripts/mattflow.py": "a24e227487cbdb25",
    "file:scripts/mattflow_tests.py": "a5a8a882c268690a",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "138529c44e46d101",
@@ -74,7 +74,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "25"
+  "version": "26"
  },
  "mattpocock-skills": {
   "includes": [
@@ -264,14 +264,14 @@
   ],
   "items": {
    "file:knowledge/tests.md": "e42d7d243e50f2b7",
-   "file:scripts/machine_load.py": "79befbf6b40692f6",
-   "file:scripts/tests.py": "524897313d1a15e0",
+   "file:scripts/machine_load.py": "6b10aba58e61281f",
+   "file:scripts/tests.py": "1b9c59994482bd08",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "20"
+  "version": "21"
  },
  "tests-python": {
   "includes": [

@@ -21,6 +21,7 @@ from tasks_lib.tiers import fallbacks, for_type, pair, resolve
 
 from . import procs
 from .db import RunnerDB, ago
+from .services import Services
 
 DEFAULTS = {"threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
             "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30, "finish_minutes": 120,
@@ -160,6 +161,7 @@ class Runner:
         self.excluded: dict[int, str] = {}  # task -> why it waits for an exclusion key (said once in the log)
         self.kills: dict[str, threading.Thread] = {}  # session -> the lookup killing its processes (procs)
         self.last_prune = 0.0
+        self.services = Services(root, store.echo, self.runs_dir, self.script_env(), self.event)
 
     def say(self, text: str) -> None:
         print(f"{datetime.now().strftime('%H:%M:%S')} {text}", file=self.out, flush=True)
@@ -700,6 +702,7 @@ class Runner:
         try:
             self.recover()
             while not self.db.stop_asked():
+                self.services.check()
                 self.prune()
                 self.watch()
                 self.watch_finishes()
@@ -716,6 +719,7 @@ class Runner:
                 self.drain()
             except KeyboardInterrupt:
                 pass  # left running: the next start runs them again
+            self.services.stop()
             self.db.release()
             pulse.stop()
             beacon.stop()

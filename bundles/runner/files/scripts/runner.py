@@ -56,6 +56,10 @@ lists the keys held and who waits.
   over `finish_minutes` (120) it is stopped. A finish must bear a second run (after a restart). A handed-in task
   is in `work` with `handed_in` set (tasks 17): a finish checks that, not the status done; only then name its type
   in `"hand_in": ["TYPE"]`.
+- Services: a bundle's long processes, `_echo/scripts/services.d/*.json` {"NAME": {"script": "scripts/x.py",
+  "args": [...]}} (the arc bundle's ARC system). The runner starts them when it starts, starts one that ended again
+  (at most once a minute) and stops them when it stops (what a service started finishes on its own); their output
+  goes to _echo/tasks/runs/service-NAME.log; the log has service-started / service-ended.
 - `repeat`: the same session continues with the task's new notes; the session ended with the task still in
   `work`: it continues with a reminder, 3 times in a row -> `blocked`.
 - Usage limit: an agent that stops on its account's limit (claude `hit your session limit · resets 2:40pm`, codex

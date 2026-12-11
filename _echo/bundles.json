@@ -63,7 +63,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "5e0505193752eb6b",
-   "file:scripts/mattflow.py": "646316793553ae4d",
+   "file:scripts/mattflow.py": "6e0b2dfb60f7c02f",
    "file:scripts/mattflow_tests.py": "6ab71833c8139503",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "57710eb1cbe4ceb2",
@@ -74,7 +74,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "34"
+  "version": "35"
  },
  "mattpocock-skills": {
   "includes": [
@@ -203,12 +203,13 @@
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
    "file:knowledge/runner.md": "6917245c2cfdb7cb",
-   "file:scripts/runner.py": "e75e6fd77d646b42",
+   "file:scripts/runner.py": "130c5656cc957a70",
    "file:scripts/runner_lib/db.py": "c1e84cd801a9cfed",
-   "file:scripts/runner_lib/loop.py": "8e4f456d351ba968",
-   "file:scripts/runner_lib/procs.py": "cc4b29cd3708465f"
+   "file:scripts/runner_lib/loop.py": "14e07b06106d170f",
+   "file:scripts/runner_lib/procs.py": "cc4b29cd3708465f",
+   "file:scripts/runner_lib/services.py": "bc7864f79e4ebbf3"
   },
-  "version": "23"
+  "version": "24"
  },
  "slots": {
   "includes": [
@@ -217,11 +218,11 @@
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
    "file:knowledge/slots.md": "64eca5b28d30850f",
-   "file:scripts/slots.py": "c5187e6927a25bb5",
+   "file:scripts/slots.py": "2290cfc590cc17f4",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "15"
+  "version": "16"
  },
  "studio": {
   "includes": [],

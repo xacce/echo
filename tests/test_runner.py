@@ -1319,3 +1319,45 @@ sys.exit(Runner(root, Store(root), {{"poll_seconds": 0.2}}).run(once=True))
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ServicesTests(unittest.TestCase):
+    """services.d: the runner starts a bundle's long process, starts it again a minute after it ended, stops it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.echo = Path(tmp.name).resolve() / "_echo"
+        (self.echo / "scripts/services.d").mkdir(parents=True)
+        (self.echo / "scripts/svc.py").write_text(
+            "import sys, time\nprint('up', sys.argv[1], flush=True)\nif sys.argv[1] == 'wait': time.sleep(60)\n",
+            encoding="utf-8")
+        (self.echo / "scripts/services.d/a.json").write_text(json.dumps(
+            {"long": {"script": "scripts/svc.py", "args": ["wait"]}, "short": {"script": "scripts/svc.py",
+                                                                              "args": ["go"]}}), encoding="utf-8")
+        (self.echo / "scripts/services.d/bad.json").write_text("not json", encoding="utf-8")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "services_unit", SOURCE / "bundles/runner/files/scripts/runner_lib/services.py")
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self.events = []
+
+    def test_started_restarted_after_a_minute_and_stopped(self):
+        s = self.mod.Services(self.echo.parent, self.echo, self.echo, dict(os.environ),
+                              lambda kind, **f: self.events.append((kind, f.get("name"))))
+        self.assertEqual(sorted(s.items), ["long", "short"])
+        s.check()
+        self.assertEqual(sorted(self.events), [("service-started", "long"), ("service-started", "short")])
+        s.items["short"].proc.wait(30)
+        self.events.clear()
+        s.check()
+        self.assertEqual(self.events, [("service-ended", "short")])  # not again within a minute
+        s.items["short"].began -= self.mod.RESTART_SECONDS
+        s.check()
+        self.assertEqual(self.events[-1], ("service-started", "short"))
+        s.items["short"].proc.wait(30)
+        s.stop()
+        self.assertEqual(s.items["long"].proc, None)
+        self.assertIn(("service-stopped", "long"), self.events)
+        self.assertEqual((self.echo / "service-short.log").read_text(encoding="utf-8"), "up go\nup go\n")

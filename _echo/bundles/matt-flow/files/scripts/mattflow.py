@@ -56,7 +56,15 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   done; 99 rounds: blocked. The work's own tests over the budget: red (make them
   faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
   (`mattflow pick`, section `pick tests`) and from then on those run
-  instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
+  instead, within budget_pick (3 min). Other tests red with the arc bundle installed (ARC): the tests that failed
+  and are not the work's own (not of its `--task`) go to an `arc` task (bundle arc) that takes this task's place
+  (`tasks spawn`: what waited for it waits for the ARC task) and runs them on the commit the work started from (the
+  merge-base of its branch and the chain's); this task is done. The ARC task's callback (`mattflow.py arc-result`):
+  a test that passed there failed by the work's change: back to the work (`other tests`, a round); one that failed
+  there too is not the work's: perma red (`tests perma add`, committed on the work's branch, so it leaves the
+  selection there and the dev branch's with the chain's merge). Then a new tests task takes the ARC task's place
+  (the work's field `tests` names it); it runs when the work is done again. Without the arc bundle: red as above.
+  Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
   back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR. After the work's own tests
   ran (green or red; not when killed) the work gets the section `group cost`: the costliest groups of its tests
   (wall time against the sum of the tests' times, and the groups' setup); a note, never red. The agent reads it when
@@ -742,6 +750,8 @@ def prepare_tests(data: dict) -> dict:
     work = work_of(data["task"])
     if work is None or not work["fields"].get("slot"):
         raise FlowError("the tests task has no work task with a slot")
+    if work["status"] != "done":  # one an ARC task made waits for it on no dependency: the work is back with its agent
+        return {"wait": f"the work #{work['id']} is {work['status']}"}
     return {"agent": "script", "model": str(TESTS_AGENT), "cwd": work["fields"]["slot"], "input": "tests"}
 
 
@@ -810,9 +820,11 @@ def run_tests(tid: int) -> None:
         if work["fields"].get("repair_tests"):  # it works on given tests: those and its new ones ran, nothing else
             rc, out = 0, ""
         elif picked:
-            rc, out = suite(cwd, *(a for i in picked for a in ("--id", i)), budget=budget_pick)
+            rc, out = suite(cwd, *(a for i in picked for a in ("--id", i)), budget=budget_pick, whole=True)
         else:
-            rc, out = suite(cwd, *FAST, base=base, budget=budget, never=())
+            rc, out = suite(cwd, *FAST, base=base, budget=budget, never=(), whole=True)
+        failed = sorted(set(FAILED.findall(out))) if rc and rc != OVER else []
+        out = out[-TAIL:]
         if rc == OVER:
             red(task, work, "pick tests", (
                 f"The tests you chose took over {budget_pick:g}s and were killed: choose fewer"
@@ -822,6 +834,9 @@ def run_tests(tid: int) -> None:
                 f" (`python _echo/echo.py run tests list` shows them; do not run them) and give them: "
                 f"`python _echo/echo.py run mattflow pick {work['id']} ID ID ...`; they must run within "
                 f"{budget_pick:g}s. Then move the task to done again. What ran before the kill:\n" + out)
+            return
+        if failed and arc_on():
+            to_arc(task, work, cwd, base, failed, out)
             return
         if rc:
             red(task, work, "other tests", "Your task's tests pass, but other tests of the project fail now: your "
@@ -839,6 +854,66 @@ def run_tests(tid: int) -> None:
     url = tasks("show", str(work["id"]))["fields"].get("pr")
     tasks("section", str(tid), "result", "Tests passed" + (f"; PR {url}" if url else "; PR opened"))
     tasks("move", str(tid), "done")
+
+
+ARC = "scripts/arc.py"  # bundle arc: runs tests at a commit on the TestsOnly slots
+ARC_CALLBACK = ["scripts/mattflow.py", "arc-result"]
+
+
+def arc_on() -> bool:
+    return (root() / "_echo" / ARC).exists()
+
+
+def to_arc(task: dict, work: dict, cwd: Path, base: str, ids: list[str], out: str) -> None:
+    """The other tests that failed (not the work's own): an ARC task in this task's place runs them on the commit the
+    work started from; this task is done. Its callback is `arc_result`."""
+    clean = git("merge-base", "HEAD", base, cwd=cwd)
+    labels = [a for label in task["labels"] for a in ("--label", label)]
+    data = {"work": work["id"], "tests_task": task["id"], "out": out}
+    arc = tasks("spawn", str(task["id"]), f"ARC: other tests of #{work['id']}", "--type", "arc", *labels,
+                "--field", f"chain={work['fields']['chain']}", "--field", "tests=" + json.dumps(ids),
+                "--field", f"commit={clean}", "--field", "callback=" + json.dumps(ARC_CALLBACK),
+                "--field", "data=" + json.dumps(data))["id"]
+    tasks("section", str(task["id"]), "result", f"Other tests failed ({', '.join(ids)}): ARC #{arc} runs them on "
+          f"{clean[:10]}, where #{work['id']} started")
+    tasks("move", str(task["id"]), "done")
+
+
+def arc_result(data: dict) -> str:
+    """The callback of an ARC task `to_arc` made, with its results. A test that passed on the commit the work started
+    from failed by the work's change: back to the work. One that failed there too is not the work's: perma red,
+    committed on the work's branch. A new tests task takes the ARC task's place; it runs when the work is done."""
+    arc, req = data["task"], data["request"]
+    given = arc["fields"]["data"]
+    work = tasks("show", str(given["work"]))
+    old = tasks("show", str(given["tests_task"]))
+    cwd = Path(work["fields"]["slot"])
+    res = req.get("results") or {}
+    broke = [t for t in req["tests"] if res.get(t) == "passed"]
+    before = [t for t in req["tests"] if res.get(t) != "passed"]
+    said = []
+    if before:
+        why = f"failed at {req['commit'][:10]}, before the change of #{work['id']} (ARC #{arc['id']})"
+        r = echo("tests", "perma", "add", *before, "--why", why, cwd=cwd, check=False)
+        if r.returncode:
+            raise FlowError("`tests perma add` failed (the tests bundle 21): " + (r.stdout + r.stderr).strip()[-TAIL:])
+        git("add", "_echo/tests/perma_red.json", cwd=cwd)
+        git("commit", "-q", "-m", f"#{work['id']} tests: {len(before)} test(s) perma red, failing before its change "
+            f"(ARC #{arc['id']})", cwd=cwd)
+        said.append(f"perma red on {work['fields']['chain']}'s task/{work['id']}: {', '.join(before)}")
+    rounds = old["fields"].get("rounds", 0) + (1 if broke else 0)
+    if broke:
+        send_back(work["id"], "other tests", "Your task's tests pass, but other tests fail with your change and pass "
+                  f"without it (at {req['commit'][:10]}, where your task started): your change broke them: "
+                  f"{', '.join(broke)}. " + FIX + given.get("out", ""))
+        said.append(f"back to #{work['id']}: {', '.join(broke)}")
+    keep = {k: v for k, v in old["fields"].items() if k not in ("rounds", "session")}
+    fields = [a for k, v in {**keep, "rounds": rounds}.items() for a in ("--field", f"{k}={json.dumps(v)}")]
+    labels = [a for label in old["labels"] for a in ("--label", label)]
+    new = tasks("spawn", str(arc["id"]), old["title"], "--type", "tests", *labels, *fields)["id"]
+    tasks("field", str(work["id"]), "tests", str(new))
+    said.append(f"tests again: #{new}")
+    return "; ".join(said)
 
 
 def prepare_slow(data: dict) -> dict:
@@ -2920,6 +2995,7 @@ def pick(tid: str, ids: list[str]) -> None:
 COMMANDS = {  # the commands a person runs: usage line, what it does
     "plan": ("plan FILE.json", "make the chain's draft tasks from a plan file; prints their ids as JSON"),
     "pick": ("pick TASK ID ...", "the tests a work task's agent chose to run instead of the project's"),
+    "arc-result": ("arc-result", "an ARC task's callback (bundle arc): its task and request as JSON on stdin"),
     "finish-merge": ("finish-merge TASK", "a merge-dev task (done or blocked) runs its finish again"),
     "finish-release": ("finish-release TASK", "a release (done or blocked) runs its finish again"),
 }
@@ -2950,6 +3026,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if argv[:1] == ["finish-release"] and len(argv) == 2:
             finish_release_again(argv[1])
+            return 0
+        if argv[:1] == ["arc-result"]:
+            print(arc_result(json.loads(sys.stdin.read())))
             return 0
         if argv[:1] == ["plan"] and len(argv) == 2:
             print(json.dumps(plan(Path(argv[1])), indent=1))

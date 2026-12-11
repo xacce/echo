@@ -149,6 +149,10 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   branch and into the branches of its work tasks still in progress held by a clean folder, resolves the conflicts,
   refreshes the installed echo copy (echo's own repo: `python echo.py install .` + `bundle upgrade`; a consumer's
   chain that carries _echo changes: `bundle upgrade`). Branches with uncommitted changes or no folder are skipped.
+  The script goes first (tasks 19): it merges dev into each branch by merge-dev's rules (`mattflow.merge`), commits,
+  refreshes the echo copy; all merged, the sync is done without an agent (its finish below). Else, or when its finish
+  sends it back, it spawns the agent's sync task (the tier from what is left; the chain waits for that one) which
+  takes the folders as they are, and is done.
   finish: every branch must hold dev, nothing uncommitted or half merged (else back to the agent); the tests of
   each merged branch (`--task` against dev, but very-slow) run; red goes back to it, in a task's branch only tests
   that passed at prepare, before the merge (a task's unfinished work is not the sync's). Green: the branches are pushed,
@@ -854,7 +858,7 @@ def run_as_agent() -> int:
     tid = int(os.environ["ECHO_TASK_SCOPE"])
     kind = tasks("show", str(tid))["type"]
     try:
-        {"tests": run_tests, "merge-dev": retry_merge, "release": retry_merge, "post-merge-tests": run_post,
+        {"tests": run_tests, "merge-dev": retry_merge, "release": retry_merge, "sync": retry_merge, "post-merge-tests": run_post,
          "land": run_land}.get(kind, run_slow)(tid)
     except FlowError as e:
         tasks("move", str(tid), "blocked", "--reason", str(e)[-500:])
@@ -2542,6 +2546,99 @@ def refresh_echo(cwd: Path, dev: str) -> str:
             else "nothing to do: the chain does not change _echo/")
 
 
+def refresh_runs(cwd: Path, dev: str) -> list[list[str]]:
+    """The commands of refresh_echo, for the script."""
+    if (cwd / "echo.py").exists() and (cwd / "echo_lib").is_dir():
+        return (merge_config()["regenerate"] or {}).get("run") or [
+            ["python", "echo.py", "install", "."], ["python", "_echo/echo.py", "bundle", "upgrade"]]
+    if git("diff", "--name-only", f"{dev}...HEAD", "--", "_echo", cwd=cwd, check=False):
+        return [["python", "_echo/echo.py", "bundle", "upgrade"]]
+    return []
+
+
+def sync_one(branch: str, cwd: Path, dev: str, cfg: dict) -> tuple[list[str], list[str]]:
+    """The script merges dev into one branch of the sync: rules resolve what they can; nothing left, the merge is
+    committed and the installed echo copy refreshed (committed too). -> (files left to an agent, or one line saying
+    why the merge stopped; lines saying what was done)."""
+    if not merging(cwd):
+        if contains(cwd, dev):
+            return [], []
+        r = subprocess.run(["git", "merge", "--no-ff", "--no-edit", "-m", f"Merge {dev} into {branch}", dev],
+                           cwd=cwd, capture_output=True, text=True, encoding="utf-8")
+        if not unmerged(cwd) and (merging(cwd) or not contains(cwd, dev)):
+            return [f"(the merge of {dev} stopped without a conflict; git said: "
+                    f"{(r.stderr or r.stdout).strip()[-500:]})"], []
+    left, done, _ = resolve_mechanically(cwd, unmerged(cwd), cfg)
+    if left:
+        return left, done
+    if merging(cwd):
+        git("commit", "--no-edit", "-q", cwd=cwd)
+    for argv in refresh_runs(cwd, dev):
+        argv = [sys.executable if a == "python" else a for a in argv]
+        r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8")
+        if r.returncode != 0:
+            return [f"(`{' '.join(argv)}` failed after the merge: {(r.stdout + r.stderr).strip()[-300:]})"], done
+    git("add", "-A", cwd=cwd)
+    if git("diff", "--cached", "--name-only", cwd=cwd):
+        git("commit", "-q", "-m", "Refresh the installed echo after merging dev", cwd=cwd)
+        done.append("- the installed echo copy refreshed")
+    return [], done
+
+
+def sync_by_script(task: dict, cwd: Path) -> dict | None:
+    """The script's turn at a sync: dev into each branch (sync_one); every branch merged, the task is done without an
+    agent (its finish runs the tests and pushes). Else, or when it came back from its finish, an agent sync task is
+    spawned for what is left. None: an agent works on this task itself (a task spawned for it, tasks older than 19)."""
+    if task["fields"].get("spawned_by") or (bundle_version(root(), "tasks") or 0) < 19:
+        return None
+    cfg, dev = merge_config(), task["fields"]["dev"]
+    if task["fields"].get("mechanical") is not None:
+        return spawn_sync(task, cwd, cfg["default"], "The script merged it and it came back: see the notes above.")
+    done, left, level = [], [], 0
+    for branch, folder in sync_folders(task):
+        if not folder.exists():
+            continue
+        files, did = sync_one(branch, folder, dev, cfg)
+        done += [f"- {branch}: {d[2:]}" for d in did]
+        if files and files[0].startswith("("):
+            left.append(f"- {branch} ({folder}): {files[0]}")
+            level = max(level, LEVELS.index(cfg["default"]))
+        elif files:
+            left += [f"- {branch} ({folder}): {f}" for f in files]
+            level = max(level, LEVELS.index(merge_tier(folder, files, cfg)))
+    if left:
+        plan = ("Done by the script:\n" + "\n".join(done) + "\n" if done else "") + "Left to you:\n" + "\n".join(left)
+        return spawn_sync(task, cwd, LEVELS[level], plan)
+    set_field(task, "mechanical", "\n".join(done) or "nothing new on dev")
+    tasks("section", str(task["id"]), "result", "Synced by the script, no agent:\n" + task["fields"]["mechanical"])
+    return script_session(task, cwd, "synced by the script", 0)
+
+
+SYNC_HANDED_ON = ("sync_of", "slot", "chain", "own_slot", "own_worktree", "dev", "sync_branches", "sync_skipped",
+                  "test_rounds")
+
+
+def spawn_sync(task: dict, cwd: Path, tier: str, plan: str) -> dict:
+    """An agent's sync task in this one's place (`tasks spawn`): the chain waits for it (tasks 19), it takes the
+    folders and merges as this one left them, the notes that came back and a `merge plan`. This one is done."""
+    tid = str(task["id"])
+    f = {**tasks("show", tid)["fields"], **task["fields"]}  # own_slot / own_worktree: set while preparing
+    extra = [a for k in SYNC_HANDED_ON if k in f for a in ("--field", f"{k}={json.dumps(f[k])}")]
+    extra += [a for label in task["labels"] for a in ("--label", label)]
+    made = tasks("spawn", tid, f"Resolve the sync of chain #{f['sync_of']} with dev", "--type", "sync",
+                 "--tier", tier, "--field", f"spawned_by={tid}", *extra)
+    new = made["id"]
+    for s in task["sections"]:
+        if s["name"] not in ("description", "result"):
+            tasks("section", str(new), s["name"], s["text"])
+    tasks("section", str(new), "merge plan", plan)
+    if made["status"] == "draft":  # a sync is no member of the chain: nothing opened it
+        tasks("move", str(new), "open")
+    set_field(task, "resolved_by", new)
+    tasks("section", tid, "result", f"handed to #{new} (tier {tier}):\n{plan}")
+    return script_session(task, cwd, f"handed to #{new}", 0)
+
+
 def release_sync(task: dict) -> None:
     """Frees the folder the sync took for the chain's branch (its own slot or its own worktree), once."""
     f = task["fields"]
@@ -2621,8 +2718,22 @@ def prepare_sync(data: dict) -> dict:
         return {"wait": cwd}
     tasks("field", str(tid), "slot", json.dumps(str(cwd)))
     tasks("field", str(tid), "chain", json.dumps(branch))
+    f = task["fields"]
+    f.update(slot=str(cwd), chain=branch)
+    if f.get("retry"):
+        return script_session(task, cwd, f["retry"]["why"], f["retry"].get("wait", 0))
+    if f.get("resolved_by"):  # handed on already; its finish has not run yet
+        return script_session(task, cwd, f"handed to #{f['resolved_by']}", 0)
+    if f.get("mechanical") is not None:  # the script's merge came back from its finish
+        return sync_by_script(task, cwd)
     if data.get("resume"):
         return {"cwd": str(cwd), "env": KEEP}
+    if f.get("spawned_by"):  # the script's sync handed on: dev and the merges are where it left them
+        text = sync_input(task, root_id, cwd, branch, f["dev"], f.get("sync_branches", []), f.get("sync_skipped", []))
+        for s in task["sections"]:
+            if s["name"] != "description":
+                text += f"\n## {s['name']}\n{s['text'].rstrip()}\n"
+        return {"cwd": str(cwd), "env": KEEP, "input": text}
     if has_origin(cwd):
         git("pull", "-q", "--ff-only", "origin", branch, cwd=cwd)  # the merged PRs live on origin
     dev = sync_dev(cwd)
@@ -2632,6 +2743,10 @@ def prepare_sync(data: dict) -> dict:
     tasks("field", str(tid), "dev", json.dumps(dev))
     tasks("field", str(tid), "sync_branches", json.dumps(merge))
     tasks("field", str(tid), "sync_skipped", json.dumps(skip))
+    f.update(dev=dev, sync_branches=merge, sync_skipped=skip)
+    by_script = sync_by_script(task, cwd)
+    if by_script is not None:
+        return by_script
     return {"cwd": str(cwd), "env": KEEP, "input": sync_input(task, root_id, cwd, branch, dev, merge, skip)}
 
 
@@ -2738,7 +2853,7 @@ def tell_tasks(task: dict, kept: dict[str, list[str]]) -> None:
 
 def finish_sync(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
-    if not handed(task) or not task["fields"].get("dev"):
+    if not handed(task) or not task["fields"].get("dev") or task["fields"].get("resolved_by"):  # the spawned one goes on
         return
     tid = task["id"]
     left = sync_left(task)

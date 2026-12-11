@@ -463,30 +463,37 @@ class MattFlowSyncTests(EndToEnd):
         self.assertEqual(self.task(1)["suspended"], [5])
         self.assertEqual(self.step("prepare", 8), {"wait": "chain #5: #1 still running its step"})
         self.runner_running(1, False)
-        prep = self.step("prepare", 8)
+        prep = self.step("prepare", 8)  # the script: the chain's branch merges, task/1 conflicts in shared.txt
         cwd = Path(prep["cwd"])
+        self.assertEqual(prep["agent"], "script")
+        self.assertEqual(self.task(8)["fields"]["resolved_by"], 9)
+        spawned = self.task(9)
+        self.assertEqual((spawned["type"], spawned["status"], spawned["fields"]["spawned_by"]), ("sync", "open", 8))
+        self.assertEqual(self.task(1)["sync"], {"5": 9})  # the chain waits for the spawned sync
+        plan = next(s["text"] for s in spawned["sections"] if s["name"] == "merge plan")
+        self.assertIn(f"- task/1 ({mine}): shared.txt", plan)
+        self.assertNotIn("chain/login (", plan)
+        self.hand_in(8)  # its finish leaves the rest to #9
+        self.assertEqual((self.task(8)["status"], self.task(1)["suspended"]), ("done", [5]))
+        prep = self.step("prepare", 9)
+        self.assertEqual(Path(prep["cwd"]), cwd)  # the folder the script merged in
         self.assertIn(f"with dev (origin/{self.DEV})", prep["input"])
         self.assertIn(f"- chain/login in {cwd}", prep["input"])
         self.assertIn(f"- task/1 in {mine} (task #1, still in progress)", prep["input"])
         self.assertIn("the chain changes _echo/: `python _echo/echo.py bundle upgrade`", prep["input"])
-        git(cwd, "merge", "-q", "--no-edit", f"origin/{self.DEV}")
-        self.hand_in(8)  # task/1 not merged yet: back to the agent
-        sync = self.task(8)
+        self.assertIn("## merge plan", prep["input"])
+        self.hand_in(9)  # the merge half done: back to its agent
+        sync = self.task(9)
         self.assertEqual(sync["status"], "repeat")
-        self.assertIn("task/1", next(s["text"] for s in sync["sections"] if s["name"] == "sync"))
+        self.assertIn("the merge is not finished", next(s["text"] for s in sync["sections"] if s["name"] == "sync"))
         self.assertEqual(self.task(1)["suspended"], [5])
-        merge = subprocess.run(["git", "-C", str(mine), "merge", "-q", "--no-edit", f"origin/{self.DEV}"], capture_output=True)
-        self.assertNotEqual(merge.returncode, 0)  # a conflict in shared.txt
-        self.hand_in(8)  # the merge half done: back again
-        self.assertIn("the merge is not finished", next(s["text"] for s in self.task(8)["sections"]
-                                                        if s["name"] == "sync"))
         (mine / "shared.txt").write_text("task\ndev\n", encoding="utf-8")  # the agent resolves it
         git(mine, "add", "shared.txt")
         git(mine, "commit", "-q", "--no-edit")
-        self.hand_in(8)
+        self.hand_in(9)
 
-        self.assertEqual(self.task(8)["status"], "done")
-        self.assertNotIn("sync", [s["name"] for s in self.task(8)["sections"]])
+        self.assertEqual(self.task(9)["status"], "done")
+        self.assertNotIn("sync", [s["name"] for s in self.task(9)["sections"]])
         self.assertEqual([self.task(t)["suspended"] for t in (1, 5)], [[], []])  # the chain resumed by itself
         show = lambda ref: subprocess.run(["git", "-C", str(self.origin), "show", ref],  # noqa: E731
                                           capture_output=True, text=True).stdout
@@ -498,7 +505,7 @@ class MattFlowSyncTests(EndToEnd):
         self.assertNotIn("refs/heads/chain/login", worktrees)  # the slot the sync reserved is free again
         self.assertIn("refs/heads/task/1", worktrees)  # the task's stays for its agent
         note = next(s["text"] for s in self.task(1)["sections"] if s["name"] == "dev merged")  # its agent is told
-        self.assertIn(f"Sync #8 merged dev (origin/{self.DEV}) into your branch task/1", note)
+        self.assertIn(f"Sync #9 merged dev (origin/{self.DEV}) into your branch task/1", note)
 
     def test_sync_without_a_free_slot_skips_and_reports_what_it_cannot_merge(self):
         cfg_path = self.repo / "_echo/config.json"
@@ -534,16 +541,14 @@ class MattFlowSyncTests(EndToEnd):
         prep = self.step("prepare", 11)
         cwd = Path(prep["cwd"])
         self.assertEqual(cwd.resolve(), (self.tmp / "repo.sync" / "11").resolve())  # all slots taken: a worktree beside the project
-        self.assertIn("with dev (origin/develop)", prep["input"])
-        self.assertNotIn("- task/1 in", prep["input"])
-        self.assertIn("- task/1 (task #1): its folder", prep["input"])
-        self.assertIn("- task/4 (task #4): no folder holds it", prep["input"])
-        git(cwd, "merge", "-q", "--no-edit", "origin/develop")
+        self.assertEqual(prep["agent"], "script")  # the chain's branch merged clean, the rest skipped: no agent
+        self.assertEqual(self.task(11)["fields"]["dev"], "origin/develop")
         self.hand_in(11)
 
         self.assertEqual(self.task(11)["status"], "done")
         self.assertEqual(self.task(1)["suspended"], [])
         result = next(s["text"] for s in self.task(11)["sections"] if s["name"] == "result")
+        self.assertIn("Synced by the script, no agent", result)
         self.assertIn("Not synced: task/1 (task #1)", result)
         self.assertIn("task/4 (task #4): no folder holds it", result)
         for tid in (1, 4):
@@ -589,10 +594,8 @@ class MattFlowSyncEdgeTests(EndToEnd):
         git(self.repo, "commit", "-q", "-m", "dev")
         git(self.repo, "switch", "-q", "main")
         self.run_echo("tasks", "chain", "1", "sync")
-        prep = self.step("prepare", 8)
-        self.assertIn(f"with dev ({self.DEV})", prep["input"])
-        for folder in (Path(prep["cwd"]), mine):
-            git(folder, "merge", "-q", "--no-edit", self.DEV)
+        prep = self.step("prepare", 8)  # both merge clean: the script's
+        self.assertEqual((prep["agent"], self.task(8)["fields"]["dev"]), ("script", self.DEV))
         self.hand_in(8)
         self.assertEqual((self.task(8)["status"], self.task(1)["suspended"]), ("done", []))
         files = subprocess.run(["git", "-C", str(self.repo), "ls-tree", "--name-only", "chain/login"],
@@ -1018,17 +1021,19 @@ class MattFlowSyncTestsTests(TestsBundleEndToEnd):
         self.push_to("chain/t", "t.fake", "t1\n")  # the chain's test; it fails once (FAKE_FAIL_ONCE)
         self.push_to("main", "dev.txt", "dev\n")
         self.assertIn("stays suspended after it", self.run_echo("tasks", "chain", "5", "sync"))
-        cwd = Path(self.step("prepare", 8)["cwd"])
-        mine = Path(self.task(1)["fields"]["slot"])
-        for folder in (cwd, mine):
-            git(folder, "merge", "-q", "--no-edit", "origin/main")
+        self.assertEqual(self.step("prepare", 8)["agent"], "script")  # both branches merge clean
+        self.run_echo("tasks", "field", "8", "retry", "--remove")  # as the script session does
         self.hand_in(8)
         sync = self.task(8)
-        self.assertEqual(sync["status"], "repeat")  # red: back to the sync's agent
+        self.assertEqual(sync["status"], "repeat")  # red: back
         self.assertIn("t1", next(s["text"] for s in sync["sections"] if s["name"] == "tests"))
         self.assertEqual(self.task(1)["sync"], {"5": 8})
+        self.step("prepare", 8)  # the script's merge came back: an agent's sync takes it
         self.hand_in(8)
-        self.assertEqual(self.task(8)["status"], "done")
+        self.assertEqual((self.task(8)["status"], self.task(1)["sync"]), ("done", {"5": 9}))
+        self.assertIn("## tests", self.step("prepare", 9)["input"])  # the note that came back goes with it
+        self.hand_in(9)
+        self.assertEqual(self.task(9)["status"], "done")
         self.assertEqual((self.task(1)["suspended"], self.task(1)["sync"]), ([5], {}))  # synced, still suspended
         self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1", "t1"])
 
@@ -1041,20 +1046,21 @@ class MattFlowSyncTestsTests(TestsBundleEndToEnd):
         git(mine, "commit", "-q", "-m", "work in progress")
         self.push_to("main", "dev.txt", "dev\n")
         self.run_echo("tasks", "chain", "1", "sync")
-        cwd = Path(self.step("prepare", 8)["cwd"])
+        self.assertEqual(self.step("prepare", 8)["agent"], "script")  # both merge clean
         self.assertEqual(self.task(8)["fields"]["sync_branches"][0]["red_before"], ["fake:w1"])
-        for folder in (cwd, mine):
-            git(folder, "merge", "-q", "--no-edit", "origin/main")
         self.extra_env = {"FAKE_FAIL": "s1,w1,w2"}  # the merge broke w2
+        self.run_echo("tasks", "field", "8", "retry", "--remove")  # as the script session does
         self.hand_in(8)
         self.assertEqual(self.task(8)["status"], "repeat")
         back = next(s["text"] for s in self.task(8)["sections"] if s["name"] == "tests")
         self.assertIn("fake:w2", back)
         self.assertIn("failing before the merge too, that task's unfinished work, not yours: fake:w1", back)
-        self.extra_env = {"FAKE_FAIL": "s1,w1"}  # the sync's agent fixed w2; w1 is still the task's
+        self.step("prepare", 8)  # back to the script: an agent's sync (#9) takes it
         self.hand_in(8)
-        self.assertEqual((self.task(8)["status"], self.task(1)["suspended"]), ("done", []))
-        result = next(s["text"] for s in self.task(8)["sections"] if s["name"] == "result")
+        self.extra_env = {"FAKE_FAIL": "s1,w1"}  # the sync's agent fixed w2; w1 is still the task's
+        self.hand_in(9)
+        self.assertEqual((self.task(9)["status"], self.task(1)["suspended"]), ("done", []))
+        result = next(s["text"] for s in self.task(9)["sections"] if s["name"] == "result")
         self.assertIn("Red before the sync and still red, left to their tasks: task/1: fake:w1", result)
 
 

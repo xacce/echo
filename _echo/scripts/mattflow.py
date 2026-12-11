@@ -9,7 +9,7 @@ A release, made by a person, runs the tests at release on dev and brings dev int
     python _echo/echo.py run mattflow pick TASK ID ...    the tests a work task's agent chose to run instead of the
                                                           project's (when those did not fit the budget)
     python _echo/echo.py run mattflow finish-merge TASK   a merge-dev task of the old shape (planned before matt-flow
-                                                          21; done or blocked) runs its finish again
+                                                          26; done or blocked) runs its finish again
     python _echo/echo.py run mattflow finish-release TASK a release (done or blocked) runs its finish again
     python _echo/echo.py run tasks add "Release" --type release    a release (tier senior unless one is named)
 
@@ -99,7 +99,7 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   (--conflicts when there were any), the event `echo:merged-dev CHAIN COMMIT` (the PR's merge commit, from gh; dev's
   head when gh cannot name it), then the chain's branch deleted; each step is written into land, a failing one never
   undoes the merge. A PR merged already, or a land cut short: move land to open, only what is left runs.
-- merge-dev of the old shape (a chain planned before matt-flow 25, no field `tests`): the merge, the tests and the
+- merge-dev of the old shape (a chain planned before matt-flow 26, no field `tests`): the merge, the tests and the
   landing above all in its own finish, retried in a script session; `mattflow finish-merge TASK` (done or blocked)
   runs that finish again, only what is left.
 - release: made and released by a person (`run tasks add "Release" --type release`, tier senior by default:
@@ -1849,7 +1849,7 @@ def prepare_release(data: dict) -> dict:
     if isinstance(cwd, str):
         return {"wait": cwd}
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
-    if section(task, "waits"):  # written by a matt-flow before 25, when a release waited in its prepare
+    if section(task, "waits"):  # written by a matt-flow before 26, when a release waited in its prepare
         tasks("section", str(task["id"]), "waits", "--remove")
     retry = task["fields"].get("retry")
     if retry:  # `mattflow finish-release`: the finish again, no agent

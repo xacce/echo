@@ -1,6 +1,6 @@
 # Exclusion keys
 
-Status: implemented (tasks 16, runner 19, studio 13). Part of [tasks.md](tasks.md).
+Status: implemented (tasks 16, runner 20, studio 13). Part of [tasks.md](tasks.md).
 
 ## Concept
 

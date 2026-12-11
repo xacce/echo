@@ -63,7 +63,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "5e0505193752eb6b",
-   "file:scripts/mattflow.py": "d4d6586d1779235f",
+   "file:scripts/mattflow.py": "a83bf858d04d7522",
    "file:scripts/mattflow_tests.py": "6ab71833c8139503",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "2ef15fab615c09a0",
@@ -74,7 +74,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "25"
+  "version": "26"
  },
  "mattpocock-skills": {
   "includes": [
@@ -205,9 +205,9 @@
    "file:knowledge/runner.md": "6917245c2cfdb7cb",
    "file:scripts/runner.py": "217ce1d0d725de2a",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "91b249778f368e71"
+   "file:scripts/runner_lib/loop.py": "284d318b187ad9be"
   },
-  "version": "19"
+  "version": "20"
  },
  "slots": {
   "includes": [

@@ -30,7 +30,8 @@ borrowed, and what they start), whose CPU is the run's own work, ended processes
            the job, detached ones too, and the job's accounting (TotalUserTime + TotalKernelTime) keeps the CPU of
            those that ended. The job allows breakaway: a process started with CREATE_BREAKAWAY_FROM_JOB (studio's
            detach) leaves it and is others. Without the job (it cannot be made): the live tree per process, and a
-           process that ends between two samples loses its last interval to the others
+           process that ends between two samples loses its last interval to the others; the verdict says so and
+           why ("own CPU: live processes only (no job: ERROR)")
   POSIX    the live tree's CPU plus its children_user / children_system: a reaped child's time moves into its
            parent's, so the sum's growth is the tree's work. A process whose parent ended before it (a double fork,
            a detached one outliving its test) is reaped by init and its time is lost to the others
@@ -50,6 +51,7 @@ CAP = 5.0  # the most a limit grows under load
 TICK = 1.0  # seconds between a budget's load samples
 _process = None
 _job = None  # Windows: the run's Job object once made; False when it cannot be
+_job_error = None  # why it cannot be: the first error
 _CHILDREN = os.name != "nt"  # a reaped child's CPU time is in its parent's children_user / children_system
 # what reading a counter can raise: psutil's own (NoSuchProcess: a process ended meanwhile) are not OSErrors
 ERRORS = (OSError, *((psutil.Error,) if psutil is not None else ()))
@@ -97,7 +99,7 @@ def _make_job():
 def _job_seconds() -> float | None:
     """Windows: CPU seconds of every process of the run's Job object, ended ones too (made on the first call);
     None elsewhere or without the job."""
-    global _job
+    global _job, _job_error
     if os.name != "nt" or _job is False:
         return None
     import ctypes
@@ -114,8 +116,8 @@ def _job_seconds() -> float | None:
                                                 ctypes.c_void_p]
         if not k.QueryInformationJobObject(_job, 1, ctypes.byref(info), ctypes.sizeof(info), None):
             raise ctypes.WinError(ctypes.get_last_error())
-    except OSError:
-        _job = False
+    except OSError as e:
+        _job, _job_error = False, f"{type(e).__name__}: {e}"
         return None
     return (info.TotalUserTime + info.TotalKernelTime) / 1e7  # 100 ns units
 
@@ -223,6 +225,11 @@ class Meter:
         load, self.last = between(self.last, now), now
         return load
 
+    def note(self) -> str | None:
+        """What the verdict must say about the run's own CPU: on Windows without the job, only live processes are
+        the run's (one that ends between two samples is others' load)."""
+        return None if _job_error is None else f"own CPU: live processes only (no job: {_job_error})"
+
 
 class Budget:
     """A budget of clean seconds: tick() spends the wall seconds since the last tick at 1 / multiplier(others' CPU
@@ -237,6 +244,7 @@ class Budget:
         self.seen = {"cpu": [0.0, 0.0], "x": [0.0, 1.0]}  # time-weighted sum, peak
         self.read = False  # a sample had a load (psutil)
         self.failed, self.error = 0, None  # samples whose meter raised, the first one's error
+        self.grown = 0.0  # seconds the budget grew by after the run (the filler's window)
         self.lock = threading.Lock()
 
     def tick(self) -> float:
@@ -269,8 +277,13 @@ class Budget:
                 self.seen[k][0] += total
                 self.seen[k][1] = max(self.seen[k][1], peak)
 
+    def grow(self, seconds: float) -> None:
+        """The budget grows by `seconds` (a filler window bigger than what was left); the verdict names it."""
+        with self.lock:
+            self.grown += seconds
+
     def left(self) -> float:
-        return max(0.0, self.seconds - self.spent)
+        return max(0.0, self.seconds + self.grown - self.spent)
 
     def wall(self) -> float:
         return self.at - self.began
@@ -279,8 +292,11 @@ class Budget:
         """`budget: CLEANs clean of BUDGETs spent in WALLs wall; load by others ...` (one line, read by matt-flow)."""
         wall = self.wall()
         mean = lambda k: self.seen[k][0] / wall if wall > 0 else 0.0  # noqa: E731
-        head = f"budget: {self.spent:.1f}s clean of {self.seconds:g}s spent in {wall:.1f}s wall"
+        grown = f" + {self.grown:.1f}s for the filler" if self.grown else ""
+        head = f"budget: {self.spent:.1f}s clean of {self.seconds:g}s{grown} spent in {wall:.1f}s wall"
         failed = f"; {self.failed} load samples failed, read as no load (first: {self.error})" if self.failed else ""
+        note = getattr(self.meter, "note", lambda: None)()
+        failed += f"; {note}" if note else ""
         if not self.read:
             why = "its samples failed" if self.failed else "psutil missing"
             return f"{head}; no load read ({why}): clean seconds are wall seconds{failed}"

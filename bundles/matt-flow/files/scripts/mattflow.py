@@ -546,14 +546,19 @@ def has_tests() -> bool:
     return (root() / "_echo" / "scripts" / "tests.py").exists()
 
 
-SPENT = re.compile(r"^budget: ([\d.]+)s clean of ", re.M)  # tests.py's verdict on a run with a budget
+# tests.py's verdict on a run with a budget: its clean seconds, its window's wall seconds
+SPENT = re.compile(r"^budget: ([\d.]+)s clean of [^;]*? spent in ([\d.]+)s wall", re.M)
 
 
 def spent(out: str, wall: float) -> float:
-    """The clean seconds a `tests run` spent of its budget, by its verdict line; its wall time without one (no tests,
-    a tests bundle older than 21)."""
+    """The clean seconds a `tests run` call of `wall` seconds spent of its budget: its verdict's clean seconds, plus
+    the call's time outside the run's window (echo's start, listing and selecting the tests, the report after) at
+    wall speed; its wall time without a verdict (no tests, a tests bundle older than 21)."""
     found = SPENT.findall(out)
-    return float(found[-1]) if found else wall
+    if not found:
+        return wall
+    clean, window = map(float, found[-1])
+    return clean + max(0.0, wall - window)
 
 
 class Clean:

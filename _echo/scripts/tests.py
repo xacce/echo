@@ -86,7 +86,8 @@ ended processes included; not disk, which has no per-process split) and each wal
 loaded one up to cap times slower. The run is killed only when the clean seconds are spent. Without psutil clean
 seconds are wall seconds. A run with a budget ends with its verdict, one line: `budget: Cs clean of Bs spent in Ws
 wall; load by others: cpu (mean and peak), the multiplier`; with --fill it comes after the filler and counts its
-window too.
+window too, and the time between (the report, the filler's pick) spends the run's budget before the filler takes
+what is left; a window grown for the filler's minimum shows in it: `of Bs + Gs for the filler`.
 
 Groups: tests that share their preparation (a unittest class, a .NET fixture) are one group. A parallel run gives
 whole groups to the parts, never part of one (exclusive tests are the exception: each runs alone). A test without a
@@ -1074,12 +1075,18 @@ def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> Run | 
     test to fill with)."""
     dev = dev_branch()
     cost = lambda t: estimate(t, runs, run.limits)  # noqa: E731
+    if run.clock is not None:  # the report after the selected tests is the run's time too, as is the pick below
+        run.clock.tick()
     left = run.left() or 0.0
     picked = pick(pool, runs.actuality.of(dev), cost, lambda t: overhead(t, runs), left, rng)
     if not picked:
         print(f"{FILLER}{runs.head}: no test to fill with")
         return None
     need = sum(map(cost, picked)) + sum(overhead(g[0], runs) for g in by_group(picked))
+    if run.clock is not None:
+        run.clock.tick()
+        left = run.left() or 0.0
+        run.clock.grow(max(0.0, need - left))  # the verdict names it: "of Bs + Gs for the filler"
     window = Run(max(left, need), run.limits, run.cap)
     grown = f"; the window grows by {need - left:.1f}s for {FILL_MIN} tests" if need > left else ""
     rng.shuffle(picked)

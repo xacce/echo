@@ -143,6 +143,7 @@ if os.listdir("."):  # the picker runs in an empty folder, away from the project
 print(sys.stdin.read().split("<notes>\\n")[1].split("- ")[1].splitlines()[0])
 """
 
+
 class MattFlowTests(unittest.TestCase):
     DEV = "main"  # the project's dev branch (`branches.dev`); chains start from it and end in it
 
@@ -1066,7 +1067,8 @@ class ChainEndTests(unittest.TestCase):
         self.assertNotIn("over_rounds", [c[2] for c in self.calls if c[0] == "field"])
 
     def test_a_run_alone_cut_by_the_budget_is_not_over_budget(self):
-        self.answers = [(1, self.SLOW), (self.flow.OVER, "over budget: the run spent its 590s of clean time and was killed")]
+        self.answers = [(1, self.SLOW),
+                        (self.flow.OVER, "over budget: the run spent its 590s of clean time and was killed")]
         self.finish()
         text = self.sent_back()
         self.assertIn("py:a.T.test_z: its run alone was cut at the end of the budget", text)
@@ -1089,6 +1091,18 @@ class ChainEndTests(unittest.TestCase):
         self.assertEqual(self.flow.spent("3 passed or skipped, 0 failed or not run", 7.5), 7.5)
         self.assertEqual(self.flow.spent("budget: 2.5s clean of 9s spent in 7.5s wall; load by others: ...", 7.5),
                          2.5)
+
+    def test_a_call_s_time_outside_the_run_s_window_costs_wall_seconds(self):
+        """echo's start, listing and selecting the tests and the report after are outside the verdict's window: they
+        cost wall seconds, so an idle machine ends a budget over several runs at the budget, as before."""
+        verdict = "budget: 10.0s clean of 100s spent in 20.0s wall; load by others: cpu 60% (peak 80%), x2.50\n"
+        self.flow.suite = lambda *a, **k: (0, verdict)
+        self.flow.time = types.SimpleNamespace(monotonic=iter([0.0, 30.0]).__next__)  # the call took 30s
+        clock = self.flow.Clean(100)
+        clock.run(Path("."), "--task")
+        self.assertEqual(clock.left(), 80.0)  # 10s clean in the window, 10s at wall speed outside it
+        grown = "budget: 12.0s clean of 10s + 2.0s for the filler spent in 14.0s wall; load by others: ..."
+        self.assertEqual(self.flow.spent(grown, 15.0), 13.0)
 
     def test_a_failure_beside_a_too_slow_runs_nothing_again(self):
         self.answers = [(1, "failed: py:a.T.test_x\n" + self.SLOW.replace("1 failed", "2 failed"))]

@@ -799,8 +799,8 @@ class TestsBundleTests(unittest.TestCase):
         verdicts = [i for i, line in enumerate(section) if line.startswith("budget: ")]  # one, after the filler
         self.assertEqual(len(re.findall(r"^budget: ", r.stdout, re.M)), 1, r.stdout)
         self.assertEqual(len(verdicts), 1, r.stdout)
-        self.assertRegex(section.pop(verdicts[0]), r"^budget: [\d.]+s clean of 10s spent in [\d.]+s wall; .*; "
-                                                   r"the filler's window included$")
+        self.assertRegex(section.pop(verdicts[0]), r"^budget: [\d.]+s clean of 10s \+ [\d.]+s for the filler spent "
+                                                   r"in [\d.]+s wall; .*; the filler's window included$")  # 3 > 2 fit
         self.assertEqual(sorted(section[1:]), ["  failed: fake:t3",
                                                "  order-dependent: fake:t2 (failed in the shuffled order, passed alone)"])
         self.assertEqual(self.actual(), {"b1": 1.0, "t1": 1.0, "t2": 1.0, "t3": 1.0, "t4": 0.9, "t5": 1.0})

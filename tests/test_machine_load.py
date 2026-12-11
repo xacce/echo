@@ -1,5 +1,6 @@
 import importlib.util
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -452,6 +453,43 @@ class BudgetTests(unittest.TestCase):
         self.assertTrue(run.verdict().startswith("budget: 8.0s clean of 10s spent in 16.0s wall; load by others: "
                                                  "cpu 50% (peak 80%), x3.50 (peak x5, cap 5)"), run.verdict())
 
+    def test_a_window_grown_for_the_filler_is_in_the_verdict(self):
+        idle = {"cpu": 0.0, "own": 0.0, "disk": 0.0}
+        b, clock = self.budget(10, idle, idle)
+        clock.t += 10
+        self.assertEqual(b.tick(), 0.0)
+        b.grow(2.0)  # the filler's minimum needs 2s more than was left
+        clock.t += 2
+        self.assertEqual(b.tick(), 0.0)
+        self.assertTrue(b.verdict().startswith("budget: 12.0s clean of 10s + 2.0s for the filler spent in 12.0s "
+                                               "wall; "), b.verdict())
+
+    def test_without_the_job_the_verdict_says_own_cpu_is_live_processes_only(self):
+        class Fake(machine_load.Meter):
+            def __init__(self):  # no snapshot: the note is all this test reads
+                pass
+
+            def __call__(self):
+                return {"cpu": 0.0, "own": 0.0, "disk": 0.0}
+        clock = Clock()
+        b = machine_load.Budget(10, meter=Fake(), now=clock)
+        clock.t += 1
+        b.tick()
+        self.assertNotIn("own CPU", b.verdict())
+        with mock.patch.object(machine_load, "_job_error", "OSError: [WinError 5] Access is denied"):
+            self.assertTrue(b.verdict().endswith("; own CPU: live processes only (no job: OSError: [WinError 5] "
+                                                 "Access is denied)"), b.verdict())
+
+    def test_a_job_that_cannot_be_made_keeps_its_first_error(self):
+        if os.name != "nt":
+            self.skipTest("the Job object is Windows'")
+        with mock.patch.object(machine_load, "_job", None), mock.patch.object(machine_load, "_job_error", None), \
+                mock.patch.object(machine_load, "_make_job", side_effect=OSError(5, "Access is denied")):
+            self.assertIsNone(machine_load._job_seconds())
+            self.assertIs(machine_load._job, False)
+            self.assertEqual(machine_load._job_error, "OSError: [Errno 5] Access is denied")
+            self.assertIsNone(machine_load._job_seconds())  # not tried again
+
     def test_without_psutil_clean_seconds_are_wall_seconds(self):
         b, clock = self.budget(10, None)
         clock.t += 3
@@ -500,7 +538,8 @@ class BudgetTests(unittest.TestCase):
         live = types.SimpleNamespace(pid=1, create_time=lambda: 1.0, cpu_times=lambda: times(2.0, 1.0))
         dead = types.SimpleNamespace(pid=7, create_time=lambda: 7.0, cpu_times=gone)
         live.children = lambda recursive: [dead]
-        with mock.patch.object(machine_load, "_process", live),                 mock.patch.object(machine_load, "_job_seconds", return_value=None):
+        with mock.patch.object(machine_load, "_process", live), \
+                mock.patch.object(machine_load, "_job_seconds", return_value=None):
             with mock.patch.object(machine_load, "_CHILDREN", False):  # Windows without the job: per process
                 self.assertEqual(machine_load._tree_seconds(), {(1, 1.0): 3.0})
             reaped = namedtuple("pcputimes", "user system children_user children_system")
@@ -627,6 +666,24 @@ class BudgetRunTests(unittest.TestCase):
         run = self.call("long", 0.3, IDLE)
         again = run.call(self.folder, "sleeper", [self.tests["short"]])[0][self.tests["short"].id]
         self.assertEqual(again["result"], tests_script.TIMEOUT)
+
+    def test_the_time_between_the_run_and_the_filler_is_spent_before_it_picks(self):
+        """The report after the selected tests (settle, record) is outside the run's window: the filler gets what is
+        left after it, not more."""
+        clock = Clock()
+        run = tests_script.Run(10, dict(tests_script.LIMITS), clock=machine_load.Budget(10, meter=lambda: IDLE,
+                                                                                         now=clock), tick=60)
+        clock.t += 3
+        run.finish()  # the selected tests: 3s
+        clock.t += 4  # the report after them
+        offered = []
+        runs = types.SimpleNamespace(actuality=types.SimpleNamespace(of=lambda branch: {}), head="h")
+        with mock.patch.object(tests_script, "dev_branch", return_value="main"), \
+                mock.patch.object(tests_script, "pick", lambda *a: offered.append(a[4]) or []), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertIsNone(tests_script.fill([], runs, run, None))
+        self.assertEqual(offered, [3.0])
+        self.assertEqual(run.clock.wall(), 7.0)
 
 
 class MigrationNoteTests(unittest.TestCase):

@@ -262,7 +262,8 @@ class TaskTests(unittest.TestCase):
         self.out("add", "Elsewhere")
         self.out("release", "3")
         self.out("chain", "3", "exclusive", "dev")
-        self.assertIn("you work on task 3", self.run_tasks("spawn", "2", "x", "--tier", "junior", scope=3, check=False).stderr)
+        self.assertIn("you work on task 3",
+                      self.run_tasks("spawn", "2", "x", "--tier", "junior", scope=3, check=False).stderr)
         self.assertIn("--tier", self.run_tasks("spawn", "2", "x", check=False).stderr)  # a task with no model refused
 
         r = self.js("spawn", "2", "Resolve", "--tier", "senior", "--body", "what is left", scope=2)  # static: allowed

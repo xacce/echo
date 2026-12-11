@@ -13,3 +13,4 @@ echo:bundles-changed scripts/tests.py deps
 echo:new-version scripts/release.py new-version
 echo:version-published scripts/release.py published
 echo:merged-dev scripts/mattrefresh.py merged-dev
+git:pre-commit checks/catalog_knowledge_guard.py

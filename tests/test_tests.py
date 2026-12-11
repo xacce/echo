@@ -719,9 +719,9 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(self.ran(), ["n1"])  # not the file's eight old ones: base.json owns them
         r = self.run_tests("run", *flow_fast(), ECHO_PR_BASE="main")  # matt-flow's FAST, as its tests step runs it
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("edited, not the task's: 8 test(s) another task or base.json owns", r.stdout)
-        self.assertEqual(sorted(self.ran()[-1].split()), [f"o{i}" for i in range(1, 9)])  # unmeasured, yet they run;
-        # b1, unmeasured and not edited, counts as very-slow: FAST leaves it out
+        self.assertNotIn("edited", r.stdout)
+        # the file's old tests are nobody's to add by file: unmeasured, they count as very-slow and FAST leaves them out
+        self.assertFalse([i for run in self.ran()[1:] for i in run.split() if i.startswith("o")])
 
     def test_a_chain_s_second_task_runs_the_first_task_s_tests_too(self):
         self.seed_owners()

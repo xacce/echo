@@ -208,7 +208,7 @@
    "file:scripts/runner_lib/live.py": "1ca889c54c66cde3",
    "file:scripts/runner_lib/loop.py": "8c1849ac930ee0ee"
   },
-  "version": "18"
+  "version": "19"
  },
  "slots": {
   "includes": [
@@ -259,7 +259,7 @@
    "skill:tasks tasks *": "bound",
    "trigger:echo:status scripts/tasks.py status": "bound"
   },
-  "version": "15"
+  "version": "16"
  },
  "tests": {
   "includes": [

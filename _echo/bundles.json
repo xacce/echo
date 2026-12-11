@@ -63,7 +63,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "e578b1498d151a1d",
-   "file:scripts/mattflow.py": "849c1c5740aad8a3",
+   "file:scripts/mattflow.py": "fbdf37d39c7d6e79",
    "file:scripts/mattflow_tests.py": "a5a8a882c268690a",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "138529c44e46d101",
@@ -265,7 +265,7 @@
   "items": {
    "file:knowledge/tests.md": "e42d7d243e50f2b7",
    "file:scripts/machine_load.py": "07e8b932a36a3f31",
-   "file:scripts/tests.py": "ad5b13e918e1889a",
+   "file:scripts/tests.py": "6faad6d750b86327",
    "tag:tests": "Task writes, runs or fixes tests.",
    "trigger:echo:bundles-changed scripts/tests.py deps": "bound",
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",

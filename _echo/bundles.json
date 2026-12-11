@@ -205,7 +205,7 @@
    "file:knowledge/runner.md": "fc0424d78cbb69c9",
    "file:scripts/runner.py": "c9e26d8e446f7f8c",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/live.py": "1ca889c54c66cde3",
+   "file:scripts/runner_lib/live.py": "79302b09791cc449",
    "file:scripts/runner_lib/loop.py": "8c1849ac930ee0ee"
   },
   "version": "19"
@@ -249,11 +249,11 @@
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
    "file:knowledge/tasks.md": "e5018279576ad83c",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "bb0fbd22db4f57d9",
+   "file:scripts/tasks.py": "fe83250f71057adb",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/hooks.py": "7ce0755a251018e4",
-   "file:scripts/tasks_lib/status.py": "5ec4a7af5d588c18",
-   "file:scripts/tasks_lib/store.py": "75523e42510d416d",
+   "file:scripts/tasks_lib/status.py": "f28f2fc7c9daadd8",
+   "file:scripts/tasks_lib/store.py": "2f159b405a44260e",
    "file:scripts/tasks_lib/tiers.py": "565740628beb7aef",
    "file:skills/tasks/SKILL.md": "d01db34d5c29f946",
    "skill:tasks tasks *": "bound",

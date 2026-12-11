@@ -481,9 +481,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         root = checkout()
         main_dir = main_checkout(root)
-        if args.cmd == "status" and not (main_dir / "_echo/tasks/tasks.db").exists():
-            print("[]")  # a status reporter reads: a project that never ran a task has no DB to open
-            return 0
+        if args.cmd == "status":  # the person's view, read only: no scope, no DB created, nothing written
+            if not (main_dir / "_echo/tasks/tasks.db").exists():
+                print("[]")
+                return 0
+            return run(args, root, Store(main_dir, readonly=True, scoped=False))
         return run(args, root, Store(main_dir))
     except TaskError as e:
         print(f"tasks: {e}", file=sys.stderr)

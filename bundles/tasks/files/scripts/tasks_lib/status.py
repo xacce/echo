@@ -7,11 +7,14 @@ is reported under stage `dev`; every other unit under `work`. A finished chain i
 
 The task store gives the units, their statuses, deps, suspension and PR fields; what runs and why a step waits come
 from the runner's tables in the same database through `runner_lib.live` (bundle runner, when it is installed). Read
-only: a status run writes nothing.
+only: the reporter's store is opened without a write (see `Store(readonly=True)`), so a status run writes nothing.
 """
+import json
+
 from .store import FINISHED, POOL, Store
 
 STEP_WORDS = {
+    "task": "work",
     "work": "work",
     "tests": "tests",
     "tests-slow": "tests",
@@ -25,12 +28,26 @@ RUNNING = ("work", "repeat")  # a step started and not ended (its session or fin
 
 
 def _snapshot(db):
-    """The runner's live picture (`runner_lib.live.snapshot`) or None when the runner bundle is not installed."""
+    """The runner's live picture (`runner_lib.live.snapshot`) or None when the bundle gives no view."""
     try:
         from runner_lib.live import snapshot
     except ImportError:
         return None
     return snapshot(db)
+
+
+def _missing_view(store: Store) -> str:
+    """Why the runner gives no view: the bundle absent, installed but too old to deliver `runner_lib/live.py`, or
+    that module failing to load."""
+    try:
+        record = json.loads((store.echo / "bundles.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        record = {}
+    if "runner" not in record:
+        return "no runner: its step runs by hand"
+    if not (store.echo / "scripts" / "runner_lib" / "live.py").exists():
+        return "the runner bundle is too old to show its runs: `python _echo/echo.py bundle upgrade runner`"
+    return "the runner view could not be read (`runner_lib/live.py`): see `run problems`"
 
 
 def _first_line(text) -> str:
@@ -70,6 +87,16 @@ def _deps_done(store: Store, task: dict) -> bool:
 
 def _open_deps(store: Store, task: dict) -> list[int]:
     return [d for d in task["deps"] if _status(store, d) != "done"]
+
+
+def _dropped(store: Store, task: dict) -> list[int]:
+    return [d for d in task["deps"] if _status(store, d) == "dropped"]
+
+
+def _suspended_deps(store: Store, task: dict, suspended: dict[int, set[int]]) -> list[int]:
+    """The chains a task waits on through a dependency that is not done."""
+    open_deps = set(_open_deps(store, task))
+    return sorted(root for root, members in suspended.items() if open_deps & members)
 
 
 def _blocked_reason(store: Store, tid: int) -> str:
@@ -120,23 +147,28 @@ def _primary(store: Store, tasks: list[dict], runs: dict) -> dict | None:
         return min(started, key=lambda t: t["id"])
     ready = [t for t in pending if _deps_done(store, t)]
     if ready:
-        return min(ready, key=lambda t: (t["id"]))
+        return min(ready, key=lambda t: t["id"])
     return min(pending, key=lambda t: (len(_open_deps(store, t)), t["id"])) if pending else None
 
 
-def _why(store: Store, task: dict, live: dict | None, suspended: dict[int, set[int]],
-         syncs: dict[int, int]) -> str:
-    """Why the task does not run now, in plain words: a suspended chain, the runner's own reason (prepare's text, a
-    usage limit), its dependencies, or the runner itself."""
+def _why(store: Store, task: dict, live: dict, suspended: dict[int, set[int]], syncs: dict[int, int]) -> str:
+    """Why the task does not run now, in plain words: a suspended chain, no runner view, the runner's own reason
+    (prepare's text, a usage limit), its dependencies (a dropped one is a hard stop), or the runner itself."""
     for root, members in suspended.items():
         if task["id"] in members:
             return "chain suspended" + (f" for sync #{syncs[root]}" if root in syncs else "")
-    if live is None:
-        return "no runner: its step runs by hand"
+    if live.get("view"):
+        return live["view"]
     if task["id"] in live.get("waiting", {}):
         return live["waiting"][task["id"]]
     open_deps = _open_deps(store, task)
     if open_deps:
+        dropped = _dropped(store, task)
+        if dropped:
+            return "dep " + ", ".join(f"#{d}" for d in dropped) + " dropped: the unit cannot go on"
+        roots = _suspended_deps(store, task, suspended)
+        if roots:
+            return "deps wait for suspended chain " + ", ".join(f"#{root}" for root in roots)
         return "deps not done: " + ", ".join(f"#{d}" for d in open_deps)
     if not live.get("alive"):
         return "the runner is not running"
@@ -145,10 +177,10 @@ def _why(store: Store, task: dict, live: dict | None, suspended: dict[int, set[i
     return "the runner has not taken it yet"
 
 
-def _now(store: Store, tasks: list[dict], primary: dict | None, live: dict | None,
+def _now(store: Store, tasks: list[dict], primary: dict | None, live: dict,
          suspended: dict[int, set[int]], syncs: dict[int, int]) -> tuple[str, str]:
     """The card's one line: the step now, then what happens (`#N идёт`, `#N blocked: ...`, `ждёт: ...`)."""
-    runs = live.get("runs", {}) if live and live.get("alive") else {}
+    runs = live.get("runs", {}) if live.get("alive") else {}
     parts = []
     for task in sorted((t for t in tasks if t["id"] in runs), key=lambda t: t["id"]):
         run = runs[task["id"]]
@@ -175,17 +207,17 @@ def _name(unit: dict) -> str:
 
 
 def _link(unit: dict, primary: dict | None) -> str:
-    """The unit's PR: the step's own first, then the chain-end's (the PR into dev), then any task's."""
-    order = [t for t in (primary, next((t for t in unit["tasks"] if t["type"] == "chain-end"), None),
-                         next((t for t in unit["tasks"] if t["id"] == unit["root"]), None)) if t]
-    order += unit["tasks"]
-    return next((_pr(t) for t in order if _pr(t)), "")
+    """The unit's PR: the step's own, else the chain-end's (the PR into dev), else the root's. Another task's PR is
+    not the unit's: an empty link stays empty until the chain end opens its PR."""
+    order = (primary, next((t for t in unit["tasks"] if t["type"] == "chain-end"), None),
+             next((t for t in unit["tasks"] if t["id"] == unit["root"]), None))
+    return next((_pr(t) for t in order if t and _pr(t)), "")
 
 
-def _item(store: Store, unit: dict, live: dict | None, suspended: dict[int, set[int]],
+def _item(store: Store, unit: dict, live: dict, suspended: dict[int, set[int]],
           syncs: dict[int, int]) -> tuple[dict, str]:
     """The unit's card as the core contract has it, and the stage it goes under (`work` or `dev`)."""
-    runs = live.get("runs", {}) if live and live.get("alive") else {}
+    runs = live.get("runs", {}) if live.get("alive") else {}
     primary = _primary(store, unit["tasks"], runs)
     done, total = _done_total(unit["tasks"])
     state, detail = _now(store, unit["tasks"], primary, live, suspended, syncs)
@@ -199,45 +231,58 @@ def _item(store: Store, unit: dict, live: dict | None, suspended: dict[int, set[
     return item, "dev" if primary is not None and primary["type"] == "merge-dev" else "work"
 
 
-def _unit_holds(unit: dict, suspended: dict[int, set[int]], syncs: dict[int, int]) -> list[str]:
-    """What holds this unit: its chain suspended (for a sync), or the tasks a person must free."""
+def _unit_holds(store: Store, unit: dict, suspended: dict[int, set[int]], syncs: dict[int, int]) -> list[str]:
+    """What holds this unit: its chain suspended (for a sync), a blocked task, a dropped dependency (a hard stop),
+    or a dependency of a suspended chain."""
     holds = []
     if unit["root"] in suspended:
         holds.append(f"chain {_name(unit)} suspended"
                      + (f" for sync #{syncs[unit['root']]}" if unit["root"] in syncs else ""))
-    holds += [f"#{t['id']} blocked" for t in sorted(unit["tasks"], key=lambda t: t["id"])
-              if t["status"] == "blocked"]
+    for task in sorted(unit["tasks"], key=lambda t: t["id"]):
+        if task["status"] in FINISHED:
+            continue
+        if task["status"] == "blocked":
+            holds.append(f"#{task['id']} blocked")
+        dropped = _dropped(store, task)
+        if dropped:
+            holds.append(f"#{task['id']} waits on dropped dep " + ", ".join(f"#{d}" for d in dropped)
+                         + ": the unit cannot go on")
+        roots = [root for root in _suspended_deps(store, task, suspended) if root != unit["root"]]
+        if roots:
+            holds.append(f"#{task['id']} waits for suspended chain " + ", ".join(f"#{root}" for root in roots))
     return holds
 
 
-def _runner_holds(live: dict | None) -> list[str]:
-    """What keeps steps from running at all: the runner absent or stopped, and a usage limit some step waits on."""
-    if live is None:
-        return ["no runner: steps run by hand"]
-    holds = [] if live.get("alive") else ["the runner is not running"]
-    waiting = " ".join(live.get("waiting", {}).values())
-    return holds + [f"{backend} usage limit until {until}"
-                    for backend, until in sorted(live.get("limits", {}).items())
-                    if f"{backend}: usage limit" in waiting]
+def _runner_holds(live: dict, ids: set[int]) -> list[str]:
+    """What keeps steps from running at all: no runner view, a stopped runner, or the reason the runner last gave
+    for a task of these units (a prepare's wait, a usage limit)."""
+    if live.get("view"):
+        return [live["view"]]
+    if not live.get("alive"):
+        return ["the runner is not running"]
+    return ["the runner waits: " + why for why in dict.fromkeys(
+        why for tid, why in live.get("waiting", {}).items() if tid in ids)]
 
 
 def report(store: Store, live: dict | None = None) -> list[dict]:
     """The `echo:status` reports: stage `work` (the units in work) and stage `dev` (a chain whose step now is the
-    merge into dev). `live`: the runner's snapshot; read from the store's database when not given."""
-    store.as_user()
+    merge into dev). `store` is opened as the person sees it (no task-run scope). `live`: the runner's snapshot; read
+    from the store's database when not given."""
     suspended, syncs = store.suspended(), store.syncs()
     if live is None:
-        live = _snapshot(store.db)
+        live = _snapshot(store.db) or {"alive": False, "runs": {}, "waiting": {}, "view": _missing_view(store)}
     stages: dict[str, list[dict]] = {"work": [], "dev": []}
     holds: dict[str, list[str]] = {"work": [], "dev": []}
+    ids: dict[str, set[int]] = {"work": set(), "dev": set()}
     for unit in _units(store):
         item, stage = _item(store, unit, live, suspended, syncs)
         stages[stage].append(item)
-        holds[stage] += _unit_holds(unit, suspended, syncs)
+        ids[stage] |= {t["id"] for t in unit["tasks"]}
+        holds[stage] += _unit_holds(store, unit, suspended, syncs)
     reports = []
     for stage in ("work", "dev"):
         if not stages[stage]:
             continue
-        mine = holds[stage] + _runner_holds(live)
+        mine = holds[stage] + _runner_holds(live, ids[stage])
         reports.append({"stage": stage, "items": stages[stage], "holds": list(dict.fromkeys(mine))})
     return reports

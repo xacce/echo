@@ -39,10 +39,15 @@ def commit(root: Path, message: str, files: dict[str, str]) -> None:
     git(root, "commit", "-q", "-m", message)
 
 
-def echo(root: Path, *args: str) -> subprocess.CompletedProcess:
+def echo_env(root: Path, extra: dict, *args: str) -> subprocess.CompletedProcess:
     outer = {k: v for k, v in os.environ.items() if not k.startswith("ECHO_")}
+    outer.update(extra)
     return subprocess.run([sys.executable, str(root / "_echo/echo.py"), "--root", str(root), *args],
                           capture_output=True, text=True, encoding="utf-8", env=outer)
+
+
+def echo(root: Path, *args: str) -> subprocess.CompletedProcess:
+    return echo_env(root, {}, *args)
 
 
 def db(root: Path, query: str, args=()) -> list[tuple]:
@@ -197,10 +202,14 @@ class ChainTests(unittest.TestCase):
     def test_a_usage_limit_is_the_reason_and_the_hold(self):
         until = "2999-01-01T00:00:00+00:00"
         waiting(self.repo, self.w, f"claude: usage limit until {until}")
-        db(self.repo, "INSERT OR REPLACE INTO limits (backend, until, note) VALUES ('claude', ?, '')", (until,))
         lines, data = status(self.repo)
         self.assertEqual(self.step(data)["detail"], f"ждёт: claude: usage limit until {until}")
-        self.assertIn(f"  -> held: claude usage limit until {until}", lines)
+        self.assertIn(f"  -> held: the runner waits: claude: usage limit until {until}", lines)
+
+    def test_a_prepare_wait_is_in_the_hold_too(self):
+        waiting(self.repo, self.w, "all slots are taken")
+        lines, _ = status(self.repo)
+        self.assertIn("  -> held: the runner waits: all slots are taken", lines)  # not "nothing holds them"
 
     def test_a_blocked_step_and_the_chain_that_holds_it(self):
         move(self.repo, self.t, "blocked", "tests red on dev")
@@ -219,13 +228,50 @@ class ChainTests(unittest.TestCase):
         echo(self.repo, "run", "tasks", "chain", str(self.m), "resume")
         self.assertNotIn("suspended", "\n".join(status(self.repo)[0]))
 
-    def test_dependencies_not_done_are_named(self):
+    def test_a_chain_suspended_for_a_sync_says_which(self):
+        tasks_d = self.repo / "_echo/scripts/tasks.d/sync.json"
+        tasks_d.write_text(json.dumps({"types": {"sync": "scripts/none.py"},
+                                       "default_tier": {"sync": "middle"}}), encoding="utf-8")
+        r = echo(self.repo, "run", "tasks", "chain", str(self.m), "sync", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sync = json.loads(r.stdout)["sync"]
+        lines, data = status(self.repo)
+        item = next(i for i in data["in_work"]["items"] if i["id"] == f"#{self.m}")
+        self.assertEqual(item["detail"], f"ждёт: chain suspended for sync #{sync}")
+        self.assertIn(f"  -> held: chain alpha suspended for sync #{sync}", lines)
+        sync_item = next(i for i in data["in_work"]["items"] if i["id"] == f"#{sync}")
+        self.assertEqual(sync_item["state"], "sync")
+
+    def test_a_dropped_dependency_is_a_hard_stop_with_a_hold(self):
         move(self.repo, self.w, "work")
         move(self.repo, self.w, "done")
-        move(self.repo, self.t, "dropped")  # the owner check's only dependency is gone, so nothing is ready
-        _, data = status(self.repo)
+        move(self.repo, self.t, "dropped")  # the owner check's only dependency is gone: the unit cannot go on
+        lines, data = status(self.repo)
         item = self.step(data)
-        self.assertEqual((item["state"], item["detail"]), ("owner check", f"ждёт: deps not done: #{self.t}"))
+        self.assertEqual((item["state"], item["detail"]),
+                         ("owner check", f"ждёт: dep #{self.t} dropped: the unit cannot go on"))
+        self.assertIn(f"    owner check: ждёт: dep #{self.t} dropped: the unit cannot go on", lines)
+        self.assertIn(f"  -> held: #{self.c} waits on dropped dep #{self.t}: the unit cannot go on", lines)
+        self.assertNotIn("deps not done", "\n".join(lines))
+
+    def test_a_merely_open_dependency_is_still_deps_not_done(self):
+        """The card's primary is always the closest runnable task, so `_why` is asked directly here: its open-dep
+        branch is what a merely open or blocked dependency hits when nothing else can be chosen."""
+        sys.path.insert(0, str(SOURCE / "bundles/tasks/files/scripts"))
+        try:
+            from tasks_lib.status import _why
+            from tasks_lib.store import Store as TaskStore
+        finally:
+            sys.path.pop(0)
+        store = TaskStore(self.repo)
+        live = {"alive": True, "runs": {}, "waiting": {}}
+        self.assertEqual(_why(store, store.brief(self.c), live, store.suspended(), store.syncs()),
+                         f"deps not done: #{self.t}")  # #t is open, not dropped
+
+    def test_a_dropped_task_counts_in_neither(self):
+        move(self.repo, self.c, "dropped")
+        _, data = status(self.repo)
+        self.assertEqual(self.step(data)["progress"], {"done": 0, "total": 4})
 
     def test_a_finished_chain_is_not_reported(self):
         for task in (self.w, self.t, self.c, self.e, self.m):
@@ -271,6 +317,59 @@ class ChainTests(unittest.TestCase):
         self.assertNotIn(url, "\n".join(plain))
         self.assertIn(url, "\n".join(status(self.repo, "-v")[0]))
 
+    def test_the_pr_link_precedence_is_step_then_chain_end_then_root(self):
+        def link() -> str | None:
+            return status(self.repo)[1]["in_work"]["items"][0].get("link")
+
+        def field(task: int, url: str | None) -> None:
+            r = echo(self.repo, "run", "tasks", "field", str(task), "pr", *([url] if url else ["--remove"]))
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        field(self.c, "https://example.test/owner-check")  # another task's PR is not the unit's link
+        self.assertIsNone(link())
+        field(self.e, "https://example.test/chain-end")  # the chain-end's PR into dev
+        self.assertEqual(link(), "https://example.test/chain-end")
+        field(self.w, "https://example.test/step")  # the step's own wins
+        self.assertEqual(link(), "https://example.test/step")
+        field(self.w, None)
+        field(self.e, None)
+        field(self.m, "https://example.test/root")  # the root's, when neither the step nor the chain end has one
+        self.assertEqual(link(), "https://example.test/root")
+
+    def test_the_run_scope_is_ignored(self):
+        lone = make(self.repo, "Lone scope", "work", None)
+        self.assertEqual(echo(self.repo, "run", "tasks", "release", str(lone)).returncode, 0)
+        r = echo_env(self.repo, {"ECHO_TASK_SCOPE": str(self.w)}, "status", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ids = {i["id"] for i in json.loads(r.stdout)["in_work"]["items"]}
+        self.assertEqual(ids, {f"#{self.m}", f"#{lone}"})  # the whole picture, not the scope's task
+
+    def test_a_plain_task_reads_work_and_a_slow_tests_task_reads_tests(self):
+        plain = make(self.repo, "Plain task", "task", None)
+        slow = make(self.repo, "Slow tests", "tests-slow", None)
+        for task in (plain, slow):
+            self.assertEqual(echo(self.repo, "run", "tasks", "release", str(task)).returncode, 0)
+        data = status(self.repo)[1]
+        by_id = {i["id"]: i for i in data["in_work"]["items"]}
+        self.assertEqual(by_id[f"#{plain}"]["state"], "work")  # the default type is a work step
+        self.assertEqual(by_id[f"#{slow}"]["state"], "tests")
+
+    def test_the_newest_of_two_runs_is_shown(self):
+        add_run(self.repo, self.w, minutes=30)
+        add_run(self.repo, self.w, minutes=2)
+        detail = self.step(status(self.repo)[1])["detail"]
+        self.assertRegex(detail, rf"^#{self.w} идёт · claude sonnet, 2m$")
+
+    def test_an_old_runs_table_does_not_hide_the_units(self):
+        db(self.repo, "DROP TABLE runs")
+        db(self.repo, "CREATE TABLE runs (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, backend TEXT, model TEXT, "
+                      "session TEXT, chat TEXT, log TEXT, cwd TEXT, pid INTEGER, started TEXT NOT NULL, ended TEXT, "
+                      "code INTEGER, state TEXT NOT NULL, note TEXT)")
+        lines, data = status(self.repo)  # no finish/finish_started: the view is empty, the cards stay
+        self.assertEqual(len(data["in_work"]["items"]), 1)
+        self.assertEqual(self.step(data)["detail"], "ждёт: the runner is not running")
+        self.assertIn("  -> held: the runner is not running", lines)
+
     def test_a_dead_runner_is_the_hold(self):
         runner(self.repo, alive=False)
         lines, data = status(self.repo)
@@ -279,7 +378,7 @@ class ChainTests(unittest.TestCase):
 
 
 class NoRunnerTests(unittest.TestCase):
-    def test_without_the_runner_bundle_the_steps_run_by_hand(self):
+    def project(self) -> Path:
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -288,11 +387,45 @@ class NoRunnerTests(unittest.TestCase):
         install(SOURCE, root, ["tasks"])  # the tasks bundle alone: no runner_lib
         (root / "_echo/config.json").write_text(json.dumps(config()), encoding="utf-8")
         commit(root, "echo", {"README": "x\n"})
+        return root
+
+    def test_without_the_runner_bundle_the_steps_run_by_hand(self):
+        root = self.project()
         task = make(root, "Do it", "work", None)
         self.assertEqual(echo(root, "run", "tasks", "release", str(task)).returncode, 0)
         lines, data = status(root)
         self.assertEqual(data["in_work"]["items"][0]["detail"], "ждёт: no runner: its step runs by hand")
-        self.assertIn("  -> held: no runner: steps run by hand", lines)
+        self.assertIn("  -> held: no runner: its step runs by hand", lines)
+
+    def test_a_too_old_runner_bundle_is_named_with_its_fix(self):
+        root = self.project()
+        record = json.loads((root / "_echo/bundles.json").read_text(encoding="utf-8"))
+        record["runner"] = {"version": "18", "includes": [], "items": {}}  # installed, but no runner_lib/live.py
+        (root / "_echo/bundles.json").write_text(json.dumps(record), encoding="utf-8")
+        task = make(root, "Do it", "work", None)
+        self.assertEqual(echo(root, "run", "tasks", "release", str(task)).returncode, 0)
+        _, data = status(root)
+        detail = data["in_work"]["items"][0]["detail"]
+        self.assertIn("the runner bundle is too old to show its runs", detail)
+        self.assertIn("bundle upgrade runner", detail)
+
+
+class NoDbTests(unittest.TestCase):
+    def test_a_project_that_never_ran_a_task_reports_nothing_and_creates_no_db(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        git(root, "init", "-q", "-b", "main")
+        configure(root)
+        install(SOURCE, root, ["runner"])
+        (root / "_echo/config.json").write_text(json.dumps(config()), encoding="utf-8")
+        commit(root, "echo", {"README": "x\n"})
+        git(root, "branch", "dev")
+        r = echo(root, "run", "tasks", "status")
+        self.assertEqual((r.returncode, r.stdout.strip(), r.stderr), (0, "[]", ""))
+        lines, data = status(root)
+        self.assertEqual((data["in_work"]["items"], data["in_work"]["summary"]), ([], "none"))
+        self.assertFalse((root / "_echo/tasks/tasks.db").exists())  # the reporter opened nothing
 
 
 class MigrationNoteTests(unittest.TestCase):

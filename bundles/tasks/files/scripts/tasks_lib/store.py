@@ -132,29 +132,30 @@ class Workflow:
 
 
 class Store:
-    def __init__(self, main: Path):
+    def __init__(self, main: Path, readonly: bool = False, scoped: bool = True):
+        """`readonly`: open the tasks database without creating or writing anything (a status reporter: no mkdir,
+        no .gitignore, no schema, no WAL, a short busy timeout). `scoped`: a task run sees only its own task
+        (`ECHO_TASK_SCOPE`); a person's view passes False."""
         self.main = main
         self.echo = main / "_echo"
         d = self.echo / "tasks"
-        d.mkdir(parents=True, exist_ok=True)
-        ignore = d / ".gitignore"
-        if not ignore.exists():
-            ignore.write_text("*\n", encoding="utf-8")
-        self.db = sqlite3.connect(d / "tasks.db", timeout=30)
+        if readonly:
+            self.db = sqlite3.connect(f"{(d / 'tasks.db').as_uri()}?mode=ro", uri=True, timeout=2)
+        else:
+            d.mkdir(parents=True, exist_ok=True)
+            ignore = d / ".gitignore"
+            if not ignore.exists():
+                ignore.write_text("*\n", encoding="utf-8")
+            self.db = sqlite3.connect(d / "tasks.db", timeout=30)
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.executescript(SCHEMA)
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.executescript(SCHEMA)
         self.workflow = Workflow(list((self.echo / "scripts" / "tasks.d").glob("*.json")))
-        scope = os.environ.get(SCOPE_ENV)
+        scope = os.environ.get(SCOPE_ENV) if scoped else None
         self.scope = int(scope) if scope else None
 
     # --- scope: an agent run on one task sees that task, the tasks it made and what they depend on;
     # it changes only that task and the tasks it made ---
-
-    def as_user(self) -> "Store":
-        """The whole store, not the one task a run sees: what a person sees (a status reporter runs as the person)."""
-        self.scope = None
-        return self
 
     def own(self) -> set[int] | None:
         if self.scope is None:

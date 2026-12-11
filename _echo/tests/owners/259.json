@@ -1,0 +1,26 @@
+{
+ "task": 259,
+ "chain": "chain/tests-owner",
+ "areas": [],
+ "tests": [
+  "python:tests.test_tests_owners.FinishWorkOwnersTests.test_after_the_clean_tree_and_before_the_tests",
+  "python:tests.test_tests_owners.FinishWorkOwnersTests.test_not_with_a_dirty_tree",
+  "python:tests.test_tests_owners.FinishWorkOwnersTests.test_with_a_tests_task_too",
+  "python:tests.test_tests_owners.OwnersCatalogTests.test_a_test_from_outside_the_branch_s_files_is_never_the_task_s",
+  "python:tests.test_tests_owners.OwnersCatalogTests.test_a_torn_catalog_file_is_named",
+  "python:tests.test_tests_owners.OwnersCatalogTests.test_an_adapter_that_only_lists_ids_and_files_is_enough",
+  "python:tests.test_tests_owners.OwnersCatalogTests.test_another_task_writes_its_own_file_and_a_renamed_test_is_new",
+  "python:tests.test_tests_owners.OwnersCatalogTests.test_new_tests_go_to_the_task_s_file_committed_by_echo",
+  "python:tests.test_tests_owners.OwnersCatalogTests.test_owners_reads_by_task_chain_and_area",
+  "python:tests.test_tests_owners.OwnersCatalogTests.test_two_tasks_in_parallel_merge_without_a_conflict",
+  "python:tests.test_tests_owners.OwnersCatalogTests.test_without_a_base_to_compare_with_record_refuses",
+  "python:tests.test_tests_owners.OwnersCatalogTests.test_without_base_json_record_refuses_and_writes_nothing",
+  "python:tests.test_tests_owners.RecordOwnersTests.test_a_failure_is_a_note_and_the_hand_in_goes_on",
+  "python:tests.test_tests_owners.RecordOwnersTests.test_an_older_tests_bundle_is_a_precise_note_not_an_argparse_error",
+  "python:tests.test_tests_owners.RecordOwnersTests.test_tests_left_unowned_are_a_note_too",
+  "python:tests.test_tests_owners.RecordOwnersTests.test_the_note_goes_when_a_later_hand_in_records",
+  "python:tests.test_tests_owners.RecordOwnersTests.test_the_task_its_chain_areas_and_base_go_to_the_record_in_its_slot",
+  "python:tests.test_tests_owners.RecordOwnersTests.test_the_version_is_the_slot_s_installed_one",
+  "python:tests.test_tests_owners.RecordOwnersTests.test_without_the_tests_bundle_nothing_is_asked"
+ ]
+}

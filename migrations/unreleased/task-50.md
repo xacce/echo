@@ -1,6 +1,6 @@
 bump: minor
 
-A task of a hand-in type is done only after its type's finish passed (runner 18, tasks 15, matt-flow 21; matt-flow's
+A task of a hand-in type is done only after its type's finish passed (runner 19, tasks 16, matt-flow 25; matt-flow's
 types are hand-in types). The agent's `run tasks move ID done` in its run hands it in: it stays in `work` (`show` says
 `handed in`, `list` marks `[handed in]`), the agent is stopped `handin_seconds` (60) after, the finish runs; passed,
 the runner moves it to done; failed, it is blocked with a problem. Dependents start after the finish. A start runs
@@ -8,7 +8,7 @@ the finish of a hand-in cut short by a stop. Other types keep the old order. `ru
 processes found by its session id (not codex's); an agent of a run that is over is refused any change.
 
 Steps:
-1. `python _echo/echo.py bundle upgrade` (runner, tasks, matt-flow together: runner 18 refuses an older tasks bundle).
+1. `python _echo/echo.py bundle upgrade` (runner, tasks, matt-flow together: runner 19 refuses an older tasks bundle).
 2. Restart a running runner: `python _echo/echo.py run runner stop`, then `python _echo/echo.py run runner start --detach`.
 3. Optional, a project with type scripts of its own: make a `finish` that works only on `task["status"] == "done"`
    also work when `task.get("handed_in")` is set (the task is in `work`), then name the type in its tasks.d file:

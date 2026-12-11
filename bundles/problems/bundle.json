@@ -1,6 +1,6 @@
 {
  "name": "problems",
- "version": "3",
+ "version": "4",
  "description": "Problems: red flags any script records (a session resumed past its cache TTL...); Studio shows them in red. `--echo` marks echo's own failures; the owner may send them to echo's repository.",
  "includes": [
   "catalog"

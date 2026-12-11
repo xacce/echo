@@ -203,6 +203,45 @@ class AgentsTest(unittest.TestCase):
         log.write_text("\n  the answer\n\n", encoding="utf-8")
         self.assertEqual(agents.reply({"backend": "claude", "log": log}), "the answer")
 
+    def test_spend_of_a_claude_run_counts_each_message_once_within_the_run(self):
+        chat = make_git_dir(self, commit=False) / "s.jsonl"
+        usage = {"input_tokens": 2, "output_tokens": 10, "cache_read_input_tokens": 100,
+                 "cache_creation_input_tokens": 50, "output_tokens_details": {"thinking_tokens": 4}}
+        line = lambda mid, t: json.dumps({"type": "assistant", "timestamp": t,
+                                          "message": {"id": mid, "usage": usage}})
+        chat.write_text("\n".join([line("m0", "2026-12-11T08:00:00.000Z"),  # an earlier run of the session
+                                   json.dumps({"type": "user", "timestamp": "2026-12-11T09:00:01Z"}),
+                                   line("m1", "2026-12-11T09:00:02.000Z"), line("m1", "2026-12-11T09:00:03.000Z"),
+                                   line("m2", "2026-12-11T09:00:04.000Z"), "not json"]), encoding="utf-8")
+        got = agents.spend("claude", "s", chat, "2026-12-11T09:00:00+00:00")
+        self.assertEqual(got, {"input": 4, "output": 20, "reasoning": 8, "cache_read": 200, "cache_write": 100,
+                               "messages": 2, "cost": None})
+        self.assertIsNone(agents.spend("codex", "s", chat, "2026-12-11T09:00:00+00:00"))
+        self.assertIsNone(agents.spend("claude", "s", chat.parent / "none.jsonl", "2026-12-11T09:00:00+00:00"))
+
+    def test_spend_of_an_opencode_run_reads_its_database(self):
+        import sqlite3
+        d = make_git_dir(self, commit=False)
+        (d / "opencode").mkdir()
+        old = os.environ.get("XDG_DATA_HOME")
+        os.environ["XDG_DATA_HOME"] = str(d)
+        self.addCleanup(lambda: os.environ.pop("XDG_DATA_HOME") if old is None else
+                        os.environ.__setitem__("XDG_DATA_HOME", old))
+        c = sqlite3.connect(d / "opencode" / "opencode.db")
+        with c:
+            c.execute("CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, time_created INTEGER, "
+                      "data TEXT)")
+            at = int(datetime(2026, 12, 11, 9, 0, 5, tzinfo=timezone.utc).timestamp() * 1000)
+            data = json.dumps({"cost": 0.25, "tokens": {"input": 7, "output": 3, "reasoning": 1,
+                                                       "cache": {"read": 9, "write": 2}}})
+            c.executemany("INSERT INTO session_message VALUES (?,?,?,?,?)",
+                          [("a", "ses_1", "assistant", at, data), ("b", "ses_1", "user", at, "{}"),
+                           ("c", "ses_2", "assistant", at, data), ("d", "ses_1", "assistant", at - 3600_000, data)])
+        c.close()
+        got = agents.spend("opencode", "ses_1", None, "2026-12-11T09:00:00+00:00")
+        self.assertEqual(got, {"input": 7, "output": 3, "reasoning": 1, "cache_read": 9, "cache_write": 2,
+                               "messages": 1, "cost": 0.25})
+
     def test_sessions_of_codex_and_opencode(self):
         d = make_git_dir(self, commit=False)
         p = d / "p.md"

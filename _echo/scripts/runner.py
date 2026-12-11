@@ -8,6 +8,10 @@
   status [--json]                           is the runner alive, which tasks run, for how long, their sessions and chats,
                                             which `finish` scripts run
   log [--task ID] [--tail N] [--json]       the runner's events
+  spend [ID] [--json]                       what the agents spent: tokens (input, output, reasoning, cache read and
+                                            write) and cost when the agent reports one (opencode; claude's transcript
+                                            holds none), a line per run (its round: the task's n-th run) and the sums
+                                            per task, per model and in all; ID: a task, or a chain's root (its tasks)
 
 One runner per project. It takes `open` tasks whose dependencies are done and tasks in `repeat`; moves a task to
 `work`; calls its type's script `prepare`; starts the agent with ECHO_TASK_SCOPE=<id> and ECHO_TASK_RUN=<run>; after
@@ -136,6 +140,51 @@ def show_status(s: dict) -> str:
     return "\n".join(out + limits)
 
 
+SPEND = ("input", "output", "reasoning", "cache_read", "cache_write")
+
+
+def total(spends: list[dict]) -> dict:
+    out = dict.fromkeys(SPEND, 0) | {"cost": None, "runs": len(spends)}
+    for s in spends:
+        for k in SPEND:
+            out[k] += s.get(k) or 0
+        if s.get("cost") is not None:
+            out["cost"] = (out["cost"] or 0) + s["cost"]
+    return out
+
+
+def spend(store: Store, tid: int | None) -> dict:
+    """The runs' spends of task `tid` (of its chain when it heads one; all when None), with their rounds and sums."""
+    tasks = None
+    if tid is not None:
+        store.get(tid)
+        heads = store.db.execute("SELECT 1 FROM chains WHERE root=?", (tid,)).fetchone()
+        tasks = store.members(tid) if heads else {tid}
+    runs, rounds = RunnerDB(store).spends(tasks), {}
+    for r in runs:
+        rounds[r["task"]] = rounds.get(r["task"], 0) + 1
+        r["round"] = rounds[r["task"]]
+    ok = [r for r in runs if "error" not in r["spend"]]
+    by = lambda key: {k: total([r["spend"] for r in ok if r[key] == k]) for k in dict.fromkeys(r[key] for r in ok)}
+    return {"runs": runs, "tasks": by("task"), "models": by("model"), "total": total([r["spend"] for r in ok])}
+
+
+def fmt(s: dict) -> str:
+    cost = f" ${s['cost']:.4f}" if s.get("cost") is not None else ""
+    return (f"in {s['input']} out {s['output']} reasoning {s['reasoning']} cache read {s['cache_read']} "
+            f"write {s['cache_write']}{cost}")
+
+
+def show_spend(data: dict) -> str:
+    if not data["runs"]:
+        return "no spend recorded (runs before runner 22, or backends that tell none: codex, script)"
+    lines = [f"#{r['task']} round {r['round']} run {r['run']} {r['backend']} {r['model']}: "
+             + (r["spend"]["error"] if "error" in r["spend"] else fmt(r["spend"])) for r in data["runs"]]
+    lines += [""] + [f"#{t}: {fmt(s)} ({s['runs']} runs)" for t, s in data["tasks"].items()]
+    lines += [""] + [f"{m}: {fmt(s)} ({s['runs']} runs)" for m, s in data["models"].items()]
+    return "\n".join(lines + ["", f"all: {fmt(data['total'])} ({data['total']['runs']} runs)"])
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")  # task texts are any language; a Windows console is not
@@ -148,6 +197,7 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("status"); s.add_argument("--json", action="store_true")
     s = sub.add_parser("log"); s.add_argument("--task", type=int); s.add_argument("--tail", type=int, default=50)
     s.add_argument("--json", action="store_true")
+    s = sub.add_parser("spend"); s.add_argument("id", type=int, nargs="?"); s.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
     if args.cmd == "start":  # started from an agent's session: the runner is no agent of that task or run
         for k in (SCOPE_ENV, RUN_ENV):
@@ -170,6 +220,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "status":
             st = status(store)
             print(json.dumps(st, ensure_ascii=False, indent=1) if args.json else show_status(st))
+            return 0
+        if args.cmd == "spend":
+            data = spend(store, args.id)
+            print(json.dumps(data, ensure_ascii=False, indent=1) if args.json else show_spend(data))
             return 0
         events = RunnerDB(store).events(args.task, args.tail)
         if args.json:

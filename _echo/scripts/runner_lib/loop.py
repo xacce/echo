@@ -519,6 +519,7 @@ class Runner:
         # keys free for a moment to `show` and the others reading the store
         mark = {"finish": "running", "finish_started": now()} if self.store.workflow.types.get(task["type"]) else {}
         self.db.update_run(a.rid, ended=now(), state="ended", code=code, note="", **mark)
+        self.db.record_spend(a.rid)
         self.start_finish(task, a.rid, code)
 
     def limited(self, a: Active, task: dict, code: int) -> bool:

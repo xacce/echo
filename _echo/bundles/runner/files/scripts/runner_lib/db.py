@@ -6,6 +6,7 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 
+import agents
 from tasks_lib.store import Store, now
 
 SCHEMA = """
@@ -13,7 +14,7 @@ CREATE TABLE IF NOT EXISTS runner (id INTEGER PRIMARY KEY CHECK (id = 1), pid IN
     heartbeat TEXT, threads INTEGER, stop INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, backend TEXT, model TEXT,
     session TEXT, chat TEXT, log TEXT, cwd TEXT, pid INTEGER, started TEXT NOT NULL, ended TEXT, code INTEGER,
-    state TEXT NOT NULL, note TEXT, finish TEXT, finish_started TEXT);
+    state TEXT NOT NULL, note TEXT, finish TEXT, finish_started TEXT, spend TEXT);
 CREATE TABLE IF NOT EXISTS runner_events (id INTEGER PRIMARY KEY, time TEXT NOT NULL, task INTEGER, run INTEGER,
     event TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS limits (backend TEXT PRIMARY KEY, until TEXT NOT NULL, note TEXT);
@@ -35,8 +36,8 @@ class RunnerDB:
         self.db.executescript(SCHEMA)
         have = {r["name"] for r in self.db.execute("PRAGMA table_info(runs)")}
         with self.db:
-            for col in ("finish", "finish_started"):
-                if col not in have:  # a database made before finish ran in the background
+            for col in ("finish", "finish_started", "spend"):
+                if col not in have:  # a database made before finish ran in the background, or before spend
                     self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
 
     def event(self, event: str, task: int | None = None, run: int | None = None, **data) -> None:
@@ -123,6 +124,26 @@ class RunnerDB:
 
     def end_run(self, rid: int, state: str, code: int | None = None, note: str = "") -> None:
         self.update_run(rid, ended=now(), state=state, code=code, note=note)
+        self.record_spend(rid)
+
+    def record_spend(self, rid: int) -> None:
+        """What the run's agent spent (agents.spend: tokens, cost) into the run's column `spend`, as JSON; nothing
+        when the backend tells nothing. Never fails the run: a source that cannot be read leaves its error."""
+        r = self.run(rid)
+        try:
+            spent = agents.spend(r["backend"] or "", r["session"], r["chat"], r["started"])
+        except Exception as e:  # a transcript or a database of another version: the run stands
+            spent = {"error": f"{type(e).__name__}: {e}"[:300]}
+        if spent is not None:
+            self.update_run(rid, spend=json.dumps(spent))
+
+    def spends(self, tasks: set[int] | None = None) -> list[dict]:
+        """The runs that recorded a spend (of `tasks`, all when None), oldest first: run, task, backend, model,
+        started, state, spend."""
+        rows = self.db.execute("SELECT id, task, backend, model, started, state, spend FROM runs "
+                               "WHERE spend IS NOT NULL ORDER BY id").fetchall()
+        return [{**dict(r), "run": r["id"], "spend": json.loads(r["spend"])} for r in rows
+                if tasks is None or r["task"] in tasks]
 
     def run(self, rid: int) -> dict:
         return dict(self.db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone())

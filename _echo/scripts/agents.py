@@ -185,6 +185,68 @@ def chat_file(job: dict) -> Path | None:
     return Path(job["log"]) if job.get("log") else None
 
 
+SPEND_KEYS = ("input", "output", "reasoning", "cache_read", "cache_write")
+
+
+def spend(backend: str, session: str | None, chat: Path | str | None, since: str, until: str | None = None) -> dict | None:
+    """What the session spent between `since` and `until` (ISO times; until: now): {input, output, reasoning,
+    cache_read, cache_write, messages, cost}; cost is None when the agent reports none (claude's transcript holds
+    no cost). From claude's transcript (each message's usage once: a message is written again per content block)
+    or opencode's database. None for codex and script, or when the source is missing."""
+    t0 = datetime.fromisoformat(since)
+    t1 = datetime.fromisoformat(until) if until else datetime.now(timezone.utc)
+    out = dict.fromkeys(SPEND_KEYS, 0) | {"messages": 0, "cost": None}
+    if backend == "opencode" and session:
+        db = opencode_db()
+        if not db.exists():
+            return None
+        try:
+            c = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=5)
+            try:
+                rows = c.execute("SELECT data FROM session_message WHERE session_id=? AND type='assistant' AND "
+                                 "time_created>=? AND time_created<=?",
+                                 (session, int(t0.timestamp() * 1000), int(t1.timestamp() * 1000))).fetchall()
+            finally:
+                c.close()
+        except sqlite3.Error:
+            return None
+        for (data,) in rows:
+            d = json.loads(data)
+            tokens = d.get("tokens") or {}
+            cache = tokens.get("cache") or {}
+            for k, v in (("input", tokens.get("input")), ("output", tokens.get("output")),
+                         ("reasoning", tokens.get("reasoning")), ("cache_read", cache.get("read")),
+                         ("cache_write", cache.get("write"))):
+                out[k] += v or 0
+            if d.get("cost") is not None:
+                out["cost"] = (out["cost"] or 0) + d["cost"]
+            out["messages"] += 1
+        return out
+    if backend != "claude" or not chat or not Path(chat).exists():
+        return None
+    seen: dict[str, dict] = {}
+    for line in Path(chat).read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        msg = e.get("message") if isinstance(e, dict) and e.get("type") == "assistant" else None
+        if not isinstance(msg, dict) or not msg.get("usage") or not e.get("timestamp"):
+            continue
+        if t0 <= datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")) <= t1:
+            seen[msg.get("id") or str(len(seen))] = {**msg["usage"], "_cost": e.get("costUSD")}
+    for u in seen.values():
+        out["input"] += u.get("input_tokens") or 0
+        out["output"] += u.get("output_tokens") or 0
+        out["reasoning"] += (u.get("output_tokens_details") or {}).get("thinking_tokens") or 0
+        out["cache_read"] += u.get("cache_read_input_tokens") or 0
+        out["cache_write"] += u.get("cache_creation_input_tokens") or 0
+        if u["_cost"] is not None:
+            out["cost"] = (out["cost"] or 0) + u["_cost"]
+    out["messages"] = len(seen)
+    return out
+
+
 CALLS = ("function_call", "custom_tool_call", "local_shell_call")  # codex transcript items
 
 

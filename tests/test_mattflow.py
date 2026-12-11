@@ -550,10 +550,22 @@ class MattFlowCheckTests(MattFlowFixtures, OwnerCheckFlow):
 
 class MattFlowSyncTests(MattFlowFixtures, SyncFlow):
     """A sync on the dev branch."""
+    test_sync_without_a_free_slot_skips_and_reports_what_it_cannot_merge = None  # its own class below: the two then run in parallel (a class is a group)
+
+
+class MattFlowSyncNoSlotTests(MattFlowFixtures, SyncFlow):
+    """A sync with no free slot skips what it cannot merge and says so."""
+    test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress = None
 
 
 class MattFlowSyncLocalTests(MattFlowFixtures, SyncLocalFlow):
     """A sync without origin on the dev branch."""
+    test_sync_without_origin_merges_the_local_dev_branch = None  # its own class below: the two then run in parallel (a class is a group)
+
+
+class MattFlowSyncNoOriginTests(MattFlowFixtures, SyncLocalFlow):
+    """A sync without origin merges the local dev branch."""
+    test_a_dropped_sync_leaves_no_folder_behind = None
 
 
 class MattFlowDevBranchTests(MattFlowFixtures, ChainFlow):
@@ -1010,14 +1022,32 @@ class MattFlowBundleTests(MattFlowBundleFixtures, BundleChainFlow):
 
 class MattFlowBundleMergeTests(MattFlowBundleFixtures, BundleMergeFlow):
     """The merge into dev with the tests bundle, clean and with conflicts."""
+    test_a_conflicted_merge_is_resolved_its_tests_rerun_red_goes_back_and_decays_a_fifth = None  # its own class below: the two then run in parallel (a class is a group)
+
+
+class MattFlowBundleConflictMergeTests(MattFlowBundleFixtures, BundleMergeFlow):
+    """A conflicted merge into dev with the tests bundle: the tests rerun, red goes back, a fifth decays."""
+    test_a_clean_merge_into_dev_decays_a_tenth_and_fires_once = None
 
 
 class MattFlowBundleSyncTests(MattFlowBundleFixtures, BundleSyncFlow):
     """A sync with the tests bundle and a red test."""
+    test_sync_sends_back_only_what_it_turned_red_in_a_task_branch = None  # its own class below: the two then run in parallel (a class is a group)
+
+
+class MattFlowBundleSyncSendsBackTests(MattFlowBundleFixtures, BundleSyncFlow):
+    """A sync with the tests bundle sends back only what it turned red in a task branch."""
+    test_sync_red_goes_back_to_its_agent_and_a_chain_suspended_by_hand_stays_suspended = None
 
 
 class MattFlowBundleBudgetTests(MattFlowBundleFixtures, BundleBudgetFlow):
     """The tests budgets with the tests bundle: the pick, and a chain planned with its slow tests task."""
+    test_a_chain_planned_with_its_slow_tests_task_still_ends = None  # its own class below: the two then run in parallel (a class is a group)
+
+
+class MattFlowBundleSlowTests(MattFlowBundleFixtures, BundleBudgetFlow):
+    """A chain planned with its slow tests task still ends."""
+    test_project_tests_over_the_budget_the_agent_picks = None
 
 
 class ChainEndTests(unittest.TestCase):

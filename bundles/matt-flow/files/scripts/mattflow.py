@@ -201,8 +201,12 @@ def root() -> Path:
     return Path(os.environ.get("ECHO_ROOT") or HERE.parent.parent)
 
 
-def echo(*args: str, cwd: Path | None = None, env: dict | None = None, check: bool = True):
+def echo(*args: str, cwd: Path | None = None, env: dict | None = None, check: bool = True,
+         drop: tuple[str, ...] = ()):
+    """`run ...` in the folder; drop: variable prefixes the child must not see."""
     e = {**os.environ, "PYTHONIOENCODING": "utf-8", **(env or {})}
+    if drop:
+        e = {k: v for k, v in e.items() if not k.startswith(drop)}
     e.pop("ECHO_TASK_SCOPE", None)
     e.pop("ECHO_ROOT", None)
     where = cwd or root()
@@ -561,7 +565,9 @@ def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None
         return 0, ""
     env = {**({"ECHO_TESTS_NOT": ",".join(never)} if never else {}), **({"ECHO_PR_BASE": base} if base else {})}
     args = (*select, *(("--budget", f"{budget:g}") if budget else ()), *(("--fill",) if fill else ()))
-    r = echo("tests", "run", *args, cwd=cwd, env=env, check=False)
+    # The project's tests run without the agent session's injected git config: on Windows an empty GIT_CONFIG_VALUE
+    # (a credential reset) cannot be put back once a test clears os.environ, and git then refuses the dangling count.
+    r = echo("tests", "run", *args, cwd=cwd, env=env, check=False, drop=("GIT_CONFIG_",))
     out = (r.stdout + r.stderr).strip()
     return r.returncode, out if whole else out[-TAIL:]
 

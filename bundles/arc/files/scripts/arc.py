@@ -1,20 +1,20 @@
-"""ARC (auto revert check): runs given tests at a given commit on the slots kept for it (tag TestsOnly) and says, per
+"""ARC (auto revert check): runs given tests at a given commit on the slots tagged ARC and says, per
 test, whether it passed. It knows nothing of who asks or why. Run through `python _echo/echo.py run arc ...`.
 
   request --commit C --id ID [--id ID ...] [--json]   queue a run; prints its number
   show N [--json]                                    a request: state, slot, results
   list [--json]                                      the requests, newest first
-  serve                                              the ARC system: queued requests go onto free TestsOnly slots and
+  serve                                              the ARC system: queued requests go onto free ARC slots and
                                                      run there; the runner keeps it running (services.d)
   tick                                               one round of serve
 
 Requests live in <git-common-dir>/echo-arc/N.json (every worktree sees them): {id, commit, tests, state (queued,
 running, done), made, tries, slot, path, started, ended, results {ID: passed|failed}, error, waits, log}. A run: a
-TestsOnly slot borrowed at the commit (`slots reserve --detach COMMIT --tag TestsOnly`), `tests run --id ...` in it
-with ECHO_SLOT_TAG=TestsOnly (a run's parallel slots are TestsOnly ones too); a test the run names failed, too-slow,
+slot tagged ARC borrowed at the commit (`slots reserve --detach COMMIT --tag ARC`), `tests run --id ...` in it
+with ECHO_SLOT_TAG=ARC (a run's parallel slots are ARC ones too); a test the run names failed, too-slow,
 timeout or missing failed, every other one passed; a run that fails naming none of them is the request's error. The
 run beats every 10 s: a running request whose beat is a minute old lost its run (the machine stopped): its slot is
-freed and it is queued again, 3 times at most, then an error. No TestsOnly slot made (`run slots tags TestsOnly N`,
+freed and it is queued again, 3 times at most, then an error. No ARC slot made (`run slots tags ARC SLOTS`,
 then `run slots init`): the requests wait, `waits` says why.
 
 Task type `arc` (a plain task, no model): fields `tests` (ids), `commit`, `callback` (a list: a script under _echo and
@@ -35,7 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TAG = "TestsOnly"
+TAG = "ARC"
 TYPE = "arc"
 BEAT = 10  # seconds between a run's beats
 LOST = 60  # seconds: a running request whose beat is older lost its run
@@ -147,7 +147,7 @@ def log_file(n: int) -> Path:
 # --- the system ---
 
 def borrow(req: dict) -> tuple[int, Path] | str:
-    """A TestsOnly slot at the request's commit: (number, folder), else why none."""
+    """An ARC slot at the request's commit: (number, folder), else why none."""
     r = run_echo("slots", "reserve", f"arc-{req['id']}", "--detach", req["commit"], "--tag", TAG, cwd=root())
     got = re.search(r"^reserved slot (\d+)", r.stdout, re.M)
     where = next((l.split(":", 1)[1].strip() for l in r.stdout.splitlines() if l.startswith("work only in:")), "")

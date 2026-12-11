@@ -26,7 +26,7 @@ def done(rc=0, out="", err=""):
 
 class ArcTests(unittest.TestCase):
     """The ARC system: a queue of (commit, tests) in the git common dir; serve's tick runs the oldest on a free
-    TestsOnly slot; a run says per test passed or failed. The arc task type: queues, waits, calls its callback."""
+    ARC slot; a run says per test passed or failed. The arc task type: queues, waits, calls its callback."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -73,12 +73,12 @@ class ArcTests(unittest.TestCase):
         self.arc.request("HEAD", ["t2"])
         slot = self.root / "slots" / "2"
         self.answers = [done(0, f"reserved slot 2 for arc-1: at {self.head}\nwork only in: {slot}\n"),
-                        done(1, "", "slots: all slots of the tag TestsOnly are taken (2: arc-1)")]
+                        done(1, "", "slots: all slots of the tag ARC are taken (2: arc-1)")]
         self.arc.tick()
-        self.assertEqual(self.echoes[0][0], ("slots", "reserve", "arc-1", "--detach", self.head, "--tag", "TestsOnly"))
+        self.assertEqual(self.echoes[0][0], ("slots", "reserve", "arc-1", "--detach", self.head, "--tag", "ARC"))
         one, two = self.arc.requests()
         self.assertEqual((one["state"], one["slot"], one["path"]), ("running", 2, str(slot)))
-        self.assertEqual((two["state"], two["waits"]), ("queued", "all slots of the tag TestsOnly are taken (2: arc-1)"))
+        self.assertEqual((two["state"], two["waits"]), ("queued", "all slots of the tag ARC are taken (2: arc-1)"))
         self.assertEqual(self.popens, [1])
 
     def test_a_run_names_the_tests_that_failed_and_frees_its_slot(self):
@@ -89,7 +89,7 @@ class ArcTests(unittest.TestCase):
         self.arc.execute(1)
         (args, cwd, env), release = self.echoes
         self.assertEqual(args, ("tests", "run", "--id", "t1", "--id", "t2", "--id", "t3"))
-        self.assertEqual(env["ECHO_SLOT_TAG"], "TestsOnly")
+        self.assertEqual(env["ECHO_SLOT_TAG"], "ARC")
         self.assertEqual(release[0], ("slots", "release", "--slot", "2", "--force"))
         got = self.arc.load(1)
         self.assertEqual((got["state"], got["slot"]), ("done", None))

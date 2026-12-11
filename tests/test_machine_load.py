@@ -622,17 +622,19 @@ class BudgetRunTests(unittest.TestCase):
         self.assertRegex(run.clock.verdict(), r"^budget: [\d.]+s clean of 0\.3s spent in [\d.]+s wall; load by ")
 
     def test_under_load_the_same_run_is_not_killed_for_the_load_s_time(self):
-        run = self.call("short", 0.5, BUSY)  # idle would kill it at 0.5s; x5 leaves it 2.5s
+        run = self.call("short", 0.7, BUSY)  # idle would kill it at 0.7s (it sleeps 0.8s); x5 leaves it 3.5s
         self.assertFalse(run.over.is_set(), run.clock.verdict())
         self.assertEqual(self.result["result"], "passed")
         self.assertGreater(run.clock.wall(), run.budget)  # past the budget's seconds on the wall clock
         self.assertIn("x5.00 (peak x5, cap 5)", run.clock.verdict())
 
     def test_load_rising_mid_run_keeps_it_alive(self):
-        run = self.call("short", 0.5, IDLE, BUSY, 0.1)  # idle alone would end it at 0.5s; this at 2.1s
+        # idle alone would end it at 0.7s (it sleeps 0.8s, after python's start: over 2s on a busy machine); this
+        # at 3.3s
+        run = self.call("short", 0.7, IDLE, BUSY, 0.05)
         self.assertFalse(run.over.is_set(), run.clock.verdict())
         self.assertEqual(self.result["result"], "passed")
-        self.assertGreater(run.clock.wall(), 0.5)
+        self.assertGreater(run.clock.wall(), 0.7)
 
     def test_load_dropping_mid_run_spends_at_full_rate_and_kills_it(self):
         run = self.call("long", 0.3, BUSY, IDLE, 0.25)  # 0.05s clean under load, then wall speed: ends at ~0.5s

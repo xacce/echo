@@ -1,27 +1,8 @@
 tasks.plan
 
-plan: grilling (open decisions) + domain-modeling (terms) + to-spec (spec; skip its issue tracker + setup steps) -> docs/design/<topic>.md
-priority: plan file `priority` -10..10 on the plan (every task without its own) or per task; chain-end + merge-dev get the highest of all; runner takes higher more often (weighted, not strict)
-chain: plan-tasks skill: spec -> `run mattflow plan FILE.json` = every task of chain; !`run tasks add` before/after
-unit of work: derive before slicing (1 result + 1 check + reach, from code read), show it first; user agrees; every task = 1 unit: smaller -> merge, same code path -> merge, bigger -> split (merge before split); `after` only for same functions
-tier: every task junior|middle|senior (`tiers` in `_echo/config.json`) or direct agent+model; owner check = work's tier, min middle; plan JSON needs `unit` + tier per task (unit goes into each work task, owner check reads it); `run mattflow plan` only after user's yes
-backlog items = spec for plan-tasks; chain made -> `run tasks backlog close ID --by <merge-dev id>` each, or `move ID dropped --reason`
-release: only when user says; `run tasks release <merge-dev id>` (the command `run mattflow plan` prints)
-runner: does work after release; !by hand
-task: own slot + branch; test wishes; green -> PR -> chain branch; owner check merges
-agents !run tests: build + `run tests lint`; very-slow (measured) runs only as the task's own tests
-then chain PR -> dev branch (`branches.dev` in _echo/config.json, default main)
-merge-dev (last task, after chain-end, tier senior, one at a time: others wait; 2 open: earlier id first): agent merges the PR into dev, no person; dev merged into chain branch in slot (merge commit, !rebase); conflicts: agent resolves, keeps both sides
-!concluded (merge under way, marker left, dev commit missing) -> back; change lost, either side (file one side changed = other side's version, or line one side added gone) -> back; field `changed_on_purpose` (why in result) spares a file both checks
-then push + squash merge (body = merge-dev result, `--match-head-commit` HEAD); person merging into dev meanwhile: only branch protection "up to date" stops it; refused: closed/permission/review/base branch policy -> blocked; dev moved w/ conflicts -> back; else retry later, no model (`merge_retry_seconds` x attempts); 5 attempts -> blocked
-after, each once: `run tests merged CHAIN --into DEV` (`--conflicts` if any), event `echo:merged-dev CHAIN COMMIT` (PR merge commit; dev head fallback), chain branch deleted; failing step -> section, merge stands
-finish cut short / blocked merge fixed -> `run mattflow finish-merge TASK`
-release (type `release`, by a person: `run tasks add "Release" --type release` (tier senior by default) + `run tasks release ID`; one at a time, blocked one holds too -> section `waits` on the new one: finish-release or drop it): slot on own branch release/<id> from dev (dev may be checked out anywhere); staging not in dev -> merged in first; agent reads what came in since last version, builds, lints, semver w/o bump script -> `run tasks field ID bump patch|minor|major`
-green: `git log --stat` of release's commits -> section `commits` (unreviewed); fewer tests than at start -> blocked; branch pushed as dev (no origin: local dev moves), runs count for dev (`tests merged`); merge-dev waits from release prepare to this push (dev moved: merged + tested again, 3x then blocked); tested commit merged into staging in the folder holding it (must be clean, e.g. main checkout), else in slot; conflict -> merge aborted, blocked (person merges)
-then core `version make` (echo:new-version, tag, push, echo:version-published); nothing to release -> merge pushed, no version; version = the tag; staging merged back into dev + pushed (dev moved: 3 rounds; failure only written: section `back`); slot released; blocked/rerun: `run mattflow finish-release ID` (tested commit kept: straight to staging step)
-sync (`run tasks chain ID sync`, user's word; tier senior): waits till no step of chain runs; agent merges dev branch (`branches.dev`) into chain branch + branches of work tasks in progress held by a clean folder, resolves conflicts (others' unfinished work: keep its intent, !finish it), builds + lint, !run tests, !push
-sync _echo: echo repo `python echo.py install .` + `bundle upgrade`; consumer chain changing _echo: `bundle upgrade`; after hand-in: every branch holds dev, nothing uncommitted, tests of each merged branch vs dev (red -> back), push, chain resumes
-sync skips: task branch dirty or held by no folder (slot given back) -> !merged, task gets section `dev not merged`, sync result lists it; merged tasks get `dev merged` (re-read before going on). All slots taken -> chain branch in worktree `<project>.sync/ID`, prepared by the project's `echo:slot-created` scripts (failing -> worktree removed, sync blocked), removed when done
-dropped sync: its own slot / `.sync/ID` worktree (still holding the chain branch, half-done merge lost) is freed by the next matt-flow prepare that takes a folder (next sync, chain's next step); a sync blocked keeps it, chain stays suspended
-sync waits: a step of chain running, or runner status unreadable (fail closed); runs a dead runner left open count as running until the runner restarts and finishes them. Local chain branch diverged from origin's -> prepare fails, task blocked: settle by hand, move sync to open
-needs: runner running (area `tasks.runner`); free slots (`run slots status`); `gh` logged in
+plan: grilling (open decisions) + domain-modeling (terms) + to-spec -> docs/design/<topic>.md
+unit of work: derive it from the code first (1 result + 1 check + reach), show it, the user agrees; 1 task = 1 unit
+chain: plan-tasks skill: spec -> plan JSON (`unit`, a tier per task) -> `run mattflow plan FILE.json`; never `run tasks add` around it
+release a chain only when the user says: `run tasks release <merge-dev id>` (printed by `mattflow plan`)
+agents never run tests: build + `run tests lint`
+merge conflicts: keep both sides; never take one side wholesale, never drop a test

@@ -9,6 +9,7 @@ from echo_lib.gitinfo import head_sha_or_none as head_sha
 from echo_lib.history import append_event
 from echo_lib.project import ALL, write_text
 
+from . import records
 from .base import build
 from .knowledge import (HEADER_RE, KnowledgeFile, Section, knowledge_files, legacy_path, merged, parse_md, read_md,
                         render_md, section_path)
@@ -173,6 +174,7 @@ def set_text(project, area: str, tag: str | None, text: str, ref: str | None = N
     append_event(project, "set", sha, area=area, tag=tag, old=old, new=text, ref=ref, path=_rel(project, kf.path))
     _write(project, changed)
     build(project)
+    records.apply_ref(project, ref, f"set {area}" + (f" / {tag}" if tag else ""))
     from echo_lib import triggers
     for e in triggers.run(project, "echo:knowledge-changed", [area, tag or "", _rel(project, kf.path), ref or ""]):
         print(f"warning: {e}", file=sys.stderr)
@@ -231,6 +233,8 @@ def on_dictionary(project, kind: str, action: str, name: str, ref: str | None = 
     if action == "remove":
         _drop(project, kind, name, ref)
     build(project)
+    if action in ("add", "describe"):
+        records.apply_ref(project, ref, f"{kind} {action} {name}")
 
 
 def area_add(project, name: str, description: str, ref: str | None = None) -> None:

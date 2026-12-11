@@ -28,14 +28,14 @@ class PromptTests(unittest.TestCase):
                      "budget_pick", "budget_release", "budget_refresh", "tests-refresh", "make the tests faster",
                      "filler"):
             self.assertNotIn(gone, text, gone)
-        for kept in ("test wishes", "agents !run tests: build + `run tests lint`"):
+        for kept in ("test wishes", "build + `run tests lint`"):
             self.assertIn(kept, text, kept)
 
     def test_the_tests_tag_prompt_has_no_pipeline(self):
         text = self.prompt("--tag", "tests")
         for gone in ("budget: run over", "actuality: 0..1", "merge: after merging", "filler: `run", "tests merged"):
             self.assertNotIn(gone, text, gone)
-        for kept in ("speed: measured", "new test: put into existing group", "cleanup: test cleans up after itself"):
+        for kept in ("speed is measured", "a new test joins the group", "a test cleans up after itself"):
             self.assertIn(kept, text, kept)
 
 

@@ -178,6 +178,9 @@ class AgentsTest(unittest.TestCase):
         argv, _ = agents.command({"backend": "codex", "model": "gpt", "effort": "high", "prompt_file": p})
         self.assertEqual("-", argv[-1])
         self.assertIn("model_reasoning_effort=high", argv)
+        self.assertEqual(["-m", "gpt"], argv[argv.index("-m"):argv.index("-m") + 2])
+        argv, _ = agents.command({"backend": "codex", "model": "ollama/qwen3", "prompt_file": p})
+        self.assertEqual(["--oss", "--local-provider", "ollama", "-m", "qwen3"], argv[2:7])  # a local model
         argv, _ = agents.command({"backend": "claude", "model": "haiku", "prompt_file": p, "tools": False})
         self.assertEqual(["--tools", ""], argv[4:6])
         self.assertNotIn("--dangerously-skip-permissions", argv)
@@ -216,8 +219,23 @@ class AgentsTest(unittest.TestCase):
         got = agents.spend("claude", "s", chat, "2026-12-11T09:00:00+00:00")
         self.assertEqual(got, {"input": 4, "output": 20, "reasoning": 8, "cache_read": 200, "cache_write": 100,
                                "messages": 2, "cost": None})
-        self.assertIsNone(agents.spend("codex", "s", chat, "2026-12-11T09:00:00+00:00"))
+        self.assertIsNone(agents.spend("script", "s", chat, "2026-12-11T09:00:00+00:00"))
         self.assertIsNone(agents.spend("claude", "s", chat.parent / "none.jsonl", "2026-12-11T09:00:00+00:00"))
+
+    def test_spend_of_a_codex_run_sums_its_turns_within_the_run(self):
+        chat = make_git_dir(self, commit=False) / "rollout.jsonl"
+        usage = {"input_tokens": 100, "cached_input_tokens": 60, "cache_write_input_tokens": 5, "output_tokens": 10,
+                 "reasoning_output_tokens": 3}
+        turn = lambda t: json.dumps({"timestamp": t, "type": "event_msg", "payload": {
+            "type": "token_count", "info": {"total_token_usage": usage, "last_token_usage": usage}}})
+        chat.write_text("\n".join([turn("2026-12-11T08:00:00.000Z"),  # an earlier run of the session
+                                   json.dumps({"timestamp": "2026-12-11T09:00:01Z", "type": "event_msg",
+                                               "payload": {"type": "token_count", "info": None}}),
+                                   turn("2026-12-11T09:00:02.000Z"), turn("2026-12-11T09:00:03.000Z"), "not json"]),
+                        encoding="utf-8")
+        got = agents.spend("codex", "s", chat, "2026-12-11T09:00:00+00:00")
+        self.assertEqual(got, {"input": 80, "output": 20, "reasoning": 6, "cache_read": 120, "cache_write": 10,
+                               "messages": 2, "cost": None})
 
     def test_spend_of_an_opencode_run_reads_its_database(self):
         import sqlite3

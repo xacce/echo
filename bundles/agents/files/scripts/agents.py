@@ -24,7 +24,8 @@ The agent's own output files are the caller's business; this script only runs th
 Backends:
 - claude: `claude -p --model M [--effort E]`, permissions bypassed, prompt + message on stdin.
 - codex: `codex exec [resume ID] -m M [-c model_reasoning_effort=E]`, sandbox and approvals bypassed, prompt +
-  message on stdin.
+  message on stdin. A local model: M = `ollama/NAME` or `lmstudio/NAME` runs `--oss --local-provider P -m NAME`.
+- opencode's local models are its own providers (`ollama/NAME` once opencode's config defines them).
 - opencode: `opencode run --standalone -m M[#E] --auto --session ID -f TASK`, TASK = prompt + message in one file
   (next to the log): on Windows opencode is a .cmd shim that cuts a multi-line argument. `--standalone` is required:
   without it the session keeps running in the background service after the client is killed.
@@ -53,6 +54,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BACKENDS = ("claude", "codex", "opencode", "script")
+LOCAL = ("ollama", "lmstudio")  # codex's local providers: a model `ollama/NAME` runs on the machine
 SESSION_BACKENDS = BACKENDS
 TIMEOUT_CODE, MISSING_CODE = 124, 127
 JOB_ENV, JOBS = "ECHO_AGENT_JOB", ("task", "tool")
@@ -113,7 +115,9 @@ def command(job: dict, head: str | None = None) -> tuple[list[str], str | None]:
         return argv + (["--effort", effort] if effort else []), stdin
     if backend == "codex":
         argv = ["codex", "exec"] + (["resume", job["resume"]] if job.get("resume") else [])
-        argv += ["-m", model, "--skip-git-repo-check"]
+        provider, _, local = model.partition("/")
+        argv += ["--oss", "--local-provider", provider, "-m", local] if provider in LOCAL and local else ["-m", model]
+        argv += ["--skip-git-repo-check"]
         argv += ["--sandbox", "read-only"] if plain else ["--dangerously-bypass-approvals-and-sandbox"]
         return argv + (["-c", f"model_reasoning_effort={effort}"] if effort else []) + ["-"], stdin
     if backend == "opencode":
@@ -191,8 +195,9 @@ SPEND_KEYS = ("input", "output", "reasoning", "cache_read", "cache_write")
 def spend(backend: str, session: str | None, chat: Path | str | None, since: str, until: str | None = None) -> dict | None:
     """What the session spent between `since` and `until` (ISO times; until: now): {input, output, reasoning,
     cache_read, cache_write, messages, cost}; cost is None when the agent reports none (claude's transcript holds
-    no cost). From claude's transcript (each message's usage once: a message is written again per content block)
-    or opencode's database. None for codex and script, or when the source is missing."""
+    no cost). From claude's transcript (each message's usage once: a message is written again per content block),
+    codex's (each turn's `last_token_usage`; its input counts the cached part, which goes to cache_read) or
+    opencode's database. None for script, or when the source is missing."""
     t0 = datetime.fromisoformat(since)
     t1 = datetime.fromisoformat(until) if until else datetime.now(timezone.utc)
     out = dict.fromkeys(SPEND_KEYS, 0) | {"messages": 0, "cost": None}
@@ -222,8 +227,10 @@ def spend(backend: str, session: str | None, chat: Path | str | None, since: str
                 out["cost"] = (out["cost"] or 0) + d["cost"]
             out["messages"] += 1
         return out
-    if backend != "claude" or not chat or not Path(chat).exists():
+    if backend not in ("claude", "codex") or not chat or not Path(chat).exists():
         return None
+    if backend == "codex":
+        return codex_spend(Path(chat), t0, t1, out)
     seen: dict[str, dict] = {}
     for line in Path(chat).read_text(encoding="utf-8", errors="replace").splitlines():
         try:
@@ -244,6 +251,29 @@ def spend(backend: str, session: str | None, chat: Path | str | None, since: str
         if u["_cost"] is not None:
             out["cost"] = (out["cost"] or 0) + u["_cost"]
     out["messages"] = len(seen)
+    return out
+
+
+def codex_spend(chat: Path, t0: datetime, t1: datetime, out: dict) -> dict:
+    """The spend of codex's transcript between t0 and t1: a `token_count` event per turn."""
+    for line in chat.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        payload = e.get("payload") if isinstance(e, dict) else None
+        if not isinstance(payload, dict) or payload.get("type") != "token_count" or not e.get("timestamp"):
+            continue
+        u = (payload.get("info") or {}).get("last_token_usage")
+        if not u or not t0 <= datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")) <= t1:
+            continue
+        cached = u.get("cached_input_tokens") or 0
+        out["input"] += (u.get("input_tokens") or 0) - cached
+        out["cache_read"] += cached
+        out["cache_write"] += u.get("cache_write_input_tokens") or 0
+        out["output"] += u.get("output_tokens") or 0
+        out["reasoning"] += u.get("reasoning_output_tokens") or 0
+        out["messages"] += 1
     return out
 
 

@@ -71,6 +71,8 @@ runner to run it; the runner walks the graph, calling each task's type script ar
   of each are `tiers` in `_echo/config.json`) or a direct `agent` and `model`, never a mix; `add` and `release` refuse
   a task with neither, except for a type that brings its own model (`own_model` in `tasks.d`). It also carries the
   fallback agents (another backend, each with its own model, when the first is out of limits or fails).
+  A tier may name its `effort`. `type_agents` in `_echo/config.json` gives a task type its own agent, model and
+  effort (or a tier's name): the runner takes it over the task's tier, below the task's own `agent` and `model`.
 - **Sections**: free, name -> text. A section can open at a status: shown by `show` from that status on (this is
   how a workflow gives test wishes after hand-in).
 - **Statuses**: extensible, see the task graph below. Every change is timed.

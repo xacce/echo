@@ -318,6 +318,37 @@ class RunnerTests(RunnerRepo, unittest.TestCase):
         self.run_once()
         self.assertEqual([c["mode"] for c in self.calls()], ["ok"])
 
+    def test_a_type_s_agent_beats_the_tier_and_a_tier_gives_its_effort(self):
+        self.configure(tiers={t: {"agent": "script", "model": str(self.agent)} | ({"effort": "low"} if t == "middle" else {})
+                              for t in ("junior", "middle", "senior")})
+        cfg = json.loads((self.repo / "_echo/config.json").read_text(encoding="utf-8"))
+        cfg["type_agents"] = {"owner-check": {"agent": "codex", "model": "gpt-6.2-astra", "effort": "medium"},
+                              "tests": "senior"}
+        (self.repo / "_echo/config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        scripts = str(self.repo / "_echo/scripts")
+        sys.path.insert(0, scripts)
+        self.addCleanup(sys.path.remove, scripts)
+        ours = lambda: [m for m in sys.modules if m.split(".")[0] in ("runner_lib", "tasks_lib", "agents", "problems",
+                                                                        "studio_lib")]
+        saved = {m: sys.modules.pop(m) for m in ours()}
+        self.addCleanup(lambda: [sys.modules.pop(m) for m in ours()] and None or sys.modules.update(saved))
+        from runner_lib.loop import agent_chain
+        from tasks_lib.store import TaskError
+        chain = lambda ttype, chosen=None, **f: agent_chain({"id": 1, "type": ttype, "fields": f}, chosen or {},
+                                                            self.repo)[0]
+        astra = {"backend": "codex", "model": "gpt-6.2-astra", "effort": "medium"}
+        self.assertEqual(chain("owner-check", tier="middle"), astra)  # the type's agent, over the task's tier
+        self.assertEqual(chain("owner-check", tier="middle", effort="high")["effort"], "high")  # the task's effort first
+        self.assertEqual(chain("tests", tier="junior"), {"backend": "script", "model": str(self.agent), "effort": None})
+        self.assertEqual(chain("work", tier="middle")["effort"], "low")  # the tier's effort
+        self.assertEqual(chain("owner-check", agent="claude", model="opus")["backend"], "claude")  # the task's own pair
+        self.assertEqual(chain("owner-check", {"agent": "script", "model": "m"})["model"], "m")  # prepare's
+        self.assertEqual(chain("owner-check"), astra)  # no tier needed: the type gives the agent
+        cfg["type_agents"] = {"owner-check": "chief"}
+        (self.repo / "_echo/config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        with self.assertRaisesRegex(TaskError, "'owner-check' names neither a tier"):
+            chain("owner-check", tier="middle")
+
     def test_no_tiers_no_runner_and_the_tasks_stay_open(self):
         self.add("A")
         self.tasks("release", "1")

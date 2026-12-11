@@ -38,7 +38,8 @@ Exclusion keys (`run tasks --help`, docs/design/exclusion.md): a task whose key 
 started, repeated or continued (a step running finishes); a task hands its key over to a task depending on it with the
 same key, with no gap; when the key frees, the waiting task with the highest priority goes, then the lowest id. The log says `excluded #N why=waits for KEY held by #M` once per reason; `status`
 lists the keys held and who waits.
-- Agent: the task's field `tier` (junior, middle, senior) gives the agent and model, from `"tiers"` in
+- Agent: `"type_agents"` in _echo/config.json gives a task type its own agent, model and effort (or a tier), over
+  the task's tier. Else the task's field `tier` (junior, middle, senior) gives the agent and model, from `"tiers"` in
   _echo/config.json ({"junior": {"agent": "claude", "model": "haiku"}, ...}, all three needed); or the fields `agent`
   (claude, codex, opencode, script) and `model` together, never a mix; `prepare` may name the pair itself. Also
   `effort` and `fallback` (list of "agent:model" or {"agent", "model", "effort"}). A failing agent: the next fallback.

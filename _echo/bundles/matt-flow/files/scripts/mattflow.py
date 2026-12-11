@@ -41,13 +41,12 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
 - tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the work's own tests
   (`run tests run --task`: those its chain owns in the owner catalog and its new ones, every speed), within the
   budget (5 min); then the project's tests but slow and very-slow (measured; an unmeasured test counts as very-slow
-  outside its task) and the tests the work edited that another task owns, every speed (`--edited`: in files it
-  changed; tests 19, an older bundle runs those only when fast or medium), within the budget too. Every
+  outside its task), within the budget too. Every
   test also has the time limit of its measured speed (bundle tests). Red: the failures go into the work task
   (`tests` / `other tests`), the work repeats in its session, this task reopens and runs again when the work is
   done; 99 rounds: blocked. The work's own tests over the budget: red (make them
   faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
-  (`mattflow pick`, section `pick tests`, the edited ones among them if they matter) and from then on those run
+  (`mattflow pick`, section `pick tests`) and from then on those run
   instead, within budget_pick (3 min). Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
   back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR. After the work's own tests
   ran (green or red; not when killed) the work gets the section `group cost`: the costliest groups of its tests
@@ -176,9 +175,7 @@ TESTS_AGENT = HERE / "mattflow_tests.py"
 BUDGET, BUDGET_PICK, BUDGET_END = 300, 180, 600  # seconds: a tests run over it is killed
 BUDGET_RELEASE = 1800  # seconds: the release's tests together
 RELEASE_SELECT = (("--unmeasured",), ("--not", "very-slow"), ("--tag", "staging"))  # 3 runs, 1 budget: no union
-FAST = ("--not", "slow", "--not", "very-slow", "--edited")  # after a work's own tests: the project's fast and medium
-# ones, and the tests it edited that another task owns, every speed
-EDITED_FROM = 19  # the tests bundle's version that brought `--edited` (and --task by the owner catalog)
+FAST = ("--not", "slow", "--not", "very-slow")  # after a work's own tests: the project's fast and medium ones
 NOTHING = 3  # `version next|make` exit code: nothing to release
 END_NOT = ("slow", "very-slow")  # chain-end runs the chain's fast and medium tests; slow ones run at release
 FILLER = "filler at "  # tests.py: the first line of the filler's section, `filler at COMMIT: ...`
@@ -732,15 +729,13 @@ def run_tests(tid: int) -> None:
         if picked:
             rc, out = suite(cwd, *(a for i in picked for a in ("--id", i)), budget=budget_pick)
         else:
-            have = bundle_version(cwd, "tests")
-            fast = FAST if have is None or have >= EDITED_FROM else FAST[:-1]  # an older bundle: no --edited
-            rc, out = suite(cwd, *fast, base=base, budget=budget, never=())  # base: what the work edited
+            rc, out = suite(cwd, *FAST, base=base, budget=budget, never=())
         if rc == OVER:
             red(task, work, "pick tests", (
                 f"The tests you chose took over {budget_pick:g}s and were killed: choose fewer"
-                if picked else f"The project's tests (but slow and very-slow) and the tests you edited that other "
-                f"tasks own took over {budget:g}s and were killed; that is not your fault. Choose the tests that "
-                "matter for your change, those you edited too (from now on only your choice runs here)") +
+                if picked else f"The project's tests (but slow and very-slow) took over {budget:g}s and were killed; "
+                "that is not your fault. Choose the tests that matter for your change (from now on only your choice "
+                "runs here)") +
                 f" (`python _echo/echo.py run tests list` shows them; do not run them) and give them: "
                 f"`python _echo/echo.py run mattflow pick {work['id']} ID ID ...`; they must run within "
                 f"{budget_pick:g}s. Then move the task to done again. What ran before the kill:\n" + out)

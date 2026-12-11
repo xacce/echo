@@ -585,7 +585,7 @@ def refused(task: dict, why: str) -> bool:
 
 
 def handed(task: dict) -> bool:
-    """The agent handed the task in: the runner keeps it in work until this finish passed (tasks 15), or an older
+    """The agent handed the task in: the runner keeps it in work until this finish passed (tasks 17), or an older
     tasks bundle, or a person, moved it to done."""
     return task["status"] == "done" or bool(task.get("handed_in"))
 

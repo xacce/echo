@@ -136,10 +136,13 @@ slots, git or PRs.
   a process carrying `ECHO_TASK_RUN` of a run that has ended, so an agent that outlived the runner's stop or kill
   cannot move its task. The runner itself, type scripts and people carry no run.
 - **Stop**: the agents are killed by their process tree and by their session (every process whose command line
-  holds the session id: opencode's launcher on Windows leaves the tree); the running `finish` scripts are waited for.
-  The session id is only on the command line when the runner put it there (claude, opencode): codex picks its own,
-  so a codex process outside the tree is not found. The lookup is psutil, or without it a PowerShell CIM query
-  (Windows, seconds) or `ps`: it runs in a thread of its own, the loop does not wait for it.
+  gives the session id to a session flag, `--resume ID`, `--session-id ID` or `--session ID`: opencode's launcher on
+  Windows leaves the tree; a shell or an editor with the session's transcript path is not the session's); the
+  running `finish` scripts are waited for. The session id is only on the command line when the runner put it there
+  (claude, opencode): codex picks its own, so a codex process outside the tree is not found. The lookup is psutil,
+  or without it a PowerShell CIM query (Windows, seconds) or `ps`: it runs in a thread of its own, the loop does not
+  wait for it, but a resume of the same session (a start after a crash, a stuck agent's next try) does: the lookup
+  would find the resumed agent and kill it.
 - A handed-in task whose runs are all gone (pruned after `log_days`) when the runner starts is blocked: no finish
   runs without its run.
 - `repeat`: continues the same session (by its id) with what was added to the task as a new message; a new

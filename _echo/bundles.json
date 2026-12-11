@@ -63,7 +63,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "e578b1498d151a1d",
-   "file:scripts/mattflow.py": "c48266bfcc26614d",
+   "file:scripts/mattflow.py": "11164f022bcef638",
    "file:scripts/mattflow_tests.py": "a5a8a882c268690a",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "9868edb3e42eb65f",
@@ -203,10 +203,10 @@
   "items": {
    "area:tasks.runner": "Running tasks with agents: start, status, logs.",
    "file:knowledge/runner.md": "6917245c2cfdb7cb",
-   "file:scripts/runner.py": "87df3f88913d4d1b",
+   "file:scripts/runner.py": "dc6e56b696c76ef7",
    "file:scripts/runner_lib/db.py": "709d7c8049064ff5",
-   "file:scripts/runner_lib/loop.py": "68868640fb14aca2",
-   "file:scripts/runner_lib/procs.py": "0f231fdb5dc268d3"
+   "file:scripts/runner_lib/loop.py": "732a1c08133496a5",
+   "file:scripts/runner_lib/procs.py": "cc4b29cd3708465f"
   },
   "version": "21"
  },

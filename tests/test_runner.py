@@ -41,16 +41,18 @@ if mode in ("net", "net-always"):
         open(tries, "w").write(str(n + 1))
         print("Error: read ECONNRESET")
         sys.exit(1)
-if mode == "orphan":  # a process of its session that left its tree (opencode's launcher on Windows), then it hangs
+if mode in ("orphan", "resumed"):  # a process of its session that left its tree (opencode's launcher on Windows)
     spawn = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)', "
-             "sys.argv[1]], creationflags=0x208 if sys.platform == 'win32' else 0, start_new_session=True, "
-             "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)")
-    pid = subprocess.run([sys.executable, "-c", spawn, os.environ["ECHO_AGENT_SESSION"]], capture_output=True,
+             "'--session', sys.argv[1]], creationflags=0x208 if sys.platform == 'win32' else 0, "
+             "start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+             "print(p.pid)")
+    session = os.environ["ECHO_AGENT_SESSION"] or os.environ["ECHO_AGENT_RESUME"]
+    pid = subprocess.run([sys.executable, "-c", spawn, session], capture_output=True,
                          text=True).stdout.strip()  # its parent is gone when this returns
     with open(os.environ["AGENT_LOG"] + ".orphan.tmp", "w") as f:
         f.write(pid)
     os.replace(os.environ["AGENT_LOG"] + ".orphan.tmp", os.environ["AGENT_LOG"] + ".orphan")
-if mode in ("silent", "orphan"):
+if mode in ("silent", "orphan"):  # hangs; "resumed" goes on to hand its task in
     time.sleep(600)
 if mode == "lazy":
     sys.exit(0)
@@ -1210,19 +1212,47 @@ class HandInTests(RunnerRepo, unittest.TestCase):
         self.assertEqual(self.task(1)["status"], "done")
 
     def test_a_start_kills_a_survivor_of_a_dead_runners_run_by_its_session(self):
+        """A dead runner's open run: its survivor dies, though the lookup is slow (a CIM query without psutil) and the
+        task resumes its session at once; the resumed agent's process of the session lives, and so does a process
+        that only names the session's transcript."""
+        self.add("A", "--field", "mode=resumed")
+        self.tasks("release", "1")
+        self.tasks("move", "1", "work")
         self.echo("runner", "status")  # the runner's tables
         session = "ses_echo" + os.urandom(8).hex()
-        survivor = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", session])
-        self.addCleanup(lambda: survivor.poll() is None and survivor.kill())
+        survivor = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "--session", session])
+        reader = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
+                                   str(self.tmp / ".claude/projects/p" / f"{session}.jsonl")])
+        for proc in (survivor, reader):
+            self.addCleanup(lambda p=proc: p.poll() is None and p.kill())
         db = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")
-        with db:  # a run left open: its runner died, its opencode process left the tree it killed
+        with db:  # a run left open: its runner died, its agent's process left the tree it killed
             db.execute("INSERT INTO runs (task, backend, model, session, started, state) "
-                       "VALUES (1, 'opencode', 'm', ?, '2026-01-01T00:00:00+00:00', 'running')", (session,))
+                       "VALUES (1, 'script', ?, ?, '2026-01-01T00:00:00+00:00', 'running')", (str(self.agent), session))
         db.close()
-        self.run_once()
+        scripts = self.repo / "_echo/scripts"
+        code = f"""import sys, time
+sys.path[:0] = [{str(scripts)!r}, {str(scripts.parent)!r}]
+from pathlib import Path
+from tasks_lib.store import Store
+from runner_lib import procs
+from runner_lib.loop import Runner
+real = procs.of_session
+procs.of_session = lambda s: (time.sleep(1.5), real(s))[1]  # slower than the resume
+root = Path({str(self.repo)!r})
+sys.exit(Runner(root, Store(root), {{"poll_seconds": 0.2}}).run(once=True))
+"""
+        p = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True, env=self.env(),
+                           timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        mark = Path(str(self.agent_log) + ".orphan")
+        resumed = int(mark.read_text())
+        self.addCleanup(lambda: self.alive(resumed) and os.kill(resumed, 9))
+        self.assertEqual([c["resume"] for c in self.calls()], [session])
+        self.assertEqual(self.task(1)["status"], "done")
         survivor.wait(timeout=30)
-        self.assertIsNotNone(survivor.returncode)
-        self.assertEqual(self.status()["runs"], [])
+        self.assertTrue(self.alive(resumed))
+        self.assertIsNone(reader.poll())
 
 
 if __name__ == "__main__":

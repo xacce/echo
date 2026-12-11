@@ -5,6 +5,7 @@ import os
 import random
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -153,6 +154,7 @@ class Runner:
         self.waiting: dict[int, tuple[str, float]] = {}  # task -> (why its prepare asked to wait, when)
         self.retries: dict[int, int] = {}  # task -> network errors in a row
         self.excluded: dict[int, str] = {}  # task -> why it waits for an exclusion key (said once in the log)
+        self.kills: dict[str, threading.Thread] = {}  # session -> the lookup killing its processes (procs)
         self.last_prune = 0.0
 
     def say(self, text: str) -> None:
@@ -292,6 +294,8 @@ class Runner:
                        "ECHO_ROOT": str(self.root)}}
         if a["backend"] == "claude":
             job["env"].setdefault(TTL_ENV, ttl_of(task, chosen, self.cfg))
+        if resume_session and resume_session in self.kills:  # its lookup would find the resumed agent and kill it
+            self.kills.pop(resume_session).join()
         out = open(log, "w", encoding="utf-8", errors="replace")
         proc = agents.start(job, out)
         chat = agents.chat_file(job)
@@ -477,7 +481,14 @@ class Runner:
     def kill_agent(self, a: Active) -> None:
         """The agent's process tree, and any process of its session that left the tree (opencode's on Windows)."""
         agents.kill(a.proc)
-        procs.kill_session_later(self.db.run(a.rid)["session"])
+        self.kill_session(self.db.run(a.rid)["session"])
+
+    def kill_session(self, session: str | None) -> None:
+        """Kills the session's processes in a thread, kept until a resume of the session joins it (`start`)."""
+        self.kills = {s: t for s, t in self.kills.items() if t.is_alive()}
+        t = procs.kill_session_later(session)
+        if t:
+            self.kills[session] = t
 
     def stop(self, a: Active, state: str, note: str) -> None:
         self.kill_agent(a)
@@ -634,7 +645,7 @@ class Runner:
         type's finish must bear a second run), and so does the finish of a handed-in task that never got one."""
         for r in self.db.open_runs():
             self.db.end_run(r["id"], "interrupted", None, "the runner stopped")  # first: its agent changes nothing now
-            procs.kill_session_later(r["session"])
+            self.kill_session(r["session"])
         finishing = self.db.finishing()
         for r in finishing:
             self.event("recover-finish", r["task"], r["id"])

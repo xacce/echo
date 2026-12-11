@@ -23,10 +23,11 @@ sessions and runs a `finish` it did not see to the end again.
   that moves the task itself (back to the agent, blocked) decides. A start runs the finish of every hand-in that has
   none running or done (one whose runs were pruned is blocked). A type not in `hand_in` keeps the old order: the
   agent moves it to done, then its finish runs.
-- Stop: agents are killed with their process tree and every process of their session (found by the session id in
-  the command line, in a thread: without psutil a lookup takes seconds; codex picks its own session id, so a codex
-  process outside the tree is not found); a run that is over refuses every change from its agent, so a survivor
-  cannot move its task.
+- Stop: agents are killed with their process tree and every process of their session (found by the session id after
+  a session flag in the command line, `--resume ID` / `--session-id ID` / `--session ID`, so a shell or an editor with
+  the transcript path is left alone; in a thread: without psutil a lookup takes seconds, and a resume of the same
+  session waits for it; codex picks its own session id, so a codex process outside the tree is not found); a run
+  that is over refuses every change from its agent, so a survivor cannot move its task.
 A suspended chain (`run tasks chain ID suspend`) is left alone: no task and no next step of it starts (a session
 running finishes its current step and its `finish`, then waits); `resume` continues. `status` lists suspended chains.
 Exclusion keys (`run tasks --help`, docs/design/exclusion.md): a task whose key another task or a chain holds is not
@@ -48,7 +49,7 @@ lists the keys held and who waits.
   blocks the task. finish gets
   {task, run} and may change any task through `run tasks`; its output goes to _echo/tasks/runs/<run>.finish.log;
   over `finish_minutes` (120) it is stopped. A finish must bear a second run (after a restart). A handed-in task
-  is in `work` with `handed_in` set (tasks 15): a finish checks that, not the status done; only then name its type
+  is in `work` with `handed_in` set (tasks 17): a finish checks that, not the status done; only then name its type
   in `"hand_in": ["TYPE"]`.
 - `repeat`: the same session continues with the task's new notes; the session ended with the task still in
   `work`: it continues with a reminder, 3 times in a row -> `blocked`.

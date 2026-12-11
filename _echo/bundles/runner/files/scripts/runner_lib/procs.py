@@ -1,17 +1,28 @@
 """Processes of an agent's session found by their command line: an agent that left the process tree the runner killed
 (opencode's launcher on Windows) is still found by its session id and killed. Only an id the runner put on the command
-line is found: claude's and opencode's; codex picks its own id, so a codex process outside the tree is not. Without
-psutil the lookup is a PowerShell CIM query (Windows) or `ps`: seconds, so `kill_session_later` runs it in a thread."""
+line is found: claude's and opencode's; codex picks its own id, so a codex process outside the tree is not. A process
+is the session's only when the id follows a session flag (`--resume ID`, `--session-id ID`, `--session ID`), the way
+the agent's command line carries it: an editor or a shell with the session's transcript path (claude's
+~/.claude/projects/.../<session>.jsonl) is not one. Without psutil the lookup is a PowerShell CIM query (Windows) or
+`ps`: seconds, so `kill_session_later` runs it in a thread."""
 import os
+import re
 import signal
 import subprocess
 import threading
 
 MIN_SESSION = 8  # a shorter session id could match processes it does not name
+FLAGS = ("--resume", "--session-id", "--session")  # how claude and opencode take a session id
 
 
-def with_text(text: str) -> list[int]:
-    """Pids of the processes whose command line holds `text`, but this one and the lookup's own."""
+def names_session(cmdline: str, session: str) -> bool:
+    """Whether the command line gives `session` to a session flag (as a separate argument or `--flag=ID`)."""
+    flags = "|".join(re.escape(f) for f in FLAGS)
+    return re.search(rf'(?:^|[\s"])(?:{flags})"?(?:\s+|=)"?{re.escape(session)}"?(?=\s|$)', cmdline) is not None
+
+
+def of_session(session: str) -> list[int]:
+    """Pids of the session's processes (see `names_session`), but this one and the lookup's own."""
     try:
         import psutil
     except ImportError:
@@ -20,13 +31,13 @@ def with_text(text: str) -> list[int]:
         found = []
         for p in psutil.process_iter(["pid", "cmdline"]):
             try:
-                if text in " ".join(p.info["cmdline"] or []):
+                if names_session(" ".join(p.info["cmdline"] or []), session):
                     found.append(p.info["pid"])
             except (psutil.Error, TypeError):
                 continue
         return [pid for pid in found if pid != os.getpid()]
     if os.name == "nt":
-        query = ("Get-CimInstance Win32_Process -Filter \"CommandLine LIKE '%" + text + "%'\" | "
+        query = ("Get-CimInstance Win32_Process -Filter \"CommandLine LIKE '%" + session + "%'\" | "
                  "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }")
         argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", query]
     else:
@@ -40,23 +51,27 @@ def with_text(text: str) -> list[int]:
     found = []
     for line in out.splitlines():
         pid, _, cmd = line.strip().replace("\t", " ").partition(" ")
-        if pid.isdigit() and text in cmd and int(pid) not in (os.getpid(), p.pid):
+        if pid.isdigit() and names_session(cmd, session) and int(pid) not in (os.getpid(), p.pid):
             found.append(int(pid))
     return found
 
 
-def kill_session_later(session: str | None) -> None:
-    """`kill_session` in a thread of its own: the runner's loop does not wait for the lookup. Not a daemon: the
-    runner's exit waits for it."""
-    if session and len(session) >= MIN_SESSION:
-        threading.Thread(target=kill_session, args=(session,), name=f"kill {session}").start()
+def kill_session_later(session: str | None) -> threading.Thread | None:
+    """`kill_session` in a thread of its own, returned: the runner's loop does not wait for the lookup, but a resume of
+    the same session must (`Runner.start` joins it), or the lookup finds the resumed agent and kills it. Not a daemon:
+    the runner's exit waits for it."""
+    if not session or len(session) < MIN_SESSION:
+        return None
+    t = threading.Thread(target=kill_session, args=(session,), name=f"kill {session}")
+    t.start()
+    return t
 
 
 def kill_session(session: str | None) -> list[int]:
     """Kills every process of the session (with what it started); returns their pids."""
     if not session or len(session) < MIN_SESSION:
         return []
-    pids = with_text(session)
+    pids = of_session(session)
     for pid in pids:
         if os.name == "nt":
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)

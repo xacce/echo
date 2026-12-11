@@ -770,6 +770,13 @@ class TestsStepTests(unittest.TestCase):
         self.assertEqual(self.suites[1], (("--id", "fake:b1", "--id", "fake:b2"), {"budget": 180.0}))
         self.assertEqual(self.reds, [])
 
+    def test_a_work_given_tests_runs_only_its_own(self):
+        """A chain that fixes given tests (perma red): those and its new ones, no project's tests."""
+        self.work["fields"]["repair_tests"] = ["fake:b1"]
+        self.step(0)
+        self.assertEqual(self.suites, [(("--task",), {"base": "origin/chain/x", "budget": 300.0, "never": ()})])
+        self.assertEqual((self.reds, len(self.prs)), ([], 1))
+
 
 class MattFlowLocalChainTests(unittest.TestCase):
     """No origin: the chain's branch is made from the dev branch, not from what the main checkout has checked out."""
@@ -2589,6 +2596,11 @@ class PlanModelTests(unittest.TestCase):
         self.assertEqual(work["fields"]["agent"], "codex")
         self.assertNotIn("tier", work["fields"])
 
+    def test_a_task_s_given_tests_are_its_field(self):
+        r = self.plan(tasks=[{"key": "a", "title": "A", "tier": "junior", "tests": ["fake:b1", "fake:b2"]}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        work = next(t for t in self.tasks() if t["type"] == "work")
+        self.assertEqual(work["fields"]["repair_tests"], ["fake:b1", "fake:b2"])
 
     def test_a_tier_with_an_agent_or_a_model_is_refused(self):
         for extra in ({"agent": "codex"}, {"model": "gpt-5"}, {"agent": "codex", "model": "gpt-5"}):

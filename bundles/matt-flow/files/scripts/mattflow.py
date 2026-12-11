@@ -15,10 +15,13 @@ A release, made by a person, runs the tests at release on dev and brings dev int
 
 Plan file: {"name": "login", "title": "Login", "unit": "the unit of work the user agreed on", "tasks": [{"key":
 "api", "title": "...", "tier": "middle", "body": "what to build, how we know it is done", "test_wishes": "...",
-"after": ["other key"]}]}. `unit` (a text) and a model for every task are required, or the plan is refused: a `tier`
+"after": ["other key"], "tests": ["NAME:ID"]}]}. `unit` (a text) and a model for every task are required, or the
+plan is refused: a `tier`
 (junior, middle or senior: `"tiers"` in _echo/config.json) or a direct `agent` and `model`; optional `effort`,
 `fallback`; a tier and a direct agent/model together are refused. The unit goes into every work task and the chain-end
-task as the section `unit`; the owner check reads it too.
+task as the section `unit`; the owner check reads it too. `tests` (optional): the tests the task works on (e.g. perma
+red ones it fixes), its field `repair_tests`: bound to it at its start (`tests owners bind`), so --task runs them
+whatever their speed, and its tests task runs only its own tests, not the project's.
 Every task becomes a `work` task, a `tests` task after it and an `owner-check` task after that (both with the field
 `work`); a task with `after` depends on the owner checks of those tasks; the last `chain-end` task depends on every
 owner check; then a `merge-dev` task (tier senior) depends on the chain-end task, a `post-merge-tests` task on it and
@@ -47,7 +50,7 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
 - tests: no model; `mattflow_tests.py` runs as the agent (backend script) in the work's slot: the work's own tests
   (`run tests run --task`: those its chain owns in the owner catalog and its new ones, every speed), within the
   budget (5 min); then the project's tests but slow and very-slow (measured; an unmeasured test counts as very-slow
-  outside its task), within the budget too. Every
+  outside its task), within the budget too; a work with given tests (`repair_tests`) runs only its own. Every
   test also has the time limit of its measured speed (bundle tests). Red: the failures go into the work task
   (`tests` / `other tests`), the work repeats in its session, this task reopens and runs again when the work is
   done; 99 rounds: blocked. The work's own tests over the budget: red (make them
@@ -373,6 +376,8 @@ def plan(path: Path) -> dict:
             args += ["--field", f"effort={t['effort']}"]
         if t.get("fallback"):
             args += ["--field", "fallback=" + json.dumps(t["fallback"])]
+        if t.get("tests"):
+            args += ["--field", "repair_tests=" + json.dumps(list(t["tests"]))]
         w = tasks(*args)["id"]
         tasks("section", str(w), "unit", unit)
         if t.get("test_wishes"):
@@ -570,8 +575,22 @@ def prepare_work(data: dict) -> dict:
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
     if data.get("resume"):
         return {"cwd": str(cwd), "env": KEEP}
+    bind_tests(task, cwd, chain)
     notes = select_findings(task, chain_findings(task))
     return {"cwd": str(cwd), "env": KEEP, "input": work_input(task, cwd, branch, chain, notes)}
+
+
+def bind_tests(task: dict, cwd: Path, chain: str) -> None:
+    """The tests the plan gave the task (field `repair_tests`) are its own from its start: `tests owners bind`
+    commits its catalog file on its branch. Refused: the task does not start."""
+    ids = task["fields"].get("repair_tests") or []
+    if not ids:
+        return
+    r = echo("tests", "owners", "bind", "--task", str(task["id"]), "--chain", chain,
+             *(a for i in ids for a in ("--id", i)), cwd=cwd, check=False)
+    if r.returncode:
+        raise FlowError(f"the task's tests could not be bound to it (`tests owners bind`, the tests bundle 21):\n"
+                        + (r.stdout + r.stderr).strip()[-TAIL:])
 
 
 def send_back(tid: int, name: str, text: str) -> None:
@@ -788,7 +807,9 @@ def run_tests(tid: int) -> None:
             return
         settled(work, "tests")
         picked = work["fields"].get("tests_pick") or []
-        if picked:
+        if work["fields"].get("repair_tests"):  # it works on given tests: those and its new ones ran, nothing else
+            rc, out = 0, ""
+        elif picked:
             rc, out = suite(cwd, *(a for i in picked for a in ("--id", i)), budget=budget_pick)
         else:
             rc, out = suite(cwd, *FAST, base=base, budget=budget, never=())

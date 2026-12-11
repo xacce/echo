@@ -305,6 +305,66 @@ class OwnersCatalogTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("_echo/tests/owners/9.json: not JSON", r.stderr)
 
+    def listed(self, *args: str) -> list[str]:
+        r = self.run_tests("list", *args, "--json", "--branch", "main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return sorted(t["id"] for t in json.loads(r.stdout))
+
+    def test_perma_red_is_never_selected_but_as_the_task_s_own_or_named(self):
+        """A perma red test failed outside the responsibility of whoever ran it: no selection and no filler takes
+        it; the task that fixes it (--task) and a person naming it (--id) do."""
+        self.seed_owners()
+        self.commit("more.fake", "t1\nt2\n")
+        r = self.run_tests("perma", "add", "fake:b1", "fake:t1", "--why", "failed in a filler")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("perma red: 2 test(s) in _echo/tests/perma_red.json; commit it", r.stdout)
+        self.assertEqual(self.listed(), ["fake:t2"])
+        self.assertEqual(self.listed("--id", "fake:b1"), ["fake:b1"])
+        self.assertEqual(self.listed("--task"), ["fake:t1", "fake:t2"])  # the branch's new tests: its own
+        rows = json.loads(self.run_tests("perma", "--json").stdout)
+        self.assertEqual([(r["id"], r["file"], r["why"]) for r in rows],
+                         [("fake:b1", "base.fake", "failed in a filler"), ("fake:t1", "more.fake", "failed in a filler")])
+        speed = types.SimpleNamespace(name="fast")
+        pool = [types.SimpleNamespace(id=i, speed=speed, problems=lambda: []) for i in ("fake:b1", "fake:t2")]
+        self.assertEqual([t.id for t in script.filler_pool(pool, [], {"fake:b1"})], ["fake:t2"])
+        self.assertIn("perma red: 1 test(s) cleared", self.run_tests("perma", "clear", "fake:b1").stdout)
+        self.assertEqual(self.listed(), ["fake:b1", "fake:t2"])
+        r = self.run_tests("perma", "add", "fake:zz", "--why", "x")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no such tests: fake:zz", r.stderr)
+
+    def test_bound_tests_are_the_task_s_from_its_start_whoever_owned_them(self):
+        """A task that fixes tests is given them: --task runs them though another task or base.json owns them."""
+        self.seed_owners()
+        r = self.run_tests("owners", "bind", "--task", "7", "--chain", "chain/r", "--id", "fake:b1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("7"), {"task": 7, "chain": "chain/r", "areas": [], "tests": ["fake:b1"]})
+        self.assertEqual(self.head(), ("#7 tests: bound 1 test(s)", ["_echo/tests/owners/7.json"]))
+        self.assertEqual(self.task_ids("main"), ["fake:b1"])
+        self.assertIn("are #7's already", self.run_tests("owners", "bind", "--task", "7", "--id", "fake:b1").stdout)
+        r = self.run_tests("owners", "bind", "--task", "7", "--id", "fake:zz")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no such tests: fake:zz", r.stderr)
+
+    def test_record_drops_deleted_tests_and_takes_the_task_s_out_of_perma_red(self):
+        """On the task's branch: the dev branch loses the marks only with the chain's merge."""
+        self.seed_owners()
+        self.commit("more.fake", "t1\n")
+        self.run_tests("perma", "add", "fake:b1", "fake:t1", "--why", "x")
+        git(self.repo, "add", "_echo/tests/perma_red.json")
+        git(self.repo, "commit", "-q", "-m", "perma red")
+        self.run_tests("owners", "bind", "--task", "7", "--id", "fake:b1")
+        self.record("7")
+        self.assertEqual(self.owners_file("7")["tests"], ["fake:b1", "fake:t1"])
+        self.assertEqual(json.loads((self.repo / "_echo/tests/perma_red.json").read_text(encoding="utf-8")), {})
+        self.assertEqual(self.head(), ("#7 tests: owner of 1 new test(s); 2 test(s) out of perma red",
+                                       ["_echo/tests/owners/7.json", "_echo/tests/perma_red.json"]))
+        self.commit("more.fake", "\n")  # the task deleted t1
+        r = self.record("7")
+        self.assertIn("owners: 1 deleted test(s) out of _echo/tests/owners/7.json, committed: fake:t1", r.stdout)
+        self.assertEqual(self.owners_file("7")["tests"], ["fake:b1"])
+        self.assertEqual(git_status(self.repo), "")
+
 
 class RecordOwnersTests(unittest.TestCase):
     """At hand-in the work's new tests are recorded to it; a failure is a note, never red."""
@@ -372,6 +432,31 @@ class RecordOwnersTests(unittest.TestCase):
             (slot / "_echo").mkdir()
             (slot / "_echo/bundles.json").write_text(json.dumps({"tests": {"version": "17"}}), encoding="utf-8")
             self.assertEqual(load_flow().bundle_version(slot, "tests"), 17)
+
+
+class BindTestsTests(unittest.TestCase):
+    """A work task the plan gave tests (field `repair_tests`) gets them bound at its start; refused: it does not start."""
+
+    def setUp(self):
+        self.flow = load_flow()
+        self.asked = []
+        self.answer = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.flow.echo = lambda *a, **k: self.asked.append((a, k)) or self.answer
+        self.work = {"id": 7, "fields": {"chain": "chain/r", "repair_tests": ["fake:b1", "fake:b2"]}}
+
+    def test_the_given_tests_are_bound_in_its_slot(self):
+        self.flow.bind_tests(self.work, Path("slot"), "chain/r")
+        (args, kwargs), = self.asked
+        self.assertEqual(args, ("tests", "owners", "bind", "--task", "7", "--chain", "chain/r",
+                                "--id", "fake:b1", "--id", "fake:b2"))
+        self.assertEqual(kwargs["cwd"], Path("slot"))
+
+    def test_none_given_nothing_asked_and_a_refusal_stops_the_start(self):
+        self.flow.bind_tests({"id": 7, "fields": {}}, Path("slot"), "chain/r")
+        self.assertEqual(self.asked, [])
+        self.answer.returncode, self.answer.stderr = 1, "tests: no such tests: fake:b2"
+        with self.assertRaisesRegex(self.flow.FlowError, "no such tests: fake:b2"):
+            self.flow.bind_tests(self.work, Path("slot"), "chain/r")
 
 
 class FinishWorkOwnersTests(unittest.TestCase):

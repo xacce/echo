@@ -89,7 +89,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "35"
+  "version": "36"
  },
  "mattpocock-skills": {
   "includes": [

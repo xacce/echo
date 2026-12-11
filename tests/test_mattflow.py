@@ -2779,7 +2779,7 @@ class ReleaseTests(unittest.TestCase):
         text = self.sent_back()
         self.assertIn("faster in this folder", text)
         self.assertIn("can be load", text)
-        self.assertIn("round 1 of 3", text)
+        self.assertNotIn("round", text)  # the agent is not told of rounds
         self.assertEqual(self.staged, [])
 
     def test_the_third_time_over_the_budget_is_blocked_and_its_count_starts_again(self):
@@ -2795,7 +2795,7 @@ class ReleaseTests(unittest.TestCase):
         self.answers = [(1, ChainEndTests.SLOW)]
         self.finish()
         self.assertEqual(len(self.runs), 1)  # less than RERUN_FLOOR left: nothing runs alone
-        self.assertIn("round 1 of 3", self.sent_back())
+        self.assertNotIn("round 1", self.sent_back())
         self.assertNotIn(("field", "5", "slow_rounds", "1"), self.calls)
 
     def test_alone_cut_at_the_end_of_the_budget_is_over_it(self):
@@ -2809,7 +2809,7 @@ class ReleaseTests(unittest.TestCase):
         self.answers = [(1, "FAIL: test_x\n1 passed or skipped, 1 failed or not run")]
         self.finish()
         self.assertIn("FAIL: test_x", self.sent_back())
-        self.assertIn("round 1 of 5", self.sent_back())
+        self.assertNotIn("round 1", self.sent_back())
         self.assertEqual((self.staged, self.versions), ([], [("next",)]))  # no merge into staging, no version
         self.calls.clear()
         self.task["fields"]["test_rounds"] = 4

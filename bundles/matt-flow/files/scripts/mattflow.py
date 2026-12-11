@@ -83,7 +83,8 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   branch is pushed and the PR merged with a merge commit (`--merge`, `--match-head-commit`: only the commit tested
   lands, `--delete-branch`; merge-dev's result as the body; git then holds the chain's head as an ancestor of dev; dev
   moving after the last fetch is closed only by branch protection, "require branches to be up to date"). Refused:
-  closed, or a permission or review a person gives: blocked; dev moved with conflicts: back to the agent; else (dev moved cleanly, a status check, git or gh failing): the finish runs
+  closed, or a permission, review or "merge commits are not allowed" (a repository that does not take merge commits,
+  or requires a linear history) a person fixes: blocked; dev moved with conflicts: back to the agent; else (dev moved cleanly, a status check, git or gh failing): the finish runs
   again after a wait (merge_retry_seconds times the attempts) in a script session, no model; 5 attempts in all, then
   blocked. After the merge, each once: `run tests merged CHAIN --into DEV` (--conflicts when there were any), the
   event `echo:merged-dev CHAIN COMMIT` (the PR's merge commit, from gh; dev's head when gh cannot name it), then the
@@ -1370,7 +1371,10 @@ def lost_side(cwd: Path, base: str, ref: str, side: str, own: dict, other_name: 
 
 MAX_DEV_ROUNDS = 3  # the dev branch moved during the tests this often in one finish: try again later
 NO_AGENT = re.compile(r"(?i)\b(401|403|forbidden|permission|not authori[sz]ed|authentication|gh auth login|"
-                      r"review is required|approving review|must be reviewed|base branch policy prohibits)")  # refusals a person fixes, not the agent
+                      r"review is required|approving review|must be reviewed|base branch policy prohibits|"
+                      r"merge commits are not allowed|linear history)")  # refusals a person fixes, not the agent
+# gh merged but could not delete the local chain branch: the merge-dev slot still holds it. Not a failed merge.
+LOCAL_DELETE = re.compile(r"(?i)failed to delete (the )?local branch|used by worktree")
 
 
 def finish_merge(data: dict) -> None:
@@ -1485,9 +1489,11 @@ def merge_pr(task: dict, cwd: Path, url: str) -> str | None:
     """Pushes the chain's branch and merges its PR into the dev branch with a merge commit, merge-dev's result as the
     message's body, only when the PR's head is the commit tested here: None when merged, else why not. The merge
     commit keeps the chain's head as an ancestor of dev: git itself knows the chain is in. gh's `--delete-branch`
-    fails on the branch the slot still holds, which is not an error once the PR is merged (the merge's steps delete
-    the branch afterwards). Dev moving after the last fetch is closed only by branch protection ("require branches to
-    be up to date"): the lock covers merge-dev tasks, not a person merging into dev."""
+    fails on the local branch the slot still holds; that failure alone is tolerated once the PR is merged (the
+    merge's steps delete the branch afterwards), any other one is not. A repository that does not allow merge commits
+    refuses with a reason a person fixes (NO_AGENT). Dev moving after the last fetch is closed only by branch
+    protection ("require branches to be up to date"): the lock covers merge-dev tasks, not a person merging into
+    dev."""
     if has_origin(cwd):
         r = subprocess.run(["git", "push", "-q", "origin", f"HEAD:refs/heads/{task['fields']['chain']}"], cwd=cwd,
                            capture_output=True, text=True, encoding="utf-8", env={**os.environ, "ECHO_PR_PUSH": "1"})
@@ -1502,8 +1508,11 @@ def merge_pr(task: dict, cwd: Path, url: str) -> str | None:
     r = subprocess.run([*gh(), "pr", "merge", url, "--merge", "--match-head-commit", head, "--delete-branch",
                         *(("--body", body) if body else ())], cwd=root(),
                        capture_output=True, text=True, encoding="utf-8", env=env)
-    if r.returncode != 0 and pr_state(url) != "MERGED":
-        return f"gh pr merge: {(r.stderr or r.stdout).strip()}"
+    if r.returncode != 0:
+        said = (r.stderr or r.stdout).strip()
+        # only the local branch the slot holds may keep gh from a clean exit: anything else after the merge counts
+        if pr_state(url) != "MERGED" or not LOCAL_DELETE.search(said):
+            return f"gh pr merge: {said}"
     return None
 
 

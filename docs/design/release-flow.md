@@ -85,8 +85,12 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   filler runs only when the agent changed something: the real net for "nothing lost" is the mechanical check (both
   sides) plus those tests. Then push and merge the PR, a merge commit so git holds the chain's head as an ancestor
   of dev (`--merge`, merge-dev's result as the body, `--match-head-commit` HEAD: only the commit tested lands,
-  `--delete-branch`). The lock covers merge-dev tasks only: a person merging into dev after the last fetch is closed by branch protection ("require
-  branches to be up to date"). Refused:
+  `--delete-branch`). gh's local delete of the chain's branch fails while the slot holds it: that failure alone is
+  tolerated once the PR is merged, the merge's steps delete the branch; any other one is reported. The repository
+  must allow merge commits (a branch protection "require linear history" refuses them): the migration says so, and
+  that refusal, like a permission or a review, goes to a person at once (blocked). The lock covers merge-dev tasks
+  only: a person merging into dev after the last fetch is closed by branch protection ("require branches to be up to
+  date"). Refused:
   closed, or a permission, review or base branch policy: blocked; dev moved with conflicts: back to the agent; else retried later without the agent
   (a script session, `merge_retry_seconds` times the attempts); 5 attempts, then blocked. After, each step once:
   `run tests merged CHAIN --into DEV [--conflicts]`, `echo:merged-dev CHAIN COMMIT` (the PR's merge commit from gh,

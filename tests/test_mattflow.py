@@ -386,8 +386,8 @@ class OwnerCheckFlow:
         self.assertEqual(json.loads((self.tmp / "gh.json").read_text(encoding="utf-8"))["task/1"]["state"], "MERGED")
 
 
-class SyncFlow:
-    """A sync merges dev into the chain and the tasks in progress, or reports what it cannot."""
+class SyncPullFlow:
+    """A sync merges dev into the chain and the tasks in progress."""
     def test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "login", "unit": "u", "tasks": [{"key": "api", "title": "Login API",
@@ -443,6 +443,10 @@ class SyncFlow:
         self.assertIn("refs/heads/task/1", worktrees)  # the task's stays for its agent
         note = next(s["text"] for s in self.task(1)["sections"] if s["name"] == "dev merged")  # its agent is told
         self.assertIn(f"Sync #6 merged dev (origin/{self.DEV}) into your branch task/1", note)
+
+
+class SyncNoSlotFlow:
+    """A sync with no free slot skips what it cannot merge and says so."""
     def test_sync_without_a_free_slot_skips_and_reports_what_it_cannot_merge(self):
         cfg_path = self.repo / "_echo/config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -500,7 +504,7 @@ class SyncFlow:
 
 
 class SyncLocalFlow:
-    """A sync without origin, and a dropped sync's folder freed for the next."""
+    """A dropped sync leaves no folder behind."""
     def test_a_dropped_sync_leaves_no_folder_behind(self):
         cfg_path = self.repo / "_echo/config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -519,6 +523,10 @@ class SyncLocalFlow:
         self.assertFalse(first.exists())  # freed before the next sync looked for the chain's folder
         self.assertEqual(second.resolve(), (self.tmp / "repo.sync" / "7").resolve())
         self.assertEqual((self.task(6)["fields"]["released"], self.task(7)["fields"]["own_worktree"]), (True, True))
+
+
+class SyncNoOriginFlow:
+    """A sync without origin merges the local dev branch."""
     def test_sync_without_origin_merges_the_local_dev_branch(self):
         git(self.repo, "remote", "remove", "origin")
         self.plan_one()
@@ -548,24 +556,20 @@ class MattFlowCheckTests(MattFlowFixtures, OwnerCheckFlow):
     """An owner check on the dev branch."""
 
 
-class MattFlowSyncTests(MattFlowFixtures, SyncFlow):
+class MattFlowSyncTests(MattFlowFixtures, SyncPullFlow):
     """A sync on the dev branch."""
-    test_sync_without_a_free_slot_skips_and_reports_what_it_cannot_merge = None  # its own class below: the two then run in parallel (a class is a group)
 
 
-class MattFlowSyncNoSlotTests(MattFlowFixtures, SyncFlow):
+class MattFlowSyncNoSlotTests(MattFlowFixtures, SyncNoSlotFlow):
     """A sync with no free slot skips what it cannot merge and says so."""
-    test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress = None
 
 
 class MattFlowSyncLocalTests(MattFlowFixtures, SyncLocalFlow):
     """A sync without origin on the dev branch."""
-    test_sync_without_origin_merges_the_local_dev_branch = None  # its own class below: the two then run in parallel (a class is a group)
 
 
-class MattFlowSyncNoOriginTests(MattFlowFixtures, SyncLocalFlow):
+class MattFlowSyncNoOriginTests(MattFlowFixtures, SyncNoOriginFlow):
     """A sync without origin merges the local dev branch."""
-    test_a_dropped_sync_leaves_no_folder_behind = None
 
 
 class MattFlowDevBranchTests(MattFlowFixtures, ChainFlow):
@@ -873,8 +877,8 @@ class BundleChainFlow:
         self.assertEqual(json.loads(self.run_echo("problems", "list", "--json")), [])
 
 
-class BundleMergeFlow:
-    """The merge into dev with the tests bundle: the actuality it decays."""
+class BundleCleanMergeFlow:
+    """A clean merge into dev with the tests bundle: a tenth of the actuality decays."""
     def test_a_clean_merge_into_dev_decays_a_tenth_and_fires_once(self):
         self.extra_env = {"FAKE_FAIL": ""}
         self.merge_chain()
@@ -882,6 +886,10 @@ class BundleMergeFlow:
         self.assertNotIn("chain/t", self.actuality)  # its runs handed in to main
         self.assertEqual(self.task(5)["fields"].get("conflicts"), None)
         self.assertEqual([c["resume"] for c in self.merge_calls()], [False])
+
+
+class BundleConflictMergeFlow:
+    """A conflicted merge into dev with the tests bundle: the tests rerun, red goes back, a fifth decays."""
     def test_a_conflicted_merge_is_resolved_its_tests_rerun_red_goes_back_and_decays_a_fifth(self):
         self.extra_env = {"FAKE_FAIL": "", "FAKE_DEV_CONFLICT": "1", "FAKE_RED_AFTER_MERGE": "1"}
         self.merge_chain()
@@ -899,7 +907,7 @@ class BundleMergeFlow:
         self.assertEqual(merged.splitlines(), ["work", "dev's line"])  # neither side lost
 
 
-class BundleSyncFlow:
+class BundleSyncRedFlow:
     """A sync with the tests bundle: what turned red goes back to its agent."""
     def test_sync_red_goes_back_to_its_agent_and_a_chain_suspended_by_hand_stays_suspended(self):
         plan = self.tmp / "plan.json"
@@ -926,6 +934,10 @@ class BundleSyncFlow:
         self.assertEqual(self.task(6)["status"], "done")
         self.assertEqual((self.task(1)["suspended"], self.task(1)["sync"]), ([5], {}))  # synced, still suspended
         self.assertEqual(self.run_log.read_text(encoding="utf-8").split("\n")[:-1], ["t1", "t1"])
+
+
+class BundleSyncSendsBackFlow:
+    """A sync with the tests bundle sends back only what it turned red in a task branch."""
     def test_sync_sends_back_only_what_it_turned_red_in_a_task_branch(self):
         self.extra_env = {"FAKE_FAIL": "s1,w1"}  # w1: the task's test of what it has not built yet
         self.plan_one()
@@ -952,8 +964,8 @@ class BundleSyncFlow:
         self.assertIn("Red before the sync and still red, left to their tasks: task/1: fake:w1", result)
 
 
-class BundleBudgetFlow:
-    """The tests budget with the tests bundle: the pick and a planned slow task."""
+class BundleBudgetPickFlow:
+    """The project's tests over the budget with the tests bundle: the agent picks."""
     def test_project_tests_over_the_budget_the_agent_picks(self):
         (self.tmp / "once").unlink()
         (self.repo / "base.fake").write_text("b1\nz1\ns1\n", encoding="utf-8")
@@ -987,6 +999,10 @@ class BundleBudgetFlow:
         self.assertEqual((sorted(runs[3].split()), runs[4:]), (["b1", "s1", "z1"], []))
         self.assertIn("nothing to fix", next(s["text"] for s in self.task(4)["sections"] if s["name"] == "filler"))
         self.assertEqual([t["id"] for t in json.loads(self.run_echo("tasks", "list", "--json"))], [1, 2, 3, 4, 5])
+
+
+class BundleSlowTestsFlow:
+    """A chain planned with its slow tests task still ends."""
     def test_a_chain_planned_with_its_slow_tests_task_still_ends(self):
         (self.tmp / "once").unlink()
         plan = self.tmp / "plan.json"
@@ -1020,34 +1036,28 @@ class MattFlowBundleTests(MattFlowBundleFixtures, BundleChainFlow):
     """A chain whose tests run as tasks, with the tests bundle."""
 
 
-class MattFlowBundleMergeTests(MattFlowBundleFixtures, BundleMergeFlow):
+class MattFlowBundleMergeTests(MattFlowBundleFixtures, BundleCleanMergeFlow):
     """The merge into dev with the tests bundle, clean and with conflicts."""
-    test_a_conflicted_merge_is_resolved_its_tests_rerun_red_goes_back_and_decays_a_fifth = None  # its own class below: the two then run in parallel (a class is a group)
 
 
-class MattFlowBundleConflictMergeTests(MattFlowBundleFixtures, BundleMergeFlow):
+class MattFlowBundleConflictMergeTests(MattFlowBundleFixtures, BundleConflictMergeFlow):
     """A conflicted merge into dev with the tests bundle: the tests rerun, red goes back, a fifth decays."""
-    test_a_clean_merge_into_dev_decays_a_tenth_and_fires_once = None
 
 
-class MattFlowBundleSyncTests(MattFlowBundleFixtures, BundleSyncFlow):
+class MattFlowBundleSyncTests(MattFlowBundleFixtures, BundleSyncRedFlow):
     """A sync with the tests bundle and a red test."""
-    test_sync_sends_back_only_what_it_turned_red_in_a_task_branch = None  # its own class below: the two then run in parallel (a class is a group)
 
 
-class MattFlowBundleSyncSendsBackTests(MattFlowBundleFixtures, BundleSyncFlow):
+class MattFlowBundleSyncSendsBackTests(MattFlowBundleFixtures, BundleSyncSendsBackFlow):
     """A sync with the tests bundle sends back only what it turned red in a task branch."""
-    test_sync_red_goes_back_to_its_agent_and_a_chain_suspended_by_hand_stays_suspended = None
 
 
-class MattFlowBundleBudgetTests(MattFlowBundleFixtures, BundleBudgetFlow):
+class MattFlowBundleBudgetTests(MattFlowBundleFixtures, BundleBudgetPickFlow):
     """The tests budgets with the tests bundle: the pick, and a chain planned with its slow tests task."""
-    test_a_chain_planned_with_its_slow_tests_task_still_ends = None  # its own class below: the two then run in parallel (a class is a group)
 
 
-class MattFlowBundleSlowTests(MattFlowBundleFixtures, BundleBudgetFlow):
+class MattFlowBundleSlowTests(MattFlowBundleFixtures, BundleSlowTestsFlow):
     """A chain planned with its slow tests task still ends."""
-    test_project_tests_over_the_budget_the_agent_picks = None
 
 
 class ChainEndTests(unittest.TestCase):
@@ -1561,6 +1571,18 @@ class MergeDevTests(unittest.TestCase):
         self.finish()
         self.assertEqual(self.moves()[0][:3], ("move", "8", "blocked"))
 
+    def test_a_repository_that_does_not_allow_merge_commits_is_blocked_at_once(self):
+        self.why = "gh pr merge: GraphQL: Merge commits are not allowed on this repository."
+        self.finish()
+        self.assertEqual([m[:3] for m in self.moves()], [("move", "8", "blocked")])  # a person changes the setting
+        said = next(c[3] for c in self.calls if c[:3] == ("section", "8", "merge"))
+        self.assertIn("Merge commits are not allowed", said)
+
+    def test_a_repository_that_requires_a_linear_history_is_blocked_at_once(self):
+        self.why = "gh pr merge: GraphQL: This repository requires a linear history."
+        self.finish()
+        self.assertEqual([m[:3] for m in self.moves()], [("move", "8", "blocked")])
+
     def test_a_head_pushed_meanwhile_is_tried_later(self):
         self.why = "gh pr merge: GraphQL: Head branch was modified. Review and try the merge again."
         self.finish()
@@ -1751,12 +1773,12 @@ class MergePrCommandTests(unittest.TestCase):
         self.assertIn("--delete-branch", merge)
         self.assertEqual(merge[merge.index("--body") + 1], "merged cleanly")  # merge-dev's result
 
-    def gh_fails(self, state: str) -> None:
-        """gh says what it says and exits 1 (a refusal, or only the local branch it could not delete); the push works."""
+    def gh_fails(self, state: str, said: str = "GraphQL: boom") -> None:
+        """gh says SAID and exits 1 (a refusal, or the local branch it could not delete); the push works."""
         self.flow.pr_state = lambda url: state
         def spawn(cmd, **k):
             return types.SimpleNamespace(returncode=1 if cmd[0] == "gh" else 0, stdout="",
-                                         stderr="GraphQL: boom" if cmd[0] == "gh" else "")
+                                         stderr=said if cmd[0] == "gh" else "")
         self.flow.subprocess = types.SimpleNamespace(run=spawn)
 
     def test_a_refused_merge_is_reported(self):
@@ -1764,8 +1786,12 @@ class MergePrCommandTests(unittest.TestCase):
         self.assertIn("GraphQL: boom", self.flow.merge_pr(self.task, Path("slot"), "https://x/pr/1"))
 
     def test_gh_only_failing_on_the_branch_the_slot_holds_is_merged(self):
-        self.gh_fails("MERGED")  # --delete-branch: the slot still has the chain's branch checked out
+        self.gh_fails("MERGED", "failed to delete local branch chain/login: used by worktree")  # the slot holds it
         self.assertIsNone(self.flow.merge_pr(self.task, Path("slot"), "https://x/pr/1"))
+
+    def test_a_merge_that_fails_for_another_reason_after_the_merge_is_reported(self):
+        self.gh_fails("MERGED", "failed to delete remote branch: the network")  # merged, but not only the slot's
+        self.assertIn("the network", self.flow.merge_pr(self.task, Path("slot"), "https://x/pr/1"))
 
 
 class TestsRefreshTests(unittest.TestCase):

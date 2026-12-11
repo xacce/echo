@@ -18,6 +18,11 @@
   "tests/test_mattflow.py"
  ],
  "created": "2026-12-10T13:40:53.413745+00:00",
- "status": "open",
- "resolution": null
+ "status": "rejected",
+ "resolution": {
+  "decision": "rejected",
+  "comment": "the knowledge line it named was fixed by the owner (matt-flow now says merge); obsolete",
+  "sha": "9b648c926334486e971627e98853832edfff0af3",
+  "time": "2026-12-11T08:54:33+00:00"
+ }
 }

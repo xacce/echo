@@ -184,20 +184,22 @@ slots, git or PRs.
 
 - Area `tasks.plan` (a child of the tasks bundle's area `tasks`) with grilling, domain-modeling, to-spec and
   plan-tasks bound. plan-tasks (Matt's to-tickets rewritten) slices the spec into vertical slices with `after` edges and test wishes, shows them to the user, then
-  `run mattflow plan FILE.json` makes the chain: per slice a `work` task and an `owner-check` task depending on it;
-  a slice with `after` depends on those slices' owner checks; a `chain-end` task depends on every owner check; a
+  `run mattflow plan FILE.json` makes the chain: per slice a `work` task, an `owner-check` task depending on it and
+  a `tests` task depending on the check; a slice with `after` depends on those slices' tests tasks; a `chain-end`
+  task depends on every tests task; a
   `merge-dev` task depends on the chain-end task.
   All drafts; the user's word releases the chain.
 - Branches: `chain/<name>` from main; each work task on `task/<id>` from it, in a slot that stays reserved until
-  the owner check accepts the work (so `repeat` continues the same session in the same folder).
+  the work is accepted (so `repeat` continues the same session in the same folder).
 - `work`: prepare reserves the slot (all taken: wait) and gives the task, the folder and the chain's findings a
   cheap model picked for it (logged in the field `findings_selected`). finish on `done`: the test wishes (a
   section opening at `done`) go back to the same session; then uncommitted changes, the tests (`tests check
   --task` with the tests bundle) and `pr open` into the chain's branch; what fails goes back to the session; 5
   refused PRs: `blocked`.
 - `owner-check`: the agent reads the work and writes `opinion`: OK or CHANGES with notes in the first person.
-  CHANGES: the notes go into the work task as section `owner notes`, the work task repeats, the check reopens;
-  at most 3 rounds. Then the work PR is merged into the chain's branch and the slot freed.
+- `tests` (after the check, matt-flow 39): the tests run; the work gets one answer, section `answer`: the check's
+  notes (CHANGES, at most 3 rounds) and what the tests found; the work task repeats, the check and the tests reopen.
+  Nothing to change and green: the work PR is merged into the chain's branch and the slot freed.
 - `chain-end`: a slot on the chain's branch; the agent makes everything work together; then the PR into the dev
   branch, same retries.
 - `merge-dev`: a script merges the dev branch into the chain and resolves what its rules can (`mattflow.merge` in

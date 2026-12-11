@@ -1,5 +1,6 @@
-"""Matt's workflow: a plan becomes a chain of tasks; each task is worked, gets its test wishes, its tests run, goes
-to a PR into the chain's branch and through an owner check; the chain's hand-in runs the chain's tests, fills the
+"""Matt's workflow: a plan becomes a chain of tasks; each task is worked, gets its test wishes, goes through an owner
+check, its tests run and the work gets one answer (the check's notes and the tests' failures) or a PR into the chain's
+branch, merged; the chain's hand-in runs the chain's tests, fills the
 time left with other tests and opens the PR into the dev branch; the last three tasks merge it there (merge-dev,
 post-merge-tests, land), no person involved.
 Agents never run tests: they build and lint; the tests run here and what fails goes back to the agent's session.
@@ -8,6 +9,8 @@ A release, made by a person, runs the tests at release on dev and brings dev int
     python _echo/echo.py run mattflow plan FILE.json      make the chain's draft tasks; prints their ids as JSON
     python _echo/echo.py run mattflow pick TASK ID ...    the tests a work task's agent chose to run instead of the
                                                           project's (when those did not fit the budget)
+    python _echo/echo.py run mattflow reshape             chains planned before matt-flow 39: the owner check
+                                                          before the tests (their tasks rewired)
     python _echo/echo.py run mattflow finish-merge TASK   a merge-dev task of the old shape (planned before matt-flow
                                                           26; done or blocked) runs its finish again
     python _echo/echo.py run mattflow finish-release TASK a release (done or blocked) runs its finish again
@@ -19,12 +22,12 @@ Plan file: {"name": "login", "title": "Login", "unit": "the unit of work the use
 plan is refused: a `tier`
 (junior, middle or senior: `"tiers"` in _echo/config.json) or a direct `agent` and `model`; optional `effort`,
 `fallback`; a tier and a direct agent/model together are refused. The unit goes into every work task and the chain-end
-task as the section `unit`; the owner check reads it too. `tests` (optional): the tests the task works on (e.g. perma
+task as the section `unit`. `tests` (optional): the tests the task works on (e.g. perma
 red ones it fixes), its field `repair_tests`: bound to it at its start (`tests owners bind`), so --task runs them
 whatever their speed, and its tests task runs only its own tests, not the project's.
-Every task becomes a `work` task, a `tests` task after it and an `owner-check` task after that (both with the field
-`work`); a task with `after` depends on the owner checks of those tasks; the last `chain-end` task depends on every
-owner check; then a `merge-dev` task (tier senior) depends on the chain-end task, a `post-merge-tests` task on it and
+Every task becomes a `work` task, an `owner-check` task after it and a `tests` task after that (both with the field
+`work`, the tests also `check`; the work names both in its fields `check` and `tests`); a task with `after` depends on
+the tests tasks of those tasks; the last `chain-end` task depends on every tests task; then a `merge-dev` task (tier senior) depends on the chain-end task, a `post-merge-tests` task on it and
 a `land` task on that (both no model, the field `merge`; merge-dev names them in its fields `post_merge` and `land`,
 `land` last): land is the chain's root, the one to release. The three hold the key `dev` (tasks.d `exclusive`), handed
 from one to the next with no gap: merges into dev go one at a time, a release (keys `dev`, `staging`) apart from them.
@@ -51,28 +54,28 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   (`run tests run --task`: those its chain owns in the owner catalog and its new ones, every speed), within the
   budget (5 min); then the project's tests but slow and very-slow (measured; an unmeasured test counts as very-slow
   outside its task), within the budget too; a work with given tests (`repair_tests`) runs only its own. Every
-  test also has the time limit of its measured speed (bundle tests). Red: the failures go into the work task
-  (`tests` / `other tests`), the work repeats in its session, this task reopens and runs again when the work is
-  done; 99 rounds: blocked. The work's own tests over the budget: red (make them
-  faster). The project's tests over the budget are not the agent's fault: it chooses the tests that matter
-  (`mattflow pick`, section `pick tests`) and from then on those run
-  instead, within budget_pick (3 min). Other tests red with the arc bundle installed (ARC): the tests that failed
-  and are not the work's own (not of its `--task`) go to an `arc` task (bundle arc) that takes this task's place
-  (`tasks spawn`: what waited for it waits for the ARC task) and runs them on the commit the work started from (the
-  merge-base of its branch and the chain's); this task is done. The ARC task's callback (`mattflow.py arc-result`):
-  a test that passed there failed by the work's change: back to the work (`other tests`, a round); one that failed
-  there too is not the work's: perma red (`tests perma add`, committed on the work's branch, so it leaves the
+  test also has the time limit of its measured speed (bundle tests). It runs after the owner check, on the commit
+  the check read (prepare waits for the work and the check to be done). The work's own tests over the budget: a
+  failure (make them faster). The project's tests over the budget are not the agent's fault: it chooses the tests that
+  matter (`mattflow pick`) and from then on those run instead, within budget_pick (3 min). Other tests red with the
+  arc bundle installed (ARC): the tests that failed and are not the work's own (not of its `--task`) go to an `arc`
+  task (bundle arc) that takes this task's place (`tasks spawn`: what waited for it waits for the ARC task) and runs
+  them on the commit the work started from (the merge-base of its branch and the chain's); this task is done. The
+  ARC task's callback (`mattflow.py arc-result`): a test that passed there failed by the work's change; one that
+  failed there too is not the work's: perma red (`tests perma add`, committed on the work's branch, so it leaves the
   selection there and the dev branch's with the chain's merge). Then a new tests task takes the ARC task's place
-  (the work's field `tests` names it); it runs when the work is done again. Without the arc bundle: red as above.
-  Green: the PR into the chain's branch (`pr open`, the slot kept; refused:
-  back to the work, 5 times: blocked), then done. Without the tests bundle: only the PR. After the work's own tests
-  ran (green or red; not when killed) the work gets the section `group cost`: the costliest groups of its tests
-  (wall time against the sum of the tests' times, and the groups' setup); a note, never red. The agent reads it when
-  the work comes back (red); after green the owner check reads it with the work.
-- owner-check: an agent reads the work and writes its opinion (OK or CHANGES and the notes). CHANGES: the notes
-  go into the work task as `owner notes` in a teammate's words, the work task repeats, the tests and the check
-  reopen; at most 3 rounds. Then the work task's PR is merged into the chain's branch and its slot freed. Cache
-  TTL 5m (one prompt).
+  (the work's field `tests` names it).
+  The answer: the owner check asks for changes (CHANGES, within 3 rounds) or the tests fail (or ARC found tests the
+  work broke): the work gets one section `answer`: the check's notes, then "the automatic system also ran your
+  tests" and what failed (rework first, then fix the tests against the new code); the work repeats in its session,
+  the check and the tests open again (the check reviews the changed work, then the tests run); 99 rounds of failed
+  tests: blocked. Neither: the PR into the chain's branch (`pr open`, the slot kept; refused: back to the work, 5
+  times: blocked), merged, the work's slot freed; done. Without the tests bundle: only the check and the PR. After
+  the work's own tests ran (not when killed) the work gets the section `group cost`: the costliest groups of its
+  tests (wall time against the sum of the tests' times, and the groups' setup); a note, never a failure.
+- owner-check: an agent reads the work (the task, its result, the diff) and writes its opinion: OK, or CHANGES and
+  its notes in a teammate's words; the round is counted. The tests task after it answers the work. Cache TTL 5m
+  (one prompt).
 - chain-end: in a slot on the chain's branch the agent makes sure everything works together. finish: the chain's
   tests (`--task` against the dev branch, named as the base), fast and medium only, within budget_end (600 s). A run
   whose only failures are too-slow runs those again alone, one by one (other tasks run beside the hand-in: a time
@@ -188,6 +191,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -374,7 +378,7 @@ def plan(path: Path) -> dict:
         args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra,
                 "--body", t.get("body") or t["title"]]
         for d in t.get("after", []):
-            args += ["--dep", str(made[d]["check"])]
+            args += ["--dep", str(made[d]["tests"])]
         own = ["--tier", t["tier"]] if t.get("tier") else []
         for f in ("agent", "model"):
             if t.get(f):
@@ -390,20 +394,21 @@ def plan(path: Path) -> dict:
         tasks("section", str(w), "unit", unit)
         if t.get("test_wishes"):
             tasks("section", str(w), "test wishes", t["test_wishes"], "--opens-at", "done")
-        ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", "--label", label, "--field", f"chain={chain}",
-                   "--field", f"work={w}", *extra, "--dep", str(w))["id"]
-        tasks("field", str(w), "tests", str(ts))
         h = tasks("add", f"Owner check: {t['title']}", "--type", "owner-check", "--label", label,
                   "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
-                  "--tier", check_tier(t.get("tier") or CHECK_MIN), *extra, "--dep", str(ts))["id"]
-        made[k] = {"work": w, "tests": ts, "check": h}
+                  "--tier", check_tier(t.get("tier") or CHECK_MIN), *extra, "--dep", str(w))["id"]
+        ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", "--label", label, "--field", f"chain={chain}",
+                   "--field", f"work={w}", "--field", f"check={h}", *extra, "--dep", str(h))["id"]
+        tasks("field", str(w), "check", str(h))
+        tasks("field", str(w), "tests", str(ts))
+        made[k] = {"work": w, "check": h, "tests": ts}
     # the chain's end goes with the most urgent task of the chain, or the chain waits at the finish
     last = max([plan_priority(t, "", default) for t in items] + ([default] if "priority" in p else []), default=default)
     extra = ["--field", f"priority={last}"] if last else []
     end_args = ["add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
                 "--field", f"chain={chain}", "--tier", END_TIER, *extra, "--body", f"Bring {chain} to the dev branch."]
     for m in made.values():
-        end_args += ["--dep", str(m["check"])]
+        end_args += ["--dep", str(m["tests"])]
     end = tasks(*end_args)["id"]
     tasks("section", str(end), "unit", unit)
     # into dev: three tasks holding the key `dev` (tasks.d), handed along with no gap from the merge to the landing
@@ -753,7 +758,23 @@ def prepare_tests(data: dict) -> dict:
         raise FlowError("the tests task has no work task with a slot")
     if work["status"] != "done":  # one an ARC task made waits for it on no dependency: the work is back with its agent
         return {"wait": f"the work #{work['id']} is {work['status']}"}
+    check = check_of(data["task"], work)
+    if check["status"] != "done":  # one an ARC task made follows it, not the check: the check reviews first
+        return {"wait": f"the owner check #{check['id']} is {check['status']}"}
     return {"agent": "script", "model": str(TESTS_AGENT), "cwd": work["fields"]["slot"], "input": "tests"}
+
+
+RESHAPE = "python _echo/echo.py run mattflow reshape"
+
+
+def check_of(task: dict, work: dict) -> dict:
+    """The owner check of a work task (its field `check`). A chain planned before matt-flow 39 has its check after the
+    tests: refused with the command that turns it round."""
+    cid = work["fields"].get("check")
+    if not cid:
+        raise FlowError(f"the chain of #{work['id']} was planned before matt-flow 39 (its owner check comes after the "
+                        f"tests, they now run after the check, one answer to the work): `{RESHAPE}`")
+    return tasks("show", str(cid))
 
 
 def chain_base(cwd: Path, chain: str) -> str:
@@ -761,18 +782,6 @@ def chain_base(cwd: Path, chain: str) -> str:
         git("fetch", "-q", "origin", chain, cwd=cwd)
         return f"origin/{chain}"
     return chain
-
-
-def red(task: dict, work: dict, name: str, text: str) -> None:
-    """Failures go back to the work's session; this task waits for the work and runs again."""
-    rounds = task["fields"].get("rounds", 0) + 1
-    tasks("field", str(task["id"]), "rounds", str(rounds))
-    if rounds >= MAX_TEST_ROUNDS:
-        tasks("section", str(task["id"]), "result", text)
-        tasks("move", str(task["id"]), "blocked", "--reason", f"the tests failed {rounds} times")
-        return
-    send_back(work["id"], name, text)  # the work first: this task must not be ready again before it repeats
-    tasks("move", str(task["id"]), "open")
 
 
 def group_note(work: dict, cwd: Path, base: str) -> None:
@@ -798,53 +807,112 @@ FIX = ("For each failure find out whether the code or the test is wrong and fix 
        "never tag a speed. Commit, then move the task to done again; the tests run again then:\n")
 
 
-def run_tests(tid: int) -> None:
-    task = tasks("show", str(tid))
-    work = work_of(task)
-    cwd = Path(work["fields"]["slot"])
-    if has_tests():
-        cfg = config()
-        budget, budget_pick = float(cfg.get("budget", BUDGET)), float(cfg.get("budget_pick", BUDGET_PICK))
-        base = chain_base(cwd, work["fields"]["chain"])
-        rc, out = suite(cwd, "--task", base=base, budget=budget, never=())
-        if rc == OVER:  # killed: no new numbers for the note
-            red(task, work, "tests", f"The tests of your task took over {budget:g}s together and were killed. Make "
-                "them faster (each test also stays within the limit of its measured speed), commit, then move the "
-                "task to done again:\n" + out)
-            return
-        group_note(work, cwd, base)
-        if rc:
-            red(task, work, "tests", "The tests of your task fail (they ran after you handed in). " + FIX + out)
-            return
-        settled(work, "tests")
-        picked = work["fields"].get("tests_pick") or []
-        if work["fields"].get("repair_tests"):  # it works on given tests: those and its new ones ran, nothing else
-            rc, out = 0, ""
-        elif picked:
-            rc, out = suite(cwd, *(a for i in picked for a in ("--id", i)), budget=budget_pick, whole=True)
-        else:
-            rc, out = suite(cwd, *FAST, base=base, budget=budget, never=(), whole=True)
-        failed = sorted(set(FAILED.findall(out))) if rc and rc != OVER else []
-        out = out[-TAIL:]
-        if rc == OVER:
-            red(task, work, "pick tests", (
-                f"The tests you chose took over {budget_pick:g}s and were killed: choose fewer"
-                if picked else f"The project's tests (but slow and very-slow) took over {budget:g}s and were killed; "
-                "that is not your fault. Choose the tests that matter for your change (from now on only your choice "
-                "runs here)") +
+class Arc(NamedTuple):
+    """Other tests red with the arc bundle on: ARC decides whose they are."""
+    ids: list[str]
+    out: str
+    base: str
+
+
+def tests_failed(work: dict, cwd: Path) -> str | Arc:
+    """The tests step's runs in the work's folder: the work's own tests, then the project's (but slow and very-slow)
+    or the agent's pick; "" when they pass, else the note for the agent, or Arc for `to_arc`."""
+    if not has_tests():
+        return ""
+    cfg = config()
+    budget, budget_pick = float(cfg.get("budget", BUDGET)), float(cfg.get("budget_pick", BUDGET_PICK))
+    base = chain_base(cwd, work["fields"]["chain"])
+    rc, out = suite(cwd, "--task", base=base, budget=budget, never=())
+    if rc == OVER:  # killed: no new numbers for the note
+        return (f"The tests of your task took over {budget:g}s together and were killed. Make them faster (each test "
+                "also stays within the limit of its measured speed), commit, then move the task to done again:\n" + out)
+    group_note(work, cwd, base)
+    if rc:
+        return "The tests of your task fail. " + FIX + out
+    picked = work["fields"].get("tests_pick") or []
+    if work["fields"].get("repair_tests"):  # it works on given tests: those and its new ones ran, nothing else
+        return ""
+    if picked:
+        rc, out = suite(cwd, *(a for i in picked for a in ("--id", i)), budget=budget_pick, whole=True)
+    else:
+        rc, out = suite(cwd, *FAST, base=base, budget=budget, never=(), whole=True)
+    failed = sorted(set(FAILED.findall(out))) if rc and rc != OVER else []
+    out = out[-TAIL:]
+    if rc == OVER:
+        return ((f"The tests you chose took over {budget_pick:g}s and were killed: choose fewer"
+                 if picked else f"The project's tests (but slow and very-slow) took over {budget:g}s and were killed; "
+                 "that is not your fault. Choose the tests that matter for your change (from now on only your choice "
+                 "runs here)") +
                 f" (`python _echo/echo.py run tests list` shows them; do not run them) and give them: "
                 f"`python _echo/echo.py run mattflow pick {work['id']} ID ID ...`; they must run within "
                 f"{budget_pick:g}s. Then move the task to done again. What ran before the kill:\n" + out)
+    if failed and arc_on():
+        return Arc(failed, out, base)
+    if rc:
+        return "Your task's tests pass, but other tests of the project fail now: your change broke them. " + FIX + out
+    return ""
+
+
+def review_changes(check: dict) -> str:
+    """The owner check's notes when it asks for changes, else "". Its CHANGES go back MAX_ROUNDS times (its field
+    `changes`); then the work goes on: the check is never a deadlock."""
+    first, _, notes = section(check, "opinion").strip().partition("\n")
+    if first.strip().upper().startswith("CHANGES") and check["fields"].get("changes", 0) < MAX_ROUNDS:
+        return notes.strip() or first.strip()
+    return ""
+
+
+def answer(changes: str, failed: str) -> str:
+    """One answer to the work: the owner check's notes, then what the tests said."""
+    text = ("The owner check of your work (a teammate who will own this code) asks for changes:\n" + changes
+            if changes else "The owner check of your work found nothing to change.")
+    if failed:
+        text += "\n\nThe automatic system also ran your tests:\n" + failed
+        if changes:
+            text += ("\n\nRework what the owner check asks first, then fix the tests against the new code: a failure "
+                     "in code you rewrite anyway is fixed by the rewrite, or after it.")
+    else:
+        text += "\n\nThe automatic system also ran your tests: they pass."
+    return text
+
+
+def back_to_work(task: dict, work: dict, check: dict, changes: str, failed: str) -> None:
+    """The work goes back to its agent with one answer, the check's and the tests'; the check and this tests task
+    open again: the check reviews the changed work, then the tests run."""
+    if failed:
+        rounds = task["fields"].get("rounds", 0) + 1
+        tasks("field", str(task["id"]), "rounds", str(rounds))
+        if rounds >= MAX_TEST_ROUNDS:
+            tasks("section", str(task["id"]), "result", failed)
+            tasks("move", str(task["id"]), "blocked", "--reason", f"the tests failed {rounds} times")
             return
-        if failed and arc_on():
-            to_arc(task, work, cwd, base, failed, out)
-            return
-        if rc:
-            red(task, work, "other tests", "Your task's tests pass, but other tests of the project fail now: your "
-                "change broke them. " + FIX + out)
-            return
-        settled(work, "other tests")
-        settled(work, "pick tests")
+    if changes:
+        tasks("field", str(check["id"]), "changes", str(check["fields"].get("changes", 0) + 1))
+    for old in ("tests", "other tests", "pick tests", "owner notes"):  # the answers of before matt-flow 39
+        settled(work, old)
+    send_back(work["id"], "answer", answer(changes, failed))  # the work first: nothing opens before it repeats
+    tasks("move", str(check["id"]), "open")
+    if task["status"] != "open":
+        tasks("move", str(task["id"]), "open")
+
+
+def run_tests(tid: int) -> None:
+    """After the owner check: the tests; then one answer to the work (the check's notes and the tests' failures), or,
+    when the check has nothing to change and the tests pass, the PR into the chain's branch, merged."""
+    task = tasks("show", str(tid))
+    work = work_of(task)
+    check = check_of(task, work)
+    cwd = Path(work["fields"]["slot"])
+    failed = tests_failed(work, cwd)
+    if isinstance(failed, Arc):
+        to_arc(task, work, cwd, failed.base, failed.ids, failed.out)
+        return
+    changes = review_changes(check)
+    if changes or failed:
+        back_to_work(task, work, check, changes, failed)
+        return
+    for old in ("tests", "other tests", "pick tests", "owner notes", "answer"):
+        settled(work, old)
     why = open_pr(work, cwd, keep_slot=True)
     if why:
         if refused(work, why):
@@ -852,8 +920,10 @@ def run_tests(tid: int) -> None:
         else:
             tasks("move", str(tid), "open")
         return
-    url = tasks("show", str(work["id"]))["fields"].get("pr")
-    tasks("section", str(tid), "result", "Tests passed" + (f"; PR {url}" if url else "; PR opened"))
+    work = tasks("show", str(work["id"]))  # open_pr gave it its field pr
+    accept(work)
+    url = work["fields"].get("pr")
+    tasks("section", str(tid), "result", "Tests passed, the owner check OK" + (f"; PR {url} merged" if url else ""))
     tasks("move", str(tid), "done")
 
 
@@ -882,12 +952,14 @@ def to_arc(task: dict, work: dict, cwd: Path, base: str, ids: list[str], out: st
 
 def arc_result(data: dict) -> str:
     """The callback of an ARC task `to_arc` made, with its results. A test that passed on the commit the work started
-    from failed by the work's change: back to the work. One that failed there too is not the work's: perma red,
-    committed on the work's branch. A new tests task takes the ARC task's place; it runs when the work is done."""
+    from failed by the work's change; one that failed there too is not the work's: perma red, committed on the work's
+    branch. A new tests task takes the ARC task's place. The work goes back with one answer (the owner check's notes
+    and the tests it broke) when there is either; else the new tests task runs the tests again."""
     arc, req = data["task"], data["request"]
     given = arc["fields"]["data"]
     work = tasks("show", str(given["work"]))
     old = tasks("show", str(given["tests_task"]))
+    check = check_of(old, work)
     cwd = Path(work["fields"]["slot"])
     res = req.get("results") or {}
     broke = [t for t in req["tests"] if res.get(t) == "passed"]
@@ -902,18 +974,19 @@ def arc_result(data: dict) -> str:
         git("commit", "-q", "-m", f"#{work['id']} tests: {len(before)} test(s) perma red, failing before its change "
             f"(ARC #{arc['id']})", cwd=cwd)
         said.append(f"perma red on {work['fields']['chain']}'s task/{work['id']}: {', '.join(before)}")
-    rounds = old["fields"].get("rounds", 0) + (1 if broke else 0)
-    if broke:
-        send_back(work["id"], "other tests", "Your task's tests pass, but other tests fail with your change and pass "
-                  f"without it (at {req['commit'][:10]}, where your task started): your change broke them: "
-                  f"{', '.join(broke)}. " + FIX + given.get("out", ""))
-        said.append(f"back to #{work['id']}: {', '.join(broke)}")
-    keep = {k: v for k, v in old["fields"].items() if k not in ("rounds", "session")}
-    fields = [a for k, v in {**keep, "rounds": rounds}.items() for a in ("--field", f"{k}={json.dumps(v)}")]
+    keep = {k: v for k, v in old["fields"].items() if k != "session"}
+    fields = [a for k, v in keep.items() for a in ("--field", f"{k}={json.dumps(v)}")]
     labels = [a for label in old["labels"] for a in ("--label", label)]
     new = tasks("spawn", str(arc["id"]), old["title"], "--type", "tests", *labels, *fields)["id"]
     tasks("field", str(work["id"]), "tests", str(new))
     said.append(f"tests again: #{new}")
+    failed = ("Your task's tests pass, but other tests fail with your change and pass without it (at "
+              f"{req['commit'][:10]}, where your task started): your change broke them: {', '.join(broke)}. "
+              + FIX + given.get("out", "")) if broke else ""
+    changes = review_changes(check)
+    if failed or changes:
+        back_to_work(tasks("show", str(new)), work, check, changes, failed)
+        said.append(f"back to #{work['id']}" + (f": {', '.join(broke)}" if broke else ": the owner check's notes"))
     return "; ".join(said)
 
 
@@ -985,6 +1058,7 @@ def prepare_check(data: dict) -> dict:
     work = work_of(task)
     if work is None:
         return {}
+    check_of(task, work)  # a chain of the old shape: refused before a model is spent
     slot = work["fields"].get("slot")
     return {"input": check_input(task, work), "ttl": SHORT_TTL, **({"cwd": slot} if slot else {})}
 
@@ -1022,29 +1096,11 @@ def pr_state(url: str) -> str:
 
 
 def finish_check(data: dict) -> None:
+    """The check's round is counted; its opinion waits for the tests, which run next and answer the work once."""
     task = tasks("show", str(data["task"]["id"]))
-    if not handed(task):
+    if not handed(task) or work_of(task) is None:
         return
-    work = work_of(task)
-    if work is None:
-        return
-    rounds = task["fields"].get("rounds", 0) + 1
-    tasks("field", str(task["id"]), "rounds", str(rounds))
-    opinion = section(task, "opinion").strip()
-    first, _, notes = opinion.partition("\n")
-    if first.strip().upper().startswith("CHANGES") and rounds < MAX_ROUNDS and work["status"] == "done":
-        tasks("section", str(work["id"]), "owner notes", notes.strip() or first)
-        tasks("move", str(work["id"]), "repeat")
-        for d in task["deps"]:  # the tests run again on the changed work, before the next check
-            t = tasks("show", str(d))
-            if t["type"] == "tests" and t["status"] == "done":
-                tasks("move", str(d), "open")
-        tasks("move", str(task["id"]), "open")
-        return
-    try:
-        accept(work)
-    except FlowError as e:
-        tasks("move", str(task["id"]), "blocked", "--reason", str(e)[-500:])
+    tasks("field", str(task["id"]), "rounds", str(task["fields"].get("rounds", 0) + 1))
 
 
 # --- type: chain-end ---
@@ -2978,6 +3034,52 @@ STEPS = {("work", "prepare"): prepare_work, ("work", "finish"): finish_work,
          ("sync", "prepare"): prepare_sync, ("sync", "finish"): finish_sync}
 
 
+def reshape() -> list[str]:
+    """Chains planned before matt-flow 39 (work -> tests -> owner check) turned round: work -> owner check -> tests, so
+    the tests answer the work once with the check's notes. What waited for the check waits for the tests; a tests task
+    done while its check is not runs again after it. A static chain is made dynamic for the rewiring and static again."""
+    said = []
+    checks = {c["fields"].get("work"): c for c in tasks("list", "--type", "owner-check")}
+    units = []
+    for w in tasks("list", "--type", "work"):
+        h = checks.get(w["id"])
+        if (w["status"] in ("dropped", "closed") or w["fields"].get("check") or not w["fields"].get("tests")
+                or h is None):
+            continue
+        units.append((w, tasks("show", str(w["fields"]["tests"])), tasks("show", str(h["id"]))))
+    if not units:
+        return ["no chain of the old shape"]
+    static = [c["root"] for c in tasks("chains") if c["mode"] == "static"
+              and any(h["id"] in c["tasks"] for _, _, h in units)]
+    for root in static:
+        tasks("chain", str(root), "dynamic")
+    try:
+        for w, ts, h in units:
+            wid, tid, hid = str(w["id"]), str(ts["id"]), str(h["id"])
+            for d in h["deps"]:
+                if d != w["id"]:
+                    tasks("dep", hid, str(d), "--remove")
+            if w["id"] not in h["deps"]:
+                tasks("dep", hid, wid)
+            for d in h["dependents"]:
+                if d != ts["id"]:
+                    tasks("dep", str(d), tid)
+                    tasks("dep", str(d), hid, "--remove")
+            tasks("dep", tid, hid)
+            if w["id"] in ts["deps"]:
+                tasks("dep", tid, wid, "--remove")
+            tasks("field", wid, "check", hid)
+            tasks("field", tid, "check", hid)
+            again = h["status"] != "done" and ts["status"] == "done"
+            if again:
+                tasks("move", tid, "open")
+            said.append(f"#{wid}: owner check #{hid}, then tests #{tid}" + (" (open again)" if again else ""))
+    finally:
+        for root in static:
+            tasks("chain", str(root), "static")
+    return said
+
+
 def pick(tid: str, ids: list[str]) -> None:
     """The tests the work task's agent chose: checked against `tests list`, kept in its field tests_pick."""
     task = tasks("show", tid)
@@ -2993,6 +3095,7 @@ def pick(tid: str, ids: list[str]) -> None:
 COMMANDS = {  # the commands a person runs: usage line, what it does
     "plan": ("plan FILE.json", "make the chain's draft tasks from a plan file; prints their ids as JSON"),
     "pick": ("pick TASK ID ...", "the tests a work task's agent chose to run instead of the project's"),
+    "reshape": ("reshape", "chains planned before matt-flow 39: the owner check before the tests, one answer"),
     "arc-result": ("arc-result", "an ARC task's callback (bundle arc): its task and request as JSON on stdin"),
     "finish-merge": ("finish-merge TASK", "a merge-dev task (done or blocked) runs its finish again"),
     "finish-release": ("finish-release TASK", "a release (done or blocked) runs its finish again"),
@@ -3024,6 +3127,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if argv[:1] == ["finish-release"] and len(argv) == 2:
             finish_release_again(argv[1])
+            return 0
+        if argv[:1] == ["reshape"] and len(argv) == 1:
+            print("\n".join(reshape()))
             return 0
         if argv[:1] == ["arc-result"]:
             print(arc_result(json.loads(sys.stdin.read())))

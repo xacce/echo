@@ -326,29 +326,30 @@ class MattFlowTests(EndToEnd):
              "test_wishes": "An empty password."},
         ]}), encoding="utf-8")
         made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
-        self.assertEqual(made["tasks"], {"api": {"work": 1, "tests": 2, "check": 3},
-                                         "form": {"work": 4, "tests": 5, "check": 6}})
+        self.assertEqual(made["tasks"], {"api": {"work": 1, "check": 2, "tests": 3},
+                                         "form": {"work": 4, "check": 5, "tests": 6}})
         self.assertEqual((made["chain"], made["end"], made["merge"], made["post_merge"], made["land"]),
                          ("chain/login", 7, 8, 9, 10))
         self.assertEqual(made["release"], "python _echo/echo.py run tasks release 10")  # land: the chain's root
-        self.assertNotIn("slow", made)  # no tests-slow task: the chain's end depends on every owner check
+        self.assertNotIn("slow", made)  # no tests-slow task: the chain's end depends on every tests task
         got = {t: self.task(t) for t in range(1, 11)}  # each read once: a CLI call each
-        self.assertEqual([got[t]["deps"] for t in (2, 3, 4, 7, 8, 9, 10)],
+        self.assertEqual([got[t]["deps"] for t in (2, 3, 4, 7, 8, 9, 10)],  # work, its check, then its tests
                          [[1], [2], [3], [3, 6], [7], [8], [9]])
+        self.assertEqual([got[t]["fields"]["check"] for t in (1, 3, 4, 6)], [2, 2, 5, 5])
         self.assertEqual((got[8]["type"], got[8]["fields"]["tier"]), ("merge-dev", "senior"))
         self.assertEqual([got[t]["type"] for t in (9, 10)], ["post-merge-tests", "land"])
         self.assertEqual([{k: got[t]["fields"].get(k) for k in ("merge", "tier", "agent", "model")} for t in (9, 10)],
                          [{"merge": 8, "tier": None, "agent": None, "model": None}] * 2)  # no model: own_model
         self.assertEqual({k: got[8]["fields"][k] for k in ("post_merge", "land")}, {"post_merge": 9, "land": 10})
-        self.assertEqual(got[3]["fields"]["ttl"], "5m")
-        self.assertEqual([got[t]["fields"]["tier"] for t in (1, 3, 4, 6, 7)],
+        self.assertEqual(got[2]["fields"]["ttl"], "5m")
+        self.assertEqual([got[t]["fields"]["tier"] for t in (1, 2, 4, 5, 7)],
                          ["middle", "middle", "junior", "middle", "middle"])  # a check: its work's tier, not below middle
-        self.assertEqual([k for k in ("tier", "agent", "model") if k in got[2]["fields"]],
+        self.assertEqual([k for k in ("tier", "agent", "model") if k in got[3]["fields"]],
                          [])  # the tests task brings its own model: no faked fields
         for t in (1, 4, 7):  # the unit goes into each work task and the chain's end
             self.assertEqual([x["text"] for x in got[t]["sections"] if x["name"] == "unit"],
                              ["one endpoint or form"])
-        self.assertEqual([got[t]["type"] for t in (3, 6)], ["owner-check", "owner-check"])
+        self.assertEqual([got[t]["type"] for t in (2, 5)], ["owner-check", "owner-check"])
         self.run_echo("tasks", "release", "10")
         self.assertEqual([self.task(t)["exclusive"]["keys"] for t in (8, 9, 10)],  # out of draft: they claim
                          [["dev"]] * 3)  # tasks.d: one merge into dev at a time
@@ -364,15 +365,17 @@ class MattFlowTests(EndToEnd):
             self.assertIn("handed_in", [e["event"] for e in json.loads(self.run_echo("tasks", "log", str(tid), "--json"))])
             self.assertIsNone(got[tid]["handed_in"])
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
-        # the tests (2, 5), the tests after the merge (9) and the landing (10) run no model
+        # the tests (3, 6), the tests after the merge (9) and the landing (10) run no model; the check (2) asks for
+        # changes, the tests run and the work gets one answer, the check reviews the changed work again
         self.assertEqual([(c["task"], c["resume"]) for c in calls],
-                         [(1, False), (1, True), (3, False), (1, True), (3, False), (4, False), (4, True),
-                          (6, False), (7, False)])  # merge-dev (8): a clean merge, the script's, no agent
+                         [(1, False), (1, True), (2, False), (1, True), (2, False), (4, False), (4, True),
+                          (5, False), (7, False)])  # merge-dev (8): a clean merge, the script's, no agent
         self.assertIn("no conflicts", got[8]["fields"]["mechanical"])
         w1 = [c for c in calls if c["task"] == 1]
         self.assertIn("An empty password.", w1[1]["prompt"])
-        self.assertIn("I'd rather name the handler login.", w1[2]["prompt"])
-        self.assertIn("owner notes", [x["name"] for x in got[1]["sections"]])  # CHANGES went there
+        self.assertIn("asks for changes:\nI'd rather name the handler login.", w1[2]["prompt"])  # one answer:
+        self.assertIn("The automatic system also ran your tests: they pass.", w1[2]["prompt"])  # the check's, the tests'
+        self.assertNotIn("answer", [x["name"] for x in got[1]["sections"]])  # answered: it went once the work passed
         self.assertEqual(len({c["cwd"] for c in w1}), 1)  # the same slot all along
         self.assertIn("the session cache is global", calls[5]["prompt"])
         self.assertIn(".gitignore", calls[6]["prompt"])  # the uncommitted file went back to the agent
@@ -398,7 +401,7 @@ class MattFlowTests(EndToEnd):
                                capture_output=True, text=True).stdout.split()
         self.assertTrue({"task1.txt", "test_task1.txt", "task4.txt"} <= set(files))
         self.assertEqual("dev-only.txt" in files, self.DEV != "main")
-        self.assertEqual(got[3]["fields"]["rounds"], 2)
+        self.assertEqual((got[2]["fields"]["rounds"], got[2]["fields"]["changes"]), (2, 1))
         self.assertEqual(got[1]["fields"]["merged"], True)
         heads = subprocess.run(["git", "-C", str(self.origin), "branch", "--list", "chain/*"], capture_output=True,
                                text=True).stdout
@@ -438,7 +441,7 @@ class MattFlowHumanCheckTests(EndToEnd):
                          dict.fromkeys(range(1, made["end"] + 1), "done"))
         self.assertEqual(self.task(check)["type"], "owner-check")
         names = [s["name"] for s in self.task(work)["sections"]]
-        self.assertIn("owner notes", names)
+        self.assertNotIn("owner notes", names)  # an answer of before matt-flow 39: it went with the new one
         self.assertNotIn("human check", names)
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
         self.assertIn(check, {c["task"] for c in calls if c["type"] == "owner-check"})  # ran as the owner check
@@ -721,54 +724,59 @@ class GroupNoteTests(unittest.TestCase):
 
 
 class TestsStepTests(unittest.TestCase):
-    """The tests step: the task's own tests (`--task`: its chain's by the owner catalog), then FAST, the project's fast
-    and medium tests (nothing added by file), or the agent's pick."""
+    """The tests step, after the owner check: the task's own tests (`--task`: its chain's by the owner catalog), then
+    FAST, the project's fast and medium tests (nothing added by file), or the agent's pick; then one answer to the
+    work (the check's notes and the failures), or the PR merged when there is nothing to change."""
 
     def setUp(self):
         self.flow = load_flow()
-        self.suites, self.reds, self.codes, self.prs = [], [], [], []
-        self.work = {"id": 7, "fields": {"slot": "slot", "chain": "chain/x"}, "sections": []}
-        self.flow.tasks = lambda *a: ({"id": 8, "fields": {"work": 7}, "sections": []} if a[:2] == ("show", "8")
+        self.suites, self.backs, self.codes, self.prs, self.accepted = [], [], [], [], []
+        self.work = {"id": 7, "fields": {"slot": "slot", "chain": "chain/x", "check": 9}, "sections": []}
+        self.check = {"id": 9, "status": "done", "fields": {"work": 7, "rounds": 1},
+                      "sections": [{"name": "opinion", "text": "OK"}]}
+        self.flow.tasks = lambda *a: ({"id": 8, "fields": {"work": 7, "check": 9}, "sections": []} if a[:2] == ("show", "8")
+                                      else self.check if a[:2] == ("show", "9")
                                       else self.work if a[0] == "show" else None)
         self.flow.has_tests = lambda: True
         self.flow.config = lambda: {}
         self.flow.chain_base = lambda cwd, chain: f"origin/{chain}"
         self.flow.group_note = lambda *a: None
         self.flow.suite = lambda cwd, *select, **kw: self.suites.append((select, kw)) or (self.codes.pop(0), "out")
-        self.flow.red = lambda task, work, name, text: self.reds.append((name, text))
+        self.flow.back_to_work = lambda task, work, check, changes, failed: self.backs.append((changes, failed))
         self.flow.open_pr = lambda *a, **k: self.prs.append(a) and None
+        self.flow.accept = lambda work: self.accepted.append(work["id"])
 
     def step(self, *codes: int) -> None:
         self.codes = list(codes)
         self.flow.run_tests(8)
 
-    def test_own_tests_then_fast_then_the_pr(self):
+    def test_own_tests_then_fast_then_the_pr_merged(self):
         self.step(0, 0)
         self.assertEqual(self.suites, [
             (("--task",), {"base": "origin/chain/x", "budget": 300.0, "never": ()}),  # every speed, its own
             (("--not", "slow", "--not", "very-slow"),  # FAST: the rest; nothing added by the files it edited
              {"base": "origin/chain/x", "budget": 300.0, "never": (), "whole": True})])
-        self.assertEqual((self.reds, len(self.prs)), ([], 1))
+        self.assertEqual((self.backs, len(self.prs), self.accepted), ([], 1, [7]))
 
     def test_own_tests_over_the_budget_go_back_to_the_agent_and_fast_waits(self):
         self.step(self.flow.OVER)
         self.assertEqual(len(self.suites), 1)
-        ((name, text),) = self.reds
-        self.assertEqual(name, "tests")
-        self.assertIn("The tests of your task took over 300s together and were killed. Make them faster", text)
+        ((changes, failed),) = self.backs
+        self.assertEqual(changes, "")
+        self.assertIn("The tests of your task took over 300s together and were killed. Make them faster", failed)
+        self.assertEqual((self.prs, self.accepted), ([], []))
 
     def test_fast_over_the_budget_is_not_the_task_s_the_agent_picks_within_180s(self):
         self.step(0, self.flow.OVER)
-        ((name, text),) = self.reds
-        self.assertEqual(name, "pick tests")
-        self.assertIn("that is not your fault", text)
-        self.assertNotIn("edited", text)
-        self.assertIn("they must run within 180s", text)
+        ((_, failed),) = self.backs
+        self.assertIn("that is not your fault", failed)
+        self.assertNotIn("edited", failed)
+        self.assertIn("they must run within 180s", failed)
         self.work["fields"]["tests_pick"] = ["fake:b1", "fake:b2"]
-        self.suites, self.reds = [], []
+        self.suites, self.backs = [], []
         self.step(0, 0)
         self.assertEqual(self.suites[1], (("--id", "fake:b1", "--id", "fake:b2"), {"budget": 180.0, "whole": True}))
-        self.assertEqual(self.reds, [])
+        self.assertEqual(self.backs, [])
 
     def test_other_tests_red_go_to_an_arc_task_with_the_arc_bundle(self):
         """Not the work's own tests: ARC checks them on the commit the work started from; without the bundle: red."""
@@ -779,11 +787,12 @@ class TestsStepTests(unittest.TestCase):
         self.flow.arc_on = lambda: True
         self.step(0, 1)
         self.assertEqual([(t, b, i) for t, b, i, _ in arcs], [(8, "origin/chain/x", ["fake:b1", "fake:b2"])])
-        self.assertEqual((self.reds, self.prs), ([], []))
+        self.assertEqual((self.backs, self.prs), ([], []))
         self.flow.arc_on = lambda: False
         outs[:] = ["", "failed: fake:b2"]
         self.step(0, 1)
-        self.assertEqual([n for n, _ in self.reds], ["other tests"])
+        ((_, failed),) = self.backs
+        self.assertIn("other tests of the project fail now", failed)
         self.assertEqual(len(arcs), 1)
 
     def test_a_work_given_tests_runs_only_its_own(self):
@@ -791,13 +800,83 @@ class TestsStepTests(unittest.TestCase):
         self.work["fields"]["repair_tests"] = ["fake:b1"]
         self.step(0)
         self.assertEqual(self.suites, [(("--task",), {"base": "origin/chain/x", "budget": 300.0, "never": ()})])
-        self.assertEqual((self.reds, len(self.prs)), ([], 1))
+        self.assertEqual((self.backs, len(self.prs)), ([], 1))
+
+    def test_the_check_s_changes_and_the_failures_go_back_as_one_answer(self):
+        self.check["sections"] = [{"name": "opinion", "text": "CHANGES\nI'd rather name the handler login."}]
+        self.step(1)
+        ((changes, failed),) = self.backs
+        self.assertEqual(changes, "I'd rather name the handler login.")
+        self.assertIn("The tests of your task fail", failed)
+        self.backs = []
+        self.step(0, 0)  # green, the changes alone: back all the same, no PR
+        self.assertEqual(self.backs, [("I'd rather name the handler login.", "")])
+        self.assertEqual((self.prs, self.accepted), ([], []))
+
+    def test_the_check_s_changes_go_back_at_most_three_times(self):
+        self.check["sections"] = [{"name": "opinion", "text": "CHANGES\nStill not right."}]
+        self.check["fields"]["changes"] = self.flow.MAX_ROUNDS
+        self.step(0, 0)
+        self.assertEqual((self.backs, self.accepted), ([], [7]))
+
+    def test_the_tests_wait_for_the_owner_check(self):
+        self.work["status"] = "done"
+        self.check["status"] = "open"
+        self.assertEqual(self.flow.prepare_tests({"task": {"id": 8, "fields": {"work": 7, "check": 9}}}),
+                         {"wait": "the owner check #9 is open"})
+
+
+class AnswerTests(unittest.TestCase):
+    """The one answer the work gets after its owner check and its tests."""
+
+    def setUp(self):
+        self.flow = load_flow()
+        self.calls = []
+        self.flow.tasks = lambda *a: self.calls.append(a)
+
+    def test_the_check_s_notes_on_top_the_tests_below_and_the_order_of_the_fixes(self):
+        text = self.flow.answer("Name it login.", "The tests of your task fail. out")
+        self.assertTrue(text.startswith("The owner check of your work (a teammate who will own this code) asks for "
+                                        "changes:\nName it login."))
+        self.assertIn("\n\nThe automatic system also ran your tests:\nThe tests of your task fail. out", text)
+        self.assertIn("Rework what the owner check asks first, then fix the tests against the new code", text)
+        self.assertLess(text.index("Name it login."), text.index("also ran your tests"))
+
+    def test_one_side_alone(self):
+        self.assertEqual(self.flow.answer("Name it login.", ""), "The owner check of your work (a teammate who will "
+                         "own this code) asks for changes:\nName it login.\n\nThe automatic system also ran your "
+                         "tests: they pass.")
+        text = self.flow.answer("", "red")
+        self.assertTrue(text.startswith("The owner check of your work found nothing to change."))
+        self.assertNotIn("Rework", text)
+
+    def test_back_to_work_sends_one_section_and_opens_the_check_then_the_tests(self):
+        work = {"id": 7, "sections": [{"name": "owner notes", "text": "old"}], "fields": {}}
+        check = {"id": 9, "fields": {"changes": 1}}
+        task = {"id": 8, "status": "work", "fields": {"rounds": 4}}
+        self.flow.back_to_work(task, work, check, "Name it login.", "red")
+        self.assertEqual([c[:3] for c in self.calls], [
+            ("field", "8", "rounds"), ("field", "9", "changes"), ("section", "7", "owner notes"),
+            ("section", "7", "answer"), ("move", "7", "repeat"), ("move", "9", "open"), ("move", "8", "open")])
+        self.assertEqual((self.calls[0][3], self.calls[1][3]), ("5", "2"))
+        self.assertIn("Name it login.", self.calls[3][3])
+
+    def test_too_many_red_rounds_block_the_tests_task(self):
+        task = {"id": 8, "status": "work", "fields": {"rounds": self.flow.MAX_TEST_ROUNDS - 1}}
+        self.flow.back_to_work(task, {"id": 7, "sections": [], "fields": {}}, {"id": 9, "fields": {}}, "", "red")
+        self.assertEqual(self.calls[-1][:3], ("move", "8", "blocked"))
+        self.assertNotIn(("move", "7", "repeat"), self.calls)
+
+    def test_a_chain_of_the_old_shape_is_refused_with_the_command_that_turns_it_round(self):
+        with self.assertRaises(self.flow.FlowError) as e:
+            self.flow.check_of({"id": 8}, {"id": 7, "fields": {}})
+        self.assertIn("python _echo/echo.py run mattflow reshape", str(e.exception))
 
 
 class ArcStepTests(unittest.TestCase):
     """matt-flow as ARC's first user: the tests task hands the other tests that failed to an ARC task in its place;
-    the ARC task's callback sends the work back for those that passed before its change and marks the others perma
-    red; a new tests task runs once the work is done again."""
+    the ARC task's callback sends the work back for those that passed before its change (with the owner check's
+    notes, one answer) and marks the others perma red; a new tests task runs once the work is done again."""
 
     def setUp(self):
         self.flow = f = load_flow()
@@ -805,9 +884,11 @@ class ArcStepTests(unittest.TestCase):
         self.answer = types.SimpleNamespace(returncode=0, stdout="", stderr="")
         self.shown = {
             7: {"id": 7, "title": "Login", "status": "done", "labels": ["chain:x"], "sections": [],
-                "fields": {"slot": "slot7", "chain": "chain/x", "tests": 8}},
+                "fields": {"slot": "slot7", "chain": "chain/x", "tests": 8, "check": 9}},
             8: {"id": 8, "title": "Tests: Login", "labels": ["chain:x"], "sections": [],
-                "fields": {"chain": "chain/x", "work": 7, "priority": 2, "rounds": 1}}}
+                "fields": {"chain": "chain/x", "work": 7, "check": 9, "priority": 2, "rounds": 1}},
+            9: {"id": 9, "status": "done", "sections": [{"name": "opinion", "text": "OK"}], "fields": {"work": 7}},
+            31: {"id": 31, "status": "open", "sections": [], "fields": {"rounds": 1}}}
         f.tasks = self.tasks
         f.echo = lambda *a, **k: self.echoes.append((a, k)) or self.answer
         f.git = lambda *a, **k: self.gits.append(a) or "c1ea2c0mmit"
@@ -846,15 +927,19 @@ class ArcStepTests(unittest.TestCase):
         self.assertEqual(kw["cwd"], Path("slot7"))
         self.assertEqual(self.gits[0], ("add", "_echo/tests/perma_red.json"))
         self.assertEqual(self.gits[1][:3], ("commit", "-q", "-m"))
-        back = [c for c in self.calls if c[:3] == ("section", "7", "other tests")]
+        back = [c for c in self.calls if c[:3] == ("section", "7", "answer")]
+        self.assertIn("The owner check of your work found nothing to change.", back[0][3])
         self.assertIn("pass without it", back[0][3])
         self.assertIn("fake:b1", back[0][3])
+        self.assertNotIn("fake:b2", back[0][3])  # perma red: never the agent's
         self.assertIn(("move", "7", "repeat"), self.calls)
+        self.assertIn(("move", "9", "open"), self.calls)  # the check reviews the changed work first
         spawn = next(c for c in self.calls if c[0] == "spawn")
         self.assertEqual(spawn[1:5], ("30", "Tests: Login", "--type", "tests"))
         fields = dict(spawn[i + 1].split("=", 1) for i, x in enumerate(spawn) if x == "--field")
         self.assertEqual({k: json.loads(v) for k, v in fields.items()},
-                         {"chain": "chain/x", "work": 7, "priority": 2, "rounds": 2})
+                         {"chain": "chain/x", "work": 7, "check": 9, "priority": 2, "rounds": 1})
+        self.assertIn(("field", "31", "rounds", "2"), self.calls)
         self.assertIn(("field", "7", "tests", "31"), self.calls)
         self.assertIn("perma red", said)
 
@@ -863,6 +948,14 @@ class ArcStepTests(unittest.TestCase):
         self.assertNotIn(("move", "7", "repeat"), self.calls)
         spawn = next(c for c in self.calls if c[0] == "spawn")
         self.assertIn("rounds=1", spawn)
+
+    def test_none_the_work_s_but_the_check_asks_for_changes_goes_back_with_them(self):
+        self.shown[9]["sections"] = [{"name": "opinion", "text": "CHANGES\nName it login."}]
+        self.result(**{"fake:b2": "failed"})
+        back = [c for c in self.calls if c[:3] == ("section", "7", "answer")]
+        self.assertIn("Name it login.", back[0][3])
+        self.assertIn("they pass", back[0][3])
+        self.assertNotIn(("field", "31", "rounds", "2"), self.calls)  # no red round
 
     def test_a_tests_task_waits_while_its_work_is_back_with_the_agent(self):
         self.shown[7]["status"] = "repeat"
@@ -969,17 +1062,20 @@ class MattFlowTestsTests(TestsBundleEndToEnd):
                                                                     "body": "x"}]}),
                         encoding="utf-8")
         made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
-        self.assertEqual((made["tasks"]["a"], made["end"]), ({"work": 1, "tests": 2, "check": 3}, 4))
+        self.assertEqual((made["tasks"]["a"], made["end"]), ({"work": 1, "check": 2, "tests": 3}, 4))
         self.run_echo("tasks", "release", "4")
         log = self.run_echo("runner", "start", "--once")
 
         self.assertEqual({t: self.task(t)["status"] for t in range(1, 5)}, dict.fromkeys(range(1, 5), "done"), log)
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([(c["task"], c["resume"]) for c in calls], [(1, False), (1, True), (3, False), (4, False)])
-        self.assertIn("The tests of your task fail", calls[1]["prompt"])  # red: back to the same session
-        self.assertIn("t1", calls[1]["prompt"])
-        self.assertIn("(fast and medium) run, within 600s", calls[3]["prompt"])
-        self.assertNotIn("slow tests", calls[3]["prompt"])
+        # the check (2), then the tests (3): red, back to the same session; the check again, the tests green
+        self.assertEqual([(c["task"], c["resume"]) for c in calls],
+                         [(1, False), (2, False), (1, True), (2, False), (4, False)])
+        self.assertIn("found nothing to change", calls[2]["prompt"])
+        self.assertIn("The tests of your task fail", calls[2]["prompt"])
+        self.assertIn("t1", calls[2]["prompt"])
+        self.assertIn("(fast and medium) run, within 600s", calls[4]["prompt"])
+        self.assertNotIn("slow tests", calls[4]["prompt"])
         # the task's tests twice (red, green; its very-slow one too), the project's but slow once; at the chain's
         # end its tests but slow and very-slow (t1: passed on the same code, not run again), then the filler: the
         # tests left but very-slow, shuffled, in one call; s1 failed there and ran again alone
@@ -999,8 +1095,8 @@ class MattFlowTestsTests(TestsBundleEndToEnd):
         filler = next(s["text"] for s in end["sections"] if s["name"] == "filler")
         self.assertIn(f"failed: fake:s1: draft task #{draft['id']}", filler)
         self.assertEqual(end["fields"]["filled"], head)
-        self.assertEqual(self.task(2)["fields"]["rounds"], 1)
-        self.assertNotIn("tests", [s["name"] for s in self.task(1)["sections"]])
+        self.assertEqual(self.task(3)["fields"]["rounds"], 1)
+        self.assertEqual([s for s in ("tests", "answer") if s in [x["name"] for x in self.task(1)["sections"]]], [])
         note = next(s["text"] for s in self.task(1)["sections"] if s["name"] == "group cost")  # a note, no red
         self.assertIn("A note, not a failure", note)
         self.assertIn("fake:g1: 3.0s wall, 0.1s in its 1 test, 2.9s overhead", note)
@@ -1037,8 +1133,9 @@ class MattFlowTestsBudgetTests(TestsBundleEndToEnd):
 
         self.assertEqual({t: self.task(t)["status"] for t in range(1, 5)}, dict.fromkeys(range(1, 5), "done"), log)
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([(c["task"], c["resume"]) for c in calls], [(1, False), (1, True), (3, False), (4, False)])
-        self.assertIn("took over 4s and were killed; that is not your fault", calls[1]["prompt"])
+        self.assertEqual([(c["task"], c["resume"]) for c in calls],
+                         [(1, False), (2, False), (1, True), (2, False), (4, False)])
+        self.assertIn("took over 4s and were killed; that is not your fault", calls[2]["prompt"])
         self.assertEqual(self.task(1)["fields"]["tests_pick"], ["fake:b1"])
         self.assertNotIn("pick tests", [s["name"] for s in self.task(1)["sections"]])
         # the task's tests; the project's (killed in z1); the picked one; the chain's filler (z1 awake there)
@@ -3588,6 +3685,62 @@ class MattFlowKeysTests(unittest.TestCase):
         self.store.move(release, "dropped")
         self.assertEqual(self.take(), [old])
         self.assertEqual(self.waits(other), f"waits for dev held by #{old}")
+
+
+class ReshapeTests(unittest.TestCase):
+    """`mattflow reshape`: a chain planned before matt-flow 39 (work, tests, owner check) turned round to work, owner
+    check, tests: the same graph a plan makes now; a tests task done while its check is not runs again."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name).resolve()
+        git(self.repo, "init", "-q", "-b", "main")
+        install(SOURCE, self.repo, ["matt-flow"])
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tiers": {
+            t: {"agent": "claude", "model": "m-" + t} for t in ("junior", "middle", "senior")}}), encoding="utf-8")
+
+    def run_echo(self, *args) -> str:
+        env = {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE")}
+        r = subprocess.run([sys.executable, "_echo/echo.py", "run", *args], cwd=self.repo, capture_output=True,
+                           text=True, encoding="utf-8", env=env, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def task(self, tid: int) -> dict:
+        return json.loads(self.run_echo("tasks", "show", str(tid), "--json"))
+
+    def test_an_old_chain_is_turned_round_and_its_tests_wait_for_the_check(self):
+        (self.repo / "plan.json").write_text(json.dumps({"name": "login", "unit": "u", "tasks": [
+            {"key": "api", "title": "Login API", "tier": "middle"},
+            {"key": "form", "title": "Login form", "tier": "junior", "after": ["api"]}]}), encoding="utf-8")
+        made = json.loads(self.run_echo("mattflow", "plan", "plan.json"))
+        self.assertEqual(made["tasks"], {"api": {"work": 1, "check": 2, "tests": 3},
+                                         "form": {"work": 4, "check": 5, "tests": 6}})
+        new = {t: self.task(t)["deps"] for t in range(1, 8)}
+        # the graph matt-flow 38 planned: work -> tests -> check; what came after waited for the check
+        for w, h, ts in ((1, 2, 3), (4, 5, 6)):
+            for args in ((h, w, "--remove"), (ts, h, "--remove"), (ts, w), (h, ts)):
+                self.run_echo("tasks", "dep", *map(str, args))
+            for t in (w, ts):
+                self.run_echo("tasks", "field", str(t), "check", "--remove")
+        for args in ((4, 3, "--remove"), (4, 2), (7, 3, "--remove"), (7, 6, "--remove"), (7, 2), (7, 5)):
+            self.run_echo("tasks", "dep", *map(str, args))
+        self.assertEqual([self.task(t)["deps"] for t in (2, 3, 4, 7)], [[3], [1], [2], [2, 5]])
+        self.run_echo("tasks", "release", "7")
+        for t in (1, 3):  # the api's work handed in and its tests passed; its check had not run yet
+            for to in ("work", "done"):
+                self.run_echo("tasks", "move", str(t), to)
+
+        out = self.run_echo("mattflow", "reshape")
+        self.assertIn("#1: owner check #2, then tests #3 (open again)", out)
+        self.assertIn("#4: owner check #5, then tests #6", out)
+        self.assertEqual({t: self.task(t)["deps"] for t in range(1, 8)}, new)
+        self.assertEqual([self.task(t)["fields"]["check"] for t in (1, 3, 4, 6)], [2, 2, 5, 5])
+        self.assertEqual([self.task(t)["status"] for t in (1, 2, 3)], ["done", "open", "open"])
+        chain = next(c for c in json.loads(self.run_echo("tasks", "chains", "--json")) if c["root"] == 7)
+        self.assertEqual(chain["mode"], "static")  # static again after the rewiring
+        self.assertIn("no chain of the old shape", self.run_echo("mattflow", "reshape"))  # once is enough
 
 
 if __name__ == "__main__":

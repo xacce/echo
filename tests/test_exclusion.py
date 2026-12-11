@@ -415,9 +415,9 @@ class RunnerProcessExclusionTests(unittest.TestCase):
     setUp, configure, env, echo, tasks, task, add, wait = (
         _borrowed.setUp, _borrowed.configure, _borrowed.env, _borrowed.echo, _borrowed.tasks, _borrowed.task,
         _borrowed.add, _borrowed.wait)
-    calls, events_now, slow_type, holding, status, bg = (
-        _borrowed.calls, _borrowed.events_now, _borrowed.slow_type, _borrowed.holding, _borrowed.status,
-        _borrowed.bg)
+    calls, events_now, type_script, slow_type, holding, status, bg = (
+        _borrowed.calls, _borrowed.events_now, _borrowed.type_script, _borrowed.slow_type, _borrowed.holding,
+        _borrowed.status, _borrowed.bg)
 
     def test_a_task_waits_for_a_key_held_until_the_holder_s_finish_ends(self):
         self.slow_type()
@@ -427,8 +427,7 @@ class RunnerProcessExclusionTests(unittest.TestCase):
         self.tasks("release", "2")
         p = self.bg()
         self.wait(lambda: self.holding(), "the finish of A to start")
-        t = self.task(1)  # handed in by its agent: in work until its finish passed (tasks 17)
-        self.assertEqual((t["status"], bool(t["handed_in"])), ("work", True))
+        self.assertEqual(self.task(1)["status"], "done")  # done by its agent; its finish still runs
         self.wait(lambda: "excluded" in self.events_now(2), "B to be held back")
         self.assertIn("waits for db held by #1", self.tasks("show", "2"))
         self.assertEqual(self.status()["exclusive"][0]["waiting"], [2])

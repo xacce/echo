@@ -421,6 +421,21 @@ class TestsBundleTests(unittest.TestCase):
         self.assertEqual(self.ran()[-1], "t1 t2")  # b1 passed already
         self.assertEqual(self.run_tests("check").returncode, 0)
 
+    def test_list_says_the_last_run_and_its_commit(self):
+        self.commit("more.fake", "t1\n")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)
+        self.commit("code.txt")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)
+        records = [json.loads(line) for line in (self.repo / ".git/echo-tests/runs.jsonl").read_text().splitlines()]
+        last = [r for r in records if r.get("test") == "fake:t1"][-1]
+        got = json.loads(self.run_tests("list", "--json", "--id", "fake:t1").stdout)[0]
+        self.assertEqual((got["last_run"], got["last_commit"], got["last_result"], got["last_filler"]),
+                         (last["at"], last["commit"], "passed", False))
+        self.assertIn(f"last {last['at']} (passed) at {last['commit'][:10]}", self.run_tests("list").stdout)
+        never = json.loads(self.run_tests("list", "--json", "--id", "fake:b1").stdout)[0]
+        self.assertEqual((never["last_run"], never["last_commit"], never["last_result"], never["last_filler"]),
+                         (None, None, None, False))
+
     def test_a_journal_of_other_record_kinds_does_not_break_the_run(self):
         journal = self.repo / ".git/echo-tests/runs.jsonl"
         journal.parent.mkdir(parents=True, exist_ok=True)
@@ -733,7 +748,11 @@ class TestsBundleTests(unittest.TestCase):
         fix = self.description(drafts["fix test fake:t3"]["id"])
         self.assertIn("run again alone right after, it failed too", fix)
         self.assertIn("run tests run --id fake:t3 --force", fix)
-        self.assertIn("stale, 2 runs (1 filler)", self.run_tests("list", "--id", "fake:t1").stdout)
+        self.assertIn("stale, 2 runs (1 filler)  actuality 1 on main  last",
+                      self.run_tests("list", "--id", "fake:t1").stdout)
+        got = json.loads(self.run_tests("list", "--json", "--id", "fake:t1").stdout)[0]
+        self.assertEqual((got["last_result"], got["last_filler"]), ("passed", True))
+        self.assertIn("(passed, filler)", self.run_tests("list", "--id", "fake:t1").stdout)
         # a filler record proves nothing and fails nothing: check reads the tests as if the filler never ran
         self.assertIn("fake:t3: stale", self.run_tests("check", "--id", "fake:t3").stdout)
         self.assertEqual(self.run_tests("check", "--id", "fake:b1").returncode, 0)

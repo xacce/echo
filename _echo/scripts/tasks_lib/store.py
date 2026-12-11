@@ -542,6 +542,41 @@ class Store:
                       deps=list(deps), fields=fields or {})
         return tid
 
+    def spawn(self, tid: int, title: str, type_: str = "task", labels=(), areas=(), fields=None) -> tuple[int, bool]:
+        """A task made on the fly by `tid` (its own run, or a script with no scope, as a type's script): the new one
+        depends on `tid` and takes its place, so what waited for `tid` waits for the new one; a chain `tid` heads is
+        headed by the new one (its mode, suspension, sync, keys). Allowed in a static chain too: the plan does not
+        grow, the step does. Returns the new id and whether it opens at once (`tid` is in a chain going)."""
+        task = self._writable(tid)
+        if self.scope is not None and self.scope != tid:
+            raise TaskError(f"task {tid}: only its own run spawns from it; you work on task {self.scope}")
+        if task["status"] in FINISHED:
+            raise TaskError(f"task {tid} is {task['status']}: a finished task spawns nothing")
+        if self.is_backlog(tid):
+            raise TaskError(f"task {tid} is a backlog item: it spawns nothing")
+        for k, v in (fields or {}).items():
+            check_field(k, v)
+        live = [r for r in self.live_chains() if tid in self.members(r)]
+        t = now()
+        with self.db:
+            new = self.db.execute("INSERT INTO tasks (type, title, status, created, updated, origin) "
+                                  "VALUES (?,?,?,?,?,?)", (type_, title, START, t, t, tid)).lastrowid
+            self.db.executemany("INSERT OR IGNORE INTO labels VALUES (?,?)", [(new, x) for x in labels])
+            self.db.executemany("INSERT OR IGNORE INTO areas VALUES (?,?)", [(new, x) for x in areas])
+            self.db.executemany("INSERT OR REPLACE INTO fields VALUES (?,?,?)",
+                                [(new, k, json.dumps(v, ensure_ascii=False)) for k, v in (fields or {}).items()])
+            waiting = [r[0] for r in self.db.execute("SELECT task FROM deps WHERE on_task=?", (tid,))]
+            self.db.execute("UPDATE deps SET on_task=? WHERE on_task=?", (new, tid))
+            self.db.execute("INSERT INTO deps VALUES (?,?)", (new, tid))
+            heads = self.db.execute("SELECT 1 FROM chains WHERE root=?", (tid,)).fetchone() is not None
+            if heads:
+                for table in ("chains", "suspended", "syncs", "chain_keys", "joined"):
+                    self.db.execute(f"UPDATE {table} SET root=? WHERE root=?", (new, tid))
+            self._log(new, "created", type=type_, title=title, labels=list(labels), areas=list(areas), deps=[tid],
+                      fields=fields or {}, spawned_by=tid)
+            self._log(tid, "spawned", task=new, took_over=waiting, chain=bool(heads))
+        return new, bool(live)
+
     def edit(self, tid: int, title: str | None = None, type_: str | None = None) -> None:
         self._writable(tid)
         with self.db:

@@ -78,7 +78,7 @@ touching it, are refused. A dynamic chain takes them; a task added to it starts 
 Spawn: a running task hands part of its step to a new task: `spawn ID TITLE`. What waited for ID waits for the new one,
 which depends on ID; a chain ID heads is headed by the new one (mode, suspension, sync, exclusion keys); the keys go on
 along the dependency as always. Allowed in a static chain: the plan does not grow, the step does. The new task opens at
-once when ID is in a chain going, else it is a draft. ID then finishes as usual (e.g. the merge script spawns the agent
+once when ID is in a chain going or is not a draft, else it is a draft. ID then finishes as usual (e.g. the merge script spawns the agent
 that resolves what it could not, and completes itself).
 A suspended chain: the runner starts no task of it and no next step (a task running finishes its current step, then
 waits); statuses stay as they are. `list` and `show` mark its tasks `suspended`. A task in several suspended chains

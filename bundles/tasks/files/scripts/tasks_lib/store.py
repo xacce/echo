@@ -546,7 +546,8 @@ class Store:
         """A task made on the fly by `tid` (its own run, or a script with no scope, as a type's script): the new one
         depends on `tid` and takes its place, so what waited for `tid` waits for the new one; a chain `tid` heads is
         headed by the new one (its mode, suspension, sync, keys); a chain `tid` syncs is synced by the new one. Allowed
-        in a static chain too: the plan does not grow, the step does. Returns the new id and whether it opens at once (`tid` is in a chain going)."""
+        in a static chain too: the plan does not grow, the step does. Returns the new id and whether it opens at once
+        (`tid` is in a chain going, or is not a draft: a sync, any task the runner runs)."""
         task = self._writable(tid)
         if self.scope is not None and self.scope != tid:
             raise TaskError(f"task {tid}: only its own run spawns from it; you work on task {self.scope}")
@@ -576,7 +577,7 @@ class Store:
             self._log(new, "created", type=type_, title=title, labels=list(labels), areas=list(areas), deps=[tid],
                       fields=fields or {}, spawned_by=tid)
             self._log(tid, "spawned", task=new, took_over=waiting, chain=bool(heads))
-        return new, bool(live)
+        return new, bool(live) or task["status"] != START
 
     def edit(self, tid: int, title: str | None = None, type_: str | None = None) -> None:
         self._writable(tid)

@@ -39,7 +39,7 @@ runner to run it; the runner walks the graph, calling each task's type script ar
   one, and a chain ID heads is headed by it (the `chains`, `suspended`, `syncs`, `chain_keys` and `joined` rows move);
   a chain ID syncs waits for the new one (its `syncs` row moves).
   It works in a static chain too: the plan does not grow, one step is split. The new task opens at once when ID is in
-  a chain going (else a draft); its origin is ID, so ID's run may change it. Membership, suspension and exclusion keys
+  a chain going or is not a draft (else a draft); its origin is ID, so ID's run may change it. Membership, suspension and exclusion keys
   follow from the dependency by the usual rules. ID is then finished as usual. First consumer: the merge script
   (`merge-dev`) merges what it can by itself and spawns an agent task for the rest; a `sync` does the same.
 - **Suspended chains**: `run tasks chain ID suspend|resume` (ID: the root or any task of the chain) puts a whole
@@ -203,6 +203,10 @@ slots, git or PRs.
   tier by the files left (`tiers`, `default`, `escalate_hunks`); no person involved (docs/design/release-flow.md).
 - `sync`: the same script merges dev into the chain's branch and its tasks' branches by those rules, commits and
   refreshes the echo copy; all merged, no agent; else an agent sync task it spawns takes the folders as they are.
+- The merge rail (matt-flow): a type that merges gives the rail one callback, what it merges into which folder;
+  the rail settles it by the rules, ends the task without an agent when nothing is left, else (or when its finish
+  sends it back) spawns an agent task of the same type with every field, the notes and a `merge plan`. Tasks that
+  name the merge follow its `resolved_by`. merge-dev and sync ride it.
 
 Wording rule: what the working agent sees never says "critic", "reviewer", "review stage", "acceptance test"
 and the like, and the test wishes are never presented as hidden or as a check on the agent. Words: "test

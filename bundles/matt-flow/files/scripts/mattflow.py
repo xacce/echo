@@ -60,8 +60,8 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   tests (`--task` against the dev branch, named as the base), fast and medium only, within budget_end (600 s). A run
   whose only failures are too-slow runs those again alone, one by one (other tasks run beside the hand-in: a time
   under that load is no verdict), while at least RERUN_FLOOR of budget_end is left; passed alone counts as green.
-  Too-slow alone too, or no time left for it: back to the agent (it may be load), 3 times, then blocked. Over budget_end: back to the agent to make them faster
-  (the chain owns its tests), 3 times, then blocked for a person. Red: back to it (99 rounds, as before: blocked).
+  Too-slow alone too, or no time left for it: back to the agent (it may be load). Over budget_end: back to the
+  agent to make them faster (the chain owns its tests). Red: back to it (99 rounds, as before: blocked).
   Green: the filler (`run tests run --fill`, the same selection) gets the time left, but at least 3 tests, so the
   hand-in may run past budget_end by their time; each test it lists to fix (failed, order-dependent, flaky, too-slow)
   becomes a draft task with the commit, the tier middle and the chain's label (a label only, no dependency); a task
@@ -78,7 +78,7 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   side added must still be there; a file the agent names in `changed_on_purpose` is spared), or back to the agent.
   Dev is fetched again before the tests and after them: what came in meanwhile is merged (conflicts: back to the
   agent) and tested. The tests run when the merge moved the chain, under chain-end's rules (budget_end, too-slow
-  alone, the rounds); the filler only when the agent changed something. They are `--task`: the tests the chain owns
+  alone); the filler only when the agent changed something. They are `--task`: the tests the chain owns
   (its tasks' catalog files); a dev test over code the chain changed runs only when the filler picks it. Then the branch is pushed
   and the PR squash-merged (merge-dev's result as the body; `--match-head-commit`: only the commit tested lands; dev
   moving after the last fetch is closed only by branch protection, "require branches to be up to date"). Refused:
@@ -102,8 +102,8 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   very-slow too: three runs, one budget_release, 1800 s); a very-slow test not tagged `staging` never. No tests
   bundle, no test run, a test left unmeasured: blocked, never green; what ran goes into the section `gate`. Only
   too-slow: each runs again alone (as at the hand-in; the budget running out meanwhile is over it); still too-slow:
-  back, 3 times, then blocked. Over budget_release: back to the agent (maybe load: it says so; tests never measured
-  before named; the costliest groups shown) to make the tests faster in its slot and commit, 3 times, then blocked.
+  back. Over budget_release: back to the agent (tests never measured before named; the costliest groups shown) to
+  make the tests faster in its slot and commit.
   Red: back, 5 times, then blocked (a blocked count starts again). Green: the commits the release adds to dev go into
   the section `commits` (nobody reviews them); fewer tests than at the start: blocked; else the branch becomes dev
   (pushed to origin's dev; no origin: the local dev moves on; dev moved meanwhile: merged in and tested again,
@@ -164,8 +164,6 @@ ECHO =HERE.parent / "echo.py"
 MAX_ROUNDS = 3
 MAX_PR = 5
 MAX_TEST_ROUNDS = 99  # red tests: the agent fixes them round by round (as it always was)
-MAX_OVER_ROUNDS = 3  # the chain's tests over budget_end this often: blocked, a person decides
-MAX_SLOW_ROUNDS = 3  # chain-end red only for too-slow, too-slow alone as well, this often: blocked (it may be load)
 RERUN_FLOOR = 15.0  # seconds: less left in budget_end and a too-slow test is not run again alone (the slow limit)
 TAIL = 3000  # of a tests run's output, what goes back to an agent
 NEVER = "very-slow"  # tests of this speed run here only as a work task's own tests
@@ -945,7 +943,7 @@ def finish_end(data: dict) -> None:
 def hand_in_tests(task: dict, cwd: Path, fill: bool = True) -> bool:
     """The hand-in rules (chain-end's, and merge-dev's after a merge changed the chain): the chain's tests (`--task`
     against the dev branch, named), fast and medium only, within budget_end; only too-slow: each runs again alone;
-    over the budget, too-slow alone or red: back to the agent (or blocked after their rounds). Green: the filler in
+    over the budget, too-slow alone or red: back to the agent (red: blocked after its rounds). Green: the filler in
     the time left (fill=False: none). True when green."""
     tid = str(task["id"])
     budget = float(config().get("budget_end", BUDGET_END))
@@ -958,29 +956,14 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True) -> bool:
     if rc and rc != OVER:
         rc, out, slow_only = alone(cwd, base, rc, out, left())
     if rc == OVER:
-        rounds = task["fields"].get("over_rounds", 0) + 1
-        tasks("field", tid, "over_rounds", str(rounds))
-        if rounds >= MAX_OVER_ROUNDS:
-            tasks("section", tid, "tests", out[-TAIL:])
-            tasks("move", tid, "blocked", "--reason", f"the chain's tests went over {budget:g}s {rounds} times: a "
-                  "person decides (faster tests, a larger budget_end, or fewer tests in the chain)")
-        else:
-            send_back(task["id"], "tests", f"The chain's tests (fast and medium) took over {budget:g}s together and "
-                      "were killed. The chain owns its tests: make them (or the code they run) faster, never skip or "
-                      "loosen one, commit, then move the task to done again:\n" + out[-TAIL:])
+        send_back(task["id"], "tests", f"The chain's tests (fast and medium) took over {budget:g}s together and "
+                  "were killed. The chain owns its tests: make them (or the code they run) faster, never skip or "
+                  "loosen one, commit, then move the task to done again:\n" + out[-TAIL:])
         return False
-    if rc and slow_only:  # the machine's load can do this as well as the test: a person looks on the third time
-        rounds = task["fields"].get("slow_rounds", 0) + 1
-        tasks("field", tid, "slow_rounds", str(rounds))
-        if rounds >= MAX_SLOW_ROUNDS:
-            tasks("section", tid, "tests", out[-TAIL:])
-            tasks("move", tid, "blocked", "--reason", f"the chain's tests came back only too-slow {rounds} times, "
-                  "also run alone: other tasks loading the machine can do that; a person looks first")
-        else:
-            send_back(task["id"], "tests", "The chain's tests are too-slow, also when run again alone (what each run "
-                      "gave is below). Other tasks run on this machine beside the hand-in, so this can be load: when "
-                      "the test is not slow by its code, say so in your result; it goes to a person when it comes "
-                      "back again. " + FIX + out[-TAIL:])
+    if rc and slow_only:  # the machine's load can do this as well as the test
+        send_back(task["id"], "tests", "The chain's tests are too-slow, also when run again alone (what each run "
+                  "gave is below). Other tasks run on this machine beside the hand-in, so this can be load. "
+                  + FIX + out[-TAIL:])
         return False
     if rc:
         rounds = task["fields"].get("test_rounds", 0) + 1
@@ -1903,8 +1886,8 @@ def release_tests(task: dict, cwd: Path) -> bool:
     """The release's gate: the tests not measured yet (`--unmeasured`, each once: else they count as very-slow and
     no selection runs them), every test but very-slow, every one tagged `staging` (any speed): three runs in one
     budget_release. Only too-slow: each runs again alone; the budget running out meanwhile is over the budget. Over
-    it: back to the agent to make them faster (MAX_OVER_ROUNDS, then blocked; tests never measured before are named
-    as a cause); too-slow alone too: back (MAX_SLOW_ROUNDS); red: back (MAX_RELEASE_TEST_ROUNDS). Green only with
+    it: back to the agent to make them faster (tests never measured before are named as a cause); too-slow alone
+    too: back; red: back (MAX_RELEASE_TEST_ROUNDS). Green only with
     tests run or passed on this code, none left unmeasured; what ran goes into the section `gate`. True when green."""
     tid = str(task["id"])
     if not has_tests():
@@ -1929,34 +1912,20 @@ def release_tests(task: dict, cwd: Path) -> bool:
     whole = "\n\n".join(o for o in outs if o)
     out = whole[-TAIL:]
     if rc == OVER:
-        rounds, last = round_up(task, "over_rounds", MAX_OVER_ROUNDS)
         groups = echo("tests", "groups", cwd=cwd, check=False).stdout.strip()
         new = (f"{fresh} test(s) had never run in this clone and ran first, each with the very-slow limit: they may "
                "have filled the budget, and they are measured now (the next round does not run them first). "
                if fresh else "")
-        if last:
-            tasks("section", tid, "tests", out)
-            block(task, f"the release's tests went over {budget:g}s {rounds} times: a person decides (faster tests, "
-                        "a larger budget_release, or the machine's load)")
-        else:
-            send_back(task["id"], "tests", f"The release's tests (unmeasured, fast, medium, slow and `staging`) took "
-                      f"over {budget:g}s together and were killed. {new}Other tasks run on this machine beside the "
-                      "release, so this can be load: when the tests are not slow by their code, say so in your "
-                      "result. Else make the tests (or the code they run) faster in this folder, never skip, loosen or "
-                      f"move one; commit, then move the task to done again (round {rounds} of {MAX_OVER_ROUNDS}).\n"
-                      + (f"The costliest groups of tests:\n{groups[-1500:]}\n" if groups else "")
-                      + "What ran before the kill:\n" + out)
+        send_back(task["id"], "tests", f"The release's tests (unmeasured, fast, medium, slow and `staging`) took "
+                  f"over {budget:g}s together and were killed. {new}Other tasks run on this machine beside the "
+                  "release, so this can be load. Make the tests (or the code they run) faster in this folder, "
+                  "never skip, loosen or move one; commit, then move the task to done again.\n"
+                  + (f"The costliest groups of tests:\n{groups[-1500:]}\n" if groups else "")
+                  + "What ran before the kill:\n" + out)
         return False
-    if rc and slow_only:  # the machine's load can do this as well as the test: a person looks on the third time
-        rounds, last = round_up(task, "slow_rounds", MAX_SLOW_ROUNDS)
-        if last:
-            tasks("section", tid, "tests", out)
-            block(task, f"the release's tests came back only too-slow {rounds} times, also run alone: other tasks "
-                        "loading the machine can do that; a person looks first")
-        else:
-            send_back(task["id"], "tests", "The release's tests are too-slow, also when run again alone. Other tasks "
-                      "run on this machine beside the release, so this can be load: when the test is not slow by its "
-                      "code, say so in your result. " + FIX + out)
+    if rc and slow_only:  # the machine's load can do this as well as the test
+        send_back(task["id"], "tests", "The release's tests are too-slow, also when run again alone. Other tasks "
+                  "run on this machine beside the release, so this can be load. " + FIX + out)
         return False
     if rc:
         rounds, last = round_up(task, "test_rounds", MAX_RELEASE_TEST_ROUNDS)
@@ -1964,8 +1933,7 @@ def release_tests(task: dict, cwd: Path) -> bool:
             tasks("section", tid, "tests", out)
             block(task, f"the release's tests failed {rounds} times: a person looks")
         else:
-            send_back(task["id"], "tests", f"The release's tests fail (round {rounds} of {MAX_RELEASE_TEST_ROUNDS}). "
-                      + FIX + out)
+            send_back(task["id"], "tests", "The release's tests fail. " + FIX + out)
         return False
     counted = "\n".join(raw)
     ran = sum(map(int, RAN.findall(counted)))

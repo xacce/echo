@@ -1169,7 +1169,10 @@ def filler_task(end: dict, commit: str, line: str) -> str:
 
 def chain_pr(task: dict) -> tuple[dict | None, str]:
     """The chain-end task a merge-dev task depends on, and the url of its PR into the dev branch ("" when none)."""
-    end = next((t for t in (tasks("show", str(d)) for d in task["deps"]) if t["type"] == "chain-end"), None)
+    deps = [tasks("show", str(d)) for d in task["deps"]]
+    end = next((t for t in deps if t["type"] == "chain-end"), None)
+    if end is None and task["fields"].get("spawned_by"):  # spawned by a merge-dev task: its chain-end is that one's
+        return chain_pr(next(t for t in deps if t["id"] == task["fields"]["spawned_by"]))
     return end, (end["fields"].get("pr") or "") if end else ""
 
 

@@ -362,9 +362,8 @@ class MattFlowTests(EndToEnd):
         # the tests (2, 5), the tests after the merge (9) and the landing (10) run no model
         self.assertEqual([(c["task"], c["resume"]) for c in calls],
                          [(1, False), (1, True), (3, False), (1, True), (3, False), (4, False), (4, True),
-                          (6, False), (7, False), (8, False)])
-        self.assertIn("task #9 runs the chain's tests and task #10 merges its PR", calls[-1]["prompt"])
-        self.assertIn("without conflicts (or it had nothing new)", calls[-1]["prompt"])
+                          (6, False), (7, False)])  # merge-dev (8): a clean merge, the script's, no agent
+        self.assertIn("no conflicts", got[8]["fields"]["mechanical"])
         w1 = [c for c in calls if c["task"] == 1]
         self.assertIn("An empty password.", w1[1]["prompt"])
         self.assertIn("I'd rather name the handler login.", w1[2]["prompt"])
@@ -386,7 +385,8 @@ class MattFlowTests(EndToEnd):
         self.assertEqual(len(merges), 3)
         self.assertEqual(merges[-1][2:5], ["https://example.test/pr/chain/login", "--squash",  # the chain into dev
                                            "--match-head-commit"])  # only the commit tested lands
-        self.assertEqual(merges[-1][6:], ["--body", "merged cleanly"])  # merge-dev's result in the squash message
+        # merge-dev's result in the squash message
+        self.assertEqual(merges[-1][6:], ["--body", "Merged by the script, no agent:\nno conflicts"])
         tokens = Path(str(self.gh_log) + ".tokens").read_text(encoding="utf-8").splitlines()
         self.assertEqual(set(map(json.loads, tokens)), {"tok-owner"})  # pr view, create, merge: as the project's account
         files = subprocess.run(["git", "-C", str(self.origin), "ls-tree", "--name-only", self.DEV],
@@ -974,7 +974,8 @@ class MattFlowMergeDevTestsTests(TestsBundleEndToEnd):
         self.assertEqual(self.actuality["main"]["tests"]["fake:old"], 0.9)
         self.assertNotIn("chain/t", self.actuality)  # its runs handed in to main
         self.assertEqual(self.task(5)["fields"].get("conflicts"), None)
-        self.assertEqual([c["resume"] for c in self.merge_calls()], [False])
+        self.assertEqual(self.merge_calls(), [])  # a clean merge: the script's, no agent
+        self.assertEqual(self.task(5)["fields"]["mechanical"], "no conflicts")
 
 
 class MattFlowConflictedMergeTests(TestsBundleEndToEnd):
@@ -984,7 +985,10 @@ class MattFlowConflictedMergeTests(TestsBundleEndToEnd):
         self.extra_env = {"FAKE_FAIL": "", "FAKE_DEV_CONFLICT": "1", "FAKE_RED_AFTER_MERGE": "1"}
         self.merge_chain()
         calls = self.merge_calls()
-        self.assertEqual([c["resume"] for c in calls], [False, True])
+        self.assertEqual([(c["task"], c["resume"]) for c in calls], [(8, False), (8, True)])  # spawned by merge-dev 5
+        self.assertEqual((self.task(8)["fields"]["spawned_by"], self.task(8)["status"]), (5, "done"))
+        self.assertEqual(self.task(5)["fields"]["resolved_by"], 8)
+        self.assertIn("Left to you:\n- task1.txt", calls[0]["prompt"])  # the merge plan
         self.assertIn("with conflicts in:\n- task1.txt", calls[0]["prompt"])
         self.assertIn("The chain's tests fail", calls[1]["prompt"])  # red after the conflict: back to merge-dev
         self.assertIn("t1", calls[1]["prompt"])
@@ -992,7 +996,7 @@ class MattFlowConflictedMergeTests(TestsBundleEndToEnd):
         self.assertGreaterEqual([r.split() for r in runs].count(["t1"]), 2)  # on the merged code: red, then green
         self.assertEqual(self.task(5)["fields"]["conflicts"], True)
         self.assertEqual(self.task(6)["fields"]["test_rounds"], 1)  # the rounds are post-merge-tests' own
-        self.assertNotIn("tests", [x["name"] for x in self.task(5)["sections"]])  # the note went once it passed
+        self.assertNotIn("tests", [x["name"] for x in self.task(8)["sections"]])  # the note went once it passed
         self.assertEqual(self.actuality["main"]["tests"]["fake:old"], 0.8)
         merged = subprocess.run(["git", "-C", str(self.origin), "show", "main:task1.txt"], capture_output=True,
                                 text=True).stdout

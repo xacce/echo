@@ -32,7 +32,16 @@
                             the tests listed now that are in no catalog file and in a file the branch changed
                             since its base (ECHO_PR_BASE, else the dev branch) are the task's: added to its file,
                             committed on the current branch (only that file); other ids in no file stay unowned and
-                            are named; run by the workflow at hand-in
+                            are named; run by the workflow at hand-in. Ids in the task's file no longer listed (the
+                            task deleted them) leave it; the task's tests, and those it deleted, leave perma red (the
+                            branch carries that into the dev branch only with its merge)
+  owners bind --task N [--chain C] --id ID ...
+                            these listed tests are the task's from its start: into its file, committed on the current
+                            branch (only that file); --task selects them, whatever their speed (a chain that fixes them)
+  perma [--json]            the perma red tests: each with its file (none: no longer listed), since and why
+  perma add ID ... --why TEXT
+                            mark them perma red (_echo/tests/perma_red.json, tracked in git; not committed)
+  perma clear ID ...        take the mark off (not committed)
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (the task's tests by the owner catalog
 below: its chain's and its new ones not recorded yet; a test it only edited that another task or base.json owns is
@@ -49,6 +58,8 @@ load-adjusted times (seconds / the load's multiplier, 1 for runs without one, of
 in runs.jsonl; of an even count the lower middle one, so one outlier never moves a test. A test without such a run
 is new: it runs with the very-slow limit and that run gives its speed; until then it selects as very-slow, but as
 one of the task's own tests (--task) or with --unmeasured it has no speed, so `--not very-slow` runs it only there.
+A perma red test (`perma`: it failed outside the responsibility of whoever ran it) is never selected, nor picked by
+the filler: only as one of the task's own tests (--task, the task that fixes it) or named with --id.
 The runs, so the speeds, are local to the clone: another clone measures its own, a fresh one starts with every test
 new (`run --unmeasured` measures them). A speed tag in a source is ignored; `lint` refuses it and `list` marks it. A
 passed test fails (too-slow; one such run can be noise: run it again) only over the limit of the next slower speed,
@@ -195,6 +206,7 @@ PROJECT_ADAPTERS = "echo-adapters"  # the project's own folder: `tests.adapters`
 LIST_TIMEOUT = 15.0  # `adapter check`: seconds its `list` gets; the one test gets the very-slow limit plus a minute
 OWNERS = ECHO / "tests" / "owners"  # the owner catalog, tracked in git: TASK.json per task and base.json
 BASE = "base"  # owners/base.json: the tests there before the catalog, no owner
+PERMA = "perma_red.json"  # next to owners/: {ID: {"since": COMMIT, "why": TEXT}}, tracked in git
 UNOWNED = "owners: unowned "  # the line of `owners record` naming listed ids in no catalog file that are not the task's
 NO_CATALOG = ("no owner catalog ({}): --task takes the tests in the files the branch changed, the old rule; "
               "`python _echo/echo.py run tests owners base` on the dev branch starts it")  # stderr, each --task
@@ -745,9 +757,10 @@ def dev_branch(which: str = "dev") -> str:
 
 
 def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] | None, ids: list[str] = (),
-           new_free: bool = False) -> list[Test]:
+           new_free: bool = False, perma: set[str] = frozenset()) -> list[Test]:
     """mine: only the task's tests (--task: task_tests), None: no such filter. new_free: an unmeasured test has no
-    speed (as the task's own tests), so no speed selection hides it."""
+    speed (as the task's own tests), so no speed selection hides it. perma: perma red tests, left out unless the
+    task's own or named with --id."""
     unknown = set(ids) - {t.id for t in tests}
     if unknown:
         raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`run tests list` shows the ids)")
@@ -755,16 +768,16 @@ def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] |
     for t in tests:
         eff = t.effective_tags(own=new_free or (mine is not None and t.id in mine))
         if all(x in eff for x in tags) and not any(x in eff for x in nots) and (mine is None or t.id in mine) \
-                and (not ids or t.id in ids):
+                and (not ids or t.id in ids) and (t.id not in perma or t.id in (mine or ()) or t.id in ids):
             out.append(t)
     return out
 
 
 def hidden_new(tests: list[Test], chosen: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
-               ids: list[str]) -> str:
+               ids: list[str], perma: set[str] = frozenset()) -> str:
     """The line for unmeasured tests the selection left out only for counting as very-slow; empty when none."""
     picked = {t.id for t in chosen}
-    new = [t for t in select(tests, tags, nots, mine, ids, new_free=True)  # all: --id may name measured ones
+    new = [t for t in select(tests, tags, nots, mine, ids, new_free=True, perma=perma)  # --id may name measured ones
            if t.speed.name is None and t.id not in picked]
     if not new:
         return ""
@@ -1063,9 +1076,9 @@ def pick(pool: list[Test], actual: dict[str, float], cost, prep, left: float, rn
     return picked
 
 
-def filler_pool(tests: list[Test], chosen: list[Test]) -> list[Test]:
-    """What the filler picks from: the tests not selected, measured and not very-slow, classified."""
-    ids = {t.id for t in chosen}
+def filler_pool(tests: list[Test], chosen: list[Test], perma: set[str] = frozenset()) -> list[Test]:
+    """What the filler picks from: the tests not selected, measured and not very-slow, classified, not perma red."""
+    ids = {t.id for t in chosen} | set(perma)
     return [t for t in tests if t.id not in ids and t.speed.name not in (None, SPEED[-1]) and not t.problems()]
 
 
@@ -1679,6 +1692,71 @@ def write_owners(name: str, data: dict) -> Path:
     return path
 
 
+def perma_red() -> dict[str, dict]:
+    """The perma red tests: {id: {"since", "why"}}; none without the file. A file that is no such map is an error."""
+    path = OWNERS.parent / PERMA
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as e:
+        raise TestsError(f"{rel(path)}: not JSON ({e}); fix the file")
+    if not (isinstance(data, dict) and all(isinstance(v, dict) for v in data.values())):
+        raise TestsError(f"{rel(path)}: no perma red map ({{ID: {{\"since\", \"why\"}}}}); fix the file")
+    return data
+
+
+def write_perma(data: dict[str, dict]) -> Path:
+    path = OWNERS.parent / PERMA
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(dict(sorted(data.items())), indent=1) + "\n", encoding="utf-8", newline="\n")
+    return path
+
+
+def cmd_perma(tests: list[Test] | None, action: str | None, ids: list[str], why: str | None, as_json: bool) -> int:
+    """The perma red tests: list them, mark (add) or unmark (clear) ids. Not committed."""
+    data = perma_red()
+    if action == "add":
+        unknown = set(ids) - {t.id for t in tests}
+        if unknown:
+            raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`run tests list` shows the ids)")
+        since = git("rev-parse", "HEAD", check=False)
+        path = write_perma({**data, **{i: {"since": since, "why": why} for i in ids}})
+        print(f"perma red: {len(ids)} test(s) in {rel(path)}; commit it")
+        return 0
+    if action == "clear":
+        path = write_perma({i: v for i, v in data.items() if i not in ids})
+        print(f"perma red: {len(set(ids) & set(data))} test(s) cleared in {rel(path)}; commit it")
+        return 0
+    files = {t.id: t.file for t in tests or []}
+    rows = [{"id": i, "file": files.get(i), "since": v.get("since"), "why": v.get("why")} for i, v in sorted(data.items())]
+    if as_json:
+        print(json.dumps(rows))
+        return 0
+    for r in rows:
+        print(f"{r['id']}  {r['file'] or '(not listed)'}  since {(r['since'] or '-')[:10]}  {r['why'] or ''}")
+    print(f"{len(rows)} perma red test{'s' * (len(rows) != 1)}")
+    return 0
+
+
+def cmd_owners_bind(tests: list[Test], task: int, chain: str | None, ids: list[str]) -> int:
+    """These listed tests are the task's from its start: into its file, committed on the current branch."""
+    unknown = set(ids) - {t.id for t in tests}
+    if unknown:
+        raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`run tests list` shows the ids)")
+    old = catalog().get(str(task), {})
+    have = set(old.get("tests", []))
+    if set(ids) <= have:
+        print(f"owners: the {len(ids)} test(s) are #{task}'s already")
+        return 0
+    path = write_owners(str(task), {"task": task, "chain": chain or old.get("chain"),
+                                    "areas": sorted(old.get("areas") or []), "tests": sorted(have | set(ids))})
+    git("add", "--", rel(path))
+    git("commit", "-q", "-m", f"#{task} tests: bound {len(set(ids) - have)} test(s)", "--", rel(path))
+    print(f"owners: {len(set(ids) - have)} test(s) bound to #{task} in {rel(path)}, committed")
+    return 0
+
+
 def cmd_owners(task: int | None, chain: str | None, areas: list[str], as_json: bool) -> int:
     """Each test's owner as the catalog holds it; a filter (all of them together) leaves base.json's tests out."""
     rows = []
@@ -1729,16 +1807,33 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
         raise TestsError("no base to compare the branch with (ECHO_PR_BASE or the dev branch): without it no "
                          "new test can be told from an unowned one")
     new, others = unrecorded(tests, cat)
-    if not new:
+    old = cat.get(str(task), {})
+    gone = set(old.get("tests", [])) - {t.id for t in tests}  # the task deleted them
+    mine = (set(old.get("tests", [])) | new) - gone
+    perma = perma_red()
+    cleared = sorted((mine | gone) & set(perma))
+    paths, what = [], []
+    if new or gone:
+        paths.append(write_owners(str(task), {"task": task, "chain": chain or old.get("chain"),
+                                              "areas": sorted(set(old.get("areas") or []) | set(areas)),
+                                              "tests": sorted(mine)}))
+        what += [f"owner of {len(new)} new test(s)"] * bool(new) + [f"{len(gone)} deleted test(s) out"] * bool(gone)
+    if cleared:
+        paths.append(write_perma({i: v for i, v in perma.items() if i not in cleared}))
+        what.append(f"{len(cleared)} test(s) out of perma red")
+    if not paths:
         print("owners: no new test on this branch")
     else:
-        old = cat.get(str(task), {})
-        path = write_owners(str(task), {"task": task, "chain": chain or old.get("chain"),
-                                        "areas": sorted(set(old.get("areas") or []) | set(areas)),
-                                        "tests": sorted(set(old.get("tests", [])) | new)})
-        git("add", "--", rel(path))
-        git("commit", "-q", "-m", f"#{task} tests: owner of {len(new)} new test(s)", "--", rel(path))
-        print(f"owners: {len(new)} new test(s) of #{task} in {rel(path)}, committed: " + ", ".join(sorted(new)))
+        files = [rel(p) for p in paths]
+        git("add", "--", *files)
+        git("commit", "-q", "-m", f"#{task} tests: " + "; ".join(what), "--", *files)
+        own = f"{rel(OWNERS)}/{task}.json"
+        if new:
+            print(f"owners: {len(new)} new test(s) of #{task} in {own}, committed: " + ", ".join(sorted(new)))
+        if gone:
+            print(f"owners: {len(gone)} deleted test(s) out of {own}, committed: " + ", ".join(sorted(gone)))
+        if cleared:
+            print(f"owners: {len(cleared)} test(s) of #{task} out of perma red, committed: " + ", ".join(cleared))
     if others:
         print(f"{UNOWNED}{len(others)} test(s) in no catalog file and in no file this branch changed, so not "
               f"#{task}'s: {', '.join(others)}; `python _echo/echo.py run tests owners base` on the dev branch gives "
@@ -1776,15 +1871,27 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("adapter").add_subparsers(dest="adapter_cmd", required=True)
     s.add_parser("check", help="run the adapter's `list` and one `run`; says what breaks the contract").add_argument(
         "name", help="an adapter's name: echo-adapters/NAME.py or _echo/scripts/test-adapters/NAME.py")
-    s = sub.add_parser("owners", help="the owner catalog: read it (no ACTION), base, record")
-    s.add_argument("action", nargs="?", choices=("base", "record"))
+    s = sub.add_parser("owners", help="the owner catalog: read it (no ACTION), base, record, bind")
+    s.add_argument("action", nargs="?", choices=("base", "record", "bind"))
     s.add_argument("--task", type=int)
     s.add_argument("--chain")
     s.add_argument("--area", dest="areas", action="append", default=[])
+    s.add_argument("--id", dest="ids", action="append", default=[])
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("perma", help="the perma red tests: list (no ACTION), add, clear")
+    s.add_argument("action", nargs="?", choices=("add", "clear"))
+    s.add_argument("ids", nargs="*")
+    s.add_argument("--why")
     s.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
-    if args.cmd == "owners" and args.action == "record" and args.task is None:
-        p.error("owners record needs --task: the task the new tests belong to")
+    if args.cmd == "owners" and args.action in ("record", "bind") and args.task is None:
+        p.error(f"owners {args.action} needs --task: the task the tests belong to")
+    if args.cmd == "owners" and args.action == "bind" and not args.ids:
+        p.error("owners bind needs --id: the tests to bind")
+    if args.cmd == "perma" and args.action and not args.ids:
+        p.error(f"perma {args.action} needs the ids")
+    if args.cmd == "perma" and args.action == "add" and not args.why:
+        p.error("perma add needs --why: where the test failed and why it is no one's now")
     if args.cmd == "deps":
         return cmd_deps()
     if args.cmd == "run" and args.fill and args.budget is None:
@@ -1796,8 +1903,14 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_adapter_check(args.name)
         if args.cmd == "owners" and not args.action:
             return cmd_owners(args.task, args.chain, args.areas, args.json)
+        if args.cmd == "perma" and args.action == "clear":
+            return cmd_perma(None, args.action, args.ids, None, False)
         tests = discover()
+        if args.cmd == "perma":
+            return cmd_perma(tests, args.action, args.ids, args.why, args.json)
         if args.cmd == "owners":
+            if args.action == "bind":
+                return cmd_owners_bind(tests, args.task, args.chain, args.ids)
             return (cmd_owners_record(tests, args.task, args.chain, args.areas) if args.action == "record"
                     else cmd_owners_base(tests))
         if args.cmd == "lint":
@@ -1815,8 +1928,9 @@ def main(argv: list[str] | None = None) -> int:
             print(NO_CATALOG.format(f"{rel(OWNERS)}/{BASE}.json"), file=sys.stderr)
         own = task_tests(tests) if args.task else set()
         mine = own if args.task else None
-        chosen = select(tests, args.tag, nots, mine, args.ids, new_free=args.unmeasured)
-        hidden = "" if args.unmeasured else hidden_new(tests, chosen, args.tag, nots, mine, args.ids)
+        perma = set(perma_red())
+        chosen = select(tests, args.tag, nots, mine, args.ids, new_free=args.unmeasured, perma=perma)
+        hidden = "" if args.unmeasured else hidden_new(tests, chosen, args.tag, nots, mine, args.ids, perma)
         if hidden:  # never silent: a fresh clone would otherwise select nothing and pass
             print(hidden, file=sys.stderr if args.cmd == "list" else sys.stdout)
         tests = chosen
@@ -1826,7 +1940,7 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_groups(tests, runs, args.all)
         if args.cmd == "run":
             return cmd_run(tests, runs, args.force, args.budget,
-                           filler_pool(everything, tests) if args.fill else None)
+                           filler_pool(everything, tests, perma) if args.fill else None)
         return cmd_check(tests, runs, argv[1:])
     except TestsError as e:
         print(f"tests: {e}", file=sys.stderr)

@@ -10,6 +10,7 @@ from pathlib import Path
 from tests.helpers import git, make_git_dir
 
 BUNDLES = Path(__file__).resolve().parents[1] / "bundles"
+ECHO_LIB = Path(__file__).resolve().parents[1] / "echo_lib"
 SCRIPTS = BUNDLES / "agentic-code-analysis" / "files" / "scripts"
 sys.path.insert(0, str(BUNDLES / "agents" / "files" / "scripts"))
 sys.path.insert(0, str(SCRIPTS))
@@ -178,12 +179,87 @@ class AgentsTest(unittest.TestCase):
         argv, _ = agents.command({"backend": "codex", "model": "gpt", "effort": "high", "prompt_file": p})
         self.assertEqual("-", argv[-1])
         self.assertIn("model_reasoning_effort=high", argv)
+        self.assertEqual(["-m", "gpt"], argv[argv.index("-m"):argv.index("-m") + 2])
+        argv, _ = agents.command({"backend": "codex", "model": "ollama/qwen3", "prompt_file": p})
+        self.assertEqual(["--oss", "--local-provider", "ollama", "-m", "qwen3"], argv[2:7])  # a local model
         argv, _ = agents.command({"backend": "claude", "model": "haiku", "prompt_file": p, "tools": False})
         self.assertEqual(["--tools", ""], argv[4:6])
         self.assertNotIn("--dangerously-skip-permissions", argv)
         argv, _ = agents.command({"backend": "codex", "model": "gpt", "prompt_file": p, "tools": False})
         self.assertIn("read-only", argv)
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
+        argv, _ = agents.command({"backend": "opencode", "model": "x/y", "prompt_file": p, "tools": False})
+        self.assertEqual(["--format", "json", "-f"], argv[6:9])  # a plain answer: its text parts, not the terminal's
+        argv, _ = agents.command({"backend": "opencode", "model": "x/y", "prompt_file": p})
+        self.assertNotIn("--format", argv)  # a task session keeps its readable chat log
+
+    def test_reply_is_the_answer_only(self):
+        # 2026-12-11: the findings filter got opencode's banner ("> build · model") as its answer when it said nothing
+        log = make_git_dir(self, commit=False) / "out.log"
+        event = lambda kind, **part: json.dumps({"type": kind, "part": {"type": kind, **part}})
+        banner = ["\x1b[0m", "> build \u00b7 deepseek"]
+        log.write_text("\n".join(banner + [event("step_start"), event("text", text="- keep this"),
+                                            event("text", text="\n- and this"), event("step_finish", reason="stop")]),
+                       encoding="utf-8")
+        self.assertEqual(agents.reply({"backend": "opencode", "log": log}), "- keep this\n- and this")
+        log.write_text("\n".join(banner + [event("step_finish", reason="stop")]), encoding="utf-8")
+        self.assertEqual(agents.reply({"backend": "opencode", "log": log}), "")  # said nothing: no answer
+        log.write_text("\n  the answer\n\n", encoding="utf-8")
+        self.assertEqual(agents.reply({"backend": "claude", "log": log}), "the answer")
+
+    def test_spend_of_a_claude_run_counts_each_message_once_within_the_run(self):
+        chat = make_git_dir(self, commit=False) / "s.jsonl"
+        usage = {"input_tokens": 2, "output_tokens": 10, "cache_read_input_tokens": 100,
+                 "cache_creation_input_tokens": 50, "output_tokens_details": {"thinking_tokens": 4}}
+        line = lambda mid, t: json.dumps({"type": "assistant", "timestamp": t,
+                                          "message": {"id": mid, "usage": usage}})
+        chat.write_text("\n".join([line("m0", "2026-12-11T08:00:00.000Z"),  # an earlier run of the session
+                                   json.dumps({"type": "user", "timestamp": "2026-12-11T09:00:01Z"}),
+                                   line("m1", "2026-12-11T09:00:02.000Z"), line("m1", "2026-12-11T09:00:03.000Z"),
+                                   line("m2", "2026-12-11T09:00:04.000Z"), "not json"]), encoding="utf-8")
+        got = agents.spend("claude", "s", chat, "2026-12-11T09:00:00+00:00")
+        self.assertEqual(got, {"input": 4, "output": 20, "reasoning": 8, "cache_read": 200, "cache_write": 100,
+                               "messages": 2, "cost": None})
+        self.assertIsNone(agents.spend("script", "s", chat, "2026-12-11T09:00:00+00:00"))
+        self.assertIsNone(agents.spend("claude", "s", chat.parent / "none.jsonl", "2026-12-11T09:00:00+00:00"))
+
+    def test_spend_of_a_codex_run_sums_its_turns_within_the_run(self):
+        chat = make_git_dir(self, commit=False) / "rollout.jsonl"
+        usage = {"input_tokens": 100, "cached_input_tokens": 60, "cache_write_input_tokens": 5, "output_tokens": 10,
+                 "reasoning_output_tokens": 3}
+        turn = lambda t: json.dumps({"timestamp": t, "type": "event_msg", "payload": {
+            "type": "token_count", "info": {"total_token_usage": usage, "last_token_usage": usage}}})
+        chat.write_text("\n".join([turn("2026-12-11T08:00:00.000Z"),  # an earlier run of the session
+                                   json.dumps({"timestamp": "2026-12-11T09:00:01Z", "type": "event_msg",
+                                               "payload": {"type": "token_count", "info": None}}),
+                                   turn("2026-12-11T09:00:02.000Z"), turn("2026-12-11T09:00:03.000Z"), "not json"]),
+                        encoding="utf-8")
+        got = agents.spend("codex", "s", chat, "2026-12-11T09:00:00+00:00")
+        self.assertEqual(got, {"input": 80, "output": 20, "reasoning": 6, "cache_read": 120, "cache_write": 10,
+                               "messages": 2, "cost": None})
+
+    def test_spend_of_an_opencode_run_reads_its_database(self):
+        import sqlite3
+        d = make_git_dir(self, commit=False)
+        (d / "opencode").mkdir()
+        old = os.environ.get("XDG_DATA_HOME")
+        os.environ["XDG_DATA_HOME"] = str(d)
+        self.addCleanup(lambda: os.environ.pop("XDG_DATA_HOME") if old is None else
+                        os.environ.__setitem__("XDG_DATA_HOME", old))
+        c = sqlite3.connect(d / "opencode" / "opencode.db")
+        with c:
+            c.execute("CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, time_created INTEGER, "
+                      "data TEXT)")
+            at = int(datetime(2026, 12, 11, 9, 0, 5, tzinfo=timezone.utc).timestamp() * 1000)
+            data = json.dumps({"cost": 0.25, "tokens": {"input": 7, "output": 3, "reasoning": 1,
+                                                       "cache": {"read": 9, "write": 2}}})
+            c.executemany("INSERT INTO session_message VALUES (?,?,?,?,?)",
+                          [("a", "ses_1", "assistant", at, data), ("b", "ses_1", "user", at, "{}"),
+                           ("c", "ses_2", "assistant", at, data), ("d", "ses_1", "assistant", at - 3600_000, data)])
+        c.close()
+        got = agents.spend("opencode", "ses_1", None, "2026-12-11T09:00:00+00:00")
+        self.assertEqual(got, {"input": 7, "output": 3, "reasoning": 1, "cache_read": 9, "cache_write": 2,
+                               "messages": 1, "cost": 0.25})
 
     def test_sessions_of_codex_and_opencode(self):
         d = make_git_dir(self, commit=False)
@@ -299,6 +375,8 @@ class GateTest(unittest.TestCase):
         git(self.root, "branch", "-M", "main")
         echo = self.root / "_echo"
         shutil.copytree(SCRIPTS, echo / "scripts")
+        # the check takes the worktree from its cwd through echo_lib.gitinfo, as `install` delivers it
+        shutil.copytree(ECHO_LIB, echo / "echo_lib", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copy(BUNDLES / "agents" / "files" / "scripts" / "agents.py", echo / "scripts")
         (echo / "checks").mkdir()
         shutil.copy(BUNDLES / "analysis-gate" / "files" / "checks" / "analysis_gate.py", echo / "checks")
@@ -316,6 +394,34 @@ class GateTest(unittest.TestCase):
         env = {**os.environ, "ECHO_ROOT": str(self.root), "ECHO_PR_BASE": "main"}
         return subprocess.run([sys.executable, str(self.root / "_echo" / "checks" / "analysis_gate.py")],
                               cwd=self.root, env=env, capture_output=True, text=True)
+
+    def test_the_gate_judges_the_worktree_not_echo_root(self):
+        other = make_git_dir(self)  # the main checkout: no _echo/analysis.json, nothing to analyze
+        self.commit(CODE.replace("return 1;", "return 2;"))  # clean changed lines: the worktree passes
+        env = {**os.environ, "ECHO_ROOT": str(other), "ECHO_PR_BASE": "main"}
+        r = subprocess.run([sys.executable, str(self.root / "_echo" / "checks" / "analysis_gate.py")],
+                           cwd=self.root, env=env, capture_output=True, text=True)
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+
+    def test_the_analysis_script_with_an_older_core_says_how_to_update_it(self):
+        git_info = self.root / "_echo/echo_lib/gitinfo.py"
+        git_info.write_text(git_info.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("),
+                            encoding="utf-8")
+        r = subprocess.run([sys.executable, str(self.root / "_echo/scripts/analysis.py"), "profiles"], cwd=self.root,
+                           capture_output=True, text=True)
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertIn("python echo.py install <project>", r.stderr)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+
+    def test_a_bundle_with_an_older_core_says_how_to_update_it(self):
+        git_info = self.root / "_echo/echo_lib/gitinfo.py"
+        git_info.write_text(git_info.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("),
+                            encoding="utf-8")
+        r = subprocess.run([sys.executable, str(self.root / "_echo/checks/analysis_gate.py")], cwd=self.root,
+                           env={**os.environ, "ECHO_ROOT": str(self.root)}, capture_output=True, text=True)
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertIn("python echo.py install <project>", r.stdout)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
 
     def commit(self, text):
         (self.root / "src" / "a.cs").write_text(text, encoding="utf-8")

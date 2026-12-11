@@ -3,7 +3,7 @@
   "dev": "dev",
   "staging": "main"
  },
- "slots": 10,
+ "slots": 12,
  "versioning": {
   "scheme": "semver",
   "bump": "scripts/release.py bump"
@@ -19,10 +19,65 @@
   },
   "senior": {
    "agent": "claude",
-   "model": "opus"
+   "model": "claude-opus-5-5",
+   "effort": "high"
+  }
+ },
+ "type_agents": {
+  "owner-check": {
+   "agent": "codex",
+   "model": "gpt-6.2-astra",
+   "effort": "medium"
   }
  },
  "pr": {
   "gh_user": "xacce"
+ },
+ "mattflow": {
+  "merge": {
+   "regenerate": {
+    "paths": [
+     "_echo/VERSION",
+     "_echo/bundles.json",
+     "_echo/echo.py",
+     "_echo/bundles/*",
+     "_echo/echo_lib/*",
+     "_echo/scripts/*",
+     "_echo/skills/*",
+     "_echo/claude-skills/*",
+     "_echo/migrations/*"
+    ],
+    "run": [
+     [
+      "python",
+      "echo.py",
+      "install",
+      "."
+     ],
+     [
+      "python",
+      "_echo/echo.py",
+      "bundle",
+      "upgrade",
+      "--take"
+     ]
+    ]
+   }
+  }
+ },
+ "slot_tags": {
+  "ARC": "all",
+  "Work": [
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9,
+   10
+  ]
  }
 }

@@ -1,6 +1,6 @@
 bump: minor
 
-Bundle `tests` 21, bundle `matt-flow` 26: a test run's budget is in clean seconds. It was a fixed wall clock, so a
+Bundle `tests` 22, bundle `matt-flow` 42: a test run's budget is in clean seconds. It was a fixed wall clock, so a
 run on a loaded machine was killed for the time the load took, while each test's limit already grew with the load.
 Now `run tests run --budget S` samples the machine's load while it runs (every second, CPU of everything but the
 run's own process tree, ended processes included: a Job object on Windows, reaped children's time on POSIX; not

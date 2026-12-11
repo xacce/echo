@@ -48,6 +48,36 @@ Trigger names carry a prefix to leave room for other kinds later: `git:pre-commi
   Respects `core.hooksPath`.
 - An existing hook is not overwritten: the stub calls it first, then echo's scripts.
 
+## Bundles changed: a state, not a range
+
+`echo:bundles-changed` must reach every machine whose bundles changed, however git got there. A git range
+(post-merge `ORIG_HEAD..HEAD`, post-checkout `old..new`, the post-commit of a merge) misses a squash merge,
+`reset --hard` and a fresh clone, so echo compares states instead:
+
+- The state is `git ls-tree HEAD -- _echo/bundles.json _echo/bundles`: the record's blob and the sources' tree.
+  `ls-tree`, not `rev-parse HEAD:<path>`: a path HEAD lacks is no line rather than a failure; no HEAD fails, and
+  then nothing fires and nothing is written.
+- The last state seen is kept per worktree in `git rev-parse --git-path echo-bundles-seen`.
+- echo's own stubs (`post-merge`, `post-checkout`, `post-commit`) compare the two in shell only, so the same state
+  starts no Python; when they differ, or no state was seen yet (an existing worktree's first run fires once), the
+  stub fires `echo:bundles-changed` and writes the new state only if it passed. A failure is printed, git never fails,
+  and the next check fires again.
+- The core runs the same check in Python (`triggers.fire_if_bundles_changed`, byte for byte the same value) at the
+  start of every echo command but `trigger` (the stubs' own call; `trigger check` runs it alone), for what runs no
+  hook: `reset --hard`, a fresh clone, a project whose `core.hooksPath` holds the team's hooks. The first command in
+  a new clone or worktree waits for the scripts (the tests bundle's `deps`, say). A `triggers.txt` that cannot be read
+  is one failure of the check, never of the command.
+- The agent's hook (`hook session`, and `run catalog hook` that the agents bundle calls for its index) is killed by
+  its caller after a while, which would leave the lock for an hour and the agent with no index: it compares the state
+  only, and with a change pending starts `trigger check` detached (`DETACHED_PROCESS` / `start_new_session`), prints
+  the index at once and says nothing of a failure; the next echo command says it, and it fires again until it passes.
+- A run claims `echo-bundles-seen.lock` next to the state (`O_EXCL`; the stub's `set -C`): a second check while one
+  runs starts nothing. A lock older than an hour is a run that died; Python takes it over, the stub never does.
+- The path comes from plain `--git-path`, resolved against the top level as `hooks_dir` is (`--path-format` needs git
+  2.31).
+- Scripts on it are idempotent: committing a change made by `bundle install|upgrade|remove` (which fires it itself)
+  fires it again.
+
 ## Built-in checks (shipped with echo, copied by `install`)
 
 1. **File length**: a file is at most 800 lines. Limit is an argument.

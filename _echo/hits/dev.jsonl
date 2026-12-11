@@ -1,1 +1,7 @@
 {"time": "2026-12-10T13:43:59+00:00", "sha": "959029d18b05ae6bf1a7fb830e9e4dac894b4501", "areas": ["tasks.plan"], "tags": ["tests"], "served": [["*", null], ["*", "tests"], ["tasks.plan", null]], "missing": []}
+{"time": "2026-12-10T14:29:14+00:00", "sha": "e168da9c75150a24c8688033531d036cd4758443", "areas": ["tasks"], "tags": ["code"], "served": [["*", null], ["*", "code"], ["tasks", null]], "missing": []}
+{"time": "2026-12-10T14:46:50+00:00", "sha": "e168da9c75150a24c8688033531d036cd4758443", "query": ["adapter"], "found": []}
+{"time": "2026-12-11T07:29:09+00:00", "sha": "25535c74d365b5e399f38392526e70c5247d0c7e", "areas": ["tasks"], "tags": [], "served": [["*", null], ["tasks", null]], "missing": []}
+{"time": "2026-12-11T08:40:58+00:00", "sha": "a3b3f63680c67aa2dedc61019de15aa939d28955", "areas": ["tasks"], "tags": [], "served": [["*", null], ["tasks", null]], "missing": []}
+{"time": "2026-12-11T08:41:02+00:00", "sha": "a3b3f63680c67aa2dedc61019de15aa939d28955", "areas": ["tasks.runner"], "tags": [], "served": [["*", null], ["tasks.runner", null]], "missing": []}
+{"time": "2026-12-11T15:21:59+00:00", "sha": "4870857416ebab5bdd223a4b3ee48045ebadac8e", "areas": ["tasks"], "tags": [], "served": [["*", null], ["tasks", null]], "missing": []}

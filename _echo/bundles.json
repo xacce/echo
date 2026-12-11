@@ -27,12 +27,13 @@
   ],
   "includes": [],
   "items": {
-   "file:checks/catalog_check.py": "92313bb9a9d854ea",
+   "file:checks/catalog_check.py": "625a1704bf4cb0c5",
    "file:checks/catalog_knowledge_guard.py": "94178df722bce3ce",
    "file:claude-skills/echo-hints/SKILL.md": "3fd7717d5c4829f1",
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
+   "file:knowledge/checks.md": "33010616c6be2ece",
    "file:knowledge/echo-failure.md": "a057f98022a3bb2e",
-   "file:scripts/catalog.py": "fb8977165abd7458",
+   "file:scripts/catalog.py": "a32318f732b0924a",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "0bc3a76cb74c409f",
    "file:scripts/catalog_lib/changes.py": "0f59e392e44b088b",
@@ -55,17 +56,17 @@
    "trigger:git:pre-commit checks/catalog_check.py": "bound",
    "trigger:git:pre-commit checks/catalog_knowledge_guard.py": "bound"
   },
-  "version": "11"
+  "version": "13"
  },
  "core": {
   "includes": [],
   "items": {
-   "file:checks/core_validation.py": "ffbf0df51ae0c99e",
+   "file:checks/core_validation.py": "28953a17825054d9",
    "tag:code": "Task writes or changes code.",
    "tag:feature": "Task implements a concrete feature or ticket.",
    "trigger:git:pre-commit checks/core_validation.py": "bound"
   },
-  "version": "3"
+  "version": "4"
  },
  "matt-flow": {
   "includes": [
@@ -78,7 +79,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "5e0505193752eb6b",
-   "file:scripts/mattflow.py": "c7a9f95259783d53",
+   "file:scripts/mattflow.py": "769e821e46e76537",
    "file:scripts/mattflow_tests.py": "6ab71833c8139503",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "57710eb1cbe4ceb2",
@@ -89,7 +90,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "40"
+  "version": "41"
  },
  "mattpocock-skills": {
   "includes": [
@@ -263,18 +264,18 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "d574659098695679",
+   "file:knowledge/tasks.md": "ed5951a489d53e05",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "4407f75472d91fa0",
+   "file:scripts/tasks.py": "91f8346a093110f5",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/exclusion.py": "f0343efaf9b34937",
    "file:scripts/tasks_lib/hooks.py": "4cb324d41ea0550d",
-   "file:scripts/tasks_lib/store.py": "8e5a864628f65da2",
+   "file:scripts/tasks_lib/store.py": "53432a1afbb91fde",
    "file:scripts/tasks_lib/tiers.py": "589028d91add19aa",
-   "file:skills/tasks/SKILL.md": "58214324ed92db51",
+   "file:skills/tasks/SKILL.md": "9b19d37356556833",
    "skill:tasks tasks *": "bound"
   },
-  "version": "21"
+  "version": "22"
  },
  "tests": {
   "includes": [

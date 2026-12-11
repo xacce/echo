@@ -60,8 +60,8 @@ Statuses and moves: _echo/scripts/tasks.d/*.json, {"statuses": [...], "moves": [
 also {"types": {"TYPE": "scripts/x.py"}}: a task type's script, for the runner; {"hand_in": ["TYPE"]}: its types
 whose finish knows the hand-in (below).
 A section with --opens-at shows only once the task has reached that status.
-ECHO_TASK_SCOPE=ID: the caller works on task ID; it sees that task, the tasks it made and their dependencies,
-and changes only those.
+ECHO_TASK_SCOPE=ID: the caller works on task ID; it reads that task, what it depends on, the tasks those made in turn,
+and any backlog item (by id or `list --backlog`), and changes only task ID and the tasks it made.
 Hand-in: the runner gives its agent ECHO_TASK_RUN=RUN too. That agent moving its task (of a type in `hand_in`) to
 done hands it in: the task
 stays in `work`, `list` marks it `[handed in]`, `show` says since when; the runner runs its type's finish and moves it
@@ -408,7 +408,8 @@ def run(args, root: Path, store: Store) -> int:
     elif c == "list":
         labels = [*args.label, BACKLOG] if args.backlog else args.label
         statuses = args.status or ([s for s in store.workflow.statuses if s not in GONE] if args.backlog else [])
-        found = store.find(statuses, labels, args.type, args.area, args.text, args.ready, exclusion=True)
+        found = store.find(statuses, labels, args.type, args.area, args.text, args.ready, exclusion=True,
+                           backlog=args.backlog or BACKLOG in args.label)  # a task run lists the backlog only on ask
         if args.backlog:
             found.sort(key=lambda t: t["id"], reverse=True)
             for t in found:

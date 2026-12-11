@@ -328,7 +328,16 @@ def keys_kept(what: str) -> None:
 def plan(path: Path) -> dict:
     if not path.is_file():
         raise FlowError(f"plan file not found: {path}")
-    p = json.loads(path.read_text(encoding="utf-8-sig"))
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise FlowError(f"plan file is not UTF-8: {path}: byte {e.start}: {e.reason}") from None
+    try:
+        p = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise FlowError(f"plan file is not valid JSON: {path}: line {e.lineno}, column {e.colno}: {e.msg}") from None
+    if not isinstance(p, dict):
+        raise FlowError(f'plan file is not a JSON object: {path}: it needs "unit" and "tasks"')
     items = p.get("tasks") or []
     keys = [t["key"] for t in items]
     if len(set(keys)) != len(keys):

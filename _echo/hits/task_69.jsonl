@@ -1,1 +1,3 @@
 {"time": "2026-12-10T05:49:40+00:00", "sha": "7299d6872df22f8203263b1cccc05b2efa6369f5", "areas": ["tasks"], "tags": ["code", "tests", "feature"], "served": [["*", "code"], ["*", "tests"], ["tasks", null]], "missing": [["tasks", "feature"]]}
+{"time": "2026-12-10T12:34:25+00:00", "sha": "959029d18b05ae6bf1a7fb830e9e4dac894b4501", "areas": ["tasks"], "tags": ["code"], "served": [["*", null], ["*", "code"], ["tasks", null]], "missing": []}
+{"time": "2026-12-10T13:09:10+00:00", "sha": "3e94d929bbeb29cff8e4774ad35474373e1a75bc", "areas": ["tasks", "bundles", "install"], "tags": ["merge"], "served": [["*", null], ["*", "merge"], ["tasks", null], ["bundles", null], ["install", null]], "missing": []}

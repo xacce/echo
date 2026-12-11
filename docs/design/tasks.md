@@ -197,8 +197,10 @@ slots, git or PRs.
   --task` with the tests bundle) and `pr open` into the chain's branch; what fails goes back to the session; 5
   refused PRs: `blocked`.
 - `owner-check`: the agent reads the work and writes `opinion`: OK or CHANGES with notes in the first person.
-- `tests` (after the check, matt-flow 39): the tests run; the work gets one answer, section `answer`: the check's
-  notes (CHANGES, at most 3 rounds) and what the tests found; the work task repeats, the check and the tests reopen.
+- `tests` (after the check, matt-flow 39): the chain's branch is merged into the work's (matt-flow 40: tasks merged
+  into the chain since; the merge rules resolve what they can, a conflict left goes back under way), then the tests
+  run; the work gets one answer, section `answer`: the check's notes (CHANGES, at most 3 rounds) and the conflicts or
+  what the tests found; the chain moved during the tests: they run again; the work task repeats, the check and the tests reopen.
   Nothing to change and green: the work PR is merged into the chain's branch and the slot freed.
 - `chain-end`: a slot on the chain's branch; the agent makes everything work together; then the PR into the dev
   branch, same retries.

@@ -65,8 +65,12 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   failed there too is not the work's: perma red (`tests perma add`, committed on the work's branch, so it leaves the
   selection there and the dev branch's with the chain's merge). Then a new tests task takes the ARC task's place
   (the work's field `tests` names it).
-  The answer: the owner check asks for changes (CHANGES, within 3 rounds) or the tests fail (or ARC found tests the
-  work broke): the work gets one section `answer`: the check's notes, then "the automatic system also ran your
+  Before the tests the chain's branch is merged into the work's (tasks merged into the chain since this one
+  started; `mattflow.merge`'s rules resolve what they can): the tests run on what the PR merges and the PR merges
+  clean; a conflict left stays under way in the work's folder and goes back as the answer. The chain moved during the
+  tests: this task opens again and runs on it.
+  The answer: the owner check asks for changes (CHANGES, within 3 rounds), the chain's merge left conflicts or the
+  tests fail (or ARC found tests the work broke): the work gets one section `answer`: the check's notes, then "the automatic system also ran your
   tests" and what failed (rework first, then fix the tests against the new code); the work repeats in its session,
   the check and the tests open again (the check reviews the changed work, then the tests run); 99 rounds of failed
   tests: blocked. Neither: the PR into the chain's branch (`pr open`, the slot kept; refused: back to the work, 5
@@ -896,20 +900,54 @@ def back_to_work(task: dict, work: dict, check: dict, changes: str, failed: str)
         tasks("move", str(task["id"]), "open")
 
 
+RESOLVE_CHAIN = ("Resolve each conflict by reading both sides and keeping what each side meant: your change and the "
+                 "chain's both stay unless one truly replaces the other. Never take one side wholesale to make it merge "
+                 "(no `-X ours`/`-X theirs`, no `checkout --ours/--theirs` of a whole file, no deleting a file the "
+                 "other side changed): the chain's side is other tasks' accepted work. Never drop a test. ")
+
+
+def bring_chain(work: dict, cwd: Path) -> str:
+    """The chain's branch into the work's branch (tasks merged into the chain since this one started), a merge
+    commit: the tests run on what the PR merges and the PR merges clean. The merge rules resolve what they can
+    (`mattflow.merge`, as merge-dev's). -> "" when merged or nothing new, else the note for the agent: the merge
+    stays under way in its folder."""
+    chain = work["fields"]["chain"]
+    files = start_merge(cwd, chain_base(cwd, chain), f"Merge {chain} into task/{work['id']}")
+    left, _, _ = settle(cwd, files, merge_config())
+    if stopped(left):
+        return (f"Merging {chain} (the tasks merged into it since yours started) into your branch stopped: {left[0]}. "
+                "Fix what stopped it, merge the chain's branch, commit, then move the task to done again.")
+    if left:
+        return (f"{chain} moved on (tasks merged into it since yours started) and merging it into your branch left "
+                f"conflicts in: {', '.join(left)}. The merge is under way in your folder. " + RESOLVE_CHAIN +
+                "Commit the merge, then move the task to done again; the tests run on the merged code.")
+    return ""
+
+
+def chain_moved(work: dict, cwd: Path) -> bool:
+    """The chain's branch got a commit the work's branch lacks (a task merged into it during these tests)."""
+    return not contains(cwd, git("rev-parse", chain_base(cwd, work["fields"]["chain"]), cwd=cwd))
+
+
 def run_tests(tid: int) -> None:
-    """After the owner check: the tests; then one answer to the work (the check's notes and the tests' failures), or,
-    when the check has nothing to change and the tests pass, the PR into the chain's branch, merged."""
+    """After the owner check: the chain's branch merged into the work's, the tests; then one answer to the work (the
+    check's notes, the merge's conflicts or the tests' failures), or, when the check has nothing to change and the
+    tests pass, the PR into the chain's branch, merged."""
     task = tasks("show", str(tid))
     work = work_of(task)
     check = check_of(task, work)
     cwd = Path(work["fields"]["slot"])
-    failed = tests_failed(work, cwd)
+    failed = bring_chain(work, cwd) or tests_failed(work, cwd)
     if isinstance(failed, Arc):
         to_arc(task, work, cwd, failed.base, failed.ids, failed.out)
         return
     changes = review_changes(check)
     if changes or failed:
         back_to_work(task, work, check, changes, failed)
+        return
+    if chain_moved(work, cwd):  # its PR would not merge, or merge code these tests never ran: again, with it
+        tasks("section", str(tid), "result", f"{work['fields']['chain']} moved during the tests: they run again on it")
+        tasks("move", str(tid), "open")
         return
     for old in ("tests", "other tests", "pick tests", "owner notes", "answer"):
         settled(work, old)

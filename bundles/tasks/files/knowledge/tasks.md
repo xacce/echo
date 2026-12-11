@@ -7,3 +7,4 @@ model: every agent task needs `--tier junior|middle|senior` (or `--field agent=A
 work found outside your task (bug, risk, idea): `run tasks backlog "title" [--body TEXT]`; never a new task, never a fix on the side
 note for the others on your chain: `run tasks finding ID "text"`
 cancel: `run tasks move ID dropped --reason "..."`; pause a chain: `run tasks chain ID suspend` / `resume`
+exclusion keys (never run together): `run tasks chain ID exclusive KEY...` / `release ID --exclusive KEY`; `run tasks exclusive` lists (docs/design/exclusion.md)

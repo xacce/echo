@@ -122,11 +122,11 @@ def new_notes(store: Store, task: dict, since: str | None) -> str:
 
 
 def need_chains(store: Store) -> None:
-    """The runner leaves suspended chains alone, picks by priority and finishes a task on its hand-in, which needs the
-    tasks bundle that knows them (15 and later)."""
-    if not hasattr(store, "suspended_tasks") or not hasattr(tasks_store, "priority_weight") \
-            or not hasattr(store, "handed_in"):
-        raise TaskError("the runner needs a newer tasks bundle (suspended chains, priority, hand-ins): "
+    """The runner leaves suspended chains alone, picks by priority, keeps exclusion keys and finishes a task on its
+    hand-in, which needs the tasks bundle that knows them (17 and later)."""
+    if not all(hasattr(store, m) for m in ("suspended_tasks", "exclusion", "mark_started", "handed_in")) \
+            or not hasattr(tasks_store, "priority_weight"):
+        raise TaskError("the runner needs a newer tasks bundle (suspended chains, priority, exclusion keys, hand-ins): "
                         "`python _echo/echo.py bundle upgrade`")
 
 
@@ -152,6 +152,7 @@ class Runner:
         self.pending: list[tuple[int, str]] = []  # (task, message): sessions to continue
         self.waiting: dict[int, tuple[str, float]] = {}  # task -> (why its prepare asked to wait, when)
         self.retries: dict[int, int] = {}  # task -> network errors in a row
+        self.excluded: dict[int, str] = {}  # task -> why it waits for an exclusion key (said once in the log)
         self.last_prune = 0.0
 
     def say(self, text: str) -> None:
@@ -280,6 +281,7 @@ class Runner:
         cwd = cwd or chosen.get("cwd") or str(self.root)
         session = None if resume_session else agents.new_session(a["backend"])
         rid = self.db.add_run(tid, backend=a["backend"], model=a["model"], cwd=cwd)
+        self.store.mark_started(tid, rid)  # its exclusion keys are held from now on, across restarts
         log = self.runs_dir / f"{rid}.log"
         prompt_file = self.runs_dir / f"{rid}.prompt.md"
         prompt_file.write_text(prompt or message, encoding="utf-8")
@@ -322,9 +324,22 @@ class Runner:
         return w is not None and time.time() - w[1] < self.cfg["wait_seconds"]
 
     def pending_now(self) -> list[tuple[int, str]]:
-        """Sessions waiting to continue, but those of a suspended chain: they wait for the resume, not for the runner."""
-        held = self.store.suspended_tasks()
-        return [p for p in self.pending if p[0] not in held]
+        """Sessions waiting to continue, but those of a suspended chain (they wait for the resume, not for the runner)
+        and those waiting for an exclusion key held by a task the runner does not run (blocked, say)."""
+        held, ex = self.store.suspended_tasks(), self.store.exclusion()
+        return [p for p in self.pending if p[0] not in held and not ex.waits(p[0])]
+
+    def excludes(self, ex, tid: int, skip: set) -> bool:
+        """The task may not go now: another task or a chain holds one of its exclusion keys, or a waiting task
+        ahead of it needs the key. Said once in the log per reason."""
+        w = ex.waits(tid, skip)
+        if w is None:
+            self.excluded.pop(tid, None)
+            return False
+        if self.excluded.get(tid) != w["text"]:
+            self.excluded[tid] = w["text"]
+            self.event("excluded", tid, why=w["text"])
+        return True
 
     def with_notes(self, tid: int, msg: str) -> str:
         """A queued message with the task's notes set since its last run started: the message was made before them
@@ -338,6 +353,7 @@ class Runner:
         running = self.busy_tasks()
         held = self.store.suspended_tasks()  # a suspended chain starts no task and no next step
         busy = running | held | {t for t in self.waiting if self.resting(t)}
+        ex = self.store.exclusion()  # read again after every start: the started task holds its keys from then on
         later = []
         while free > 0 and self.pending:
             tid, msg = self.pending.pop(0)
@@ -346,16 +362,20 @@ class Runner:
                 if stopped or self.resting(tid) or tid in running:
                     later.append((tid, msg))
                 continue
+            if self.excludes(ex, tid, busy):
+                later.append((tid, msg))
+                continue
             if self.launch(tid, self.with_notes(tid, msg), resume=True):
                 busy.add(tid)
                 free -= 1
+                ex = self.store.exclusion()
             else:
                 later.append((tid, msg))
         self.pending += later
         for t in self.store.find(statuses=["repeat"]):
             if free <= 0:
                 return
-            if t["id"] in busy or t["id"] in self.store.suspended_tasks():
+            if t["id"] in busy or t["id"] in self.store.suspended_tasks() or self.excludes(ex, t["id"], busy):
                 continue
             last = self.db.last_run(t["id"])
             notes = new_notes(self.store, t, last["started"] if last else None)
@@ -363,9 +383,11 @@ class Runner:
             if self.launch(t["id"], MESSAGES["repeat"].format(notes=notes or "(see the task)"), resume=True):
                 busy.add(t["id"])
                 free -= 1
+                ex = self.store.exclusion()
             else:
                 move(self.store, self.root, t["id"], "repeat", "runner: waiting")
         ready = self.store.find(statuses=[POOL], ready=True)
+        skip = busy | {t["id"] for t in ready if any(d in running for d in t["deps"])}  # cannot go: come before nobody
         while free > 0 and ready:
             t = pick_ready(ready, self.rng)
             ready.remove(t)
@@ -373,6 +395,8 @@ class Runner:
                 continue
             if any(d in running for d in t["deps"]):
                 continue  # a dependency moved itself to done, but its session or `finish` has not ended yet
+            if t["id"] not in busy and self.excludes(ex, t["id"], skip):
+                continue
             if t["id"] not in busy and self.store.claim(t["id"]):
                 if t["id"] in self.store.suspended_tasks():  # suspended between the list and the claim: give it back
                     move(self.store, self.root, t["id"], POOL, "runner: chain suspended")
@@ -381,6 +405,7 @@ class Runner:
                     self.event("took", t["id"], title=t["title"])
                 if self.launch(t["id"]):
                     free -= 1
+                    ex = self.store.exclusion()
                 else:
                     move(self.store, self.root, t["id"], POOL, "runner: waiting")
 
@@ -479,7 +504,10 @@ class Runner:
             self.next_agent(task, a.agents_left, {}, prompt if not a.job.get("resume") else "", a.job["message"])
             return
         self.retries.pop(a.task, None)
-        self.db.end_run(a.rid, "ended", code)
+        # one write: between the session's end and its finish the task (done, say) must not look idle, its exclusion
+        # keys free for a moment to `show` and the others reading the store
+        mark = {"finish": "running", "finish_started": now()} if self.store.workflow.types.get(task["type"]) else {}
+        self.db.update_run(a.rid, ended=now(), state="ended", code=code, note="", **mark)
         self.start_finish(task, a.rid, code)
 
     def limited(self, a: Active, task: dict, code: int) -> bool:
@@ -528,11 +556,11 @@ class Runner:
         payload.write_text(json.dumps({"task": task, "run": self.db.run(rid)}, ensure_ascii=False), encoding="utf-8")
         log = self.runs_dir / f"{rid}.finish.log"
         out = open(log, "w", encoding="utf-8", errors="replace")
+        self.db.update_run(rid, finish="running", finish_started=now())  # before it starts: its keys stay held
         with open(payload, encoding="utf-8") as stdin:
             proc = subprocess.Popen([sys.executable, str(self.store.echo / script), "finish"], stdin=stdin, stdout=out,
                                     stderr=subprocess.STDOUT, cwd=self.root, env=self.script_env(),
                                     start_new_session=os.name != "nt")
-        self.db.update_run(rid, finish="running", finish_started=now())
         self.finishing[rid] = Finishing(rid, task["id"], code, proc, out, log)
         self.event("finishing", task["id"], rid)
 
@@ -703,4 +731,5 @@ def status(store: Store) -> dict:
             "started": r["started"] if r else None, "heartbeat": r["heartbeat"] if r else None,
             "threads": r["threads"] if r else None, "runs": runs, "finishing": finishing,
             "limits": db.limits(), "suspended": {str(root): sorted(held) for root, held in store.suspended().items()},
+            "exclusive": store.exclusion().table(),
             "syncs": {str(root): task for root, task in store.syncs().items()} if hasattr(store, "syncs") else {}}

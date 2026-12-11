@@ -146,8 +146,9 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   that passed at prepare, before the merge (a task's unfinished work is not the sync's). Green: the branches are pushed,
   each task learns what happened to its branch (section "dev merged" / "dev not merged"), the result lists the
   skipped ones and the tasks' tests red before and after, the slot or worktree it took freed (a dropped sync's: by
-  the next prepare that takes a folder), `run tasks chain ROOT synced`: the chain resumes by itself unless it was
-  suspended by hand.
+  the next prepare that takes a folder), the sync moved to done (tasks 17 keeps a handed-in task in work until its
+  finish passed; a chain is marked synced only once its sync is done), `run tasks chain ROOT synced`: the chain
+  resumes by itself unless it was suspended by hand.
 - tests-refresh: stale tests (see mattrefresh.py): a draft after a merge into dev, a script session, no model.
 The dev branch is `branches.dev` in _echo/config.json (default: the main branch): chains start from it and their
 last PR goes into it; a sync pulls it.
@@ -2575,6 +2576,8 @@ def finish_sync(data: dict) -> None:
         return
     tell_tasks(task, kept)
     release_sync(task)
+    if task["status"] != "done":  # handed in (tasks 17): the store marks a chain synced only after its sync's done
+        tasks("move", str(tid), "done")
     tasks("chain", str(task["fields"]["sync_of"]), "synced")
 
 

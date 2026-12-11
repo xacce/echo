@@ -427,7 +427,8 @@ class RunnerProcessExclusionTests(unittest.TestCase):
         self.tasks("release", "2")
         p = self.bg()
         self.wait(lambda: self.holding(), "the finish of A to start")
-        self.assertEqual(self.task(1)["status"], "done")  # done by its agent; its finish still runs
+        t = self.task(1)  # handed in by its agent: in work until its finish passed (tasks 17)
+        self.assertEqual((t["status"], bool(t["handed_in"])), ("work", True))
         self.wait(lambda: "excluded" in self.events_now(2), "B to be held back")
         self.assertIn("waits for db held by #1", self.tasks("show", "2"))
         self.assertEqual(self.status()["exclusive"][0]["waiting"], [2])

@@ -100,7 +100,7 @@ a run journal and a check.
   would never run them). `owners record` at hand-in drops the ids the task deleted from its file and takes its
   tests, and those it deleted, out of perma red on its branch: they leave perma red on dev with the chain's merge.
 - ARC (bundle arc), auto revert check: in matt-flow's tests step, every test that failed and is not the work's own
-  runs again on a TestsOnly slot at the commit the work started from (an `arc` task takes the tests task's place).
+  runs again on a slot tagged ARC at the commit the work started from (an `arc` task takes the tests task's place).
   Passed there: the work broke it, back to the work. Failed there too: not the work's, perma red (`tests perma add`,
   committed on the work's branch). The ARC system knows nothing of matt-flow: a queue of (commit, tests) and per test
   passed or failed; the `arc` task type calls the script its task names with the results, so any flow can use it.

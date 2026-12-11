@@ -13,14 +13,15 @@
   release [--slot N] [--force] free a slot without a PR; the branch stays
   after-pr                     bound to `echo:post-pr`: a PR opened from a slot frees it
   count [N]                    print the slot count, or set it (kept in _echo/config.json)
-  tags [TAG N]                 print each slot's tag, or give the last N slots TAG (kept in _echo/config.json;
-                               N 0 removes it)
+  tags [TAG SLOTS]             print each slot's tags, or give TAG to SLOTS: `all`, `none` (removes the tag) or
+                               numbers and ranges, `1-10,12` (kept in _echo/config.json)
 
-Tags: each slot has one. A slot no tag names is TaskRunner's: the tasks' slots, as before tags. "slot_tags" in
-_echo/config.json, {"TestsOnly": 2}, gives the last 2 slots the tag TestsOnly (next tag: the 2 before them, in the
-order written). `reserve` takes a slot of its tag only: --tag, else ECHO_SLOT_TAG, else TaskRunner; so a slot kept for
-a subsystem (TestsOnly: the ARC system's test runs) is never a task's, and a test run started there borrows its
-parallel slots (`reserve --detach`) of the same tag when ECHO_SLOT_TAG says so.
+Tags: a slot carries any number of them; a tag names who may take the slot. Work is the tasks' tag: every slot
+carries it unless "slot_tags" names its slots. "slot_tags" in _echo/config.json: tag -> "all" or a list of slot
+numbers; {"ARC": "all", "Work": [1, 2, 3]}: every slot is ARC's, slots 1-3 are also the tasks', the rest only ARC's.
+`reserve` takes a free slot carrying its tag: --tag, else ECHO_SLOT_TAG, else Work; a test run started in a slot
+borrows its parallel slots (`reserve --detach`) of the same tag when ECHO_SLOT_TAG says so. A slot shared by tags
+goes to whoever reserves it first.
 
 Slots live next to the repo: <repo>/../<repo-name>.slots/<n>. Their count is `slots` in _echo/config.json (`count N`),
 else a line `echo-slots: N` in the root CLAUDE.md or AGENTS.md (default 3). Who holds a slot is kept in
@@ -57,7 +58,7 @@ COUNT_RE = re.compile(r"^\s*echo-slots:\s*(\d+)\s*$", re.M)
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 TASK_ID_RE = re.compile(r"^t?(\d+)$")  # a slot reserved for TASK "t138" or "138" is held for task 138 of the task system
 SLOT_EVENTS = ("echo:slot-created", "echo:slot-reserved", "echo:slot-released")
-TASKS_TAG = "TaskRunner"  # a slot no tag names: the tasks'
+WORK_TAG = "Work"  # the tasks' tag: every slot carries it unless slot_tags names its slots
 TAG_ENV = "ECHO_SLOT_TAG"  # the tag `reserve` takes without --tag
 TAG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 
@@ -109,32 +110,40 @@ class Repo:
             raise SlotError(f"CLAUDE.md / AGENTS.md disagree on echo-slots: {sorted(found)}")
         return found.pop() if found else DEFAULT_COUNT
 
-    def tag_counts(self) -> dict[str, int]:
-        """"slot_tags" in _echo/config.json: tag -> how many of the last slots carry it, checked."""
-        tags = self.config().get("slot_tags") or {}
-        if not isinstance(tags, dict):
-            raise SlotError(f"_echo/config.json: slot_tags must be an object {{TAG: N}}, not {tags!r}")
-        for tag, n in tags.items():
-            if not TAG_RE.match(tag) or tag == TASKS_TAG:
-                raise SlotError(f"_echo/config.json: slot_tags: bad tag {tag!r} (letters, digits, _ -; not {TASKS_TAG})")
-            if not isinstance(n, int) or isinstance(n, bool) or n < 1:
-                raise SlotError(f"_echo/config.json: slot_tags: {tag} must be a positive integer, not {n!r}")
-        if sum(tags.values()) >= self.count():
-            raise SlotError(f"_echo/config.json: slot_tags take {sum(tags.values())} of {self.count()} slots; "
-                            f"{TASKS_TAG} keeps at least one")
-        return tags
+    def tag_slots(self) -> dict[str, list[int]]:
+        """Tag -> the slots carrying it, from "slot_tags" in _echo/config.json (checked); Work: all when not named."""
+        raw = self.config().get("slot_tags") or {}
+        if not isinstance(raw, dict):
+            raise SlotError(f"_echo/config.json: slot_tags must be an object {{TAG: \"all\" or [slot numbers]}}, "
+                            f"not {raw!r}")
+        count = self.count()
+        out = {WORK_TAG: list(range(1, count + 1))}
+        for tag, v in raw.items():
+            if not TAG_RE.match(tag):
+                raise SlotError(f"_echo/config.json: slot_tags: bad tag {tag!r} (letters, digits, _ -)")
+            if v == "all":
+                out[tag] = list(range(1, count + 1))
+                continue
+            if not isinstance(v, list) or not v or any(not isinstance(n, int) or isinstance(n, bool) for n in v):
+                raise SlotError(f"_echo/config.json: slot_tags: {tag} must be \"all\" or a list of slot numbers, not "
+                                f"{v!r} (`run slots tags {tag} 1-3,5` sets it)")
+            wrong = sorted({n for n in v if not 1 <= n <= count})
+            if wrong:
+                raise SlotError(f"_echo/config.json: slot_tags: {tag} names slots {wrong}, there are {count} "
+                                f"(`run slots tags {tag} ...` sets it)")
+            out[tag] = sorted(set(v))
+        return out
 
-    def tags(self) -> dict[int, str]:
-        """Slot number -> its tag: the last slots go to the tags in the order written, the rest are TaskRunner's."""
-        out, n = {i: TASKS_TAG for i in range(1, self.count() + 1)}, self.count()
-        for tag, k in self.tag_counts().items():
-            for _ in range(k):
-                out[n] = tag
-                n -= 1
+    def tags(self) -> dict[int, list[str]]:
+        """Slot number -> the tags it carries (sorted)."""
+        out: dict[int, list[str]] = {n: [] for n in range(1, self.count() + 1)}
+        for tag, numbers in sorted(self.tag_slots().items()):
+            for n in numbers:
+                out[n].append(tag)
         return out
 
     def numbers(self, tag: str) -> list[int]:
-        return [n for n, t in self.tags().items() if t == tag]
+        return self.tag_slots().get(tag, [])
 
     def path(self, n: int) -> Path:
         return self.root / str(n)
@@ -299,13 +308,13 @@ def status(repo: Repo) -> None:
             who += ", held by suspended chain " + " ".join(f"#{r}" for r in suspended[int(m.group(1))])
         if repo.path(n).exists() and not repo.ready(n).exists():
             who += ", not prepared"
-        tag = "" if tags[n] == TASKS_TAG else f" [{tags[n]}]"
+        tag = "" if tags[n] == [WORK_TAG] else f" [{' '.join(tags[n]) or 'no tag'}]"
         print(f"slot {n}{tag}: {who}  {where}")
     print_scripts(repo)
 
 
 def chosen_tag(tag: str | None) -> str:
-    tag = tag or os.environ.get(TAG_ENV) or TASKS_TAG
+    tag = tag or os.environ.get(TAG_ENV) or WORK_TAG
     if not TAG_RE.match(tag):
         raise SlotError(f"bad slot tag {tag!r}: letters, digits, _ -")
     return tag
@@ -313,9 +322,9 @@ def chosen_tag(tag: str | None) -> str:
 
 def none_free(repo: Repo, tag: str, numbers: list[int], why: str) -> SlotError:
     if not numbers:
-        return SlotError(f"no slot has the tag {tag} (`run slots tags {tag} N` gives it some)")
+        return SlotError(f"no slot has the tag {tag} (`run slots tags {tag} SLOTS` gives it some)")
     taken = ", ".join(f"{n}: {repo.holder(n)['task']}" for n in numbers if repo.holder(n))
-    of = "" if tag == TASKS_TAG else f" of the tag {tag}"
+    of = "" if tag == WORK_TAG else f" of the tag {tag}"
     return SlotError(f"all slots{of} are taken, the task cannot start now" + (f" ({taken})" if taken else "") + why)
 
 
@@ -382,7 +391,7 @@ def reserve(repo: Repo, task: str, branch: str | None, base_branch: str | None =
     raise none_free(repo, tag, numbers, "; " + "; ".join(skipped) if skipped else "")
 
 
-def borrow(repo: Repo, task: str, commit: str, tag: str = TASKS_TAG) -> None:
+def borrow(repo: Repo, task: str, commit: str, tag: str = WORK_TAG) -> None:
     """A free slot of the tag at COMMIT (detached); only one already made and prepared: making one may take long."""
     repo.state.mkdir(parents=True, exist_ok=True)
     trees = repo.worktrees()
@@ -455,17 +464,37 @@ def set_count(repo: Repo, n: int) -> None:
     print(f"slots: {n} (_echo/config.json; commit it)")
 
 
-def set_tag(repo: Repo, tag: str, n: int) -> None:
+SLOTS_RE = re.compile(r"^\d+(-\d+)?(,\d+(-\d+)?)*$")
+
+
+def parse_slots(spec: str) -> str | list[int] | None:
+    """`all`, `none` (None) or numbers and ranges, `1-10,12`."""
+    if spec in ("all", "none"):
+        return None if spec == "none" else "all"
+    if not SLOTS_RE.match(spec):
+        raise SlotError(f"bad slots {spec!r}: `all`, `none` or numbers and ranges, e.g. 1-10,12")
+    out: set[int] = set()
+    for part in spec.split(","):
+        a, _, b = part.partition("-")
+        lo, hi = int(a), int(b or a)
+        if lo > hi:
+            raise SlotError(f"bad range {part!r}: from the lower number to the higher")
+        out.update(range(lo, hi + 1))
+    return sorted(out)
+
+
+def set_tag(repo: Repo, tag: str, spec: str) -> None:
     from echo_lib.project import Project
-    if n < 0:
-        raise SlotError("a tag's slot count is 0 or more")
+    if not TAG_RE.match(tag):
+        raise SlotError(f"bad slot tag {tag!r}: letters, digits, _ -")
+    slots = parse_slots(spec)
     cfg = repo.config()
     tags = {k: v for k, v in (cfg.get("slot_tags") or {}).items() if k != tag}
-    if n:
-        tags[tag] = n
+    if slots is not None:
+        tags[tag] = slots
     Project(repo.main).save_config({**cfg, "slot_tags": tags})
     try:
-        repo.tag_counts()
+        repo.tag_slots()
     except SlotError:
         Project(repo.main).save_config(cfg)
         raise
@@ -474,8 +503,8 @@ def set_tag(repo: Repo, tag: str, n: int) -> None:
 
 
 def print_tags(repo: Repo) -> None:
-    for n, tag in repo.tags().items():
-        print(f"slot {n}: {tag}")
+    for n, tags in repo.tags().items():
+        print(f"slot {n}: {' '.join(tags) or 'no tag'}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -489,7 +518,7 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("release"); s.add_argument("--slot", type=int); s.add_argument("--force", action="store_true")
     sub.add_parser("after-pr")
     s = sub.add_parser("count"); s.add_argument("n", nargs="?", type=int)
-    s = sub.add_parser("tags"); s.add_argument("tag", nargs="?"); s.add_argument("n", nargs="?", type=int)
+    s = sub.add_parser("tags"); s.add_argument("tag", nargs="?"); s.add_argument("slots", nargs="?")
     args = p.parse_args(argv)
     try:
         repo = Repo(Path.cwd())
@@ -506,10 +535,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "tags":
             if args.tag is None:
                 print_tags(repo)
-            elif args.n is None or not TAG_RE.match(args.tag) or args.tag == TASKS_TAG:
-                raise SlotError(f"usage: tags [TAG N]; TAG: letters, digits, _ - (not {TASKS_TAG})")
+            elif args.slots is None:
+                raise SlotError("usage: tags [TAG SLOTS]; SLOTS: all, none or numbers and ranges, e.g. 1-10,12")
             else:
-                set_tag(repo, args.tag, args.n)
+                set_tag(repo, args.tag, args.slots)
         elif args.cmd == "count":
             if args.n is None:
                 print(repo.count())

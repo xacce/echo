@@ -856,7 +856,7 @@ def run_tests(tid: int) -> None:
     tasks("move", str(tid), "done")
 
 
-ARC = "scripts/arc.py"  # bundle arc: runs tests at a commit on the TestsOnly slots
+ARC = "scripts/arc.py"  # bundle arc: runs tests at a commit on the slots tagged ARC
 ARC_CALLBACK = ["scripts/mattflow.py", "arc-result"]
 
 

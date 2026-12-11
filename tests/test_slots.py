@@ -99,33 +99,52 @@ class SlotTests(unittest.TestCase):
         git(where, "add", name)
         return subprocess.run(["git", "-C", str(where), "commit", "-q", "-m", name], capture_output=True, text=True)
 
-    def test_tagged_slots_serve_only_their_tag(self):
-        """slot_tags: the last slots carry a tag (TestsOnly); a task takes only TaskRunner ones, --tag only its own."""
-        r = self.slots_cmd("tags", "TestsOnly", "2")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("TaskRunner keeps at least one", r.stderr)
-        r = self.slots_cmd("tags", "TestsOnly", "1")
+    def test_a_slot_carries_many_tags_and_serves_each(self):
+        """slot_tags: a slot carries any number of tags; Work (the tasks') is every slot's unless named; a shared slot
+        goes to whoever reserves it first, an ARC-only one never to a task."""
+        cfg = lambda: json.loads((self.repo / "_echo/config.json").read_text(encoding="utf-8"))  # noqa: E731
+        self.assertIn("slot 1: Work\nslot 2: Work", self.slots_cmd("tags").stdout)
+        self.assertEqual(self.slots_cmd("tags", "ARC", "all").returncode, 0)
+        r = self.slots_cmd("tags", "Work", "1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("slot 1: TaskRunner\nslot 2: TestsOnly", r.stdout)
-        self.assertEqual(json.loads((self.repo / "_echo/config.json").read_text(encoding="utf-8"))["slot_tags"],
-                         {"TestsOnly": 1})
-        r = self.slots_cmd("reserve", "arc-1", "--detach", "HEAD", "--tag", "TestsOnly")
-        self.assertIn("all slots of the tag TestsOnly are taken", r.stderr)  # not made yet: `init` makes them
+        self.assertIn("slot 1: ARC Work\nslot 2: ARC", r.stdout)
+        self.assertEqual(cfg()["slot_tags"], {"ARC": "all", "Work": [1]})
         self.assertEqual(self.slots_cmd("init").returncode, 0)
         self.assertEqual(self.slots_cmd("reserve", "t1").returncode, 0)
         r = self.slots_cmd("reserve", "t2")
         self.assertEqual(r.returncode, 1)
         self.assertIn("all slots are taken, the task cannot start now (1: t1)", r.stderr)
-        r = self.slots_cmd("reserve", "arc-1", "--detach", "HEAD", "--tag", "TestsOnly")
-        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.slots_cmd("reserve", "arc-1", "--detach", "HEAD", "--tag", "ARC")
         self.assertIn("reserved slot 2 for arc-1", r.stdout)
-        self.assertIn("slot 2 [TestsOnly]: reserved: arc-1", self.slots_cmd("status").stdout)
-        r = self.slots_cmd("reserve", "arc-2", "--detach", "HEAD", "--tag", "TestsOnly")
-        self.assertIn("all slots of the tag TestsOnly are taken", r.stderr)
-        r = self.slots_cmd("reserve", "x", "--detach", "HEAD", ECHO_SLOT_TAG="Other")
-        self.assertIn("no slot has the tag Other", r.stderr)
-        self.assertEqual(self.slots_cmd("tags", "TestsOnly", "0").returncode, 0)
-        self.assertNotIn("slot_tags\": {\"", (self.repo / "_echo/config.json").read_text(encoding="utf-8"))
+        self.assertIn("slot 2 [ARC]: reserved: arc-1", self.slots_cmd("status").stdout)
+        r = self.slots_cmd("reserve", "arc-2", "--detach", "HEAD", "--tag", "ARC")
+        self.assertIn("all slots of the tag ARC are taken, the task cannot start now (1: t1, 2: arc-1)", r.stderr)
+        self.assertEqual(self.slots_cmd("release", "--slot", "1", "--force").returncode, 0)
+        r = self.slots_cmd("reserve", "arc-2", "--detach", "HEAD", ECHO_SLOT_TAG="ARC")
+        self.assertIn("reserved slot 1 for arc-2", r.stdout)  # shared with the tasks: ARC took it first
+        self.assertIn("slot 1 [ARC Work]: reserved: arc-2", self.slots_cmd("status").stdout)
+        self.assertIn("all slots are taken, the task cannot start now (1: arc-2)", self.slots_cmd("reserve", "t2").stderr)
+        self.assertIn("no slot has the tag Other", self.slots_cmd("reserve", "x", "--detach", "HEAD", ECHO_SLOT_TAG="Other").stderr)
+        self.assertEqual(self.slots_cmd("tags", "Work", "none").returncode, 0)
+        self.assertEqual(self.slots_cmd("tags", "ARC", "none").returncode, 0)
+        self.assertEqual(cfg()["slot_tags"], {})
+        self.assertIn("slot 1: Work\nslot 2: Work", self.slots_cmd("tags").stdout)
+
+    def test_bad_slot_tags_are_refused_and_not_kept(self):
+        """tags: bad slots, a slot over the count, the old count form in the config: refused, the config unchanged."""
+        for spec, said in (("3", "names slots [3], there are 2"), ("2-1", "bad range '2-1'"), ("x", "bad slots 'x'"),
+                           ("1,", "bad slots '1,'")):
+            r = self.slots_cmd("tags", "ARC", spec)
+            self.assertEqual(r.returncode, 1, spec)
+            self.assertIn(said, r.stderr)
+        self.assertNotIn("slot_tags", json.loads((self.repo / "_echo/config.json").read_text(encoding="utf-8")))
+        self.assertIn("usage: tags [TAG SLOTS]", self.slots_cmd("tags", "ARC").stderr)
+        p = self.repo / "_echo/config.json"
+        p.write_text(json.dumps({**json.loads(p.read_text(encoding="utf-8")), "slot_tags": {"TestsOnly": 2}}),
+                     encoding="utf-8")
+        r = self.slots_cmd("status")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("slot_tags: TestsOnly must be \"all\" or a list of slot numbers, not 2", r.stderr)
 
     def test_full_cycle(self):
         r = self.pr_cmd("start", "t1")

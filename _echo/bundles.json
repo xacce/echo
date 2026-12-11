@@ -14,12 +14,12 @@
    "runner"
   ],
   "items": {
-   "file:knowledge/arc.md": "c187d3457498833d",
-   "file:scripts/arc.py": "4a1f73d2dbcba5db",
+   "file:knowledge/arc.md": "9d82b532349fb0f3",
+   "file:scripts/arc.py": "4f37ce40f4684592",
    "file:scripts/services.d/arc.json": "d6608719560d0b74",
    "file:scripts/tasks.d/arc.json": "0608e605c4e2cb08"
   },
-  "version": "1"
+  "version": "2"
  },
  "catalog": {
   "generated": [
@@ -78,7 +78,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "5e0505193752eb6b",
-   "file:scripts/mattflow.py": "6e0b2dfb60f7c02f",
+   "file:scripts/mattflow.py": "3f36093aa8a1d6ae",
    "file:scripts/mattflow_tests.py": "6ab71833c8139503",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "57710eb1cbe4ceb2",
@@ -233,11 +233,11 @@
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
    "file:knowledge/slots.md": "64eca5b28d30850f",
-   "file:scripts/slots.py": "2290cfc590cc17f4",
+   "file:scripts/slots.py": "32b8c77dc53c9239",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "16"
+  "version": "17"
  },
  "studio": {
   "includes": [],

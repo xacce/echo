@@ -2747,6 +2747,20 @@ class OwnerCheckTierTests(unittest.TestCase):
         self.assertNotIn("unit", text)
 
 
+class WorkInputTests(unittest.TestCase):
+    def setUp(self):
+        self.flow = load_flow()
+        self.flow.has_tests = lambda: True
+
+    def test_the_worker_is_told_to_work_as_a_mature_developer_and_nothing_of_test_speed(self):
+        text = self.flow.work_input({"id": 1, "title": "W", "sections": []}, Path("s"), "task/1", "chain/x", "")
+        self.assertIn("Work as a strong, mature developer", text)
+        self.assertIn("understand the problem first, then solve its cause", text)
+        self.assertIn("run tests lint", text)
+        for gone in ("speed", "slow", "1.5s", "minutes"):
+            self.assertNotIn(gone, text)
+
+
 class FindingsModelTests(unittest.TestCase):
     """The model that filters the findings: the tier junior, or both of the two settings, never a hidden default."""
 

@@ -2416,10 +2416,8 @@ def pick(tid: str, ids: list[str]) -> None:
 
 def status_ref(name: str) -> str | None:
     """origin's branch when the clone has one (what the team sees), else the local branch; None without either."""
-    for ref in (f"refs/remotes/origin/{name}", f"refs/heads/{name}"):
-        if git("rev-parse", "--verify", "--quiet", ref, cwd=root(), check=False):
-            return ref
-    return None
+    from echo_lib import gitinfo
+    return gitinfo.branch_ref(root(), name)
 
 
 def pr_link(number: str) -> str:
@@ -2448,9 +2446,9 @@ def status_report() -> list[dict]:
     known = {t["id"]: t for t in tasks("list") or []}
     merged = []
     if dev_ref and staging_ref:
-        for line in git("log", "--first-parent", "--format=%cI%x1f%s", f"{staging_ref}..{dev_ref}",
+        for line in git("log", "--first-parent", "--format=%H%x1f%cI%x1f%s", f"{staging_ref}..{dev_ref}",
                         cwd=root()).splitlines():
-            when, subject = line.split("\x1f", 1)
+            sha, when, subject = line.split("\x1f", 2)
             m = re.match(r"#(\d+)\s+(.*)$", subject)
             if not m:  # a direct commit: core's own first-parent list shows it
                 continue
@@ -2464,7 +2462,7 @@ def status_report() -> list[dict]:
             link = pr_link(pm.group(1)) if pm else ""
             if pm:
                 title = title[:pm.start()].rstrip()
-            merged.append({"id": f"#{tid}", "title": title, "state": "in dev",
+            merged.append({"id": f"#{tid}", "title": title, "state": "in dev", "commit": sha,
                            "detail": (f"{chain}, " if chain else "") + "not in staging", "since": when,
                            **({"link": link} if link else {})})
     releases = []

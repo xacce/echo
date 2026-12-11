@@ -164,6 +164,7 @@ the branch changed, the old rule, and says so on stderr each time; `owners base`
 import argparse
 import contextlib
 import fnmatch
+import hashlib
 import importlib.util
 import json
 import math
@@ -540,6 +541,14 @@ def same_code(commit: str, head: str, globs: list[str], cache: dict[tuple[str, s
     return cache[key]
 
 
+def tree_code(commit: str, globs: list[str]) -> str:
+    """The commit's tree without the ignored files: a run there proves any head with the same hash, and status
+    compares strings instead of running a diff per journal line."""
+    tree = git("ls-tree", "-r", "--full-tree", commit)
+    keep = sorted(line for line in tree.splitlines() if line and not ignored(line.split("\t", 1)[1], globs))
+    return hashlib.sha256("\n".join(keep).encode("utf-8")).hexdigest()
+
+
 class Runs:
     """The run journal and what it proves about HEAD."""
 
@@ -550,6 +559,7 @@ class Runs:
         self.head = git("rev-parse", "HEAD")
         self.by_test: dict[str, list[dict]] = {}
         self._same: dict[tuple[str, str], bool] = {}
+        self._head_code: str | None = None
         self.known_path = self.path.with_name("tests.json")
         self.known = self.read_known()  # the last discovery's ids: the journal keeps runs of tests that are gone
         self.groups_path = self.path.with_name("groups.json")
@@ -565,11 +575,18 @@ class Runs:
     def same_code(self, commit: str) -> bool:
         return same_code(commit, self.head, self.globs, self._same)
 
+    def head_code(self) -> str:
+        """HEAD's tree hash without ignored files (cache: a run of many tests asks once)."""
+        if self._head_code is None:
+            self._head_code = tree_code(self.head, self.globs)
+        return self._head_code
+
     def state(self, test_id: str) -> str:
         """passed / skipped / failed / missing on HEAD; stale: runs only on other code; never: no runs."""
         runs = self.by_test.get(test_id, [])
+        code = self.head_code() if any("code" in r for r in runs) else None
         for rec in reversed(runs):
-            if self.same_code(rec["commit"]):
+            if (rec["code"] == code) if "code" in rec else self.same_code(rec["commit"]):
                 return rec["result"]
         return "stale" if runs else "never"
 
@@ -585,9 +602,11 @@ class Runs:
     def append(self, results: dict[str, dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        code = self.head_code()
         with self.path.open("a", encoding="utf-8") as f:
             for tid, r in results.items():
-                rec = {"test": tid, "commit": self.head, "result": r["result"], "seconds": r.get("seconds"), "at": at}
+                rec = {"test": tid, "commit": self.head, "code": code, "result": r["result"],
+                       "seconds": r.get("seconds"), "at": at}
                 if "multiplier" in r:
                     rec.update(load=r["load"], multiplier=r["multiplier"])
                 if r.get("moved"):
@@ -1610,29 +1629,38 @@ def cmd_merged(branch: str, into: str, conflicts: bool, no_decay: bool = False) 
 
 def ref_of(name: str) -> str | None:
     """origin's branch when the clone has one (what the team sees), else the local branch; None without either."""
-    for ref in (f"refs/remotes/origin/{name}", f"refs/heads/{name}"):
-        if git("rev-parse", "--verify", "--quiet", ref, check=False):
-            return ref
-    return None
+    from echo_lib import gitinfo
+    return gitinfo.branch_ref(ROOT, name)
 
 
-def journal_state(runs: "Runs", head: str, globs: list[str], cache: dict[tuple[str, str], bool]) -> dict:
-    """What the journal proves at `head`: green (every test it knows passed at that code), red (some failed),
-    stale (a test has no run at it, or the journal knows no test at all)."""
+def journal_state(runs: "Runs", code: str, globs: list[str]) -> dict:
+    """What the journal proves at the tree `code`: green (every test it knows passed there), red (some failed or went
+    over their limit), stale (a test has no run at it, or the journal knows no test at all). A skipped run is not
+    proof, as actuality reads it. Old lines have no `code`: their commit's tree is hashed once, not diffed."""
     ids = sorted(runs.known) if runs.known is not None else sorted(runs.by_test)
-    failed, stale = [], []
+    commit_codes: dict[str, str] = {}
+
+    def code_of(commit: str) -> str:
+        if commit not in commit_codes:
+            commit_codes[commit] = tree_code(commit, globs)
+        return commit_codes[commit]
+
+    failed, over, stale = [], [], []
     for tid in ids:
-        rec = next((r for r in reversed(runs.by_test.get(tid, [])) if same_code(r["commit"], head, globs, cache)),
-                   None)
-        if rec is None:
+        recs = runs.by_test.get(tid, [])
+        rec = recs[-1] if recs else None  # the latest run is what the test stands on now
+        if rec is None or (rec["code"] if "code" in rec else code_of(rec["commit"])) != code                 or rec["result"] == "skipped":
             stale.append(tid)
-        elif rec["result"] not in OK:
+        elif rec["result"] == "failed":
             failed.append(tid)
-    if failed:
-        return {"state": "red", "tests": len(ids), "failed": len(failed), "stale": len(stale)}
-    if stale or not ids:
-        return {"state": "stale", "tests": len(ids), "failed": 0, "stale": len(stale) or len(ids)}
-    return {"state": "green", "tests": len(ids), "failed": 0, "stale": 0}
+        elif rec["result"] == TOO_SLOW:
+            over.append(tid)
+    n = len(ids)
+    if failed or over:
+        return {"state": "red", "tests": n, "failed": len(failed), "over": len(over), "stale": len(stale)}
+    if stale or not n:
+        return {"state": "stale", "tests": n, "failed": 0, "over": 0, "stale": len(stale) or n}
+    return {"state": "green", "tests": n, "failed": 0, "over": 0, "stale": 0}
 
 
 def head_item(branch: str, ref: str, verdict: dict) -> dict:
@@ -1641,7 +1669,12 @@ def head_item(branch: str, ref: str, verdict: dict) -> dict:
     if verdict["state"] == "green":
         detail = f"{n} test(s) passed at this code"
     elif verdict["state"] == "red":
-        detail = f"{verdict['failed']} of {n} failed"
+        if verdict["failed"] and verdict["over"]:
+            detail = f"{verdict['failed']} failed, {verdict['over']} over the limit of {n}"
+        elif verdict["failed"]:
+            detail = f"{verdict['failed']} of {n} failed"
+        else:
+            detail = f"{verdict['over']} of {n} over the limit"
     else:
         detail = f"{verdict['stale']} of {n} without a run at this code" if n else "no runs in the journal"
     return {"id": "tests", "title": f"{branch} @{git('rev-parse', '--short', ref)}", "state": verdict["state"],
@@ -1649,21 +1682,23 @@ def head_item(branch: str, ref: str, verdict: dict) -> dict:
 
 
 def cmd_status() -> int:
-    """The `echo:status` report (JSON): the tests at the dev and staging heads, and what holds the release."""
+    """The `echo:status` report (JSON): the tests at the dev and staging heads, and what holds the release (red
+    only: stale stays in the card, it does not hold)."""
     globs = ignore_globs()
     runs = Runs(globs)
-    cache: dict[tuple[str, str], bool] = {}
     dev, staging = dev_branch(), dev_branch("staging")
     dev_ref, staging_ref = ref_of(dev), ref_of(staging)
-    dev_at = journal_state(runs, git("rev-parse", dev_ref), globs, cache) if dev_ref else None
-    staging_at = journal_state(runs, git("rev-parse", staging_ref), globs, cache) if staging_ref else None
+    dev_sha = git("rev-parse", dev_ref) if dev_ref else ""
+    staging_sha = git("rev-parse", staging_ref) if staging_ref else ""
+    dev_at = journal_state(runs, tree_code(dev_sha, globs), globs) if dev_ref else None
+    staging_at = journal_state(runs, tree_code(staging_sha, globs), globs) if staging_ref else None
     holds = []
     if dev_ref and staging_ref and dev != staging and dev_at:  # dev has nothing staging lacks: nothing to hold
         ahead = int(git("rev-list", "--count", "--first-parent", f"{staging_ref}..{dev_ref}"))
         if ahead and dev_at["state"] == "red":
-            holds.append(f"dev red ({dev_at['failed']} failed)")
-        elif ahead and dev_at["state"] != "green":
-            holds.append("dev tests stale")
+            why = ", ".join(([f"{dev_at['failed']} failed"] if dev_at["failed"] else [])
+                            + ([f"{dev_at['over']} over the limit"] if dev_at["over"] else []))
+            holds.append(f"dev red ({why})")
     reports = [{"stage": "dev", "items": [head_item(dev, dev_ref, dev_at)], "holds": holds}] if dev_at else []
     if staging_at and dev != staging:  # one branch: its head is reported once, under dev
         reports.append({"stage": "staging", "items": [head_item(staging, staging_ref, staging_at)]})

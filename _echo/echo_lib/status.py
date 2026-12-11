@@ -21,7 +21,7 @@ from .errors import EchoError
 STAGES = ("work", "dev", "staging")  # what a reporter reports on: the units in work, dev's next release, staging
 TRIGGER = "echo:status"
 TIMEOUT = 10.0  # seconds one reporter may take
-ITEM_TEXT = ("id", "title", "state", "detail", "link", "since", "branch")
+ITEM_TEXT = ("id", "title", "state", "detail", "link", "since", "branch", "commit")
 
 
 # --- reporters ------------------------------------------------------------------------------------------------
@@ -108,13 +108,7 @@ def reporters(project, timeout: float = TIMEOUT) -> tuple[int, list[tuple[str, d
 
 def _ref(root, branch: str) -> str | None:
     """origin's ref of the branch when the clone has one (what the team sees), else the local branch."""
-    for ref, name in ((f"refs/remotes/origin/{branch}", f"origin/{branch}"), (f"refs/heads/{branch}", branch)):
-        try:
-            gitinfo.read(root, "rev-parse", "--verify", "--quiet", ref)
-            return name
-        except EchoError:
-            pass
-    return None
+    return gitinfo.branch_ref(root, branch)
 
 
 def _branch(project, role: str, problems: list[str]) -> str | None:
@@ -159,9 +153,9 @@ def not_in_dev(root, dev_ref: str | None, skip: set[str], problems: list[str]) -
 def _commits(root, base: str | None, ref: str) -> list[dict]:
     """Every first-parent commit `ref` has that `base` lacks, newest first: one per merged branch or squashed
     unit; a merge stands for all it brings."""
-    log = gitinfo.read(root, "log", "--first-parent", "--format=%h%x1f%s%x1f%cI",
+    log = gitinfo.read(root, "log", "--first-parent", "--format=%H%x1f%h%x1f%s%x1f%cI",
                        f"{base}..{ref}" if base else ref)
-    return [dict(zip(("id", "title", "since"), line.split("\x1f"))) for line in log.splitlines()]
+    return [dict(zip(("commit", "id", "title", "since"), line.split("\x1f"))) for line in log.splitlines()]
 
 
 def _migrations(root, ref: str) -> list[dict]:
@@ -333,9 +327,16 @@ def render(data: dict, verbose: bool = False) -> list[str]:
         out += ["  " + " · ".join(x for x in (b["branch"], b["unit"], b["since"][:10]) if x) for b in lacked["items"]]
 
     out += [f"in dev, not in a version: {dev['summary']}", f"  {_where(dev)}"]
-    out += [f"  {c['title']} · {c['since'][:10]}" for c in dev["commits"]]
+    commits = {c["commit"] for c in dev["commits"]}
+    named = {it["commit"]: it for it in dev["items"] if it.get("commit") in commits}
+    for c in dev["commits"]:  # a reported unit on a commit hangs on its line: one line per merge
+        it = named.get(c["commit"])
+        parts = [c["title"], c["since"][:10], it and it.get("detail"), verbose and it and it.get("link")]
+        out.append("  " + " · ".join(p for p in parts if p))
     out += [f"  migration {m['id']}: {m['title']} ({m['bump']})" for m in dev["migrations"]]
     for it in dev["items"]:
+        if it.get("commit") in named:
+            continue
         out += card(it, verbose)
     if dev["staging_report"]["items"]:
         out.append("  staging:")

@@ -1,4 +1,4 @@
-"""The bundles' `echo:status` reporters: matt-flow lists the chains merged into dev and not yet in staging and the
+"""The bundles' `echo:status` reporters: matt-flow names the chains merged into dev and not yet in staging and the
 release task; tests gives the journal's verdict at the dev and staging heads and what holds the release. One
 installed, committed project per class (installing echo takes seconds); each test copies it."""
 import json
@@ -72,19 +72,26 @@ def config() -> dict:
     return {"branches": {"dev": "dev", "staging": "main"}, "tiers": tiers}
 
 
+def add_release(root: Path) -> int:
+    r = echo(root, "run", "tasks", "add", "Release", "--type", "release")
+    assert r.returncode == 0, r.stderr
+    return int(r.stdout.strip())
+
+
 def build(case: unittest.TestCase) -> Path:
     """main (staging) and dev ahead of it by two first-parent commits, one a chain's PR title and one a direct fix;
-    core, matt-flow and tests installed, the release task made later by each test."""
+    core, matt-flow and tests installed, a GitHub origin (for the PR link), the tasks each test makes."""
     tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
     case.addCleanup(tmp.cleanup)
     root = Path(tmp.name)
     git(root, "init", "-q", "-b", "main")
     configure(root)
+    git(root, "remote", "add", "origin", "https://github.com/acme/demo.git")
     install(SOURCE, root, ["matt-flow", "tests"])
     (root / "_echo/config.json").write_text(json.dumps(config()), encoding="utf-8")
     commit(root, "echo", 1, {"README": "x\n"})
     git(root, "checkout", "-q", "-b", "dev")
-    commit(root, "#6 Finish: feature B (#42)", 2, {"b.txt": "b\n"})
+    commit(root, "#1 Finish: feature B (#42)", 2, {"b.txt": "b\n"})
     commit(root, "fix: after release", 3, {"fix.txt": "x\n"})
     return root
 
@@ -101,23 +108,22 @@ class StatusReporterTests(unittest.TestCase):
         return next(i for i in data["in_dev"]["staging_report"]["items"]
                     if i["id"] == "tests" and i["title"].startswith("main @"))
 
-    def test_tests_reporter_names_the_dev_hold(self):
-        """A test with a run only on older code: stale; a run at dev's code: green; a failed one: red."""
+    def test_tests_reporter_names_the_dev_state_and_red_holds(self):
+        """Stale: named in the card, no hold. Green: no hold. Red: the hold. Stale never clears, so it never holds."""
         repo = copy_of(self, self.repo)
         main, dev = out(repo, "rev-parse", "main"), out(repo, "rev-parse", "dev")
         journal(repo, {"test": "python:a", "commit": main, "result": "passed"})
         lines, data = status(repo)
-        self.assertEqual(lines[-1], "  -> held: dev tests stale")
+        self.assertEqual(lines[-1], "  -> nothing holds it")  # stale is not a hold
         self.assertIn("    stale: 1 of 1 without a run at this code", lines)  # named in dev's card
         self.assertEqual(self.dev_tests(data)["state"], "stale")
         self.assertEqual(self.staging_tests(data)["state"], "green")  # its run is on staging's code
 
         journal(repo, {"test": "python:a", "commit": dev, "result": "passed"})
         lines, data = status(repo)
-        self.assertEqual(lines[-1], "  -> nothing holds it")  # green holds nothing
+        self.assertEqual(lines[-1], "  -> nothing holds it")
         self.assertIn("    green: 1 test(s) passed at this code", lines)
         self.assertEqual(self.dev_tests(data)["state"], "green")
-        self.assertEqual(self.dev_tests(data)["detail"], "1 test(s) passed at this code")
 
         journal(repo, {"test": "python:b", "commit": dev, "result": "failed"})
         lines, data = status(repo)
@@ -126,29 +132,55 @@ class StatusReporterTests(unittest.TestCase):
         self.assertEqual(self.dev_tests(data)["state"], "red")
         self.assertEqual(self.staging_tests(data)["state"], "stale")  # b has no run at staging's code
 
-    def test_mattflow_lists_merged_chains_and_the_release_task(self):
+    def test_over_the_limit_is_red_and_a_skipped_run_is_no_proof(self):
         repo = copy_of(self, self.repo)
-        added = echo(repo, "run", "tasks", "add", "Release", "--type", "release")
-        self.assertEqual(added.returncode, 0, added.stderr)
+        dev = out(repo, "rev-parse", "dev")
+        journal(repo, {"test": "python:a", "commit": dev, "result": "skipped"},
+                {"test": "python:b", "commit": dev, "result": "too-slow"})
+        lines, data = status(repo)
+        self.assertEqual(lines[-1], "  -> held: dev red (1 over the limit)")
+        self.assertIn("    red: 1 over the limit of 2", lines)
+        self.assertEqual((self.dev_tests(data)["state"], self.dev_tests(data)["detail"]),
+                         ("red", "1 over the limit of 2"))
+
+        journal(repo, {"test": "python:b", "commit": dev, "result": "passed"})  # only the skip is left
+        lines, data = status(repo)
+        self.assertEqual(lines[-1], "  -> nothing holds it")
+        self.assertEqual(self.dev_tests(data)["state"], "stale")  # skipped proves nothing
+
+    def test_mattflow_hangs_the_chain_and_the_link_on_the_merge_line(self):
+        repo = copy_of(self, self.repo)
+        work = echo(repo, "run", "tasks", "add", "Do the work", "--tier", "middle")
+        self.assertEqual(work.returncode, 0, work.stderr)
+        tid = int(work.stdout.strip())
+        self.assertEqual(echo(repo, "run", "tasks", "field", str(tid), "chain", "chain/login").returncode, 0)
+        rel = add_release(repo)
         lines, data = status(repo)
         items = data["in_dev"]["items"]
-        self.assertIn(("#6", "Finish: feature B", "in dev", "not in staging"),
-                      [(i["id"], i["title"], i["state"], i["detail"]) for i in items])
-        self.assertNotIn("fix: after release", [i["title"] for i in items])  # a direct commit: core's line only
-        release = next(i for i in data["in_dev"]["staging_report"]["items"] if i["id"] == "#1")
+        self.assertIn(("#1", "Finish: feature B", "in dev", "chain/login, not in staging"),
+                      [(i["id"], i["title"], i["state"], i["detail"]) for i in items])  # the direct fix absent
+        self.assertNotIn("fix: after release", [i["title"] for i in items])
+        self.assertIn("  #1 Finish: feature B (#42) · 2001-01-02 · chain/login, not in staging", lines)
+        self.assertNotIn("  #1 Finish: feature B", lines)  # one line per merge: no card as well
+        release = next(i for i in data["in_dev"]["staging_report"]["items"] if i["id"] == f"#{rel}")
         self.assertEqual((release["title"], release["state"], release["detail"]), ("Release", "draft", "not released"))
-        self.assertIn("  #6 Finish: feature B (#42) · 2001-01-02", lines)
-        self.assertIn("  #6 Finish: feature B", lines)
-        self.assertIn("    in dev: not in staging", lines)
-        self.assertEqual(lines[lines.index("  staging:") + 1:][:2], ["    #1 Release", "      draft: not released"])
+        self.assertIn(f"    #{rel} Release", lines)
+        self.assertIn("      draft: not released", lines)
+        verbose = status_lib.render(data, verbose=True)
+        self.assertIn("  #1 Finish: feature B (#42) · 2001-01-02 · chain/login, not in staging · "
+                      "https://github.com/acme/demo/pull/42", verbose)
 
-    def test_a_red_or_stale_run_holds_a_release_task_too(self):
+    def test_a_blocked_release_shows_its_reason(self):
         repo = copy_of(self, self.repo)
-        journal(repo, {"test": "python:a", "commit": out(repo, "rev-parse", "dev"), "result": "failed"})
-        echo(repo, "run", "tasks", "add", "Release", "--type", "release")
+        rel = add_release(repo)
+        for st in ("open", "work"):
+            self.assertEqual(echo(repo, "run", "tasks", "move", str(rel), st).returncode, 0)
+        self.assertEqual(echo(repo, "run", "tasks", "move", str(rel), "blocked",
+                              "--reason", "the tests fail at dev").returncode, 0)
         lines, data = status(repo)
-        self.assertEqual(data["in_dev"]["staging_report"]["items"][0]["title"], "Release")
-        self.assertEqual(lines[-1], "  -> held: dev red (1 failed)")
+        release = next(i for i in data["in_dev"]["staging_report"]["items"] if i["id"] == f"#{rel}")
+        self.assertEqual((release["state"], release["detail"]), ("blocked", "the tests fail at dev"))
+        self.assertIn("      blocked: the tests fail at dev", lines)
 
 
 class OneBranchReporterTests(unittest.TestCase):
@@ -178,8 +210,9 @@ class MigrationNoteTests(unittest.TestCase):
         text = note.read_text(encoding="utf-8")
         self.assertIn("echo:status", text)
         self.assertIn("matt-flow", text)
-        self.assertIn("dev tests stale", text)
-        self.assertTrue(text.rstrip().splitlines()[-2].startswith("Nothing to do"), text)
+        self.assertIn("Nothing to do by hand", text)
+        self.assertIn("bundle upgrade matt-flow tests", text)
+        self.assertIn("one unit by the owner's call", text)
 
 
 if __name__ == "__main__":

@@ -489,7 +489,7 @@ def chain_findings(task: dict) -> list[str]:
 def findings_model(cfg: dict) -> dict:
     """The model that filters the findings: the tier `junior`, unless `findings_agent` and `findings_model` in the
     mattflow settings name their own, both."""
-    agent, model = cfg.get("findings_agent"), cfg.get("findings_model")
+    agent, model, effort = cfg.get("findings_agent"), cfg.get("findings_model"), None
     if bool(agent) != bool(model):
         raise FlowError('"mattflow" in _echo/config.json names findings_agent or findings_model alone: name both, or '
                         "neither (then the tier junior does it)")
@@ -498,8 +498,8 @@ def findings_model(cfg: dict) -> dict:
             pair = resolve(root(), "junior")
         except TaskError as e:
             raise FlowError(str(e)) from None
-        agent, model = pair["agent"], pair["model"]
-    return {"backend": agent, "model": model}
+        agent, model, effort = pair["agent"], pair["model"], pair.get("effort")
+    return {"backend": agent, "model": model} | ({"effort": effort} if effort else {})
 
 
 def select_findings(task: dict, findings: list[str]) -> str:

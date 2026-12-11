@@ -17,7 +17,7 @@ from studio_lib.client import Beacon
 from tasks_lib.hooks import move
 from tasks_lib import store as tasks_store
 from tasks_lib.store import POOL, RUN_ENV, SCOPE_ENV, Store, TaskError, now
-from tasks_lib.tiers import fallbacks, pair, resolve
+from tasks_lib.tiers import fallbacks, for_type, pair, resolve
 
 from . import procs
 from .db import RunnerDB, ago
@@ -63,23 +63,27 @@ class Finishing:
 
 def agent_chain(task: dict, chosen: dict, root: Path) -> list[dict]:
     """Preferred agent then fallbacks: [{"backend", "model", "effort"}]. The first agent and model: what `prepare`
-    names, else the task's fields `agent` and `model`, else the model of the task's `tier` (`"tiers"` in
-    _echo/config.json); an agent without a model, a model without an agent, or none of the three is an error: a pair
-    is never mixed from two places. Task fields `effort` and `fallback` (each "agent:model" or {"agent", "model",
-    "effort"}) as before."""
+    names, else the task's fields `agent` and `model`, else the agent its type has (`"type_agents"` in
+    _echo/config.json), else the model of the task's `tier` (`"tiers"`); an agent without a model, a model without an
+    agent, or none of them is an error: a pair is never mixed from two places. The effort: `prepare`'s, else the
+    task's field `effort`, else the type's or the tier's. Task field `fallback` (each "agent:model" or {"agent",
+    "model", "effort"}) as before."""
     f = task["fields"]
+    base: dict = {}
     try:
         given = pair(chosen) or pair(f)
         if given is None:
-            if not f.get("tier"):
+            base = for_type(root, str(task.get("type") or "")) or {}
+            if not base and not f.get("tier"):
                 raise TaskError(f"it has no tier and no agent and model: `python _echo/echo.py run tasks field "
                                 f"{task['id']} tier middle`")
-            tier = resolve(root, str(f["tier"]))
-            given = tier["agent"], tier["model"]
+            base = base or resolve(root, str(f["tier"]))
+            given = base["agent"], base["model"]
         rest = fallbacks(f)
     except TaskError as e:
         raise TaskError(f"task #{task['id']}: {e}") from None
-    out = [{"backend": given[0], "model": given[1], "effort": chosen.get("effort") or f.get("effort")}]
+    out = [{"backend": given[0], "model": given[1],
+            "effort": chosen.get("effort") or f.get("effort") or base.get("effort")}]
     return out + [{"backend": fb["agent"], "model": fb["model"], "effort": fb["effort"]} for fb in rest]
 
 

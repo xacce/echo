@@ -19,7 +19,15 @@
   },
   "senior": {
    "agent": "claude",
-   "model": "opus"
+   "model": "claude-opus-5-5",
+   "effort": "high"
+  }
+ },
+ "type_agents": {
+  "owner-check": {
+   "agent": "codex",
+   "model": "gpt-6.2-astra",
+   "effort": "medium"
   }
  },
  "pr": {

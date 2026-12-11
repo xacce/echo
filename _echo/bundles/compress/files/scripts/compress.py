@@ -5,7 +5,7 @@ way, then gets its search keys.
     python _echo/echo.py run compress add TEXT [--then JSON ...]   a `compress` task; prints its id
     python _echo/echo.py run compress hint ID --area A [--tag T] [--text TEXT]
                     accept a hint: the area's text plus the hint (or TEXT, the whole new text, any language) is
-                    compressed, `set`, the hint resolved as applied
+                    compressed, `set --ref hint:ID` (that applies the hint)
 
 `--then` is an echo command as a JSON list (`["set", "billing", "{text}", "--tag", "code"]`), run in order when
 the text is compressed; `{text}` is the compressed text. A failed command blocks the task. The compressed text
@@ -100,7 +100,7 @@ def accept_hint(hid: str, area: str, tag: str | None, text: str | None) -> str:
         text = "\n".join(x for x in (old, json.loads(path.read_text(encoding="utf-8"))["text"]) if x)
     setter = ["set", area, "{text}", "--ref", f"hint:{hid}"] + (["--tag", tag] if tag else [])
     return add(text,
-               [setter, ["hint", "resolve", hid, "applied", "compressed and set by the runner"]],
+               [setter],
                f"accept hint {hid}: {area}" + (f" / {tag}" if tag else ""))
 
 

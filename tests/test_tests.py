@@ -1,3 +1,4 @@
+import ast
 import contextlib
 import importlib.util
 import io
@@ -79,6 +80,131 @@ else:
 
 def make(tid: str, group: str = "") -> "script.Test":
     return script.Test(f"fake:{tid}", "fake", "f.fake", frozenset(), script.Speed("fast", 0.1, 5), group)
+
+
+# An adapter's source: `list` prints LISTING, `run` writes REPORT, both Python expressions (a contract test sets one
+# of them wrong on purpose).
+GOOD_LIST = 'json.dumps([{"id": "d", "file": "base.fake"}])'
+GOOD_REPORT = 'json.dumps({"d": {"result": "passed", "seconds": 0.1}})'
+
+
+def adapter_source(listing: str, report: str = GOOD_REPORT) -> str:
+    return ("import json, sys\n"
+            "from pathlib import Path\n"
+            "if sys.argv[1] == \"list\":\n"
+            f"    print({listing})\n"
+            "else:\n"
+            f"    Path(sys.argv[3]).write_text({report})\n")
+
+
+def adapter_printing(text: str) -> str:
+    """An adapter whose `list` writes TEXT as it is: JSON, or exactly what is not JSON."""
+    return f"import sys\nsys.stdout.write({text!r})\n"
+
+
+class AdapterCheckTests(unittest.TestCase):
+    def adapter_in(self, name: str, source: str) -> Path:
+        """A fixture repo with one project adapter; `check` points ROOT at it."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "echo-adapters").mkdir()
+        (root / f"echo-adapters/{name}.py").write_text(source, encoding="utf-8")
+        return root
+
+    def check(self, root: Path, name: str, **patches) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.multiple(script, ROOT=root, ADAPTERS=root / "_echo/scripts/test-adapters", **patches), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = script.cmd_adapter_check(name)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_a_list_that_never_answers_is_named(self):
+        """`adapter check` is bounded: the command whose job is a broken adapter may not hang on it."""
+        root = self.adapter_in("slow", "import time\ntime.sleep(30)\n")
+        rc, _, err = self.check(root, "slow", LIST_TIMEOUT=0.5)
+        self.assertEqual(rc, 1)
+        self.assertIn("list: no answer in 0.5s", err)
+
+    def test_a_child_that_holds_the_pipes_is_killed_with_the_bound(self):
+        """The child an adapter starts (dotnet's MSBuild) holds the pipes: reading them first is no bound at all."""
+        root = self.adapter_in("holder", "import subprocess, sys, time\n"
+                                         "from pathlib import Path\n"
+                                         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                                         "Path('child.pid').write_text(str(child.pid))\n"
+                                         "time.sleep(60)\n")
+        started = time.monotonic()
+        rc, _, err = self.check(root, "holder", LIST_TIMEOUT=0.5)
+        took = time.monotonic() - started
+        self.assertEqual(rc, 1)
+        self.assertIn("list: no answer in 0.5s", err)
+        self.assertLess(took, 10.0)  # not the child's 60s
+        pid = int((root / "child.pid").read_text(encoding="utf-8"))
+        self.assertFalse(alive_within(pid, 5.0), f"the child {pid} outlived the bound")
+
+    def test_a_run_that_never_answers_is_named(self):
+        root = self.adapter_in("slowrun", "import json, sys, time\n"
+                                          "if sys.argv[1] == 'list':\n"
+                                          "    print(json.dumps([{'id': 'a', 'file': 'a.py'}]))\n"
+                                          "else:\n"
+                                          "    time.sleep(30)\n")
+        (root / "a.py").write_text("", encoding="utf-8")
+        rc, _, err = self.check(root, "slowrun", check_bound=lambda: 0.5)
+        self.assertEqual(rc, 1)
+        self.assertIn("run a: no report in 0.5s", err)
+
+    def test_the_one_test_gets_the_very_slow_limit_plus_a_minute(self):
+        with mock.patch.object(script, "settings", lambda: {"limits": {"very-slow": 200}}):
+            self.assertEqual(script.check_bound(), 260.0)
+        with mock.patch.object(script, "settings", lambda: {}):
+            self.assertEqual(script.check_bound(), script.LIMITS["very-slow"] + 60.0)
+
+
+def alive_within(pid: int, seconds: float) -> bool:
+    """True when `pid` is still running after up to `seconds`: psutil sees it; without psutil nothing does."""
+    try:
+        import psutil
+    except ImportError:
+        return False
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if not psutil.pid_exists(pid):
+            return False
+        time.sleep(0.05)
+    return True
+
+
+class AdapterFoldersTests(unittest.TestCase):
+    def test_a_bad_tests_adapters_setting_is_an_error(self):
+        with mock.patch.object(script, "settings", lambda: {"adapters": 5}):
+            with self.assertRaises(script.TestsError) as e:
+                script.project_adapters()
+        self.assertIn("tests.adapters", str(e.exception))
+
+    def test_a_folder_inside_echo_is_refused(self):
+        """The first thing a migrating project tries: "I keep my adapters where they were". There is no way out of
+        _echo - a file there is refused as echo's - so the setting itself is refused."""
+        with mock.patch.multiple(script, ROOT=Path("C:/repo"), ECHO=Path("C:/repo/_echo"),
+                                 settings=lambda: {"adapters": "_echo/scripts/test-adapters"}):
+            with self.assertRaises(script.TestsError) as e:
+                script.project_adapters()
+        self.assertIn("points into _echo (_echo/scripts/test-adapters)", str(e.exception))
+        self.assertIn("live outside it", str(e.exception))
+
+    def test_a_call_runs_the_tests_own_adapter_file(self):
+        """`Run.call` builds the script from the test's path, not its adapter's name: in a borrowed slot a project's
+        adapter is under echo-adapters/, where echo's own folder is not."""
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            (folder / "echo-adapters").mkdir()
+            (folder / "echo-adapters/own.py").write_text(
+                "import json, sys\nfrom pathlib import Path\n"
+                "ids = Path(sys.argv[2]).read_text().split()\n"
+                "Path(sys.argv[3]).write_text(json.dumps({i: {\"result\": \"passed\", \"seconds\": 0.1} for i in ids}))\n",
+                encoding="utf-8")
+            t = script.Test("own:o1", "own", "f.own", frozenset(), path="echo-adapters/own.py")
+            results, _ = script.Run(None, script.LIMITS).call(folder, "own", [t])
+        self.assertEqual(results[t.id]["result"], "passed")
 
 
 class GroupTests(unittest.TestCase):
@@ -247,6 +373,14 @@ def logged(path: Path) -> list[str]:
     return [f.read_text() for f in sorted(path.parent.glob(path.name + ".*"))]
 
 
+def flow_fast() -> tuple[str, ...]:
+    """matt-flow's FAST, the selection its tests step runs after a work's own tests: read from its source (importing
+    mattflow needs an installed project around it)."""
+    tree = ast.parse((SOURCE / "bundles/matt-flow/files/scripts/mattflow.py").read_text(encoding="utf-8"))
+    return next(ast.literal_eval(n.value) for n in tree.body
+                if isinstance(n, ast.Assign) and [getattr(t, "id", None) for t in n.targets] == ["FAST"])
+
+
 def configure(repo: Path) -> None:
     for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
         git(repo, "config", k, v)
@@ -262,7 +396,7 @@ class TestsBundleTests(unittest.TestCase):
         git(cls.template, "init", "-q", "-b", "main")
         configure(cls.template)
         install(SOURCE, cls.template, ["tests"])
-        adapters = cls.template / "_echo/scripts/test-adapters"
+        adapters = cls.template / "echo-adapters"
         adapters.mkdir()
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
         (cls.template / "base.fake").write_text("b1\n", encoding="utf-8")
@@ -515,7 +649,7 @@ class TestsBundleTests(unittest.TestCase):
         tiers = {t: {"agent": "claude", "model": "m"} for t in ("junior", "middle", "senior")}
         (self.repo / "_echo/config.json").write_text(json.dumps({"tiers": tiers}), encoding="utf-8")
         self.write("more.fake", "t1\n")
-        git(self.repo, "add", "-A")
+        git(self.repo, "add", "more.fake")  # not -A: the tasks bundle's own area file is not an agent's to commit
         git(self.repo, "commit", "-q", "-m", "tasks")
         self.assertEqual(self.run_tests("run").returncode, 0)  # fast: 0.1s
         self.commit("a.txt")
@@ -570,6 +704,44 @@ class TestsBundleTests(unittest.TestCase):
         r = self.run_tests("check", "--not", "very-slow")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("unmeasured", r.stdout)
+
+    def seed_owners(self) -> None:
+        """The owner catalog as it ships: every test on main in base.json, committed and pushed."""
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "add", "_echo/tests/owners/base.json")
+        git(self.repo, "commit", "-q", "-m", "owners base")
+        git(self.repo, "push", "-q", "origin", "main")
+
+    def test_a_task_editing_a_big_old_test_file_runs_only_its_new_tests(self):
+        old = "".join(f"o{i}\n" for i in range(1, 9))
+        self.commit("big.fake", old)
+        self.seed_owners()
+        self.assertEqual(self.echo("run", "pr", "start", "t1").returncode, 0)
+        self.commit("big.fake", old + "n1\n")
+        r = self.run_tests("run", "--task")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran(), ["n1"])  # not the file's eight old ones: base.json owns them
+        r = self.run_tests("run", *flow_fast(), ECHO_PR_BASE="main")  # matt-flow's FAST, as its tests step runs it
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("edited, not the task's: 8 test(s) another task or base.json owns", r.stdout)
+        self.assertEqual(sorted(self.ran()[-1].split()), [f"o{i}" for i in range(1, 9)])  # unmeasured, yet they run;
+        # b1, unmeasured and not edited, counts as very-slow: FAST leaves it out
+
+    def test_a_chain_s_second_task_runs_the_first_task_s_tests_too(self):
+        self.seed_owners()
+        git(self.repo, "switch", "-q", "-c", "chain/c")
+        git(self.repo, "switch", "-q", "-c", "task/1")
+        self.commit("one.fake", "a1\n")
+        r = self.run_tests("owners", "record", "--task", "1", "--chain", "chain/c", ECHO_PR_BASE="chain/c")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "switch", "-q", "chain/c")
+        git(self.repo, "merge", "-q", "task/1")
+        git(self.repo, "switch", "-q", "-c", "task/2")
+        self.commit("two.fake", "a2\n")
+        r = self.run_tests("run", "--task", ECHO_PR_BASE="chain/c")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(" ".join(self.ran()).split()), ["a1", "a2"])  # task 1's a1 too, never b1
 
     def test_check_lists_the_tests_that_moved_on_the_branch(self):
         self.assertEqual(self.echo("run", "pr", "start", "t1").returncode, 0)
@@ -693,6 +865,145 @@ class TestsBundleTests(unittest.TestCase):
         r = self.run_tests("merged", "refresh/1", "--into", "main", "--no-decay")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.actual(), {"t1": 1.0, "t2": 1.0, "b1": 1.0, "t3": 0.0})  # what it ran is up, nothing lost
+
+    def project_adapter(self, name: str, text: str = FAKE_ADAPTER, folder: str = "echo-adapters") -> Path:
+        d = self.repo / folder
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{name}.py").write_text(text, encoding="utf-8")
+        return d / f"{name}.py"
+
+    def own_adapter(self) -> Path:
+        """`echo-adapters/own.py`: echo's fake adapter over `*.own` files, so its tests are its own; committed."""
+        path = self.project_adapter("own", FAKE_ADAPTER.replace("*.fake", "*.own"))
+        self.write("own.own", "o1\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "own adapter")
+        return path
+
+    def test_a_projects_own_adapter_is_found_and_its_tests_listed(self):
+        self.own_adapter()
+        self.assertIn("own:o1  new (no time yet)", self.run_tests("list").stdout)
+        r = self.run_tests("run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran(), ["b1", "o1"])  # one call per adapter: echo's fake and the project's own
+
+    def test_install_and_bundle_upgrade_leave_the_projects_adapters_alone(self):
+        path = self.own_adapter()
+        before = path.read_text(encoding="utf-8")
+        before_names = sorted(p.name for p in path.parent.iterdir())
+        for args in (("install", "."), ("bundle", "upgrade")):
+            r = self.echo(*args)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), before_names)
+
+    def test_the_tests_adapters_setting_moves_the_folder(self):
+        self.project_adapter("mine", folder="tools/testrunners")
+        (self.repo / "_echo/config.json").write_text(json.dumps({"tests": {"adapters": "tools/testrunners"}}),
+                                                     encoding="utf-8")
+        self.write("mine.fake", "m1\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "own adapter folder")
+        r = self.run_tests("run", "--id", "mine:m1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran(), ["m1"])
+
+    def test_a_name_in_both_folders_is_an_error_naming_both(self):
+        r = self.echo("bundle", "install", "tests-python")  # echo's own python adapter
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.project_adapter("python", "print('[]')")
+        r = self.run_tests("list")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("adapter python: _echo/scripts/test-adapters/python.py and echo-adapters/python.py", r.stderr)
+        self.assertIn("a name belongs to echo", r.stderr)
+
+    def test_a_hand_written_adapter_in_echos_folder_is_refused(self):
+        """Nothing removes it: echo says so before it collides with a bundle's adapter of the same name."""
+        d = self.repo / "_echo/scripts/test-adapters"
+        d.mkdir(parents=True)
+        (d / "mine.py").write_text("print('[]')\n", encoding="utf-8")
+        r = self.run_tests("list")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("adapter mine: _echo/scripts/test-adapters/mine.py is not echo's (no bundle wrote it)", r.stderr)
+        self.assertIn("move it to echo-adapters/mine.py - nothing removes the old copy for you", r.stderr)
+
+    def test_a_helper_in_the_project_folder_is_no_adapter(self):
+        self.project_adapter("_lib", "def shared():\n    return 1\n")
+        r = self.run_tests("list")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("_lib", r.stdout)
+
+    def test_a_helper_in_echos_folder_is_no_adapter_either(self):
+        d = self.repo / "_echo/scripts/test-adapters"
+        d.mkdir(parents=True)
+        (d / "_helper.py").write_text("def shared():\n    return 1\n", encoding="utf-8")
+        r = self.run_tests("list")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("_helper", r.stdout)
+
+    def test_adapter_check_passes_an_adapter_that_answers_its_contract(self):
+        r = self.run_tests("adapter", "check", "fake")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("adapter fake (echo-adapters/fake.py): list 1 test(s), run b1: the contract holds", r.stdout)
+        self.assertEqual(self.ran(), ["b1"])  # it runs one listed test; that test's result does not matter
+
+    def test_adapter_check_passes_an_adapter_with_no_test_yet(self):
+        self.project_adapter("empty", adapter_source("json.dumps([])"))
+        r = self.run_tests("adapter", "check", "empty")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("list 0 test(s): the contract holds", r.stdout)
+
+    def test_adapter_check_names_a_path_that_is_not_repo_relative(self):
+        """`--task` and lint match `file` against `git diff --name-only`: a path that only looks right never does."""
+        for bad in ("C:/a/b.py", "tests\\sub\\test_x.py", "./tests/test_x.py", "tests//test_x.py"):
+            r = self.check_of(adapter_printing(json.dumps([{"id": "d", "file": bad}])))
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertIn("is not repo-relative with forward slashes", r.stderr)
+
+    def check_of(self, source: str) -> subprocess.CompletedProcess:
+        self.project_adapter("bad", source)
+        return self.run_tests("adapter", "check", "bad")
+
+    def test_adapter_check_names_a_list_that_is_not_json(self):
+        r = self.check_of(adapter_source("'hello'"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("list: stdout is not JSON", r.stderr)
+
+    def test_adapter_check_names_a_test_without_an_id(self):
+        r = self.check_of(adapter_source('json.dumps([{"file": "base.fake"}])'))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("list: item 0 has no id", r.stderr)
+
+    def test_adapter_check_names_a_test_without_a_file(self):
+        r = self.check_of(adapter_source('json.dumps([{"id": "d", "file": "missing.fake"}])'))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("list: d: no such file: missing.fake", r.stderr)
+
+    def test_adapter_check_names_a_repeated_id(self):
+        r = self.check_of(adapter_source('json.dumps([{"id": "d", "file": "base.fake"},'
+                                         '{"id": "d", "file": "base.fake"}])'))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("list: id d is listed 2 times", r.stderr)
+
+    def test_adapter_check_names_a_report_that_is_not_json(self):
+        r = self.check_of(adapter_source(GOOD_LIST, "'not json'"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("run d: the report is not JSON", r.stderr)
+
+    def test_adapter_check_names_a_report_without_the_test(self):
+        r = self.check_of(adapter_source(GOOD_LIST, "json.dumps({})"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("run d: the report has no result for the id it was given", r.stderr)
+
+    def test_adapter_check_names_a_report_without_seconds(self):
+        r = self.check_of(adapter_source(GOOD_LIST, 'json.dumps({"d": {"result": "passed"}})'))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("run d: no seconds (a number)", r.stderr)
+
+    def test_adapter_check_names_an_adapter_that_is_not_there(self):
+        r = self.run_tests("adapter", "check", "nothing")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no adapter nothing in ", r.stderr)
 
 
 if __name__ == "__main__":

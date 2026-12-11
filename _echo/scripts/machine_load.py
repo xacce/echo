@@ -21,12 +21,23 @@ limit x cap. Without
 psutil there is no snapshot, the load is None and the multiplier 1: limits work as without this module.
 
 `Budget`: a run's budget in clean seconds. Here the load is sampled (every TICK seconds, in the run's process): each
-wall second spends 1 / multiplier(the load by others over it) of the budget, so a run is killed only when the clean
-seconds are spent, never for the time the machine's load took. Others: everything but the run's process and its
-live descendants (its adapters, in every slot it borrowed), whose CPU is the run's own work; a descendant that ends
-between two samples loses its last interval to the others (at most TICK of its CPU). Disk is not split, as per test.
+wall second spends 1 / multiplier(others' CPU over it) of the budget, so a run is killed only when the clean seconds
+are spent, never for the time the machine's load took. CPU only: disk busy time has no per-process split (and on
+Windows read_time + write_time overlaps), so a run's own copies and git would read as others' disk load and stretch
+its own budget on an idle machine. Others: everything but the run's process tree (its adapters, in every slot it
+borrowed, and what they start), whose CPU is the run's own work, ended processes included:
+  Windows  the run's process joins a Job object on the first sample; every process it starts from then on is in
+           the job, detached ones too, and the job's accounting (TotalUserTime + TotalKernelTime) keeps the CPU of
+           those that ended. The job allows breakaway: a process started with CREATE_BREAKAWAY_FROM_JOB (studio's
+           detach) leaves it and is others. Without the job (it cannot be made): the live tree per process, and a
+           process that ends between two samples loses its last interval to the others
+  POSIX    the live tree's CPU plus its children_user / children_system: a reaped child's time moves into its
+           parent's, so the sum's growth is the tree's work. A process whose parent ended before it (a double fork,
+           a detached one outliving its test) is reaped by init and its time is lost to the others
+A sample that fails is no load (the clock never stops); the verdict says how many failed and the first error.
 Without psutil every sample is no load: clean seconds are wall seconds.
 """
+import os
 import threading
 import time
 
@@ -38,8 +49,10 @@ except ImportError:  # the tests bundle installs it (tests.py deps); limits are 
 CAP = 5.0  # the most a limit grows under load
 TICK = 1.0  # seconds between a budget's load samples
 _process = None
+_job = None  # Windows: the run's Job object once made; False when it cannot be
+_CHILDREN = os.name != "nt"  # a reaped child's CPU time is in its parent's children_user / children_system
 # what reading a counter can raise: psutil's own (NoSuchProcess: a process ended meanwhile) are not OSErrors
-ERRORS = (OSError, RuntimeError, AttributeError, *((psutil.Error,) if psutil is not None else ()))
+ERRORS = (OSError, *((psutil.Error,) if psutil is not None else ()))
 
 
 def _own_seconds() -> float | None:
@@ -53,10 +66,68 @@ def _own_seconds() -> float | None:
     return t.user + t.system + getattr(t, "children_user", 0.0) + getattr(t, "children_system", 0.0)
 
 
-def _tree_seconds() -> dict | None:
-    """CPU seconds of this process and each of its live descendants, by (pid, start time): a pid used again is
-    another process."""
+def _make_job():
+    """A Job object holding this process (so every process it starts from now on), breakaway allowed; its handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION: breakaway is an extended limit
+        _fields_ = [("Basic", Basic), ("Io", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype = k.GetCurrentProcess.restype = wintypes.HANDLE
+    k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    job = k.CreateJobObjectW(None, None)
+    limits = Limits(Basic(LimitFlags=0x800))  # JOB_OBJECT_LIMIT_BREAKAWAY_OK; no kill on close: it only counts
+    if not job or not k.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)) \
+            or not k.AssignProcessToJobObject(job, k.GetCurrentProcess()):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return job
+
+
+def _job_seconds() -> float | None:
+    """Windows: CPU seconds of every process of the run's Job object, ended ones too (made on the first call);
+    None elsewhere or without the job."""
+    global _job
+    if os.name != "nt" or _job is False:
+        return None
+    import ctypes
+
+    class Accounting(ctypes.Structure):  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+        _fields_ = [("TotalUserTime", ctypes.c_int64), ("TotalKernelTime", ctypes.c_int64),
+                    ("ThisPeriodTotalUserTime", ctypes.c_int64), ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+                    ("TotalPageFaultCount", ctypes.c_uint32), ("TotalProcesses", ctypes.c_uint32),
+                    ("ActiveProcesses", ctypes.c_uint32), ("TotalTerminatedProcesses", ctypes.c_uint32)]
+    try:
+        _job = _job or _make_job()
+        info, k = Accounting(), ctypes.WinDLL("kernel32", use_last_error=True)
+        k.QueryInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+                                                ctypes.c_void_p]
+        if not k.QueryInformationJobObject(_job, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+    except OSError:
+        _job = False
+        return None
+    return (info.TotalUserTime + info.TotalKernelTime) / 1e7  # 100 ns units
+
+
+def _tree_seconds() -> float | dict | None:
+    """CPU seconds of this process's tree: its Job object's (Windows), else its live processes' with their reaped
+    children's, summed (POSIX), or per process by (pid, start time) where children's time is not kept (Windows
+    without the job; a pid used again is another process)."""
     global _process
+    job = _job_seconds()
+    if job is not None:
+        return job
     try:
         _process = _process or psutil.Process()
         procs = [_process, *_process.children(recursive=True)]
@@ -66,15 +137,16 @@ def _tree_seconds() -> dict | None:
     for p in procs:
         try:
             t = p.cpu_times()
-            out[(p.pid, p.create_time())] = t.user + t.system
+            out[(p.pid, p.create_time())] = (t.user + t.system + getattr(t, "children_user", 0.0)
+                                             + getattr(t, "children_system", 0.0))
         except ERRORS:  # ended meanwhile, or not ours to read
             continue
-    return out
+    return sum(out.values()) if _CHILDREN else out
 
 
 def snapshot(tree: bool = False):
     """(seconds, cpu times, disk counters, own cpu seconds) now, or None without psutil. tree: own is this process's
-    tree, {(pid, start): cpu seconds} (a budget's run), else this process and its waited children (a test)."""
+    tree (a budget's run, `_tree_seconds`), else this process and its waited children (a test)."""
     if psutil is None:
         return None
     try:
@@ -88,13 +160,13 @@ def snapshot(tree: bool = False):
 
 
 def _own_between(a, b) -> float:
-    """Own CPU seconds from a to b: seconds, or a tree's per process (one that started meanwhile: all of its own;
-    one that ended meanwhile: nothing)."""
-    if a is None or b is None:
+    """Own CPU seconds from a to b: seconds (a sum that dropped, a tree's process reaped outside it, is nothing),
+    or a tree's per process (one that started meanwhile: all of its own; one that ended meanwhile: nothing)."""
+    if a is None or b is None or isinstance(a, dict) != isinstance(b, dict):
         return 0.0
     if isinstance(b, dict):
-        return sum(sec - a.get(k, 0.0) for k, sec in b.items()) if isinstance(a, dict) else 0.0
-    return b - a
+        return sum(sec - a.get(k, 0.0) for k, sec in b.items())
+    return max(0.0, b - a)
 
 
 def _cpu_split(t) -> tuple[float, float]:
@@ -131,11 +203,12 @@ def between(a, b) -> dict | None:
     return {"cpu": share(cpu), "own": share(own), "disk": share(disk)}
 
 
-def multiplier(load: dict | None, cap: float = CAP) -> float:
-    """1 / (1 - u) for the busier of others' CPU and disk u, between 1 and cap; 1 without a load."""
+def multiplier(load: dict | None, cap: float = CAP, of: tuple = ("cpu", "disk")) -> float:
+    """1 / (1 - u) for the busiest u of the load's `of` (others' CPU and disk), between 1 and cap; 1 without a
+    load."""
     if not load or cap <= 1:
         return 1.0
-    u = max(float(load.get("cpu") or 0), float(load.get("disk") or 0))
+    u = max(float(load.get(k) or 0) for k in of)
     return round(cap if u >= 1 - 1 / cap else max(1.0, 1 / (1 - u)), 2)
 
 
@@ -152,17 +225,18 @@ class Meter:
 
 
 class Budget:
-    """A budget of clean seconds: tick() spends the wall seconds since the last tick at 1 / multiplier(the load the
-    meter saw over them). Also what the verdict says: the wall time, the clean time spent and the load seen
-    (time-weighted mean and peak per resource, and of the multiplier)."""
+    """A budget of clean seconds: tick() spends the wall seconds since the last tick at 1 / multiplier(others' CPU
+    the meter saw over them; disk is not counted). Also what the verdict says: the wall time, the clean time spent
+    and the load seen (time-weighted mean and peak of others' CPU and of the multiplier)."""
 
     def __init__(self, seconds: float, cap: float = CAP, meter=None, now=time.monotonic):
         self.seconds, self.cap, self.now = float(seconds), cap, now
         self.meter = meter if meter is not None else Meter()
         self.began = self.at = now()
         self.spent = 0.0
-        self.seen = {"cpu": [0.0, 0.0], "disk": [0.0, 0.0], "x": [0.0, 1.0]}  # time-weighted sum, peak
+        self.seen = {"cpu": [0.0, 0.0], "x": [0.0, 1.0]}  # time-weighted sum, peak
         self.read = False  # a sample had a load (psutil)
+        self.failed, self.error = 0, None  # samples whose meter raised, the first one's error
         self.lock = threading.Lock()
 
     def tick(self) -> float:
@@ -171,17 +245,29 @@ class Budget:
             t = self.now()
             try:
                 load = self.meter()
-            except Exception:  # noqa: BLE001  a sample that fails is no load: the clock must never stop
-                load = None
-            dt, m = max(0.0, t - self.at), multiplier(load, self.cap)
+            except Exception as e:  # noqa: BLE001  a sample that fails is no load: the clock must never stop
+                load, self.failed = None, self.failed + 1
+                self.error = self.error or f"{type(e).__name__}: {e}"
+            dt, m = max(0.0, t - self.at), multiplier(load, self.cap, of=("cpu",))
             self.spent += dt / m
             self.at = t
             self.read = self.read or load is not None
-            for k, v in (("cpu", (load or {}).get("cpu") or 0.0), ("disk", (load or {}).get("disk") or 0.0),
-                         ("x", m)):
+            for k, v in (("cpu", (load or {}).get("cpu") or 0.0), ("x", m)):
                 self.seen[k][0] += v * dt
                 self.seen[k][1] = max(self.seen[k][1], v)
             return self.left()
+
+    def absorb(self, other: "Budget") -> None:
+        """Adds another budget's spend, wall time and load seen to this one's (the filler window after a run)."""
+        with self.lock:
+            self.spent += other.spent
+            self.at += other.wall()
+            self.read = self.read or other.read
+            self.failed += other.failed
+            self.error = self.error or other.error
+            for k, (total, peak) in other.seen.items():
+                self.seen[k][0] += total
+                self.seen[k][1] = max(self.seen[k][1], peak)
 
     def left(self) -> float:
         return max(0.0, self.seconds - self.spent)
@@ -194,8 +280,9 @@ class Budget:
         wall = self.wall()
         mean = lambda k: self.seen[k][0] / wall if wall > 0 else 0.0  # noqa: E731
         head = f"budget: {self.spent:.1f}s clean of {self.seconds:g}s spent in {wall:.1f}s wall"
+        failed = f"; {self.failed} load samples failed, read as no load (first: {self.error})" if self.failed else ""
         if not self.read:
-            return head + "; no load read (psutil missing): clean seconds are wall seconds"
-        return (f"{head}; load by others: cpu {mean('cpu'):.0%} (peak {self.seen['cpu'][1]:.0%}), disk "
-                f"{mean('disk'):.0%} (peak {self.seen['disk'][1]:.0%}), x{mean('x'):.2f} (peak "
-                f"x{self.seen['x'][1]:g}, cap {self.cap:g})")
+            why = "its samples failed" if self.failed else "psutil missing"
+            return f"{head}; no load read ({why}): clean seconds are wall seconds{failed}"
+        return (f"{head}; load by others: cpu {mean('cpu'):.0%} (peak {self.seen['cpu'][1]:.0%}), "
+                f"x{mean('x'):.2f} (peak x{self.seen['x'][1]:g}, cap {self.cap:g}){failed}")

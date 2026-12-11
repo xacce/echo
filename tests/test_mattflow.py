@@ -143,27 +143,8 @@ if os.listdir("."):  # the picker runs in an empty folder, away from the project
 print(sys.stdin.read().split("<notes>\\n")[1].split("- ")[1].splitlines()[0])
 """
 
-_installs: dict[tuple, tuple] = {}
-
-
-def installed(*bundles: str) -> Path:
-    """A git folder with echo and `bundles` installed and no commit yet, made once per process: a test copies it
-    instead of installing (an install copies echo and runs the bundles' triggers: seconds every time)."""
-    if bundles not in _installs:
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # removed when the process ends
-        repo = Path(tmp.name).resolve() / "repo"
-        repo.mkdir()
-        git(repo, "init", "-q", "-b", "main")
-        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
-            git(repo, "config", k, v)
-        install(SOURCE, repo, list(bundles))
-        _installs[bundles] = (tmp, repo)
-    return _installs[bundles][1]
-
-
 class MattFlowTests(unittest.TestCase):
     DEV = "main"  # the project's dev branch (`branches.dev`); chains start from it and end in it
-    BUNDLES = ("matt-flow", "runner")  # installed before the first commit
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -172,7 +153,11 @@ class MattFlowTests(unittest.TestCase):
         self.origin = self.tmp / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
         self.repo = self.tmp / "repo"
-        shutil.copytree(installed(*self.BUNDLES), self.repo)
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(self.repo, "config", k, v)
+        install(SOURCE, self.repo, ["matt-flow", "runner"])
         (self.tmp / "agent.py").write_text(FAKE_AGENT, encoding="utf-8")
         (self.tmp / "pick.py").write_text(PICK, encoding="utf-8")
         (self.repo / "_echo/scripts/on_merged.py").write_text(ON_MERGED, encoding="utf-8")
@@ -694,7 +679,11 @@ class MattFlowLocalChainTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         repo = Path(tmp.name).resolve() / "repo"
-        shutil.copytree(installed("matt-flow"), repo)
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        install(SOURCE, repo, ["matt-flow"])
         (repo / "_echo/config.json").write_text('{"branches": {"dev": "develop"}}', encoding="utf-8")
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "-m", "echo")
@@ -713,10 +702,10 @@ class MattFlowLocalChainTests(unittest.TestCase):
 
 class MattFlowTestsTests(MattFlowTests):
     """The chain with the tests bundle: the tests run as tasks, never in the agents' sessions."""
-    BUNDLES = ("matt-flow", "runner", "tests")
 
     def setUp(self):
         super().setUp()
+        install(SOURCE, self.repo, ["tests"])
         adapters = self.repo / "echo-adapters"
         adapters.mkdir(exist_ok=True)
         (adapters / "fake.py").write_text(FAKE_ADAPTER, encoding="utf-8")
@@ -2078,12 +2067,22 @@ class MergedDevEndToEndTests(unittest.TestCase):
 class PlanModelTests(unittest.TestCase):
     """A plan names its unit and a model for every task; a project without the tiers cannot plan."""
 
+    @classmethod
+    def setUpClass(cls):  # the install is the same for every test: made once, copied into each test's folder
+        cls.template = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls.template.cleanup)
+        repo = Path(cls.template.name).resolve() / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        install(SOURCE, repo, ["matt-flow"])
+        cls.installed = repo
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
         self.repo = self.tmp / "repo"
-        shutil.copytree(installed("matt-flow"), self.repo)  # the install is the same for every test: made once
+        shutil.copytree(self.installed, self.repo)
         self.config({t: {"agent": "claude", "model": "m-" + t} for t in ("junior", "middle", "senior")})
 
     def config(self, tiers):
@@ -2348,8 +2347,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_alone_cut_at_the_end_of_the_budget_is_over_it(self):
         self.flow.suite = lambda *a, **k: (self.flow.OVER, "killed")
-        rc, out, slow_only = self.flow.alone(Path(self.slot), "", 1, ChainEndTests.SLOW, 600, never=(),
-                                             budget_is_over=True)
+        rc, out, slow_only = self.flow.alone(Path(self.slot), "", 1, ChainEndTests.SLOW, self.flow.Clean(600),
+                                             never=(), budget_is_over=True)
         self.assertEqual((rc, slow_only), (self.flow.OVER, False))
         self.assertIn("cut at the end of the budget", out)
 

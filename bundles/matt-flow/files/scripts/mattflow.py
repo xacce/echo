@@ -551,7 +551,7 @@ SPENT = re.compile(r"^budget: ([\d.]+)s clean of ", re.M)  # tests.py's verdict 
 
 def spent(out: str, wall: float) -> float:
     """The clean seconds a `tests run` spent of its budget, by its verdict line; its wall time without one (no tests,
-    a tests bundle older than 20)."""
+    a tests bundle older than 21)."""
     found = SPENT.findall(out)
     return float(found[-1]) if found else wall
 
@@ -1032,10 +1032,10 @@ SLOW_LINE = re.compile(r"^too-slow: (\S*:\S+)", re.M)  # tests.py: `too-slow: ID
 BAD_COUNT = re.compile(r"^\d+ passed or skipped, (\d+) failed or not run$", re.M)  # tests.py's summary
 
 
-def alone(cwd: Path, base: str, rc: int, out: str, left: "Clean | float",
+def alone(cwd: Path, base: str, rc: int, out: str, clock: "Clean",
           never: tuple[str, ...] = END_NOT, budget_is_over: bool = False) -> tuple[int, str, bool]:
     """A run whose only failures are too-slow: each of those runs again alone, one by one, in the clean seconds
-    budget_end has left (left: that budget, or the seconds). The hand-in runs while the runner runs other tasks, so a
+    budget_end has left (clock: that budget). The hand-in runs while the runner runs other tasks, so a
     time in the parallel run says more about the load
     than about the test. -> (exit code, output, only too-slow). All pass alone: green (their passed runs are recorded
     on this code). Less than RERUN_FLOOR left, or a rerun cut by the end of the budget: the first run's red stands, as
@@ -1045,7 +1045,6 @@ def alone(cwd: Path, base: str, rc: int, out: str, left: "Clean | float",
     bad = BAD_COUNT.findall(out)
     if not slow or not bad or int(bad[-1]) != len(slow):
         return rc, out, False
-    clock = left if isinstance(left, Clean) else Clean(left)
     notes = []
     for test in slow:
         if clock.left() < RERUN_FLOOR:

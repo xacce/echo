@@ -1014,12 +1014,16 @@ class ChainEndTests(unittest.TestCase):
         self.assertEqual((len(self.runs), self.prs), (1, []))  # no filler, no PR
         self.assertEqual([c for c in self.calls if c[0] == "field"], [])  # no round to count
 
-    def test_over_the_budget_still_goes_back_every_time(self):
-        self.task["fields"]["over_rounds"] = 9
-        self.answers = [(self.flow.OVER, "over budget")]
-        self.finish()
-        self.assertIn("took over 600s together and were killed", self.sent_back())
-        self.assertNotIn(("move", "9", "blocked"), self.calls)  # no limit: never blocked for it
+    def test_over_the_budget_a_fourth_and_a_fifth_time_are_still_sent_back(self):
+        for rounds in (3, 4):  # over the budget the 4th time, then the 5th
+            self.calls.clear()
+            self.task["fields"]["over_rounds"] = rounds  # what an older flow counted
+            self.answers = [(self.flow.OVER, "over budget")]
+            self.finish()
+            text = self.sent_back()
+            self.assertIn("took over 600s together and were killed", text)
+            self.assertNotIn("round ", text)  # no round counter in what the agent reads
+            self.assertNotIn(("move", "9", "blocked"), self.calls)  # no limit: never blocked for it
 
     def test_red_goes_back_as_before_without_filler(self):
         self.answers = [(1, "failed: py:a.T.test_x\n3 passed or skipped, 1 failed or not run\n")]
@@ -1046,12 +1050,22 @@ class ChainEndTests(unittest.TestCase):
         self.assertEqual((len(self.runs), self.prs), (2, []))
         self.assertEqual([c for c in self.calls if c[0] == "field"], [])  # no round to count
 
-    def test_too_slow_alone_still_goes_back_every_time(self):
-        self.task["fields"]["slow_rounds"] = 9
+    def test_too_slow_alone_a_fourth_time_is_still_sent_back(self):
+        self.task["fields"]["slow_rounds"] = 3  # too-slow only the 4th time
         self.answers = [(1, self.SLOW), (1, "too-slow: py:a.T.test_z (6.0s > 5s x1 = 5.0s)\n")]
         self.finish()
-        self.assertIn("run again alone, py:a.T.test_z", self.sent_back())
+        text = self.sent_back()
+        self.assertIn("run again alone, py:a.T.test_z", text)
         self.assertNotIn(("move", "9", "blocked"), self.calls)  # no limit: never blocked for it
+
+    def test_red_a_99th_time_still_blocks(self):  # MAX_TEST_ROUNDS is not touched
+        self.task["fields"]["test_rounds"] = 98
+        self.answers = [(1, "failed: py:a.T.test_x\n3 passed or skipped, 1 failed or not run\n")]
+        self.finish()
+        (move,) = [c for c in self.calls if c[0] == "move"]
+        self.assertEqual(move[:3], ("move", "9", "blocked"))
+        self.assertIn("the tests failed 99 times", move[4])
+        self.assertIn(("field", "9", "test_rounds", "99"), self.calls)
 
     def test_no_time_left_to_run_it_alone_keeps_the_red_never_over(self):
         self.flow.config = lambda: {"budget_end": 10}  # below RERUN_FLOOR from the start
@@ -2196,7 +2210,8 @@ class FindingsModelTests(unittest.TestCase):
 class ReleaseTests(unittest.TestCase):
     """release's prepare and finish on stand-ins: one at a time, only in a slot; the bump is checked before the tests;
     the unmeasured tests, every test but very-slow, then the `staging` ones, in one budget; over it the agent makes them
-    faster (3 rounds, then blocked); red goes back (5 rounds); an empty gate never passes; green goes to staging; dev
+    faster (every round: no limit); too-slow only too; red goes back (5 rounds); an empty gate never passes; green goes
+    to staging; dev
     moving keeps coming in; a rerun after a block goes straight to the staging step. The release works on its own
     branch release/<id>; a blocked one holds the next; a merge-dev and a release's gate exclude each other."""
 
@@ -2308,14 +2323,26 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("round ", text)  # no round counter in what the agent reads
         self.assertEqual(self.staged, [])
 
-    def test_over_the_budget_still_goes_back_every_time(self):
-        self.task["fields"]["over_rounds"] = 9
-        self.answers = [(0, self.GREEN), (3, "killed")]
+    def test_over_the_budget_a_fourth_and_a_fifth_time_are_still_sent_back(self):
+        for rounds in (3, 4):  # over the budget the 4th time, then the 5th
+            self.calls.clear()
+            self.task["fields"]["over_rounds"] = rounds  # what an older flow counted
+            self.answers = [(3, "killed")]
+            self.finish()
+            text = self.sent_back()
+            self.assertIn("faster in this folder", text)
+            self.assertNotIn("round ", text)  # no round counter in what the agent reads
+            self.assertNotIn(("move", "5", "blocked"), self.calls)  # no limit: never blocked for it
+            self.assertEqual(self.staged, [])
+
+    def test_too_slow_only_a_fourth_time_is_still_sent_back(self):
+        self.task["fields"]["slow_rounds"] = 3  # too-slow only the 4th time
+        self.answers = [(1, ChainEndTests.SLOW), (1, "too-slow: py:a.T.test_z (6.0s > 5s x1 = 5.0s)\n")]
         self.finish()
-        self.assertIn("faster in this folder", self.sent_back())
+        text = self.sent_back()
+        self.assertIn("too-slow, also when run again alone", text)
+        self.assertNotIn("round ", text)  # no round counter in what the agent reads
         self.assertNotIn(("move", "5", "blocked"), self.calls)  # no limit: never blocked for it
-        self.assertEqual([c for c in self.calls if c[2:3] == ("over_rounds",)], [])  # no round to count
-        self.assertEqual(self.staged, [])
 
     def test_the_budget_running_out_while_too_slow_ones_run_alone_is_over_it(self):
         self.settings = {"budget_release": 1}

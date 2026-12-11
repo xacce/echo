@@ -870,7 +870,6 @@ def run_as_agent() -> int:
 def check_input(task: dict, work: dict) -> str:
     tid, wid, run = task["id"], work["id"], "python _echo/echo.py run tasks"
     chain, slot = work["fields"]["chain"], work["fields"].get("slot", "")
-    rounds = task["fields"].get("rounds", 0)
     unit = section(work, "unit")
     text = (f"Owner check of task #{wid}: {work['title']}.\n"
             f"The work is in the folder {slot}, branch task/{wid}, made from {chain}"
@@ -884,8 +883,6 @@ def check_input(task: dict, work: dict) -> str:
             f"Write your opinion into your task: `{run} section {tid} opinion \"...\"`. Its first line is exactly "
             "OK (nothing to change) or CHANGES; then your notes in the first person, the way a teammate says "
             "them (\"I'd rather...\", \"this breaks when...\"). Then `" + f"{run} move {tid} done`.\n")
-    if rounds:
-        text += f"\nThis is round {rounds + 1} of at most {MAX_ROUNDS}: check that your earlier notes were handled.\n"
     return text
 
 
@@ -2384,7 +2381,7 @@ def release_tests(task: dict, cwd: Path) -> bool:
                       f"over {budget:g}s together and were killed. {new}Other tasks run on this machine beside the "
                       "release, so this can be load: when the tests are not slow by their code, say so in your "
                       "result. Else make the tests (or the code they run) faster in this folder, never skip, loosen or "
-                      f"move one; commit, then move the task to done again (round {rounds} of {MAX_OVER_ROUNDS}).\n"
+                      f"move one; commit, then move the task to done again.\n"
                       + (f"The costliest groups of tests:\n{groups[-1500:]}\n" if groups else "")
                       + "What ran before the kill:\n" + out)
         return False
@@ -2405,7 +2402,7 @@ def release_tests(task: dict, cwd: Path) -> bool:
             tasks("section", tid, "tests", out)
             block(task, f"the release's tests failed {rounds} times: a person looks")
         else:
-            send_back(task["id"], "tests", f"The release's tests fail (round {rounds} of {MAX_RELEASE_TEST_ROUNDS}). "
+            send_back(task["id"], "tests", "The release's tests fail. "
                       + FIX + out)
         return False
     counted = "\n".join(raw)

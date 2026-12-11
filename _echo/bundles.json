@@ -205,9 +205,9 @@
    "file:knowledge/runner.md": "6917245c2cfdb7cb",
    "file:scripts/runner.py": "217ce1d0d725de2a",
    "file:scripts/runner_lib/db.py": "cdf847b4e7599138",
-   "file:scripts/runner_lib/loop.py": "91b249778f368e71"
+   "file:scripts/runner_lib/loop.py": "284d318b187ad9be"
   },
-  "version": "19"
+  "version": "20"
  },
  "slots": {
   "includes": [

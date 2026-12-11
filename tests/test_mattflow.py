@@ -666,7 +666,7 @@ class TestsStepTests(unittest.TestCase):
         self.assertEqual(len(self.suites), 1)
         ((name, text),) = self.reds
         self.assertEqual(name, "tests")
-        self.assertIn("The tests of your task took over 300s together and were killed. Make them faster", text)
+        self.assertIn("The tests of your task took over 300s of clean time together", text)
 
     def test_fast_over_the_budget_is_not_the_task_s_the_agent_picks_within_180s(self):
         self.step(0, self.flow.OVER)

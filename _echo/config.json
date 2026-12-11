@@ -3,7 +3,7 @@
   "dev": "dev",
   "staging": "main"
  },
- "slots": 10,
+ "slots": 12,
  "versioning": {
   "scheme": "semver",
   "bump": "scripts/release.py bump"
@@ -64,5 +64,8 @@
     ]
    }
   }
+ },
+ "slot_tags": {
+  "TestsOnly": 2
  }
 }

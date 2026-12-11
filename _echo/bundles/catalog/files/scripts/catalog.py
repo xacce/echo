@@ -43,7 +43,8 @@ def _parser() -> argparse.ArgumentParser:
     s = h.add_parser("add"); s.add_argument("--area", action="append", default=[]); s.add_argument("--tag", action="append", default=[])
     s.add_argument("--sha"); s.add_argument("text")
     s = h.add_parser("list"); s.add_argument("--all", action="store_true")
-    s = h.add_parser("resolve"); s.add_argument("id"); s.add_argument("decision", choices=list(records.DECISIONS)); s.add_argument("comment")
+    s = h.add_parser("resolve", help="reject a record; a record is applied only by the change made with --ref <id>")
+    s.add_argument("id"); s.add_argument("decision", choices=["rejected"]); s.add_argument("comment")
 
     s = sub.add_parser("request"); s.add_argument("kind", choices=["area", "tag"]); s.add_argument("name"); s.add_argument("reason"); s.add_argument("--sha")
     s = sub.add_parser("search", help="knowledge for one or two words, best first"); s.add_argument("words", nargs="+")

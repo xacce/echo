@@ -33,12 +33,12 @@ their answer on that specific record.
      The description (≤ 50 chars, English) says when an agent should take this area/tag.
    - hint about a tag that holds whatever the area → `set '*' --tag <tag> "<text>"` (tag texts only).
 4. Wait for the user: agree, edit, or reject. Never apply without their answer.
-5. Apply, then close the record:
-   `python _echo/echo.py hint resolve <id> applied|rejected "<what was done / why>"`.
+5. Apply with `--ref <id>` (`set ... --ref <id>`, `area|tag add ... --ref <id>`): that change closes the record as
+   applied; there is no other way to apply one. Reject: `python _echo/echo.py hint resolve <id> rejected "<why>"`.
    If `python _echo/echo.py run compress --help` works (bundle `compress`), apply an accepted hint with
    `python _echo/echo.py run compress hint <id> --area <area> [--tag <tag>] [--text "<whole new text>"]`
-   instead of `set` and `resolve`: the runner compresses the text with a cheap model, `set`s it and resolves
-   the hint. Without `--text` the hint joins the current text; `--text` may be in any language.
+   instead of `set`: the runner compresses the text with a cheap model and `set`s it with `--ref`, which
+   applies the hint. Without `--text` the hint joins the current text; `--text` may be in any language.
    Every command prints what it did; `python _echo/echo.py validate` must print nothing.
 6. Next record. At the end, list what was applied and rejected, and commit `_echo/` changes.
 

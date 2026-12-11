@@ -1,6 +1,6 @@
 {
  "name": "compress",
- "version": "8",
+ "version": "10",
  "description": "A cheap model compresses texts and writes search keys of changed knowledge: runner tasks.",
  "includes": [
   "catalog",

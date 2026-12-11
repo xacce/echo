@@ -306,7 +306,7 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         before = self.snapshot(root)
         history = (root / "_echo/history.jsonl").read_text(encoding="utf-8")
         out = install(SOURCE, root)
-        self.assertIn("installed catalog 11", out)
+        self.assertIn(f"installed catalog {json.loads((SOURCE / 'bundles/catalog/bundle.json').read_text(encoding='utf-8'))['version']}", out)
         # the catalog brings its rules on `*`, the common text every prompt serves; nothing else changes
         installed = self.snapshot(root)
         for name in ("checks.md", "echo-failure.md"):
@@ -315,7 +315,7 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         served_before = before.pop("prompt")
         served = installed.pop("prompt")
         self.assertTrue(set(served_before) < set(served), served)
-        self.assertIn("An echo failure is a defect of echo for every consumer", "\n".join(served))
+        self.assertIn("echo failure (a skill, script, default or rule of echo failed)", "\n".join(served))
         self.assertIn("A check is a script run from the repo root", "\n".join(served))
         self.assertEqual(installed, before)
         self.assertTrue((root / "_echo/history.jsonl").read_text(encoding="utf-8").startswith(history))

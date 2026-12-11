@@ -214,6 +214,10 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     args = _parser().parse_args(argv)
+    if not hasattr(gitinfo, "worktree"):  # a bundle newer than the core: say what to do, never a traceback
+        print("echo's core is older than this bundle: `python echo.py install <project>` first, then "
+              "`python _echo/echo.py bundle upgrade`", file=sys.stderr)
+        return 1
     try:
         # the worktree this script runs in (`gitinfo.worktree`): a slot's knowledge is the slot's, never the main
         # checkout's; echo.py starts it in the project root it serves

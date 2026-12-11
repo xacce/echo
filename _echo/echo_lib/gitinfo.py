@@ -64,6 +64,17 @@ def _quiet(root: Path, *args: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def inside_worktree(start: Path | None = None) -> bool:
+    """Whether `start` (default: cwd) is inside a git worktree. No git is `git not found`, not "no repository"."""
+    start = Path(start) if start is not None else Path.cwd()
+    try:
+        r = subprocess.run(["git", "-C", str(start), "rev-parse", "--is-inside-work-tree"],
+                           capture_output=True, text=True)
+    except FileNotFoundError:
+        raise EchoError("git not found")
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
 def worktree(start: Path | None = None) -> Path:
     """The checkout a command runs in: the git toplevel of `start` (default: cwd), `start` itself outside a git
     worktree. Never ECHO_ROOT: the runner starts a slot's agent with the main checkout's ECHO_ROOT, and a check run

@@ -316,7 +316,7 @@ class UpdateFromCoreCatalogTests(unittest.TestCase):
         served = installed.pop("prompt")
         self.assertTrue(set(served_before) < set(served), served)
         self.assertIn("echo failure (a skill, script, default or rule of echo failed)", "\n".join(served))
-        self.assertIn("A check is a script run from the repo root", "\n".join(served))
+        self.assertIn("A check judges the git toplevel", "\n".join(served))
         self.assertEqual(installed, before)
         self.assertTrue((root / "_echo/history.jsonl").read_text(encoding="utf-8").startswith(history))
         rec = bundles.load_record(Project(root))

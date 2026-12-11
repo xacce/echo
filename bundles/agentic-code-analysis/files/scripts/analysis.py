@@ -39,6 +39,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # _echo/: echo_
 import agents  # noqa: E402
 from echo_lib import gitinfo  # noqa: E402
 
+if not hasattr(gitinfo, "worktree"):  # a bundle newer than the core: say what to do, never a traceback
+    print("echo's core is older than this bundle: `python echo.py install <project>` first, then "
+          "`python _echo/echo.py bundle upgrade`", file=sys.stderr)
+    raise SystemExit(1)
+
 ROOT = gitinfo.worktree()  # the checkout this run analyses, never a caller's ECHO_ROOT
 CONFIG = "_echo/analysis.json"
 PROFILE_DIRS = ("_echo/analysis/profiles", "_echo/scripts/analysis_profiles")

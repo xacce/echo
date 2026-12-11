@@ -23,6 +23,11 @@ from echo_lib import gitinfo, versions  # noqa: E402
 from echo_lib.errors import EchoError  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
 
+if not hasattr(gitinfo, "worktree"):  # the core and this script ship together: say so, never a traceback
+    print("echo's core is older than this script: `python echo.py install <project>` first, then "
+          "`python _echo/echo.py bundle upgrade`", file=sys.stderr)
+    raise SystemExit(1)
+
 root = gitinfo.worktree()  # the checkout this script releases, never a caller's ECHO_ROOT
 
 

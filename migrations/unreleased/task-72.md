@@ -6,8 +6,10 @@ hand in a slot, validated the main checkout (a false "installed bundles differ f
 worktree from their cwd — `echo_lib.gitinfo.worktree()`, the git toplevel of the directory they run in, for a hook
 its repository — and never ECHO_ROOT, which stays for what is shared on purpose only: the runner's checkout, the
 task db, the problems db, the slots. The catalog, compress, analysis and echo's release script read their worktree
-the same way. Update echo's core first (`python <echo-clone>/echo.py install .`), then the bundles: an older core
-with these bundle files stops the checks with a message saying so, not a traceback.
+the same way, and a compress task now carries the worktree that made it (`worktree` field), so a `set` in a slot is
+compressed there and never writes into the runner's checkout. Update echo's core first (`python
+<echo-clone>/echo.py install .`), then the bundles: an older core with these bundle files stops the checks, the
+catalog, compress and analysis with a message saying so, not a traceback.
 
     python _echo/echo.py bundle upgrade
 

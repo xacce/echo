@@ -18,10 +18,9 @@ from echo_lib.project import Project  # noqa: E402
 
 def _git_root() -> Path:
     """The project of the cwd, by the one resolver every script uses (`gitinfo.worktree`)."""
-    root = gitinfo.worktree()
-    if not (root / ".git").exists():  # outside a git worktree: worktree() fell back to the cwd
+    if not gitinfo.inside_worktree():
         raise EchoError("not inside a git repository (use --root)")
-    return root
+    return gitinfo.worktree()
 
 
 def _project(root: Path | None) -> Project:

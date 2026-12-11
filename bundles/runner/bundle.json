@@ -1,6 +1,6 @@
 {
  "name": "runner",
- "version": "24",
+ "version": "25",
  "description": "Runs the tasks of the task system with agents: one runner per project, long sessions; it keeps the services of bundles (services.d) running beside it.",
  "includes": [
   "tasks",

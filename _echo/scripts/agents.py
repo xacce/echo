@@ -171,6 +171,29 @@ def opencode_db() -> Path:
     return Path(base) / "opencode" / "opencode.db"
 
 
+def resumable(backend: str, session: str | None, chat: str | None) -> bool:
+    """Whether the backend still holds the session, so a resume goes on with what the agent knew: claude's and codex's
+    transcript (`chat`) is on disk; opencode's session has messages in its database, which `opencode run --session`
+    would otherwise start empty (another machine, a wiped database); script's log is its chat. A database that cannot
+    be read says nothing: the session is taken as held."""
+    if not session:
+        return False
+    if backend == "opencode":
+        db = opencode_db()
+        if not db.exists():
+            return False
+        try:
+            c = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=5)
+            try:
+                return c.execute("SELECT 1 FROM session_message WHERE session_id=? LIMIT 1",
+                                 (session,)).fetchone() is not None
+            finally:
+                c.close()
+        except sqlite3.Error:
+            return True
+    return not chat or Path(chat).exists()
+
+
 def chat_file(job: dict) -> Path | None:
     """The file the agent writes its chat to: claude's or codex's session transcript; the log for the others."""
     sid = session_of(job)

@@ -2,9 +2,9 @@
  "agents": {
   "includes": [],
   "items": {
-   "file:scripts/agents.py": "e0b4e58625c57ed5"
+   "file:scripts/agents.py": "3a46eaf3abfa12b1"
   },
-  "version": "14"
+  "version": "15"
  },
  "arc": {
   "includes": [
@@ -221,11 +221,11 @@
    "file:knowledge/runner.md": "6917245c2cfdb7cb",
    "file:scripts/runner.py": "130c5656cc957a70",
    "file:scripts/runner_lib/db.py": "c1e84cd801a9cfed",
-   "file:scripts/runner_lib/loop.py": "14e07b06106d170f",
+   "file:scripts/runner_lib/loop.py": "2330f05a85d41f3c",
    "file:scripts/runner_lib/procs.py": "cc4b29cd3708465f",
    "file:scripts/runner_lib/services.py": "bc7864f79e4ebbf3"
   },
-  "version": "24"
+  "version": "25"
  },
  "slots": {
   "includes": [

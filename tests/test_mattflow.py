@@ -619,7 +619,7 @@ class GroupNoteTests(unittest.TestCase):
 
 class TestsStepTests(unittest.TestCase):
     """The tests step: the task's own tests (`--task`: its chain's by the owner catalog), then FAST, the project's fast
-    and medium tests and the tests the task edited that another task owns (`--edited`), or the agent's pick."""
+    and medium tests (nothing added by file), or the agent's pick."""
 
     def setUp(self):
         self.flow = load_flow()
@@ -643,15 +643,9 @@ class TestsStepTests(unittest.TestCase):
         self.step(0, 0)
         self.assertEqual(self.suites, [
             (("--task",), {"base": "origin/chain/x", "budget": 300.0, "never": ()}),  # every speed, its own
-            (("--not", "slow", "--not", "very-slow", "--edited"),  # FAST: the rest, and what it edited of others'
+            (("--not", "slow", "--not", "very-slow"),  # FAST: the rest; nothing added by the files it edited
              {"base": "origin/chain/x", "budget": 300.0, "never": ()})])
         self.assertEqual((self.reds, len(self.prs)), ([], 1))
-
-    def test_an_older_tests_bundle_gets_fast_without_edited(self):
-        """tests 18 has no --edited (an argparse error): FAST as before, an edited test only when fast or medium."""
-        self.flow.bundle_version = lambda cwd, name: 18
-        self.step(0, 0)
-        self.assertEqual(self.suites[1][0], ("--not", "slow", "--not", "very-slow"))
 
     def test_own_tests_over_the_budget_go_back_to_the_agent_and_fast_waits(self):
         self.step(self.flow.OVER)
@@ -665,7 +659,7 @@ class TestsStepTests(unittest.TestCase):
         ((name, text),) = self.reds
         self.assertEqual(name, "pick tests")
         self.assertIn("that is not your fault", text)
-        self.assertIn("those you edited too", text)
+        self.assertNotIn("edited", text)
         self.assertIn("they must run within 180s", text)
         self.work["fields"]["tests_pick"] = ["fake:b1", "fake:b2"]
         self.suites, self.reds = [], []

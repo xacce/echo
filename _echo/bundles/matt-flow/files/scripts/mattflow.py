@@ -100,7 +100,7 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   (--conflicts when there were any), the event `echo:merged-dev CHAIN COMMIT` (the PR's merge commit, from gh; dev's
   head when gh cannot name it), then the chain's branch deleted; each step is written into land, a failing one never
   undoes the merge. A PR merged already, or a land cut short: move land to open, only what is left runs.
-- merge-dev of the old shape (a chain planned before matt-flow 26, no field `land`): the merge, the tests and the
+- merge-dev of the old shape (a chain planned before matt-flow 27, no field `land`): the merge, the tests and the
   landing above all in its own finish, retried in a script session; `mattflow finish-merge TASK` (done or blocked)
   runs that finish again, only what is left.
 - release: made and released by a person (`run tasks add "Release" --type release`, tier senior by default:
@@ -626,9 +626,15 @@ def refused(task: dict, why: str) -> bool:
     return False
 
 
+def handed(task: dict) -> bool:
+    """The agent handed the task in: the runner keeps it in work until this finish passed (tasks 17), or an older
+    tasks bundle, or a person, moved it to done."""
+    return task["status"] == "done" or bool(task.get("handed_in"))
+
+
 def finish_work(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
-    if task["status"] != "done" or not task["fields"].get("chain"):
+    if not handed(task) or not task["fields"].get("chain"):
         return
     wishes = any(s["name"] == "test wishes" for s in task["sections"])
     if wishes and task["fields"].get("stage") is None:
@@ -909,7 +915,7 @@ def pr_state(url: str) -> str:
 
 def finish_check(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
-    if task["status"] != "done":
+    if not handed(task):
         return
     work = work_of(task)
     if work is None:
@@ -968,7 +974,7 @@ def prepare_end(data: dict) -> dict:
 def finish_end(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
     slot = task["fields"].get("slot")
-    if task["status"] != "done" or not slot:
+    if not handed(task) or not slot:
         return
     cwd = Path(slot)
     if not uncommitted(task, cwd):
@@ -1404,7 +1410,7 @@ NO_AGENT = re.compile(r"(?i)\b(401|403|forbidden|permission|not authori[sz]ed|au
 
 def finish_merge(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
-    if task["status"] != "done":
+    if not handed(task):
         return
     tid, chain = str(task["id"]), task["fields"]["chain"]
     _, url = chain_pr(task)
@@ -1953,7 +1959,7 @@ def block(task: dict, why: str) -> None:
 def finish_release(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
     slot = task["fields"].get("slot")
-    if task["status"] != "done" or not slot or task["fields"].get("released"):
+    if not handed(task) or not slot or task["fields"].get("released"):
         return
     tid, cwd, dev, branch = str(task["id"]), Path(slot), dev_branch(), release_branch(task)
     on = branch_of(cwd)
@@ -2542,7 +2548,7 @@ def tell_tasks(task: dict, kept: dict[str, list[str]]) -> None:
 
 def finish_sync(data: dict) -> None:
     task = tasks("show", str(data["task"]["id"]))
-    if task["status"] != "done" or not task["fields"].get("dev"):
+    if not handed(task) or not task["fields"].get("dev"):
         return
     tid = task["id"]
     left = sync_left(task)

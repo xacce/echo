@@ -2,6 +2,7 @@
  "own_model": ["tests", "tests-slow", "tests-refresh", "post-merge-tests", "land"],
  "default_tier": {"release": "senior", "sync": "senior"},
  "exclusive": {"merge-dev": ["dev"], "post-merge-tests": ["dev"], "land": ["dev"], "release": ["dev", "staging"]},
+ "hand_in": ["work", "owner-check", "chain-end", "merge-dev", "release", "sync"],
  "types": {
   "work": "scripts/mattflow.py",
   "tests": "scripts/mattflow.py",

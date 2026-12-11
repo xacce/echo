@@ -3,7 +3,7 @@ import os
 import sys
 from pathlib import Path
 
-from .store import SCOPE_ENV, Store, TaskError
+from .store import RUN_ENV, SCOPE_ENV, Store, TaskError
 
 
 def fire(root: Path, trigger: str, tid: int, **env) -> list[str]:
@@ -12,6 +12,7 @@ def fire(root: Path, trigger: str, tid: int, **env) -> list[str]:
     from echo_lib.project import Project
     saved = dict(os.environ)
     os.environ.pop(SCOPE_ENV, None)
+    os.environ.pop(RUN_ENV, None)
     os.environ.update({"ECHO_TASK_ID": str(tid), **{k: str(v) for k, v in env.items()}})
     try:
         return triggers.run(Project(root), trigger, [])
@@ -25,13 +26,18 @@ def warn(errors: list[str]) -> None:
         print(f"warning: {e}", file=sys.stderr)
 
 
-def move(store: Store, root: Path, tid: int, status: str, reason: str = "") -> str:
-    """Moves a task with its triggers: a failing `echo:task-pre-move` refuses the move. Returns the old status."""
+def move(store: Store, root: Path, tid: int, status: str, reason: str = "", judged: bool = False) -> str:
+    """Moves a task with its triggers: a failing `echo:task-pre-move` refuses the move. Returns the old status.
+    The agent of the task's run moving it to done hands it in (`Store.hand_in`): the pre-move triggers judge it as
+    the move to done; it stays in work, so `echo:task-moved` fires when the runner moves it after its finish.
+    judged: the pre-move triggers passed this move already (the hand-in the runner settles): they do not run again."""
     old = store.check_move(tid, status)
     env = {"ECHO_TASK_FROM": old, "ECHO_TASK_TO": status}
-    errors = fire(root, "echo:task-pre-move", tid, **env)
+    errors = [] if judged else fire(root, "echo:task-pre-move", tid, **env)
     if errors:
         raise TaskError(f"#{tid}: move refused:\n" + "\n".join(errors))
+    if store.hands_in(tid, status):
+        return store.hand_in(tid, reason)
     store.move(tid, status, reason)
     warn(fire(root, "echo:task-moved", tid, **env))
     return old

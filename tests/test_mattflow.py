@@ -261,9 +261,19 @@ class EndToEnd(unittest.TestCase):
         return json.loads(r.stdout) if step == "prepare" else None
 
     def hand_in(self, tid: int) -> None:
-        for status in ("work", "done"):
-            self.run_echo("tasks", "move", str(tid), status)
+        """Task `tid` handed in by the agent of its run, its finish, then done if the finish left it in work: as the
+        runner does it."""
+        self.run_echo("tasks", "move", str(tid), "work")
+        rid = int(self.runner_db(f"print(db.add_run({tid}, backend='script'))"))
+        agent = {**self.env(), "ECHO_TASK_SCOPE": str(tid), "ECHO_TASK_RUN": str(rid)}
+        r = subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", "move", str(tid), "done"], cwd=self.repo,
+                           capture_output=True, text=True, encoding="utf-8", env=agent, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.task(tid)["status"], self.task(tid)["handed_in"]["run"]), ("work", rid))
+        self.runner_db(f"db.end_run({rid}, 'ended', 0)")
         self.step("finish", tid)
+        if self.task(tid)["status"] == "work" and self.task(tid)["handed_in"]:
+            self.run_echo("tasks", "move", str(tid), "done")
 
     def push_to(self, branch: str, name: str, text: str) -> None:
         """A commit on origin's `branch` (through the clone): dev moving on, or the chain's branch."""
@@ -276,15 +286,19 @@ class EndToEnd(unittest.TestCase):
         git(self.clone, "push", "-q", "origin", branch)
 
     def runner_running(self, tid: int, on: bool) -> None:
-        """A session of task `tid` running in the runner, or ended: through the runner's own tables code."""
-        act = (f"db.add_run({tid}, backend='script')" if on else
-               f"[db.end_run(r['id'], 'ended', 0) for r in db.open_runs() if r['task'] == {tid}]")
-        code = ("import sys; from pathlib import Path; sys.path[:0] = ['_echo/scripts', '_echo']\n"
+        """A session of task `tid` running in the runner, or ended."""
+        self.runner_db(f"db.add_run({tid}, backend='script')" if on else
+                       f"[db.end_run(r['id'], 'ended', 0) for r in db.open_runs() if r['task'] == {tid}]")
+
+    def runner_db(self, act: str) -> str:
+        """`act` (Python, with `db`) on the runner's tables, through the runner's own code; its output."""
+        code =("import sys; from pathlib import Path; sys.path[:0] = ['_echo/scripts', '_echo']\n"
                 "from tasks_lib.store import Store\nfrom runner_lib.db import RunnerDB\n"
                 f"db = RunnerDB(Store(Path('.').resolve()))\n{act}\n")
         r = subprocess.run([sys.executable, "-c", code], cwd=self.repo, capture_output=True, text=True,
                            encoding="utf-8", env=self.env())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
 
     def plan_one(self) -> None:
         """A chain of one task: work 1, tests 2, check 3, end 4, merge 5, post-merge-tests 6, land 7; a sync is 8 (chain #5: up to merge-dev)."""
@@ -338,6 +352,12 @@ class MattFlowTests(EndToEnd):
         got = {t: self.task(t) for t in range(1, 11)}
         statuses = {t: got[t]["status"] for t in got}
         self.assertEqual(statuses, dict.fromkeys(range(1, 11), "done"), log)
+        for tid in (1, 7):  # the incident (2026-12-10): a work and the chain's end are done only after their finish
+            events = [e["event"] for e in json.loads(self.run_echo("runner", "log", "--task", str(tid), "--json"))]
+            last = len(events) - 1 - events[::-1].index("handed-in")  # its last hand-in: the one that passed
+            self.assertLess(events.index("finishing", last), events.index("done", last), tid)
+            self.assertIn("handed_in", [e["event"] for e in json.loads(self.run_echo("tasks", "log", str(tid), "--json"))])
+            self.assertIsNone(got[tid]["handed_in"])
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
         # the tests (2, 5), the tests after the merge (9) and the landing (10) run no model
         self.assertEqual([(c["task"], c["resume"]) for c in calls],
@@ -2901,8 +2921,8 @@ class ReleaseGitTests(unittest.TestCase):
         self.slot = Path(tmp.name).resolve() / "slot"
         main.mkdir()
         git(main, "init", "-q", "-b", "main")
-        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
-            git(main, "config", k, v)
+        with open(main / ".git/config", "a", encoding="utf-8") as cfg:  # as three `git config` calls, no processes
+            cfg.write("[user]\n\temail = t@t\n\tname = t\n[core]\n\tautocrlf = false\n")
         self.commit(main, "a.txt", "one\n")
         git(main, "branch", "dev")
         git(main, "worktree", "add", "-q", "-b", "release/5", str(self.slot), "dev")

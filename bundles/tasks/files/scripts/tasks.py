@@ -54,10 +54,17 @@ priority is taken more often, a lower one still gets its turn, equal priorities 
 
 Storage: _echo/tasks/tasks.db in the main checkout (not committed); slots and worktrees find it themselves.
 Statuses and moves: _echo/scripts/tasks.d/*.json, {"statuses": [...], "moves": [[from, to], ...]}, `*` = any;
-also {"types": {"TYPE": "scripts/x.py"}}: a task type's script, for the runner.
+also {"types": {"TYPE": "scripts/x.py"}}: a task type's script, for the runner; {"hand_in": ["TYPE"]}: its types
+whose finish knows the hand-in (below).
 A section with --opens-at shows only once the task has reached that status.
 ECHO_TASK_SCOPE=ID: the caller works on task ID; it sees that task, the tasks it made and their dependencies,
 and changes only those.
+Hand-in: the runner gives its agent ECHO_TASK_RUN=RUN too. That agent moving its task (of a type in `hand_in`) to
+done hands it in: the task
+stays in `work`, `list` marks it `[handed in]`, `show` says since when; the runner runs its type's finish and moves it
+to done when that passes (a finish may move it elsewhere: back to the agent, blocked). A run that is over (the runner
+stopped or ended it) changes nothing any more: an agent that outlived it is refused. A move without a run (a person,
+a script), or of a type not in `hand_in`, moves as asked (the finish runs after it, as before the hand-in).
 Backlog: a backlog item is a task labelled `backlog` (however it got the label: `add --label backlog` and `label`
 follow the same rules). It takes no dependencies and no dependents, `release`, `move ID open` and the runner leave it
 alone (it is not runnable as it is), and it lies there until someone sorts it out: plans it into a chain
@@ -144,6 +151,9 @@ def show(t: dict) -> str:
         out.append(f"waits for suspended chain {', '.join('#' + str(r) for r in t['waits_for_suspended'])}")
     if t["suspended"]:
         out.append(f"suspended: chain {', '.join(held(t))} (the runner starts nothing of it)")
+    if t.get("handed_in"):
+        h = t["handed_in"]
+        out.append(f"handed in: run {h['run']} at {h['time']}; done when the runner's finish of it passed")
     ex = t.get("exclusive") or {}
     if ex.get("keys"):
         out.append(f"exclusive: {', '.join(ex['keys'])}" + (f" (holds {', '.join(ex['holds'])})" if ex["holds"] else "")
@@ -184,6 +194,7 @@ def line(t: dict) -> str:
     if "priority" in t["fields"] and priority_problem(t["fields"]["priority"]):
         prio = f"  [priority {json.dumps(t['fields']['priority'], ensure_ascii=False)} ignored: counts as 0]"
     hold = f"  [suspended {', '.join(held(t))}]" if t["suspended"] else ""
+    hold += "  [handed in]" if t.get("handed_in") else ""
     if (t.get("exclusive") or {}).get("waits"):
         hold += f"  [{t['exclusive']['waits']['text']}]"
     return f"#{t['id']:<4} {t['status']:<8} {t['type']:<12} {t['title']}{labels}{prio}{deps}{hold}"
@@ -379,8 +390,14 @@ def run(args, root: Path, store: Store) -> int:
             found = [t for t in found if t["id"] in deps]
         emit(args, found, "\n".join(line(t) for t in found) or "no tasks")
     elif c == "move":
+        handing = store.hands_in(args.id, args.status)
         old = move(store, root, args.id, args.status, args.reason)
-        emit(args, {"id": args.id, "from": old, "to": args.status}, f"#{args.id}: {old} -> {args.status}")
+        if handing:
+            emit(args, {"id": args.id, "from": old, "to": old, "handed_in": True},
+                 f"#{args.id}: handed in; it stays {old} while the runner runs its finish (its type's checks: tests, "
+                 "PR), then it is done. Your work on it is over: end your session.")
+        else:
+            emit(args, {"id": args.id, "from": old, "to": args.status}, f"#{args.id}: {old} -> {args.status}")
     elif c == "release":
         ids = store.release_order(args.id)
         for tid in ids:  # all of them first: a refusal moves none

@@ -236,6 +236,12 @@ class MattFlowTests(unittest.TestCase):
 
         statuses = {t: self.task(t)["status"] for t in range(1, 9)}
         self.assertEqual(statuses, dict.fromkeys(range(1, 9), "done"), log)
+        for tid in (1, 7):  # the incident (2026-12-10): a work and the chain's end are done only after their finish
+            events = [e["event"] for e in json.loads(self.run_echo("runner", "log", "--task", str(tid), "--json"))]
+            last = len(events) - 1 - events[::-1].index("handed-in")  # its last hand-in: the one that passed
+            self.assertLess(events.index("finishing", last), events.index("done", last), tid)
+            self.assertIn("handed_in", [e["event"] for e in json.loads(self.run_echo("tasks", "log", str(tid), "--json"))])
+            self.assertIsNone(self.task(tid)["handed_in"])
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
         # the tests (2, 5) run no model
         self.assertEqual([(c["task"], c["resume"]) for c in calls],
@@ -308,31 +314,6 @@ class MattFlowTests(unittest.TestCase):
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
         self.assertIn(check, {c["task"] for c in calls if c["type"] == "owner-check"})  # ran as the owner check
         self.assertEqual(json.loads((self.tmp / "gh.json").read_text(encoding="utf-8"))["task/1"]["state"], "MERGED")
-
-    def test_a_hand_in_is_done_only_after_its_finish_made_the_pr(self):
-        """The incident (2026-12-10): a work and a chain-end task are handed in, their finish runs (the tests, the PR
-        and its merge), and only then the runner moves them to done; the merge-dev after it finds the chain's PR."""
-        plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "login", "title": "Login", "unit": "one endpoint", "tasks": [
-            {"key": "api", "title": "Login API", "tier": "middle", "body": "POST /login."}]}), encoding="utf-8")
-        made = json.loads(self.run_echo("mattflow", "plan", str(plan)))
-        work, end, merge = made["tasks"]["api"]["work"], made["end"], made["merge"]
-        self.run_echo("tasks", "release", str(merge))
-        self.run_echo("runner", "start", "--once")
-
-        for tid in (work, end):
-            events = [e["event"] for e in json.loads(self.run_echo("runner", "log", "--task", str(tid), "--json"))]
-            self.assertIn("handed-in", events, tid)
-            last = len(events) - 1 - events[::-1].index("handed-in")  # its last hand-in: the one that passed
-            self.assertLess(last, events.index("finishing", last), tid)
-            self.assertLess(events.index("finishing", last), events.index("done", last), tid)
-            self.assertIn("handed_in", [e["event"] for e in json.loads(self.run_echo("tasks", "log", str(tid), "--json"))])
-            self.assertIsNone(self.task(tid)["handed_in"])
-        self.assertEqual({t: self.task(t)["status"] for t in range(1, merge + 1)}, dict.fromkeys(range(1, merge + 1), "done"))
-        gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
-        creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
-        self.assertEqual(creates, [("task/1", "chain/login"), ("chain/login", self.DEV)])  # the finishes made them
-        self.assertEqual(json.loads((self.tmp / "gh.json").read_text(encoding="utf-8"))["chain/login"]["state"], "MERGED")
 
     def step(self, step: str, tid: int, fails: bool = False):
         """The type's prepare or finish of task `tid`, as the runner calls it; fails: its error text."""

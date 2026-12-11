@@ -77,7 +77,7 @@ after the plan).
   hands the work in, and then writes the tests.
 - Optional **effort** and **fallback** when the task needs them.
 - Optional **priority** (an integer from -10 to 10, 0 by default; the runner takes a higher one more often, not strictly first), on
-  a task, or on the plan for every task without its own; the chain-end and merge-dev tasks get the highest of them all.
+  a task, or on the plan for every task without its own; the chain-end, merge-dev, post-merge-tests and land tasks get the highest of them all.
   Only when the user asks for it. Priority does not follow dependencies: a task waits for its dependencies at their
   priority, so raise a chain as a whole (plan `priority`).
 
@@ -103,16 +103,16 @@ and the user agreed with; every task has a `tier`:
 A plan without `unit`, a task without a tier (or a direct agent and model), and a config without the three tiers are
 refused with the reason. The unit is written into every work task and read by its owner check, who judges whether
 the work is one such unit. It prints JSON: `chain` (the branch name, not an id), `tasks` (the ids per key), `end`
-(the chain-end task, the hand-in), `merge` (the merge-dev task: the chain's last task, the chain's id) and `release`
-(the command, with the `merge` id). The tasks are drafts: nothing runs yet. Run the release command only when the user
+(the chain-end task, the hand-in), `merge` (the merge-dev task), `post_merge` (its tests), `land` (the chain's last
+task, the chain's id) and `release` (the command, with the `land` id). The tasks are drafts: nothing runs yet. Run the release command only when the user
 says to start.
 
 ## 8. Close the backlog items
 
 When the spec came from backlog items, close each of them as soon as the tasks are made: the chain's last task
-is the chain, the `merge` id `plan` printed (never `end`, never the `chain` branch name),
+is the chain, the `land` id `plan` printed (never `end` or `merge`, never the `chain` branch name),
 
-    python _echo/echo.py run tasks backlog close ID --by MERGE_ID
+    python _echo/echo.py run tasks backlog close ID --by LAND_ID
 
 An item the plan leaves out on purpose is dropped with the reason:
 `python _echo/echo.py run tasks move ID dropped --reason "..."`.

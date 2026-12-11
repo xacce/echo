@@ -39,6 +39,23 @@ def git_status(repo: Path) -> str:
                           capture_output=True, text=True).stdout.strip()
 
 
+@contextlib.contextmanager
+def env_set(**values: str):
+    """Set variables for the block and put only them back. `mock.patch.dict(os.environ, ...)` restores by clearing
+    the whole environment, which on Windows drops a variable that is set to the empty string (GIT_CONFIG_VALUE_0 is
+    one here): every git subprocess after it dies with `missing config value GIT_CONFIG_VALUE_0`."""
+    old = {k: os.environ.get(k) for k in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 class OwnersCatalogTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -67,10 +84,12 @@ class OwnersCatalogTests(unittest.TestCase):
         echo = self.repo / "_echo"
         for patch in [mock.patch.object(script, name, value) for name, value in (
                 ("ROOT", self.repo), ("ECHO", echo), ("OWNERS", echo / "tests/owners"),
-                ("ADAPTERS", echo / "scripts/test-adapters"), ("SETTINGS", {}))] + [
-                mock.patch.dict(os.environ, {"ECHO_PR_BASE": "main"})]:  # a task's branch starts from main
+                ("ADAPTERS", echo / "scripts/test-adapters"), ("SETTINGS", {}))]:
             patch.start()
             self.addCleanup(patch.stop)
+        task_env = env_set(ECHO_PR_BASE="main")  # a task's branch starts from main
+        task_env.__enter__()
+        self.addCleanup(task_env.__exit__, None, None, None)
 
     def run_tests(self, *args: str) -> types.SimpleNamespace:
         """`tests ARGS` in-process: its exit code, stdout and stderr."""
@@ -138,7 +157,7 @@ class OwnersCatalogTests(unittest.TestCase):
         """A new test is told from an unowned one by the branch's base: no base, no telling them."""
         self.seed_owners()
         self.commit("more.fake", "t1\n")
-        with mock.patch.dict(os.environ, {"ECHO_PR_BASE": "no-such-branch"}):
+        with env_set(ECHO_PR_BASE="no-such-branch"):
             r = self.run_tests("owners", "record", "--task", "7")
         self.assertEqual(r.returncode, 1)
         self.assertIn("no base to compare the branch with", r.stderr)
@@ -201,7 +220,7 @@ class OwnersCatalogTests(unittest.TestCase):
         git(self.repo, "merge", "-q", "task/1")
         git(self.repo, "switch", "-q", "-c", "task/2")
         self.commit("n.fake", "n1\n")
-        with mock.patch.dict(os.environ, {"ECHO_PR_BASE": "chain/c"}):
+        with env_set(ECHO_PR_BASE="chain/c"):
             r = self.record("2", "--chain", "chain/c")
         self.assertEqual(self.owners_file("2")["tests"], ["fake:n1"])
         unowned = [l for l in r.stdout.splitlines() if l.startswith(script.UNOWNED)]
@@ -213,7 +232,7 @@ class OwnersCatalogTests(unittest.TestCase):
 
     def task_ids(self, base: str) -> list[str]:
         """`list --task` with the base BASE (ECHO_PR_BASE, as the workflow gives it): the ids."""
-        with mock.patch.dict(os.environ, {"ECHO_PR_BASE": base}):
+        with env_set(ECHO_PR_BASE=base):
             r = self.run_tests("list", "--task", "--json", "--branch", "main")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return sorted(t["id"] for t in json.loads(r.stdout))
@@ -224,7 +243,7 @@ class OwnersCatalogTests(unittest.TestCase):
         git(self.repo, "switch", "-q", "-c", "chain/c", "main")
         git(self.repo, "switch", "-q", "-c", "task/1")
         self.commit("a.fake", "a1\n")
-        with mock.patch.dict(os.environ, {"ECHO_PR_BASE": "chain/c"}):
+        with env_set(ECHO_PR_BASE="chain/c"):
             self.record("1", "--chain", "chain/c")
         git(self.repo, "switch", "-q", "chain/c")
         git(self.repo, "merge", "-q", "task/1")
@@ -236,7 +255,7 @@ class OwnersCatalogTests(unittest.TestCase):
         self.chain_with_a_recorded_task()
         self.commit("base.fake", "b1\nn1\n")
         self.assertEqual(self.task_ids("chain/c"), ["fake:a1", "fake:n1"])  # n1: not recorded yet, the task's still
-        with mock.patch.dict(os.environ, {"ECHO_PR_BASE": "chain/c"}):
+        with env_set(ECHO_PR_BASE="chain/c"):
             self.record("2", "--chain", "chain/c")
         self.assertEqual(self.owners_file("2")["tests"], ["fake:n1"])
         self.assertEqual(self.task_ids("chain/c"), ["fake:a1", "fake:n1"])  # recorded: the same
@@ -244,7 +263,7 @@ class OwnersCatalogTests(unittest.TestCase):
     def test_the_chain_s_hand_in_takes_every_task_s_tests_and_another_chain_none(self):
         self.chain_with_a_recorded_task()
         self.commit("n.fake", "n1\n")
-        with mock.patch.dict(os.environ, {"ECHO_PR_BASE": "chain/c"}):
+        with env_set(ECHO_PR_BASE="chain/c"):
             self.record("2", "--chain", "chain/c")
         git(self.repo, "switch", "-q", "chain/c")
         git(self.repo, "merge", "-q", "task/2")

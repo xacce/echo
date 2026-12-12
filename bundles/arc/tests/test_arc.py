@@ -202,6 +202,14 @@ class ArcTests(TestCase):
         self.assertIn("2 passed, 0 failed", got["input"])
         self.assertEqual(len(arc_.numbers(self.api)), 1)
 
+    def test_arc_is_matt_flow_s_arc_unit_and_its_request_is_what_arc_result_reads(self):
+        flow = module("matt-flow.flow")
+        flow.bind(self.p.api("matt-flow"))
+        self.assertEqual(flow.arc_type(), "arc")  # through matt-flow:arc, its one provider
+        self.assertEqual(flow.ARC_CALLBACK, ["matt-flow", "arc-result"])
+        req = self.req(arc_.request(self.api, self.head, ["fake:t1"]))
+        self.assertTrue({"tests", "commit", "results"} <= set(req))  # flow.arc_result reads these
+
     def test_bad_fields_or_no_commit_block_the_task(self):
         got = self.step("prepare", self.add_task(callback="cb"))
         self.assertIn("needs the fields tests", got["block"])

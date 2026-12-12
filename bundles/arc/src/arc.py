@@ -36,6 +36,7 @@ from echo_ext.slots import slots as slots_
 from echo_ext.tasks.store import RUN_ENV, SCOPE_ENV
 
 TAG = "ARC"
+TYPE = "arc"  # its task type (unit.json tasks:types)
 STORE = "requests"
 LOST = 60  # seconds a started run may take to begin
 TRIES = 3
@@ -238,6 +239,12 @@ def execute(api, n: int) -> int:
 
 
 # --- the task type ---
+
+def provide(api, payload) -> dict:
+    """matt-flow:arc: arc is matt-flow's ARC unit, its tasks of type arc."""
+    return {"type": TYPE}
+
+
 
 def _env(api) -> dict:
     return {k: v for k, v in api.env().items() if k not in (SCOPE_ENV, RUN_ENV)}

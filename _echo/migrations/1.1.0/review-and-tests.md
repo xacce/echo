@@ -1,0 +1,4 @@
+bump: minor
+
+matt-flow 39: a work task goes to its owner check first, then its tests; the work gets one answer, section `answer`: the check's notes on top, below them what the tests found ("the automatic system also ran your tests"), and the rule to rework what the check asks before fixing the tests. The check and the tests run again after each round; nothing to change and green: the PR into the chain's branch, merged. The check's CHANGES go back 3 times (field `changes`). Plans made now are work -> owner-check -> tests.
+On upgrade: run `python _echo/echo.py run mattflow reshape`: it turns every chain planned before (work -> tests -> owner check) round, also suspended and static ones, and reopens a tests task that passed while its check had not run. A tests or owner-check task of an old chain refuses to run until then and names this command.

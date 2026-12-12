@@ -68,7 +68,7 @@
                         "properties": {"junior": {"$ref": "#/$defs/agent"}, "middle": {"$ref": "#/$defs/agent"}, "senior": {"$ref": "#/$defs/agent"}},
                         "default": {"junior": {"agent": "claude", "model": "haiku"}, "middle": {"agent": "claude", "model": "sonnet"},
                                     "senior": {"agent": "claude", "model": "opus"}},
-                        "description": "the agent, model (and effort) the runner gives each tier"},
+                        "description": "the agent, model (and effort) the runner gives each tier (agent script: the model is a unit command, `<unit> <command> [arg ...]`)"},
               "type_agents": {"type": "object", "additionalProperties": {"oneOf": [{"enum": ["junior", "middle", "senior"]}, {"$ref": "#/$defs/agent"}]},
                               "default": {}, "description": "a task type's own agent and model, or a tier: over the task's tier, below its own agent and model"}
              }}

@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from echo import api as echo_api
-from echo.testkit import TestCase, module
+from echo.testkit import STAND_COMMANDS, TestCase, module, stand_in
 
 state = module("slots.state")
 
@@ -48,17 +48,16 @@ class CompressTests(TestCase):
             "_echo/local/src/tools.py": TOOLS_PY,
             "_echo/local/areas/billing.json": json.dumps({"description": "Billing."}),
             "_echo/local/tags/rules.json": json.dumps({"description": "Rules."})},
-            local={"requires": {"compress": ">=1", "runner": ">=1"}, "commands": {"pause": "tools:pause"},
+            local={"requires": {"compress": ">=1", "runner": ">=1"}, "commands": {"pause": "tools:pause", **STAND_COMMANDS},
                    "configure": {"tasks": {"tiers": {t: {"agent": "script", "model": "MODEL"}
                                                      for t in ("junior", "middle", "senior")}},
                                  "runner": {"poll_seconds": 0.2}}})
         self.tmp = self.p.tmp
-        model = self.tmp / "model.py"
-        model.write_text(FAKE_MODEL, encoding="utf-8")
+        model = stand_in(self.p, "model", FAKE_MODEL)
         local = self.p.root / "_echo/local/unit.json"
-        local.write_text(local.read_text(encoding="utf-8").replace('"MODEL"', json.dumps(str(model))),
-                         encoding="utf-8")
-        self.p.git("commit", "-q", "-am", "the model")
+        local.write_text(local.read_text(encoding="utf-8").replace('"MODEL"', json.dumps(model)), encoding="utf-8")
+        self.p.git("add", "-A")
+        self.p.git("commit", "-q", "-m", "the model")
         (self.p.home / "settings.json").write_text(json.dumps({"studio": {"enabled": False}}), encoding="utf-8")
         self.jobs = self.tmp / "jobs"
         self.slot_dir = self.tmp / "project.slots" / "1"

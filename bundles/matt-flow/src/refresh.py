@@ -8,7 +8,7 @@ person's work: it holds nothing back) -> a draft `tests-refresh`; the fast and m
 task that is not gone -> a draft "make the tests faster" (tier middle). A draft a person dropped is not made again
 for `draft_pause_hours` (24). Drafts only: a person releases them.
 
-tests-refresh (the runner calls `matt-flow step prepare`; the session is session.py, a script agent): prepare reserves a slot on its own branch refresh/<id> at the dev branch's head. The session runs
+tests-refresh (the runner calls `matt-flow step prepare`; the session is `matt-flow session`, a script agent): prepare reserves a slot on its own branch refresh/<id> at the dev branch's head. The session runs
 `tests run --task --fill` there (nothing of the branch is its own, so only the filler runs: the lowest actuality on
 dev, never very-slow, shuffled, within `budget_refresh`, 600 s); each test it lists to fix becomes a draft task
 (commit, tier middle, no chain label); the runs go to dev's actuality without decay (`tests merged refresh/ID --into
@@ -101,7 +101,7 @@ def prepare_refresh(data: dict) -> dict:
     if isinstance(cwd, str):
         return {"wait": cwd}
     flow.tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
-    return {"agent": "script", "model": str(flow.SESSION), "cwd": str(cwd), "input": REFRESH}
+    return {"agent": "script", "model": flow.SESSION, "cwd": str(cwd), "input": REFRESH}
 
 
 def run_refresh(tid: int) -> None:

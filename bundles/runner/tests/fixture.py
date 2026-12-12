@@ -8,9 +8,11 @@ import sys
 import time
 from pathlib import Path
 
+from echo.testkit import STAND_COMMANDS, stand_in
+
 CLIENT = "_echo/client/echo.py"
 
-# A stand-in agent (backend `script`): what it does is the task's field `mode`.
+# A stand-in agent (backend `script`, testkit.stand_in): what it does is the task's field `mode`; `fail` always fails.
 FAKE_AGENT = """import json, os, subprocess, sys, time
 prompt = sys.stdin.read()
 tid = os.environ["ECHO_TASK_SCOPE"]
@@ -172,9 +174,8 @@ class RunnerProject:
                               files={"_echo/local/src/types.py": STEP_PY}, extra=list(extra))
         (self.p.home / "settings.json").write_text(json.dumps({"studio": {"enabled": False}}), encoding="utf-8")
         self.tmp = self.p.tmp
-        self.agent = self.tmp / "agent.py"
-        self.agent.write_text(FAKE_AGENT, encoding="utf-8")
-        (self.tmp / "fail.py").write_text(FAKE_AGENT, encoding="utf-8")
+        self.agent = stand_in(self.p, "agent", FAKE_AGENT)
+        self.fail_agent = stand_in(self.p, "fail", FAKE_AGENT)
         self.agent_log = self.tmp / "agent.jsonl"
         self.finish_log, self.gate = self.tmp / "finish.jsonl", self.tmp / "gate"
         for name in self.scripts:
@@ -186,7 +187,7 @@ class RunnerProject:
 
     def configure(self, tiers=None, type_agents=None, **cfg):
         self.settings = {"poll_seconds": 0.2, "stuck_minutes": 10, **cfg}
-        self.tiers = tiers or {t: {"agent": "script", "model": str(self.agent)} for t in ("junior", "middle", "senior")}
+        self.tiers = tiers or {t: {"agent": "script", "model": self.agent} for t in ("junior", "middle", "senior")}
         self.type_agents = type_agents or {}
         self.write_local()
 
@@ -194,7 +195,7 @@ class RunnerProject:
         tasks = {"tiers": self.tiers, **({"type_agents": self.type_agents} if self.type_agents else {})}
         local = {"name": "local", "description": "the test project.", "api": 1,
                  "requires": {"tasks": ">=1", "runner": ">=1"},
-                 "commands": {"step": "types:step", "svc": "types:svc"},
+                 "commands": {"step": "types:step", "svc": "types:svc", **STAND_COMMANDS},
                  "configure": {"tasks": tasks, "runner": self.settings},
                  "contrib": {"tasks:types": [{"id": t, "value": {"type": t, "command": "step", **v}}
                                              for t, v in self.types.items()],

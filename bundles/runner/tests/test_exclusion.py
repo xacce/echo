@@ -16,7 +16,7 @@ class Probe(loop.Runner):
     """Launches nothing: a launch is a run in the runner's table and the `started` mark, as the runner's."""
 
     def launch(self, tid, message="", resume=False):
-        rid = self.runs.add_run(tid, backend="script", model="agent.py", cwd=str(self.root))
+        rid = self.runs.add_run(tid, backend="script", model="local stand agent", cwd=str(self.root))
         self.store.mark_started(tid, rid)
         self.taken.append(tid)
         return True

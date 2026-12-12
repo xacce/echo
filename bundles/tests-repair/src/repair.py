@@ -3,7 +3,7 @@
     python _echo/client/echo.py tasks add "Repair perma red tests" --type tests-repair    then `tasks release ID`
 
 prepare (the runner calls `tests-repair step prepare`): a slot on its own branch repair/<id> at the dev branch's head.
-The session (session.py, a script agent, runs `tests-repair session`) takes the perma red tests there
+The session (`tests-repair session`, a script agent) takes the perma red tests there
 (`tests perma --json`) that are still listed and that no work task still going was given (its field `repair_tests`),
 groups them by their file and plans a matt-flow chain repair-<id>: one work task per file with those tests (`tests` of
 the plan: bound to the task at its start, run whatever their speed, nothing else runs in its tests step); the work
@@ -21,7 +21,7 @@ from echo_ext.matt_flow import flow
 
 TYPE = "tests-repair"
 TIER = "middle"  # the work tasks' tier unless the field `work_tier` names one
-SESSION = Path(__file__).resolve().with_name("session.py")  # the script agent of the task
+SESSION = "tests-repair session"  # the script agent of the task (its model: a unit command)
 UNIT = ("The given perma red tests pass again. Each failed outside the responsibility of whoever ran it and is no "
         "one's now: find whether the code or the test is wrong and fix that cause; never loosen or skip a test. A test "
         "may be rewritten, deleted when it checks nothing that still exists, or joined by new ones.")
@@ -42,7 +42,7 @@ def prepare(data: dict) -> dict:
     if isinstance(cwd, str):
         return {"wait": cwd}
     flow.tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
-    return {"agent": "script", "model": str(SESSION), "cwd": str(cwd), "input": TYPE}
+    return {"agent": "script", "model": SESSION, "cwd": str(cwd), "input": TYPE}
 
 
 def taken() -> set[str]:

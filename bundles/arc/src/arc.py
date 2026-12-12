@@ -18,10 +18,10 @@ one passed; a run that fails naming none of them is the request's error. The slo
 
 Task type `arc` (own_model: no tier): fields `tests` (ids), `commit`, `callback` (a command `[unit, command,
 args...]`). Its prepare queues the request (field `request`) and answers `wait` while it is not done; bad fields or a
-commit that is none answer `block`. Then an idle script agent runs and the finish hands the results to the callback,
-JSON {task, request} on stdin: it passes, its output and the summary are the task's result and the task is done; it
-fails, or the request has an error, the task is blocked (the callback is not called then). Opened again after an
-error, the task queues a new request."""
+commit that is none answer `block`. Then a script agent runs (`arc show N`: the request into the run's log) and the
+finish hands the results to the callback, JSON {task, request} on stdin: it passes, its output and the summary are the
+task's result and the task is done; it fails, or the request has an error, the task is blocked (the callback is not
+called then). Opened again after an error, the task queues a new request."""
 import contextlib
 import io
 import json
@@ -41,7 +41,6 @@ LOST = 60  # seconds a started run may take to begin
 TRIES = 3
 POLL = 5
 TAIL = 3000
-IDLE = Path(__file__).resolve().parent / "idle.py"
 BAD = re.compile(r"^(failed|too-slow|timeout|missing): (\S*:\S+)", re.M)
 NOT_ENV = "ECHO_TESTS_NOT"
 FIELDS = ("an arc task needs the fields tests (a list of ids), commit and callback (a command [unit, command, "
@@ -273,7 +272,7 @@ def prepare(api, task: dict) -> dict:
         req = load(api, n)
     if req["state"] != "done":
         return {"wait": f"ARC request {req['id']} {req['state']}" + (f": {req['waits']}" if req.get("waits") else "")}
-    return {"agent": "script", "model": str(IDLE), "input": summary(req)}
+    return {"agent": "script", "model": f"arc show {req['id']}", "input": summary(req)}  # it shows the request
 
 
 def finish(api, task: dict) -> None:

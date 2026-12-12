@@ -118,9 +118,8 @@ class TestsRepairTests(TestCase):
         self.flow.slot_for = lambda name, branch, base: Path("slot12") if (name, branch, base) == \
             ("repair12", "repair/12", "develop") else None
         out = self.repair.prepare({"task": self.task})
-        self.assertEqual(out, {"agent": "script", "model": str(self.repair.SESSION), "cwd": "slot12",
-                               "input": "tests-repair"})
-        self.assertTrue(self.repair.SESSION.is_file())
+        self.assertEqual(out, {"agent": "script", "model": "tests-repair session", "cwd": "slot12",
+                               "input": "tests-repair"})  # the agent: the unit's own command
         self.assertIn(("field", "12", "slot", json.dumps("slot12")), self.calls)
 
     def test_prepare_waits_when_every_slot_is_taken(self):

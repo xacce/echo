@@ -29,8 +29,10 @@ Backends:
 - opencode: `opencode run --standalone -m M[#E] --auto --session ID -f TASK`, TASK = prompt + message in one file
   (next to the log): on Windows opencode is a .cmd shim that cuts a multi-line argument. `--standalone` is required:
   without it the session keeps running in the background service after the client is killed.
-- script: `python M` (M = a .py path), prompt + message on stdin, ECHO_AGENT_SESSION / ECHO_AGENT_RESUME set: a
-  project's own agent wrapper, or a stand-in for tests.
+- script: M = `<unit> <command> [arg ...]` (words split on spaces): that command of a unit of the set, run on the
+  job's set for the worktree holding the job's cwd (the project when the cwd is in none of this clone's), in the
+  cwd, prompt + message on stdin, ECHO_AGENT_SESSION / ECHO_AGENT_RESUME set: a unit's agent without a model (a
+  session a step runs itself), a project's own agent wrapper (a command of `local`), or a stand-in for tests.
 Sessions (resume, the chat file): every backend. claude, opencode and script take the id given at start; codex
 picks its own and prints it in the log (`session_of`). Chat: claude's and codex's JSONL transcripts; the log for
 opencode (its chat is in its database, where `running_command` looks) and script.
@@ -46,11 +48,14 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from echo import api as echo_api
 
 from .session import INDEX_ENV, JOB_ENV, context
 
@@ -84,8 +89,9 @@ def prompt_index(api, job: dict) -> tuple[str, str]:
     return text.strip(), ""
 
 
-def command(job: dict, head: str = "") -> tuple[list[str], str | None]:
-    """The CLI argv and its stdin text for a job. `head`: the context for the top of the prompt (`prompt_index`)."""
+def command(job: dict, head: str = "", api=None) -> tuple[list[str], str | None]:
+    """The CLI argv and its stdin text for a job. `head`: the context for the top of the prompt (`prompt_index`).
+    `api`: the caller's, needed by the script backend (a unit command's argv on the job's set)."""
     backend, model, effort = job["backend"], job["model"], job.get("effort")
     message = job.get("message") or ""
     if job.get("resume"):
@@ -125,8 +131,24 @@ def command(job: dict, head: str = "") -> tuple[list[str], str | None]:
         argv += (["--format", "json"] if plain else []) + ["-f", str(task)]
         return argv + ["Execute the task in the attached file."], None
     if backend == "script":
-        return [sys.executable, model], stdin
+        return script_argv(api, job), stdin
     raise ValueError(f"unknown backend {backend!r}, expected one of {', '.join(BACKENDS)}")
+
+
+def script_argv(api, job: dict) -> list[str]:
+    """The argv of a script job: its model `<unit> <command> [arg ...]` on the job's set, for the worktree holding its
+    cwd (a slot), or the project when the cwd is in none of this clone's worktrees (an empty folder)."""
+    words = str(job["model"]).split()
+    if len(words) < 2:
+        raise ValueError(f"script model {job['model']!r}: expected `<unit> <command> [arg ...]`")
+    unit, cmd, args = words[0], words[1], words[2:]
+    top = api.git("rev-parse", "--show-toplevel", cwd=Path(job["cwd"]), check=False) if job.get("cwd") else ""
+    if top:
+        try:
+            return api.command(unit, cmd, args, build=job.get("build"), root=top)
+        except echo_api.EchoError:  # a folder of another repository: the command runs for this project
+            pass
+    return api.command(unit, cmd, args, build=job.get("build"))
 
 
 def timeout_of(job: dict) -> float | None:
@@ -470,7 +492,7 @@ def start(api, job: dict, out) -> subprocess.Popen | None:
     if why:
         out.write(f"[agents] the project's context is not in the prompt: {why}\n")
         out.flush()
-    argv, stdin = command(job, head)
+    argv, stdin = command(job, head, api)
     exe = find_exe(argv[0])
     if exe is None:
         out.write(f"{argv[0]}: command not found\n")
@@ -484,13 +506,17 @@ def start(api, job: dict, out) -> subprocess.Popen | None:
     p = subprocess.Popen([exe, *argv[1:]], cwd=job.get("cwd") or None, stdout=out, stderr=subprocess.STDOUT,
                          stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,
                          text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt")
-    if stdin is not None:
-        try:
-            p.stdin.write(stdin)
-            p.stdin.close()
-        except OSError:
-            pass
+    if stdin is not None:  # written aside: an agent that reads it late, or never, does not hold its caller
+        threading.Thread(target=_feed, args=(p, stdin), daemon=True).start()
     return p
+
+
+def _feed(p: subprocess.Popen, text: str) -> None:
+    try:
+        p.stdin.write(text)
+        p.stdin.close()
+    except (OSError, ValueError):
+        pass
 
 
 def call(api, job: dict) -> dict:

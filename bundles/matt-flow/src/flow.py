@@ -47,7 +47,7 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   (`tests owners record`: echo writes _echo/tests/owners/<id>.json and commits it on the branch, not the agent);
   a failure, or ids in no catalog file that are not the task's (they stay unowned), is the work's section `owners`,
   never red.
-- tests: no model; the session (`session.py`) runs as the agent (backend script) in the work's slot: the work's own tests
+- tests: no model; the session (`matt-flow session`) runs as the agent (backend script) in the work's slot: the work's own tests
   (`tests run --task`: those its chain owns in the owner catalog and its new ones, every speed), within the
   budget (5 min); then the project's tests but slow and very-slow (measured; an unmeasured test counts as very-slow
   outside its task), within the budget too; a work with given tests (`repair_tests`) runs only its own. Every
@@ -205,7 +205,7 @@ from echo_ext.tests import engine as tests_engine
 TIERS = tiers.TIERS
 API = None  # the unit's api: every entry (a command, a handler) binds it first
 CLIENT = "python _echo/client/echo.py"
-SESSION = Path(__file__).resolve().with_name("session.py")  # the script agent of the tasks without a model
+SESSION = "matt-flow session"  # the script agent (its model: a unit command) of the tasks without a model
 MAX_ROUNDS = 3
 MAX_PR = 5
 MAX_TEST_ROUNDS = 99  # red tests: the agent fixes them round by round (as it always was)
@@ -785,7 +785,7 @@ def work_of(task: dict) -> dict | None:
     return next((w for w in (tasks("show", str(d)) for d in task["deps"]) if w["type"] == "work"), None)
 
 
-# --- type: tests (the session, session.py, runs them as the agent, no model) ---
+# --- type: tests (the session, `matt-flow session`, runs them as the agent, no model) ---
 
 def prepare_tests(data: dict) -> dict:
     work = work_of(data["task"])
@@ -799,7 +799,7 @@ def prepare_tests(data: dict) -> dict:
     cwd = work_folder(work)
     if isinstance(cwd, str):
         return {"wait": cwd}
-    return {"agent": "script", "model": str(SESSION), "cwd": str(cwd), "input": "tests"}
+    return {"agent": "script", "model": SESSION, "cwd": str(cwd), "input": "tests"}
 
 
 def work_folder(work: dict) -> Path | str:
@@ -1700,10 +1700,10 @@ def merge_dev_merges(task: dict, cwd: Path, files: list[str], cfg: dict) -> Merg
 
 
 def script_session(task: dict, cwd: Path | str, why: str, wait: float) -> dict:
-    """A session without a model (session.py): it waits, then moves the task to done, so its finish runs again
+    """A session without a model (`matt-flow session`): it waits, then moves the task to done, so its finish runs again
     with no agent's round spent."""
     set_field(task, "retry", {"why": why, "wait": wait})
-    return {"agent": "script", "model": str(SESSION), "cwd": str(cwd), "input": "merge-dev"}
+    return {"agent": "script", "model": SESSION, "cwd": str(cwd), "input": "merge-dev"}
 
 
 def prepare_merge(data: dict) -> dict:
@@ -2353,7 +2353,7 @@ def prepare_after(data: dict) -> dict:
             set_field(merge, "slot", str(cwd))
     if task["type"] == "land":
         cwd = root()
-    return {"agent": "script", "model": str(SESSION), "cwd": str(cwd), "input": task["type"]}
+    return {"agent": "script", "model": SESSION, "cwd": str(cwd), "input": task["type"]}
 
 
 def pause(task: dict) -> None:
@@ -3225,7 +3225,7 @@ SESSIONS = {"tests": run_tests, "merge-dev": retry_merge, "release": retry_merge
 
 
 def run_as_agent(tid: int, sessions: dict = SESSIONS) -> None:
-    """The script session (session.py) of the task, by its type; refused: the task is blocked with why."""
+    """The script session (`matt-flow session`) of the task, by its type; refused: the task is blocked with why."""
     kind = tasks("show", str(tid))["type"]
     run = sessions.get(kind)
     try:

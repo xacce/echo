@@ -12,6 +12,20 @@ from echo.testkit import TestCase, module
 
 agents = module("agents.run")
 
+# A stand-in agent (backend script): commands of the project's own unit.
+STAND = {"requires": {"agents": ">=1"}, "commands": {"job": "stand:job", "echo": "stand:echo"}}
+STAND_PY = """import os, sys
+
+
+def job(api, argv):
+    sys.stdin.read()
+    print(os.environ["ECHO_AGENT_JOB"], os.environ["ECHO_BUILD"], os.getcwd(), *argv)
+
+
+def echo(api, argv):
+    print("got", sys.stdin.read().strip())
+"""
+
 CONTEXT = {"name": "ctx", "description": "gives the agent context.", "api": 1, "requires": {"agents": ">=1"},
            "contrib": {"agents:context": [{"id": "ctx", "run": "ctx:give"}]}}
 
@@ -266,7 +280,8 @@ class AgentJobTests(Tmp):
 
     def api(self, ctx: str | None = None):
         extra = [self.ctx_unit(ctx)] if ctx else []
-        return self.project(units=["agents"], extra=extra).api("agents")
+        return self.project(units=["agents"], extra=extra, local=STAND,
+                            files={"_echo/local/src/stand.py": STAND_PY}).api("agents")
 
     def job(self, **kw) -> dict:
         return {"backend": "claude", "model": "m", "prompt_file": str(self.prompt), "cwd": str(self.d), **kw}
@@ -297,15 +312,26 @@ class AgentJobTests(Tmp):
 
     def test_the_agent_gets_its_job_and_stays_on_the_caller_s_set(self):
         api = self.api()
-        agent = self.d / "agent.py"
-        agent.write_text("import os, sys\nsys.stdin.read()\nprint(os.environ['ECHO_AGENT_JOB'], "
-                         "os.environ['ECHO_BUILD'])\n", encoding="utf-8")
         for kind, want in ((None, "tool"), ("task", "task")):
             log = self.d / f"{kind}.log"
-            job = self.job(backend="script", model=str(agent), log=str(log),
+            job = self.job(backend="script", model="local job A1", log=str(log),
                            env={"ECHO_AGENT_JOB": "wrong", "ECHO_BUILD": "elsewhere"}, **({"job": kind} if kind else {}))
-            self.assertEqual(agents.call(api, job)["code"], 0)
-            self.assertEqual(log.read_text(encoding="utf-8").split(), [want, str(api.set.path)])
+            self.assertEqual(agents.call(api, job)["code"], 0, log.read_text(encoding="utf-8"))
+            self.assertEqual(log.read_text(encoding="utf-8").split(), [want, str(api.set.path), str(self.d), "A1"])
+
+    def test_a_script_agent_is_a_unit_command_for_the_worktree_of_its_folder(self):
+        api = self.api()
+        root = api.project.root
+        slot = root.parent / "slot"
+        api.git("worktree", "add", "-q", "--detach", str(slot))
+        sub = slot / "deep"
+        sub.mkdir()
+        argv, _ = agents.command(self.job(backend="script", model="local job", cwd=str(sub)), api=api)
+        self.assertEqual(Path(argv[argv.index("echo.boot") + 1]).resolve(), slot.resolve())  # the slot's worktree
+        argv, _ = agents.command(self.job(backend="script", model="local job"), api=api)  # a folder of no clone
+        self.assertEqual(Path(argv[argv.index("echo.boot") + 1]).resolve(), root.resolve())
+        with self.assertRaisesRegex(ValueError, "<unit> <command>"):
+            agents.command(self.job(backend="script", model="agent.py"), api=api)
 
     def test_codex_and_opencode_tasks_get_the_context_on_top(self):
         api = self.api("def give(api, payload):\n    return '# context of ' + payload['root']\n")
@@ -333,10 +359,9 @@ class AgentJobTests(Tmp):
                       log.read_text(encoding="utf-8"))
 
     def test_the_call_command(self):
-        p = self.project(units=["agents"])
-        agent = p.write("agent.py", "import sys\nprint('got', sys.stdin.read().strip())\n")
+        p = self.project(units=["agents"], local=STAND, files={"_echo/local/src/stand.py": STAND_PY})
         p.write("p.md", "hello")
-        r = p.run("agents", "call", "--backend", "script", "--model", str(agent), "--prompt-file", "p.md",
+        r = p.run("agents", "call", "--backend", "script", "--model", "local echo", "--prompt-file", "p.md",
                   "--log", str(p.root / "a.log"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["code"], 0)

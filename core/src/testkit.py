@@ -125,6 +125,39 @@ class Project:
         remove_tree(self.tmp)
 
 
+# A stand-in agent (the agents backend `script`, whose model is a unit command): `stand_in` puts the script
+# `_echo/local/stand/<name>.py` into the project and answers the model `local stand <name>`; the local unit's command
+# `stand` (STAND_COMMANDS in its commands, STAND_PY as its src/stand.py) runs that script in its process, its
+# __file__ the script's path, a SystemExit its exit code. The script is read from the worktree the agent runs for:
+# commit it when agents run in other worktrees (slots).
+STAND_COMMANDS = {"stand": "stand:run"}
+STAND_PY = """import runpy
+import sys
+
+
+def run(api, argv):
+    path = api.project.root / "_echo" / "local" / "stand" / (argv[0] + ".py")
+    sys.argv = [str(path), *argv[1:]]
+    try:
+        runpy.run_path(str(path), run_name="__main__")
+    except SystemExit as e:
+        if e.code is None or isinstance(e.code, int):
+            return e.code or 0
+        print(e.code, file=sys.stderr)
+        return 1
+    finally:
+        sys.stdout.flush()
+    return 0
+"""
+
+
+def stand_in(p: Project, name: str, code: str) -> str:
+    """The stand-in agent `name` running `code` in project `p` (not committed): its script model."""
+    p.write("_echo/local/src/stand.py", STAND_PY)
+    p.write(f"_echo/local/stand/{name}.py", code)
+    return f"local stand {name}"
+
+
 def alone(name: str) -> int:
     """`check` of a project holding only `name` and what it requires (spec/build.md, Tests): a unit that leans on
     something it does not require fails here; prints check's output on failure."""

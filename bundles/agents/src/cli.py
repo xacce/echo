@@ -10,7 +10,7 @@ def _parser(cmd: str) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog=f"agents {cmd}")
     if cmd == "call":
         ap.add_argument("--backend", required=True, choices=run.BACKENDS)
-        ap.add_argument("--model", required=True)
+        ap.add_argument("--model", required=True, help="the model; script: a unit command, `<unit> <command> [arg ...]`")
         ap.add_argument("--effort")
         ap.add_argument("--prompt-file", required=True)
         ap.add_argument("--message", default="")

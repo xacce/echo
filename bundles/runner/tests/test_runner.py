@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from echo.testkit import TestCase, module
+from echo.testkit import TestCase, module, stand_in
 from fixture import (BAD_TYPE, CHECK_TYPE, FAILING_TYPE, FULL_TYPE, GATED_TYPE, PLAIN_TYPE, RUN_SECONDS,
                      WISHES_TYPE, RunnerProject, unit_dir)
 
@@ -77,20 +77,20 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertEqual({c["build"] for c in self.calls()}, builds)
 
     def test_a_tier_gives_the_agent_and_model(self):
-        self.configure(tiers={"junior": {"agent": "script", "model": str(self.agent)},
-                              "middle": {"agent": "script", "model": str(self.tmp / "fail.py")},
-                              "senior": {"agent": "script", "model": str(self.agent)}})
+        self.configure(tiers={"junior": {"agent": "script", "model": self.agent},
+                              "middle": {"agent": "script", "model": self.fail_agent},
+                              "senior": {"agent": "script", "model": self.agent}})
         self.add("Easy", "--tier", "junior")
-        self.add("Medium", "--tier", "middle", "--field", f'fallback=["script:{self.agent.as_posix()}"]')
+        self.add("Medium", "--tier", "middle", "--field", f'fallback=["script:{self.agent}"]')
         self.tasks("release", "2")
         self.tasks("release", "1")
         log = self.run_once()
         self.assertEqual({c["task"]: c["mode"] for c in self.calls()}, {1: "ok", 2: "ok"})  # 2 failed, then fell back
-        self.assertIn("fail.py", log.split("#2", 1)[1])  # the middle tier's model started task 2
+        self.assertIn("local stand fail", log.split("#2", 1)[1])  # the middle tier's model started task 2
         self.assertEqual([self.task(t)["status"] for t in (1, 2)], ["done", "done"])
 
     def test_a_task_s_own_pair_is_used_not_the_tier(self):
-        self.configure(tiers={t: {"agent": "script", "model": str(self.tmp / "fail.py")}
+        self.configure(tiers={t: {"agent": "script", "model": self.fail_agent}
                               for t in ("junior", "middle", "senior")})
         self.add("A", "--field", "agent=script", "--field", f"model={self.agent}")
         self.tasks("release", "1")
@@ -98,7 +98,7 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertEqual([c["mode"] for c in self.calls()], ["ok"])
 
     def test_a_type_s_agent_beats_the_tier_and_a_tier_gives_its_effort(self):
-        self.configure(tiers={t: {"agent": "script", "model": str(self.agent)} | ({"effort": "low"} if t == "middle"
+        self.configure(tiers={t: {"agent": "script", "model": self.agent} | ({"effort": "low"} if t == "middle"
                                                                                   else {})
                               for t in ("junior", "middle", "senior")},
                        type_agents={"owner-check": {"agent": "codex", "model": "gpt-6.2-astra", "effort": "medium"},
@@ -109,7 +109,7 @@ class RunnerTests(RunnerProject, TestCase):
         astra = {"backend": "codex", "model": "gpt-6.2-astra", "effort": "medium"}
         self.assertEqual(chain("owner-check", tier="middle"), astra)  # the type's agent, over the task's tier
         self.assertEqual(chain("owner-check", tier="middle", effort="high")["effort"], "high")  # the task's effort first
-        self.assertEqual(chain("tests", tier="junior"), {"backend": "script", "model": str(self.agent), "effort": None})
+        self.assertEqual(chain("tests", tier="junior"), {"backend": "script", "model": self.agent, "effort": None})
         self.assertEqual(chain("work", tier="middle")["effort"], "low")  # the tier's effort
         self.assertEqual(chain("owner-check", agent="claude", model="opus")["backend"], "claude")  # the task's own pair
         self.assertEqual(chain("owner-check", {"agent": "script", "model": "m"})["model"], "m")  # prepare's
@@ -123,12 +123,12 @@ class RunnerTests(RunnerProject, TestCase):
     def test_tiers_the_settings_refuse_start_nothing_until_fixed(self):
         self.add("A")
         self.tasks("release", "1")
-        self.configure(tiers={"junior": {"agent": "script", "model": str(self.agent)},
-                              "middle": {"agent": "script", "model": str(self.agent)}, "senior": {}})
+        self.configure(tiers={"junior": {"agent": "script", "model": self.agent},
+                              "middle": {"agent": "script", "model": self.agent}, "senior": {}})
         r = self.echo("runner", "start", "--once", check=False)  # the senior tier lost its pair: no start
         self.assertEqual((r.returncode, self.task(1)["status"]), (1, "open"))
         self.assertIn("senior", r.stderr)
-        self.configure(tiers={"junior": {"agent": "script", "model": str(self.agent)}})
+        self.configure(tiers={"junior": {"agent": "script", "model": self.agent}})
         r = self.echo("runner", "start", "--once", check=False)
         self.assertEqual(r.returncode, 1)
         self.assertIn("middle", r.stderr)
@@ -172,8 +172,8 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertEqual(self.task(1)["status"], "open")
 
     def test_fallback_agent(self):
-        self.add("A", "--field", f"model={self.tmp / 'fail.py'}",
-                 "--field", f'fallback=["script:{self.agent.as_posix()}"]')
+        self.add("A", "--field", f"model={self.fail_agent}",
+                 "--field", f'fallback=["script:{self.agent}"]')
         self.tasks("release", "1")
         self.run_once()
         self.assertEqual([c["mode"] for c in self.calls()], ["fail", "ok"])
@@ -181,7 +181,7 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertIn("fallback", self.events(1))
 
     def test_no_agent_left_blocks(self):
-        self.add("A", "--field", f"model={self.tmp / 'fail.py'}")
+        self.add("A", "--field", f"model={self.fail_agent}")
         self.tasks("release", "1")
         self.run_once()
         self.assertEqual(self.task(1)["status"], "blocked")
@@ -202,7 +202,7 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertEqual([r[0] for r in self.sql("SELECT state FROM runs ORDER BY id")], ["limited", "ended"])
 
     def test_network_error_retries_the_same_agent(self):
-        self.add("A", "--field", "mode=net", "--field", f'fallback=["script:{(self.tmp / "fail.py").as_posix()}"]')
+        self.add("A", "--field", "mode=net", "--field", f'fallback=["script:{self.fail_agent}"]')
         self.tasks("release", "1")
         self.run_once()
         self.assertEqual(self.task(1)["status"], "done")
@@ -211,7 +211,7 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertNotIn("fallback", self.events(1))
 
     def test_network_error_retries_then_falls_back(self):
-        self.add("A", "--field", "mode=net-always", "--field", f"fallback=[\"script:{self.agent.as_posix()}\"]")
+        self.add("A", "--field", "mode=net-always", "--field", f"fallback=[\"script:{self.agent}\"]")
         self.tasks("release", "1")
         self.run_once()
         self.assertEqual(len(self.calls()), 5)  # the first run, 3 retries, then the fallback (also net-always)
@@ -220,9 +220,8 @@ class RunnerTests(RunnerProject, TestCase):
 
     def test_usage_limit_shows_in_status(self):
         self.configure(limit_minutes=1)
-        (self.tmp / "limit.py").write_text("print(\"You've hit your session limit\")\nraise SystemExit(1)\n",
-                                           encoding="utf-8")
-        self.add("A", "--field", f"model={self.tmp / 'limit.py'}")
+        limit = stand_in(self.p, "limit", "print(\"You've hit your session limit\")\nraise SystemExit(1)\n")
+        self.add("A", "--field", f"model={limit}")
         self.tasks("release", "1")
         p = self.bg()
         self.wait(lambda: "limited" in self.events_now(1), "the limit")
@@ -763,7 +762,7 @@ class HandInTests(RunnerProject, TestCase):
                                    str(self.tmp / ".claude/projects/p" / f"{session}.jsonl")])
         for proc in (survivor, reader):
             self.addCleanup(lambda p=proc: p.poll() is None and p.kill())
-        self.open_run(1, session, model=str(self.agent))
+        self.open_run(1, session, model=self.agent)
         real = procs.of_session
         procs.of_session = lambda s: (time.sleep(1.5), real(s))[1]  # slower than the resume
         self.addCleanup(setattr, procs, "of_session", real)

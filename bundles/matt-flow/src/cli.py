@@ -12,6 +12,8 @@ import argparse
 import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 from echo_ext.tasks.store import SCOPE_ENV
@@ -57,9 +59,23 @@ def step_(api, argv) -> int:
     return 0
 
 
+def _beat(stop: threading.Event) -> None:
+    """A line a minute: the runner takes a session silent past its stuck_minutes for a stuck one, and a test run
+    can be longer."""
+    began = time.time()
+    while not stop.wait(60):
+        print(f"tests running, {(time.time() - began) / 60:.0f} min", flush=True)
+
+
 def session_(api, argv) -> int:
+    """The script agent of a task without a model (the runner runs it with the prompt on stdin: nothing in it)."""
     _parser("session").parse_args(argv)
-    return _run(api, lambda: flow.run_as_agent(int(os.environ[SCOPE_ENV]), SESSIONS))
+    stop = threading.Event()
+    threading.Thread(target=_beat, args=(stop,), daemon=True).start()
+    try:
+        return _run(api, lambda: flow.run_as_agent(int(os.environ[SCOPE_ENV]), SESSIONS))
+    finally:
+        stop.set()
 
 
 def plan_(api, argv) -> int:

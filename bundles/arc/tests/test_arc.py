@@ -190,7 +190,7 @@ class ArcTests(TestCase):
     def done_request(self, n: int, results: dict) -> None:
         self.put(n, state="done", results=results)
 
-    def test_the_task_queues_its_request_waits_for_it_then_runs_an_idle_script(self):
+    def test_the_task_queues_its_request_waits_for_it_then_its_agent_shows_it(self):
         tid = self.add_task()
         self.assertEqual(self.step("prepare", tid), {"wait": "ARC request 1 queued"})
         self.assertEqual(self.task(tid)["fields"]["request"], 1)
@@ -198,8 +198,7 @@ class ArcTests(TestCase):
         self.assertEqual(self.step("prepare", tid), {"wait": "ARC request 1 queued: no slot has the tag ARC"})
         self.done_request(1, {"fake:t1": "passed", "fake:t2": "passed"})
         got = self.step("prepare", tid)
-        self.assertEqual((got["agent"], Path(got["model"]).name), ("script", "idle.py"))
-        self.assertTrue(Path(got["model"]).is_file())
+        self.assertEqual((got["agent"], got["model"]), ("script", "arc show 1"))  # arc's command, no model
         self.assertIn("2 passed, 0 failed", got["input"])
         self.assertEqual(len(arc_.numbers(self.api)), 1)
 
@@ -245,7 +244,7 @@ class ArcTests(TestCase):
         self.assertEqual(self.task(tid)["status"], "blocked")
         self.assertIn("lost 3 times", self.blocked_reason(tid))
 
-    def test_the_runner_runs_a_done_request_through_the_idle_agent_and_the_finish(self):
+    def test_the_runner_runs_a_done_request_through_its_agent_and_the_finish(self):
         tid = self.add_task(work=False)
         self.step("prepare", tid)
         self.done_request(1, {"fake:t1": "passed", "fake:t2": "passed"})

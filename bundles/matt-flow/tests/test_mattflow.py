@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from echo import testkit
-from echo.testkit import TestCase, module
+from echo.testkit import STAND_COMMANDS, TestCase, module, stand_in
 
 SOURCE = Path(__file__).resolve().parents[1]  # the unit's sources
 CLIENT = "_echo/client/echo.py"
@@ -174,11 +174,10 @@ class EndToEnd(TestCase):
 
     def setUp(self):
         self.p = self.project(units=["matt-flow", "runner"], files={"_echo/local/src/hooks.py": ON_MERGED})
+        self.agent, self.pick = stand_in(self.p, "agent", FAKE_AGENT), stand_in(self.p, "pick", PICK)  # committed below
         (self.p.home / "settings.json").write_text(json.dumps({"studio": {"enabled": False}}), encoding="utf-8")
         self.tmp = self.p.tmp
         self.repo = self.p.root
-        (self.tmp / "agent.py").write_text(FAKE_AGENT, encoding="utf-8")
-        (self.tmp / "pick.py").write_text(PICK, encoding="utf-8")
         (self.tmp / "gh.py").write_text(FAKE_GH, encoding="utf-8")
         self.p.local(self.local())
         self.origin, self.clone = self.tmp / "origin.git", self.tmp / "clone"
@@ -208,8 +207,8 @@ class EndToEnd(TestCase):
     def local(self, slots: int = 3, dev: str | None = None) -> dict:
         """The project's own unit: what it requires, how it configures them, its handler of merged-dev."""
         dev = dev or self.DEV
-        agent, pick = str(self.tmp / "agent.py"), str(self.tmp / "pick.py")
-        return {"requires": {"matt-flow": ">=1", "runner": ">=1"},
+        agent, pick = self.agent, self.pick
+        return {"requires": {"matt-flow": ">=1", "runner": ">=1"}, "commands": STAND_COMMANDS,
                 "configure": {
                     "slots": {"count": slots},
                     "pr": {"gh_user": "owner", **({"dev": dev, "staging": "no-such-staging"} if dev != "main" else {})},
@@ -1932,7 +1931,7 @@ class MergeDevTests(FlowFixture, TestCase):
     def test_a_retry_is_a_script_session(self):
         self.task["fields"]["retry"] = {"why": "status check", "wait": 120}
         out = self.prepare()
-        self.assertEqual((out["agent"], Path(out["model"]).name, out["input"]), ("script", "session.py", "merge-dev"))
+        self.assertEqual((out["agent"], out["model"], out["input"]), ("script", "matt-flow session", "merge-dev"))
         self.assertEqual(self.brought, 0)
 
     def test_a_pr_merged_already_needs_no_agent(self):
@@ -2072,8 +2071,8 @@ class AfterMergeTests(FlowFixture, TestCase):
 
     def test_both_are_script_sessions_land_in_the_root(self):
         post = self.flow.prepare_after({"task": self.post})
-        self.assertEqual((post["agent"], Path(post["model"]).name, post["cwd"], post["input"]),
-                         ("script", "session.py", self.slot, "post-merge-tests"))
+        self.assertEqual((post["agent"], post["model"], post["cwd"], post["input"]),
+                         ("script", "matt-flow session", self.slot, "post-merge-tests"))
         land = self.flow.prepare_after({"task": self.land})
         self.assertEqual((land["cwd"], land["input"]), ("main", "land"))
 
@@ -2637,7 +2636,7 @@ class TestsRefreshTests(TestCase):
         out = self.refresh.prepare_refresh({"task": {"id": 12}})
         self.assertEqual(got, [("refresh12", "refresh/12", "develop")])
         self.assertEqual((out["agent"], out["cwd"], out["input"]), ("script", str(Path("slot12")), "tests-refresh"))
-        self.assertEqual(Path(out["model"]).name, "session.py")  # a script session: no model
+        self.assertEqual(out["model"], "matt-flow session")  # a script session: no model, the unit's command
         self.assertIn(("field", "12", "slot", json.dumps(str(Path("slot12")))), self.calls)
 
     def test_prepare_waits_when_all_slots_are_taken(self):
@@ -2893,8 +2892,8 @@ class FindingsModelTests(TestCase):
         self.assertEqual(self.flow.findings_model({}), {"backend": "codex", "model": "mini"})
 
     def test_both_settings_override_the_tier(self):
-        got = self.flow.findings_model({"findings_agent": "script", "findings_model": "pick.py"})
-        self.assertEqual(got, {"backend": "script", "model": "pick.py"})
+        got = self.flow.findings_model({"findings_agent": "script", "findings_model": "local stand pick"})
+        self.assertEqual(got, {"backend": "script", "model": "local stand pick"})
 
     def test_one_setting_alone_is_refused(self):
         for cfg in ({"findings_agent": "claude"}, {"findings_model": "haiku"}):
@@ -3511,14 +3510,14 @@ class MattFlowKeysTests(TestCase):
 
         class Probe(loop.Runner):
             def launch(self, tid, message="", resume=False):
-                rid = self.runs.add_run(tid, backend="script", model="agent.py", cwd=str(self.root))
+                rid = self.runs.add_run(tid, backend="script", model="local stand agent", cwd=str(self.root))
                 self.store.mark_started(tid, rid)
                 self.taken.append(tid)
                 return True
 
         p = self.project(units=["matt-flow", "runner"], local={
             "requires": {"matt-flow": ">=1", "runner": ">=1"},
-            "configure": {"tasks": {"tiers": {t: {"agent": "script", "model": "agent.py"} for t in TIERS}}}})
+            "configure": {"tasks": {"tiers": {t: {"agent": "script", "model": "local stand agent"} for t in TIERS}}}})
         api = p.api("runner")
         self.store = module("tasks.store").Store(api, scoped=False)
         self.addCleanup(self.store.close)

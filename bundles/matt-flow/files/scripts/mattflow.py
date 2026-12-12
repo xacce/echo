@@ -1195,8 +1195,11 @@ def prepare_check(data: dict) -> dict:
 
 
 def accept(work: dict) -> None:
-    """The work is taken: its slot freed and its PR merged into the chain's branch. The slot goes first: gh
-    deletes the local branch after the merge and fails while a slot still has it checked out."""
+    """The work is taken: its slot freed and its PR merged into the chain's branch with a merge commit, never a squash:
+    the work's branch may hold the dev branch (a sync) and the chain's (before its tests); a squash would bring their
+    changes in without their commits, and the next merge of the dev branch would meet them again as changes of its
+    own. The slot goes first: gh deletes the local branch after the merge and fails while a slot still has it checked
+    out."""
     slot = work["fields"].get("slot")
     if slot and Path(slot).exists():
         echo("slots", "release", "--force", cwd=Path(slot), check=False)
@@ -1206,7 +1209,7 @@ def accept(work: dict) -> None:
             env = gh_account.env(root())
         except gh_account.GhError as e:
             raise FlowError(str(e))
-        r = subprocess.run([*gh(), "pr", "merge", url, "--squash", "--delete-branch"], cwd=root(),
+        r = subprocess.run([*gh(), "pr", "merge", url, "--merge", "--delete-branch"], cwd=root(),
                            capture_output=True, text=True, encoding="utf-8", env=env)
         if r.returncode != 0 and pr_state(url) != "MERGED":
             raise FlowError(f"merging {url}: {(r.stderr or r.stdout).strip()}")
@@ -1882,35 +1885,61 @@ def lost_changes(task: dict, cwd: Path) -> list[str]:
     base = git("merge-base", before, at, cwd=cwd, check=False)
     if not base:
         return []
-    mine, dev, now = tree(cwd, before), tree(cwd, at), tree(cwd, "HEAD")
+    old, mine, dev, now = tree(cwd, base), tree(cwd, before), tree(cwd, at), tree(cwd, "HEAD")
     spared = set(task["fields"].get("changed_on_purpose") or [])
-    return (lost_side(cwd, base, before, "the chain", mine, "the dev branch", dev, now, spared)
-            + lost_side(cwd, base, at, "the dev branch", dev, "the chain", mine, now, spared))
+    return (lost_side(cwd, base, before, "the chain", old, mine, "the dev branch", dev, now, spared)
+            + lost_side(cwd, base, at, "the dev branch", old, dev, "the chain", mine, now, spared))
 
 
-def lost_side(cwd: Path, base: str, ref: str, side: str, own: dict, other_name: str, other: dict, now: dict,
-              spared: set) -> list[str]:
-    """For each file `side` changed (base -> ref): it may not end as the other side's version when the two differed
-    (or gone, when `side` had it), and every line `side` added must still be in it. A file named in
-    `changed_on_purpose` is spared both (the agent says why in its result: a change superseded by the other side's)."""
+def lost_side(cwd: Path, base: str, ref: str, side: str, old: dict, own: dict, other_name: str, other: dict,
+              now: dict, spared: set) -> list[str]:
+    """For each file `side` changed (base -> ref): the result must hold that change (held). Where it overlaps what
+    the result did (both sides changed the same lines), every line `side` added must still be in it. A file named in
+    `changed_on_purpose` is spared (the agent says why in its result: a change superseded by the other side's)."""
     out = []
     for f in git("diff", "--name-only", "-z", "--no-renames", base, ref, cwd=cwd).split("\0"):
         if not f or f in spared or now.get(f) == own.get(f):
             continue  # this side's version as it was
-        if own.get(f) != other.get(f) and now.get(f) == other.get(f):
-            out.append(f"{f}: " + ("deleted, " if f not in now else f"ends as {other_name}'s version, ")
-                       + f"{side}'s change to it is gone")
+        verdict = held(cwd, f, old, own, other, now)
+        if verdict:
             continue
+        missing = []
+        if f in now and f in own:
+            diff = git("diff", "-U0", "--no-renames", base, ref, "--", f, cwd=cwd)
+            added = [l[1:].strip() for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]
+            lines = {l.strip() for l in git("show", f"HEAD:{f}", cwd=cwd, check=False).splitlines()}
+            missing = [l for l in added if l and l not in lines]
+        if verdict is None and not missing:
+            continue  # overlapping changes, resolved with this side's lines kept
         if f not in now:
-            continue
-        diff = git("diff", "-U0", "--no-renames", base, ref, "--", f, cwd=cwd)
-        added = [l[1:].strip() for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]
-        lines = {l.strip() for l in git("show", f"HEAD:{f}", cwd=cwd, check=False).splitlines()}
-        missing = [l for l in added if l and l not in lines]
-        if missing:
+            out.append(f"{f}: deleted, {side}'s change to it is gone")
+        elif now.get(f) == other.get(f):
+            out.append(f"{f}: ends as {other_name}'s version, {side}'s change to it is gone")
+        elif missing:
             out.append(f"{f}: lines {side} added are gone: " + " | ".join(missing[:5])
                        + (f" (and {len(missing) - 5} more)" if len(missing) > 5 else ""))
+        else:
+            out.append(f"{f}: {side}'s change to it is not in the result")
     return out
+
+
+def held(cwd: Path, f: str, old: dict, own: dict, other: dict, now: dict) -> bool | None:
+    """Whether the result holds one side's change to `f` (the merge base's tree `old` -> the side's `own`): merging
+    that change into the result is clean and changes nothing. The result may hold it because the other side made the
+    same change (a squash brought it in before) and built on it: comparing the result with one side's version reads
+    that as a loss. None: the change overlaps what the result did (a conflict, a file one side deleted and the other
+    changed): the merge cannot say."""
+    if f not in own:  # this side deleted it
+        return True if f not in now else (False if other.get(f) == old.get(f) else None)
+    if f not in now:
+        return False
+    blob = old.get(f) or subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=cwd, input=b"",
+                                        capture_output=True).stdout.decode().strip()  # this side made it
+    r = subprocess.run(["git", "merge-file", "-p", "--object-id", now[f], blob, own[f]], cwd=cwd,
+                       capture_output=True)
+    if r.returncode != 0:  # conflicts (a count) or an error
+        return None
+    return r.stdout == subprocess.run(["git", "cat-file", "blob", now[f]], cwd=cwd, capture_output=True).stdout
 
 
 MAX_DEV_ROUNDS = 3  # the dev branch moved during the tests this often in one finish: try again later

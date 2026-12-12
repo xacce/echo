@@ -35,10 +35,21 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   of the work task that wrote them, and later at a special time (its rules: to design).
 - Time left in the 10 minutes is filled (filler). Then the PR into the dev branch.
 - As built (#57): a run whose only failures are too-slow runs those again alone (other tasks load the machine
-  beside the hand-in; still too-slow alone, or no time left for that, goes back 3 times, then blocked: it may be
-  load); over the budget goes back 3 times, then the task is blocked for a person; the 10 minutes bound
+  beside the hand-in; still too-slow alone, or no time left for that, goes back to the agent: it may be
+  load); over the budget goes back to the agent to make the tests faster; the 10 minutes bound
   the chain's tests, the filler's at least 3 tests may run past them; a filler that did not run is written into the
   task. Slow tests run at release (built, #66).
+
+### A work task's own tests (task type `tests`; built, #35)
+
+- A `tests` task is made with the work task and has no model: in the work's slot a script runs the tests of the
+  files the work changed (`run tests run --task`, every speed) within 5 minutes, then the project's tests but slow
+  and very-slow (an unmeasured test counts as very-slow outside its task), within 5 minutes too.
+- Red: the failures go into the work task (`tests`, `other tests`), the work repeats in its session, and the
+  `tests` task runs again when the work is done; 99 rounds, then blocked.
+- The work's own tests over the budget: red, the agent makes them faster.
+- The project's tests over the budget are not the agent's fault: the agent picks the tests that matter
+  (`run mattflow pick ID ...`, ids from `run tests list`) and from then on those run instead, within 3 minutes.
 
 ### Filler
 
@@ -104,9 +115,10 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
     `post_merge` and `land` name the two tasks after it, `land` written last: it marks the shape, so a plan cut
     short between them is the old shape; the slot stays for them.
   - `post-merge-tests` (no model, a script session in merge-dev's slot): the tests above (dev fetched before and
-    after, `--task`, chain-end's rules and budgets, filler only when the agent changed something). Red, over the
-    budget or too-slow: back to merge-dev with the reason (its section `tests`), post-merge-tests and land open again
-    and run after it; the rounds are counted, and blocked, on post-merge-tests.
+    after, `--task`, chain-end's rules and budgets, filler only when the agent changed something). Red: back to
+    merge-dev with the reason (its section `tests`), its rounds are counted here and blocked here after 99. Over the
+    budget or too-slow: back to merge-dev too, every time (no round of them is counted). post-merge-tests and land
+    open again, and run after it.
   - `land` (no model, a script session): dev fetched once more (conflicts: back to merge-dev; moved cleanly: the
     tests run again first, an attempt), push, squash merge with `--match-head-commit`, the refusals and retries
     above (counted on land), then merge-dev's slot freed, `run tests merged`, `echo:merged-dev`, the branch
@@ -115,12 +127,20 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   - Chains planned before (no field `land`) keep their single merge-dev, which still does it all in its finish
     (`finish-merge` stays for it) and holds `dev` too.
 
+### Sync (task type `sync`; built, #62)
+
+- A sync pulls dev into a running chain on request: the branches of the chain's work tasks in progress are merged
+  too. Each task branch's tests run once at prepare, before that merge.
+- After it, only a test that was green at prepare and is red now goes back to the sync's agent. A test that was
+  already red is that task's unfinished work (it has not built it yet): the sync's result lists it and the task
+  keeps it, and the sync does not wait for it. On the chain's branch any red goes back.
+
 ### Release (task type `release`)
 
 - Released by a person. Strong model (Opus). A slot on the dev branch.
 - Tests: every fast, medium and slow test, and every test tagged `staging` (a new tag: required at release),
   budget 30 minutes. very-slow: not here.
-- Over 30 minutes: its job is to make the tests faster in its slot, commit, run again; 3 rounds, then blocked.
+- Over 30 minutes: its job is to make the tests faster in its slot, commit, run again.
 - Green: dev is merged into staging; core makes the version and fires `echo:new-version`.
 - As built (#66): type `release` in matt-flow, tier senior by default (a type's `default_tier` in tasks.d: `run
   tasks add "Release" --type release` needs no tier). One at a time (a blocked one holds too). The slot holds the

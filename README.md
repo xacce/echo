@@ -538,8 +538,8 @@ rounds of red: blocked); OK and green open a PR into the chain's branch (5 refus
 The chain's hand-in: the `chain-end` task (after every tests task, before `merge-dev`) makes it all work together. Then the
 chain's tests run, fast and medium only, against the dev branch, within 10 minutes (`mattflow.budget_end`). Tests
 that were only too-slow in that parallel run run again alone (with 15 s or more left); passed alone is green, still
-too-slow goes back to the agent (it may be the load), 3 times, then blocked for a person. Over the 10 minutes: back to the
-agent to make them faster, 3 times, then blocked for a person; red: back to it. Green: the filler takes the time
+too-slow goes back to the agent (it may be the load). Over the 10 minutes: back to the
+agent to make them faster; red: back to it. Green: the filler takes the time
 left, at least 3 tests, so the hand-in may run past the 10 minutes by their time. Each test the filler lists becomes
 a draft task with the commit, the tier middle and the chain's label (a task already there for that test gets the
 commit added); the filler never blocks, and a filler that did not run says so in the section `filler`. Then a PR
@@ -553,7 +553,7 @@ dev commit inside) and lose nothing of either side, the chain's or the dev branc
 end as the other side's version; every line either side added stays; a file the agent names in the field
 `changed_on_purpose`, saying why in its result, is spared both), or it goes back. The dev branch is fetched again before and after the tests: what came in is merged and tested (conflicts:
 back to the agent). When the merge changed the chain, its tests run again on the merged code under the hand-in's
-rules (10 minutes, fast and medium, too-slow alone, the same rounds; the filler only when the agent changed
+rules (10 minutes, fast and medium, too-slow alone; the filler only when the agent changed
 something). Those are the chain's own tests (`--task`): a dev branch's test over code the chain changed runs only
 when the filler picks it. Then the branch is pushed and the PR squash-merged, merge-dev's result as the body,
 with `--match-head-commit` (only the commit tested lands). The lock covers merge-dev tasks, not a person merging
@@ -572,8 +572,8 @@ own branch `release/<id>` made from dev: reads what came in since the last versi
 without a bump script, names the bump (`run tasks field ID bump minor`). After it hands in, every fast, medium and
 slow test and every test tagged `staging` (whatever its speed) run on its branch within 30 minutes together
 (`mattflow.budget_release`), the tests not measured yet first; very-slow tests not tagged `staging` never. No test
-run is never green. Over the budget its job is to make the tests faster in its slot and commit; 3 times, then
-blocked. Red goes back to it, 5 times; too-slow only runs again alone, as at the hand-in. Green: its commits
+run is never green. Over the budget its job is to make the tests faster in its slot and commit.
+Red goes back to it, 5 times; too-slow only runs again alone, as at the hand-in. Green: its commits
 (written into the task: nobody reviews them; fewer tests than at the start blocks) go to dev, the tested commit is
 merged into the staging branch (in the folder that holds it, which must be clean, else in the slot; a conflict there
 blocks for a person), and core makes the version (`version make`: `echo:new-version`, the tag, the push,

@@ -19,7 +19,7 @@
    "file:scripts/services.d/arc.json": "d6608719560d0b74",
    "file:scripts/tasks.d/arc.json": "0608e605c4e2cb08"
   },
-  "version": "3"
+  "version": "5"
  },
  "catalog": {
   "generated": [
@@ -79,7 +79,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "5e0505193752eb6b",
-   "file:scripts/mattflow.py": "a883e341231c159e",
+   "file:scripts/mattflow.py": "c7a584903790221f",
    "file:scripts/mattflow_tests.py": "6ab71833c8139503",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "57710eb1cbe4ceb2",
@@ -90,7 +90,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "45"
+  "version": "47"
  },
  "mattpocock-skills": {
   "includes": [
@@ -290,7 +290,7 @@
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "23"
+  "version": "25"
  },
  "tests-python": {
   "includes": [

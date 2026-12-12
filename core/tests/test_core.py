@@ -188,6 +188,20 @@ class ProjectTests(TestCase, Tmp):
         self.assertIn("refused: local:no-world=not world", r.stdout)
         self.assertNotIn("not anyone", r.stdout)
 
+    def test_handlers_of_a_call_point_run_each_alone(self):
+        p = self.greeter(contrib={"greeter:greeted": [{"id": "bad", "run": "obs:bad"},
+                                                      {"id": "good", "run": "obs:good"}]})
+        p.write("_echo/local/src/obs.py", "def bad(api, payload):\n    raise RuntimeError('broken')\n\n"
+                                          "def good(api, payload):\n    return len(payload['names'])\n")
+        point = p.api("greeter").point("greeter:greeted")
+        handlers = point.handlers()
+        self.assertEqual([cid for cid, _ in handlers], ["local:bad", "local:good"])
+        with self.assertRaisesRegex(RuntimeError, "broken"):
+            handlers[0][1]({"names": []})
+        self.assertEqual(handlers[1][1]({"names": ["a", "b"]}), 2)  # the other one runs on its own
+        with self.assertRaisesRegex(EchoError, "is a data point"):
+            p.api("greeter").point("greeter:names").handlers()
+
     def test_a_machine_may_set_only_declared_keys(self):
         p = self.greeter()
         (p.home / "settings.json").write_text(json.dumps({"greeter": {"lang": "ru"}}), encoding="utf-8")

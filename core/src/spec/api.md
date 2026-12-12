@@ -21,6 +21,7 @@ The only module of core a unit imports. Everything a unit gets from core is here
 | `api.point("owner:name").values()` | data: contributed values in order, as `(id, value)` |
 | `.files()` | data with `dir`: `(id, path)` in order |
 | `.call(payload)` | call: `[(id, result)]` |
+| `.handlers()` | call: `[(id, run)]`, `run(payload)` calls that contribution alone: the owner runs them its own way (in parallel, with a deadline, each failure on its own) |
 | `.veto(payload, units=None)` | veto: None, or raises `api.Refused` with every `(id, reason)`; `units`: only their contributions |
 | `.provider()` | provide: a callable or None |
 | `raise api.Refuse(reason)` | a veto handler refuses |

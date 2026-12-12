@@ -1,4 +1,4 @@
-// The Pipeline tab without the DOM: `echo status --json` laid out in its three blocks, in work -> done, not in dev
+// The Pipeline tab without the DOM: `versions status --json` laid out in its three blocks, in work -> done, not in dev
 // -> in dev, not in a version, and each item's cells, so node can run them (tests/test_studio.py). Every word is the
 // JSON's: core owns the block summaries, holds, the `where` line and the hung items; this file only says where they
 // go and draws them.
@@ -25,22 +25,22 @@ function pcommit(c) {
           items: (Array.isArray(c.items) ? c.items : []).map((it) => ({detail: pstr(it.detail), link: pstr(it.link)}))};
 }
 
-function pmigration(m) {
-  return {kind: "migration", id: pstr(m.id), title: pstr(m.title), bump: pstr(m.bump)};
+function pnote(m) {
+  return {kind: "note", id: pstr(m.id), title: pstr(m.title), bump: pstr(m.bump)};
 }
 
-// The three blocks and the problems, from the status JSON alone. `commits[i].items` is core's hang of the reporters'
+// The three blocks and the problems, from the status JSON alone. `commits[i].items` is the status's hang of the reports'
 // `dev` items on the commit they name; `items` holds only the unhung ones. No title, summary, hold or line is made
-// here: core owns every word.
+// here: the versions unit owns every word.
 function pipelineModel(data) {
-  if (!data || typeof data !== "object") return {error: "Studio got no answer from `echo status --json`"};
+  if (!data || typeof data !== "object") return {error: "Studio got no answer from `versions status --json`"};
   if (data.error) return {error: pstr(data.error)};
   if (data.missing) return {missing: true};
   const work = data.in_work || {}, lacked = data.not_in_dev || {}, dev = data.in_dev || {};
   const report = dev.staging_report || {};
   const inDev = [
     ...(Array.isArray(dev.commits) ? dev.commits : []).map(pcommit),
-    ...(Array.isArray(dev.migrations) ? dev.migrations : []).map(pmigration),
+    ...(Array.isArray(dev.notes) ? dev.notes : []).map(pnote),
     ...(Array.isArray(dev.items) ? dev.items : []).map((it) => pcard(it, true)),
   ];
   if (Array.isArray(report.items) && report.items.length) {
@@ -74,7 +74,7 @@ function pipelineItem(it, h) {
     ${it.date ? `<div class="dim mono">${h.esc(it.date)}</div>` : ""}
     ${it.items.map((x) => `${x.detail ? `<div>${h.esc(x.detail)}</div>` : ""}
       ${x.link ? `<a href="${h.esc(x.link)}" target="_blank" rel="noopener">PR</a>` : ""}`).join("")}</div>`;
-  if (it.kind === "migration") return `<div class="pipe-card"><div class="pipe-title mono">${h.esc(it.id)}</div>
+  if (it.kind === "note") return `<div class="pipe-card"><div class="pipe-title mono">${h.esc(it.id)}</div>
     <div>${h.esc(it.title)}</div>${it.bump ? `<div class="dim">${h.esc(it.bump)}</div>` : ""}</div>`;
   return `<div class="pipe-card"><div class="pipe-title">${title}</div>
     ${pbar(it.progress)}${it.now ? `<div>${h.esc(it.now)}</div>` : ""}
@@ -94,11 +94,11 @@ function pipelinePage(model, h) {
   const problems = model.problems.length
     ? `<section class="part problems">${model.problems.map((p) => `<div>! ${h.esc(p)}</div>`).join("")}</section>` : "";
   return `<div class="pipe-bar"><button data-pipe-refresh>Refresh</button>
-      <span class="dim">read from this project's <span class="mono">echo status --json</span>; Studio gathers nothing
+      <span class="dim">read from this project's <span class="mono">versions status --json</span>; Studio gathers nothing
       of its own. It refreshes when the tab opens and when you press Refresh.</span></div>
     <div class="pipeline">${columns}</div>${problems}`;
 }
 
 if (typeof module !== "undefined") {
-  module.exports = {pipelineModel, pipelinePage, pipelineItem, pcard, pbranch, pcommit, pmigration};
+  module.exports = {pipelineModel, pipelinePage, pipelineItem, pcard, pbranch, pcommit, pnote};
 }

@@ -88,6 +88,18 @@ class Point:
         self._check_payload(payload)
         return [(cid, self._run(cid, u, c, payload)) for cid, u, c in self.api._rt.effective(self.qname)]
 
+    def handlers(self) -> list[tuple[str, object]]:
+        """call: every contribution in order as `(id, run)`; `run(payload)` calls that one alone (payload and result
+        checked as `call` does): for an owner that runs them its own way, each failure its own."""
+        self._mode("call")
+
+        def one(cid, u, c):
+            def run(payload=None):
+                self._check_payload(payload)
+                return self._run(cid, u, c, payload)
+            return run
+        return [(cid, one(cid, u, c)) for cid, u, c in self.api._rt.effective(self.qname)]
+
     def veto(self, payload=None, units: list[str] | None = None) -> None:
         """`units`: only the contributions of these units (all when None)."""
         self._mode("veto")

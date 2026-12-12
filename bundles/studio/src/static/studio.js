@@ -229,7 +229,7 @@ function renderBody(full) {
   S.tab === "tasks" ? renderTable() : renderGraph();
 }
 
-// --- pipeline: `echo status --json` in its three blocks; a load when the tab opens and on Refresh, no polling ---
+// --- pipeline: `versions status --json` in its three blocks; a load when the tab opens and on Refresh, no polling ---
 
 async function loadPipeline() {
   if (!S.selected || S.pipelineLoading) return;

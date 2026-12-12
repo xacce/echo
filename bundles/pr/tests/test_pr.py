@@ -96,10 +96,11 @@ class PrTest(TestCase):
         self.assertEqual(len(self.calls()), n + 1)  # only a view
 
     def test_the_push_guard(self):
-        p = self.proj({"dev": "develop"})
+        p = self.proj({"dev": "develop", "staging": "stable"})
         zero = "0" * 40
         lines = {"task": f"refs/heads/task/x {'1' * 40} refs/heads/task/x {zero}\n",
                  "dev": f"refs/heads/develop {'1' * 40} refs/heads/develop {zero}\n",
+                 "staging": f"refs/heads/stable {'1' * 40} refs/heads/stable {zero}\n",
                  "main": f"refs/heads/main {'1' * 40} refs/heads/main {zero}\n",
                  "tag": f"refs/tags/v1 {'1' * 40} refs/tags/v1 {zero}\n",
                  "delete": f"(delete) {zero} refs/heads/task/x {'1' * 40}\n"}

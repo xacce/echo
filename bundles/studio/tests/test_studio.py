@@ -135,7 +135,7 @@ class StudioServerTests(TestCase):
         self.assertEqual(request(self.port, "GET", "/api/tasks/log" + q + "&id=x")[0], 400)
         self.assertEqual(request(self.port, "GET", "/api/tests" + q)[1], {"tests": []})  # no tests unit: empty
         self.assertEqual(request(self.port, "GET", "/api/status" + q)[1],
-                         {"error": "the project has no release unit"})
+                         {"error": "the project has no versions unit"})
         self.assertEqual(request(self.port, "GET", "/api/runners/details" + q)[1]["status"],
                          {"error": "the project has no runner unit"})
         self.assertNotIn("problems", request(self.port, "GET", "/api/runners/details" + q)[1])
@@ -322,7 +322,7 @@ class PipelineTabTests(unittest.TestCase):
                              {"id": "#7", "title": "Another", "state": "in dev",
                               "detail": "chain/two, not in staging",
                               "link": "https://example.test/pull/7", "commit": "f" * 40}]}],
-            "migrations": [{"id": "task-5.md", "title": "Run the thing.", "bump": "minor"}],
+            "notes": [{"id": "task-5.md", "title": "Run the thing.", "bump": "minor"}],
             "items": [{"id": "#8", "title": "Unhung", "state": "in dev", "detail": "chain/unhung, not in staging",
                        "branch": "chain/unhung", "since": "2026-12-02T10:00:00+00:00"}],
             "holds": [],
@@ -331,12 +331,12 @@ class PipelineTabTests(unittest.TestCase):
                 "holds": ["dev red (1 failed)"]},
             "summary": "1 since v1.0.0, 1 not in staging", "hold": "held: dev red (1 failed)",
             "where": "origin/dev @1a2b3c4 · staging origin/main @5d6e7f8 · v1.0.0; next 1.1.0 "
-                     "(1 unreleased migration(s))",
+                     "(1 note(s) for it)",
             "version_known": True},
         "problems": ["status reporter scripts/x.py: timed out after 10s"],
     }
     EMPTY = {
-        "in_work": {"title": "in work", "summary": "no reporter: a bundle binds `echo:status` (echo README: Status)",
+        "in_work": {"title": "in work", "summary": "no reporter: a unit contributes to `versions:report`",
                     "reporters": 0, "items": [], "holds": [], "hold": "nothing reported"},
         "not_in_dev": {"dev": "origin/dev", "title": "done, not in dev",
                        "summary": "none, every branch is in origin/dev", "hold": "nothing holds them", "items": []},
@@ -344,7 +344,7 @@ class PipelineTabTests(unittest.TestCase):
                    "dev": {"branch": "dev", "ref": "origin/dev", "head": None},
                    "staging": {"branch": "main", "ref": "origin/main", "head": None},
                    "same_as_staging": False, "version": None, "next": None, "count": 0, "not_in_staging": 0,
-                   "commits": [], "migrations": [], "items": [], "holds": [],
+                   "commits": [], "notes": [], "items": [], "holds": [],
                    "staging_report": {"label": "staging", "items": [], "holds": []},
                    "summary": "none", "hold": "nothing holds it",
                    "where": "dev unknown · staging unknown · version unknown", "version_known": False},
@@ -372,7 +372,7 @@ class PipelineTabTests(unittest.TestCase):
         self.assertEqual((work["items"][0]["branch"], work["items"][0]["date"]), ("", ""))
         self.assertEqual((lacked["items"][0]["title"], lacked["items"][0]["unit"], lacked["items"][0]["date"]),
                          ("chain/open", "#72 status-core", "2026-12-08"))
-        self.assertEqual([i["kind"] for i in dev["items"]], ["commit", "migration", "card", "heading", "card"])
+        self.assertEqual([i["kind"] for i in dev["items"]], ["commit", "note", "card", "heading", "card"])
         self.assertEqual([(i["detail"], i["link"]) for i in dev["items"][0]["items"]],
                          [("chain/login, not in staging", "https://example.test/pull/6"),
                           ("chain/two, not in staging", "https://example.test/pull/7")])
@@ -405,7 +405,7 @@ class PipelineTabTests(unittest.TestCase):
                          [("work", []), ("not-in-dev", []), ("in-dev", [])])
         work, lacked, dev = model["columns"]
         self.assertEqual((work["summary"], work["hold"]),
-                         ("no reporter: a bundle binds `echo:status` (echo README: Status)", "nothing reported"))
+                         ("no reporter: a unit contributes to `versions:report`", "nothing reported"))
         self.assertEqual((lacked["summary"], lacked["hold"]),
                          ("none, every branch is in origin/dev", "nothing holds them"))
         self.assertEqual((dev["summary"], dev["hold"], dev["where"]),
@@ -413,7 +413,7 @@ class PipelineTabTests(unittest.TestCase):
         self.assertEqual(model["problems"], [])
         html = self.view(f"v.pipelinePage(v.pipelineModel({json.dumps(self.EMPTY)}), {{esc: (x) => String(x)}})")
         for part in ("<h3>in work</h3>", "<h3>done, not in dev</h3>", "<h3>in dev, not in a version</h3>",
-                     "no reporter: a bundle binds", "none, every branch is in origin/dev",
+                     "no reporter: a unit contributes to `versions:report`", "none, every branch is in origin/dev",
                      "dev unknown · staging unknown · version unknown", "nothing reported", "nothing holds them",
                      "nothing holds it"):
             self.assertIn(part, html)

@@ -133,10 +133,10 @@ def missing(r: dict) -> bool:
 
 
 def status(r: dict) -> dict:
-    """The project's pipeline status, verbatim (`release status`): Studio gathers nothing of its own."""
+    """The project's pipeline status, verbatim (`versions status`): Studio gathers nothing of its own."""
     if missing(r):
         return {"missing": True}
-    return feed(r, "release", "status", timeout=STATUS_TIMEOUT)
+    return feed(r, "versions", "status", timeout=STATUS_TIMEOUT)
 
 
 def details(r: dict) -> dict:

@@ -10,7 +10,7 @@
   verify NUMBER                           the PR was opened by `open` (its mark matches its branch)
 
 Branches are pushed only by `open` (it sets ECHO_PR_PUSH=1); the guard on core:git-pre-push refuses other pushes
-of branches but main and dev; tags and deletions pass."""
+of branches but main, dev and staging; tags and deletions pass."""
 import argparse
 import json
 import re
@@ -112,16 +112,17 @@ def verify(api, number: str) -> None:
 
 
 def push_guard(api, payload) -> None:
-    """core:git-pre-push: branches are pushed only by `pr open`. main and dev, tags and deletions pass; a guard that
-    cannot read the branches guards only what it can."""
+    """core:git-pre-push: branches are pushed only by `pr open`. main and the role branches (dev, staging), tags and
+    deletions pass; a guard that cannot read the branches guards only what it can."""
     import os
     if os.environ.get(PUSH_ENV) == "1":
         return
     shared = {f"refs/heads/{branches.main(api)}"}
-    try:
-        shared.add(f"refs/heads/{branches.role(api, 'dev')}")
-    except api.EchoError:
-        pass
+    for which in branches.ROLES:
+        try:
+            shared.add(f"refs/heads/{branches.role(api, which)}")
+        except api.EchoError:
+            pass
     blocked = []
     for line in payload.get("stdin", "").splitlines():
         parts = line.split()

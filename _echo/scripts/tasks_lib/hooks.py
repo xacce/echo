@@ -7,18 +7,24 @@ from .store import RUN_ENV, SCOPE_ENV, Store, TaskError
 
 
 def fire(root: Path, trigger: str, tid: int, **env) -> list[str]:
-    """Runs the scripts bound to `trigger` in the checkout `root`; returns their errors. They see every task."""
+    """Runs the scripts bound to `trigger` in the checkout `root`; returns their errors. They see every task.
+    Only the variables it sets or drops are put back after: refilling the whole environment would drop, on Windows,
+    a variable set to the empty string (an agent's GIT_CONFIG_VALUE_0), and git after it in this process dies."""
     from echo_lib import triggers
     from echo_lib.project import Project
-    saved = dict(os.environ)
+    sets = {"ECHO_TASK_ID": str(tid), **{k: str(v) for k, v in env.items()}}
+    saved = {k: os.environ.get(k) for k in (*sets, SCOPE_ENV, RUN_ENV)}
     os.environ.pop(SCOPE_ENV, None)
     os.environ.pop(RUN_ENV, None)
-    os.environ.update({"ECHO_TASK_ID": str(tid), **{k: str(v) for k, v in env.items()}})
+    os.environ.update(sets)
     try:
         return triggers.run(Project(root), trigger, [])
     finally:
-        os.environ.clear()
-        os.environ.update(saved)
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def warn(errors: list[str]) -> None:

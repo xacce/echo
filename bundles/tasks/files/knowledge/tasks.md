@@ -8,4 +8,4 @@ work found outside your task (bug, risk, idea): `run tasks backlog "title" [--bo
 note for the others on your chain: `run tasks finding ID "text"`
 cancel: `run tasks move ID dropped --reason "..."`; pause a chain: `run tasks chain ID suspend` / `resume`
 exclusion keys (never run together): `run tasks chain ID exclusive KEY...` / `release ID --exclusive KEY`; `run tasks exclusive` lists (docs/design/exclusion.md)
-your task run (ECHO_TASK_SCOPE): changes only your task and the tasks it made; reads also what it depends on, what those made, any backlog item (`show ID`, `list --backlog`)
+your task run (ECHO_TASK_SCOPE): changes only your task and the tasks it made; reads also what it depends on, what those made, for a sync task the chain it syncs, any backlog item (`show ID`, `list --backlog`)

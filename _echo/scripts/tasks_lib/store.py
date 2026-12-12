@@ -184,12 +184,16 @@ class Store:
         return {self.scope, *(r[0] for r in self.db.execute("SELECT id FROM tasks WHERE origin=?", (self.scope,)))}
 
     def listed(self) -> set[int] | None:
-        """What `list` and `export` show the run: its own tasks, everything those depend on, and every task any of
-        them made (however deep). The backlog is not here: it is read on purpose, `list --backlog` or `show`."""
+        """What `list` and `export` show the run: its own tasks, everything those depend on, every task any of
+        them made (however deep), and for a sync task the chain it syncs (field `sync_of`: its tasks' branches are
+        what it merges). The backlog is not here: it is read on purpose, `list --backlog` or `show`."""
         own = self.own()
         if own is None:
             return None
         seen, todo = set(), list(own)
+        row = self.db.execute("SELECT value FROM fields WHERE task=? AND key=?", (self.scope, SYNC_OF)).fetchone()
+        if row is not None:
+            todo += self.members(int(json.loads(row[0])))
         while todo:
             t = todo.pop()
             if t not in seen:

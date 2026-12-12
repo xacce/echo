@@ -264,18 +264,18 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "ed5951a489d53e05",
+   "file:knowledge/tasks.md": "a7befe9780201b8d",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "91f8346a093110f5",
+   "file:scripts/tasks.py": "4d43a9305714aded",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/exclusion.py": "f0343efaf9b34937",
-   "file:scripts/tasks_lib/hooks.py": "4cb324d41ea0550d",
-   "file:scripts/tasks_lib/store.py": "53432a1afbb91fde",
+   "file:scripts/tasks_lib/hooks.py": "bbca5c76a3b07e98",
+   "file:scripts/tasks_lib/store.py": "babcf944a5f1132c",
    "file:scripts/tasks_lib/tiers.py": "589028d91add19aa",
-   "file:skills/tasks/SKILL.md": "9b19d37356556833",
+   "file:skills/tasks/SKILL.md": "9c3738f3542cda2f",
    "skill:tasks tasks *": "bound"
   },
-  "version": "22"
+  "version": "23"
  },
  "tests": {
   "includes": [

@@ -2,7 +2,6 @@
 import argparse
 import json
 import os
-import sys
 
 from . import problems
 
@@ -67,21 +66,6 @@ def close(api, argv) -> int:
     return 0
 
 
-def at_terminal() -> bool:
-    """stdin is a person's terminal (not a pipe, not the null device: on Windows `isatty` says yes to NUL)."""
-    if not sys.stdin or not sys.stdin.isatty():
-        return False
-    if os.name != "nt":
-        return True
-    import ctypes
-    import msvcrt
-    try:
-        return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(sys.stdin.fileno()),
-                                                          ctypes.byref(ctypes.c_uint32())))
-    except (OSError, ValueError):
-        return False
-
-
 def send(api, argv) -> int:
     """Echo's open problems not sent yet, one report each on echo's repository via gh (a comment on an open issue with
     the same title, else a new issue). Without --yes it only shows the reports: nothing leaves this machine until the
@@ -94,7 +78,7 @@ def send(api, argv) -> int:
         ids = None if a.yes is None else [int(x) for x in a.yes.replace(" ", "").split(",") if x]
     except ValueError:
         raise api.EchoError("send --yes: ids like 3,5, the ones the preview printed")
-    if ids is not None and not at_terminal() and os.environ.get("ECHO_OWNER") != "1":
+    if ids is not None and not api.at_terminal() and os.environ.get("ECHO_OWNER") != "1":
         print("refused, nothing sent: --yes is the owner's. Run it in a terminal; an agent the owner told to send sets "
               "ECHO_OWNER=1 for the command")
         return 1

@@ -97,12 +97,30 @@ def remove_tree(path: Path) -> None:
             shutil.rmtree(path, onerror=again)
 
 
+def at_terminal() -> bool:
+    """stdin and stdout are a person's terminal: not a pipe, not a file, not the null device (on Windows `isatty`
+    says yes to NUL, so the console mode decides)."""
+    import sys
+    for f in (sys.stdin, sys.stdout):
+        if f is None or not f.isatty():
+            return False
+        if os.name == "nt":
+            import ctypes
+            import msvcrt
+            try:
+                if not ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(f.fileno()),
+                                                             ctypes.byref(ctypes.c_uint32())):
+                    return False
+            except (OSError, ValueError):
+                return False
+    return True
+
+
 def terminal_confirm(lines: list[str]) -> bool:
     """A change only a person makes (echo-install, echo release): show it, wait for `yes` typed on a terminal; with
     no terminal (an agent, a script) refuse."""
-    import sys
     print("\n".join(lines))
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if not at_terminal():
         raise EchoError("only a person at a terminal makes this change: run it yourself")
     return input("type yes to go on: ").strip() == "yes"
 

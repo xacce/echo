@@ -129,7 +129,8 @@ class GhError(Exception):
 
 def gh(api, args: list[str]) -> str:
     try:
-        r = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8", cwd=api.project.root)
+        r = subprocess.run([*api.gh(), *args], capture_output=True, text=True, encoding="utf-8",
+                           cwd=api.project.root)
     except FileNotFoundError:
         raise GhError("gh (GitHub CLI) is not installed or not on PATH: install it and run `gh auth login`")
     if r.returncode != 0:

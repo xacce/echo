@@ -50,6 +50,7 @@ units; a set whose file or core is no longer installed is an `EchoError`, never 
 
 `api.git(*args, cwd=None, check=True) -> str`, `api.git_toplevel(path)`, `api.head(path)`.
 
+`api.at_terminal()`: stdin and stdout are a person's terminal (on Windows the null device is not one).
 `api.gh()`: the gh command line, `["gh"]`, or in tests `[python, $ECHO_GH]` (a script standing in for gh).
 The account is the caller's environment (`GH_TOKEN`).
 

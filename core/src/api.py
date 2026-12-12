@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import schema
 from .errors import Busy, EchoError, Refuse, Refused
-from .host import gh_command, python_m
+from .host import at_terminal, gh_command, python_m
 
 __all__ = ["Api", "Busy", "EchoError", "Refuse", "Refused"]
 
@@ -214,6 +214,10 @@ class Api:
         to `log`. "" or a warning: the process could not leave the session's job and dies with it."""
         from .detach import start
         return start(list(argv), cwd or self._rt.root, log, self.env())
+
+    def at_terminal(self) -> bool:
+        """A person's terminal is stdin and stdout (not an agent, a script, a pipe or the null device)."""
+        return at_terminal()
 
     def gh(self) -> list[str]:
         """The gh command line: `gh`, or the Python script ECHO_GH names standing in for it in tests."""

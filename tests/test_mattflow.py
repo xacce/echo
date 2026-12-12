@@ -1710,6 +1710,21 @@ class MergeDevGitTests(unittest.TestCase):
         self.assertEqual(self.task["fields"]["resolved_by"], 20)
         self.assertTrue(self.flow.merging(self.repo))  # left as it is for the agent
 
+    def test_a_made_file_left_with_other_conflicts_holds_one_side_not_markers(self):
+        """Its commands run once the agent settled the sources; meanwhile they must be able to read it (echo's
+        install reads _echo/bundles.json first)."""
+        self.base("gen/record.json", "{\"v\": 0}\n")
+        self.both("gen/record.json", "{\"v\": \"chain\"}\n", "{\"v\": \"dev\"}\n")
+        self.write("a.txt", "one\nchain's two\nthree\n")
+        git(self.repo, "commit", "-q", "-am", "chain's two")
+        self.on_dev("a.txt", "one\ndev's two\nthree\n")
+        self.by_script({"regenerate": {"paths": ["gen/*"], "run": [["python", "-c", "raise SystemExit(1)"]]}})
+        self.assertEqual((self.repo / "gen/record.json").read_text(encoding="utf-8"), "{\"v\": \"chain\"}\n")
+        self.assertIn("<<<<<<<", (self.repo / "a.txt").read_text(encoding="utf-8"))  # the source is the agent's
+        (plan,) = [c for c in self.calls if c[:3] == ("section", "20", "merge plan")]
+        self.assertIn("gen/record.json", plan[3])  # still listed: made again after the sources
+        self.assertNotIn("failed", plan[3])  # its commands wait for the sources
+
     def test_unmatched_files_are_senior_and_many_conflicts_go_one_up(self):
         self.write("a.txt", "one\nchain's two\nthree\n")
         git(self.repo, "commit", "-q", "-am", "chain's two")

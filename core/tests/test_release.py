@@ -137,6 +137,20 @@ class ReleaseTests(TestCase):
         with self.assertRaisesRegex(EchoError, "bad.md: the first line is `bump: major|minor|patch`"):
             api.release_notes()
 
+    def test_a_branchs_change_needs_a_note_over_its_base(self):
+        self.p.git("branch", "dev")
+        self.p.git("checkout", "-q", "-b", "work")
+        self.p.write("bundles/notes/tests/test_x.py", "")
+        self.commit("a test only")
+        self.assertEqual(release.check(self.p.root, "HEAD", since="dev"), [])  # no unit changed: fine
+        self.p.write("bundles/notes/src/cli.py", CLI.replace("'notes'", "'notes 2'"))
+        self.commit("notes 2")
+        with self.assertRaisesRegex(EchoError, "notes changed since dev without a note"):
+            self.p.api("core").release_check("HEAD", since="dev")
+        self.p.write("bundles/notes/changes/two.md", "bump: patch\nShows notes 2.\n")
+        self.commit("its note")
+        self.assertEqual(release.check(self.p.root, "HEAD", since="dev"), ["notes"])
+
     def test_a_change_needs_a_note_and_a_changed_contract_a_bigger_api(self):
         self.tag("0.1.0")
         self.assertEqual(self.release(), 0)

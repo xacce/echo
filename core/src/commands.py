@@ -11,7 +11,7 @@ STDIN_HOOKS = ("pre-push", "post-rewrite")
 USAGE = """usage: python _echo/client/echo.py <unit> <command> [args]
        python _echo/client/echo.py [--from <tree>] <core command> [args]
 core commands: context, explain <unit:point>, new <unit:point|unit> <name> [--dir D], where <unit:id|unit command>,
-               check, sync, test [unit ...], release [VERSION] | release check [REV], git-hook <hook> [args],
+               check, sync, test [unit ...], release [VERSION] | release check [REV] [--since BASE], git-hook <hook> [args],
                import <echo 1 _echo/> (echo-install import runs it)"""
 
 

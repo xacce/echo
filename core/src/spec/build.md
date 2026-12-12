@@ -133,7 +133,7 @@ the biggest `bump:` of the notes) and tags it. Publishing that tag is the owner'
    `core/unit.json` in it) counts for the version only: the release is a first one.
 2. Changes since it: units whose artifact hash differs, units added or removed; none is refused. Every changed unit
    has a note in its `changes/` added since the last release; a changed contract needs a bigger `api`, and `api`
-   never goes down. A first release needs no note per unit. `release check [REV]` runs only this.
+   never goes down. A first release needs no note per unit. `release check [REV] [--since BASE]` runs only this.
 3. `check` of the artifacts on a clean project (`echo.testkit`, a temporary `ECHO_HOME`).
 4. Assets: `<unit>-<hash12>.zip` each, `manifest.json` + `manifest.json.sig` (core's machine setting `release_key`,
    the private key; the signature must verify against `core/src/allowed_signers.txt` of the commit), `get-echo.py`. The

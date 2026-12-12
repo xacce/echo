@@ -24,7 +24,7 @@ BUMPS = ("patch", "minor", "major")
 TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 SIGNERS = Path("core") / "src" / "allowed_signers.txt"  # in the tree released: the keys its releases are signed with
 GET_ECHO = Path("core") / "src" / "get_echo.py"
-USAGE = "usage: release [VERSION] | release check [REV]"
+USAGE = "usage: release [VERSION] | release check [REV] [--since BASE]"
 
 
 # assets -------------------------------------------------------------------------------------------------------------
@@ -228,31 +228,42 @@ def _echo_repo(root: Path) -> None:
         raise EchoError(f"{root}: echo release runs in the echo repo (core/, bundles/)")
 
 
-def releasable(root: Path, rev: str, tmp: Path, below: str | None = None) -> tuple[Path, dict, str | None, list, list]:
-    """Commit `rev` against the last release before it (below the tag `below`): (tree, units, the last release, its
-    notes, the changed units). Refuses a tree without core/, a change with no note, a contract change without a
-    bigger `api`, and no change at all."""
+def compared(root: Path, rev: str, tmp: Path, prev_ref: str | None, label: str | None) -> tuple[Path, dict, list, list]:
+    """Commit `rev` against commit `prev_ref` (None: nothing before it, every unit new): (tree, units, the notes added
+    since, the changed units). Refuses a tree without core/, a change with no note, a contract change without a bigger
+    `api`; `label` names `prev_ref` in what it says."""
     tree, found = built(root, rev, tmp, "head") or (None, None)
     if found is None or "core" not in found:
         raise EchoError(f"{rev}: no core/ in the commit")
-    prev_tag = last_release(root, rev, below)
-    prev = built(root, prev_tag, tmp, "prev") if prev_tag else None
-    found_notes = notes(root, rev, prev_tag)
+    prev = built(root, prev_ref, tmp, "prev") if prev_ref else None
+    found_notes = notes(root, rev, prev_ref)
     by_unit: dict[str, list] = {}
     for x in found_notes:
         by_unit.setdefault(x["unit"], []).append(x)
-    changed = changes(prev[1] if prev else None, found, by_unit, prev_tag)
+    return tree, found, found_notes, changes(prev[1] if prev else None, found, by_unit, label)
+
+
+def releasable(root: Path, rev: str, tmp: Path, below: str | None = None) -> tuple[Path, dict, str | None, list, list]:
+    """Commit `rev` against the last release before it (below the tag `below`): (tree, units, the last release, its
+    notes, the changed units). `compared`'s refusals, and no change at all."""
+    prev_tag = last_release(root, rev, below)
+    tree, found, found_notes, changed = compared(root, rev, tmp, prev_tag, prev_tag)
     if not changed:
         raise EchoError(f"nothing to release: the units are those of {prev_tag}")
     return tree, found, prev_tag, found_notes, changed
 
 
-def check(root: Path, rev: str = "HEAD") -> list[str]:
-    """`release check [REV]`: may REV be the next release (versions:new-version of the echo repo asks it before the
-    tag)? The changed units; EchoError when not."""
+def check(root: Path, rev: str = "HEAD", since: str | None = None) -> list[str]:
+    """`release check [REV] [--since BASE]`: may REV be the next release (versions:new-version of the echo repo asks
+    it before the tag)? With `since`: does REV's change over its merge base with BASE hold together (a note for each
+    changed unit, a bigger api for a changed contract; no change is fine), as a PR into BASE must. The changed units;
+    EchoError when not."""
     _echo_repo(root)
+    rev = git(root, "rev-parse", rev)
     with tempfile.TemporaryDirectory(prefix="echo-release-check-") as tmp:
-        return releasable(root, git(root, "rev-parse", rev), Path(tmp))[4]
+        if since is None:
+            return releasable(root, rev, Path(tmp))[4]
+        return compared(root, rev, Path(tmp), git(root, "merge-base", since, rev), since)[3]
 
 
 def make(rt, argv: list[str], confirm=owner_confirm) -> int:
@@ -262,9 +273,17 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
     from .api import Api
     from .testkit import Project
     root = rt.root
-    if argv[:1] == ["check"] and len(argv) <= 2:
-        changed = check(root, argv[1] if len(argv) == 2 else "HEAD")
-        print(f"release check: releasable, changed: {', '.join(changed)}")
+    if argv[:1] == ["check"]:
+        rest, since = argv[1:], None
+        if "--since" in rest:
+            i = rest.index("--since")
+            since, rest = (rest[i + 1] if i + 1 < len(rest) else None), rest[:i] + rest[i + 2:]
+            if since is None:
+                raise EchoError(USAGE)
+        if len(rest) > 1:
+            raise EchoError(USAGE)
+        changed = check(root, rest[0] if rest else "HEAD", since)
+        print(f"release check: {'holds together' if since else 'releasable'}, changed: {', '.join(changed) or 'none'}")
         return 0
     if len(argv) > 1:
         raise EchoError(USAGE)

@@ -245,10 +245,11 @@ class Api:
         root = self._rt.root
         return release.notes(root, ref, release.last_release(root, ref))
 
-    def release_check(self, rev: str = "HEAD") -> list[str]:
-        """In the echo repo: may `rev` be the next release? Its changed units; EchoError when not (spec/api.md)."""
+    def release_check(self, rev: str = "HEAD", since: str | None = None) -> list[str]:
+        """In the echo repo: may `rev` be the next release; with `since`: does its change over BASE hold together (a
+        PR's check)? Its changed units; EchoError when not (spec/api.md)."""
         from . import release
-        return release.check(self._rt.root, rev)
+        return release.check(self._rt.root, rev, since)
 
     def gh(self) -> list[str]:
         """The gh command line: `gh`, or the Python script ECHO_GH names standing in for it in tests."""

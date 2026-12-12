@@ -868,8 +868,8 @@ def group_note(work: dict, cwd: Path, base: str) -> None:
 
 FIX = ("For each failure find out whether the code or the test is wrong and fix that cause (never loosen or skip a "
        "test); too-slow: the test is over the time limit of the speed after its measured one; one such run can be "
-       "noise (moving the task to done runs it again), a test that stays over is made (or the code it runs) faster; "
-       "never tag a speed. Commit, then move the task to done again; the tests run again then:\n")
+       "noise, a test that stays over is made (or the code it runs) faster; never tag a speed. Commit, then move the "
+       "task to done again:\n")
 
 
 class Arc(NamedTuple):
@@ -2632,9 +2632,8 @@ def release_tests(task: dict, cwd: Path) -> bool:
     out = whole[-TAIL:]
     if rc == OVER:
         groups = echo("tests", "groups", cwd=cwd, check=False).stdout.strip()
-        new = (f"{fresh} test(s) had never run in this clone and ran first, each with the very-slow limit: they may "
-               "have filled the budget, and they are measured now (the next round does not run them first). "
-               if fresh else "")
+        new = (f"{fresh} test(s) had never run in this clone; they may have filled the budget (each runs with the "
+               "very-slow limit). " if fresh else "")
         send_back(task["id"], "tests", f"The release's tests (unmeasured, fast, medium, slow and `staging`) took "
                   f"over {budget:g}s of clean time together (wall time less what the machine's load took) and were "
                   f"killed. {new}Other tasks run on this machine beside the release, so this can be load. Make the "

@@ -115,9 +115,10 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
     `post_merge` and `land` name the two tasks after it, `land` written last: it marks the shape, so a plan cut
     short between them is the old shape; the slot stays for them.
   - `post-merge-tests` (no model, a script session in merge-dev's slot): the tests above (dev fetched before and
-    after, `--task`, chain-end's rules and budgets, filler only when the agent changed something). Red, over the
-    budget or too-slow: back to merge-dev with the reason (its section `tests`), post-merge-tests and land open again
-    and run after it; the rounds are counted, and blocked, on post-merge-tests.
+    after, `--task`, chain-end's rules and budgets, filler only when the agent changed something). Red: back to
+    merge-dev with the reason (its section `tests`), its rounds are counted here and blocked here after 99. Over the
+    budget or too-slow: back to merge-dev too, every time (no round of them is counted). post-merge-tests and land
+    open again, and run after it.
   - `land` (no model, a script session): dev fetched once more (conflicts: back to merge-dev; moved cleanly: the
     tests run again first, an attempt), push, squash merge with `--match-head-commit`, the refusals and retries
     above (counted on land), then merge-dev's slot freed, `run tests merged`, `echo:merged-dev`, the branch

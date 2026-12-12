@@ -12,7 +12,7 @@ from echo_lib import bundles, local, versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project, skill_lines
-from tests.helpers import git, make_git_dir
+from tests.helpers import git, make_git_dir, tags
 from tests.test_bundles import make_bundle, with_catalog
 
 SOURCE = Path(__file__).resolve().parent.parent
@@ -260,6 +260,7 @@ def _old_echo(case: unittest.TestCase) -> Path:
     return Path(tmp.name)
 
 
+@tags("disk-mid")
 class UpdateFromCoreCatalogTests(unittest.TestCase):
     """A project made by echo with the catalog in its core updates with nothing lost."""
 

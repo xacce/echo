@@ -11,7 +11,7 @@ from catalog_lib.changes import set_text
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
-from tests.helpers import make_git_dir, make_repo
+from tests.helpers import make_git_dir, make_repo, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -190,6 +190,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.proj.tags().description("code"), "Our own meaning.")
 
 
+@tags("disk-mid")
 class ProjectInstallTests(unittest.TestCase):
     def test_install_with_bundles(self):
         repo = make_git_dir(self)
@@ -209,6 +210,26 @@ class ProjectInstallTests(unittest.TestCase):
         self.assertEqual(proj.tags().active, ["code", "feature", "merge", "pr"])
         self.assertEqual(len(triggers.load(proj)), 10)
         self.assertEqual(triggers.run(proj, "git:pre-commit", []), [])
+
+    def test_a_selective_upgrade_refuses_an_incompatible_pair(self):
+        """catalog 15 beside compress 12, or compress 13 beside slots 17, would read the parent or release without
+        the guard: the upgrade refuses to leave them apart."""
+        repo = make_git_dir(self)
+        install(SOURCE, repo, ["compress", "slots"])
+        record = bundles.load_record(Project(repo))
+        record["compress"]["version"] = "12"
+        (repo / "_echo/bundles.json").write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaisesRegex(bundles.BundleConflict, "compress 13"):
+            bundles.upgrade(Project(repo), SOURCE / "bundles", ["catalog"])
+        record["compress"]["version"] = version("compress")
+        record["slots"]["version"] = "17"
+        (repo / "_echo/bundles.json").write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaisesRegex(bundles.BundleConflict, "slots 19"):
+            bundles.upgrade(Project(repo), SOURCE / "bundles", ["compress"])
+        record["slots"]["version"] = version("slots")
+        (repo / "_echo/bundles.json").write_text(json.dumps(record), encoding="utf-8")
+        self.assertEqual(bundles.upgrade(Project(repo), SOURCE / "bundles", ["compress", "slots"]),
+                         ["everything is up to date"])
 
 
 if __name__ == "__main__":

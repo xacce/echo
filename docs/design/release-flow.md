@@ -35,10 +35,21 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   of the work task that wrote them, and later at a special time (its rules: to design).
 - Time left in the 10 minutes is filled (filler). Then the PR into the dev branch.
 - As built (#57): a run whose only failures are too-slow runs those again alone (other tasks load the machine
-  beside the hand-in; still too-slow alone, or no time left for that, goes back 3 times, then blocked: it may be
-  load); over the budget goes back 3 times, then the task is blocked for a person; the 10 minutes bound
+  beside the hand-in; still too-slow alone, or no time left for that, goes back to the agent: it may be
+  load); over the budget goes back to the agent to make the tests faster; the 10 minutes bound
   the chain's tests, the filler's at least 3 tests may run past them; a filler that did not run is written into the
   task. Slow tests run at release (built, #66).
+
+### A work task's own tests (task type `tests`; built, #35)
+
+- A `tests` task is made with the work task and has no model: in the work's slot a script runs the tests of the
+  files the work changed (`run tests run --task`, every speed) within 5 minutes, then the project's tests but slow
+  and very-slow (an unmeasured test counts as very-slow outside its task), within 5 minutes too.
+- Red: the failures go into the work task (`tests`, `other tests`), the work repeats in its session, and the
+  `tests` task runs again when the work is done; 99 rounds, then blocked.
+- The work's own tests over the budget: red, the agent makes them faster.
+- The project's tests over the budget are not the agent's fault: the agent picks the tests that matter
+  (`run mattflow pick ID ...`, ids from `run tests list`) and from then on those run instead, within 3 minutes.
 
 ### Filler
 
@@ -60,7 +71,8 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
 - Merge of a branch into dev: for each test dev takes the maximum of the two; then every test that did not run
   in that PR's pipeline loses 0.1 (0.2 when the merge had conflicts). Floor 0.
 - Only merges into dev decay. Merges into a chain branch and into staging do not.
-- Squash merges leave no ancestry, so the maximum is taken at merge time by the merger, not read from git.
+- Merges are merge commits: git tells that a merged branch is in the branch it went into (its head is an ancestor).
+  The per-test maximum is still taken at merge time by the merger from the runs journal, which git does not hold.
 - Kept next to the runs journal (`<git-common-dir>/echo-tests/`), local to the clone.
 
 ### Merge into dev (task type `merge-dev`; built, #60)
@@ -81,9 +93,22 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   them; what came in is merged and tested again (3 rounds, then later; conflicts: back to the agent). The tests are
   `--task` (the chain's own); a dev test over code the chain changed runs only when the filler picks it, and the
   filler runs only when the agent changed something: the real net for "nothing lost" is the mechanical check (both
-  sides) plus those tests. Then push and a squash merge of the PR (merge-dev's result as the body,
-  `--match-head-commit` HEAD: only the commit tested lands). The lock covers matt-flow's tasks only: a person merging
-  into dev after the last fetch is closed by branch protection ("require branches to be up to date"). Refused:
+  sides) plus those tests. Then push and merge the PR, a merge commit so git holds the chain's head as an ancestor
+  of dev (`--merge`, merge-dev's result as the body, `--match-head-commit` HEAD: only the commit tested lands,
+  `--delete-branch`). gh's local delete of the chain's branch fails while the slot holds it: that failure alone is
+  tolerated once the PR is merged, the merge's steps delete the branch; any other failure after the merge is not a
+  refused merge but the note `cleanup`, and the merge's steps retry the deletion (5 attempts, then blocked; the merge
+  stands). A deletion touches a ref only at the head the PR really went in at (the merge commit's second parent,
+  verified on a resume): origin goes with a lease, the local ref with a guarded `update-ref -d`. A ref that moved on
+  is left and written down, and a merge head that cannot be verified leaves its refs for a person; gh's own
+  `--delete-branch` runs inside gh and is not leased. The repository must allow merge commits (a repository
+  setting), and before the next owner check
+  "require linear history" must be off and no merge queue required on dev and on `chain/*` (the owner check's PR is
+  merged into the chain first, in `accept`): the migration says so, and such a refusal, like a permission or a
+  review, goes to a person at once (blocked). A merge queue refuses `--delete-branch` before merging (gh cannot do
+  both), on a chain as well as on dev: blocked at once for a person too. The lock covers matt-flow's tasks only: a
+  person merging into dev after the last fetch is closed by branch protection ("require branches to be up to date").
+  Refused:
   closed, or a permission, review or base branch policy: blocked; dev moved with conflicts: back to the agent; else retried later without the agent
   (a script session, `merge_retry_seconds` times the attempts); 5 attempts, then blocked. After, each step once:
   `run tests merged CHAIN --into DEV [--conflicts]`, `echo:merged-dev CHAIN COMMIT` (the PR's merge commit from gh,
@@ -104,23 +129,36 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
     `post_merge` and `land` name the two tasks after it, `land` written last: it marks the shape, so a plan cut
     short between them is the old shape; the slot stays for them.
   - `post-merge-tests` (no model, a script session in merge-dev's slot): the tests above (dev fetched before and
-    after, `--task`, chain-end's rules and budgets, filler only when the agent changed something). Red, over the
-    budget or too-slow: back to merge-dev with the reason (its section `tests`), post-merge-tests and land open again
-    and run after it; the rounds are counted, and blocked, on post-merge-tests.
+    after, `--task`, chain-end's rules and budgets, filler only when the agent changed something). Red: back to
+    merge-dev with the reason (its section `tests`), its rounds are counted here and blocked here after 99. Over the
+    budget or too-slow: back to merge-dev too, every time (no round of them is counted). post-merge-tests and land
+    open again, and run after it.
   - `land` (no model, a script session): dev fetched once more (conflicts: back to merge-dev; moved cleanly: the
-    tests run again first, an attempt), push, squash merge with `--match-head-commit`, the refusals and retries
-    above (counted on land), then merge-dev's slot freed, `run tests merged`, `echo:merged-dev`, the branch
-    deleted. A land cut short or blocked runs again when moved to open, only what is left. Land is the chain's root:
-    `run tasks release <land id>`.
+    tests run again first, an attempt), push, the merge commit with `--match-head-commit` and `--delete-branch`
+    (gh's local delete of the branch merge-dev's slot holds tolerated as above; a dev with linear history or a merge
+    queue refuses the merge for a person, and a chain with either fails earlier, in `accept`), the refusals and
+    retries above (counted on land), then merge-dev's slot freed (the release names the reservation it expects, so a
+    slot re-reserved after a cut run is left alone; a genuine failure keeps it for the retry), `run tests merged`,
+    `echo:merged-dev`, the branch deleted (each ref only while it still points at the head the merge landed; a
+    failure reopens land for it). A land cut short or blocked runs again when moved to open, only what is
+    left. Land is the chain's root: `run tasks release <land id>`.
   - Chains planned before (no field `land`) keep their single merge-dev, which still does it all in its finish
     (`finish-merge` stays for it) and holds `dev` too.
+
+### Sync (task type `sync`; built, #62)
+
+- A sync pulls dev into a running chain on request: the branches of the chain's work tasks in progress are merged
+  too. Each task branch's tests run once at prepare, before that merge.
+- After it, only a test that was green at prepare and is red now goes back to the sync's agent. A test that was
+  already red is that task's unfinished work (it has not built it yet): the sync's result lists it and the task
+  keeps it, and the sync does not wait for it. On the chain's branch any red goes back.
 
 ### Release (task type `release`)
 
 - Released by a person. Strong model (Opus). A slot on the dev branch.
 - Tests: every fast, medium and slow test, and every test tagged `staging` (a new tag: required at release),
   budget 30 minutes. very-slow: not here.
-- Over 30 minutes: its job is to make the tests faster in its slot, commit, run again; 3 rounds, then blocked.
+- Over 30 minutes: its job is to make the tests faster in its slot, commit, run again.
 - Green: dev is merged into staging; core makes the version and fires `echo:new-version`.
 - As built (#66): type `release` in matt-flow, tier senior by default (a type's `default_tier` in tasks.d: `run
   tasks add "Release" --type release` needs no tier). One at a time (a blocked one holds too). The slot holds the

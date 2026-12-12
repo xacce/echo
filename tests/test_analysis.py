@@ -7,7 +7,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from tests.helpers import git, make_git_dir
+from tests.helpers import git, make_git_dir, older_core, tags
 
 BUNDLES = Path(__file__).resolve().parents[1] / "bundles"
 ECHO_LIB = Path(__file__).resolve().parents[1] / "echo_lib"
@@ -392,6 +392,7 @@ class UsageLimitTest(unittest.TestCase):
         self.assertEqual(self.NOW + timedelta(minutes=15), self.limit("429 Too Many Requests: rate limit exceeded"))
 
 
+@tags("disk-mid")
 class GateTest(unittest.TestCase):
     def setUp(self):
         self.root = make_git_dir(self)
@@ -427,9 +428,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(0, r.returncode, r.stdout + r.stderr)
 
     def test_the_analysis_script_with_an_older_core_says_how_to_update_it(self):
-        git_info = self.root / "_echo/echo_lib/gitinfo.py"
-        git_info.write_text(git_info.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("),
-                            encoding="utf-8")
+        older_core(self.root)
         r = subprocess.run([sys.executable, str(self.root / "_echo/scripts/analysis.py"), "profiles"], cwd=self.root,
                            capture_output=True, text=True)
         self.assertEqual(1, r.returncode, r.stdout + r.stderr)
@@ -437,9 +436,7 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("Traceback", r.stdout + r.stderr)
 
     def test_a_bundle_with_an_older_core_says_how_to_update_it(self):
-        git_info = self.root / "_echo/echo_lib/gitinfo.py"
-        git_info.write_text(git_info.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("),
-                            encoding="utf-8")
+        older_core(self.root)
         r = subprocess.run([sys.executable, str(self.root / "_echo/checks/analysis_gate.py")], cwd=self.root,
                            env={**os.environ, "ECHO_ROOT": str(self.root)}, capture_output=True, text=True)
         self.assertEqual(1, r.returncode, r.stdout + r.stderr)

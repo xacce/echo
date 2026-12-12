@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -19,6 +20,8 @@ os.environ["ECHO_STUDIO"] = "0"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bundles" / "catalog" / "files" / "scripts"))
 
 # an agent session sets GIT_CONFIG_* for its `gh` (a credential helper pair); a pair without its value makes every
-# git command of a fixture fail ("missing config value GIT_CONFIG_VALUE_0"), so the fixtures' git is nobody's gh
-for name in [n for n in os.environ if n.startswith("GIT_CONFIG_")]:
+# git command of a fixture fail ("missing config value GIT_CONFIG_VALUE_0"), so the fixtures' git is nobody's gh.
+# Only the environment-var config block goes: GIT_CONFIG_GLOBAL, SYSTEM and NOSYSTEM may be a suite's isolation.
+os.environ.pop("GIT_CONFIG_COUNT", None)
+for name in [n for n in os.environ if re.match(r"GIT_CONFIG_(KEY|VALUE)_\d+$", n)]:
     del os.environ[name]

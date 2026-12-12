@@ -51,6 +51,7 @@ class Bundle:
     link: str | None = None  # a line for CLAUDE.md / AGENTS.md
     hooks: list[list[str]] = field(default_factory=list)  # agent hooks: [EVENT, MATCHER, COMMAND]
     generated: list[str] = field(default_factory=list)  # files under _echo/ the bundle's scripts write
+    requires: dict[str, str] = field(default_factory=dict)  # bundle -> the least version it can work with
 
     def area_names(self) -> set[str]:
         return set(self.areas) | {_knowledge_area(p.read_text(encoding="utf-8-sig"))
@@ -72,6 +73,7 @@ def _load_one(d: Path) -> Bundle:
         bindings=[triggers.Binding(t[0], t[1], tuple(t[2:])) for t in meta.get("triggers", [])], files=files,
         skills=[" ".join(s) for s in meta.get("skills", [])], link=meta.get("link"),
         generated=list(meta.get("generated", [])), hooks=[list(h) for h in meta.get("hooks", [])],
+        requires={str(k): str(v) for k, v in meta.get("requires", {}).items()},
     )
 
 
@@ -203,6 +205,11 @@ def validate(src: Path) -> list[str]:
         for g in b.generated:
             if g in b.files or "/" in g:
                 errs.append(f"{w}: generated {g!r}: a file directly in _echo/ that the bundle does not deliver")
+        for dep, least in b.requires.items():
+            if dep not in cat:
+                errs.append(f"{w}: requires unknown bundle {dep!r}")
+            if not all(x.isdigit() for x in str(least).split(".") if x):
+                errs.append(f"{w}: requires {dep} at a bad version {least!r}")
         for bd in b.bindings:
             try:
                 triggers.check_trigger(bd.trigger)
@@ -546,6 +553,28 @@ def parse_mapping(pairs: list[str]) -> dict[str, str]:
     return out
 
 
+def _version_key(text: str) -> tuple[int, ...]:
+    try:
+        return tuple(int(x) for x in str(text).split("."))
+    except ValueError:
+        return (0,)
+
+
+def _check_requires(cat: dict[str, Bundle], final: dict[str, str]) -> None:
+    """A bundle that needs another installed bundle at a least version refuses a selective upgrade that would leave
+    the two apart: the trigger, runner or slot manager between them would speak different languages."""
+    for name, version in final.items():
+        b = cat.get(name)
+        if b is None:
+            continue
+        for dep, least in b.requires.items():
+            have = final.get(dep)
+            if have is not None and _version_key(have) < _version_key(least):
+                raise BundleConflict(
+                    f"{name} {version} needs {dep} {least} or newer, installed {have}: upgrade them together "
+                    f"(`python _echo/echo.py bundle upgrade {name} {dep}`)")
+
+
 def install(project, src: Path, name: str, mode: str | None = None, areas: dict[str, str] | None = None) -> list[str]:
     """`areas` maps the areas of bundle `name` (not of its includes) onto the project's."""
     cat = catalog(src)
@@ -553,6 +582,9 @@ def install(project, src: Path, name: str, mode: str | None = None, areas: dict[
     if areas and name in rec:
         raise EchoError(f"bundle {name!r} is already installed; its areas are mapped at install")
     plan = [(n, cat[n], areas if n == name and areas else {}) for n in closure(cat, name) if n not in rec]
+    final = {n: r.get("version", "0") for n, r in rec.items()}
+    final.update({n: b.version for n, b, _ in plan})
+    _check_requires(cat, final)
     _preflight(project, src, plan)
     out = []
     for n, b, amap in plan:
@@ -571,6 +603,9 @@ def upgrade(project, src: Path, names: list[str] | None = None, mode: str | None
     rec = load_record(project)
     wanted = names or sorted(rec)
     order = [n for w in wanted for n in closure(cat, w)]
+    final = {n: r.get("version", "0") for n, r in rec.items()}
+    final.update({n: cat[n].version for n in dict.fromkeys(order)})
+    _check_requires(cat, final)
     _preflight(project, src, [(n, cat[n], rec.get(n, {}).get("areas", {})) for n in dict.fromkeys(order)
                                  if n not in rec or rec[n]["version"] != cat[n].version
                                  or rec[n]["items"] != _expected(project, cat[n], rec[n])])

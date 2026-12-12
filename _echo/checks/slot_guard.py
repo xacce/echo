@@ -12,7 +12,11 @@ try:
     n = repo.current()
 except SlotError:
     sys.exit(0)
-h = repo.holder(n)
+try:
+    h = repo.holder(n)
+except SlotError as e:
+    print(f"slot {n}: {e}; `run slots release --slot {n} --force` recovers it, then reserve it")
+    sys.exit(1)
 if h is None:
     print(f"slot {n} is not reserved: run `python _echo/echo.py run slots reserve <task>` first")
     sys.exit(1)

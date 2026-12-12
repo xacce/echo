@@ -1,0 +1,8 @@
+{
+ "time": "2026-12-11T08:18:30.748686+00:00",
+ "event": "bundle_upgraded",
+ "sha": "6b9f75aacc49b29cc5604a2d1cac2da967f20f54",
+ "name": "matt-flow",
+ "old": "25",
+ "new": "26"
+}

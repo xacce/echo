@@ -1,0 +1,8 @@
+{"time": "2026-12-10T13:39:47+00:00", "sha": "959029d18b05ae6bf1a7fb830e9e4dac894b4501", "areas": ["knowledge"], "tags": ["code", "migration"], "served": [["*", null], ["*", "code"], ["*", "migration"], ["knowledge", null], ["knowledge", "code"]], "missing": []}
+{"time": "2026-12-10T13:48:50+00:00", "sha": "26bddfba348980653dabaa18e89de3c29e5cc71d", "areas": ["tasks.plan"], "tags": [], "served": [["*", null], ["tasks.plan", null]], "missing": []}
+{"time": "2026-12-10T13:49:00+00:00", "sha": "26bddfba348980653dabaa18e89de3c29e5cc71d", "areas": [], "tags": ["tests"], "served": [["*", null], ["*", "tests"]], "missing": []}
+{"time": "2026-12-10T13:49:36+00:00", "sha": "26bddfba348980653dabaa18e89de3c29e5cc71d", "areas": ["tasks.plan"], "tags": [], "served": [["*", null], ["tasks.plan", null]], "missing": []}
+{"time": "2026-12-10T13:49:37+00:00", "sha": "26bddfba348980653dabaa18e89de3c29e5cc71d", "areas": [], "tags": ["tests"], "served": [["*", null], ["*", "tests"]], "missing": []}
+{"time": "2026-12-10T14:04:47+00:00", "sha": "bafe6d6a03654bf56dc2fe8601ea52972fb94bc0", "areas": [], "tags": ["code", "merge"], "served": [["*", null], ["*", "code"], ["*", "merge"]], "missing": []}
+{"time": "2026-12-10T14:04:52+00:00", "sha": "bafe6d6a03654bf56dc2fe8601ea52972fb94bc0", "areas": ["tasks", "bundles"], "tags": ["merge", "tests"], "served": [["*", null], ["*", "merge"], ["*", "tests"], ["tasks", null], ["bundles", null]], "missing": []}
+{"time": "2026-12-10T14:05:30+00:00", "sha": "bafe6d6a03654bf56dc2fe8601ea52972fb94bc0", "areas": ["install", "bundles"], "tags": ["migration"], "served": [["*", null], ["*", "migration"], ["install", null], ["bundles", null]], "missing": []}

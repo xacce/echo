@@ -1,0 +1,28 @@
+{
+ "id": "20261210-134053-032f",
+ "kind": "hint",
+ "areas": [
+  "bundles"
+ ],
+ "tags": [
+  "code"
+ ],
+ "text": "matt-flow knowledge still says squash: bundles/matt-flow/files/knowledge/matt-flow.md line 23 'then push + squash merge (body = merge-dev result, --match-head-commit HEAD)' should read 'then push + merge (a merge commit, body = merge-dev result, --match-head-commit HEAD; git then holds the chain's head as an ancestor of dev)'. Task #162 changed the code to gh pr merge --merge; an agent may not edit knowledge.",
+ "name": null,
+ "sha": "959029d18b05ae6bf1a7fb830e9e4dac894b4501",
+ "uncommitted": [
+  "bundles/matt-flow/bundle.json",
+  "bundles/matt-flow/files/scripts/mattflow.py",
+  "docs/design/release-flow.md",
+  "migrations/unreleased/task-162.md",
+  "tests/test_mattflow.py"
+ ],
+ "created": "2026-12-10T13:40:53.413745+00:00",
+ "status": "rejected",
+ "resolution": {
+  "decision": "rejected",
+  "comment": "the knowledge line it named was fixed by the owner (matt-flow now says merge); obsolete",
+  "sha": "9b648c926334486e971627e98853832edfff0af3",
+  "time": "2026-12-11T08:54:33+00:00"
+ }
+}

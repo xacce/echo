@@ -14,6 +14,14 @@ def git(root, *args):
     subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True)
 
 
+def older_core(root: Path) -> Path:
+    """An echo core older than the bundle files: `gitinfo.worktree` is gone, as in a core before it. The bundle
+    under test must say how to update the core, never traceback (compress, catalog, analysis, the checks)."""
+    path = root / "_echo" / "echo_lib" / "gitinfo.py"
+    path.write_text(path.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("), encoding="utf-8")
+    return path
+
+
 def make_git_dir(case: unittest.TestCase, commit=True) -> Path:
     tmp = tempfile.TemporaryDirectory()
     case.addCleanup(tmp.cleanup)

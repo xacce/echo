@@ -82,19 +82,30 @@ class ArcTests(unittest.TestCase):
         self.assertEqual(self.popens, [1])
 
     def test_a_run_names_the_tests_that_failed_and_frees_its_slot(self):
-        req = self.arc.request("HEAD", ["t1", "t2", "t3"])
+        req = self.arc.request("HEAD", ["py:t1", "py:t2", "py:t3"])
         req.update(state="running", slot=2, path=str(self.root))
         self.arc.save(req)
-        self.answers = [done(1, "failed: t2\ntoo-slow: t3 (9s > 5s)\n1 passed, 2 failed"), done()]
+        self.answers = [done(1, "failed: py:t2\ntoo-slow: py:t3 (9s > 5s)\nnote: too-slow is over the limit ...\n"
+                                "1 passed, 2 failed"), done()]
         self.arc.execute(1)
         (args, cwd, env), release = self.echoes
-        self.assertEqual(args, ("tests", "run", "--id", "t1", "--id", "t2", "--id", "t3"))
+        self.assertEqual(args, ("tests", "run", "--id", "py:t1", "--id", "py:t2", "--id", "py:t3"))
         self.assertEqual(env["ECHO_SLOT_TAG"], "ARC")
         self.assertEqual(release[0], ("slots", "release", "--slot", "2", "--force"))
         got = self.arc.load(1)
         self.assertEqual((got["state"], got["slot"]), ("done", None))
-        self.assertEqual(got["results"], {"t1": "passed", "t2": "failed", "t3": "failed"})
-        self.assertIn("1 passed, 2 failed (t2, t3)", self.arc.summary(got))
+        self.assertEqual(got["results"], {"py:t1": "passed", "py:t2": "failed", "py:t3": "too-slow"})
+        self.assertIn("1 passed, 2 failed (py:t2, py:t3)", self.arc.summary(got))
+
+    def test_a_line_that_is_no_test_s_result_names_no_test(self):
+        """tests.py's prose may start like a result: only `RESULT: adapter:id` names a test."""
+        req = self.arc.request("HEAD", ["py:t1"])
+        req.update(state="running", slot=2, path=str(self.root))
+        self.arc.save(req)
+        self.answers = [done(1, "too-slow: over the limit of the speed\ntoo-slow: py:t1 (9s > 5s)\n0 passed, 1 failed"),
+                        done()]
+        self.arc.execute(1)
+        self.assertEqual(self.arc.load(1)["results"], {"py:t1": "too-slow"})
 
     def test_a_run_that_fails_naming_none_is_an_error(self):
         req = self.arc.request("HEAD", ["t1"])
@@ -142,6 +153,14 @@ class ArcTests(unittest.TestCase):
         self.assertEqual(len(self.arc.requests()), 1)
         with self.assertRaisesRegex(self.arc.ArcError, "needs the fields"):
             self.arc.prepare({"task": self.task(callback="scripts/cb.py")})
+
+    def test_a_task_opened_again_after_its_request_s_error_queues_a_new_one(self):
+        req = self.arc.request("HEAD", ["t1"])
+        req.update(state="done", error="the run stopped")
+        self.arc.save(req)
+        got = self.arc.prepare({"task": self.task(request=1)})
+        self.assertEqual(got, {"wait": "ARC request 2 queued"})
+        self.assertIn(("field", "5", "request", "2"), self.calls)
 
     def test_the_task_calls_its_callback_with_the_task_and_the_results(self):
         (self.root / "_echo/scripts").mkdir(parents=True)

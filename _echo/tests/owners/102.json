@@ -30,7 +30,6 @@
   "python:tests.test_status_chains.ChainTests.test_a_task_outside_any_chain_is_the_same_card",
   "python:tests.test_status_chains.ChainTests.test_a_usage_limit_is_the_reason_and_the_hold",
   "python:tests.test_status_chains.ChainTests.test_an_old_runs_table_does_not_hide_the_units",
-  "python:tests.test_status_chains.ChainTests.test_dependencies_not_done_are_named",
   "python:tests.test_status_chains.ChainTests.test_every_step_is_named_with_its_counts",
   "python:tests.test_status_chains.ChainTests.test_the_newest_of_two_runs_is_shown",
   "python:tests.test_status_chains.ChainTests.test_the_pr_link_is_the_units_and_shows_with_v",

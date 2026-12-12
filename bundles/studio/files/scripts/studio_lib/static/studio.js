@@ -1,5 +1,5 @@
-// echo studio: the runners of this machine; a project's overview, tasks, task graph and tests. Read only, except
-// start / stop / forget a runner.
+// echo studio: the runners of this machine; a project's overview, tasks, task graph, backlog, tests and problems. Read
+// only, except start / stop / forget a runner.
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const url = new URLSearchParams(location.search);
@@ -104,7 +104,7 @@ function renderShell() {
   saveUrl();
   if (!r) { $("detail").innerHTML = `<div class="empty dim">Pick a runner.</div>`; return; }
   $("detail").innerHTML = `<section class="part" id="head"></section>
-    <nav class="tabs">${["overview", "tasks", "graph", "backlog", "tests"].map((t) =>
+    <nav class="tabs">${["overview", "tasks", "graph", "backlog", "tests", "problems"].map((t) =>
       `<button data-tab="${t}" class="${S.tab === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}<span class="dim" data-count="${t}"></span></button>`).join("")}</nav>
     <div id="body"></div>`;
   for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => setTab(b.dataset.tab);
@@ -116,6 +116,8 @@ function renderCounts() {
   const open = backlog().filter((t) => !GONE.includes(t.status)).length;
   const el = document.querySelector("[data-count=backlog]");
   if (el) el.textContent = open ? ` ${open}` : "";
+  const n = problemList().length, p = document.querySelector("[data-count=problems]");
+  if (p) { p.textContent = n ? ` ${n}` : ""; p.classList.toggle("bad", n > 0); }
 }
 
 function setTab(tab) {
@@ -151,8 +153,9 @@ async function loadDetail() {
   S.detail = d;
   const runs = (d.status || {}).runs || [], before = [...S.running.keys()].join();
   S.running = new Map(runs.map((x) => [x.task, x]));
-  if (S.tab === "overview") renderBody(false);
+  if (S.tab === "overview" || S.tab === "problems") renderBody(false);
   else if (S.data && before !== [...S.running.keys()].join()) renderBody(false);
+  else renderCounts();
 }
 
 async function loadTasks() {
@@ -186,15 +189,22 @@ function errors() {
   for (const [k, v] of [["status", S.detail && S.detail.status], ["events", S.detail && S.detail.events],
                         ["tasks", S.data && S.data.tasks]]) if (v && v.error) out.push(`${k}: ${v.error}`);
   if ((S.detail && S.detail.missing) || (S.data && S.data.missing)) out.push("The project folder is gone.");
-  return problems() + (out.length ? `<section class="part err">${esc(out.join("\n"))}</section>` : "");
+  return out.length ? `<section class="part err">${esc(out.join("\n"))}</section>` : "";
 }
 
-function problems() {
-  const list = S.detail && Array.isArray(S.detail.problems) ? S.detail.problems : [];
-  if (!list.length) return "";
-  return `<section class="part problems"><h3>Problems (${list.length})</h3>${list.map((p) =>
+// --- problems: red flags of echo's machinery (`run problems`), on their own tab only ---
+
+const problemList = () => (S.detail && Array.isArray(S.detail.problems) ? S.detail.problems : []);
+
+function renderProblems(body) {
+  const list = problemList();
+  const none = !S.detail ? "Loading…" : Array.isArray(S.detail.problems) ? "No problems." : "The problems bundle is not installed.";
+  body.innerHTML = `${errors()}
+    <section class="part ${list.length ? "problems" : ""}"><h3>Problems (${list.length})</h3>${list.length ? list.map((p) =>
     `<div><span class="dim">${esc(ago(p.time))} · ${esc(p.source)}</span>${p.echo ? ` <span class="echo-mark${p.sent ? " sent" : ""}">echo's${p.sent ? ", sent" : ""}</span>` : ""}${p.task ? ` <a class="links" data-task="${p.task}">#${esc(p.task)}</a>` : ""}
-      ${esc(p.text)}</div>`).join("")}<div class="dim mono">python _echo/echo.py run problems close ID | --all</div></section>`;
+      ${esc(p.text)}</div>`).join("") : `<span class="dim">${none}</span>`}
+      <div class="dim mono" style="margin-top:8px">python _echo/echo.py run problems close ID | --all</div></section>`;
+  for (const el of body.querySelectorAll("[data-task]")) el.onclick = () => openTask(Number(el.dataset.task));
 }
 
 function renderBody(full) {
@@ -204,6 +214,7 @@ function renderBody(full) {
   if (S.tab === "overview") return renderOverview(body);
   if (S.tab === "backlog") return renderBacklog(body);
   if (S.tab === "tests") return renderTests(body);
+  if (S.tab === "problems") return renderProblems(body);
   if (full || !$("filters")) {
     body.innerHTML = `${errors()}<div class="filters" id="filters"></div><div id="view"></div>`;
     renderFilters();

@@ -786,10 +786,12 @@ class TestsStepTests(unittest.TestCase):
         """Not the work's own tests: ARC checks them on the commit the work started from; without the bundle: red."""
         arcs = []
         self.flow.to_arc = lambda task, work, cwd, base, ids, out: arcs.append((task["id"], base, ids, out))
-        outs = ["", "x\nfailed: fake:b2\ntoo-slow: fake:b1 (6.0s > 5s)\nfailed: fake:b2\n2 passed, 2 failed"]
+        outs = ["", "x\nfailed: fake:b2\ntoo-slow: fake:b1 (6.0s > 5s)\nfailed: fake:b2\nnote: too-slow is ...\n"
+                    "2 passed or skipped, 2 failed or not run", "too-slow: fake:b1 (6.1s > 5s)\n0 passed, 1 failed"]
         self.flow.suite = lambda cwd, *select, **kw: self.suites.append((select, kw)) or (self.codes.pop(0), outs.pop(0))
         self.flow.arc_on = lambda: True
-        self.step(0, 1)
+        self.step(0, 1, 1)
+        self.assertEqual(self.suites[2][0], ("--id", "fake:b1"))  # too-slow: again alone first
         self.assertEqual([(t, b, i) for t, b, i, _ in arcs], [(8, "origin/chain/x", ["fake:b1", "fake:b2"])])
         self.assertEqual((self.backs, self.prs), ([], []))
         self.flow.arc_on = lambda: False
@@ -798,6 +800,18 @@ class TestsStepTests(unittest.TestCase):
         ((_, failed),) = self.backs
         self.assertIn("other tests of the project fail now", failed)
         self.assertEqual(len(arcs), 1)
+
+    def test_other_tests_too_slow_that_pass_alone_are_not_bad(self):
+        """One run over its limit can be the load's: each runs again alone; passed alone, nothing goes to ARC."""
+        arcs = []
+        self.flow.to_arc = lambda *a: arcs.append(a)
+        outs = ["", "too-slow: fake:b1 (6.0s > 5s)\ntoo-slow: over the limit of the speed ...\n"
+                    "3 passed or skipped, 1 failed or not run", "1 passed or skipped, 0 failed or not run"]
+        self.flow.suite = lambda cwd, *select, **kw: self.suites.append((select, kw)) or (self.codes.pop(0), outs.pop(0))
+        self.flow.arc_on = lambda: True
+        self.step(0, 1, 0)
+        self.assertEqual([s for s, _ in self.suites[2:]], [("--id", "fake:b1")])  # `over` is no test
+        self.assertEqual((arcs, self.backs, len(self.prs), self.accepted), ([], [], 1, [7]))
 
     def test_a_work_given_tests_runs_only_its_own(self):
         """A chain that fixes given tests (perma red): those and its new ones, no project's tests."""
@@ -1025,6 +1039,13 @@ class ArcStepTests(unittest.TestCase):
         self.assertIn(("field", "31", "rounds", "2"), self.calls)
         self.assertIn(("field", "7", "tests", "31"), self.calls)
         self.assertIn("perma red", said)
+
+    def test_too_slow_before_the_change_too_is_neither_the_work_s_nor_perma_red(self):
+        said = self.result(**{"fake:b1": "too-slow", "fake:b2": "failed"})
+        (args, _), = self.echoes
+        self.assertEqual(args[:5], ("tests", "perma", "add", "fake:b2", "--why"))  # the failure only
+        self.assertNotIn(("move", "7", "repeat"), self.calls)
+        self.assertIn("too-slow at c1ea2c0mmi too, not #7's: fake:b1", said)
 
     def test_none_the_work_s_no_round_and_the_tests_run_again(self):
         self.result(**{"fake:b2": "failed"})

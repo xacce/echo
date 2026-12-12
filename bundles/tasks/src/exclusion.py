@@ -166,21 +166,20 @@ class Exclusion:
         return out
 
 
-def spans(db, tids, statuses: dict, created: dict, has_runs: bool) -> dict[int, Span]:
+def spans(db, tids, statuses: dict, created: dict) -> dict[int, Span]:
     """The hold of each task: replayed from its log (the runner's `started`, moves) and the runner's runs."""
     out = {}
     for tid in tids:
         events = [(r["time"], r["id"], r["event"], r["data"]) for r in db.execute(
             "SELECT id, time, event, data FROM log WHERE task=? AND event IN ('moved','started') ORDER BY id", (tid,))]
         running = False
-        if has_runs:
-            launches = [(e[0], e[1]) for e in events if e[2] == "moved" and _moved(e[3]).get("new") in ("work", "repeat")]
-            for r in db.execute("SELECT started, ended, finish FROM runs WHERE task=?", (tid,)):
-                # a run of the same second comes right after the move that launched it (the runner's claim or its
-                # repeat), not before the moves of that second
-                seq = min((i + 0.5 for t, i in launches if t == r["started"]), default=0)
-                events.append((r["started"], seq, "run", "{}"))
-                running = running or r["ended"] is None or r["finish"] == "running"
+        launches = [(e[0], e[1]) for e in events if e[2] == "moved" and _moved(e[3]).get("new") in ("work", "repeat")]
+        for r in db.execute("SELECT started, ended, finish FROM runs WHERE task=?", (tid,)):
+            # a run of the same second comes right after the move that launched it (the runner's claim or its
+            # repeat), not before the moves of that second
+            seq = min((i + 0.5 for t, i in launches if t == r["started"]), default=0)
+            events.append((r["started"], seq, "run", "{}"))
+            running = running or r["ended"] is None or r["finish"] == "running"
         span, last, moved_once = Span(), None, False
         for time, seq, event, data in sorted(events, key=lambda e: (e[0], e[1])):
             moved = _moved(data) if event == "moved" else {}
@@ -236,9 +235,8 @@ def build(store) -> Exclusion:
     status, types, created = {}, {}, {}
     for tid, st, type_, made in db.execute("SELECT id, status, type, created FROM tasks"):
         status[tid], types[tid], created[tid] = st, type_, made
-    has_runs = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone() is not None
-    busy = {r[0] for r in db.execute("SELECT DISTINCT task FROM runs WHERE ended IS NULL OR finish='running'")} \
-        if has_runs else set()  # a session or a finish of it runs
+    # a session or a finish of it runs
+    busy = {r[0] for r in db.execute("SELECT DISTINCT task FROM runs WHERE ended IS NULL OR finish='running'")}
     going = lambda t: status.get(t) not in ENDS or t in busy  # noqa: E731
     own: dict[int, set] = {}
     for tid, type_ in types.items():
@@ -270,8 +268,7 @@ def build(store) -> Exclusion:
 
     after = {tid: ancestors(tid) for tid in keyed}
     givers = {p for tid in keyed for p in after[tid] if own.get(p, set()) & own[tid]}
-    span = spans(db, sorted((set(keyed) | givers | set().union(*chains.values())) & set(status)), status, created,
-                 has_runs)
+    span = spans(db, sorted((set(keyed) | givers | set().union(*chains.values())) & set(status)), status, created)
     started = lambda tids: [span[t].first for t in tids if t in span and span[t].first]  # noqa: E731
     gone = {t for t, st in status.items() if st in ("dropped", "closed")}  # never done: what depends on it never goes
     ex = Exclusion(status=status)

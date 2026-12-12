@@ -242,6 +242,15 @@ class Runtime:
     def core_py(self) -> Path:
         return Path(sys.modules["echo"].__file__).resolve().parent.parent
 
+    def target(self, build: Path | str | None = None) -> tuple[Path, Path]:
+        """(set, the py of its core) a child runs on: `build` (another set's path: a chain's), this set when None.
+        A set whose file or core is gone is an error: a child is never moved onto another set silently."""
+        if build is None or Path(build) == self.set_path:
+            return self.set_path, self.core_py()
+        path = Path(build)
+        core = trees.installed("core", sets.read(path)["core"], build_roots(self.common_dir, self.home))
+        return path, core.path / "py"
+
     def env(self) -> dict:
         env = {**os.environ, "ECHO_BUILD": str(self.set_path), "ECHO_HOME": str(self.home),
                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}

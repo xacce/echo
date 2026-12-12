@@ -189,18 +189,25 @@ class Api:
                 stack.enter_context(self.store(n).lock())
             yield
 
-    def env(self) -> dict:
-        return self._rt.env() | {"PYTHONPATH": str(self._rt.core_py())}
+    def env(self, build: Path | str | None = None) -> dict:
+        """The environment a child must get to stay on this set, or on `build` (another set's path: a chain's)."""
+        set_path, core_py = self._rt.target(build)
+        return self._rt.env() | {"ECHO_BUILD": str(set_path), "PYTHONPATH": str(core_py)}
 
     def python(self) -> str:
         return sys.executable
 
-    def run(self, unit: str, command: str, argv=(), **kw) -> subprocess.CompletedProcess:
-        """Another unit's command in a new process on the same set (spec/api.md)."""
-        client = [*python_m("echo.boot"), str(self._rt.root), str(self._rt.set_path)]
-        kw.setdefault("env", self.env())
+    def command(self, unit: str, command: str, argv=(), build: Path | str | None = None) -> list[str]:
+        """The argv of a unit's command on this set or on `build`; run it with `env(build)` (spec/api.md)."""
+        set_path, _ = self._rt.target(build)
+        return [*python_m("echo.boot"), str(self._rt.root), str(set_path), unit, command, *map(str, argv)]
+
+    def run(self, unit: str, command: str, argv=(), build: Path | str | None = None,
+            **kw) -> subprocess.CompletedProcess:
+        """Another unit's command in a new process on this set or on `build` (spec/api.md)."""
+        kw.setdefault("env", self.env(build))
         kw.setdefault("cwd", self._rt.root)
-        return subprocess.run([*client, unit, command, *argv], **kw)
+        return subprocess.run(self.command(unit, command, argv, build), **kw)
 
     def detach(self, argv: list[str], cwd: Path | None = None, log: Path | None = None) -> str:
         """`argv` as a process that outlives this one and its session, on this set's environment; output appended

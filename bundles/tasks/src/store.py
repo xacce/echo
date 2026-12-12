@@ -14,6 +14,8 @@ A backlog item is a task labelled `backlog`: it takes no dependencies, is never 
 runner, and is closed into a chain (status `closed`, field `closed_by`) or dropped.
 Exclusion keys (exclusion.py): tasks and chains that never run at the same time; a task hands its keys
 over to a task depending on it with the same key.
+Runs (runs.py): the runner's ledger (the one runner, its runs, events, usage limits) is in this database too: one
+owner, so the hand-in, the guard against an ended run and the exclusion read it as tasks' own.
 """
 import json
 import os
@@ -43,6 +45,14 @@ CREATE TABLE IF NOT EXISTS joined (task INTEGER NOT NULL, root INTEGER NOT NULL,
 CREATE TABLE IF NOT EXISTS syncs (root INTEGER PRIMARY KEY, task INTEGER NOT NULL, held INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS handins (task INTEGER PRIMARY KEY, run INTEGER NOT NULL, time TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chain_keys (root INTEGER NOT NULL, key TEXT NOT NULL, PRIMARY KEY (root, key));
+CREATE TABLE IF NOT EXISTS runner (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER, host TEXT, started TEXT,
+    heartbeat TEXT, threads INTEGER, stop INTEGER NOT NULL DEFAULT 0, events INTEGER);
+CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, backend TEXT, model TEXT,
+    session TEXT, chat TEXT, log TEXT, cwd TEXT, pid INTEGER, started TEXT NOT NULL, ended TEXT, code INTEGER,
+    state TEXT NOT NULL, note TEXT, finish TEXT, finish_started TEXT, spend TEXT, build TEXT);
+CREATE TABLE IF NOT EXISTS runner_events (id INTEGER PRIMARY KEY, time TEXT NOT NULL, task INTEGER, run INTEGER,
+    event TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS limits (backend TEXT PRIMARY KEY, until TEXT NOT NULL, note TEXT);
 """
 START = "draft"  # a new task; outside the runner's pool
 POOL = "open"  # a task the runner may take once its dependencies are done
@@ -267,16 +277,10 @@ class Store:
     # --- runs: an agent the runner started carries its run; once the run is over the agent changes nothing ---
 
     def _run_row(self) -> sqlite3.Row | None:
-        """The caller's run (RUN_ENV) in the runner's table; None without one, or with no runner tables."""
+        """The caller's run (RUN_ENV) in `runs` (runs.py); None without one."""
         if self.run is None:
             return None
-        try:
-            return self.db.execute("SELECT task, ended, state FROM runs WHERE id=?", (self.run,)).fetchone()
-        except sqlite3.OperationalError as e:
-            if "no such table" in str(e):  # no runner has made its tables here
-                return None
-            raise TaskError(f"the runner's table `runs` is not as the tasks unit reads it ({e}): the hand-in and the "
-                            "guard against an ended run cannot work: the tasks and runner units of the set do not match")
+        return self.db.execute("SELECT task, ended, state FROM runs WHERE id=?", (self.run,)).fetchone()
 
     def _live(self) -> None:
         """Refuses a change from an agent whose run is over: one that outlived the runner's stop or its kill."""

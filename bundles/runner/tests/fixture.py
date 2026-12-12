@@ -1,0 +1,325 @@
+"""The runner's test project: the runner on the set under test, a stand-in agent (backend `script`) and task types of
+the project's own unit, each a script run by the local command `step`."""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CLIENT = "_echo/client/echo.py"
+
+# A stand-in agent (backend `script`): what it does is the task's field `mode`.
+FAKE_AGENT = """import json, os, subprocess, sys, time
+prompt = sys.stdin.read()
+tid = os.environ["ECHO_TASK_SCOPE"]
+def tasks(*a):
+    return subprocess.run([sys.executable, "_echo/client/echo.py", "tasks", *a], capture_output=True, text=True,
+                          encoding="utf-8")
+t = json.loads(tasks("show", tid, "--json").stdout)
+mode = "fail" if __file__.endswith("fail.py") else t["fields"].get("mode", "ok")
+with open(os.environ["AGENT_LOG"], "a", encoding="utf-8") as f:
+    f.write(json.dumps({"task": int(tid), "mode": mode, "session": os.environ["ECHO_AGENT_SESSION"],
+                        "resume": os.environ["ECHO_AGENT_RESUME"], "job": os.environ["ECHO_AGENT_JOB"],
+                        "build": os.environ.get("ECHO_BUILD"), "prompt": prompt}) + "\\n")
+if mode == "fail":
+    sys.exit(3)
+if mode == "limit" and not os.path.exists(os.environ["AGENT_LOG"] + ".limited"):
+    open(os.environ["AGENT_LOG"] + ".limited", "w").close()
+    print("Claude AI usage limit reached|" + str(int(time.time()) + 3))
+    sys.exit(1)
+if mode in ("net", "net-always"):
+    tries = os.environ["AGENT_LOG"] + ".net"
+    n = int(open(tries).read()) if os.path.exists(tries) else 0
+    if mode == "net-always" or n == 0:
+        open(tries, "w").write(str(n + 1))
+        print("Error: read ECONNRESET")
+        sys.exit(1)
+if mode in ("orphan", "resumed"):  # a process of its session that left its tree (opencode's launcher on Windows)
+    spawn = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)', "
+             "'--session', sys.argv[1]], creationflags=0x208 if sys.platform == 'win32' else 0, "
+             "start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+             "print(p.pid)")
+    session = os.environ["ECHO_AGENT_SESSION"] or os.environ["ECHO_AGENT_RESUME"]
+    pid = subprocess.run([sys.executable, "-c", spawn, session], capture_output=True,
+                         text=True).stdout.strip()  # its parent is gone when this returns
+    with open(os.environ["AGENT_LOG"] + ".orphan.tmp", "w") as f:
+        f.write(pid)
+    os.replace(os.environ["AGENT_LOG"] + ".orphan.tmp", os.environ["AGENT_LOG"] + ".orphan")
+if mode in ("silent", "orphan"):  # hangs; "resumed" goes on to hand its task in
+    time.sleep(600)
+if mode == "lazy":
+    sys.exit(0)
+tasks("section", tid, "result", "done by the fake agent")
+tasks("move", tid, "done")
+if mode == "linger":  # handed in, its process goes on
+    time.sleep(600)
+"""
+
+# The project's command `step`: runs the type's script `_echo/local/types/<type>.py <step>` in this process, the
+# payload on its stdin (the runner calls `local step prepare|finish`).
+STEP_PY = """import io, json, runpy, sys
+
+
+def step(api, argv):
+    data = sys.stdin.read()
+    script = api.project.root / "_echo/local/types" / (json.loads(data)["task"]["type"] + ".py")
+    sys.stdin, sys.argv = io.StringIO(data), [str(script), *argv]
+    try:
+        runpy.run_path(str(script), run_name="__main__")
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    finally:
+        sys.stdout.flush()
+    return 0
+
+
+def svc(api, argv):
+    import time
+    print("up", argv[0], flush=True)
+    if argv[0] == "wait":
+        time.sleep(60)
+    return 0
+"""
+
+TASKS = "[sys.executable, '_echo/client/echo.py', 'tasks', *a]"
+
+# Type `wishes`: its first `finish` sends the task back to its session.
+WISHES_TYPE = f"""import json, subprocess, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+tid = str(data["task"]["id"])
+if step == "finish" and data["task"]["handed_in"] and not data["task"]["fields"].get("sent"):
+    for a in (("field", tid, "sent", "true"), ("move", tid, "repeat")):
+        subprocess.run({TASKS}, check=True, capture_output=True)
+"""
+
+# Type `full`: its prepare gives the whole input to a fresh session, nothing to a resumed one.
+FULL_TYPE = """import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "prepare":
+    print(json.dumps({} if data["resume"] else {"input": "THE WHOLE INPUT"}))
+"""
+
+# Type `gated`, no hand-in type: its `finish` does its work only on a task at done.
+GATED_TYPE = f"""import json, subprocess, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "finish" and data["task"]["status"] == "done":
+    a = ("field", str(data["task"]["id"]), "finished", "1")
+    subprocess.run({TASKS}, check=True, capture_output=True)
+"""
+
+# Type `failing`: its `finish` fails.
+FAILING_TYPE = """import sys
+sys.stdin.read()
+if sys.argv[1] == "finish":
+    print("the finish broke")
+    sys.exit(1)
+"""
+
+# Type `check`: after its run, the first time, asks for changes in the task it depends on.
+CHECK_TYPE = f"""import json, subprocess, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+def tasks(*a):
+    subprocess.run({TASKS}, check=True, capture_output=True)
+if step == "prepare":
+    print(json.dumps({{"input": "Look at task " + str(data["deps"][0]["id"]) + "."}}))
+elif step == "finish":
+    t = data["task"]
+    rounds = t["fields"].get("rounds", 0) + 1
+    tasks("field", str(t["id"]), "rounds", str(rounds))
+    if rounds == 1:
+        work = str(t["deps"][0])
+        tasks("section", work, "notes", "Rename the handler.")
+        tasks("move", work, "repeat")
+        tasks("move", str(t["id"]), "open")
+"""
+
+# Type `slow`: its `finish` (or, with the task's field hold=prepare, its `prepare`) logs itself and waits for the
+# gate file, then marks the task.
+SLOW_TYPE = f"""import json, os, subprocess, sys, time
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+tid = str(data["task"]["id"])
+if step == data["task"]["fields"].get("hold", "finish"):
+    with open(os.environ["FINISH_LOG"], "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"task": int(tid), "step": step, "pid": os.getpid()}}) + "\\n")
+    while not os.path.exists(os.environ["FINISH_GATE"]):
+        time.sleep(0.1)
+if step == "finish":
+    a = ("field", tid, "finished", str(data["task"]["fields"].get("finished", 0) + 1))
+    subprocess.run({TASKS}, check=True, capture_output=True)
+"""
+
+PLAIN_TYPE = "import sys; sys.stdin.read()\n"
+BAD_TYPE = "import sys\nprint('no input')\nsys.exit(1)\n"
+RUN_SECONDS = 90  # a `start --once` of a handful of tasks: each session and step a few processes of the client
+
+
+class RunnerProject:
+    """Mixed into an echo.testkit TestCase: `self.p`, the project, and its helpers."""
+
+    def setUp(self):
+        super().setUp()
+        self.types: dict[str, dict] = {}  # the project's task types: what their `tasks:types` entry adds
+        self.scripts: dict[str, str] = {}
+        self.services: dict[str, dict] = {}
+        self.workflow: dict = {}  # the project's `tasks:workflow` entry, when it has one
+        self.make()
+
+    def make(self, extra=()) -> None:
+        """The project, its agent and its unit; `extra`: source directories of more units built with it."""
+        self.p = self.project(units=["runner"], local={"requires": {"tasks": ">=1", "runner": ">=1"}},
+                              files={"_echo/local/src/types.py": STEP_PY}, extra=list(extra))
+        (self.p.home / "settings.json").write_text(json.dumps({"studio": {"enabled": False}}), encoding="utf-8")
+        self.tmp = self.p.tmp
+        self.agent = self.tmp / "agent.py"
+        self.agent.write_text(FAKE_AGENT, encoding="utf-8")
+        (self.tmp / "fail.py").write_text(FAKE_AGENT, encoding="utf-8")
+        self.agent_log = self.tmp / "agent.jsonl"
+        self.finish_log, self.gate = self.tmp / "finish.jsonl", self.tmp / "gate"
+        for name in self.scripts:
+            self.p.write(f"_echo/local/types/{name}.py", self.scripts[name])
+        self.configure()
+        self.db_path = self.p.api("tasks").store("tasks").path / "tasks.db"
+
+    # --- the project's unit ---
+
+    def configure(self, tiers=None, type_agents=None, **cfg):
+        self.settings = {"poll_seconds": 0.2, "stuck_minutes": 10, **cfg}
+        self.tiers = tiers or {t: {"agent": "script", "model": str(self.agent)} for t in ("junior", "middle", "senior")}
+        self.type_agents = type_agents or {}
+        self.write_local()
+
+    def write_local(self):
+        tasks = {"tiers": self.tiers, **({"type_agents": self.type_agents} if self.type_agents else {})}
+        local = {"name": "local", "description": "the test project.", "api": 1,
+                 "requires": {"tasks": ">=1", "runner": ">=1"},
+                 "commands": {"step": "types:step", "svc": "types:svc"},
+                 "configure": {"tasks": tasks, "runner": self.settings},
+                 "contrib": {"tasks:types": [{"id": t, "value": {"type": t, "command": "step", **v}}
+                                             for t, v in self.types.items()],
+                             "runner:services": [{"id": k, "value": v} for k, v in self.services.items()],
+                             "tasks:workflow": [{"id": "flow", "value": self.workflow}] if self.workflow else []}}
+        self.p.write("_echo/local/unit.json", json.dumps(local, indent=1))
+
+    def type_script(self, name: str, code: str, hand_in: bool = False) -> None:
+        """Task type `name` of the project, run by `code`; with `hand_in`, done only after its finish."""
+        self.p.write(f"_echo/local/types/{name}.py", code)
+        self.types[name] = {"hand_in": True} if hand_in else {}
+        self.scripts[name] = code
+        self.write_local()
+
+    def slow_type(self, hand_in: bool = False) -> None:
+        self.type_script("slow", SLOW_TYPE, hand_in)
+
+    # --- commands ---
+
+    def env(self, **extra) -> dict:
+        return self.p.env(AGENT_LOG=str(self.agent_log), FINISH_LOG=str(self.finish_log),
+                          FINISH_GATE=str(self.gate), **extra)
+
+    def echo(self, *args, check=True, env=None, timeout=60) -> subprocess.CompletedProcess:
+        r = subprocess.run([sys.executable, CLIENT, *args], cwd=self.p.root, capture_output=True, text=True,
+                           encoding="utf-8", env=self.env(**(env or {})), timeout=timeout)
+        if check and r.returncode != 0:
+            self.fail(f"{args}: {r.stdout}{r.stderr}")
+        return r
+
+    def tasks(self, *args) -> str:
+        return self.echo("tasks", *args).stdout.strip()
+
+    def task(self, tid) -> dict:
+        return json.loads(self.tasks("show", str(tid), "--json"))
+
+    def add(self, title, *args) -> str:
+        """A task has a model; most tests here are not about which. A lone `model=` is the script agent's model."""
+        fields = [a for a in args if a.startswith(("agent=", "model="))]
+        if any(f.startswith("model=") for f in fields) and not any(f.startswith("agent=") for f in fields):
+            args = (*args, "--field", "agent=script")
+        elif not fields and not {"backlog", "--backlog", "--tier"} & set(args):
+            args = (*args, "--tier", "middle")
+        return self.tasks("add", title, *args)
+
+    def run_once(self) -> str:
+        return self.echo("runner", "start", "--once", timeout=RUN_SECONDS).stdout
+
+    def bg(self, *args) -> subprocess.Popen:
+        p = subprocess.Popen([sys.executable, CLIENT, "runner", "start", *args], cwd=self.p.root,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env())
+        self.addCleanup(lambda: p.poll() is None and (p.kill(), p.wait()))
+        return p
+
+    def stop(self, p: subprocess.Popen) -> None:
+        self.echo("runner", "stop")
+        p.wait(timeout=RUN_SECONDS)
+
+    def wait(self, cond, what: str, seconds=RUN_SECONDS):
+        end = time.time() + seconds
+        while time.time() < end:
+            if cond():
+                return
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {what}")
+
+    def calls(self) -> list[dict]:
+        if not self.agent_log.exists():
+            return []
+        return [json.loads(x) for x in self.agent_log.read_text(encoding="utf-8").splitlines()]
+
+    def events(self, tid) -> list[str]:
+        return [e["event"] for e in json.loads(self.echo("runner", "log", "--task", str(tid), "--json").stdout)]
+
+    def events_now(self, tid) -> list[str]:  # the same events, read from the database: a poll costs no process
+        if not self.db_path.exists():
+            return []
+        c = sqlite3.connect(self.db_path)
+        try:
+            return [r[0] for r in c.execute("SELECT event FROM runner_events WHERE task=? ORDER BY id", (tid,))]
+        except sqlite3.OperationalError:
+            return []
+        finally:
+            c.close()
+
+    def sql(self, query: str, args=()) -> list[tuple]:
+        c = sqlite3.connect(self.db_path, timeout=20)
+        try:
+            with c:
+                return c.execute(query, args).fetchall()
+        finally:
+            c.close()
+
+    def holding(self) -> list[dict]:
+        if not self.finish_log.exists():
+            return []
+        return [json.loads(x) for x in self.finish_log.read_text(encoding="utf-8").splitlines()]
+
+    def status(self) -> dict:
+        return json.loads(self.echo("runner", "status", "--json").stdout)
+
+    def problems(self, *args) -> list[dict]:
+        return json.loads(self.echo("problems", "list", *args, "--json").stdout)
+
+    def assert_beats(self) -> None:
+        first = self.status()["heartbeat"]
+        self.wait(lambda: self.status()["heartbeat"] != first, "a fresh heartbeat")
+        self.assertTrue(self.status()["alive"])
+
+    @staticmethod
+    def alive(pid: int) -> bool:
+        if os.name == "nt":
+            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True)
+            return f" {pid} " in r.stdout
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+
+def unit_dir(root: Path, doc: dict, files: dict) -> Path:
+    """A fixture unit's source directory (testkit's `extra`)."""
+    d = root / doc["name"]
+    for rel, text in {"unit.json": json.dumps(doc), **files}.items():
+        (d / rel).parent.mkdir(parents=True, exist_ok=True)
+        (d / rel).write_text(text, encoding="utf-8")
+    return d

@@ -202,6 +202,28 @@ class ProjectTests(TestCase, Tmp):
         with self.assertRaisesRegex(EchoError, "is a data point"):
             p.api("greeter").point("greeter:names").handlers()
 
+    def test_a_child_runs_on_another_set_when_given_one(self):
+        p = self.greeter()
+        p.write("_echo/local/src/where.py", "import os\n\ndef where(api, argv):\n"
+                                           "    print(api.set.path, os.environ['ECHO_BUILD'])\n")
+        p.write("_echo/local/unit.json", json.dumps({"name": "local", "description": "x", "api": 1,
+                                                     "requires": {"greeter": ">=1"},
+                                                     "commands": {"where": "where:where"}}))
+        other = p.tmp / "other-set.json"
+        shutil.copyfile(p.set_path, other)  # another set's file: same units, another path
+        api = p.api("local")
+        for build, expect in ((None, p.set_path), (other, other)):
+            r = api.run("local", "where", build=build, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.split(), [str(expect)] * 2)
+        with self.assertRaisesRegex(EchoError, "no set"):
+            api.env(p.tmp / "gone.json")
+        doc = json.loads(other.read_text(encoding="utf-8"))
+        doc["core"]["hash"] = "0" * 64
+        other.write_text(json.dumps(doc), encoding="utf-8")
+        with self.assertRaisesRegex(EchoError, "core 000000000000 is not installed"):
+            api.command("local", "where", build=other)
+
     def test_a_machine_may_set_only_declared_keys(self):
         p = self.greeter()
         (p.home / "settings.json").write_text(json.dumps({"greeter": {"lang": "ru"}}), encoding="utf-8")

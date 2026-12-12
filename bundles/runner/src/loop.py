@@ -1,5 +1,10 @@
-"""The runner's loop: one process watches every agent and every `finish` it started; all state lives in the tasks
-database."""
+"""The runner's loop: one process watches every agent and every `finish` it started; all its state is in the tasks
+store (tasks' `runs`), so a restart continues the same sessions.
+
+A task type's steps are the command its unit contributes to `tasks:types` (`<unit> <command> prepare|finish`, the
+payload on stdin), run on the set the task's chain was released on (`Store.chain_build`), as is the task's agent: a
+chain runs on one set from its release to its end, whatever the clone moved to meanwhile. Outside a chain: the
+runner's own set."""
 import json
 import os
 import random
@@ -11,23 +16,20 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-import agents
-import problems
-from studio_lib.client import Beacon
-from tasks_lib.hooks import move
-from tasks_lib import store as tasks_store
-from tasks_lib.store import POOL, RUN_ENV, SCOPE_ENV, Store, TaskError, now
-from tasks_lib.tiers import fallbacks, for_type, pair, resolve
+from echo_ext.agents import run as agents
+from echo_ext.problems import problems
+from echo_ext.studio.beacon import Beacon
+from echo_ext.tasks.events import move
+from echo_ext.tasks.runs import Runs, ago
+from echo_ext.tasks.store import POOL, RUN_ENV, SCOPE_ENV, Store, TaskError, now, priority_of, priority_weight
+from echo_ext.tasks.tiers import fallbacks, for_type, pair, resolve, type_agents
 
 from . import procs
-from .db import RunnerDB, ago
 from .services import Services
 
-DEFAULTS = {"threads": 8, "poll_seconds": 5, "stuck_minutes": 30,
-            "command_hours": 4, "log_days": 30, "unfinished_limit": 3, "wait_seconds": 30, "finish_minutes": 120,
-            "limit_minutes": 15, "ttl": "1h", "network_retries": 3, "handin_seconds": 60}
 WAITS = "(the task waits"  # in the problem of a task that has no model: closed when it has one
 TTL_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"  # claude's prompt cache: 5m or 1h
+CLIENT = "python _echo/client/echo.py"
 MESSAGES = {
     "restarted": "Your previous run stopped unfinished (the runner restarted). Look at what was done and continue "
                  "the task.",
@@ -62,23 +64,22 @@ class Finishing:
     began: float = field(default_factory=time.time)
 
 
-def agent_chain(task: dict, chosen: dict, root: Path) -> list[dict]:
+def agent_chain(api, task: dict, chosen: dict) -> list[dict]:
     """Preferred agent then fallbacks: [{"backend", "model", "effort"}]. The first agent and model: what `prepare`
-    names, else the task's fields `agent` and `model`, else the agent its type has (`"type_agents"` in
-    _echo/config.json), else the model of the task's `tier` (`"tiers"`); an agent without a model, a model without an
-    agent, or none of them is an error: a pair is never mixed from two places. The effort: `prepare`'s, else the
-    task's field `effort`, else the type's or the tier's. Task field `fallback` (each "agent:model" or {"agent",
-    "model", "effort"}) as before."""
+    names, else the task's fields `agent` and `model`, else the agent its type has (tasks' `type_agents`), else the
+    model of the task's `tier` (tasks' `tiers`); an agent without a model, a model without an agent, or none of them
+    is an error: a pair is never mixed from two places. The effort: `prepare`'s, else the task's field `effort`, else
+    the type's or the tier's. Task field `fallback` (each "agent:model" or {"agent", "model", "effort"}) as before."""
     f = task["fields"]
     base: dict = {}
     try:
         given = pair(chosen) or pair(f)
         if given is None:
-            base = for_type(root, str(task.get("type") or "")) or {}
+            base = for_type(api, str(task.get("type") or "")) or {}
             if not base and not f.get("tier"):
-                raise TaskError(f"it has no tier and no agent and model: `python _echo/echo.py run tasks field "
-                                f"{task['id']} tier middle`")
-            base = base or resolve(root, str(f["tier"]))
+                raise TaskError(f"it has no tier and no agent and model: `{CLIENT} tasks field {task['id']} tier "
+                                f"middle`")
+            base = base or resolve(api, str(f["tier"]))
             given = base["agent"], base["model"]
         rest = fallbacks(f)
     except TaskError as e:
@@ -105,12 +106,12 @@ def seconds(ttl: str) -> float:
 
 def default_input(task: dict) -> str:
     tid = task["id"]
-    run = "python _echo/echo.py run tasks"
+    run = f"{CLIENT} tasks"
     return (f"You work on task #{tid} of echo's task system: `{run} show {tid}` (as of now below).\n"
             f"When it is done: write what was done into the task, `{run} section {tid} result \"...\"`, then "
             f"`{run} move {tid} done`. When you cannot go on: `{run} move {tid} blocked --reason \"...\"`. "
-            "Found something outside the task: where it goes is in the tasks knowledge, "
-            "`python _echo/echo.py prompt --area tasks`.\n\n"
+            f"Found something outside the task: where it goes is in the tasks knowledge, "
+            f"`{CLIENT} catalog prompt --area tasks`.\n\n"
             + json.dumps({k: task[k] for k in ("id", "type", "title", "labels", "areas", "deps", "fields", "sections")},
                          ensure_ascii=False, indent=1))
 
@@ -127,32 +128,35 @@ def new_notes(store: Store, task: dict, since: str | None) -> str:
     return "\n\n".join(parts)
 
 
-def need_chains(store: Store) -> None:
-    """The runner leaves suspended chains alone, picks by priority, keeps exclusion keys and finishes a task on its
-    hand-in, which needs the tasks bundle that knows them (17 and later)."""
-    if not all(hasattr(store, m) for m in ("suspended_tasks", "exclusion", "mark_started", "handed_in")) \
-            or not hasattr(tasks_store, "priority_weight"):
-        raise TaskError("the runner needs a newer tasks bundle (suspended chains, priority, exclusion keys, hand-ins): "
-                        "`python _echo/echo.py bundle upgrade`")
-
-
 def pick_ready(ready: list[dict], rng: random.Random) -> dict:
     """The ready task for a free place. A priority level is drawn at random, each weighing 1.5 ** priority however
     many tasks it holds (so a lone urgent task does not fade in a long queue); of the level the first of `ready`
-    (the lowest id) goes, as before priorities existed. A higher level is taken more often, none starves."""
-    levels = sorted({tasks_store.priority_of(t["fields"]) for t in ready})
-    level = rng.choices(levels, weights=[tasks_store.priority_weight(p) for p in levels])[0]
-    return next(t for t in ready if tasks_store.priority_of(t["fields"]) == level)
+    (the lowest id) goes. A higher level is taken more often, none starves."""
+    levels = sorted({priority_of(t["fields"]) for t in ready})
+    level = rng.choices(levels, weights=[priority_weight(p) for p in levels])[0]
+    return next(t for t in ready if priority_of(t["fields"]) == level)
+
+
+def record_spend(runs: Runs, rid: int) -> None:
+    """What the run's agent spent (agents' `spend`: tokens, cost) into the run's `spend`, as JSON; nothing when the
+    backend tells nothing. Never fails the run: a source that cannot be read leaves its error."""
+    r = runs.run(rid)
+    try:
+        spent = agents.spend(r["backend"] or "", r["session"], r["chat"], r["started"])
+    except Exception as e:  # noqa: BLE001 - a transcript or a database of another version: the run stands
+        spent = {"error": f"{type(e).__name__}: {e}"[:300]}
+    if spent is not None:
+        runs.update_run(rid, spend=json.dumps(spent))
 
 
 class Runner:
-    def __init__(self, root: Path, store: Store, cfg: dict, out=sys.stdout, rng: random.Random | None = None):
-        need_chains(store)
-        self.root, self.store, self.cfg, self.out = root, store, {**DEFAULTS, **cfg}, out
-        self.db = RunnerDB(store)
+    def __init__(self, api, store: Store, cfg: dict, out=sys.stdout, rng: random.Random | None = None):
+        self.api, self.store, self.cfg, self.out = api, store, cfg, out
+        self.root = api.project.root
+        self.runs = Runs(store)
         self.rng = rng or random.Random()  # which ready task a free place goes to (tests give a seeded one)
-        self.runs_dir = store.echo / "tasks" / "runs"
-        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        self.logs = api.store("logs").path
+        self.logs.mkdir(parents=True, exist_ok=True)
         self.active: dict[int, Active] = {}
         self.finishing: dict[int, Finishing] = {}  # run -> its `finish`
         self.pending: list[tuple[int, str]] = []  # (task, message): sessions to continue
@@ -161,47 +165,50 @@ class Runner:
         self.excluded: dict[int, str] = {}  # task -> why it waits for an exclusion key (said once in the log)
         self.kills: dict[str, threading.Thread] = {}  # session -> the lookup killing its processes (procs)
         self.last_prune = 0.0
-        self.services = Services(root, store.echo, self.runs_dir, self.script_env(), self.event)
+        self.started = None
+        self.services = Services(api, self.logs, self.event)
 
     def say(self, text: str) -> None:
         print(f"{datetime.now().strftime('%H:%M:%S')} {text}", file=self.out, flush=True)
 
     def event(self, event: str, task=None, run=None, **data) -> None:
-        self.db.event(event, task, run, **data)
+        self.runs.event(event, task, run, **data)
         extra = " ".join(f"{k}={v}" for k, v in data.items() if v not in (None, ""))
         self.say(f"{event}" + (f" #{task}" if task else "") + (f" run {run}" if run else "") + (f" {extra}" if extra else ""))
 
-    # --- type scripts ---
+    # --- type steps ---
 
-    def script_env(self) -> dict:
-        """A type script's environment: no task scope and no run of an agent (a runner started from a session)."""
-        env = {k: v for k, v in os.environ.items() if k not in (SCOPE_ENV, RUN_ENV)}
-        return {**env, "ECHO_ROOT": str(self.root), "PYTHONIOENCODING": "utf-8"}
+    def step_of(self, task: dict) -> tuple[str, str] | None:
+        """(unit, command) that runs the type's steps; None for a type with no steps."""
+        ref = self.store.workflow.types.get(task["type"])
+        return tuple(ref.split(":", 1)) if ref else None
 
-    def type_script(self, task: dict, step: str, payload: dict) -> tuple[int, str]:
-        script = self.store.workflow.types.get(task["type"])
-        if not script:
+    def step(self, task: dict, step: str, payload: dict) -> tuple[int, str]:
+        """`prepare` on the task's chain's set: (exit code, its answer or its error). A set that is gone fails it."""
+        ref = self.step_of(task)
+        if not ref:
             return 0, ""
-        path = self.store.echo / script
-        r = subprocess.run([sys.executable, str(path), step], input=json.dumps(payload, ensure_ascii=False),
-                           capture_output=True, text=True, encoding="utf-8", cwd=self.root, env=self.script_env())
+        build = self.store.chain_build(task["id"])
+        try:
+            argv, env = self.api.command(*ref, [step], build), self.api.env(build)
+        except self.api.EchoError as e:
+            return 1, f"the chain's set cannot run: {e}"
+        r = subprocess.run(argv, input=json.dumps(payload, ensure_ascii=False), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", cwd=self.root, env=env)
         return r.returncode, (r.stdout if r.returncode == 0 else r.stdout + r.stderr).strip()
 
     def step_failed(self, task: dict, step: str, out: str) -> bool:
-        """A `prepare` / `finish` step of a task type that a bundle delivers failed: echo's failure, recorded as such
-        (a type of the project's own is the project's business). True when it was recorded."""
-        script = self.store.workflow.types.get(task["type"])
-        try:
-            bundles = json.loads((self.store.echo / "bundles.json").read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
+        """A `prepare` / `finish` step of a task type that an echo unit delivers failed: echo's failure, recorded as
+        such (a type of the project's own unit is the project's business). True when it was recorded."""
+        ref = self.step_of(task)
+        if not ref or ref[0] == "local":
             return False
-        if script and any(f"file:{script}" in (b.get("items") or {}) for b in bundles.values() if isinstance(b, dict)):
-            first = (out.strip().splitlines() or ["no output"])[0][:200]  # tells echo's bug from the environment's
-            problems.add(f"task #{task['id']} ({task['type']}): the {step} step {script} failed ({first}): {out[-500:]}",
-                         source="runner", task=task["id"], root=self.root, echo=True,
-                         kind=f"step-failed:{step}:{script}")
-            return True
-        return False
+        first = (out.strip().splitlines() or ["no output"])[0][:200]  # tells echo's bug from the environment's
+        name = ":".join(ref)
+        problems.add(self.api, f"task #{task['id']} ({task['type']}): the {step} step {name} failed ({first}): "
+                               f"{out[-500:]}", source="runner", task=task["id"], echo=True,
+                     kind=f"step-failed:{step}:{name}")
+        return True
 
     def busy_tasks(self) -> set[int]:
         """Tasks with a session or a `finish` running."""
@@ -210,8 +217,8 @@ class Runner:
     def block(self, tid: int, reason: str) -> None:
         try:
             if self.store.get(tid)["status"] == "repeat":
-                move(self.store, self.root, tid, "work", "runner")
-            move(self.store, self.root, tid, "blocked", reason)
+                move(self.store, tid, "work", "runner")
+            move(self.store, tid, "blocked", reason)
         except TaskError as e:
             self.event("move-failed", tid, to="blocked", error=str(e))
         self.event("blocked", tid, reason=reason)
@@ -222,15 +229,15 @@ class Runner:
         """Prepares and starts the task's agent; False when `prepare` asked to wait (nothing changed)."""
         task = self.store.get(tid)
         deps = [self.store.get(d) for d in task["deps"]]
-        last = self.db.last_run(tid)
-        limits = self.db.limits()
+        last = self.runs.last_run(tid)
+        limits = self.runs.limits()
         # Its session goes on only where the backend still holds it and is not limited; else a fresh session, and
         # prepare hears so (it gives the whole input, not only what a resume needs).
         going_on = bool(resume and last and last["session"] and last["backend"] in agents.SESSION_BACKENDS
-                      and last["backend"] not in limits
-                      and agents.resumable(last["backend"], last["session"], last["chat"]))
-        code, out = self.type_script(task, "prepare", {"task": task, "deps": deps, "message": message,
-                                                       "resume": going_on, "attempt": self.db.count(tid, "ended") + 1})
+                        and last["backend"] not in limits
+                        and agents.resumable(last["backend"], last["session"], last["chat"]))
+        code, out = self.step(task, "prepare", {"task": task, "deps": deps, "message": message,
+                                                "resume": going_on, "attempt": self.runs.count(tid, "ended") + 1})
         if code != 0:
             self.step_failed(task, "prepare", out)
             self.block(tid, f"prepare failed: {out[-500:]}")
@@ -239,15 +246,15 @@ class Runner:
         if chosen.get("wait"):
             return self.wait(tid, chosen["wait"])
         try:
-            chain = agent_chain(task, chosen, self.root)
+            chain = agent_chain(self.api, task, chosen)
         except TaskError as e:  # nothing wrong with the task's work: it waits, open, until someone fixes the model
-            text = f"{e} {WAITS}; `python _echo/echo.py run tasks show {tid}`)"
-            if not any(p["task"] == tid and p["text"] == text for p in problems.items(root=self.root)):
-                problems.add(text, source="runner", task=tid, root=self.root)  # once, also across restarts
+            text = f"{e} {WAITS}; `{CLIENT} tasks show {tid}`)"
+            if not any(p["task"] == tid and p["text"] == text for p in problems.items(self.api)):
+                problems.add(self.api, text, source="runner", task=tid)  # once, also across restarts
             return self.wait(tid, str(e))
-        for p in problems.items(root=self.root):  # the task has its model now: its waiting problem is over
+        for p in problems.items(self.api):  # the task has its model now: its waiting problem is over
             if p["task"] == tid and p["source"] == "runner" and WAITS in p["text"]:
-                problems.close([p["id"]], root=self.root)
+                problems.close(self.api, [p["id"]])
         if going_on:
             self.waiting.pop(tid, None)
             self.check_ttl(task, chosen, last)
@@ -277,7 +284,7 @@ class Runner:
         if gap > seconds(ttl):
             text = (f"task #{task['id']} ({task['type']}) resumed {gap / 60:.0f} min after its session went quiet, "
                     f"past its cache TTL {ttl}: the whole context is paid again")
-            problems.add(text, source="runner", task=task["id"], root=self.root, echo=True, kind="ttl-missed")
+            problems.add(self.api, text, source="runner", task=task["id"], echo=True, kind="ttl-missed")
             self.event("ttl-missed", task["id"], gap_min=round(gap / 60), ttl=ttl)
 
     def wait(self, tid: int, why: str) -> bool:
@@ -290,33 +297,39 @@ class Runner:
               resume_session: str | None = None, cwd: str | None = None) -> None:
         tid = task["id"]
         a, rest = chain[0], chain[1:]
+        build = self.store.chain_build(tid)
+        try:
+            self.api.env(build)  # the chain's set is still there: an agent never runs on another one silently
+        except self.api.EchoError as e:
+            self.block(tid, f"the chain's set cannot run: {e}")
+            return
         cwd = cwd or chosen.get("cwd") or str(self.root)
         session = None if resume_session else agents.new_session(a["backend"])
-        rid = self.db.add_run(tid, backend=a["backend"], model=a["model"], cwd=cwd)
+        rid = self.runs.add_run(tid, backend=a["backend"], model=a["model"], cwd=cwd,
+                                build=build or str(self.api.set.path))
         self.store.mark_started(tid, rid)  # its exclusion keys are held from now on, across restarts
-        log = self.runs_dir / f"{rid}.log"
-        prompt_file = self.runs_dir / f"{rid}.prompt.md"
+        log = self.logs / f"{rid}.log"
+        prompt_file = self.logs / f"{rid}.prompt.md"
         prompt_file.write_text(prompt or message, encoding="utf-8")
         job = {"backend": a["backend"], "model": a["model"], "effort": a["effort"], "prompt_file": str(prompt_file),
                "message": message if resume_session else "", "cwd": cwd, "log": str(log), "session": session,
-               "resume": resume_session, "job": chosen.get("job") or "task",
-               "env": {**chosen.get("env", {}), SCOPE_ENV: str(tid), RUN_ENV: str(rid),
-                       "ECHO_ROOT": str(self.root)}}
+               "resume": resume_session, "job": chosen.get("job") or "task", "build": build,
+               "env": {**chosen.get("env", {}), SCOPE_ENV: str(tid), RUN_ENV: str(rid)}}
         if a["backend"] == "claude":
             job["env"].setdefault(TTL_ENV, ttl_of(task, chosen, self.cfg))
         if resume_session and resume_session in self.kills:  # its lookup would find the resumed agent and kill it
             self.kills.pop(resume_session).join()
         out = open(log, "w", encoding="utf-8", errors="replace")
-        proc = agents.start(job, out)
+        proc = agents.start(self.api, job, out)
         chat = agents.chat_file(job)
         sid = resume_session or session
-        self.db.update_run(rid, session=sid, chat=str(chat) if chat else None, log=str(log),
-                           pid=proc.pid if proc else None)
+        self.runs.update_run(rid, session=sid, chat=str(chat) if chat else None, log=str(log),
+                             pid=proc.pid if proc else None)
         if sid:
             self.store.field(tid, "session", sid)
         if proc is None:
             out.close()
-            self.db.end_run(rid, "failed", agents.MISSING_CODE, f"{a['backend']}: not found")
+            self.runs.end_run(rid, "failed", agents.MISSING_CODE, f"{a['backend']}: not found")
             self.event("agent-missing", tid, rid, backend=a["backend"])
             self.next_agent(task, rest, chosen, prompt, message)
             return
@@ -358,7 +371,7 @@ class Runner:
     def with_notes(self, tid: int, msg: str) -> str:
         """A queued message with the task's notes set since its last run started: the message was made before them
         (a sync's note to a task of its suspended chain, which waited in the queue for the resume)."""
-        last = self.db.last_run(tid)
+        last = self.runs.last_run(tid)
         notes = new_notes(self.store, self.store.get(tid), last["started"] if last else None)
         return f"{msg}\n\nThe task has new notes:\n\n{notes}" if notes else msg
 
@@ -391,15 +404,15 @@ class Runner:
                 return
             if t["id"] in busy or t["id"] in self.store.suspended_tasks() or self.excludes(ex, t["id"], busy):
                 continue
-            last = self.db.last_run(t["id"])
+            last = self.runs.last_run(t["id"])
             notes = new_notes(self.store, t, last["started"] if last else None)
-            move(self.store, self.root, t["id"], "work", "runner: repeat")
+            move(self.store, t["id"], "work", "runner: repeat")
             if self.launch(t["id"], MESSAGES["repeat"].format(notes=notes or "(see the task)"), resume=True):
                 busy.add(t["id"])
                 free -= 1
                 ex = self.store.exclusion()
             else:
-                move(self.store, self.root, t["id"], "repeat", "runner: waiting")
+                move(self.store, t["id"], "repeat", "runner: waiting")
         ready = self.store.find(statuses=[POOL], ready=True)
         skip = busy | {t["id"] for t in ready if any(d in running for d in t["deps"])}  # cannot go: come before nobody
         while free > 0 and ready:
@@ -413,7 +426,7 @@ class Runner:
                 continue
             if t["id"] not in busy and self.store.claim(t["id"]):
                 if t["id"] in self.store.suspended_tasks():  # suspended between the list and the claim: give it back
-                    move(self.store, self.root, t["id"], POOL, "runner: chain suspended")
+                    move(self.store, t["id"], POOL, "runner: chain suspended")
                     continue
                 if t["id"] not in self.waiting:
                     self.event("took", t["id"], title=t["title"])
@@ -421,7 +434,7 @@ class Runner:
                     free -= 1
                     ex = self.store.exclusion()
                 else:
-                    move(self.store, self.root, t["id"], POOL, "runner: waiting")
+                    move(self.store, t["id"], POOL, "runner: waiting")
 
     # --- watching ---
 
@@ -433,24 +446,23 @@ class Runner:
         if sid:
             a.job["session"] = sid
             chat = agents.chat_file(a.job)
-            self.db.update_run(a.rid, session=sid, chat=str(chat) if chat else None)
+            self.runs.update_run(a.rid, session=sid, chat=str(chat) if chat else None)
             self.store.field(a.task, "session", sid)
 
     def stuck(self, a: Active) -> str | None:
-        run = self.db.run(a.rid)
+        run = self.runs.run(a.rid)
         if run["chat"] and run["chat"] == a.job["log"]:
             fresh = agents.chat_file(a.job)  # a transcript can appear after the start
             if fresh and str(fresh) != run["chat"] and fresh.exists():
-                self.db.update_run(a.rid, chat=str(fresh))
-                run = self.db.run(a.rid)
+                self.runs.update_run(a.rid, chat=str(fresh))
+                run = self.runs.run(a.rid)
         chat = Path(run["chat"] or a.job["log"])
         since_cmd = agents.running_command(chat, a.job["backend"], run["session"])
         if since_cmd:
             hours = ago(since_cmd) / 3600
             return f"one command has run for {hours:.1f} h" if hours > self.cfg["command_hours"] else None
-        started = run["started"]
-        activity = min(ago(started), *(time.time() - p.stat().st_mtime for p in {chat, Path(a.job["log"])}
-                                         if p.exists()))
+        activity = min(ago(run["started"]), *(time.time() - p.stat().st_mtime for p in {chat, Path(a.job["log"])}
+                                              if p.exists()))
         minutes = activity / 60
         return f"no activity for {minutes:.0f} min" if minutes > self.cfg["stuck_minutes"] else None
 
@@ -461,8 +473,7 @@ class Runner:
             if code is not None:
                 self.finished(a, code)
                 continue
-            status = self.store.get(a.task)["status"]
-            if status == "dropped":
+            if self.store.get(a.task)["status"] == "dropped":
                 self.stop(a, "cancelled", "the task was dropped")
                 continue
             if self.handed(a):
@@ -473,7 +484,7 @@ class Runner:
             why = self.stuck(a)
             if why:
                 self.stop(a, "stuck", why)
-                if self.db.recent(a.task, 2) == ["stuck", "stuck"]:
+                if self.runs.recent(a.task, 2) == ["stuck", "stuck"]:
                     self.block(a.task, f"the agent got stuck twice ({why})")
                 else:
                     self.pending.append((a.task, MESSAGES["stuck"].format(why=why)))
@@ -491,7 +502,7 @@ class Runner:
     def kill_agent(self, a: Active) -> None:
         """The agent's process tree, and any process of its session that left the tree (opencode's on Windows)."""
         agents.kill(a.proc)
-        self.kill_session(self.db.run(a.rid)["session"])
+        self.kill_session(self.runs.run(a.rid)["session"])
 
     def kill_session(self, session: str | None) -> None:
         """Kills the session's processes in a thread, kept until a resume of the session joins it (`start`)."""
@@ -504,7 +515,7 @@ class Runner:
         self.kill_agent(a)
         a.out.close()
         del self.active[a.rid]
-        self.db.end_run(a.rid, state, a.proc.returncode, note)
+        self.runs.end_run(a.rid, state, a.proc.returncode, note)
         self.event(state, a.task, a.rid, note=note)
 
     def finished(self, a: Active, code: int) -> None:
@@ -512,14 +523,14 @@ class Runner:
         del self.active[a.rid]
         task = self.store.get(a.task)
         if task["status"] == "dropped":
-            self.db.end_run(a.rid, "cancelled", code)
+            self.runs.end_run(a.rid, "cancelled", code)
             return
         handed = self.handed(a)  # first: logged also when the agent ended before a poll saw its hand-in
         failed = code != 0 and task["status"] == "work" and not handed  # handed in: its exit is no failure
         if failed and (self.limited(a, task, code) or self.retried(a, code)):
             return
         if failed:
-            self.db.end_run(a.rid, "failed", code)
+            self.runs.end_run(a.rid, "failed", code)
             self.event("agent-failed", a.task, a.rid, code=code)
             prompt = Path(a.job["prompt_file"]).read_text(encoding="utf-8")
             self.next_agent(task, a.agents_left, {}, prompt if not a.job.get("resume") else "", a.job["message"])
@@ -527,9 +538,9 @@ class Runner:
         self.retries.pop(a.task, None)
         # one write: between the session's end and its finish the task (done, say) must not look idle, its exclusion
         # keys free for a moment to `show` and the others reading the store
-        mark = {"finish": "running", "finish_started": now()} if self.store.workflow.types.get(task["type"]) else {}
-        self.db.update_run(a.rid, ended=now(), state="ended", code=code, note="", **mark)
-        self.db.record_spend(a.rid)
+        mark = {"finish": "running", "finish_started": now()} if self.step_of(task) else {}
+        self.runs.update_run(a.rid, ended=now(), state="ended", code=code, note="", **mark)
+        record_spend(self.runs, a.rid)
         self.start_finish(task, a.rid, code)
 
     def limited(self, a: Active, task: dict, code: int) -> bool:
@@ -541,10 +552,10 @@ class Runner:
         if until is None:
             return False
         until = until.isoformat(timespec="seconds")
-        self.db.end_run(a.rid, "limited", code, f"usage limit until {until}")
-        self.db.set_limit(a.job["backend"], until)
+        self.runs.end_run(a.rid, "limited", code, f"usage limit until {until}")
+        self.runs.set_limit(a.job["backend"], until)
         self.event("limited", a.task, a.rid, backend=a.job["backend"], until=until)
-        limits = self.db.limits()
+        limits = self.runs.limits()
         rest = [b for b in a.agents_left if b["backend"] not in limits]
         if rest:
             prompt = Path(a.job["prompt_file"]).read_text(encoding="utf-8")
@@ -562,7 +573,7 @@ class Runner:
         if n >= self.cfg["network_retries"] or not agents.network_error(text):
             return False
         self.retries[a.task] = n + 1
-        self.db.end_run(a.rid, "interrupted", code, "network error")
+        self.runs.end_run(a.rid, "interrupted", code, "network error")
         self.event("retry", a.task, a.rid, backend=a.job["backend"], attempt=n + 1)
         self.pending.append((a.task, MESSAGES["network"]))
         return True
@@ -570,18 +581,23 @@ class Runner:
     # --- finish: in the background, the loop goes on ---
 
     def start_finish(self, task: dict, rid: int, code: int | None) -> None:
-        script = self.store.workflow.types.get(task["type"])
-        if not script:
+        ref = self.step_of(task)
+        if not ref:
             self.after_finish(task["id"], rid, code, 0, "")
             return
-        payload = self.runs_dir / f"{rid}.finish.json"
-        payload.write_text(json.dumps({"task": task, "run": self.db.run(rid)}, ensure_ascii=False), encoding="utf-8")
-        log = self.runs_dir / f"{rid}.finish.log"
+        build = self.store.chain_build(task["id"])
+        try:
+            argv, env = self.api.command(*ref, ["finish"], build), self.api.env(build)
+        except self.api.EchoError as e:
+            self.after_finish(task["id"], rid, code, 1, f"the chain's set cannot run: {e}")
+            return
+        payload = self.logs / f"{rid}.finish.json"
+        payload.write_text(json.dumps({"task": task, "run": self.runs.run(rid)}, ensure_ascii=False), encoding="utf-8")
+        log = self.logs / f"{rid}.finish.log"
         out = open(log, "w", encoding="utf-8", errors="replace")
-        self.db.update_run(rid, finish="running", finish_started=now())  # before it starts: its keys stay held
+        self.runs.update_run(rid, finish="running", finish_started=now())  # before it starts: its keys stay held
         with open(payload, encoding="utf-8") as stdin:
-            proc = subprocess.Popen([sys.executable, str(self.store.echo / script), "finish"], stdin=stdin, stdout=out,
-                                    stderr=subprocess.STDOUT, cwd=self.root, env=self.script_env(),
+            proc = subprocess.Popen(argv, stdin=stdin, stdout=out, stderr=subprocess.STDOUT, cwd=self.root, env=env,
                                     start_new_session=os.name != "nt")
         self.finishing[rid] = Finishing(rid, task["id"], code, proc, out, log)
         self.event("finishing", task["id"], rid)
@@ -600,15 +616,15 @@ class Runner:
         f.out.close()
         del self.finishing[f.rid]
         try:
-            (self.runs_dir / f"{f.rid}.finish.json").unlink(missing_ok=True)
+            (self.logs / f"{f.rid}.finish.json").unlink(missing_ok=True)
         except OSError:  # Windows: a process the finish started still holds it (its stdin); a leftover, never a crash
             pass
         out = f.log.read_text(encoding="utf-8", errors="replace").strip()
         self.after_finish(f.task, f.rid, f.code, rc, why or out)
 
     def after_finish(self, tid: int, rid: int, code: int | None, rc: int, out: str) -> None:
-        if self.db.run(rid)["finish"]:
-            self.db.update_run(rid, finish="ok" if rc == 0 else "failed")
+        if self.runs.run(rid)["finish"]:
+            self.runs.update_run(rid, finish="ok" if rc == 0 else "failed")
         echoed = False
         if rc != 0:
             echoed = self.step_failed(self.store.get(tid), "finish", out)
@@ -618,31 +634,31 @@ class Runner:
         status = self.store.get(tid)["status"]
         self.event("ended", tid, rid, status=status)
         if status == "work":
-            self.db.end_run(rid, "unfinished", code)
+            self.runs.end_run(rid, "unfinished", code)
             n = self.cfg["unfinished_limit"]
-            if self.db.recent(tid, n) == ["unfinished"] * n:
+            if self.runs.recent(tid, n) == ["unfinished"] * n:
                 self.block(tid, f"the session ended {n} times in a row with the task still in work")
             else:
                 self.pending.append((tid, MESSAGES["unfinished"]))
 
     def settle(self, tid: int, rid: int, rc: int, out: str, echoed: bool = False) -> None:
         """The finish of a handed-in task ended and left it in work: passed, the task is done; failed, it is blocked
-        (never done on a finish that did not pass) and a problem says so (echo's, when its type is a bundle's)."""
+        (never done on a finish that did not pass) and a problem says so (echo's, when its type is an echo unit's)."""
         if rc != 0:
             self.block(tid, f"handed in, but its finish failed: {out[-500:]}")
             if not echoed:
-                problems.add(f"task #{tid} was handed in, but its finish failed; it is blocked: {out[-500:]}",
-                             source="runner", task=tid, root=self.root)
+                problems.add(self.api, f"task #{tid} was handed in, but its finish failed; it is blocked: {out[-500:]}",
+                             source="runner", task=tid)
             return
         try:
-            move(self.store, self.root, tid, "done", "runner: handed in, its finish passed", judged=True)
+            move(self.store, tid, "done", "runner: handed in, its finish passed", judged=True)
         except TaskError as e:
             self.block(tid, f"handed in and its finish passed, but the move to done was refused: {e}")
             return
         self.event("done", tid, rid)
 
     def drain(self) -> None:
-        """Waits for the running `finish` scripts: one stopped halfway through a PR is worse than a late stop."""
+        """Waits for the running `finish` steps: one stopped halfway through a PR is worse than a late stop."""
         for f in list(self.finishing.values()):
             self.say(f"waiting for the finish of #{f.task}")
             f.proc.wait()
@@ -654,19 +670,19 @@ class Runner:
         """Runs left open by a runner that is gone: their agents are killed (one that survived the stop is found by
         its session), their tasks continue in the same sessions; a `finish` it did not see to the end runs again (a
         type's finish must bear a second run), and so does the finish of a handed-in task that never got one."""
-        for r in self.db.open_runs():
-            self.db.end_run(r["id"], "interrupted", None, "the runner stopped")  # first: its agent changes nothing now
+        for r in self.runs.open_runs():
+            self.runs.end_run(r["id"], "interrupted", None, "the runner stopped")  # first: its agent changes nothing now
             self.kill_session(r["session"])
-        finishing = self.db.finishing()
+        finishing = self.runs.finishing()
         for r in finishing:
             self.event("recover-finish", r["task"], r["id"])
             self.start_finish(self.store.get(r["task"]), r["id"], r["code"])
         for t in self.store.find(statuses=["work"]):
             if t["handed_in"]:
                 if not any(r["task"] == t["id"] for r in finishing):
-                    run = self.db.last_run(t["id"])
-                    if self.db.has_run(t["handed_in"]["run"]):
-                        run = self.db.run(t["handed_in"]["run"])
+                    run = self.runs.last_run(t["id"])
+                    if self.runs.has_run(t["handed_in"]["run"]):
+                        run = self.runs.run(t["handed_in"]["run"])
                     if run is None:  # its runs pruned (log_days): no finish runs without one, nor is it done
                         self.block(t["id"], f"handed in, but its run {t['handed_in']['run']} is gone (older than "
                                             f"log_days): its finish cannot run; look at it and move it by hand")
@@ -674,7 +690,7 @@ class Runner:
                     self.event("recover-handin", t["id"], run["id"])
                     self.start_finish(t, run["id"], run["code"])
                 continue
-            last = self.db.last_run(t["id"])
+            last = self.runs.last_run(t["id"])
             if last and last["state"] in ("interrupted", "limited", "unfinished"):
                 self.pending.append((t["id"], MESSAGES[{"interrupted": "restarted", "limited": "limited",
                                                         "unfinished": "unfinished"}[last["state"]]]))
@@ -684,28 +700,28 @@ class Runner:
         if time.time() - self.last_prune < 3600:
             return
         self.last_prune = time.time()
-        for log in self.db.prune(self.cfg["log_days"]):
+        for log in self.runs.prune(self.cfg["log_days"]):
             for p in (Path(log), Path(log).with_suffix(".prompt.md")):
                 p.unlink(missing_ok=True)
 
     def studio_info(self) -> dict:
         """What Studio shows about this runner; sent with every beat."""
-        v = self.store.echo / "VERSION"
         return {"root": str(self.root), "name": self.root.name, "started": self.started, "threads": self.cfg["threads"],
-                "busy": len(self.active) + len(self.finishing), "version": v.read_text(encoding="utf-8").strip() if v.exists() else None}
+                "busy": len(self.active) + len(self.finishing), "version": self.api.set.hash[:12]}
 
     def run(self, once: bool = False) -> int:
-        why = self.db.acquire(self.cfg["threads"])
+        type_agents(self.api)  # the settings giving every task its agent, read once per run: broken, nothing starts
+        why = self.runs.acquire(self.cfg["threads"])
         if why:
             print(why, file=sys.stderr)
             return 1
         self.started = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.event("runner-started", threads=self.cfg["threads"])
-        pulse = self.db.pulse().start()
-        beacon = Beacon(self.studio_info, self.say).start()
+        pulse = self.runs.pulse().start()
+        beacon = Beacon(self.api, self.studio_info, self.say).start()
         try:
             self.recover()
-            while not self.db.stop_asked():
+            while not self.runs.stop_asked():
                 self.services.check()
                 self.prune()
                 self.watch()
@@ -724,7 +740,7 @@ class Runner:
             except KeyboardInterrupt:
                 pass  # left running: the next start runs them again
             self.services.stop()
-            self.db.release()
+            self.runs.release()
             pulse.stop()
             beacon.stop()
             self.event("runner-stopped")
@@ -732,28 +748,28 @@ class Runner:
 
 
 def status(store: Store) -> dict:
-    need_chains(store)
-    db = RunnerDB(store)
-    r = db.row()
-    runs = []
-    for run in db.open_runs():
+    """The runner as `status --json` gives it (Studio reads it)."""
+    runs = Runs(store)
+    r = runs.row()
+    out = []
+    for run in runs.open_runs():
         t = store.get(run["task"])
         chat = Path(run["chat"]) if run["chat"] else None
         last = datetime.fromtimestamp(chat.stat().st_mtime, timezone.utc).isoformat(timespec="seconds") \
             if chat and chat.exists() else None
-        runs.append({"run": run["id"], "task": t["id"], "title": t["title"], "status": t["status"],
-                     "backend": run["backend"], "model": run["model"], "session": run["session"], "chat": run["chat"],
-                     "log": run["log"], "cwd": run["cwd"], "started": run["started"],
-                     "seconds": round(ago(run["started"])), "last_activity": last})
+        out.append({"run": run["id"], "task": t["id"], "title": t["title"], "status": t["status"],
+                    "backend": run["backend"], "model": run["model"], "session": run["session"], "chat": run["chat"],
+                    "log": run["log"], "cwd": run["cwd"], "build": run["build"], "started": run["started"],
+                    "seconds": round(ago(run["started"])), "last_activity": last})
     finishing = []
-    for run in db.finishing():
+    for run in runs.finishing():
         t = store.get(run["task"])
         finishing.append({"run": run["id"], "task": t["id"], "title": t["title"], "status": t["status"],
                           "started": run["finish_started"], "seconds": round(ago(run["finish_started"])),
                           "log": str(Path(run["log"]).with_suffix(".finish.log")) if run["log"] else None})
-    return {"alive": db.alive(), "pid": r["pid"] if r else None, "host": r["host"] if r else None,
+    return {"alive": runs.alive(), "pid": r["pid"] if r else None, "host": r["host"] if r else None,
             "started": r["started"] if r else None, "heartbeat": r["heartbeat"] if r else None,
-            "threads": r["threads"] if r else None, "runs": runs, "finishing": finishing,
-            "limits": db.limits(), "suspended": {str(root): sorted(held) for root, held in store.suspended().items()},
+            "threads": r["threads"] if r else None, "runs": out, "finishing": finishing,
+            "limits": runs.limits(), "suspended": {str(root): sorted(held) for root, held in store.suspended().items()},
             "exclusive": store.exclusion().table(),
-            "syncs": {str(root): task for root, task in store.syncs().items()} if hasattr(store, "syncs") else {}}
+            "syncs": {str(root): task for root, task in store.syncs().items()}}

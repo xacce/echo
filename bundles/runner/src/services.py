@@ -1,10 +1,9 @@
-"""Services: long processes a bundle keeps running beside the runner, declared in _echo/scripts/services.d/*.json as
-{"NAME": {"script": "scripts/x.py", "args": ["serve"]}}. The runner starts each when it starts, starts one that ended
-again (at most once a minute), and stops them when it stops; a service's output goes to
-_echo/tasks/runs/service-NAME.log. Only the service itself is stopped: what it started finishes on its own."""
-import json
+"""Services: long processes units keep running beside the runner, contributed to `runner:services`
+({"command": "serve", "args": [...]}: a command of the contributing unit). The runner starts each when it starts,
+starts one that ended again (at most once a minute) and stops them when it stops; a service's output goes to the
+runner's logs, service-<unit>-<id>.log. Only the service itself is stopped: what it started finishes on its own. A
+service runs on the runner's own set."""
 import subprocess
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,32 +20,26 @@ class Service:
     began: float = 0.0
 
 
-def declared(echo: Path) -> dict[str, list[str]]:
-    """NAME -> its command line, from services.d; a file that is not such JSON is skipped."""
+def declared(api) -> dict[str, list[str]]:
+    """contribution id (unit:id) -> its command line."""
     found = {}
-    folder = echo / "scripts" / "services.d"
-    for f in sorted(folder.glob("*.json")) if folder.is_dir() else []:
-        try:
-            items = json.loads(f.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            continue
-        for name, s in items.items() if isinstance(items, dict) else ():
-            if isinstance(s, dict) and isinstance(s.get("script"), str):
-                found[name] = [sys.executable, str(echo / s["script"]), *map(str, s.get("args") or [])]
+    for cid, s in api.point("runner:services").values():
+        unit = cid.split(":", 1)[0]
+        found[cid] = api.command(unit, s["command"], s.get("args") or [])
     return found
 
 
 class Services:
-    def __init__(self, root: Path, echo: Path, logs: Path, env: dict, event):
-        self.root, self.logs, self.env, self.event = root, logs, env, event
-        self.items = {name: Service(name, cmd) for name, cmd in declared(echo).items()}
+    def __init__(self, api, logs: Path, event):
+        self.api, self.logs, self.event = api, logs, event
+        self.items = {name: Service(name, cmd) for name, cmd in declared(api).items()}
 
     def start(self, s: Service) -> None:
-        s.out = open(self.logs / f"service-{s.name}.log", "a", encoding="utf-8", errors="replace")
+        s.out = open(self.logs / f"service-{s.name.replace(':', '-')}.log", "a", encoding="utf-8", errors="replace")
         s.began = time.time()
         try:
             s.proc = subprocess.Popen(s.cmd, stdout=s.out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                      cwd=self.root, env=self.env)
+                                      cwd=self.api.project.root, env=self.api.env())
         except OSError as e:
             s.out.close()
             s.proc = None
@@ -79,4 +72,3 @@ class Services:
             s.out.close()
             s.proc = None
             self.event("service-stopped", name=s.name)
-

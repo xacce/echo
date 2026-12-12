@@ -1,0 +1,39 @@
+{
+ "name": "runner",
+ "description": "Runs the released tasks with agents: one runner per clone, long sessions, each step of a task type through its unit's command on the chain's set; keeps the units' services running beside it.",
+ "api": 1,
+ "requires": {"tasks": ">=1", "agents": ">=1", "studio": ">=1", "problems": ">=1", "slots": ">=1", "catalog": ">=1"},
+ "commands": {"start": "cli:start", "stop": "cli:stop", "status": "cli:status", "log": "cli:log", "spend": "cli:spend"},
+ "points": {
+  "services": {"mode": "data",
+               "description": "A long process a unit keeps running beside the runner (ARC's system), one entry each: the runner calls `<unit> <command> [args]` of the contributing unit on its own set when it starts, again a minute after one ended, and stops it when it stops (what it started finishes on its own); its output goes to the runner's logs, service-<unit>-<id>.log.",
+               "schema": {"type": "object", "additionalProperties": false, "required": ["command"],
+                          "properties": {"command": {"type": "string", "minLength": 1},
+                                         "args": {"type": "array", "items": {"type": "string"}}}}}
+ },
+ "contrib": {
+  "tasks:live": [{"id": "live", "run": "live:snapshot"}],
+  "slots:note": [{"id": "suspended", "run": "live:slot_note"}]
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {
+              "threads": {"type": "integer", "minimum": 1, "default": 8, "description": "agent sessions and finish steps at once (each a process)"},
+              "poll_seconds": {"type": "number", "exclusiveMinimum": 0, "default": 5, "description": "the loop's pause"},
+              "stuck_minutes": {"type": "number", "exclusiveMinimum": 0, "default": 30, "description": "no activity in a session this long: stopped and continued"},
+              "command_hours": {"type": "number", "exclusiveMinimum": 0, "default": 4, "description": "one command of an agent running this long: stuck"},
+              "log_days": {"type": "number", "exclusiveMinimum": 0, "default": 30, "description": "events and ended runs older than this are deleted, with their logs"},
+              "unfinished_limit": {"type": "integer", "minimum": 1, "default": 3, "description": "sessions in a row ending with the task in work: blocked"},
+              "wait_seconds": {"type": "number", "minimum": 0, "default": 30, "description": "a prepare that asked to wait is asked again after this"},
+              "finish_minutes": {"type": "number", "exclusiveMinimum": 0, "default": 120, "description": "a finish step running longer is stopped"},
+              "limit_minutes": {"type": "number", "exclusiveMinimum": 0, "default": 15, "description": "a usage limit whose reset is not in the message rests this long"},
+              "ttl": {"type": "string", "pattern": "^\\d+(\\.\\d+)?[smh]?$", "default": "1h", "description": "claude's prompt-cache TTL (5m or 1h); a session resumed past it is a problem"},
+              "network_retries": {"type": "integer", "minimum": 0, "default": 3, "description": "a network error: the same agent continues this many times in a row"},
+              "handin_seconds": {"type": "number", "minimum": 0, "default": 60, "description": "an agent still running this long after its hand-in is stopped"}
+             }},
+  "machine": ["threads"]
+ },
+ "data": {
+  "logs": {"scope": "clone", "kind": "scratch", "format": 1}
+ }
+}

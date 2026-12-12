@@ -1,9 +1,9 @@
 {
  "name": "tasks",
- "description": "Task system: tasks with dependencies, chains, statuses and task types other units extend, findings, a log of every change, the backlog, exclusion keys.",
+ "description": "Task system: tasks with dependencies, chains, statuses and task types other units extend, findings, a log of every change, the backlog, exclusion keys, the runner's ledger of runs.",
  "api": 1,
  "requires": {"catalog": ">=1"},
- "exports": {"modules": ["store", "events", "tiers", "exclusion", "status"]},
+ "exports": {"modules": ["store", "events", "tiers", "exclusion", "status", "runs"]},
  "commands": {
   "add": "cli:add_", "spawn": "cli:spawn_", "backlog": "cli:backlog_", "show": "cli:show_", "list": "cli:list_",
   "edit": "cli:edit_", "move": "cli:move_", "release": "cli:release_", "tier-missing": "cli:tier_missing_",

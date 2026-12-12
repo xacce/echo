@@ -14,7 +14,8 @@ person trusted them, so a new `task` on either gets the context on top of its pr
 contributions (session.py; ECHO_AGENT_INDEX=prompt: a hook that does run then skips the start and prints after a
 compaction); a context that cannot be made is said in the job's log. CLAUDE_PROJECT_DIR of the session that
 started echo is not passed on: the agent's hooks find the project from their own. The agent runs on the set of
-the caller (ECHO_BUILD, ECHO_HOME): a job's `env` cannot change them.
+the caller (ECHO_BUILD, ECHO_HOME), or on the job's `build` (another set's path: the runner gives a task's chain's):
+a job's `env` cannot change them.
 `batch` prints a JSON list of {"id", "code", "seconds", "log"}; code 124 = timeout, 127 = CLI not found.
 Timeout: none by default, the agent runs to the end; a job's `timeout` (seconds) stops it earlier.
 With --check-clean DIR it fails (exit 1) when the agents changed the git working tree of DIR.
@@ -475,7 +476,7 @@ def start(api, job: dict, out) -> subprocess.Popen | None:
         out.write(f"{argv[0]}: command not found\n")
         out.flush()
         return None
-    base = api.env()
+    base = api.env(job.get("build"))
     env = {k: v for k, v in base.items() if k not in ("CLAUDE_PROJECT_DIR", INDEX_ENV)}
     env.update({"ECHO_AGENT_SESSION": job.get("session") or "", "ECHO_AGENT_RESUME": job.get("resume") or "",
                 **job.get("env", {}), JOB_ENV: job_kind(job), **({INDEX_ENV: "prompt"} if head else {}),

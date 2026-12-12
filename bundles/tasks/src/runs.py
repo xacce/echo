@@ -1,4 +1,12 @@
-"""The runner's tables, in the tasks database: the runner itself (one row), its runs, its event log."""
+"""Runs (exported): the runner's ledger in the tasks database (tables in store.SCHEMA): the one runner of the clone
+(its row: pid, heartbeat, a stop asked), its runs (a session of an agent on a task, then the task type's finish), its
+events and the agents' usage limits. Tasks owns the tables, so the hand-in, the guard against an ended run and the
+exclusion read them as its own; the runner writes them through `Runs`, any reader reads them through it too (a
+read-only store reads, never writes).
+
+A run: task, backend, model, session, chat, log, cwd, pid, build (the set it ran on), started, ended, code, state
+(running, ended, failed, stuck, limited, interrupted, cancelled, unfinished), note, finish (running, ok, failed),
+finish_started, spend (JSON, what its agent spent)."""
 import json
 import os
 import socket
@@ -6,42 +14,26 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 
-import agents
-from tasks_lib.store import Store, now
+from .store import Store, now
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS runner (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER, host TEXT, started TEXT,
-    heartbeat TEXT, threads INTEGER, stop INTEGER NOT NULL DEFAULT 0, events INTEGER);
-CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, backend TEXT, model TEXT,
-    session TEXT, chat TEXT, log TEXT, cwd TEXT, pid INTEGER, started TEXT NOT NULL, ended TEXT, code INTEGER,
-    state TEXT NOT NULL, note TEXT, finish TEXT, finish_started TEXT, spend TEXT);
-CREATE TABLE IF NOT EXISTS runner_events (id INTEGER PRIMARY KEY, time TEXT NOT NULL, task INTEGER, run INTEGER,
-    event TEXT NOT NULL, data TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS limits (backend TEXT PRIMARY KEY, until TEXT NOT NULL, note TEXT);
-"""
 DEAD_AFTER = 60  # seconds without a heartbeat: the runner is gone
 BEAT_SECONDS = 5
+DEFAULT_SLICE = 900  # ids per `IN (...)` when the connection does not say its variable limit
 
 
 def ago(iso: str | None) -> float:
-    if not iso:
+    """Seconds since an ISO time; infinite for none or one that cannot be read."""
+    try:
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds()
+    except (TypeError, ValueError):
         return float("inf")
-    return (datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds()
 
 
-class RunnerDB:
+class Runs:
     def __init__(self, store: Store):
-        self.store = store
-        self.db = store.db
-        self.db.executescript(SCHEMA)
-        have = {r["name"] for r in self.db.execute("PRAGMA table_info(runs)")}
-        with self.db:
-            for col in ("finish", "finish_started", "spend"):
-                if col not in have:  # a database made before finish ran in the background, or before spend
-                    self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
-        if "events" not in {r["name"] for r in self.db.execute("PRAGMA table_info(runner)")}:
-            with self.db:  # a database made before a restart was told from the previous runner's events
-                self.db.execute("ALTER TABLE runner ADD COLUMN events INTEGER")
+        self.store, self.db = store, store.db
+
+    # --- events ---
 
     def event(self, event: str, task: int | None = None, run: int | None = None, **data) -> None:
         with self.db:
@@ -56,9 +48,25 @@ class RunnerDB:
         return [{"time": r["time"], "task": r["task"], "run": r["run"], "event": r["event"], **json.loads(r["data"])}
                 for r in reversed(rows)]
 
+    def latest_events(self, tasks: list[int] | None, after: int | None) -> dict[int, tuple[str, str]]:
+        """Each task's latest event with an id over `after` (a runner's generation): task -> (event, data JSON)."""
+        out = {}
+        for part in self._slices(tasks):
+            q, args = "SELECT MAX(id) FROM runner_events WHERE task IS NOT NULL", []
+            if part is not None:
+                q += f" AND task IN ({','.join('?' * len(part))})"
+                args += part
+            if after is not None:
+                q += " AND id > ?"
+                args.append(after)
+            for r in self.db.execute(f"SELECT task, event, data FROM runner_events WHERE id IN ({q} GROUP BY task)",
+                                     args):
+                out[r["task"]] = (r["event"], r["data"])
+        return out
+
     # --- the one runner ---
 
-    def row(self):
+    def row(self) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM runner WHERE id=1").fetchone()
 
     def alive(self) -> bool:
@@ -81,18 +89,12 @@ class RunnerDB:
                             (os.getpid(), socket.gethostname(), t, t, threads, start_event))
         return None
 
-    def beat(self) -> bool:
-        """Heartbeat; False when a stop was asked."""
-        with self.db:
-            self.db.execute("UPDATE runner SET heartbeat=? WHERE id=1", (now(),))
-        return not self.stop_asked()
-
     def stop_asked(self) -> bool:
         r = self.row()
         return r is None or bool(r["stop"])
 
     def pulse(self) -> "Pulse":
-        return Pulse(self.db.execute("PRAGMA database_list").fetchone()["file"])
+        return Pulse(str(self.store.path))
 
     def release(self) -> None:
         with self.db:
@@ -109,40 +111,27 @@ class RunnerDB:
             self.db.execute("INSERT OR REPLACE INTO limits (backend, until, note) VALUES (?,?,?)", (backend, until, note))
 
     def limits(self) -> dict[str, str]:
-        """Backends out of their usage limit: backend -> when it resets (ISO, UTC); past ones are dropped."""
-        with self.db:
-            self.db.execute("DELETE FROM limits WHERE until <= ?", (now(),))
-        return {r["backend"]: r["until"] for r in self.db.execute("SELECT * FROM limits ORDER BY backend")}
+        """Backends out of their usage limit: backend -> when it resets (ISO, UTC); past ones are not here."""
+        return {r["backend"]: r["until"] for r in self.db.execute("SELECT * FROM limits ORDER BY backend")
+                if ago(r["until"]) < 0}
 
     # --- runs ---
 
     def add_run(self, task: int, **cols) -> int:
         with self.db:
             return self.db.execute(
-                "INSERT INTO runs (task, backend, model, session, chat, log, cwd, pid, started, state) "
-                "VALUES (?,?,?,?,?,?,?,?,?, 'running')",
+                "INSERT INTO runs (task, backend, model, session, chat, log, cwd, pid, build, started, state) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?, 'running')",
                 (task, cols.get("backend"), cols.get("model"), cols.get("session"), cols.get("chat"),
-                 cols.get("log"), cols.get("cwd"), cols.get("pid"), now())).lastrowid
+                 cols.get("log"), cols.get("cwd"), cols.get("pid"), cols.get("build"), now())).lastrowid
 
     def update_run(self, rid: int, **cols) -> None:
         with self.db:
             for k, v in cols.items():
                 self.db.execute(f"UPDATE runs SET {k}=? WHERE id=?", (v, rid))
 
-    def end_run(self, rid: int, state: str, code: int | None = None, note: str = "") -> None:
-        self.update_run(rid, ended=now(), state=state, code=code, note=note)
-        self.record_spend(rid)
-
-    def record_spend(self, rid: int) -> None:
-        """What the run's agent spent (agents.spend: tokens, cost) into the run's column `spend`, as JSON; nothing
-        when the backend tells nothing. Never fails the run: a source that cannot be read leaves its error."""
-        r = self.run(rid)
-        try:
-            spent = agents.spend(r["backend"] or "", r["session"], r["chat"], r["started"])
-        except Exception as e:  # a transcript or a database of another version: the run stands
-            spent = {"error": f"{type(e).__name__}: {e}"[:300]}
-        if spent is not None:
-            self.update_run(rid, spend=json.dumps(spent))
+    def end_run(self, rid: int, state: str, code: int | None = None, note: str = "", **cols) -> None:
+        self.update_run(rid, ended=now(), state=state, code=code, note=note, **cols)
 
     def spends(self, tasks: set[int] | None = None) -> list[dict]:
         """The runs that recorded a spend (of `tasks`, all when None), oldest first: run, task, backend, model,
@@ -165,6 +154,16 @@ class RunnerDB:
         """Runs whose session ended and whose type's `finish` has not."""
         return [dict(r) for r in self.db.execute("SELECT * FROM runs WHERE finish='running' ORDER BY id")]
 
+    def in_flight(self, tasks: list[int] | None = None) -> list[dict]:
+        """Every session and every `finish` going (of `tasks`, all when None), oldest first."""
+        out = []
+        for part in self._slices(tasks):
+            q, args = "SELECT * FROM runs WHERE (ended IS NULL OR finish='running')", ()
+            if part is not None:
+                q, args = q + f" AND task IN ({','.join('?' * len(part))})", tuple(part)
+            out += [dict(r) for r in self.db.execute(q + " ORDER BY id", args)]
+        return sorted(out, key=lambda r: r["id"])
+
     def last_run(self, task: int) -> dict | None:
         r = self.db.execute("SELECT * FROM runs WHERE task=? ORDER BY id DESC LIMIT 1", (task,)).fetchone()
         return dict(r) if r else None
@@ -178,19 +177,31 @@ class RunnerDB:
         return self.db.execute("SELECT COUNT(*) FROM runs WHERE task=? AND state=?", (task, state)).fetchone()[0]
 
     def prune(self, days: float) -> list[str]:
-        """Deletes events and ended runs older than `days`; returns the log files of the deleted runs."""
+        """Deletes events, ended runs older than `days` and past limits; returns the log files of the deleted runs."""
         cut = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
         with self.db:
             self.db.execute("DELETE FROM runner_events WHERE time < ?", (cut,))
+            self.db.execute("DELETE FROM limits WHERE until <= ?", (now(),))
             logs = [r[0] for r in self.db.execute("SELECT log FROM runs WHERE ended IS NOT NULL AND ended < ?", (cut,))
                     if r[0]]
             self.db.execute("DELETE FROM runs WHERE ended IS NOT NULL AND ended < ?", (cut,))
         return logs
 
+    def _slices(self, tasks: list[int] | None) -> list[list[int] | None]:
+        """`tasks` sliced to stay inside the connection's variable limit; [None] for all."""
+        if tasks is None:
+            return [None]
+        try:
+            size = max(1, self.db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - 8)
+        except (AttributeError, sqlite3.Error):
+            size = DEFAULT_SLICE
+        ids = sorted(tasks)
+        return [ids[i:i + size] for i in range(0, len(ids), size)]
+
 
 class Pulse:
-    """The heartbeat in a thread of its own, on a connection of its own: the loop may wait on a `prepare`, and the
-    runner must not look gone meanwhile (a second runner would take its place)."""
+    """The heartbeat in a thread of its own, on a connection of its own: the runner's loop may wait on a `prepare`,
+    and it must not look gone meanwhile (a second runner would take its place)."""
 
     def __init__(self, path: str, every: float = BEAT_SECONDS):
         self.path, self.every = path, every

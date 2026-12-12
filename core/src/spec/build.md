@@ -111,6 +111,8 @@ pass (`testkit.alone`), so a unit that leans on a tag, point or area of a unit i
 | `echo-install remove` | take echo out of the project (stores kept unless `--data`) |
 | `echo-install self <release>` | point `bin/echo-install` at a newer core |
 
+The echo repo runs its own tree's installer, no release needed: `python core/src/client.py --from . echo-install <args>` (e.g. `import --commit SHA` before echo 2's first release).
+
 Every command that changes something shows what it will do and passes the owner's gate (`api.owner_confirm`,
 api.md): `yes` typed at a terminal, or `ECHO_OWNER=1` set for it by an agent the owner told to; else it refuses. The hook dispatcher (one per git hook the core has a point for) runs `<hook>.local` first (a
 hook that was there before echo), then `_echo/client/echo.py git-hook <hook>`; without a client it does nothing.

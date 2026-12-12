@@ -220,6 +220,12 @@ class ReleaseTests(TestCase):
         self.assertIn("only the owner makes this change", r.stderr)
         self.assertFalse(self.on_origin("v0.1.0"))
 
+    def test_the_tree_runs_its_own_installer(self):
+        r = subprocess.run([sys.executable, str(self.p.root / "core/src/client.py"), "--from", str(self.p.root),
+                            "echo-install", "--help"], cwd=self.p.root, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("echo-install import", r.stdout)
+
     def test_get_echo_puts_the_release_on_a_new_machine(self):
         self.tag("0.1.0")
         self.assertEqual(self.release(), 0)

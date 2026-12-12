@@ -1,6 +1,7 @@
 """echo client: `python _echo/client/echo.py <unit> <command> [args]`. No echo code is here: this file finds the set
 the project runs on (echo.pin, or ECHO_BUILD) in ECHO_HOME and starts its core. The same file for every version.
-`echo-install` writes it; nothing else does."""
+`echo-install` writes it; nothing else does. In the echo repo, `python core/src/client.py --from <tree> <command>`
+runs the tree's echo, and `--from <tree> echo-install <args>` its installer."""
 import hashlib
 import json
 import os
@@ -50,6 +51,9 @@ def main() -> None:
             fail("usage: --from <tree> <command> [args]")
         tree = Path(argv[1]).resolve()
         load_echo(tree / "core" / "src")  # the tree's own core builds the tree
+        if argv[2:3] == ["echo-install"]:  # the tree's installer: the echo repo installs from a commit, no release
+            from echo import install
+            sys.exit(install.main(home, argv[3:]))
         from echo import boot
         sys.exit(boot.from_tree(root, tree, argv[2:]))
     build = os.environ.get("ECHO_BUILD")

@@ -12,7 +12,7 @@ from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.local import ensure_links
 from echo_lib.project import Project
-from tests.helpers import copy_of, git
+from tests.helpers import copy_of, git, older_core, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 NL = chr(10)
@@ -176,6 +176,7 @@ class SourceModuleTests(unittest.TestCase):
         self.assertEqual(source.text_for(SOURCE / "tests", "a", False), "a")  # not echo's source
 
 
+@tags("disk-mid")
 class CommitCheckTests(FromTemplate, unittest.TestCase):
     def check(self) -> tuple[int, str]:
         r = subprocess.run([sys.executable, "_echo/checks/echo_source.py"], cwd=self.root, capture_output=True,
@@ -291,9 +292,7 @@ class CommitCheckTests(FromTemplate, unittest.TestCase):
 
     def test_a_bundle_with_an_older_core_says_how_to_update_it(self):
         """The checks need echo_lib.gitinfo.worktree; an older core must say so, never show a traceback."""
-        git_info = self.root / "_echo/echo_lib/gitinfo.py"
-        git_info.write_text(git_info.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("),
-                            encoding="utf-8")
+        older_core(self.root)
         for script in ("_echo/checks/echo_source.py", "_echo/checks/core_validation.py", "_echo/checks/catalog_check.py"):
             r = subprocess.run([sys.executable, script], cwd=self.root, capture_output=True, text=True,
                                encoding="utf-8", env=env_of(self.root))
@@ -323,6 +322,7 @@ def build_slot_source(root: Path) -> None:
     build_source(root, ("core", "catalog", "tasks", "problems"))
 
 
+@tags("disk-mid")
 class SlotCheckTests(FromTemplate, unittest.TestCase):
     """The runner starts a slot's agent with ECHO_ROOT of the main checkout. A check run in the slot judges the slot,
     the pre-commit of a commit in the slot judges the slot, and the stores stay in the main checkout. The main

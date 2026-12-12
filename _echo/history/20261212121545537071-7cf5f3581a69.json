@@ -1,0 +1,8 @@
+{
+ "time": "2026-12-12T12:15:45.537071+00:00",
+ "event": "bundle_upgraded",
+ "sha": "0bd0d50bf3d246aff64fcfad6f5ed0f01307ff48",
+ "name": "slots",
+ "old": "17",
+ "new": "18"
+}

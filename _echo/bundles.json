@@ -33,10 +33,10 @@
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
    "file:knowledge/checks.md": "33010616c6be2ece",
    "file:knowledge/echo-failure.md": "a057f98022a3bb2e",
-   "file:scripts/catalog.py": "a32318f732b0924a",
+   "file:scripts/catalog.py": "fe1eae09818fcbc4",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "0bc3a76cb74c409f",
-   "file:scripts/catalog_lib/changes.py": "0f59e392e44b088b",
+   "file:scripts/catalog_lib/changes.py": "b1496084f4767a12",
    "file:scripts/catalog_lib/index.py": "84f82fb5b37196e4",
    "file:scripts/catalog_lib/knowledge.py": "c5a31c0ac6c8b99c",
    "file:scripts/catalog_lib/layout.py": "6161afe1c984e594",
@@ -56,7 +56,7 @@
    "trigger:git:pre-commit checks/catalog_check.py": "bound",
    "trigger:git:pre-commit checks/catalog_knowledge_guard.py": "bound"
   },
-  "version": "13"
+  "version": "15"
  },
  "core": {
   "includes": [],
@@ -189,12 +189,12 @@
    "file:knowledge/merging.md": "8a6c5b08e236cbd8",
    "file:knowledge/pull-requests.md": "4656b54aebf33e95",
    "file:scripts/gh_account.py": "11d20af3434c266b",
-   "file:scripts/pr.py": "878e1c7a5b837fea",
+   "file:scripts/pr.py": "40ac1fd2f7c81a4a",
    "tag:merge": "Task reviews or merges pull requests.",
    "tag:pr": "Task opens a pull request.",
    "trigger:git:pre-push checks/pr_push_guard.py": "bound"
   },
-  "version": "7"
+  "version": "8"
  },
  "problems": {
   "includes": [
@@ -232,13 +232,13 @@
    "pr"
   ],
   "items": {
-   "file:checks/slot_guard.py": "0878c22915b1b663",
+   "file:checks/slot_guard.py": "5da49eafa85690ee",
    "file:knowledge/slots.md": "64eca5b28d30850f",
-   "file:scripts/slots.py": "3d351b5a90d7340a",
+   "file:scripts/slots.py": "0042724d617e45a1",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "18"
+  "version": "19"
  },
  "studio": {
   "includes": [],

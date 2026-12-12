@@ -6,11 +6,12 @@ from unittest import mock
 
 from echo_lib.errors import EchoError, check_name, has_cyrillic
 from echo_lib import gitinfo
-from echo_lib.gitinfo import head_sha, verify_sha, worktree
+from echo_lib.gitinfo import head_sha, project_root, verify_sha, worktree
 from echo_lib.project import Dictionary, Project
-from tests.helpers import make_git_dir, make_repo
+from tests.helpers import make_git_dir, make_repo, tags
 
 
+@tags("disk-low")
 class WorktreeTests(unittest.TestCase):
     """`gitinfo.worktree`: the checkout a command runs in, never the runner's ECHO_ROOT of the main checkout."""
 
@@ -38,6 +39,39 @@ class WorktreeTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         outside = Path(tmp.name)
         self.assertEqual(worktree(outside), outside)
+
+    def test_project_root_is_the_dispatchers_directory(self):
+        """The catalog's project, handed over as ECHO_PROJECT (a nested --root inside another repository)."""
+        root = make_git_dir(self, commit=False)
+        child = root / "child"
+        (child / "_echo").mkdir(parents=True)
+        (child / "_echo/echo.py").write_text("", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"ECHO_PROJECT": str(child)}):
+            self.assertTrue(project_root(child).samefile(child))
+
+    def test_project_root_takes_an_echo_cwd_without_the_handoff(self):
+        """An older echo.py passes no ECHO_PROJECT but still starts the script in the project it serves."""
+        root = make_git_dir(self, commit=False)
+        child = root / "child"
+        (child / "_echo").mkdir(parents=True)
+        (child / "_echo/echo.py").write_text("", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"ECHO_PROJECT": ""}):
+            self.assertTrue(project_root(child).samefile(child))  # not the parent repository
+
+    def test_project_root_ignores_a_stale_handoff(self):
+        root = make_git_dir(self, commit=False)
+        child = root / "child"
+        (child / "_echo").mkdir(parents=True)
+        (child / "_echo/echo.py").write_text("", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"ECHO_PROJECT": str(root)}):  # another process's project
+            self.assertTrue(project_root(child).samefile(child))
+
+    def test_project_root_of_a_subdirectory_is_the_toplevel(self):
+        root = make_git_dir(self, commit=False)
+        sub = root / "src"
+        sub.mkdir()
+        with mock.patch.dict(os.environ, {"ECHO_PROJECT": ""}):
+            self.assertTrue(project_root(sub).samefile(root))
 
 
 class ProjectTests(unittest.TestCase):

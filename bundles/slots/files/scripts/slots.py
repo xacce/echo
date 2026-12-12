@@ -520,7 +520,11 @@ def borrow(repo: Repo, task: str, commit: str, tag: str = WORK_TAG) -> None:
     raise none_free(repo, tag, numbers, " (no free prepared slot)")
 
 
-def release(repo: Repo, n: int, force: bool, delete_branch: bool = False, expected: str | None = None) -> None:
+def release(repo: Repo, n: int, force: bool, delete_branch: bool = False, expected: str | None = None,
+            expect: tuple[str, str] | None = None) -> int:
+    """Free slot N. `expected` is the reservation id a queued release must still find (a nested writer's own id); an
+    `expect` (task, branch) names the reservation a stale caller means: another task's slot, or a free one, is left
+    untouched and reported with exit code 3. -> 0: released; 3: not that reservation (left)."""
     slot = repo.slot_state(n)
     path = repo.path(n)
     try:
@@ -531,6 +535,14 @@ def release(repo: Repo, n: int, force: bool, delete_branch: bool = False, expect
                 if not force:
                     raise SlotError(f"{e}; `release --force` discards the damaged reservation") from None
                 h = None  # --force recovers a damaged holder
+            if expect is not None:
+                if h is None:
+                    print(f"slot {n} is free, not {expect[0]} on {expect[1]}: left it")
+                    return 3
+                if (h.get("task"), h.get("branch")) != expect:
+                    print(f"slot {n} is reserved for {h.get('task')} on {h.get('branch')}, "
+                          f"not {expect[0]} on {expect[1]}: left it")
+                    return 3
             if h is None and not force:
                 raise SlotError(f"slot {n} is not reserved")
             if expected is not None and h is not None and slot.identity(h) != expected:
@@ -567,6 +579,7 @@ def release(repo: Repo, n: int, force: bool, delete_branch: bool = False, expect
             raise SlotError(str(e)) from None
     print(f"released slot {n}" + ("" if delete_branch or h is None or not h.get("branch")
                                   else f"; branch {h['branch']} kept"))
+    return 0
 
 
 def after_pr(repo: Repo) -> None:
@@ -655,6 +668,8 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("reserve"); s.add_argument("task"); s.add_argument("--branch"); s.add_argument("--base")
     s.add_argument("--detach", metavar="COMMIT"); s.add_argument("--tag")
     s = sub.add_parser("release"); s.add_argument("--slot", type=int); s.add_argument("--force", action="store_true")
+    s.add_argument("--expect-task", help="release only TASK's reservation (with --expect-branch)")
+    s.add_argument("--expect-branch", help="release only the reservation on BRANCH (with --expect-task)")
     sub.add_parser("after-pr")
     s = sub.add_parser("count"); s.add_argument("n", nargs="?", type=int)
     s = sub.add_parser("tags"); s.add_argument("tag", nargs="?"); s.add_argument("slots", nargs="?")
@@ -684,7 +699,12 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 set_count(repo, args.n)
         else:
-            release(repo, args.slot or repo.current(), args.force)
+            if (args.expect_task is None) != (args.expect_branch is None):
+                raise SlotError("give both --expect-task and --expect-branch, or neither")
+            expect = (args.expect_task, args.expect_branch) if args.expect_task is not None else None
+            code = release(repo, args.slot or repo.current(), args.force, expect=expect)
+            if code:
+                return code
     except SlotError as e:
         print(f"slots: {e}", file=sys.stderr)
         return 1

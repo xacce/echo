@@ -202,17 +202,30 @@ class StatusReporterTests(unittest.TestCase):
         self.assertIn("  Merge pull request #77 from acme/chain/login · 2001-01-04 · chain/login, not in staging",
                       lines)
 
-    def test_a_blocked_release_shows_its_reason(self):
+    def test_a_release_is_one_card_through_its_life(self):
         repo = copy_of(self, self.repo)
-        rel = add_release(repo)
-        for st in ("open", "work"):
-            self.assertEqual(echo(repo, "run", "tasks", "move", str(rel), st).returncode, 0)
-        self.assertEqual(echo(repo, "run", "tasks", "move", str(rel), "blocked",
-                              "--reason", "the tests fail at dev").returncode, 0)
-        lines, data = status(repo)
-        release = next(i for i in data["in_dev"]["staging_report"]["items"] if i["id"] == f"#{rel}")
-        self.assertEqual((release["state"], release["detail"]), ("blocked", "the tests fail at dev"))
-        self.assertNotIn(f"#{rel}", [i["id"] for i in data["in_work"]["items"]])  # matt-flow owns that card, once
+        self.assertEqual(echo(repo, "run", "tasks", "add", "A filler", "--tier", "middle").returncode, 0)
+        rel = add_release(repo)  # id 2: not the "#1" of the fixture's old commit
+        self.assertEqual(echo(repo, "run", "tasks", "release", str(rel)).returncode, 0)  # the real command
+
+        def cards(data: dict) -> list[dict]:
+            return (data["in_work"]["items"] + data["in_dev"]["items"]
+                    + data["in_dev"]["staging_report"]["items"])
+
+        def mine(data: dict) -> list[dict]:
+            return [i for i in cards(data) if i["id"] == f"#{rel}"]
+
+        lines, data = status(repo)  # open, registered as a chain
+        self.assertEqual(len(mine(data)), 1)
+        self.assertEqual(mine(data)[0]["state"], "open")
+        for st in ("work", "blocked"):
+            move = ["run", "tasks", "move", str(rel), st]
+            self.assertEqual(echo(repo, *move, *(["--reason", "the tests fail at dev"] if st == "blocked" else []))
+                             .returncode, 0)
+            lines, data = status(repo)
+            self.assertEqual(len(mine(data)), 1, st)  # never twice: the tasks reporter delegates it
+            self.assertEqual(mine(data)[0]["source"], "scripts/mattflow.py status")
+        self.assertEqual((mine(data)[0]["state"], mine(data)[0]["detail"]), ("blocked", "the tests fail at dev"))
         self.assertIn("      blocked: the tests fail at dev", lines)
 
 

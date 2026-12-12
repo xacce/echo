@@ -14,6 +14,15 @@ Three kinds of bundles, each knows only what is below it:
 | runner | tasks: dependencies, statuses, fields (agent, fallback, session); task types and their scripts | workflows, slots, git, PRs, skills |
 | a workflow (first: Matt's skills + owner check) | its task types and their scripts, its statuses, prompts, branches and PRs; its dialog builds the graph | the runner |
 
+The generic status view (`tasks_lib/status.py`) has no workflow names baked in: a workflow says how its types read
+through its own `tasks.d` — `status_steps` (a type's plain step word), `status_stages` (`work`, `dev`, `staging`),
+`status_cards` (the bundle that reports the card instead of this view), `status_work_fields` (the field a check or
+tests step names its work by) and `status_merge_fields` (the field a root follows to its merge task). The tasks
+bundle carries the defaults; a workflow overrides them in its own file. The runner's snapshot
+(`runner_lib/live.py`: runs in flight, the current wait per task, limits, alive; read only) is the public interface
+the view uses, and the runner bundle is optional: a missing or older one changes the card's line, never the tasks
+store.
+
 echo's own task tracker is the main backend: agents work only with it. External trackers (GitHub, Jira, ...)
 come later as sync and import/export.
 

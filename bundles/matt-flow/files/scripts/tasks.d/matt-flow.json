@@ -3,6 +3,9 @@
  "default_tier": {"release": "senior", "sync": "senior"},
  "exclusive": {"merge-dev": ["dev"], "post-merge-tests": ["dev"], "land": ["dev"], "release": ["dev", "staging"]},
  "hand_in": ["work", "owner-check", "chain-end", "merge-dev", "release", "sync"],
+ "status_steps": {"post-merge-tests": "tests", "land": "merge"},
+ "status_stages": {"merge-dev": "dev", "post-merge-tests": "dev", "land": "dev"},
+ "status_cards": {"release": "matt-flow"},
  "types": {
   "work": "scripts/mattflow.py",
   "tests": "scripts/mattflow.py",

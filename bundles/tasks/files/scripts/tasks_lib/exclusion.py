@@ -227,8 +227,10 @@ def build(store) -> Exclusion:
     try:
         for root, key in db.execute("SELECT root, key FROM chain_keys"):
             chain_keys.setdefault(root, set()).add(key)
-    except sqlite3.OperationalError:  # a database from before chain keys existed: nothing declares one
-        chain_keys = {}
+    except sqlite3.OperationalError as e:
+        if not (getattr(store, "readonly", False) and store.absent(e, "chain_keys")):
+            raise  # a failed read of a table that exists: scheduling must not guess over it
+        chain_keys = {}  # a read-only view of a database from before chain keys existed: nothing declares one
     if not (wf or fields or chain_keys):
         return Exclusion()
     status, types, created = {}, {}, {}

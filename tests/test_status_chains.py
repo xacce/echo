@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -95,9 +96,10 @@ def field(root: Path, task: int, key: str, value: str | None) -> None:
 
 
 def runner(root: Path, alive: bool = True) -> None:
-    """The runner's row: alive now, or gone (its heartbeat whatever it was)."""
+    """The runner's row: alive now, or gone (its heartbeat whatever it was), started after every event so far."""
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    db(root, "INSERT OR REPLACE INTO runner (id, pid, host, started, heartbeat, threads, stop) VALUES (1,?,?,?,?,?,0)",
+    db(root, "INSERT OR REPLACE INTO runner (id, pid, host, started, heartbeat, threads, stop, events) "
+             "VALUES (1,?,?,?,?,?,0,(SELECT COALESCE(MAX(id), 0) FROM runner_events))",
        (4321 if alive else None, "t", now, now, 8))
 
 
@@ -124,6 +126,18 @@ def status(root: Path, *args: str) -> tuple[list[str], dict]:
     return text.stdout.splitlines(), json.loads(data.stdout)
 
 
+@contextmanager
+def tasks_source():
+    """The tasks bundle's sources on the path, before importing them (a fresh interpreter needs this first), and
+    off again after."""
+    path = str(SOURCE / "bundles/tasks/files/scripts")
+    sys.path.insert(0, path)
+    try:
+        yield
+    finally:
+        sys.path.remove(path)
+
+
 def config() -> dict:
     return {"branches": {"dev": "dev", "staging": "main"},
             "tiers": {t: {"agent": "fake", "model": t} for t in ("junior", "middle", "senior")}}
@@ -138,6 +152,10 @@ def build(case: unittest.TestCase) -> Path:
     git(root, "init", "-q", "-b", "main")
     configure(root)
     install(SOURCE, root, ["runner"])
+    (root / "_echo/scripts/tasks.d/status-fixture.json").write_text(json.dumps({
+        "status_steps": {"post-merge-tests": "tests", "land": "merge"},
+        "status_stages": {"merge-dev": "dev", "post-merge-tests": "dev", "land": "dev"},
+        "status_cards": {"release": "matt-flow"}}), encoding="utf-8")  # the workflow's own metadata (matt-flow's)
     (root / "_echo/config.json").write_text(json.dumps(config()), encoding="utf-8")
     commit(root, "echo", {"README": "x\n"})
     git(root, "branch", "dev")
@@ -266,6 +284,28 @@ class ChainTests(unittest.TestCase):
         echo(self.repo, "run", "tasks", "chain", str(self.l), "resume")
         self.assertNotIn("suspended", "\n".join(status(self.repo)[0]))
 
+    def test_a_suspended_chain_wins_over_a_previous_wait(self):
+        waiting(self.repo, self.w, "all slots are taken")
+        r = echo(self.repo, "run", "tasks", "chain", str(self.l), "suspend")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines, data = status(self.repo)
+        self.assertEqual(self.card(data)["detail"], "ждёт: chain suspended")  # the suspension is the fact now
+        self.assertNotIn("all slots are taken", "\n".join(lines))  # not an old event beside it
+        echo(self.repo, "run", "tasks", "chain", str(self.l), "resume")  # the event is still in the table
+        self.assertIn(f"#{self.w} ждёт: all slots are taken", self.card(status(self.repo)[1])["detail"])
+
+    def test_a_pending_session_keeps_its_wait_beside_a_running_sibling(self):
+        a = make(self.repo, "Branch a", "work", "beta")
+        b = make(self.repo, "Branch b", "work", "beta")
+        end = make(self.repo, "Finish: beta", "chain-end", "beta", "--dep", str(a), "--dep", str(b))
+        self.assertEqual(echo(self.repo, "run", "tasks", "release", str(end)).returncode, 0)
+        add_run(self.repo, a)  # one branch runs
+        move(self.repo, b, "work")  # the other is a continuation waiting for a slot: still `work`
+        waiting(self.repo, b, "all slots are taken")
+        item = next(i for i in self.cards(status(self.repo)[1]) if i["id"] == f"#{end}")
+        self.assertIn(f"#{a} идёт", item["detail"])
+        self.assertIn(f"#{b} ждёт: all slots are taken", item["detail"])
+
     def test_a_chain_suspended_for_a_sync_says_which(self):
         tasks_d = self.repo / "_echo/scripts/tasks.d/sync.json"
         tasks_d.write_text(json.dumps({"types": {"sync": "scripts/none.py"},
@@ -295,15 +335,17 @@ class ChainTests(unittest.TestCase):
     def test_a_merely_open_dependency_is_still_deps_not_done(self):
         """The card's primary is always the closest runnable task, so `_why` is asked directly here: its open-dep
         branch is what a merely open or blocked dependency hits when nothing else can be chosen."""
-        sys.path.insert(0, str(SOURCE / "bundles/tasks/files/scripts"))
-        try:
+        with tasks_source():
             from tasks_lib.status import _View, _why
             from tasks_lib.store import Store as TaskStore
-        finally:
-            sys.path.pop(0)
-        store = TaskStore(self.repo)
-        view = _View(store, {"alive": True, "runs": {}, "waiting": {}}, store.suspended(), store.syncs(), None)
-        self.assertEqual(_why(view, store.brief(self.c)), f"deps not done: #{self.w}")  # #w is open, not dropped
+            store = TaskStore(self.repo)
+            try:
+                task = store.briefs([self.c])[0]
+                view = _View(store, {"alive": True, "runs": {}, "waiting": {}}, store.suspended(), store.syncs(),
+                             None, [task])
+                self.assertEqual(_why(view, task), f"deps not done: #{self.w}")  # #w is open, not dropped
+            finally:
+                store.db.close()
 
     def test_a_dropped_task_counts_in_neither(self):
         move(self.repo, self.c, "dropped")
@@ -453,12 +495,33 @@ class ChainTests(unittest.TestCase):
         item = self.card(status(self.repo)[1])
         self.assertEqual(item["detail"], "ждёт: the runner has not taken it yet")
 
+    def test_a_key_held_by_a_blocked_task_is_named(self):
+        for task in (self.w, self.c, self.t, self.e):
+            move(self.repo, task, "work")
+            move(self.repo, task, "done")
+        holder = make(self.repo, "A blocked holder", "work", None)
+        self.assertEqual(echo(self.repo, "run", "tasks", "release", str(holder)).returncode, 0)
+        field(self.repo, holder, "exclusive", "dev")
+        add_run(self.repo, holder)  # started: a blocked task keeps its keys
+        move(self.repo, holder, "blocked", "waiting for a person")
+        field(self.repo, self.m, "exclusive", "dev")
+        item = self.card(status(self.repo)[1])
+        self.assertEqual((item["state"], item["detail"]), ("merge", f"#{self.m} ждёт: dev held by #{holder}"))
+
+    def test_a_fast_restart_does_not_revive_the_previous_wait(self):
+        waiting(self.repo, self.w, "all slots are taken")  # the previous runner's event, in the same second
+        runner(self.repo)  # restarted now: the event id boundary is taken from this moment
+        self.assertEqual(self.card(status(self.repo)[1])["detail"], "ждёт: the runner has not taken it yet")
+        waiting(self.repo, self.w, "a fresh wait")  # after the restart: this one is current
+        self.assertEqual(self.card(status(self.repo)[1])["detail"], f"#{self.w} ждёт: a fresh wait")
+
     def test_stale_waits_are_not_current_ones(self):
         # an old runner generation, an expired limit, a started task and a dropped one keep their old events: none
         # of them is a wait now
         old = make(self.repo, "Old generation", "work", None)
         self.assertEqual(echo(self.repo, "run", "tasks", "release", str(old)).returncode, 0)
-        waiting(self.repo, old, "all slots are taken", when="2000-01-01T00:00:00+00:00")  # another generation
+        waiting(self.repo, old, "all slots are taken")  # the previous runner's event
+        runner(self.repo)  # restarted after it: the event id boundary leaves it behind
         waiting(self.repo, self.w, "claude: usage limit until 2000-01-01T00:00:00+00:00")  # reset since
         limit(self.repo, "claude", "2000-01-01T00:00:00+00:00")
         started = make(self.repo, "Started", "work", None)
@@ -521,6 +584,17 @@ class ChainTests(unittest.TestCase):
                          "ждёт: the runner runs, but its runs cannot be read: upgrade the runner bundle")
         self.assertIn("  -> held: the runner runs, but its runs cannot be read: upgrade the runner bundle", lines)
 
+    def test_a_stopped_runner_with_an_old_schema_is_stopped(self):
+        runner(self.repo, alive=False)
+        db(self.repo, "DROP TABLE runs")
+        db(self.repo, "CREATE TABLE runs (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, backend TEXT, model TEXT, "
+                      "session TEXT, chat TEXT, log TEXT, cwd TEXT, pid INTEGER, started TEXT NOT NULL, ended TEXT, "
+                      "code INTEGER, state TEXT NOT NULL, note TEXT)")
+        lines, data = status(self.repo)
+        # a stopped runner is never described as one whose runs are merely unavailable
+        self.assertEqual(self.card(data)["detail"], "ждёт: the runner is not running")
+        self.assertIn("  -> held: the runner is not running", lines)
+
     def test_a_bad_waiting_event_is_skipped_and_the_good_one_shows(self):
         db(self.repo, "INSERT INTO runner_events (time, task, event, data) VALUES (?,?, 'waiting', 'null')",
            (datetime.now(timezone.utc).isoformat(timespec="seconds"), self.w))
@@ -554,8 +628,6 @@ class ScopeAndHistoryTests(unittest.TestCase):
         cls.template = template_of(cls, build)
 
     def test_an_empty_report_does_not_walk_the_history(self):
-        from tasks_lib.status import report
-        from tasks_lib.store import Store as TaskStore
         repo = copy_of(self, self.template)
         runner(repo)
         db(repo, "UPDATE tasks SET status='done'")  # the fixture's chain is over: nothing is in work
@@ -567,22 +639,84 @@ class ScopeAndHistoryTests(unittest.TestCase):
                                  [(1000 + i, f"old {i}") for i in range(300)])  # 300 finished tasks more
         finally:
             conn.close()
-        sys.path.insert(0, str(SOURCE / "bundles/tasks/files/scripts"))
-        try:
+        with tasks_source():
+            from tasks_lib.status import report
+            from tasks_lib.store import Store as TaskStore
             store = TaskStore(repo, scoped=False)
-            count = 0
+            try:
+                count = 0
 
-            def traced(sql: str) -> None:
-                nonlocal count
-                count += 1
+                def traced(sql: str) -> None:
+                    nonlocal count
+                    count += 1
 
-            store.db.set_trace_callback(traced)
-            report(store, live={"alive": True, "runs": {}, "waiting": {}, "limits": {}})
-            store.db.set_trace_callback(None)
-            self.assertLess(count, 60, f"{count} statements for an empty view")
-            self.assertFalse(store.db.in_transaction)
+                store.db.set_trace_callback(traced)
+                report(store, live={"alive": True, "runs": {}, "waiting": {}, "limits": {}})
+                store.db.set_trace_callback(None)
+                self.assertLess(count, 60, f"{count} statements for an empty view")
+                self.assertFalse(store.db.in_transaction)
+            finally:
+                store.db.close()
+
+    def test_a_low_variable_limit_does_not_lose_runs(self):
+        repo = copy_of(self, self.template)
+        runner(repo)
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        conn = sqlite3.connect(repo / "_echo/tasks/tasks.db", timeout=20)
+        ids = set()
+        try:
+            with conn:
+                for i in range(120):
+                    tid = 2000 + i
+                    ids.add(tid)
+                    conn.execute("INSERT INTO tasks (id, type, title, status, created, updated) "
+                                 "VALUES (?, 'work', ?, 'open', ?, ?)", (tid, f"unit {i}", now, now))
+                    conn.execute("INSERT INTO runs (task, backend, model, started, state) "
+                                 "VALUES (?, 'claude', 'sonnet', ?, 'running')", (tid, now))
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 50)
+            sys.path.insert(0, str(repo / "_echo/scripts"))
+            try:
+                from runner_lib.live import snapshot
+            finally:  # the module stays; the path entry does not
+                sys.path.remove(str(repo / "_echo/scripts"))
+            data = snapshot(conn, ids)
+            self.assertEqual(len(data["runs"]), len(ids), "a slice over the limit lost runs")
         finally:
-            sys.path.pop(0)
+            conn.close()
+
+    def test_a_broken_read_fails_closed_and_an_absent_legacy_table_does_not(self):
+        repo = copy_of(self, self.template)
+        db(repo, "DROP TABLE syncs")  # a table this old database never had
+        with tasks_source():
+            from tasks_lib.store import Store as TaskStore
+            read_only = TaskStore(repo, readonly=True)
+            try:
+                self.assertEqual(read_only.syncs(), {})  # the read-only view reads it as empty
+            finally:
+                read_only.db.close()
+            writable = TaskStore(repo)  # its schema makes the table: an old database is upgraded on open
+            try:
+                self.assertEqual(writable.syncs(), {})
+            finally:
+                writable.db.close()
+        db(repo, "DROP TABLE syncs")
+        db(repo, "CREATE TABLE syncs (root INTEGER)")  # it exists, but not as this code reads it
+        with tasks_source():
+            from tasks_lib.store import Store as TaskStore
+            read_only, writable = TaskStore(repo, readonly=True), TaskStore(repo)
+            try:
+                for store in (read_only, writable):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        store.syncs()  # a broken read is a fault even in the read-only view
+            finally:
+                read_only.db.close()
+                writable.db.close()
+
+    def test_an_absent_chains_table_reads_tasks_as_standalone(self):
+        repo = copy_of(self, self.template)
+        db(repo, "DROP TABLE chains")
+        _, data = status(repo)  # no chains table: every open task is its own unit
+        self.assertIn(f"#{by_title(repo)[TITLES[0]]}", [i["id"] for i in data["in_work"]["items"]])
 
 
 class NoRunnerTests(unittest.TestCase):
@@ -593,6 +727,8 @@ class NoRunnerTests(unittest.TestCase):
         git(root, "init", "-q", "-b", "main")
         configure(root)
         install(SOURCE, root, ["tasks"])  # the tasks bundle alone: no runner_lib
+        (root / "_echo/scripts/tasks.d/status-fixture.json").write_text(
+            json.dumps({"status_cards": {"release": "matt-flow"}}), encoding="utf-8")  # a workflow's mapping
         (root / "_echo/config.json").write_text(json.dumps(config()), encoding="utf-8")
         commit(root, "echo", {"README": "x\n"})
         return root
@@ -620,11 +756,21 @@ class NoRunnerTests(unittest.TestCase):
     def test_a_release_is_a_staging_card_when_no_workflow_owns_it(self):
         root = self.project()
         rel = make(root, "Release", "release", None)
-        move(root, rel, "open")
+        self.assertEqual(echo(root, "run", "tasks", "release", str(rel)).returncode, 0)
         _, data = status(root)
         staging = data["in_dev"]["staging_report"]["items"]
         self.assertEqual([i["id"] for i in staging], [f"#{rel}"])
         self.assertEqual(data["in_work"]["items"], [])
+
+    def test_a_workflow_without_its_reporter_does_not_swallow_the_release(self):
+        root = self.project()
+        record = json.loads((root / "_echo/bundles.json").read_text(encoding="utf-8"))
+        record["matt-flow"] = {"version": "1", "includes": [], "items": {}}  # installed, no echo:status binding
+        (root / "_echo/bundles.json").write_text(json.dumps(record), encoding="utf-8")
+        rel = make(root, "Release", "release", None)
+        self.assertEqual(echo(root, "run", "tasks", "release", str(rel)).returncode, 0)
+        _, data = status(root)
+        self.assertEqual([i["id"] for i in data["in_dev"]["staging_report"]["items"]], [f"#{rel}"])
 
 
 class NoDbTests(unittest.TestCase):

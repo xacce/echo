@@ -9,5 +9,10 @@
   ["blocked", "open"], ["blocked", "repeat"],
   ["draft", "closed"], ["closed", "draft"],
   ["*", "dropped"], ["dropped", "draft"], ["dropped", "open"]
- ]
+ ],
+ "status_steps": {"task": "work", "work": "work", "tests": "tests", "tests-slow": "tests", "owner-check": "owner check",
+                  "chain-end": "hand-in", "merge-dev": "merge", "release": "release", "sync": "sync"},
+ "status_stages": {"release": "staging"},
+ "status_work_fields": ["work"],
+ "status_merge_fields": ["merge"]
 }

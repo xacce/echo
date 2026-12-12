@@ -9,41 +9,20 @@ tasks alone still gives it one there.
 The task store gives the units, their statuses, deps, suspension, exclusion keys and PR fields; what runs and why a
 step waits come from the runner's tables in the same database through `runner_lib.live` (bundle runner, when it is
 installed). Read only: the reporter's store is opened without a write (see `Store(readonly=True)`), so a status run
-writes nothing; a database from before a table existed reads that table as empty.
+writes nothing; a database from before a table existed reads that table as empty (a table that exists but fails is a
+problem, never an empty view).
 
-The workflow-specific part is the three tables at the top: a task type's plain step word, its stage, and the bundle
-that gives a type its card instead of this one. They are kept together so a workflow's rename or new phase is changed
-with it, never scattered through the view.
+A workflow says how its types read through its `tasks.d` (`status_steps`, `status_stages`, `status_cards`,
+`status_work_fields`, `status_merge_fields`); the tasks bundle carries the generic defaults. This view has no names
+of a workflow baked in: a renamed type, a new phase or a card another reporter owns is a tasks.d entry.
 """
 import json
 import sqlite3
 
 from .store import FINISHED, POOL, Store
 
-# --- the workflow's task types as this generic view reads them: one place --------------------------------------
-STEP_WORDS = {
-    "task": "work",
-    "work": "work",
-    "tests": "tests",
-    "tests-slow": "tests",
-    "owner-check": "owner check",
-    "chain-end": "hand-in",
-    "merge-dev": "merge",
-    "post-merge-tests": "tests",
-    "land": "merge",
-    "release": "release",
-    "sync": "sync",
-}
-STAGE_WORDS = {  # the merge into dev, all its phases, and the release: not block 1
-    "merge-dev": "dev",
-    "post-merge-tests": "dev",
-    "land": "dev",
-    "release": "staging",
-}
-CARD_OWNERS = {"release": "matt-flow"}  # that bundle's own echo:status report gives this type its card
-WORK_FIELD = "work"  # a check or tests task names the work it is about: its PR is the unit's while it is the step
 RUNNING = ("work", "repeat")  # a step started and not ended (its session or its finish may be between runs)
-WAITING = (POOL, "repeat")  # the runner may take it now: a reason it has not is current (a started one is not)
+WAITING = (POOL, *RUNNING)  # a current wait is worth showing whatever the status: reasons filter the rest
 
 
 def _text(value) -> str:
@@ -84,12 +63,15 @@ def _missing_view(store: Store, bundles: dict) -> str:
     return "the runner view could not be read (`runner_lib/live.py`): see `run problems`"
 
 
-def _optional(read, default):
-    """`read()` or `default` when the database is older than the table it reads (the reporter writes nothing)."""
+def _absent(read, table: str, default):
+    """`read()` or `default` when the database is older than `table` (the reporter writes nothing). Any other read
+    error is a fault of a table that exists: raised, so the block names it instead of hiding active work."""
     try:
         return read()
-    except sqlite3.Error:
-        return default
+    except sqlite3.OperationalError as e:
+        if Store.absent(e, table):
+            return default
+        raise
 
 
 def _snapshot(db, ids: set[int]):
@@ -115,17 +97,24 @@ def _short(text, limit: int = 120) -> str:
 
 
 class _View:
-    """The store's current facts as the cards share them: a status is read once, the suspension map and its syncs
-    are explained in one place, the exclusion view says who holds a key."""
+    """The store's current facts as the cards share them: a status comes from the briefs already read (a dep outside
+    the unit is asked once), the suspension map and its syncs are explained in one place, the exclusion view says
+    who holds a key, and the workflow's own type words/stages/fields are read once."""
 
     def __init__(self, store: Store, live: dict, suspended: dict[int, set[int]], syncs: dict[int, int],
-                 exclusion):
+                 exclusion, tasks: list[dict]):
         self.store = store
         self.live = live
         self.suspended = suspended
         self.syncs = syncs
         self.exclusion = exclusion
-        self._status: dict[int, str | None] = {}
+        workflow = store.workflow
+        self.steps = workflow.status_steps
+        self.stages = workflow.status_stages
+        self.cards = workflow.status_cards
+        self.work_fields = workflow.status_work_fields or ("work",)
+        self.merge_fields = workflow.status_merge_fields or ("merge",)
+        self._status: dict[int, str | None] = {t["id"]: t["status"] for t in tasks}
 
     def status(self, tid: int) -> str | None:
         if tid not in self._status:
@@ -175,17 +164,15 @@ def _task(unit: dict, ref) -> dict | None:
 
 
 def _units(store: Store) -> list[dict]:
-    """Every unit in flight: a released chain as its root and its tasks, then every task outside any chain.
-    [{root, tasks, released}]."""
+    """Every unit in flight: a released chain as its root and its tasks, then every task outside any chain (their
+    briefs read in one batch). [{root, tasks, released}]."""
     units, in_chain = [], set()
-    for root in store.live_chains():
+    for root in _absent(store.live_chains, "chains", []):
         ids = sorted(store.members(root))
         in_chain |= set(ids)
         units.append({"root": root, "tasks": store.briefs(ids), "released": True})
-    for tid in _optional(store.active, []):
-        if tid in in_chain:
-            continue
-        units.append({"root": tid, "tasks": store.briefs([tid]), "released": False})
+    rest = [tid for tid in store.active() if tid not in in_chain]
+    units += [{"root": task["id"], "tasks": [task], "released": False} for task in store.briefs(rest)]
     return [u for u in units if u["tasks"]]
 
 
@@ -193,7 +180,7 @@ def _root(unit: dict) -> dict:
     return _task(unit, unit["root"]) or unit["tasks"][0]
 
 
-def _unit_chain(unit: dict) -> str | None:
+def _unit_chain(view: _View, unit: dict) -> str | None:
     """The unit's branch: the root's own field, else along its merge lineage (land -> merge-dev), never a member's
     that came in from another chain. A task outside any chain has none: it is its own unit."""
     if not unit["released"]:
@@ -204,15 +191,17 @@ def _unit_chain(unit: dict) -> str | None:
         chain = _text(task["fields"].get("chain"))
         if chain:
             return chain
-        task = _task(unit, task["fields"].get("merge"))
+        merge = next((task["fields"].get(name) for name in view.merge_fields if task["fields"].get(name)), None)
+        task = _task(unit, merge)
     return None
 
 
-def _chain_end(unit: dict) -> dict | None:
+def _chain_end(view: _View, unit: dict) -> dict | None:
     """The unit's chain-end: the one the root's merge task depends on (its PR is the one into dev), not simply the
     first one in the unit (a prerequisite chain's chain-end is not this unit's)."""
     root = _root(unit)
-    merge = _task(unit, root["fields"].get("merge"))
+    merge = next((_task(unit, root["fields"].get(name)) for name in view.merge_fields
+                  if _task(unit, root["fields"].get(name)) is not None), None)
     if merge is None and root["type"] == "merge-dev":
         merge = root
     if merge is not None:
@@ -240,11 +229,14 @@ def _name(unit: dict, chain: str | None) -> str:
     return title if name == title else f"{name} · {title}"
 
 
-def _link(unit: dict, primary: dict | None) -> str:
+def _link(view: _View, unit: dict, primary: dict | None) -> str:
     """The unit's PR: the step's own, the work a check/tests step is about, the chain-end's (the PR into dev), the
     root's. Another task's PR is never the unit's: an empty link stays empty until one of those opens its PR."""
-    work = _task(unit, primary["fields"].get(WORK_FIELD)) if primary is not None else None
-    for task in (primary, work, _chain_end(unit), _root(unit)):
+    work = None
+    if primary is not None:
+        work = next((_task(unit, primary["fields"].get(name)) for name in view.work_fields
+                     if _task(unit, primary["fields"].get(name)) is not None), None)
+    for task in (primary, work, _chain_end(view, unit), _root(unit)):
         if task is not None:
             link = _pr(task)
             if link:
@@ -279,7 +271,7 @@ def _primary(view: _View, tasks: list[dict], runs: dict) -> dict | None:
 
 def _blocked_reason(store: Store, tid: int) -> str:
     """The reason of the task's last move to blocked, its first line; "" when none was written."""
-    for entry in reversed(_optional(lambda: store.log(tid), [])):
+    for entry in reversed(_absent(lambda: store.log(tid), "log", [])):
         if entry.get("event") == "moved" and entry.get("new") == "blocked":
             return _short(entry.get("reason"))
     return ""
@@ -288,15 +280,19 @@ def _blocked_reason(store: Store, tid: int) -> str:
 def _waiters(view: _View, unit: dict) -> list[tuple[dict, str]]:
     """The tasks the runner could act on now that are waiting, each with its current reason: a free exclusion key
     held by someone, or the runner's own last reason (a slot, a usage limit). A downstream task merely queued
-    behind its deps, a started one between runs, and a finished one are not waiting now."""
+    behind its deps, a started one between runs, a suspended chain and a finished one are not waiting now: the
+    suspension is a fact of its own (it wins over an older wait), and a run stays on the line instead."""
     if not view.live.get("alive"):
         return []
     running = view.live.get("runs", {})
     out = []
     for task in sorted(unit["tasks"], key=lambda t: t["id"]):
-        if task["status"] not in WAITING or task["id"] in running or not view.deps_done(task):
+        tid = task["id"]
+        if task["status"] not in WAITING or tid in running or not view.deps_done(task):
             continue
-        reason = view.exclusion_wait(task["id"]) or view.runner_wait(task["id"])
+        if view.suspended_root(tid) is not None:  # suspended: the chain's state is the current fact, not an old wait
+            continue
+        reason = view.exclusion_wait(tid) or view.runner_wait(tid)
         if reason:
             out.append((task, reason))
     return out
@@ -320,6 +316,8 @@ def _why(view: _View, task: dict) -> str:
         return "deps not done: " + ", ".join(f"#{d}" for d in open_deps)
     if view.live.get("view"):
         return view.live["view"]
+    if not view.live.get("alive"):
+        return "the runner is not running"  # stopped: its old runs are not "runs that cannot be read"
     if view.live.get("runs_unavailable"):
         return "the runner runs, but its runs cannot be read: upgrade the runner bundle"
     key = view.exclusion_wait(task["id"])
@@ -328,8 +326,6 @@ def _why(view: _View, task: dict) -> str:
     runner = view.runner_wait(task["id"])
     if runner:
         return runner
-    if not view.live.get("alive"):
-        return "the runner is not running"
     if view.status(task["id"]) in RUNNING:
         return "waits for the runner to continue it"
     return "the runner has not taken it yet"
@@ -355,17 +351,28 @@ def _now(view: _View, tasks: list[dict], primary: dict | None, waiters: list[tup
         return "done", ""
     if not parts:
         parts.append("ждёт: " + _why(view, primary))
-    return STEP_WORDS.get(primary["type"], primary["type"]), " · ".join(parts)
+    return view.steps.get(primary["type"], primary["type"]), " · ".join(parts)
 
 
-def _stage(primary: dict | None, unit: dict, bundles: dict) -> str | None:
-    """The stage the card goes under; None when another bundle owns it (a release with matt-flow installed)."""
+def _owns(store: Store, owner: str, bundles: dict) -> bool:
+    """That bundle is installed and binds its own `echo:status` reporter: an older install without the binding must
+    not swallow a card this view can give."""
+    record = bundles.get(owner)
+    if not isinstance(record, dict):
+        return False
+    return any(k.startswith("trigger:echo:status ") and v == "bound"
+               for k, v in (record.get("items") or {}).items())
+
+
+def _stage(view: _View, primary: dict | None, bundles: dict) -> str | None:
+    """The stage the card goes under; None when the workflow's own bound reporter owns the card (a release with
+    matt-flow installed and reporting). A release root is delegated too, registered in `chains` or not."""
     if primary is None:
         return "work"
-    owner = CARD_OWNERS.get(primary["type"])
-    if owner and owner in bundles and not unit["released"]:
+    owner = view.cards.get(primary["type"])
+    if owner and _owns(view.store, owner, bundles):
         return None
-    return STAGE_WORDS.get(primary["type"], "work")
+    return view.stages.get(primary["type"], "work")
 
 
 def _holds(view: _View, unit: dict, chain: str | None, waiters: list[tuple[dict, str]]) -> list[str]:
@@ -392,37 +399,37 @@ def _holds(view: _View, unit: dict, chain: str | None, waiters: list[tuple[dict,
 
 
 def _stage_holds(live: dict) -> list[str]:
-    """What keeps the stage's steps from running at all: no runner view, runs that cannot be read, a stopped
-    runner. A reason for one task is on that unit's card, with its id."""
+    """What keeps the stage's steps from running at all: no runner view, a stopped runner, runs that cannot be read.
+    One decision, in one order: a stopped runner is never described as one whose details are merely unavailable."""
     if live.get("view"):
         return [live["view"]]
-    if live.get("runs_unavailable"):
-        return ["the runner runs, but its runs cannot be read: upgrade the runner bundle"]
     if not live.get("alive"):
         return ["the runner is not running"]
+    if live.get("runs_unavailable"):
+        return ["the runner runs, but its runs cannot be read: upgrade the runner bundle"]
     return []
 
 
 def _report(store: Store, live: dict | None) -> list[dict]:
     bundles = _bundles(store)
-    suspended = _optional(store.suspended, {})
-    syncs = _optional(store.syncs, {})
-    exclusion = _optional(store.exclusion, None)
+    suspended = store.suspended()
+    syncs = store.syncs()
+    exclusion = store.exclusion()
     units = _units(store)
     if live is None:
         ids = {t["id"] for unit in units for t in unit["tasks"]}
         live = _snapshot(store.db, ids) or {"alive": False, "runs": {}, "waiting": {}, "limits": {},
                                             "view": _missing_view(store, bundles)}
-    view = _View(store, live, suspended, syncs, exclusion)
+    view = _View(store, live, suspended, syncs, exclusion, [t for unit in units for t in unit["tasks"]])
     stages: dict[str, list[dict]] = {"work": [], "dev": [], "staging": []}
     holds: dict[str, list[str]] = {"work": [], "dev": [], "staging": []}
     for unit in units:
         runs = live.get("runs", {}) if live.get("alive") else {}
         primary = _primary(view, unit["tasks"], runs)
-        stage = _stage(primary, unit, bundles)
+        stage = _stage(view, primary, bundles)
         if stage is None:
             continue
-        chain = _unit_chain(unit)
+        chain = _unit_chain(view, unit)
         waiters = _waiters(view, unit)
         state, detail = _now(view, unit["tasks"], primary, waiters)
         done, total = _done_total(unit["tasks"])
@@ -430,7 +437,7 @@ def _report(store: Store, live: dict | None) -> list[dict]:
                 "state": state, "detail": detail}
         if _text(chain):
             item["branch"] = chain
-        link = _link(unit, primary)
+        link = _link(view, unit, primary)
         if link:
             item["link"] = link
         stages[stage].append(item)

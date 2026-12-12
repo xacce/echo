@@ -11,7 +11,7 @@ from tasks_lib.store import Store, now
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runner (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER, host TEXT, started TEXT,
-    heartbeat TEXT, threads INTEGER, stop INTEGER NOT NULL DEFAULT 0);
+    heartbeat TEXT, threads INTEGER, stop INTEGER NOT NULL DEFAULT 0, events INTEGER);
 CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, backend TEXT, model TEXT,
     session TEXT, chat TEXT, log TEXT, cwd TEXT, pid INTEGER, started TEXT NOT NULL, ended TEXT, code INTEGER,
     state TEXT NOT NULL, note TEXT, finish TEXT, finish_started TEXT, spend TEXT);
@@ -39,6 +39,9 @@ class RunnerDB:
             for col in ("finish", "finish_started", "spend"):
                 if col not in have:  # a database made before finish ran in the background, or before spend
                     self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
+        if "events" not in {r["name"] for r in self.db.execute("PRAGMA table_info(runner)")}:
+            with self.db:  # a database made before a restart was told from the previous runner's events
+                self.db.execute("ALTER TABLE runner ADD COLUMN events INTEGER")
 
     def event(self, event: str, task: int | None = None, run: int | None = None, **data) -> None:
         with self.db:
@@ -70,8 +73,12 @@ class RunnerDB:
             if r is not None and r["pid"] is not None and ago(r["heartbeat"]) < DEAD_AFTER:
                 return f"a runner is already running: pid {r['pid']} on {r['host']}, since {r['started']}"
             t = now()
-            self.db.execute("INSERT OR REPLACE INTO runner (id, pid, host, started, heartbeat, threads, stop) "
-                            "VALUES (1,?,?,?,?,?,0)", (os.getpid(), socket.gethostname(), t, t, threads))
+            # The event id at this start: a restart in the same second must not read the previous runner's waits as
+            # its own (the time has seconds, the id does not).
+            start_event = self.db.execute("SELECT COALESCE(MAX(id), 0) FROM runner_events").fetchone()[0]
+            self.db.execute("INSERT OR REPLACE INTO runner (id, pid, host, started, heartbeat, threads, stop, events) "
+                            "VALUES (1,?,?,?,?,?,0,?)",
+                            (os.getpid(), socket.gethostname(), t, t, threads, start_event))
         return None
 
     def beat(self) -> bool:

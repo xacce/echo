@@ -113,7 +113,12 @@ class Workflow:
     those exclusion keys (its tasks' own field `exclusive` adds to them). A type in `hand_in` has a `finish` that knows
     the hand-in: its agent's move to done in a runner run hands the task in, done when the finish passed; any other
     type is moved to done by its agent, then its finish runs (a finish gated on the status done would pass a hand-in
-    in work)."""
+    in work).
+
+    A workflow also says how the generic `echo status` view reads its types, in its own tasks.d (the tasks bundle
+    gives the defaults): `status_steps` {TYPE: plain word}, `status_stages` {TYPE: work|dev|staging},
+    `status_cards` {TYPE: the bundle that reports its card}, `status_work_fields` and `status_merge_fields` (the
+    fields by which a step names its work and a root its merge task)."""
 
     def __init__(self, files: list[Path]):
         self.statuses: list[str] = []
@@ -123,6 +128,11 @@ class Workflow:
         self.default_tier: dict[str, str] = {}
         self.hand_in: set[str] = set()
         self.exclusive: dict[str, list[str]] = {}
+        self.status_steps: dict[str, str] = {}
+        self.status_stages: dict[str, str] = {}
+        self.status_cards: dict[str, str] = {}
+        self.status_work_fields: list[str] = []
+        self.status_merge_fields: list[str] = []
         for f in sorted(files):
             try:
                 d = json.loads(f.read_text(encoding="utf-8-sig"))
@@ -134,6 +144,15 @@ class Workflow:
                 self.own_model |= set(d.get("own_model", []))
                 self.default_tier.update(d.get("default_tier", {}))
                 self.hand_in |= set(d.get("hand_in", []))
+                self.status_steps.update(d.get("status_steps", {}))
+                self.status_stages.update(d.get("status_stages", {}))
+                self.status_cards.update(d.get("status_cards", {}))
+                for name in d.get("status_work_fields", []):
+                    if name not in self.status_work_fields:
+                        self.status_work_fields.append(name)
+                for name in d.get("status_merge_fields", []):
+                    if name not in self.status_merge_fields:
+                        self.status_merge_fields.append(name)
                 for type_, keys in d.get("exclusive", {}).items():
                     for k in keys:
                         if excl.key_problem(k):
@@ -163,6 +182,7 @@ class Store:
         (`ECHO_TASK_SCOPE`); a person's view passes False."""
         self.main = main
         self.echo = main / "_echo"
+        self.readonly = readonly
         d = self.echo / "tasks"
         if readonly:
             self.db = sqlite3.connect(f"{(d / 'tasks.db').as_uri()}?mode=ro", uri=True, timeout=2)
@@ -336,11 +356,13 @@ class Store:
         return roots[0]
 
     def syncs(self) -> dict[int, int]:
-        """The chains being synced: root -> its sync task. A database from before syncs existed (a first status after
-        the upgrade, read only) has no table: nothing is being synced."""
+        """The chains being synced: root -> its sync task. A read-only view of a database from before syncs existed
+        (a first status after the upgrade) has no table: nothing is being synced. A writable store raises."""
         try:
             return {r[0]: r[1] for r in self.db.execute("SELECT root, task FROM syncs ORDER BY root")}
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as e:
+            if not (self.readonly and self.absent(e, "syncs")):
+                raise
             return {}
 
     def check_sync(self, tid: int) -> int:
@@ -458,13 +480,22 @@ class Store:
         with self.db:
             self._log(tid, "started", run=run)
 
+    @staticmethod
+    def absent(error: Exception, *tables: str) -> bool:
+        """The error is exactly a table this older database has not made yet (`no such table: joined`), never a
+        failed read of one that exists: a wrong column is a fault to raise, not to read as empty."""
+        text = str(error)
+        return "no such table" in text and any(f"no such table: {t}" in text for t in tables)
+
     def members(self, root: int) -> set[int]:
-        """The tasks of the chain: the root, what it depends on, and what joined it while it was dynamic. A database
-        written before `joined` existed (a first status after the upgrade, read only) has no such table: nothing
-        joined then."""
+        """The tasks of the chain: the root, what it depends on, and what joined it while it was dynamic. A read-only
+        view of a database written before `joined` existed (a first status after the upgrade) has no such table:
+        nothing joined then. A writable store raises: scheduling must not guess over a broken read."""
         try:
             joined = {r[0] for r in self.db.execute("SELECT task FROM joined WHERE root=?", (root,))}
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as e:
+            if not (self.readonly and self.absent(e, "joined")):
+                raise
             joined = set()
         return {root} | self._ancestors(root) | joined
 
@@ -482,10 +513,12 @@ class Store:
 
     def suspended(self) -> dict[int, set[int]]:
         """The chains going that are suspended: root -> every task of the chain (the root and what it depends on). A
-        database from before suspension existed (a first status after the upgrade, read only) has no table: none."""
+        read-only view of a database from before suspension existed has no table: none. A writable store raises."""
         try:
             roots = [r[0] for r in self.db.execute("SELECT root FROM suspended ORDER BY root")]
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as e:
+            if not (self.readonly and self.absent(e, "suspended")):
+                raise
             return {}
         if not roots:
             return {}
@@ -749,13 +782,11 @@ class Store:
                     changed = True
 
     def _ancestors(self, tid: int) -> set[int]:
-        seen, todo = set(), [tid]
-        while todo:
-            for (d,) in self.db.execute("SELECT on_task FROM deps WHERE task=?", (todo.pop(),)):
-                if d not in seen:
-                    seen.add(d)
-                    todo.append(d)
-        return seen
+        """Everything `tid` depends on, however deep, in one recursive read."""
+        rows = self.db.execute(
+            "WITH RECURSIVE a(id) AS (SELECT ? UNION SELECT d.on_task FROM deps d JOIN a ON d.task = a.id) "
+            "SELECT id FROM a", (tid,)).fetchall()
+        return {r[0] for r in rows} - {tid}
 
     def field(self, tid: int, key: str, value=None, remove: bool = False) -> None:
         self._writable(tid)
@@ -873,19 +904,18 @@ class Store:
             (POOL, *CANDIDATE_STATUSES, BACKLOG)).fetchall()
         return [r[0] for r in rows if vis is None or r[0] in vis]
 
-    def brief(self, tid: int) -> dict:
-        """A task as a status reporter reads many: id, type, title, status, fields, deps, backlog, without sections,
-        findings or the log (what `get` adds for a person reading one task)."""
-        return self.briefs([tid])[0]
-
     def briefs(self, tids) -> list[dict]:
-        """`brief` for many tasks in a handful of reads: the status view walks a chain, not each task with its own
-        four queries."""
+        """The status view's projection for many tasks in a handful of reads: a chain is walked, not each task with
+        its own four queries. Slices stay inside the connection's variable limit (a huge dynamic chain)."""
         tids = list(tids)
         if not tids:
             return []
-        if len(tids) > 900:  # a chain longer than SQLite's parameters: read it in slices, in id order
-            return [row for i in range(0, len(tids), 900) for row in self.briefs(tids[i:i + 900])]
+        try:
+            size = max(1, self.db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - 8)
+        except (AttributeError, sqlite3.Error):
+            size = 900
+        if len(tids) > size:  # SQLite's parameter limit: read it in slices, in id order
+            return [row for i in range(0, len(tids), size) for row in self.briefs(tids[i:i + size])]
         vis = self.readable()
         marks = ",".join("?" * len(tids))
         rows = [r for r in self.db.execute(f"SELECT * FROM tasks WHERE id IN ({marks}) ORDER BY id", tids)

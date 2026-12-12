@@ -1,3 +1,4 @@
+import os
 import subprocess
 from pathlib import Path
 
@@ -82,6 +83,29 @@ def worktree(start: Path | None = None) -> Path:
     start = Path(start) if start is not None else Path.cwd()
     top = _quiet(start, "rev-parse", "--show-toplevel")
     return Path(top) if top else start
+
+
+def same_path(a: Path, b: Path) -> bool:
+    """Whether two paths name the same directory (git prints long names where a temp dir may be short)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
+
+
+def project_root(start: Path | None = None) -> Path:
+    """The project a script serves, which is not always its worktree: `--root child` inside another repository names
+    child, while its git toplevel is the parent. The dispatcher's ECHO_PROJECT when it names this directory (echo.py
+    and the triggers set it); else the directory itself when it is an echo project (an echo.py before ECHO_PROJECT
+    still starts a script in the project's root); else the git toplevel (a direct call from a subdirectory). A stale
+    ECHO_PROJECT inherited from another process is ignored: it names a directory that is not this one."""
+    start = Path(start) if start is not None else Path.cwd()
+    given = os.environ.get("ECHO_PROJECT")
+    if given and same_path(Path(given), start):
+        return Path(given).resolve()
+    if (start / "_echo" / "echo.py").exists():
+        return start.resolve()
+    return worktree(start)
 
 
 def origin_default(root: Path) -> str:

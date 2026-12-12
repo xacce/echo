@@ -1,6 +1,6 @@
 {
  "name": "pr",
- "version": "7",
+ "version": "8",
  "description": "Tasks that change files run on a branch and end with a PR opened by a script.",
  "includes": ["core", "catalog"],
  "tags": {

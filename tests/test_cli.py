@@ -1,16 +1,18 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from tests.helpers import install_catalog, make_repo
+from tests.helpers import install_catalog, make_repo, older_core, tags
 
 ECHO = Path(__file__).resolve().parent.parent / "echo.py"
 
 
+@tags("disk-mid")
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.root = make_repo(self)
@@ -36,9 +38,7 @@ class CliTests(unittest.TestCase):
 
     def test_an_older_core_says_how_to_update_it(self):
         """`prompt` is the command every agent runs: a catalog newer than the core must say so, not traceback."""
-        git_info = self.root / "_echo/echo_lib/gitinfo.py"
-        git_info.write_text(git_info.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("),
-                            encoding="utf-8")
+        older_core(self.root)
         r = self.run_echo("prompt", "--tag", "code", check=False)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("python echo.py install <project>", r.stderr)
@@ -66,6 +66,53 @@ class CliTests(unittest.TestCase):
         r = run("hook", "session")  # a relative root costs the agent nothing: the hook still prints the index
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("# echo: project knowledge", r.stdout)
+
+    def test_root_child_writes_the_child_not_its_parent_repo(self):
+        """`--root DIR` names DIR even inside another repository: the catalog writes DIR's knowledge, not its parent's."""
+        self.run_echo("area", "add", "server", "Server code.")
+        self.run_echo("tag", "add", "code", "Code.")
+        self.run_echo("set", "server", "Parent text.", "--tag", "code")
+        parent_file = self.root / "_echo/knowledge/server/code.md"
+        child = self.root / "child"
+        shutil.copytree(self.root / "_echo", child / "_echo")
+        env = {k: v for k, v in os.environ.items() if k not in ("ECHO_PROJECT", "ECHO_ROOT")}
+        r = subprocess.run([sys.executable, str(ECHO), "--root", str(child), "set", "server", "Child text.",
+                            "--tag", "code"], cwd=self.root, capture_output=True, text=True, encoding="utf-8", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Child text.", (child / "_echo/knowledge/server/code.md").read_text(encoding="utf-8"))
+        self.assertIn("Parent text.", parent_file.read_text(encoding="utf-8"))  # the parent's knowledge is untouched
+
+    def test_the_catalog_on_an_older_core_uses_its_cwd_project(self):
+        """A catalog newer than the core (no project_root, no ECHO_PROJECT) still takes the nested --root's cwd."""
+        self.run_echo("area", "add", "server", "Server code.")
+        self.run_echo("tag", "add", "code", "Code.")
+        self.run_echo("set", "server", "Parent text.", "--tag", "code")
+        child = self.root / "child"
+        shutil.copytree(self.root / "_echo", child / "_echo")
+        core = child / "_echo/echo_lib/gitinfo.py"
+        core.write_text(core.read_text(encoding="utf-8").replace("def project_root(", "def was_project_root("),
+                         encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k not in ("ECHO_PROJECT", "ECHO_ROOT")}
+        r = subprocess.run([sys.executable, str(child / "_echo/scripts/catalog.py"), "set", "server", "Child text.",
+                            "--tag", "code"], cwd=child, capture_output=True, text=True, encoding="utf-8", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Child text.", (child / "_echo/knowledge/server/code.md").read_text(encoding="utf-8"))
+        self.assertIn("Parent text.", (self.root / "_echo/knowledge/server/code.md").read_text(encoding="utf-8"))
+
+    def test_a_direct_catalog_call_ignores_a_stale_echo_project(self):
+        """ECHO_PROJECT names the dispatch's project, not another process's: a direct call from elsewhere falls back to cwd."""
+        self.run_echo("area", "add", "server", "Server code.")
+        self.run_echo("tag", "add", "code", "Code.")
+        self.run_echo("set", "server", "Parent text.", "--tag", "code")
+        child = self.root / "child"
+        shutil.copytree(self.root / "_echo", child / "_echo")
+        env = {k: v for k, v in os.environ.items() if k != "ECHO_ROOT"}
+        env["ECHO_PROJECT"] = str(self.root)  # inherited from a process of the parent project
+        r = subprocess.run([sys.executable, str(child / "_echo/scripts/catalog.py"), "set", "server", "Child text.",
+                            "--tag", "code"], cwd=child, capture_output=True, text=True, encoding="utf-8", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Child text.", (child / "_echo/knowledge/server/code.md").read_text(encoding="utf-8"))
+        self.assertIn("Parent text.", (self.root / "_echo/knowledge/server/code.md").read_text(encoding="utf-8"))
 
     def test_cli_flow(self):
         self.run_echo("area", "add", "server", "Some description.")

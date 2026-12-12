@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from catalog_lib import index
-from echo_lib import bundles, local, versions
+from echo_lib import bundles, local, triggers, versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
@@ -19,6 +19,12 @@ SOURCE = Path(__file__).resolve().parent.parent
 SESSION = local.hook_command("hook session")
 MINE = {"permissions": {"allow": ["Bash(ls)"]},
         "hooks": {"SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "echo mine"}]}]}}
+
+
+def see_bundles(case: unittest.TestCase, proj: Project) -> None:
+    """The bundle state is seen, as after the first echo command: the agent's hook starts no detached
+    `trigger check`, which would outlive the test and hold its folder."""
+    case.assertEqual(triggers.fire_if_bundles_changed(proj), [])
 
 
 def read(p: Path) -> dict:
@@ -181,6 +187,7 @@ class HookPlacementTests(unittest.TestCase):
         self.assertEqual(p.read_text(encoding="utf-8"), "{ not json")
 
     def test_hook_command_prints_by_job(self):
+        see_bundles(self, self.proj)
         for source in ("startup", "resume", "clear", "compact"):  # what the agent sends on stdin
             self.assertEqual(echo(self.root, "hook", "session", stdin={"hook_event_name": "SessionStart",
                                                                        "source": source}), index.render(self.proj))
@@ -199,6 +206,7 @@ class HookPlacementTests(unittest.TestCase):
                          index.render(self.proj))
 
     def test_the_hook_runs_from_any_folder_and_never_fails(self):
+        see_bundles(self, self.proj)
         sub = self.root / "a/b"
         sub.mkdir(parents=True)
         r = shell(SESSION, sub, {"source": "startup"})
@@ -270,6 +278,23 @@ class AgentJobTests(unittest.TestCase):
         self.prompt = self.root / "p.md"
         self.prompt.write_text("PROMPT", encoding="utf-8")
 
+    @unittest.skipUnless(os.name == "nt", "the codex app's places are Windows ones")
+    def test_codex_is_the_newest_of_its_copies_the_store_app_s_too(self):
+        local = self.root / "local"
+        old = local / "OpenAI/Codex/bin/abc/codex.exe"
+        new = self.root / "pkg/app/resources/codex.exe"
+        for p, t in ((old, 1_000_000), (new, 2_000_000)):
+            p.parent.mkdir(parents=True)
+            p.write_text("", encoding="utf-8")
+            os.utime(p, (t, t))
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), \
+                mock.patch.object(self.agents.shutil, "which", return_value=None), \
+                mock.patch.object(self.agents, "appx_roots", return_value=[self.root / "pkg"]):
+            self.assertEqual(self.agents.find_exe("codex"), str(new))
+            os.utime(old, (3_000_000, 3_000_000))
+            self.assertEqual(self.agents.find_exe("codex"), str(old))
+        self.assertIsInstance(self.agents.appx_roots("No.Such.Package"), list)
+
     def job(self, **kw) -> dict:
         return {"backend": "claude", "model": "m", "prompt_file": str(self.prompt), "cwd": str(self.root), **kw}
 
@@ -292,6 +317,7 @@ class AgentJobTests(unittest.TestCase):
             self.assertEqual(log.read_text(encoding="utf-8").strip(), want)
 
     def test_codex_and_opencode_tasks_get_the_index_on_top(self):
+        see_bundles(self, Project(self.root))
         argv, stdin = self.agents.command(self.job(backend="codex", job="task"))
         self.assertTrue(stdin.startswith("# echo: project knowledge"), stdin[:80])
         self.assertTrue(stdin.endswith("PROMPT\n"))
@@ -308,6 +334,7 @@ class AgentJobTests(unittest.TestCase):
         self.assertEqual(stdin, "PROMPT\n")
 
     def test_a_codex_task_says_its_prompt_has_the_index(self):
+        see_bundles(self, Project(self.root))
         agent = self.root / "agent.py"
         agent.write_text("import os, sys\nprint(sys.stdin.readline().strip())\nprint(os.environ.get('ECHO_AGENT_INDEX'))\n",
                          encoding="utf-8")
@@ -323,6 +350,7 @@ class AgentJobTests(unittest.TestCase):
         self.assertEqual(log.read_text(encoding="utf-8").split(), ["#", "echo:", "project", "knowledge", "prompt"])
 
     def test_an_index_that_cannot_be_made_is_said_in_the_log(self):
+        see_bundles(self, Project(self.root))
         (self.root / "_echo/scripts/catalog.py").write_text("raise SystemExit('catalog broke')\n", encoding="utf-8")
         log = self.root / "fail.log"
         with mock.patch.object(self.agents, "find_exe", return_value=None):

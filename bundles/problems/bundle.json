@@ -1,7 +1,7 @@
 {
  "name": "problems",
- "version": "3",
- "description": "Problems: red flags any script records (a session resumed past its cache TTL...); Studio shows them in red. `--echo` marks echo's own failures; the owner may send them to echo's repository.",
+ "version": "5",
+ "description": "Problems: red flags any script records (a session resumed past its cache TTL...); Studio shows them on its Problems tab. `--echo` marks echo's own failures; the owner may send them to echo's repository.",
  "includes": [
   "catalog"
  ],

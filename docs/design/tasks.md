@@ -34,6 +34,14 @@ runner to run it; the runner walks the graph, calling each task's type script ar
   refused, and the refusal sends an agent to `finding`. Dynamic (`release ID --dynamic`): such a task starts
   `open`, so the chain does not wait on a draft nobody releases. `run tasks chain ID [static|dynamic]` reads or
   switches the mode; a task run cannot switch it.
+- **Spawn on the fly**: `run tasks spawn ID TITLE [...]`, from ID's own run or a script with no scope (a type's
+  script), makes a task that depends on ID and takes its place: every task that depended on ID depends on the new
+  one, and a chain ID heads is headed by it (the `chains`, `suspended`, `syncs`, `chain_keys` and `joined` rows move);
+  a chain ID syncs waits for the new one (its `syncs` row moves).
+  It works in a static chain too: the plan does not grow, one step is split. The new task opens at once when ID is in
+  a chain going or is not a draft (else a draft); its origin is ID, so ID's run may change it. Membership, suspension and exclusion keys
+  follow from the dependency by the usual rules. ID is then finished as usual. First consumer: the merge script
+  (`merge-dev`) merges what it can by itself and spawns an agent task for the rest; a `sync` does the same.
 - **Suspended chains**: `run tasks chain ID suspend|resume` (ID: the root or any task of the chain) puts a whole
   chain out and back. The runner starts no task, no `repeat` and no reminder of its tasks; a session running
   finishes its current step and its `finish`, then waits. Nothing changes in statuses (no task goes back to draft).
@@ -56,10 +64,15 @@ runner to run it; the runner walks the graph, calling each task's type script ar
   starves (the weakest level has 1/57 of the strongest), and without priorities nothing changes. It is a chance, not an
   order: a strict order is dependencies. `list` prints `pN`, Studio a tag; the runner needs tasks 9 (it says so and
   stops otherwise).
+- **Exclusion keys**: tasks and chains that never run at the same time, by a shared key declared by a task type, a
+  task or a chain; a task hands its key over to a task depending on it with the same key, with no gap. The runner
+  enforces them in `take()` and the held state is read from the store. See [exclusion.md](exclusion.md).
 - **Fields**: free key-value data. A task carries its model: a `tier` (junior, middle or senior; the agent and model
   of each are `tiers` in `_echo/config.json`) or a direct `agent` and `model`, never a mix; `add` and `release` refuse
   a task with neither, except for a type that brings its own model (`own_model` in `tasks.d`). It also carries the
   fallback agents (another backend, each with its own model, when the first is out of limits or fails).
+  A tier may name its `effort`. `type_agents` in `_echo/config.json` gives a task type its own agent, model and
+  effort (or a tier's name): the runner takes it over the task's tier, below the task's own `agent` and `model`.
 - **Sections**: free, name -> text. A section can open at a status: shown by `show` from that status on (this is
   how a workflow gives test wishes after hand-in).
 - **Statuses**: extensible, see the task graph below. Every change is timed.
@@ -89,14 +102,23 @@ Tasks form a graph built in advance (a dynamic graph, built by scripts, comes la
     and results, the attempt, whether the session is continued) and returns the agent's input, and optionally the
     agent, model and folder (default: the task's fields, the main checkout), or `wait` with a reason (e.g. all
     slots taken): the task goes back and is asked again later;
-  - `finish`, after the session: sees the result and may change any task (move it, add to its sections).
+  - `finish`, after the session: sees the result and may change any task (move it, add to its sections). A task
+    handed in is in `work` with `handed_in` set: a finish checks that, not the status done. A type is a hand-in
+    type only when its tasks.d file names it in `"hand_in": [...]`: a finish from before that checks the status
+    done would run on a task still in work and the runner would move it to done (silently); a type not named keeps
+    the old order (the agent moves it to done, then the finish runs; a restart reruns a finish cut short).
   - A type with no script: the input is the task itself, the agent comes from its fields.
 - **Statuses**: `tasks` ships `draft`, `open`, `work`, `repeat`, `blocked` (with a reason), `done`, `dropped`; bundles
   declare more, with the allowed moves between them. No scripts on status moves; the `echo:task-*` hooks stay
   for anything else.
 - **Result**: the agent writes its result into its own task (section `result`). On `repeat` the runner
   continues the same session with only the sections set or opened since the last run (checked on claude).
-- A task whose dependency moved itself to `done` waits until that dependency's session and `finish` end.
+- **Hand-in**: under the runner, the agent's move to done of a hand-in type is a hand-in, not the move: the task
+  stays in `work`
+  with the hand-in recorded in the store (table `handins`: task, run, time; `show` and `list` say so) and becomes
+  done only when its type's `finish` passed. A dependent therefore starts after the finish. A section opening at
+  done opens at the hand-in (the finish may send the task back to read it). Without a run (a person, a script) a
+  move to done is the move, as before.
 
 ## Runner
 
@@ -107,13 +129,39 @@ slots, git or PRs.
 - **Pool**: `open` tasks whose dependencies are `done`. A thread takes one (moves it to `work`, a short write;
   with several runners one day, whoever moves first gets it).
 - For a task: calls its type's `prepare`, starts the agent (preferred, then fallback when out of limits or
-  failing) with the input and `ECHO_TASK_SCOPE=<id>`, keeps the run in the database. When the session ends:
-  calls `finish`, then looks at the task's status for what to do next.
+  failing) with the input, `ECHO_TASK_SCOPE=<id>` and `ECHO_TASK_RUN=<run>`, keeps the run in the database. When
+  the session ends: calls `finish`, then looks at the task's status for what to do next.
+- **Done only after finish** (incident 2026-12-10: a stop interrupted a chain-end task, its opencode process
+  survived the kill and moved the task to done; finish, which started only on a process exit the runner saw, never
+  ran; the merge after it found no PR). The agent of the task's open run moving it to done records a hand-in
+  (pre-move triggers judge it as the move to done, once: the runner's move after the finish skips them; `task-moved`
+  fires on the real move). The runner sees it, ends the
+  session (the agent is stopped `handin_seconds`, 60, after the hand-in when it has not ended), runs the type's
+  `finish`; a finish that passes and leaves the task in work: the runner moves it to done (`done` in its log); a
+  failing one blocks it (never done on a finish that did not pass) and records a problem (echo's when the type
+  is a bundle's); a finish that moved the task itself decided
+  (back to the agent, blocked: any move settles the hand-in). An agent exiting non-zero after its hand-in is no
+  failure (no fallback, no retry).
+- **A run that is over changes nothing**: the store refuses every change (moves, sections, fields, new tasks) from
+  a process carrying `ECHO_TASK_RUN` of a run that has ended, so an agent that outlived the runner's stop or kill
+  cannot move its task. The runner itself, type scripts and people carry no run.
+- **Stop**: the agents are killed by their process tree and by their session (every process whose command line
+  gives the session id to a session flag, `--resume ID`, `--session-id ID` or `--session ID`: opencode's launcher on
+  Windows leaves the tree; a shell or an editor with the session's transcript path is not the session's); the
+  running `finish` scripts are waited for. The session id is only on the command line when the runner put it there
+  (claude, opencode): codex picks its own, so a codex process outside the tree is not found. The lookup is psutil,
+  or without it a PowerShell CIM query (Windows, seconds) or `ps`: it runs in a thread of its own, the loop does not
+  wait for it, but a resume of the same session (a start after a crash, a stuck agent's next try) does: the lookup
+  would find the resumed agent and kill it.
+- A handed-in task whose runs are all gone (pruned after `log_days`) when the runner starts is blocked: no finish
+  runs without its run.
 - `repeat`: continues the same session (by its id) with what was added to the task as a new message; a new
   session with the task when the old one cannot continue.
 - **Long tasks**: no timeout (the `agents` bundle's 600 s cap is removed, #15); 20-hour tasks are normal. All
   state is in the database, not in the runner's memory: after a crash or a restart the runner finds its
-  unfinished runs and continues the same sessions.
+  unfinished runs (kills what is left of their agents by session, ends them first so they change nothing) and
+  continues the same sessions; reruns a `finish` left `running`; runs the finish of every hand-in that has none
+  running (cut short by the stop before its finish started) instead of resuming its session.
 - **Cancel**: a task moved to `dropped` while running: the runner sees it within seconds (it rereads the
   statuses of its runs), stops the agent with its child processes, logs it.
 - **Stuck agent**: every agent writes its chat to a file (claude under `~/.claude/projects/`, codex and opencode
@@ -129,30 +177,43 @@ slots, git or PRs.
   path, start time, duration, last activity. An outside program opens the chat by the session id and path, or
   reads the database directly (reads do not block writes).
 - Gives the agent only its input; knowledge and skills from the catalog the agent asks for itself.
-- `ECHO_TASK_SCOPE=<id>` (`ECHO_TASK` is taken by slots): `tasks` commands see only that task, the tasks it made
-  and what they depend on, and change only that task and the tasks it made.
+- `ECHO_TASK_SCOPE=<id>` (`ECHO_TASK` is taken by slots): `tasks` commands read that task, what it depends on,
+  the tasks those made in turn, and any backlog item (`show`, `list --backlog`); `list` and `export` show only
+  what the run works with. They change only that task and the tasks it made.
 
 ## First workflow: Matt's skills + owner check (bundle `matt-flow`)
 
 - Area `tasks.plan` (a child of the tasks bundle's area `tasks`) with grilling, domain-modeling, to-spec and
   plan-tasks bound. plan-tasks (Matt's to-tickets rewritten) slices the spec into vertical slices with `after` edges and test wishes, shows them to the user, then
-  `run mattflow plan FILE.json` makes the chain: per slice a `work` task and an `owner-check` task depending on it;
-  a slice with `after` depends on those slices' owner checks; a `chain-end` task depends on every owner check; a
+  `run mattflow plan FILE.json` makes the chain: per slice a `work` task, an `owner-check` task depending on it and
+  a `tests` task depending on the check; a slice with `after` depends on those slices' tests tasks; a `chain-end`
+  task depends on every tests task; a
   `merge-dev` task depends on the chain-end task.
   All drafts; the user's word releases the chain.
 - Branches: `chain/<name>` from main; each work task on `task/<id>` from it, in a slot that stays reserved until
-  the owner check accepts the work (so `repeat` continues the same session in the same folder).
+  the work is accepted (so `repeat` continues the same session in the same folder).
 - `work`: prepare reserves the slot (all taken: wait) and gives the task, the folder and the chain's findings a
   cheap model picked for it (logged in the field `findings_selected`). finish on `done`: the test wishes (a
   section opening at `done`) go back to the same session; then uncommitted changes, the tests (`tests check
   --task` with the tests bundle) and `pr open` into the chain's branch; what fails goes back to the session; 5
   refused PRs: `blocked`.
 - `owner-check`: the agent reads the work and writes `opinion`: OK or CHANGES with notes in the first person.
-  CHANGES: the notes go into the work task as section `owner notes`, the work task repeats, the check reopens;
-  at most 3 rounds. Then the work PR is merged into the chain's branch and the slot freed.
+- `tests` (after the check, matt-flow 39): the chain's branch is merged into the work's (matt-flow 40: tasks merged
+  into the chain since; the merge rules resolve what they can, a conflict left goes back under way), then the tests
+  run; the work gets one answer, section `answer`: the check's notes (CHANGES, at most 3 rounds) and the conflicts or
+  what the tests found; the chain moved during the tests: they run again; the work task repeats, the check and the tests reopen.
+  Nothing to change and green: the work PR is merged into the chain's branch and the slot freed.
 - `chain-end`: a slot on the chain's branch; the agent makes everything work together; then the PR into the dev
   branch, same retries.
-- `merge-dev`: the agent merges that PR into the dev branch, no person involved (docs/design/release-flow.md).
+- `merge-dev`: a script merges the dev branch into the chain and resolves what its rules can (`mattflow.merge` in
+  _echo/config.json: union, version, regenerate); what is left goes to an agent task it spawns in its place, the
+  tier by the files left (`tiers`, `default`, `escalate_hunks`); no person involved (docs/design/release-flow.md).
+- `sync`: the same script merges dev into the chain's branch and its tasks' branches by those rules, commits and
+  refreshes the echo copy; all merged, no agent; else an agent sync task it spawns takes the folders as they are.
+- The merge rail (matt-flow): a type that merges gives the rail one callback, what it merges into which folder;
+  the rail settles it by the rules, ends the task without an agent when nothing is left, else (or when its finish
+  sends it back) spawns an agent task of the same type with every field, the notes and a `merge plan`. Tasks that
+  name the merge follow its `resolved_by`. merge-dev and sync ride it.
 
 Wording rule: what the working agent sees never says "critic", "reviewer", "review stage", "acceptance test"
 and the like, and the test wishes are never presented as hidden or as a check on the agent. Words: "test

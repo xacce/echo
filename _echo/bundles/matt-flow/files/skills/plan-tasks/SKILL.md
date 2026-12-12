@@ -6,7 +6,7 @@ description: Turn an agreed spec into a chain of draft tasks (a unit of work, a 
 # Plan tasks
 
 Turns a spec or plan the user agreed on into a chain of tasks in echo's task system. Each task is worked by an
-agent, gets its test wishes after hand-in, goes to a PR into the chain's branch and through an owner check; the
+agent, gets its test wishes after hand-in, goes through an owner check and its tests, then a PR into the chain's branch; the
 last task brings the chain to the dev branch. All of that is done by the workflow; you only shape the tasks.
 
 Never run `mattflow plan` before the user has said yes to the table of step 4. The tasks it makes are drafts, but
@@ -60,7 +60,7 @@ each an agent and a model). The tier is required; without it the plan is refused
 - **senior**: new design, a change many places depend on, a bug nobody has found the cause of, a risky migration.
 
 When unsure between two tiers, take the higher one and say so in the table: a task that fails costs a round
-(its tests, a send-back, the owner check again), and a round of a cheap model costs more than the difference. The
+(the owner check, its tests, one answer back), and a round of a cheap model costs more than the difference. The
 owner check of a task is never below middle, whatever the task's tier: it is the one who catches weak work, so a
 junior's work is not checked by a junior. A task that needs a particular agent and model may name both directly
 (`agent` and `model`) instead of a tier, never one of them alone and never together with a tier; the pair applies
@@ -77,7 +77,7 @@ after the plan).
   hands the work in, and then writes the tests.
 - Optional **effort** and **fallback** when the task needs them.
 - Optional **priority** (an integer from -10 to 10, 0 by default; the runner takes a higher one more often, not strictly first), on
-  a task, or on the plan for every task without its own; the chain-end and merge-dev tasks get the highest of them all.
+  a task, or on the plan for every task without its own; the chain-end, merge-dev, post-merge-tests and land tasks get the highest of them all.
   Only when the user asks for it. Priority does not follow dependencies: a task waits for its dependencies at their
   priority, so raise a chain as a whole (plan `priority`).
 
@@ -101,18 +101,17 @@ and the user agreed with; every task has a `tier`:
     python _echo/echo.py run mattflow plan plan.json
 
 A plan without `unit`, a task without a tier (or a direct agent and model), and a config without the three tiers are
-refused with the reason. The unit is written into every work task and read by its owner check, who judges whether
-the work is one such unit. It prints JSON: `chain` (the branch name, not an id), `tasks` (the ids per key), `end`
-(the chain-end task, the hand-in), `merge` (the merge-dev task: the chain's last task, the chain's id) and `release`
-(the command, with the `merge` id). The tasks are drafts: nothing runs yet. Run the release command only when the user
+refused with the reason. The unit is written into every work task. It prints JSON: `chain` (the branch name, not an id), `tasks` (the ids per key), `end`
+(the chain-end task, the hand-in), `merge` (the merge-dev task), `post_merge` (its tests), `land` (the chain's last
+task, the chain's id) and `release` (the command, with the `land` id). The tasks are drafts: nothing runs yet. Run the release command only when the user
 says to start.
 
 ## 8. Close the backlog items
 
 When the spec came from backlog items, close each of them as soon as the tasks are made: the chain's last task
-is the chain, the `merge` id `plan` printed (never `end`, never the `chain` branch name),
+is the chain, the `land` id `plan` printed (never `end` or `merge`, never the `chain` branch name),
 
-    python _echo/echo.py run tasks backlog close ID --by MERGE_ID
+    python _echo/echo.py run tasks backlog close ID --by LAND_ID
 
 An item the plan leaves out on purpose is dropped with the reason:
 `python _echo/echo.py run tasks move ID dropped --reason "..."`.

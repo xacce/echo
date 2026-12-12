@@ -1,0 +1,15 @@
+{
+ "id": "20261210-150918-a5a4",
+ "kind": "hint",
+ "areas": [
+  "bundles"
+ ],
+ "tags": [],
+ "text": "after editing the bundle sources, run `python echo.py install .` before `bundle upgrade`: upgrade compares against the installed _echo/bundles and says \"everything is up to date\" otherwise",
+ "name": null,
+ "sha": "fc1d6069319b691e7735780a35029a09dc3fec72",
+ "uncommitted": [],
+ "created": "2026-12-10T15:09:18.527143+00:00",
+ "status": "open",
+ "resolution": null
+}

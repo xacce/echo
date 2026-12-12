@@ -14,6 +14,16 @@ Three kinds of bundles, each knows only what is below it:
 | runner | tasks: dependencies, statuses, fields (agent, fallback, session); task types and their scripts | workflows, slots, git, PRs, skills |
 | a workflow (first: Matt's skills + owner check) | its task types and their scripts, its statuses, prompts, branches and PRs; its dialog builds the graph | the runner |
 
+The generic status view (`tasks_lib/status.py`) has no workflow names baked in: a workflow says how its types read
+through its own `tasks.d` — `status_steps` (a type's plain step word), `status_stages` (`work`, `dev`, `staging`),
+`status_cards` (the bundle that reports the card instead of this view), `status_work_fields` (the field a check or
+tests step names its work by), `status_merge_fields` (the field a root follows to its merge task) and
+`status_roles` (a type that opens the PR into dev, a type that merges). The tasks bundle's own `tasks.json` is read
+first as the defaults; every workflow file is read after it, so its entry overrides a default of the same key and its
+fields are tried before the default ones. The runner's snapshot (`runner_lib/live.py`: runs in flight, the current
+wait per task, limits, alive; read only) is the public interface the view uses, and the runner bundle is optional: a
+missing or older one changes the card's line, never the tasks store.
+
 echo's own task tracker is the main backend: agents work only with it. External trackers (GitHub, Jira, ...)
 come later as sync and import/export.
 
@@ -179,7 +189,9 @@ slots, git or PRs.
 - Gives the agent only its input; knowledge and skills from the catalog the agent asks for itself.
 - `ECHO_TASK_SCOPE=<id>` (`ECHO_TASK` is taken by slots): `tasks` commands read that task, what it depends on,
   the tasks those made in turn, and any backlog item (`show`, `list --backlog`); `list` and `export` show only
-  what the run works with. They change only that task and the tasks it made.
+  what the run works with. They change only that task and the tasks it made. `run tasks status` is the exception
+  the other way: it is the person's whole picture (read only, no scope), and a task run may not ask for it; core
+  runs it through the `echo:status` trigger, for the person.
 
 ## First workflow: Matt's skills + owner check (bundle `matt-flow`)
 

@@ -45,6 +45,8 @@
   finding ID TEXT                   a note found while working, kept on the task
   log ID                            every change of the task
   statuses                          statuses, allowed moves and task types
+  status                            the person's `echo status` picture (JSON, read only): every chain in flight, its
+                                    step and what waits; bound to the trigger, a task run may not ask for it
   export [FILE] | import FILE       JSONL, one task per line
 
 Priority: the field `priority`, an integer from -10 to 10, default 0 (`field ID priority N`, `--field priority=N` on
@@ -123,8 +125,8 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 from tasks_lib.hooks import fire, move, warn  # noqa: E402
-from tasks_lib.store import (BACKLOG, CLOSED, CLOSED_BY, FINISHED, GONE, POOL, PRIORITY_LIMIT, START, SYNC,  # noqa: E402
-                             SYNC_OF, Store, TaskError, main_checkout, priority_problem)
+from tasks_lib.store import (BACKLOG, CLOSED, CLOSED_BY, FINISHED, GONE, POOL, PRIORITY_LIMIT, SCOPE_ENV, START,  # noqa: E402
+                             SYNC, SYNC_OF, Store, TaskError, main_checkout, priority_problem)
 from tasks_lib.tiers import TIERS, check_given  # noqa: E402
 
 
@@ -361,6 +363,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = cmd("finding", "id"); s.add_argument("text")
     cmd("log", "id")
     cmd("statuses")
+    cmd("status")
     s = cmd("export"); s.add_argument("file", nargs="?")
     s = cmd("import"); s.add_argument("file")
     return p
@@ -533,6 +536,9 @@ def run(args, root: Path, store: Store) -> int:
             f"{s}: -> {', '.join(sorted(b for a, b in wf.moves if a in (s, '*') and b != s)) or 'nothing'}"
             for s in wf.statuses) + "\ntypes: task (default: one agent session with the task's text)" +
             "".join(f", {t} ({script})" for t, script in sorted(wf.types.items())))
+    elif c == "status":
+        from tasks_lib.status import report  # the reporter runs as the person, not as a task run
+        print(json.dumps(report(store), ensure_ascii=False, indent=1 if args.json else None))
     elif c == "export":
         text = "".join(json.dumps(t, ensure_ascii=False) + "\n" for t in store.export())
         if args.file:
@@ -577,7 +583,18 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         root = checkout()
-        return run(args, root, Store(main_checkout(root)))
+        main_dir = main_checkout(root)
+        if args.cmd == "status":
+            # The person's dashboard: core runs it as the `echo:status` trigger for `echo status`, whole project and
+            # read only. A task run may not ask for it (its scope is what it reads and changes); `show ID` is its view.
+            dashboard = os.environ.get("ECHO_TRIGGER") == "echo:status"
+            if os.environ.get(SCOPE_ENV) and not dashboard:
+                raise TaskError("status is the person's whole picture, not a task run's: `show ID` reads one task")
+            if not (main_dir / "_echo/tasks/tasks.db").exists():
+                print("[]")
+                return 0
+            return run(args, root, Store(main_dir, readonly=True, scoped=False))
+        return run(args, root, Store(main_dir))
     except TaskError as e:
         print(f"tasks: {e}", file=sys.stderr)
         return 1

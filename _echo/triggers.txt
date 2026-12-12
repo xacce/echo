@@ -16,3 +16,4 @@ echo:merged-dev scripts/mattrefresh.py merged-dev
 echo:status scripts/mattflow.py status
 echo:status scripts/tests.py status
 git:pre-commit checks/catalog_knowledge_guard.py
+echo:status scripts/tasks.py status

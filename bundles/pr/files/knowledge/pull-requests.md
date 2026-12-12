@@ -1,5 +1,0 @@
-*
-
-## pr
-open: `python _echo/echo.py run pr open --title "..." --body "what + why"`; never git push or gh pr create by hand
-a check fails: fix what it says, run `pr open` again

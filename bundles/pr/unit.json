@@ -1,0 +1,32 @@
+{
+ "name": "pr",
+ "description": "Branches and pull requests: the dev and staging branches, task branches, PRs opened by a script, pushes only through it.",
+ "api": 1,
+ "requires": {"catalog": ">=1"},
+ "exports": {"modules": ["branches", "gh", "pr"]},
+ "commands": {"start": "pr:cmd_start", "open": "pr:cmd_open", "verify": "pr:cmd_verify"},
+ "points": {
+  "start": {"mode": "provide", "description": "Starts the task's branch in place of pr (slots: a slot for it).",
+            "schema": {"type": "object", "required": ["task", "branch", "base"],
+                       "properties": {"task": {"type": "string"}, "branch": {"type": ["string", "null"]},
+                                      "base": {"type": ["string", "null"]}}}},
+  "before": {"mode": "veto", "collect": true, "description": "Checks before a PR is pushed and opened; a refusal says what to do.",
+             "schema": {"type": "object", "required": ["branch", "base"],
+                        "properties": {"branch": {"type": "string"}, "base": {"type": "string"}}}},
+  "after": {"mode": "call", "description": "A PR was opened.",
+            "schema": {"type": "object", "required": ["branch", "base", "url"],
+                       "properties": {"branch": {"type": "string"}, "base": {"type": "string"}, "url": {"type": "string"}}}}
+ },
+ "contrib": {
+  "core:git-pre-push": [{"id": "push-guard", "run": "pr:push_guard"}]
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {
+              "dev": {"type": "string", "default": "", "description": "the dev branch; empty: the main branch"},
+              "staging": {"type": "string", "default": "", "description": "the staging branch; empty: the main branch"},
+              "gh_user": {"type": "string", "default": "", "description": "the GitHub account gh acts as; empty: gh's active one"}
+             }},
+  "machine": ["gh_user"]
+ }
+}

@@ -143,6 +143,18 @@ class Api:
     def settings(self) -> dict:
         return self._rt.settings(self.unit.name)
 
+    def settings_of(self, unit: str) -> dict:
+        """The settings of a unit this one requires (directly or through others): part of that unit's contract."""
+        seen, todo = set(), [self.unit.name]
+        while todo:
+            n = todo.pop()
+            if n not in seen:
+                seen.add(n)
+                todo += list(self._rt.by[n].requires)
+        if unit not in seen:
+            raise EchoError(f"{self.unit.name} does not require {unit}: its settings are not {self.unit.name}'s to read")
+        return self._rt.settings(unit)
+
     def units(self) -> list[UnitInfo]:
         return [UnitInfo(u.name, u.hash, u.contract, u.path) for u in self._rt.members]
 

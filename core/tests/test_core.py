@@ -197,6 +197,12 @@ class ProjectTests(TestCase, Tmp):
         self.assertEqual(r.returncode, 1)
         self.assertIn("punct may not be set by a machine", r.stderr)
 
+    def test_a_unit_reads_the_settings_of_what_it_requires_only(self):
+        p = self.greeter(configure={"greeter": {"punct": "?"}})
+        self.assertEqual(p.api("local").settings_of("greeter")["punct"], "?")
+        with self.assertRaisesRegex(Exception, "greeter does not require local"):
+            p.api("greeter").settings_of("local")
+
     def test_an_unknown_setting_is_an_error(self):
         p = self.greeter(configure={"greeter": {"colour": "red"}})
         r = p.run("greeter", "greet")

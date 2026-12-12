@@ -81,8 +81,7 @@ class Project:
         shutil.copyfile(CLIENT, client / "echo.py")
         (client / "echo.pin").write_text(json.dumps({"client": 1, **set_doc}, indent=1) + "\n", encoding="utf-8")
         if local is not None:
-            self.write("_echo/local/unit.json", json.dumps({"name": "local", "description": "the test project.",
-                                                            "api": 1, **local}, indent=1))
+            self.local(local)
         for rel, text in (files or {}).items():
             self.write(rel, text)
         _git(self.root, "add", "-A")
@@ -93,6 +92,11 @@ class Project:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8", newline="\n")
         return p
+
+    def local(self, unit: dict) -> Path:
+        """The project's unit.json written: `unit` beyond its name, description and api (not committed)."""
+        return self.write("_echo/local/unit.json", json.dumps({"name": "local", "description": "the test project.",
+                                                               "api": 1, **unit}, indent=1))
 
     def env(self, **extra) -> dict:
         env = {k: v for k, v in os.environ.items() if not k.startswith("ECHO_") or k.startswith("ECHO_TEST_")}

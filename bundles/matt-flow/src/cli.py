@@ -1,0 +1,110 @@
+"""`python _echo/client/echo.py matt-flow <command>`:
+
+  plan FILE.json                the plan as a chain of tasks (its knowledge, area tasks.plan, says how to write one)
+  pick TASK ID [ID ...]         the tests a work task's agent chose to run after its hand-in
+  finish-release TASK           the release's finish again, after a person merged dev into staging by hand
+  merged-dev CHAIN COMMIT       the handlers of matt-flow:merged-dev again (after one failed)
+
+The runner calls the rest: `step prepare|finish` (a task of matt-flow's types, JSON on stdin; a prepare refused by
+what a person must settle answers {"block": why}), `session` (the script
+session of a task without a model, in ECHO_TASK_SCOPE) and `arc-result` (an ARC task's callback, JSON on stdin)."""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from echo_ext.tasks.store import SCOPE_ENV
+
+from . import flow, refresh
+
+STEPS = {**flow.STEPS, (refresh.REFRESH, "prepare"): refresh.prepare_refresh}
+SESSIONS = {**flow.SESSIONS, refresh.REFRESH: refresh.run_refresh}
+
+
+def _parser(cmd: str) -> argparse.ArgumentParser:
+    return argparse.ArgumentParser(prog=f"matt-flow {cmd}", description=__doc__,
+                                   formatter_class=argparse.RawDescriptionHelpFormatter)
+
+
+def _run(api, fn) -> int:
+    flow.bind(api)
+    try:
+        return fn() or 0
+    except flow.FlowError as e:
+        print(f"matt-flow: {e}", file=sys.stderr)
+        return 1
+
+
+def step_(api, argv) -> int:
+    ap = _parser("step")
+    ap.add_argument("phase", choices=("prepare", "finish"))
+    phase = ap.parse_args(argv).phase
+    data = json.loads(sys.stdin.read())
+
+    flow.bind(api)
+    step = STEPS.get((data["task"]["type"], phase))
+    try:
+        out = step(data) if step else {}
+    except flow.FlowError as e:
+        if phase == "prepare":  # what a person must settle: the runner blocks the task with why, no echo problem
+            print(json.dumps({"block": str(e)}))
+            return 0
+        print(f"matt-flow: {e}", file=sys.stderr)  # a finish that failed: the step's failure
+        return 1
+    if phase == "prepare":  # stdout is the runner's JSON alone
+        print(json.dumps(out or {}))
+    return 0
+
+
+def session_(api, argv) -> int:
+    _parser("session").parse_args(argv)
+    return _run(api, lambda: flow.run_as_agent(int(os.environ[SCOPE_ENV]), SESSIONS))
+
+
+def plan_(api, argv) -> int:
+    ap = _parser("plan")
+    ap.add_argument("file", type=Path)
+    a = ap.parse_args(argv)
+    return _run(api, lambda: print(json.dumps(flow.plan(a.file), indent=1)))
+
+
+def pick_(api, argv) -> int:
+    ap = _parser("pick")
+    ap.add_argument("task")
+    ap.add_argument("ids", nargs="+")
+    a = ap.parse_args(argv)
+    return _run(api, lambda: flow.pick(a.task, a.ids))
+
+
+def finish_release_(api, argv) -> int:
+    ap = _parser("finish-release")
+    ap.add_argument("task")
+    a = ap.parse_args(argv)
+    return _run(api, lambda: flow.finish_release_again(a.task))
+
+
+def merged_dev_(api, argv) -> int:
+    ap = _parser("merged-dev")
+    ap.add_argument("chain")
+    ap.add_argument("commit")
+    a = ap.parse_args(argv)
+
+    def go():
+        failed = flow.merged_dev(a.chain, a.commit)
+        for why in failed.values():
+            print(why, file=sys.stderr)
+        return 1 if failed else 0
+    return _run(api, go)
+
+
+def arc_result_(api, argv) -> int:
+    _parser("arc-result").parse_args(argv)
+    data = json.loads(sys.stdin.read())
+    return _run(api, lambda: print(flow.arc_result(data)))
+
+
+def report(api, payload) -> list:
+    """versions:report: the chains in dev and not yet in staging, and the release tasks."""
+    flow.bind(api)
+    return flow.status_report()

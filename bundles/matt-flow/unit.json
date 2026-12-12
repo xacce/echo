@@ -1,0 +1,73 @@
+{
+ "name": "matt-flow",
+ "description": "Matt's workflow: a plan becomes a chain of tasks (work, owner check, tests, PR), merged into dev one chain at a time with no person; a release task brings dev into staging as a version.",
+ "api": 1,
+ "requires": {"tasks": ">=1", "slots": ">=1", "mattpocock-skills": ">=1", "catalog": ">=1", "problems": ">=1",
+              "pr": ">=1", "versions": ">=1", "agents": ">=1"},
+ "commands": {"step": "cli:step_", "session": "cli:session_", "plan": "cli:plan_", "pick": "cli:pick_",
+              "finish-release": "cli:finish_release_", "merged-dev": "cli:merged_dev_", "arc-result": "cli:arc_result_"},
+ "points": {
+  "tests": {"mode": "provide",
+            "description": "The unit that runs the project's tests for the flow: its commands `run`, `list`, `owners record|bind`, `perma add`, `merged`, `groups` and `lint` (env ECHO_TESTS_NOT: speeds never run, ECHO_PR_BASE: the base of the task's diff). Answers {unit, perma: the file `perma add` writes, from the project's root}. Without one the flow is the owner check and the PR, and a release is blocked.",
+            "result": {"type": "object", "additionalProperties": false, "required": ["unit", "perma"],
+                       "properties": {"unit": {"type": "string", "minLength": 1}, "perma": {"type": "string", "minLength": 1}}}},
+  "arc": {"mode": "provide",
+          "description": "The unit that decides whose the other failed tests of a work are: answers {type}, its task type. matt-flow spawns that task in the tests task's place with the fields chain, tests (ids), commit (where the work started), data and callback ([\"matt-flow\", \"arc-result\"]: run it with {task, request: {tests, commit, results}} on stdin). Without one other tests red go back to the work.",
+          "result": {"type": "object", "additionalProperties": false, "required": ["type"],
+                     "properties": {"type": {"type": "string", "minLength": 1}}}},
+  "merged-dev": {"mode": "call",
+                 "description": "A chain was merged into the dev branch: {chain, commit (the merge commit)}. Each handler runs on its own after the merge; a failure is written into the land task and never undoes the merge (`matt-flow merged-dev CHAIN COMMIT` runs them again).",
+                 "schema": {"type": "object", "additionalProperties": false, "required": ["chain", "commit"],
+                            "properties": {"chain": {"type": "string", "minLength": 1}, "commit": {"type": "string", "minLength": 1}}}}
+ },
+ "contrib": {
+  "tasks:types": [
+   {"id": "work", "value": {"type": "work", "command": "step", "hand_in": true, "step": "work"}},
+   {"id": "tests", "value": {"type": "tests", "command": "step", "own_model": true, "step": "tests"}},
+   {"id": "owner-check", "value": {"type": "owner-check", "command": "step", "hand_in": true, "step": "owner check"}},
+   {"id": "chain-end", "value": {"type": "chain-end", "command": "step", "hand_in": true, "step": "hand-in", "role": "pr-into-dev"}},
+   {"id": "merge-dev", "value": {"type": "merge-dev", "command": "step", "hand_in": true, "exclusive": ["dev"], "step": "merge", "stage": "dev", "role": "merge"}},
+   {"id": "post-merge-tests", "value": {"type": "post-merge-tests", "command": "step", "own_model": true, "exclusive": ["dev"], "step": "tests", "stage": "dev"}},
+   {"id": "land", "value": {"type": "land", "command": "step", "own_model": true, "exclusive": ["dev"], "step": "merge", "stage": "dev"}},
+   {"id": "release", "value": {"type": "release", "command": "step", "hand_in": true, "default_tier": "senior", "exclusive": ["dev", "staging"], "step": "release", "stage": "staging", "card": true}},
+   {"id": "sync", "value": {"type": "sync", "command": "step", "hand_in": true, "default_tier": "senior", "step": "sync"}},
+   {"id": "tests-refresh", "value": {"type": "tests-refresh", "command": "step", "own_model": true}}
+  ],
+  "tasks:workflow": [{"id": "fields", "value": {"work_fields": ["work"], "merge_fields": ["merge"]}}],
+  "catalog:bindings": [
+   {"id": "grilling", "value": {"skill": "grilling", "area": "tasks.plan", "tag": "*"}},
+   {"id": "domain-modeling", "value": {"skill": "domain-modeling", "area": "tasks.plan", "tag": "*"}},
+   {"id": "to-spec", "value": {"skill": "to-spec", "area": "tasks.plan", "tag": "*"}},
+   {"id": "plan-tasks", "value": {"skill": "plan-tasks", "area": "tasks.plan", "tag": "*"}}
+  ],
+  "versions:report": [{"id": "chains", "run": "cli:report"}],
+  "matt-flow:merged-dev": [{"id": "refresh", "run": "refresh:merged_dev"}]
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {
+              "findings_agent": {"type": "string", "default": "", "description": "the agent that picks the owner check's findings (empty: the junior tier's)"},
+              "findings_model": {"type": "string", "default": "", "description": "its model (empty: the junior tier's)"},
+              "budget": {"type": "number", "exclusiveMinimum": 0, "default": 300, "description": "clean seconds of a work's tests"},
+              "budget_pick": {"type": "number", "exclusiveMinimum": 0, "default": 180, "description": "clean seconds of the tests a work's agent picked"},
+              "budget_end": {"type": "number", "exclusiveMinimum": 0, "default": 600, "description": "clean seconds of the chain's tests at its hand-in (the filler takes what is left)"},
+              "budget_release": {"type": "number", "exclusiveMinimum": 0, "default": 1800, "description": "clean seconds of the release's tests"},
+              "budget_refresh": {"type": "number", "exclusiveMinimum": 0, "default": 600, "description": "seconds of a tests refresh's run"},
+              "release_parallel": {"type": "number", "minimum": 1, "default": 1, "description": "the release's tests run this many at once (the 'make the tests faster' draft divides by it)"},
+              "draft_pause_hours": {"type": "number", "minimum": 0, "default": 24, "description": "a draft a person dropped is not made again for this long"},
+              "merge_retry_seconds": {"type": "number", "minimum": 0, "default": 60, "description": "a merge step that failed on git or gh is tried again after this"},
+              "merge": {"type": "object", "additionalProperties": false, "default": {},
+                        "description": "how the rail settles a merge's conflicts: union (globs: append-only files, both sides' lines; catalog's hits always), version (globs: each side only a \"version\": \"N\" line, the higher plus one), regenerate ({paths, run}: files made by commands, one side, made again once nothing else is left), tiers ([{glob, tier}]: the agent task's tier for a file left), default (the tier of a file no rule names), escalate_hunks (more conflicts than this: one tier up; 0 never)",
+                        "properties": {
+                         "union": {"type": "array", "items": {"type": "string"}},
+                         "version": {"type": "array", "items": {"type": "string"}},
+                         "regenerate": {"type": "object", "additionalProperties": false,
+                                        "properties": {"paths": {"type": "array", "items": {"type": "string"}},
+                                                       "run": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}}},
+                         "tiers": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["glob", "tier"],
+                                                              "properties": {"glob": {"type": "string"}, "tier": {"enum": ["junior", "middle", "senior"]}}}},
+                         "default": {"enum": ["junior", "middle", "senior"]},
+                         "escalate_hunks": {"type": "integer", "minimum": 0}}}
+             }}
+ }
+}

@@ -186,9 +186,7 @@ class ProjectTests(TestCase, Tmp):
                 "def no_one(api, payload):\n    raise e.Refuse('not anyone')\n")
         r = p.run("greeter", "greet")
         self.assertIn("refused: local:no-one=not anyone; local:no-world=not world", r.stdout)  # equal ones by id
-        p.write("_echo/local/unit.json", json.dumps({"name": "local", "description": "x", "api": 1,
-                                                     "requires": {"greeter": ">=1"}, "contrib": checks,
-                                                     "disable": ["local:no-one", "greeter:world"]}))
+        p.local({"requires": {"greeter": ">=1"}, "contrib": checks, "disable": ["local:no-one", "greeter:world"]})
         r = p.run("greeter", "greet")
         self.assertIn("refused: local:no-world=not world", r.stdout)
         self.assertNotIn("not anyone", r.stdout)
@@ -211,9 +209,7 @@ class ProjectTests(TestCase, Tmp):
         p = self.greeter()
         p.write("_echo/local/src/where.py", "import os\n\ndef where(api, argv):\n"
                                            "    print(api.set.path, os.environ['ECHO_BUILD'])\n")
-        p.write("_echo/local/unit.json", json.dumps({"name": "local", "description": "x", "api": 1,
-                                                     "requires": {"greeter": ">=1"},
-                                                     "commands": {"where": "where:where"}}))
+        p.local({"requires": {"greeter": ">=1"}, "commands": {"where": "where:where"}})
         other = p.tmp / "other-set.json"
         shutil.copyfile(p.set_path, other)  # another set's file: same units, another path
         api = p.api("local")
@@ -313,9 +309,7 @@ class ProjectTests(TestCase, Tmp):
     def test_a_unit_package_outside_the_set_is_not_importable(self):
         p = self.greeter()
         p.write("_echo/local/src/peek.py", "def run(api, argv):\n    import echo_ext.tasks\n")
-        p.write("_echo/local/unit.json", json.dumps({"name": "local", "description": "x", "api": 1,
-                                                     "requires": {"greeter": ">=1"},
-                                                     "commands": {"peek": "peek:run"}}))
+        p.local({"requires": {"greeter": ">=1"}, "commands": {"peek": "peek:run"}})
         r = p.run("local", "peek")
         self.assertIn("No module named 'echo_ext.tasks'", r.stderr)
 

@@ -9,7 +9,7 @@ Turns a spec or plan the user agreed on into a chain of tasks in echo's task sys
 agent, gets its test wishes after hand-in, goes through an owner check and its tests, then a PR into the chain's branch; the
 last task brings the chain to the dev branch. All of that is done by the workflow; you only shape the tasks.
 
-Never run `mattflow plan` before the user has said yes to the table of step 4. The tasks it makes are drafts, but
+Never run `matt-flow plan` before the user has said yes to the table of step 4. The tasks it makes are drafts, but
 they are real tasks in the user's system.
 
 ## 1. What a task costs
@@ -21,7 +21,7 @@ one oversized task fails in the middle and costs a round per failure. Plan so th
 ## 2. Derive the unit of work
 
 Work from the spec in the conversation or the file the user names. Read the code it touches. The user may name
-backlog items instead (`python _echo/echo.py run tasks list --backlog`, `show ID`): they are the spec, and what they
+backlog items instead (`python _echo/client/echo.py tasks list --backlog`, `show ID`): they are the spec, and what they
 leave open you ask about.
 
 Before slicing, derive what one task is for this spec in this code, from what you read:
@@ -52,7 +52,7 @@ Every task is exactly one unit. **Merge before you split.**
 
 ## 4. Pick the tier of each task
 
-Every task needs a tier: the model the runner gives it (`"tiers"` in `_echo/config.json`: junior, middle, senior,
+Every task needs a tier: the model the runner gives it (tasks' setting `tiers`: junior, middle, senior,
 each an agent and a model). The tier is required; without it the plan is refused.
 
 - **junior**: mechanical and well specified: a rename, a config change, a test that copies a neighbour, a doc.
@@ -98,7 +98,7 @@ and the user agreed with; every task has a `tier`:
       {"key": "form", "title": "Login form", "tier": "junior", "body": "...", "test_wishes": "...", "after": ["api"]}
     ]}
 
-    python _echo/echo.py run mattflow plan plan.json
+    python _echo/client/echo.py matt-flow plan plan.json
 
 A plan without `unit`, a task without a tier (or a direct agent and model), and a config without the three tiers are
 refused with the reason. The unit is written into every work task. It prints JSON: `chain` (the branch name, not an id), `tasks` (the ids per key), `end`
@@ -111,7 +111,7 @@ says to start.
 When the spec came from backlog items, close each of them as soon as the tasks are made: the chain's last task
 is the chain, the `land` id `plan` printed (never `end` or `merge`, never the `chain` branch name),
 
-    python _echo/echo.py run tasks backlog close ID --by LAND_ID
+    python _echo/client/echo.py tasks backlog close ID --by LAND_ID
 
 An item the plan leaves out on purpose is dropped with the reason:
-`python _echo/echo.py run tasks move ID dropped --reason "..."`.
+`python _echo/client/echo.py tasks move ID dropped --reason "..."`.

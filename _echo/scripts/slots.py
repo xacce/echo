@@ -423,10 +423,21 @@ def borrow(repo: Repo, task: str, commit: str, tag: str = WORK_TAG) -> None:
     raise none_free(repo, tag, numbers, " (no free prepared slot)")
 
 
-def release(repo: Repo, n: int, force: bool, delete_branch: bool = False) -> None:
+def release(repo: Repo, n: int, force: bool, delete_branch: bool = False,
+            expect: tuple[str, str] | None = None) -> int:
+    """Free slot N. `expect` (task, branch) releases only the reservation it names: another task's slot, or a free
+    one, is left untouched and reported with exit code 3, so a stale caller never resets a new occupant's worktree
+    and reservation. -> 0: released; 3: not that reservation (left)."""
     h = repo.holder(n)
     if h is None:
+        if expect is not None:
+            print(f"slot {n} is free, not {expect[0]} on {expect[1]}: left it")
+            return 3
         raise SlotError(f"slot {n} is not reserved")
+    if expect is not None and (h.get("task"), h.get("branch")) != expect:
+        print(f"slot {n} is reserved for {h.get('task')} on {h.get('branch')}, not {expect[0]} on {expect[1]}: "
+              "left it")
+        return 3
     path = repo.path(n)
     if path.exists():
         if _dirty(path):
@@ -442,6 +453,7 @@ def release(repo: Repo, n: int, force: bool, delete_branch: bool = False) -> Non
     errors = repo.run_trigger(n, "echo:slot-released", h["task"], h["branch"]) if path.exists() else []
     if errors:
         print("warning: echo:slot-released failed (the slot is free):\n" + "\n".join(errors), file=sys.stderr)
+    return 0
 
 
 def after_pr(repo: Repo) -> None:
@@ -516,6 +528,8 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("reserve"); s.add_argument("task"); s.add_argument("--branch"); s.add_argument("--base")
     s.add_argument("--detach", metavar="COMMIT"); s.add_argument("--tag")
     s = sub.add_parser("release"); s.add_argument("--slot", type=int); s.add_argument("--force", action="store_true")
+    s.add_argument("--expect-task", help="release only TASK's reservation (with --expect-branch)")
+    s.add_argument("--expect-branch", help="release only the reservation on BRANCH (with --expect-task)")
     sub.add_parser("after-pr")
     s = sub.add_parser("count"); s.add_argument("n", nargs="?", type=int)
     s = sub.add_parser("tags"); s.add_argument("tag", nargs="?"); s.add_argument("slots", nargs="?")
@@ -545,7 +559,12 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 set_count(repo, args.n)
         else:
-            release(repo, args.slot or repo.current(), args.force)
+            if (args.expect_task is None) != (args.expect_branch is None):
+                raise SlotError("give both --expect-task and --expect-branch, or neither")
+            expect = (args.expect_task, args.expect_branch) if args.expect_task is not None else None
+            code = release(repo, args.slot or repo.current(), args.force, expect=expect)
+            if code:
+                return code
     except SlotError as e:
         print(f"slots: {e}", file=sys.stderr)
         return 1

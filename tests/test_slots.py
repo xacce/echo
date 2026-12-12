@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from echo_lib.install import install
-from tests.helpers import git
+from tests.helpers import git, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -253,6 +253,28 @@ class SlotTests(unittest.TestCase):
         (slot1 / "dirty.txt").write_text("x\n", encoding="utf-8")
         self.assertEqual(self.slots_cmd("release", "--force", cwd=slot1).returncode, 0)
         self.assertFalse((slot1 / "dirty.txt").exists())
+
+    @tags("cpu-low")
+    def test_release_with_expectations_leaves_another_tasks_reservation(self):
+        """A stale caller naming its own reservation never resets another task's worktree and reservation."""
+        self.assertEqual(self.slots_cmd("reserve", "t1").returncode, 0)
+        slot1 = self.slots / "1"
+        (slot1 / "dirty.txt").write_text("keep\n", encoding="utf-8")
+        r = self.slots_cmd("release", "--force", "--expect-task", "t2", "--expect-branch", "task/t2", cwd=slot1)
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("reserved for t1 on task/t1", r.stdout)
+        self.assertTrue((slot1 / "dirty.txt").exists())  # its work is untouched
+        self.assertIn("slot 1: reserved: t1 on task/t1", self.slots_cmd("status").stdout)  # nor its reservation
+        r = self.slots_cmd("release", "--force", "--expect-task", "t1", "--expect-branch", "task/t1", cwd=slot1)
+        self.assertEqual(r.returncode, 0)
+        self.assertFalse((slot1 / "dirty.txt").exists())
+        self.assertIn("slot 1: free", self.slots_cmd("status").stdout)
+
+    @tags("cpu-low")
+    def test_release_with_expectations_on_a_free_slot_leaves_it(self):
+        r = self.slots_cmd("release", "--force", "--slot", "1", "--expect-task", "t1", "--expect-branch", "task/t1")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("slot 1 is free", r.stdout)
 
     def test_main_checkout_commits_pass_and_count_default(self):
         self.assertEqual(self.commit(self.repo, "direct.txt").returncode, 0)

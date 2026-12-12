@@ -3,6 +3,12 @@
  "chain": "chain/fixes-2",
  "areas": [],
  "tests": [
+  "python:tests.test_agent_hooks.AgentJobTests.test_codex_is_the_newest_of_its_copies_the_store_app_s_too",
+  "python:tests.test_analysis.AgentsTest.test_a_session_is_resumable_only_where_its_backend_still_holds_it",
+  "python:tests.test_analysis.AgentsTest.test_reply_is_the_answer_only",
+  "python:tests.test_analysis.AgentsTest.test_spend_of_a_claude_run_counts_each_message_once_within_the_run",
+  "python:tests.test_analysis.AgentsTest.test_spend_of_a_codex_run_sums_its_turns_within_the_run",
+  "python:tests.test_analysis.AgentsTest.test_spend_of_an_opencode_run_reads_its_database",
   "python:tests.test_analysis.GateTest.test_a_bundle_with_an_older_core_says_how_to_update_it",
   "python:tests.test_analysis.GateTest.test_the_analysis_script_with_an_older_core_says_how_to_update_it",
   "python:tests.test_analysis.GateTest.test_the_gate_judges_the_worktree_not_echo_root",

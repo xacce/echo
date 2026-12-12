@@ -1,6 +1,6 @@
 {
  "name": "tests",
- "version": "22",
+ "version": "23",
  "description": "A test's speed is measured from its runs, never tagged; load tags; limits scale with the machine's load; passed runs are kept per commit and not repeated; a PR needs its task's tests passed; each test's actuality per branch, decayed by merges into dev; a filler spends a run's spare budget on the least actual tests; a project's own adapters live outside _echo, `tests adapter check NAME` proves one; an owner catalog in git (_echo/tests/owners): a workflow records a task's new tests to it at hand-in, `tests owners` reads it; --task selects by it: the tests the chain owns and its new ones, never a test it only edited; `owners bind` gives a task its tests from its start; perma red tests (_echo/tests/perma_red.json) are never selected but as the task's own.",
  "includes": ["pr"],
  "tags": {

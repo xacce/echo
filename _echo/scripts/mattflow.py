@@ -58,11 +58,14 @@ Types (registered in tasks.d/matt-flow.json; the runner calls `mattflow.py prepa
   test also has the time limit of its measured speed (bundle tests). It runs after the owner check, on the commit
   the check read (prepare waits for the work and the check to be done). The work's own tests over the budget: a
   failure (make them faster). The project's tests over the budget are not the agent's fault: it chooses the tests that
-  matter (`mattflow pick`) and from then on those run instead, within budget_pick (3 min). Other tests red with the
+  matter (`mattflow pick`) and from then on those run instead, within budget_pick (3 min). Other tests too-slow: each
+  runs again alone in what the budget has left (one run over its limit can be the load's); passed alone, it is not
+  bad. Other tests red with the
   arc bundle installed (ARC): the tests that failed and are not the work's own (not of its `--task`) go to an `arc`
   task (bundle arc) that takes this task's place (`tasks spawn`: what waited for it waits for the ARC task) and runs
   them on the commit the work started from (the merge-base of its branch and the chain's); this task is done. The
   ARC task's callback (`mattflow.py arc-result`): a test that passed there failed by the work's change; one that
+  was too-slow there too is not the work's and not red (nothing is done); one that
   failed there too is not the work's: perma red (`tests perma add`, committed on the work's branch, so it leaves the
   selection there and the dev branch's with the chain's merge). Then a new tests task takes the ARC task's place
   (the work's field `tests` names it).
@@ -895,11 +898,15 @@ def tests_failed(work: dict, cwd: Path) -> str | Arc:
     picked = work["fields"].get("tests_pick") or []
     if work["fields"].get("repair_tests"):  # it works on given tests: those and its new ones ran, nothing else
         return ""
+    clock = Clean(budget_pick if picked else budget)
     if picked:
-        rc, out = suite(cwd, *(a for i in picked for a in ("--id", i)), budget=budget_pick, whole=True)
+        rc, out = clock.run(cwd, *(a for i in picked for a in ("--id", i)), whole=True)
     else:
-        rc, out = suite(cwd, *FAST, base=base, budget=budget, never=(), whole=True)
-    failed = sorted(set(FAILED.findall(out))) if rc and rc != OVER else []
+        rc, out = clock.run(cwd, *FAST, base=base, never=(), whole=True)
+    bad = bad_tests(out) if rc and rc != OVER else {}
+    if bad:
+        rc, out, bad = slow_again(cwd, base, rc, out, bad, clock)
+    failed = sorted(bad)
     out = out[-TAIL:]
     if rc == OVER:
         return ((f"The tests you chose took over {budget_pick:g}s of clean time and were killed: choose fewer"
@@ -915,6 +922,29 @@ def tests_failed(work: dict, cwd: Path) -> str | Arc:
     if rc:
         return "Your task's tests pass, but other tests of the project fail now: your change broke them. " + FIX + out
     return ""
+
+
+def slow_again(cwd: Path, base: str, rc: int, out: str, bad: dict[str, str],
+               clock: Clean) -> tuple[int, str, dict[str, str]]:
+    """The other tests' run named bad tests: each too-slow one runs again alone (one run over its limit can be the
+    load's), within what the clock has left (less than RERUN_FLOOR: it stays too-slow). Passed alone: not bad. ->
+    (exit code: 0 when none is left and the run failed by them alone, the output with the runs alone, the bad tests
+    left)."""
+    left = dict(bad)
+    for test in [t for t, r in bad.items() if r == "too-slow"]:
+        if clock.left() < RERUN_FLOOR:
+            break
+        code, again = clock.run(cwd, "--id", test, base=base, never=(), whole=True)
+        if code == OVER:
+            break
+        out += f"\n\nrun again alone, {test}: " + ("passed" if not code else "\n" + again)
+        if not code:
+            del left[test]
+        else:
+            left[test] = bad_tests(again).get(test, left[test])
+    counted = BAD_COUNT.findall(out)
+    whole = bool(counted) and int(counted[0]) == len(bad)  # the run failed by its named tests alone
+    return (0 if whole and not left else rc), out, left
 
 
 def review_changes(check: dict) -> str:
@@ -1061,8 +1091,9 @@ def arc_result(data: dict) -> str:
     cwd = Path(work["fields"]["slot"])
     res = req.get("results") or {}
     broke = [t for t in req["tests"] if res.get(t) == "passed"]
-    before = [t for t in req["tests"] if res.get(t) != "passed"]
-    said = []
+    before = [t for t in req["tests"] if res.get(t) not in ("passed", "too-slow")]  # failed before the change
+    slow = [t for t in req["tests"] if res.get(t) == "too-slow"]  # slow before it too: not the work's, not red
+    said = [f"too-slow at {req['commit'][:10]} too, not #{work['id']}'s: {', '.join(slow)}"] if slow else []
     if before:
         why = f"failed at {req['commit'][:10]}, before the change of #{work['id']} (ARC #{arc['id']})"
         r = echo("tests", "perma", "add", *before, "--why", why, cwd=cwd, check=False)
@@ -1584,9 +1615,9 @@ def resolve_mechanically(cwd: Path, files: list[str], cfg: dict) -> tuple[list[s
         done.append(f"- {f}: {how}")
     regen = cfg["regenerate"] or {}
     made = [f for f in left if matches(f, regen.get("paths"))]
+    for f in made:  # one side, never conflict markers: the commands that make them again read them (echo's install
+        git("checkout", "--ours", "--", f, cwd=cwd, check=False)  # reads _echo/bundles.json), the agent's run too
     if made and len(made) == len(left):  # made again only from sources that merged: nothing else may be open
-        for f in made:
-            git("checkout", "--ours", "--", f, cwd=cwd, check=False)
         for argv in regen.get("run") or []:
             argv = [sys.executable if a == "python" else a for a in argv]
             r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8")
@@ -3004,14 +3035,19 @@ def sync_left(task: dict) -> list[str]:
     return left
 
 
-FAILED = re.compile(r"^(?:failed|too-slow|timeout|missing): (\S+)", re.M)
+RESULT = re.compile(r"^(failed|too-slow|timeout|missing): (\S*:\S+)", re.M)  # tests.py's `RESULT: ID` lines
+
+
+def bad_tests(out: str) -> dict[str, str]:
+    """{ID: result} of the bad tests a `tests run` output names."""
+    return {test: result for result, test in RESULT.findall(out)}
 
 
 def failing(cwd: Path, dev: str) -> tuple[list[str], str]:
     """The folder's tests (`--task` against dev, but very-slow) that fail: their ids, ["?"] when red without naming a
     test (the listing or the run itself failed), [] when green; and the output."""
     rc, text = suite(cwd, "--task", base=dev, whole=True)
-    return (sorted(set(FAILED.findall(text))) or ["?"]) if rc else [], text
+    return (sorted(bad_tests(text)) or ["?"]) if rc else [], text
 
 
 def sync_red(task: dict) -> tuple[str, dict[str, list[str]]]:

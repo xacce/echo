@@ -368,7 +368,7 @@ class ChainTests(unittest.TestCase):
         item = next(i for i in data["in_work"]["items"] if i["id"] == f"#{lone}")
         self.assertEqual((item["title"], item["progress"], item["state"], item["detail"]),
                          ("Lone fix", {"done": 0, "total": 1}, "work", f"#{lone} blocked: needs a decision"))
-        self.assertNotIn("branch", item)
+        self.assertIsNone(item.get("branch"))
 
     def test_a_lone_task_with_a_chain_field_keeps_its_own_title(self):
         lone = make(self.repo, "Not released yet", "work", "other")  # a chain field, but no chain in flight

@@ -43,6 +43,13 @@ def _file_at(cat, path: Path) -> KnowledgeFile | None:
     return next((kf for kf in cat.files if kf.path.resolve() == path.resolve()), None)
 
 
+def own_text(api, cat, area: str, tag: str | None) -> str:
+    """The project's own text of a section, in its own file (what `set` without `--file` replaces)."""
+    _known(api, cat, area, tag)
+    kf = _file_at(cat, _target(api, area, tag, None))
+    return knowledge.text_of(kf, tag) if kf is not None and kf.area == area else ""
+
+
 def set_text(api, cat, area: str, tag: str | None, text: str, ref: str | None, file: str | None) -> Path:
     """Replaces the common text (tag None) or a tag's text in one local file; nothing is written when the result
     breaks a rule (unknown names, width, the lines limit of the merged texts)."""

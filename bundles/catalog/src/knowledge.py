@@ -59,6 +59,13 @@ def parse(text: str, path: Path, fid: str = "") -> KnowledgeFile:
     return kf
 
 
+def text_of(kf: KnowledgeFile, tag: str | None) -> str:
+    """The file's common text (tag None) or one tag's text; "" when it has none."""
+    if tag is None:
+        return kf.common
+    return next((s.text for s in kf.sections if s.tag == tag), "")
+
+
 def render(kf: KnowledgeFile) -> str:
     out = kf.area + "\n"
     if kf.common:

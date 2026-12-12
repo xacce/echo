@@ -1,0 +1,12 @@
+{
+ "name": "compress",
+ "description": "A cheap model compresses texts and the knowledge a `catalog set` changed, and writes its search keys: tasks of types compress and keys the runner runs.",
+ "api": 1,
+ "requires": {"catalog": ">=1", "slots": ">=1", "tasks": ">=1"},
+ "commands": {"add": "cli:add", "hint": "cli:hint", "step": "cli:step"},
+ "contrib": {
+  "catalog:changed": [{"id": "queue", "run": "compress:changed"}],
+  "tasks:types": [{"id": "compress", "value": {"type": "compress", "command": "step", "default_tier": "junior"}},
+                  {"id": "keys", "value": {"type": "keys", "command": "step", "default_tier": "junior"}}]
+ }
+}

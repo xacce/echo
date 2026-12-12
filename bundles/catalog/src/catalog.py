@@ -20,6 +20,11 @@ class Catalog:
     def area(self, name: str) -> dict:
         return self.merged.get(name, {"common": "", "tags": {}})
 
+    def text(self, area: str, tag: str | None) -> str:
+        """The served text of one section: the area's common text (tag None) or one tag's, every unit's joined."""
+        v = self.area(area)
+        return v["common"] if tag is None else v["tags"].get(tag, "")
+
     # checks ---------------------------------------------------------------------------------------------------------
 
     def file_problems(self, kf: knowledge.KnowledgeFile) -> list[str]:

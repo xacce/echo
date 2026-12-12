@@ -158,6 +158,19 @@ def key_message(cat, area: str, tag: str | None, text: str) -> str:
     return f"area: {area} ({desc})\ntag: {tag or 'common'} ({tdesc})\ntext:\n{text}"
 
 
+def _write(store, area: str, tag: str | None, text: str, keys: list[str]) -> dict:
+    entry = {"hash": text_hash(text), "keys": keys}
+    store.write(_rel(area, tag), json.dumps(entry, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+    return entry
+
+
+def save_keys(api, area: str, tag: str | None, text: str, keys: list[str]) -> None:
+    """The keys a model wrote for one section's text (`text`: the text they were written for)."""
+    store = api.store("keys")
+    with store.lock():
+        _write(store, area, tag, text, keys)
+
+
 def make_keys(api, cat, everything: bool, backend: str, model: str, parallel: int, batch=None) -> dict:
     """Keys for the stale sections (all with `everything`) by `batch(jobs, parallel)` (default: agents); the keys of
     sections that are gone are dropped. {"made", "failed", "stale"}."""
@@ -189,9 +202,7 @@ def make_keys(api, cat, everything: bool, backend: str, model: str, parallel: in
                     log = Path(j["log"])
                     got = parse_keys(log.read_text(encoding="utf-8", errors="replace")) if log.exists() else []
                     if codes.get(j["id"]) == 0 and got:
-                        keys[(a, t)] = {"hash": text_hash(text), "keys": got}
-                        store.write(_rel(a, t), json.dumps(keys[(a, t)], ensure_ascii=False, indent=1,
-                                                           sort_keys=True) + "\n")
+                        keys[(a, t)] = _write(store, a, t, text, got)
                         made += 1
                     else:
                         failed += 1

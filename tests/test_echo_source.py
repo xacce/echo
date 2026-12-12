@@ -10,7 +10,9 @@ from pathlib import Path
 from echo_lib import source
 from echo_lib.errors import EchoError
 from echo_lib.install import install
-from tests.helpers import git
+from echo_lib.local import ensure_links
+from echo_lib.project import Project
+from tests.helpers import copy_of, git
 
 SOURCE = Path(__file__).resolve().parent.parent
 NL = chr(10)
@@ -44,15 +46,16 @@ def init_repo(root: Path) -> None:
     git(root, "commit", "-q", "-m", "init")
 
 
-def build_source(root: Path) -> None:
-    """A repo that looks like echo's source: echo.py, bundles/ and the check, with echo installed into it."""
+def build_source(root: Path, names: tuple[str, ...] = ("core", "catalog")) -> None:
+    """A repo that looks like echo's source: echo.py, bundles/ and the check, with echo installed into it. `names`:
+    the bundles it carries (the others only slow the install down)."""
     init_repo(root)
     for name in ("echo.py", "VERSION"):
         shutil.copy(SOURCE / name, root / name)
     shutil.copytree(SOURCE / "echo_lib", root / "echo_lib", ignore=shutil.ignore_patterns("__pycache__"))
-    for name in ("core", "catalog"):  # all that the tests need; the other bundles only slow the install down
+    for name in names:
         shutil.copytree(SOURCE / "bundles" / name, root / "bundles" / name, ignore=shutil.ignore_patterns("__pycache__"))
-    install(root, root, ["core", "catalog"])
+    install(root, root, list(names))
     (root / "_echo/checks").mkdir(exist_ok=True)
     shutil.copy(CHECK, root / "_echo/checks/echo_source.py")
     git(root, "add", "-A")
@@ -286,6 +289,18 @@ class CommitCheckTests(FromTemplate, unittest.TestCase):
         self.put(text + f"Extra rule.{NL}", rel)
         self.refused("echo-failure.md", "Extra rule.")
 
+    def test_a_bundle_with_an_older_core_says_how_to_update_it(self):
+        """The checks need echo_lib.gitinfo.worktree; an older core must say so, never show a traceback."""
+        git_info = self.root / "_echo/echo_lib/gitinfo.py"
+        git_info.write_text(git_info.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("),
+                            encoding="utf-8")
+        for script in ("_echo/checks/echo_source.py", "_echo/checks/core_validation.py", "_echo/checks/catalog_check.py"):
+            r = subprocess.run([sys.executable, script], cwd=self.root, capture_output=True, text=True,
+                               encoding="utf-8", env=env_of(self.root))
+            self.assertEqual(r.returncode, 1, script)
+            self.assertIn("python echo.py install <project>", r.stdout, script)
+            self.assertNotIn("Traceback", r.stdout + r.stderr, script)
+
     def test_the_staged_text_is_judged_not_the_working_tree(self):
         rel = "_echo/knowledge/echo-failure.md"
         text = (self.root / rel).read_text(encoding="utf-8")
@@ -301,3 +316,94 @@ class CommitCheckTests(FromTemplate, unittest.TestCase):
         rel = "_echo/knowledge/echo-failure.md"
         self.put((self.root / rel).read_text(encoding="utf-8").replace("Extra rule.", "Another rule."), rel)
         self.refused("Another rule.")
+
+
+def build_slot_source(root: Path) -> None:
+    """echo's source with the tasks and problems stores installed into it: a repo that can host a slot."""
+    build_source(root, ("core", "catalog", "tasks", "problems"))
+
+
+class SlotCheckTests(FromTemplate, unittest.TestCase):
+    """The runner starts a slot's agent with ECHO_ROOT of the main checkout. A check run in the slot judges the slot,
+    the pre-commit of a commit in the slot judges the slot, and the stores stay in the main checkout. The main
+    checkout is left broken in each check's own way, uncommitted: the slot of the same commit stays clean."""
+
+    build = staticmethod(build_slot_source)
+
+    def setUp(self) -> None:
+        self.main = copy_of(self, self.template)
+        self.slot = self.main.parent / "slot"
+        self.git_in(self.main, "worktree", "add", "-q", "-b", "task/slot", str(self.slot))
+        for root in (self.main, self.slot):
+            ensure_links(Project(root))  # the catalog check wants the agent files' link to the index
+        self.break_main()
+
+    def env(self) -> dict:
+        """The runner's environment for a slot's agent: ECHO_ROOT of the main checkout."""
+        return {**os.environ, "ECHO_ROOT": str(self.main), "PYTHONIOENCODING": "utf-8"}
+
+    def git_in(self, cwd: Path, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(cwd), *args], env=self.env(), capture_output=True, text=True,
+                              encoding="utf-8")
+
+    def run_script(self, root: Path, script: str, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        """`script` of the checkout's `_echo`, run where it lives (or in `cwd`): ECHO_ROOT is the main checkout."""
+        return subprocess.run([sys.executable, str(root / "_echo" / script), *args], cwd=cwd or root, env=self.env(),
+                              capture_output=True, text=True, encoding="utf-8")
+
+    def break_main(self) -> None:
+        """The main checkout is broken in each check's own way; the worktree a check runs in is clean."""
+        rec = json.loads((self.main / "_echo/bundles.json").read_text(encoding="utf-8"))
+        rec["catalog"]["version"] = "0"
+        (self.main / "_echo/bundles.json").write_text(json.dumps(rec), encoding="utf-8")
+        (self.main / "_echo/areas").mkdir(exist_ok=True)
+        (self.main / "_echo/areas/ghost.json").write_text('{"description": ""}\n', encoding="utf-8")
+        (self.main / "_echo/knowledge/ghost.md").write_text("nowhere\n\n## code\nx\n", encoding="utf-8")
+        (self.main / "sub").mkdir()
+        (self.main / "sub/AGENTS.md").write_text("nested\n", encoding="utf-8")
+
+    def test_a_check_in_the_slot_judges_the_slot(self):
+        for script in ("checks/echo_source.py", "checks/core_validation.py", "checks/catalog_check.py"):
+            clean = self.run_script(self.slot, script)  # ECHO_ROOT is the main checkout: the slot passes
+            self.assertEqual(clean.returncode, 0, f"{script}: {clean.stdout}{clean.stderr}")
+        (self.slot / "src").mkdir()  # the git toplevel of the cwd, not the cwd itself
+        deep = self.run_script(self.slot, "checks/core_validation.py", cwd=self.slot / "src")
+        self.assertEqual(deep.returncode, 0, deep.stdout + deep.stderr)
+        # the catalog script reads the slot's knowledge: main's bad file is not the slot's
+        clean = self.run_script(self.slot, "scripts/catalog.py", "validate")
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+
+    def test_the_main_checkout_fails_the_checks_the_slot_passes(self):
+        """The main checkout behind ECHO_ROOT is broken for every check, so the slot's pass is the slot's own."""
+        for script, planted in (("checks/echo_source.py", "installed bundles differ from the source"),
+                                ("checks/core_validation.py", "area 'ghost' has no description"),
+                                ("checks/catalog_check.py", "nested")):
+            broken = self.run_script(self.main, script)
+            self.assertEqual(broken.returncode, 1, f"{script}: {broken.stdout}{broken.stderr}")
+            self.assertIn(planted, broken.stdout, script)  # the main checkout is broken in the check's own way
+        broken = self.run_script(self.main, "scripts/catalog.py", "validate")
+        self.assertEqual(broken.returncode, 1, broken.stdout + broken.stderr)
+        self.assertIn("nowhere", broken.stdout)
+
+    def test_the_pre_commit_of_a_slot_commit_judges_the_slot(self):
+        (self.slot / "notes.txt").write_text("x\n", encoding="utf-8")
+        self.git_in(self.slot, "add", "notes.txt")
+        r = self.git_in(self.slot, "commit", "-q", "-m", "slot work")  # main's problems are not the slot's
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        (self.slot / "_echo/areas/slotghost.json").write_text('{"description": ""}\n', encoding="utf-8")
+        self.git_in(self.slot, "add", "_echo/areas/slotghost.json")
+        r = self.git_in(self.slot, "commit", "-q", "-m", "slot ghost")
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)  # the slot's own problem, caught by the slot's pre-commit
+        self.assertIn("'slotghost' has no description", out)
+        self.assertNotIn("'ghost' has no description", out)
+
+    def test_the_stores_stay_in_the_main_checkout(self):
+        for args in (("run", "tasks", "add", "From the slot", "--field", "agent=claude", "--field", "model=haiku"),
+                     ("run", "problems", "add", "a slot note", "--source", "test")):
+            r = self.run_script(self.slot, "echo.py", *args)
+            self.assertEqual(r.returncode, 0, f"{args}: {r.stdout}{r.stderr}")
+        self.assertTrue((self.main / "_echo/tasks/tasks.db").exists())
+        self.assertTrue((self.main / "_echo/problems/problems.db").exists())
+        self.assertFalse((self.slot / "_echo/tasks/tasks.db").exists())
+        self.assertFalse((self.slot / "_echo/problems/problems.db").exists())

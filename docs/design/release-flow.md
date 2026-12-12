@@ -87,20 +87,44 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   in conflict, dev's commit missing) or a change lost, the chain's or dev's side (a file one side changed ends as
   the other's version, or a line one side added is gone; the same helper runs for each side): back to the agent. A
   file the agent names in `changed_on_purpose` (saying why in its result) is spared both checks, e.g. a chain's fix
-  superseded by dev's. One merge-dev at a time (prepare waits while another holds a slot, unmerged; of two open ones
-  the earlier id goes first; the slot field goes when the slot is released): two chains tested against the same dev
-  must not land unseen by each other. Dev is fetched before the tests and after
+  superseded by dev's. One merge-dev at a time (until #53: prepare waited while another held a slot, unmerged):
+  two chains tested against the same dev must not land unseen by each other. Dev is fetched before the tests and after
   them; what came in is merged and tested again (3 rounds, then later; conflicts: back to the agent). The tests are
   `--task` (the chain's own); a dev test over code the chain changed runs only when the filler picks it, and the
   filler runs only when the agent changed something: the real net for "nothing lost" is the mechanical check (both
   sides) plus those tests. Then push and a squash merge of the PR (merge-dev's result as the body,
-  `--match-head-commit` HEAD: only the commit tested lands). The lock covers merge-dev tasks only: a person merging
+  `--match-head-commit` HEAD: only the commit tested lands). The lock covers matt-flow's tasks only: a person merging
   into dev after the last fetch is closed by branch protection ("require branches to be up to date"). Refused:
   closed, or a permission, review or base branch policy: blocked; dev moved with conflicts: back to the agent; else retried later without the agent
   (a script session, `merge_retry_seconds` times the attempts); 5 attempts, then blocked. After, each step once:
   `run tests merged CHAIN --into DEV [--conflicts]`, `echo:merged-dev CHAIN COMMIT` (the PR's merge commit from gh,
   dev's head as the fallback; neither known: not fired, written down), the chain's branch deleted; each step is
   written into the task and never undoes the merge. `run mattflow finish-merge TASK` reruns what a cut finish left.
+- As built (#53): three tasks after chain-end instead of one, each holding the exclusion key `dev` (a type key in
+  matt-flow's tasks.d; docs/design/exclusion.md). A key is handed along dependencies with no gap, so the key is
+  held from merge-dev's start to land's done, and the runner starts no other holder of `dev` meanwhile: no prepare
+  waits, no lock read from the tasks' fields. A blocked one keeps holding (finish it or drop it): before #53 a
+  blocked merge-dev held nothing and a blocked release held no chain back; now one blocked merge-dev,
+  post-merge-tests or land (five refusals of a flaky status check are enough), or one blocked release, stops every
+  merge into dev in the project until a person acts: fix the cause and `run tasks move ID open`, or `run tasks move
+  ID dropped`. A release holds `dev` through its staging merge and `version make` too, not only up to its push to
+  dev: chains wait longer. plan, merge-dev's and the release's prepare refuse a tasks bundle without exclusion keys
+  or an installed runner older than 20 (matt-flow has no lock of its own any more).
+  - `merge-dev` (agent, tier senior): merges dev into the chain's branch in its slot, resolves conflicts keeping
+    both sides; its finish is only the concluded-merge and lost-change check (back to the agent; no slot: blocked). Fields
+    `post_merge` and `land` name the two tasks after it, `land` written last: it marks the shape, so a plan cut
+    short between them is the old shape; the slot stays for them.
+  - `post-merge-tests` (no model, a script session in merge-dev's slot): the tests above (dev fetched before and
+    after, `--task`, chain-end's rules and budgets, filler only when the agent changed something). Red, over the
+    budget or too-slow: back to merge-dev with the reason (its section `tests`), post-merge-tests and land open again
+    and run after it; the rounds are counted, and blocked, on post-merge-tests.
+  - `land` (no model, a script session): dev fetched once more (conflicts: back to merge-dev; moved cleanly: the
+    tests run again first, an attempt), push, squash merge with `--match-head-commit`, the refusals and retries
+    above (counted on land), then merge-dev's slot freed, `run tests merged`, `echo:merged-dev`, the branch
+    deleted. A land cut short or blocked runs again when moved to open, only what is left. Land is the chain's root:
+    `run tasks release <land id>`.
+  - Chains planned before (no field `land`) keep their single merge-dev, which still does it all in its finish
+    (`finish-merge` stays for it) and holds `dev` too.
 
 ### Sync (task type `sync`; built, #62)
 
@@ -121,7 +145,8 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   tasks add "Release" --type release` needs no tier). One at a time (a blocked one holds too). The slot holds the
   release's own branch release/<id> made from dev (dev may be checked out anywhere: the default dev == main); its
   runs count for dev through `tests merged` once it is pushed as dev. A merge-dev waits from a release's prepare to
-  that push. The agent's first round: what came in, build, lint, the bump (field `bump`) when semver has no bump
+  that push (since #53: the release type declares the keys `dev` and `staging`, so it holds both from its start to
+  its done, a blocked one too, and no merge into dev runs during a release at all). The agent's first round: what came in, build, lint, the bump (field `bump`) when semver has no bump
   script; finish checks `version next` before the tests. Three runs share the budget (`--unmeasured`, `--not
   very-slow`, `--tag staging`: tests.py has no union; an unmeasured test would count as very-slow), so a very-slow
   test tagged `staging` runs too. No tests bundle, no test run or a test left unmeasured blocks: the gate never

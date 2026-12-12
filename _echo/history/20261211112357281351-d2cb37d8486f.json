@@ -1,0 +1,8 @@
+{
+ "time": "2026-12-11T11:23:57.281351+00:00",
+ "event": "bundle_upgraded",
+ "sha": "38c4ecb58c50c4b5a70d53e13212b94617547fe5",
+ "name": "agents",
+ "old": "12",
+ "new": "13"
+}

@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -563,7 +564,11 @@ class TestsBundleTests(unittest.TestCase):
         r = self.run_tests("run", "--budget", "2", FAKE_SLEEP="t1=60")
         self.assertLess(time.monotonic() - start, 40)
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("over budget: the run took longer than 2s and was killed", r.stdout)
+        self.assertIn("over budget: the run spent its 2s of clean time and was killed", r.stdout)
+        verdict = re.search(r"^budget: ([\d.]+)s clean of 2s spent in ([\d.]+)s wall; ", r.stdout, re.M)
+        self.assertIsNotNone(verdict, r.stdout)
+        self.assertGreaterEqual(float(verdict[1]), 2.0)  # spent: killed only then
+        self.assertGreaterEqual(float(verdict[2]), float(verdict[1]))  # a loaded wall second spends less
         self.assertIn("timeout: fake:t1", r.stdout)
         self.assertIn("fake:t1  new (no time yet)  []  never, 0 runs", self.run_tests("list").stdout)  # not a run
         self.assertFalse((self.repo / ".git/echo-tests/actuality.json").exists())  # killed: actuality untouched
@@ -791,6 +796,11 @@ class TestsBundleTests(unittest.TestCase):
         head = out(self.repo, "rev-parse", "HEAD")
         section = r.stdout[r.stdout.index(f"filler at {head}: "):].splitlines()
         self.assertEqual(section[0], f"filler at {head}: 3 ran, 2 to fix (never red)")
+        verdicts = [i for i, line in enumerate(section) if line.startswith("budget: ")]  # one, after the filler
+        self.assertEqual(len(re.findall(r"^budget: ", r.stdout, re.M)), 1, r.stdout)
+        self.assertEqual(len(verdicts), 1, r.stdout)
+        self.assertRegex(section.pop(verdicts[0]), r"^budget: [\d.]+s clean of 10s \+ [\d.]+s for the filler spent "
+                                                   r"in [\d.]+s wall; .*; the filler's window included$")  # 3 > 2 fit
         self.assertEqual(sorted(section[1:]), ["  failed: fake:t3",
                                                "  order-dependent: fake:t2 (failed in the shuffled order, passed alone)"])
         self.assertEqual(self.actual(), {"b1": 1.0, "t1": 1.0, "t2": 1.0, "t3": 1.0, "t4": 0.9, "t5": 1.0})

@@ -1,5 +1,5 @@
-// echo studio: the runners of this machine; a project's overview, tasks, task graph and tests. Read only, except
-// start / stop / forget a runner.
+// echo studio: the runners of this machine; a project's overview, tasks, task graph, backlog, tests and problems. Read
+// only, except start / stop / forget a runner.
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const url = new URLSearchParams(location.search);
@@ -28,6 +28,7 @@ const prioTag = (t) => t.priority ? `<span class="tag prio" title="priority ${t.
 // a chain suspended for a sync (`run tasks chain ID sync`): t.sync maps its root to the sync task pulling dev into it
 const syncOf = (t, r) => (t.sync || {})[String(r)];
 const heldTag = (t) => held(t) ? `<span class="tag held" title="chain ${t.suspended.map((r) => "#" + r + (syncOf(t, r) ? " (for sync #" + syncOf(t, r) + ")" : "")).join(", ")} is suspended: the runner starts nothing of it">${t.suspended.some((r) => syncOf(t, r)) ? "suspended for sync" : "suspended"}</span>` : "";
+const waitTag = (t) => t.exclusive && t.exclusive.waits ? `<span class="tag held" title="${esc(t.exclusive.waits.text)}: the runner starts it when the key is free">waits for ${esc(t.exclusive.waits.key)}</span>` : "";
 
 function ago(iso) {
   if (!iso) return "never";
@@ -103,7 +104,7 @@ function renderShell() {
   saveUrl();
   if (!r) { $("detail").innerHTML = `<div class="empty dim">Pick a runner.</div>`; return; }
   $("detail").innerHTML = `<section class="part" id="head"></section>
-    <nav class="tabs">${["overview", "tasks", "graph", "backlog", "tests"].map((t) =>
+    <nav class="tabs">${["overview", "tasks", "graph", "backlog", "tests", "problems"].map((t) =>
       `<button data-tab="${t}" class="${S.tab === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}<span class="dim" data-count="${t}"></span></button>`).join("")}</nav>
     <div id="body"></div>`;
   for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => setTab(b.dataset.tab);
@@ -115,6 +116,8 @@ function renderCounts() {
   const open = backlog().filter((t) => !GONE.includes(t.status)).length;
   const el = document.querySelector("[data-count=backlog]");
   if (el) el.textContent = open ? ` ${open}` : "";
+  const n = problemList().length, p = document.querySelector("[data-count=problems]");
+  if (p) { p.textContent = n ? ` ${n}` : ""; p.classList.toggle("bad", n > 0); }
 }
 
 function setTab(tab) {
@@ -150,8 +153,9 @@ async function loadDetail() {
   S.detail = d;
   const runs = (d.status || {}).runs || [], before = [...S.running.keys()].join();
   S.running = new Map(runs.map((x) => [x.task, x]));
-  if (S.tab === "overview") renderBody(false);
+  if (S.tab === "overview" || S.tab === "problems") renderBody(false);
   else if (S.data && before !== [...S.running.keys()].join()) renderBody(false);
+  else renderCounts();
 }
 
 async function loadTasks() {
@@ -185,15 +189,22 @@ function errors() {
   for (const [k, v] of [["status", S.detail && S.detail.status], ["events", S.detail && S.detail.events],
                         ["tasks", S.data && S.data.tasks]]) if (v && v.error) out.push(`${k}: ${v.error}`);
   if ((S.detail && S.detail.missing) || (S.data && S.data.missing)) out.push("The project folder is gone.");
-  return problems() + (out.length ? `<section class="part err">${esc(out.join("\n"))}</section>` : "");
+  return out.length ? `<section class="part err">${esc(out.join("\n"))}</section>` : "";
 }
 
-function problems() {
-  const list = S.detail && Array.isArray(S.detail.problems) ? S.detail.problems : [];
-  if (!list.length) return "";
-  return `<section class="part problems"><h3>Problems (${list.length})</h3>${list.map((p) =>
+// --- problems: red flags of echo's machinery (`run problems`), on their own tab only ---
+
+const problemList = () => (S.detail && Array.isArray(S.detail.problems) ? S.detail.problems : []);
+
+function renderProblems(body) {
+  const list = problemList();
+  const none = !S.detail ? "Loading…" : Array.isArray(S.detail.problems) ? "No problems." : "The problems bundle is not installed.";
+  body.innerHTML = `${errors()}
+    <section class="part ${list.length ? "problems" : ""}"><h3>Problems (${list.length})</h3>${list.length ? list.map((p) =>
     `<div><span class="dim">${esc(ago(p.time))} · ${esc(p.source)}</span>${p.echo ? ` <span class="echo-mark${p.sent ? " sent" : ""}">echo's${p.sent ? ", sent" : ""}</span>` : ""}${p.task ? ` <a class="links" data-task="${p.task}">#${esc(p.task)}</a>` : ""}
-      ${esc(p.text)}</div>`).join("")}<div class="dim mono">python _echo/echo.py run problems close ID | --all</div></section>`;
+      ${esc(p.text)}</div>`).join("") : `<span class="dim">${none}</span>`}
+      <div class="dim mono" style="margin-top:8px">python _echo/echo.py run problems close ID | --all</div></section>`;
+  for (const el of body.querySelectorAll("[data-task]")) el.onclick = () => openTask(Number(el.dataset.task));
 }
 
 function renderBody(full) {
@@ -203,6 +214,7 @@ function renderBody(full) {
   if (S.tab === "overview") return renderOverview(body);
   if (S.tab === "backlog") return renderBacklog(body);
   if (S.tab === "tests") return renderTests(body);
+  if (S.tab === "problems") return renderProblems(body);
   if (full || !$("filters")) {
     body.innerHTML = `${errors()}<div class="filters" id="filters"></div><div id="view"></div>`;
     renderFilters();
@@ -335,7 +347,7 @@ function renderTable() {
     ${list.map((t) => {
       const run = S.running.get(t.id);
       return `<tr class="t" data-task="${t.id}"><td>${t.id}</td>
-        <td class="${run ? "running" : ""}">${pill(t.status)}${heldTag(t)}${prioTag(t)}</td>
+        <td class="${run ? "running" : ""}">${pill(t.status)}${heldTag(t)}${waitTag(t)}${prioTag(t)}</td>
         <td>${esc(t.title)}${t.labels.map((l) => `<span class="tag">${esc(l)}</span>`).join("")}
           ${run ? `<div class="dim" style="font-size:12px">${esc(run.backend)} ${esc(run.model || "")} · ${dur(run.seconds)}</div>` : ""}</td>
         <td class="dim">${esc(t.type)}</td><td class="dim">${t.deps.map((d) => "#" + d).join(" ")}</td>
@@ -484,7 +496,7 @@ function renderTask() {
     return `<tr><td class="dim" style="white-space:nowrap">${esc(ago(e.time))}</td><td>${esc(e.event)}</td><td class="dim mono">${esc(rest)}</td></tr>`;
   }).join("")}</table>`;
   d.innerHTML = `<div class="top"><h2><span>#${t.id} ${esc(t.title)}</span><button class="close" data-close title="Close (Esc)">×</button></h2>
-      <div class="meta">${pill(t.status)}${heldTag(t)}${prioTag(t)}<span class="tag">${esc(t.type)}</span>
+      <div class="meta">${pill(t.status)}${heldTag(t)}${waitTag(t)}${prioTag(t)}<span class="tag">${esc(t.type)}</span>
         ${t.labels.map((l) => `<span class="tag">label ${esc(l)}</span>`).join("")}${t.areas.map((a) => `<span class="tag">area ${esc(a)}</span>`).join("")}
         <span class="dim" style="font-size:12px">created ${esc(ago(t.created))} · updated ${esc(ago(t.updated))}</span></div></div>
     ${run ? `<section class="part running"><h3>Running now</h3>${esc(run.backend)} ${esc(run.model || "")} · ${dur(run.seconds)}

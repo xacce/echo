@@ -1,7 +1,10 @@
 """Model tiers: `"tiers"` in _echo/config.json names the agent and model of each tier. A task carries a tier (the
 field `tier`) or a direct agent and model (the fields `agent` and `model`), never a mix of the two; the runner
 resolves a tier to its agent and model when it starts the task. A task type that brings its own model (`"own_model"`
-in tasks.d) needs neither."""
+in tasks.d) needs neither.
+A tier may name its `effort` too. `"type_agents"` in the config gives a task type its own agent, model and effort
+(`{"owner-check": {"agent": "codex", "model": "gpt-6.2-astra", "effort": "medium"}}`) or a tier (`"senior"`): the
+runner takes it over the task's tier, below the task's own agent and model."""
 import json
 from pathlib import Path
 
@@ -28,9 +31,34 @@ def example(cfg: dict) -> str:
     return json.dumps({"tiers": {t: {"agent": a, "model": m} for t, (a, m) in pairs.items()}})
 
 
+def agent_of(spec: dict) -> dict:
+    """{"agent", "model"} of a config entry, with its "effort" when it names one."""
+    out = {"agent": str(spec["agent"]), "model": str(spec["model"])}
+    return out | ({"effort": str(spec["effort"])} if spec.get("effort") else {})
+
+
+def type_agents(root: Path, tiers: dict[str, dict]) -> dict[str, dict]:
+    """{type: {"agent", "model"[, "effort"]}} from `"type_agents"` in the config; an entry that is a tier's name
+    takes that tier's. A clear error when an entry names neither a tier nor an agent and a model."""
+    raw = config(root).get("type_agents") or {}
+    p = Path(root) / "_echo" / "config.json"
+    if not isinstance(raw, dict):
+        raise TaskError(f'{p}: "type_agents" is {{type: {{"agent", "model", "effort"}} or a tier}}')
+    out = {}
+    for name, spec in raw.items():
+        if isinstance(spec, str) and spec in tiers:
+            out[name] = tiers[spec]
+        elif isinstance(spec, dict) and spec.get("agent") and spec.get("model"):
+            out[name] = agent_of(spec)
+        else:
+            raise TaskError(f'{p}: "type_agents" {name!r} names neither a tier ({", ".join(TIERS)}) nor an agent and '
+                            'a model: {"agent": ..., "model": ..., "effort": ...}')
+    return out
+
+
 def load(root: Path) -> dict[str, dict]:
-    """{tier: {"agent", "model"}} from `"tiers"` in the project's _echo/config.json; a clear error when a tier is
-    missing or has no agent or model."""
+    """{tier: {"agent", "model"[, "effort"]}} from `"tiers"` in the project's _echo/config.json; a clear error when a
+    tier is missing or has no agent or model, or `"type_agents"` is wrong."""
     cfg = config(root)
     p = Path(root) / "_echo" / "config.json"
     tiers = cfg.get("tiers")
@@ -43,11 +71,18 @@ def load(root: Path) -> dict[str, dict]:
         if not isinstance(t, dict) or not t.get("agent") or not t.get("model"):
             raise TaskError(f"{p}: tier {name!r} is missing or has no agent and model. Each of "
                             f"{', '.join(TIERS)} needs {{\"agent\": ..., \"model\": ...}}, for example {example(cfg)}")
-    return {name: {"agent": str(tiers[name]["agent"]), "model": str(tiers[name]["model"])} for name in TIERS}
+    out = {name: agent_of(tiers[name]) for name in TIERS}
+    type_agents(root, out)
+    return out
+
+
+def for_type(root: Path, ttype: str) -> dict | None:
+    """The agent the config gives a task type (`"type_agents"`), or None."""
+    return type_agents(root, load(root)).get(ttype)
 
 
 def resolve(root: Path, tier: str) -> dict:
-    """The agent and model of a tier: {"agent", "model"}."""
+    """The agent and model of a tier: {"agent", "model"[, "effort"]}."""
     if tier not in TIERS:
         raise TaskError(f"unknown tier {tier!r}: one of {', '.join(TIERS)}")
     return load(root)[tier]

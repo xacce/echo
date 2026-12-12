@@ -15,6 +15,17 @@ def _git(root: Path, *args: str) -> str:
     return r.stdout.strip()
 
 
+def read(root: Path, *args: str) -> str:
+    """git's output as UTF-8 (subjects and file text are git's, not the locale's), stripped; a failure raises."""
+    try:
+        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+    except FileNotFoundError:
+        raise EchoError("git not found")
+    if r.returncode != 0:
+        raise EchoError(f"git {' '.join(args)}: {r.stderr.decode('utf-8', 'replace').strip()}")
+    return r.stdout.decode("utf-8", "replace").strip()
+
+
 def head_sha(root: Path) -> str:
     return verify_sha(root, "HEAD")
 
@@ -122,6 +133,18 @@ def main_branch(root: Path) -> str:
         if _quiet(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}"):
             return name
     return _quiet(root, "branch", "--show-current")
+
+
+def branch_ref(root: Path, name: str) -> str | None:
+    """origin's branch when the clone has one (what the team sees), else the local branch; None without either.
+    The one place status and the bundles read "which ref is this branch"."""
+    for ref, shown in ((f"refs/remotes/origin/{name}", f"origin/{name}"), (f"refs/heads/{name}", name)):
+        try:
+            read(root, "rev-parse", "--verify", "--quiet", ref)
+            return shown
+        except EchoError:
+            pass
+    return None
 
 
 def fetch_branch(root: Path, branch: str, role: str = "dev") -> str:

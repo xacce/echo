@@ -211,6 +211,18 @@ Nothing to release (the bump script printed nothing): exit code 3, apart from a 
 
 `make` pushes with the environment it was started with: run it as the account that may push to staging.
 
+## Status
+
+`python _echo/echo.py status` (`--json`: the same data; `-v`: the units' links) shows three blocks: the units in
+work (a card each, from the bundles' reporters), the branches done and not in dev (local and origin's with commits
+dev lacks, by git alone), and dev's commits since the last version tag, with the next version and the unreleased
+migrations; then problems. Branch names come from `branches` in _echo/config.json. Bundles report units through
+scripts bound to `echo:status`: the `tasks` bundle gives every chain in flight (its step, what runs, what waits) and,
+when no workflow's reporter has it, a release; the `matt-flow` bundle lists the chains merged into dev and not yet
+in staging and the release task; the `tests` bundle the tests' actuality at the dev and staging heads and what holds
+the release. The contract for a reporter: [docs/design/status.md](docs/design/status.md). Studio's Pipeline tab
+draws this JSON in its three blocks and gathers (and words) nothing of its own (docs/design/studio.md).
+
 ## Triggers and checks
 
 `_echo/triggers.txt` binds scripts to triggers, one per line: `TRIGGER SCRIPT [ARG ...]` (shell-quoted), the
@@ -222,7 +234,8 @@ brought other bundles, see below) and
 `echo:knowledge-changed` (the catalog's `set`; args `AREA TAG PATH REF`, TAG and REF may be empty) and
 `echo:new-version` and `echo:version-published` (`version make`; args `VERSION COMMIT`, see Versions) and
 `echo:merged-dev` (matt-flow's merge-dev task merged a chain into the dev branch; args `CHAIN COMMIT`, COMMIT: the
-PR's merge commit, or the dev branch's head when gh cannot name it).
+PR's merge commit, or the dev branch's head when gh cannot name it) and `echo:status` (`status`: each script prints
+a JSON report of a stage, see Status).
 
 `echo:bundles-changed` fires once whenever the bundle state of HEAD (`_echo/bundles.json` and `_echo/bundles/`)
 differs from the last one this worktree saw (kept in `git rev-parse --git-path echo-bundles-seen`). echo's own
@@ -286,9 +299,9 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `agents` | `run agents call|batch`: claude, codex, opencode (or a project script) agents by model and effort, alone or in parallel; session ids and resume for every backend; `ECHO_AGENT_JOB` (`task` or `tool`) for the agent's hooks; codex and opencode found outside PATH on Windows |
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
-| `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
-| `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take; keeps the bundles' services (`scripts/services.d`) running beside it |
-| `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's tasks with filters and its task graph; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
+| `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers; reports every chain in flight into `echo status` (the step, what runs, what waits; the merge into dev and its phases under `dev`, a release under `staging`; a workflow's type words and stages come from its `tasks.d`) |
+| `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take; keeps the bundles' services (`scripts/services.d`) running beside it; its current runs, waits and waiting reasons feed `echo status` (`runner_lib/live.py`, an optional read-only snapshot) |
+| `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's pipeline (its `echo status --json` in its three blocks), tasks with filters and its task graph; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
 | `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, an owner check, its tests run as a task and the work gets one answer (the check's notes and the failures), else a PR into the chain's branch. The chain starts from the dev branch and ends with a hand-in: its fast and medium tests, the filler, a PR into it |
 | `tests-repair` | (+matt-flow, tests) a `tests-repair` task, started by a person, takes the perma red tests no chain works on, one work task per test file with those tests bound to it, and releases that chain |
 | `arc` | (+tasks, slots, tests, runner) ARC, auto revert check: `run arc request --commit C --id ID ...` queues tests to run at a commit; the ARC system (a runner service) runs them on the slots tagged ARC and says per test passed or failed. Task type `arc`: queues its tests, waits, then calls the script its task names (`callback`) with the results. matt-flow uses it: other tests that fail in a tests step run where the work started; passed there: back to the work, failed there too: perma red |
@@ -509,8 +522,10 @@ however many tasks it holds, and takes the lowest id of the level, so a low-prio
 equal priorities go by id as before. Sessions to continue and `repeat` tasks go first, whatever their priority.
 `list` shows `pN`, Studio a tag.
 With `ECHO_TASK_SCOPE=ID` a caller changes only task ID and the tasks it made; it reads those, what they depend on,
-the tasks those made in turn, and every backlog item (`list --backlog`, `show ID`). Triggers: `echo:task-created`,
-`echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
+the tasks those made in turn, and every backlog item (`list --backlog`, `show ID`). `run tasks status` is the
+person's dashboard: it reads the whole project and writes nothing, and a task run may not ask for it (core runs it
+through the `echo:status` trigger on the person's behalf; a run reads its view with `show ID`). Triggers:
+`echo:task-created`, `echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
 (a failure refuses the move), `echo:task-moved`; scripts get `ECHO_TASK_ID` and, for moves, `ECHO_TASK_FROM`,
 `ECHO_TASK_TO`.
 
@@ -633,7 +648,8 @@ http://echo.localhost:4747 (http://echo.localhost too where port 80 is free). No
 that starts makes sure Studio runs and is not older than its project's, and installs it into the user's folder
 with autostart at logon (Windows `HKCU\...\Run`, Linux a systemd user unit or `crontab @reboot`, macOS a
 LaunchAgent). Runners beat to it every 10 s; the page lists them all, running or not, shows a project's runs in
-work and last events; its tasks as a filtered table and as a dependency graph, the backlog as a list of its own (newest first, closed items with their chain), each task's card with sections,
+work and last events; its pipeline first: a Pipeline tab draws the project's `echo status --json` in its three
+blocks, in work -> done, not in dev -> in dev, not in a version, with a Refresh button (it loads when opened, never polls); its tasks as a filtered table and as a dependency graph, the backlog as a list of its own (newest first, closed items with their chain), each task's card with sections,
 fields, findings and log (draft tasks included); a tests tab (id, group, measured speed, state, actuality on dev, last run and
 its commit; sortable, by actuality first); open problems of the project in red on top; and starts, stops or forgets a runner. It listens on 127.0.0.1 only and
 refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details in `run studio --help`.
@@ -697,6 +713,7 @@ install it.
 | `layout` | move the old shared files of `_echo/` into files of their own; after a merge, resolve the conflicts they give |
 | `migrate` | list what the project must change; exit 1 if anything |
 | `version` | installed echo version and the version the project migrated to |
+| `status [--json] [-v]` | in work, done and not in dev, in dev and not in a version, and what holds it (see Status) |
 | `version next\|make [--bump B]` | the project's next version; `make`: on the staging branch `echo:new-version`, tag, push, `echo:version-published`; nothing to release: exit 3 |
 | `migrations [done]` | print the pending echo migrations (exit 1 if any); `done` marks them applied |
 | `new AREA [--tag T ..] [--file NAME.md]` | create `knowledge/AREA/TAG.md` per tag (or NAME.md with them all) |

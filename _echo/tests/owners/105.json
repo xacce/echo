@@ -1,0 +1,25 @@
+{
+ "task": 105,
+ "chain": "chain/status-core",
+ "areas": [],
+ "tests": [
+  "python:tests.test_status.MigrationNoteTests.test_the_status_migration_note",
+  "python:tests.test_status.OneBranchTests.test_bad_config_is_a_problem_not_a_crash",
+  "python:tests.test_status.OneBranchTests.test_dev_equals_staging_says_nothing_to_release",
+  "python:tests.test_status.OneBranchTests.test_no_version_yet",
+  "python:tests.test_status.StatusTests.test_a_bundles_reporter_lands_under_its_stage",
+  "python:tests.test_status.StatusTests.test_core_alone_prints_the_three_blocks",
+  "python:tests.test_status.StatusTests.test_failing_garbage_and_slow_reporters_are_one_line_each",
+  "python:tests.test_status.StatusTests.test_json_equals_the_text",
+  "python:tests.test_status.StatusTests.test_origin_refs_are_read_when_the_clone_has_them",
+  "python:tests.test_status_reporters.MigrationNoteTests.test_the_status_reporters_migration_note",
+  "python:tests.test_status_reporters.OneBranchReporterTests.test_nothing_to_release",
+  "python:tests.test_status_reporters.StatusReporterTests.test_a_blocked_release_shows_its_reason",
+  "python:tests.test_status_reporters.StatusReporterTests.test_a_real_merge_commit_is_named_too",
+  "python:tests.test_status_reporters.StatusReporterTests.test_a_run_on_another_branch_does_not_clear_devs_red",
+  "python:tests.test_status_reporters.StatusReporterTests.test_another_branchs_shorter_test_list_is_not_believed",
+  "python:tests.test_status_reporters.StatusReporterTests.test_mattflow_hangs_the_chain_and_the_link_on_the_merge_line",
+  "python:tests.test_status_reporters.StatusReporterTests.test_over_the_limit_is_red_and_a_skipped_run_is_no_proof",
+  "python:tests.test_status_reporters.StatusReporterTests.test_tests_reporter_names_the_dev_state_and_red_holds"
+ ]
+}

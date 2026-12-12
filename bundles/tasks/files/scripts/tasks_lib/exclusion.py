@@ -16,6 +16,7 @@ candidates waiting for a free key the highest priority, then the lowest id, goes
 the store (statuses, the log, the runner's runs), so a restarted runner sees the same.
 """
 import json
+import sqlite3
 from dataclasses import dataclass, field
 
 ENDS = ("done", "dropped", "draft", "closed")  # a task here holds nothing (but while its finish runs)
@@ -223,8 +224,13 @@ def build(store) -> Exclusion:
     db, wf = store.db, store.workflow.exclusive
     fields = {r[0]: r[1] for r in db.execute("SELECT task, value FROM fields WHERE key='exclusive'")}
     chain_keys: dict[int, set] = {}
-    for root, key in db.execute("SELECT root, key FROM chain_keys"):
-        chain_keys.setdefault(root, set()).add(key)
+    try:
+        for root, key in db.execute("SELECT root, key FROM chain_keys"):
+            chain_keys.setdefault(root, set()).add(key)
+    except sqlite3.OperationalError as e:
+        if not (getattr(store, "readonly", False) and store.absent(e, "chain_keys")):
+            raise  # a failed read of a table that exists: scheduling must not guess over it
+        chain_keys = {}  # a read-only view of a database from before chain keys existed: nothing declares one
     if not (wf or fields or chain_keys):
         return Exclusion()
     status, types, created = {}, {}, {}

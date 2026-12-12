@@ -3,6 +3,7 @@
 Knowledge by area and tag is the `catalog` bundle; its commands (`prompt`, `set`, `hint`, ...) are aliases of
 `python _echo/echo.py run catalog ...`."""
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from echo_lib import bundles, changes, history, local, triggers, versions  # noqa: E402
+from echo_lib import bundles, changes, history, local, status, triggers, versions  # noqa: E402
 from echo_lib import gitinfo  # noqa: E402
 from echo_lib.errors import EchoError  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
@@ -47,6 +48,10 @@ def _parser() -> argparse.ArgumentParser:
                        "(echo:new-version, tag, push, echo:version-published); nothing to release: exit 3")
     s.add_argument("action", nargs="?", choices=["next", "make"])
     s.add_argument("--bump", choices=versions.BUMPS, help="semver: the bump (default: versioning.bump's script)")
+    s = sub.add_parser("status", help="where work stands: in work, done and not in dev, in dev and not in a version, "
+                       "and what holds it; bundles report through `echo:status` scripts (echo README: Status)")
+    s.add_argument("--json", action="store_true", help="the same picture as JSON")
+    s.add_argument("-v", "--verbose", action="store_true", help="add the units' links")
     s = sub.add_parser("migrations", help="print the pending echo migrations; exit 1 if any")
     s.add_argument("action", nargs="?", choices=["done"], help="mark them applied")
     for kind in ("area", "tag"):
@@ -302,6 +307,11 @@ def run(args) -> int:
         return 0
     if args.cmd == "version":
         return _version(proj, args)
+    if args.cmd == "status":
+        data = status.collect(proj)
+        print(json.dumps(data, ensure_ascii=False, indent=1) if args.json
+              else "\n".join(status.render(data, args.verbose)))
+        return 0
     elif args.cmd in ("area", "tag"):
         _dictionary(proj, args)
     return 0

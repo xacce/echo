@@ -9,5 +9,6 @@
   ["blocked", "open"], ["blocked", "repeat"],
   ["draft", "closed"], ["closed", "draft"],
   ["*", "dropped"], ["dropped", "draft"], ["dropped", "open"]
- ]
+ ],
+ "status_steps": {"task": "work"}
 }

@@ -64,6 +64,7 @@
   "python:tests.test_status_chains.NoRunnerTests.test_without_the_runner_bundle_the_steps_run_by_hand",
   "python:tests.test_status_chains.ScopeAndHistoryTests.test_a_broken_read_fails_closed_and_an_absent_legacy_table_does_not",
   "python:tests.test_status_chains.ScopeAndHistoryTests.test_a_low_variable_limit_does_not_lose_runs",
+  "python:tests.test_status_chains.ScopeAndHistoryTests.test_a_stale_tasks_lib_is_replaced_by_the_source",
   "python:tests.test_status_chains.ScopeAndHistoryTests.test_a_workflow_overrides_the_tasks_defaults",
   "python:tests.test_status_chains.ScopeAndHistoryTests.test_an_absent_chains_table_reads_tasks_as_standalone",
   "python:tests.test_status_chains.ScopeAndHistoryTests.test_an_active_view_batches_its_reads",

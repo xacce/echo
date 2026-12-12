@@ -243,6 +243,36 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("imported echo 1 already", r.stderr)
 
+    def test_import_keeps_the_projects_own_unit_and_gives_it_the_settings(self):
+        self.publish("1.0.0", self.importing_notes("a"))
+        self.echo1()
+        own = self.root / "_echo/local"
+        (own / "src").mkdir(parents=True)
+        (own / "src" / "mine.py").write_text("def hi(api, argv):\n    print('hi')\n    return 0\n", encoding="utf-8")
+        (own / "unit.json").write_text(json.dumps({"name": "local", "description": "mine.", "api": 1,
+                                                   "requires": {"notes": ">=1"}, "commands": {"hi": "mine:hi"}}),
+                                       encoding="utf-8")
+        self.yes.import_v1(self.root, {"release": "1.0.0"}, None)
+        local = json.loads((own / "unit.json").read_text(encoding="utf-8"))
+        self.assertEqual((local["description"], local["commands"], local["configure"]),
+                         ("mine.", {"hi": "mine:hi"}, {"notes": {"loud": True}}))
+        self.assertEqual(self.run_client("local", "hi").stdout.strip(), "hi")
+        self.assertEqual(self.run_client("notes", "show").stdout.split(), ["a", "b"])
+        self.assertFalse(list((self.root / ".git").glob("echo/v1/*/_echo/local")))
+
+    def test_a_failed_import_keeps_the_projects_own_unit_in_place(self):
+        self.publish("1.0.0", self.importing_notes("a", fail=True))
+        self.echo1()
+        own = self.root / "_echo/local"
+        own.mkdir()
+        (own / "unit.json").write_text(json.dumps({"name": "local", "description": "mine.", "api": 1,
+                                                   "requires": {"notes": ">=1"}}), encoding="utf-8")
+        with self.assertRaises(EchoError):
+            self.yes.import_v1(self.root, {"release": "1.0.0"}, None)
+        self.assertEqual(sorted(p.name for p in (self.root / "_echo").iterdir()),
+                         ["config.json", "echo.py", "local", "notes.txt"])
+        self.assertIn("mine.", (own / "unit.json").read_text(encoding="utf-8"))
+
     def test_a_failed_import_puts_echo_1_back(self):
         self.publish("1.0.0", self.importing_notes("a", fail=True))
         self.echo1()

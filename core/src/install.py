@@ -184,6 +184,9 @@ class Installer:
         if (client / "echo.pin").exists():
             raise EchoError(f"{root} already has echo: echo-install attach or use")
         offered = self.resolve(source)
+        local = root / "_echo" / "local" / "unit.json"
+        if wanted is None and local.exists():  # the project ships its unit: it says what it requires
+            wanted = list(json.loads(local.read_text(encoding="utf-8")).get("requires", {}))
         wanted = wanted if wanted is not None else list(offered["units"])
         pin = self.pin_for(offered, wanted)
         plan = [f"init echo in {root}:", f"  {client / 'echo.py'}, {client / 'echo.pin'}",
@@ -192,7 +195,6 @@ class Installer:
         if not asked:
             self.ask(plan)
         self._write_client(root, pin)
-        local = root / "_echo" / "local" / "unit.json"
         if not local.exists():
             local.parent.mkdir(parents=True, exist_ok=True)
             req = {n: f">={pin['units'][n]['api']}" for n in wanted}
@@ -203,7 +205,9 @@ class Installer:
     def import_v1(self, root: Path, source: dict, wanted: list[str] | None) -> None:
         """Once: an echo 1 project to echo 2. Its `_echo/` moves out of the worktree (to the clone's
         `echo/v1/<time>/`), `init` puts the client and local there, and every unit takes its own data and settings
-        out of the old `_echo/` (core:import). Any failure puts the old `_echo/` back."""
+        out of the old `_echo/` (core:import). A `_echo/local/` already there (the project's own unit, committed with
+        it) stays: it says what the project requires and gets the imported settings. Any failure puts the old
+        `_echo/` back."""
         old = root / "_echo"
         if not (old / "echo.py").is_file() or (old / "client").exists():
             raise EchoError(f"{old}: not an echo 1 _echo/ (no echo.py, or echo 2's client is there already)")
@@ -213,6 +217,10 @@ class Installer:
                   "  every unit takes its data and settings from the old _echo/; you commit the result"])
         moved.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(old), str(moved))
+        kept = (moved / "local").is_dir()  # the project's own unit, not echo 1's
+        if kept:
+            old.mkdir()
+            shutil.move(str(moved / "local"), str(old / "local"))
         try:
             self.init(root, source, wanted, asked=True)
             r = self._client(root, "import", str(moved))
@@ -220,6 +228,8 @@ class Installer:
             if r.returncode != 0:
                 raise EchoError(f"import failed, echo 1 is back in place:\n{r.stdout}{r.stderr}")
         except BaseException:
+            if kept:
+                shutil.move(str(old / "local"), str(moved / "local"))
             remove_tree(old)
             shutil.move(str(moved), str(old))
             raise

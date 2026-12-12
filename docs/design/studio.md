@@ -64,11 +64,12 @@ a runner that started once is in Studio.
 - **Page**: one static HTML file with plain JS; polls `/api/runners` every 3 s, a project's details while it
   is open. Server: `ThreadingHTTPServer`.
 - **Pipeline**: a project's first tab renders the project's own `echo status --json` (docs/design/status.md) and
-  nothing else: four columns, chains -> dev -> staging -> version, the items with their state, detail and link,
-  and the hold line under each. Studio gathers nothing; it asks the project's CLI and draws the answer. The tab
-  loads when it opens and on a Refresh button, never by polling (the status reporters read git and the stores).
-  A column, a stage or a reporter is the JSON's: a new stage in core shows as a column only after Studio's page
-  knows it, and an older project's status (no such command) is one error line, never a crash.
+  nothing else: its three blocks, in work -> done, not in dev -> in dev, not in a version, the items with their
+  state, detail and link, each block's summary and hold, and block 3's heads/version/migrations line and staging
+  cards. Studio gathers nothing and words nothing: core owns the summaries, holds and the hung items, and the tab
+  loads them when it opens and on a Refresh button, never by polling (the status reporters read git and the
+  stores). A block or a reporter is the JSON's; an older project's status (no such command) is one error line,
+  never a crash.
 
 ## Studio's database
 
@@ -103,5 +104,5 @@ first_seen, forgotten)`. Forget sets `forgotten`; a new beat from that root clea
    done; same filters; zoom. A task's card (from both): status, labels, areas, depends on / needed by, sections,
    fields, findings, time per status, the log on demand. Running tasks pulse. Read only. `?root=&tab=&task=` in
    the address opens a project, a tab, a task.
-6. Pipeline (task 108): the first tab draws the project's `echo status --json` in four columns; a Refresh button;
-   no polling. Studio's server passes the CLI JSON through untouched.
+6. Pipeline (task 108): the first tab draws the project's `echo status --json` in its three blocks; a Refresh
+   button; no polling. Studio's server passes the CLI JSON through untouched.

@@ -14,6 +14,8 @@ from urllib.parse import parse_qs, urlsplit
 from . import paths
 
 DEAD_AFTER = 30  # seconds without a beat: the runner is gone
+REPORTER_TIMEOUT = 10.0  # core's `echo_lib.status.TIMEOUT`: one `echo:status` reporter's ceiling
+STATUS_TIMEOUT = 4 * REPORTER_TIMEOUT  # reporters run in parallel; core's git reads and the process start on top
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runners (root TEXT PRIMARY KEY, name TEXT, host TEXT, pid INTEGER, started TEXT,
     last_beat TEXT, stopped INTEGER NOT NULL DEFAULT 0, threads INTEGER, busy INTEGER, version TEXT, python TEXT,
@@ -118,7 +120,7 @@ def status(r: dict) -> dict:
     """The project's `echo status --json`, verbatim: Studio gathers nothing of its own."""
     if not (Path(r["root"]) / "_echo" / "echo.py").exists():
         return {"missing": True}
-    return call_json(r, ("status", "--json"), timeout=30)
+    return call_json(r, ("status", "--json"), timeout=STATUS_TIMEOUT)
 
 
 def details(r: dict) -> dict:

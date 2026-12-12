@@ -127,6 +127,10 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(dev["migrations"], [{"id": "task-5.md", "title": "Run the thing.", "bump": "minor"}])
         self.assertEqual([(b["branch"], b["head"]) for b in data["not_in_dev"]["items"]],
                          [("chain/open", self.sha("chain/open"))])
+        self.assertEqual((data["not_in_dev"]["summary"], data["not_in_dev"]["hold"]),
+                         ("1 branch(es) dev lacks", "nothing holds them"))
+        self.assertEqual(dev["where"], f"dev @{self.sha('dev')} · staging main @{self.sha('main')} · v1.0.0; "
+                                      "next 1.1.0 (1 unreleased migration(s))")
         self.assertEqual(data["problems"], [])
 
     def test_json_equals_the_text(self):

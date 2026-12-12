@@ -221,7 +221,7 @@ scripts bound to `echo:status`: the `tasks` bundle gives every chain in flight (
 when no workflow's reporter has it, a release; the `matt-flow` bundle lists the chains merged into dev and not yet
 in staging and the release task; the `tests` bundle the tests' actuality at the dev and staging heads and what holds
 the release. The contract for a reporter: [docs/design/status.md](docs/design/status.md). Studio's Pipeline tab
-draws this JSON in four columns and gathers nothing of its own (docs/design/studio.md).
+draws this JSON in its three blocks and gathers (and words) nothing of its own (docs/design/studio.md).
 
 ## Triggers and checks
 
@@ -301,7 +301,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
 | `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers; reports every chain in flight into `echo status` (the step, what runs, what waits; the merge into dev and its phases under `dev`, a release under `staging`; a workflow's type words and stages come from its `tasks.d`) |
 | `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take; keeps the bundles' services (`scripts/services.d`) running beside it; its current runs, waits and waiting reasons feed `echo status` (`runner_lib/live.py`, an optional read-only snapshot) |
-| `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's pipeline (its `echo status --json` in four columns), tasks with filters and its task graph; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
+| `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's pipeline (its `echo status --json` in its three blocks), tasks with filters and its task graph; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
 | `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, an owner check, its tests run as a task and the work gets one answer (the check's notes and the failures), else a PR into the chain's branch. The chain starts from the dev branch and ends with a hand-in: its fast and medium tests, the filler, a PR into it |
 | `tests-repair` | (+matt-flow, tests) a `tests-repair` task, started by a person, takes the perma red tests no chain works on, one work task per test file with those tests bound to it, and releases that chain |
 | `arc` | (+tasks, slots, tests, runner) ARC, auto revert check: `run arc request --commit C --id ID ...` queues tests to run at a commit; the ARC system (a runner service) runs them on the slots tagged ARC and says per test passed or failed. Task type `arc`: queues its tests, waits, then calls the script its task names (`callback`) with the results. matt-flow uses it: other tests that fail in a tests step run where the work started; passed there: back to the work, failed there too: perma red |
@@ -648,8 +648,8 @@ http://echo.localhost:4747 (http://echo.localhost too where port 80 is free). No
 that starts makes sure Studio runs and is not older than its project's, and installs it into the user's folder
 with autostart at logon (Windows `HKCU\...\Run`, Linux a systemd user unit or `crontab @reboot`, macOS a
 LaunchAgent). Runners beat to it every 10 s; the page lists them all, running or not, shows a project's runs in
-work and last events; its pipeline first: a Pipeline tab draws the project's `echo status --json` in four columns,
-chains -> dev -> staging -> version, with a Refresh button (it loads when opened, never polls); its tasks as a filtered table and as a dependency graph, the backlog as a list of its own (newest first, closed items with their chain), each task's card with sections,
+work and last events; its pipeline first: a Pipeline tab draws the project's `echo status --json` in its three
+blocks, in work -> done, not in dev -> in dev, not in a version, with a Refresh button (it loads when opened, never polls); its tasks as a filtered table and as a dependency graph, the backlog as a list of its own (newest first, closed items with their chain), each task's card with sections,
 fields, findings and log (draft tasks included); a tests tab (id, group, measured speed, state, actuality on dev, last run and
 its commit; sortable, by actuality first); open problems of the project in red on top; and starts, stops or forgets a runner. It listens on 127.0.0.1 only and
 refuses other sites' pages. `ECHO_STUDIO=0` keeps runners away from it; details in `run studio --help`.

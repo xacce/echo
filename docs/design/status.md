@@ -75,15 +75,21 @@ nothing else; the text is drawn from it alone (`render`).
 
 - WORK = `{summary, reporters, items, holds, hold}`; `reporters`: how many are bound; every item carries `source`,
   the reporter's script line.
-- BRANCHES = `{dev, items}`; `dev`: the ref compared with; `items`: `[{branch, head, since, unit}]`, `null` when
-  unknown (no dev branch, a git fault).
+- BRANCHES = `{dev, items, summary, hold}`; `dev`: the ref compared with; `items`: `[{branch, head, since, unit}]`,
+  `null` when unknown (no dev branch, a git fault); `summary` is the line after "done, not in dev:" and `hold` what
+  holds them (nothing does: they wait for the merge), both core's words.
 - DEV = `{dev, staging, same_as_staging, version, next, count, not_in_staging, commits, migrations, items, holds,
-  staging_report, summary, hold, version_known}`; `dev` and `staging` are `{branch, ref, head}`; `count` is `null`
-  when unknown; `commits`: `[{commit, id, title, since}]`; `migrations`: `[{id, title, bump}]`; `items`: the reporters'
-  `dev` items; `staging_report`: `{items, holds}`, the reporters' `staging` items.
+  staging_report, summary, hold, where, version_known}`; `dev` and `staging` are `{branch, ref, head}`; `count` is
+  `null` when unknown; `commits`: `[{commit, id, title, since, item?}]`; `migrations`: `[{id, title, bump}]`; `items`:
+  the reporters' `dev` items that name no commit of `commits`; `staging_report`: `{items, holds}`, the reporters'
+  `staging` items; `where` is core's heads/version/next/migrations line.
 
-Studio's Pipeline tab is this JSON and nothing else (docs/design/studio.md): it lays it out in four columns,
-chains -> dev -> staging -> version, and gathers no data of its own.
+A reporter's `dev` item that names a commit (its full sha) is not in `items`: it hangs on that commit as
+`commits[i].item`, the one join both the text and Studio use. `render()` and Studio's Pipeline tab lay this JSON out
+and add no words of their own.
+
+Studio's Pipeline tab is this JSON and nothing else (docs/design/studio.md): its three blocks, in work -> done, not
+in dev -> in dev, not in a version, and no data of its own.
 
 ## Adding a reporter (bundle authors)
 

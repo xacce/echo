@@ -82,6 +82,9 @@ nothing else; the text is drawn from it alone (`render`).
   when unknown; `commits`: `[{commit, id, title, since}]`; `migrations`: `[{id, title, bump}]`; `items`: the reporters'
   `dev` items; `staging_report`: `{items, holds}`, the reporters' `staging` items.
 
+Studio's Pipeline tab is this JSON and nothing else (docs/design/studio.md): it lays it out in four columns,
+chains -> dev -> staging -> version, and gathers no data of its own.
+
 ## Adding a reporter (bundle authors)
 
 A reporter is a Python script bound to the trigger `echo:status`, like any trigger: the bundle names it in its

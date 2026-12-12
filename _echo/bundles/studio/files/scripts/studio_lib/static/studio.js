@@ -5,9 +5,10 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<
 const url = new URLSearchParams(location.search);
 
 const S = {
-  runners: [], selected: url.get("root") || localStorage.getItem("runner"), tab: url.get("tab") || "overview",
+  runners: [], selected: url.get("root") || localStorage.getItem("runner"), tab: url.get("tab") || "pipeline",
   task: Number(url.get("task")) || null, busy: false, output: "",
   detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null, tests: null, testSort: null,
+  pipeline: null, pipelineLoading: false,
   f: {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false},
 };
 
@@ -51,7 +52,7 @@ const q = (path) => api(path + (path.includes("?") ? "&" : "?") + "root=" + enco
 function saveUrl() {
   const u = new URLSearchParams();
   if (S.selected) u.set("root", S.selected);
-  if (S.selected && S.tab !== "overview") u.set("tab", S.tab);
+  if (S.selected && S.tab !== "pipeline") u.set("tab", S.tab);
   if (S.task) u.set("task", S.task);
   history.replaceState(null, "", u.toString() ? "?" + u : location.pathname);
 }
@@ -78,13 +79,14 @@ async function loadList() {
 function select(root) {
   if (root === S.selected && $("head")) return;
   Object.assign(S, {selected: root, output: "", detail: null, data: null, dataKey: "", task: null, log: null, scale: null,
-                    tests: null, testSort: null});
+                    tests: null, testSort: null, pipeline: null, pipelineLoading: false});
   S.f = {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false};
   root ? localStorage.setItem("runner", root) : localStorage.removeItem("runner");
   closeTask();
   for (const el of document.querySelectorAll(".runner")) el.classList.toggle("sel", el.dataset.root === root);
   renderShell();
   loadDetail(); loadTasks();
+  if (S.tab === "pipeline") loadPipeline();
 }
 
 async function act(action) {
@@ -104,7 +106,7 @@ function renderShell() {
   saveUrl();
   if (!r) { $("detail").innerHTML = `<div class="empty dim">Pick a runner.</div>`; return; }
   $("detail").innerHTML = `<section class="part" id="head"></section>
-    <nav class="tabs">${["overview", "tasks", "graph", "backlog", "tests", "problems"].map((t) =>
+    <nav class="tabs">${["pipeline", "overview", "tasks", "graph", "backlog", "tests", "problems"].map((t) =>
       `<button data-tab="${t}" class="${S.tab === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}<span class="dim" data-count="${t}"></span></button>`).join("")}</nav>
     <div id="body"></div>`;
   for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => setTab(b.dataset.tab);
@@ -126,6 +128,7 @@ function setTab(tab) {
   saveUrl();
   renderBody(true);
   if (tab === "tests") loadTests();
+  if (tab === "pipeline") { S.pipeline = null; loadPipeline(); }  // each visit is a load, never a poll
 }
 
 function renderHead() {
@@ -211,6 +214,7 @@ function renderBody(full) {
   const body = $("body");
   if (!body) return;
   renderCounts();
+  if (S.tab === "pipeline") return renderPipeline(body);
   if (S.tab === "overview") return renderOverview(body);
   if (S.tab === "backlog") return renderBacklog(body);
   if (S.tab === "tests") return renderTests(body);
@@ -222,6 +226,27 @@ function renderBody(full) {
     renderStatusChips();
   }
   S.tab === "tasks" ? renderTable() : renderGraph();
+}
+
+// --- pipeline: `echo status --json` in four columns; a load when the tab opens and on Refresh, no polling ---
+
+async function loadPipeline() {
+  if (!S.selected || S.pipelineLoading) return;
+  const root = S.selected;
+  S.pipelineLoading = true;
+  let d;
+  try { d = await q("/api/status"); } catch { d = {error: "Studio does not answer"}; }
+  S.pipelineLoading = false;
+  if (root !== S.selected) return;
+  S.pipeline = d;
+  if (S.tab === "pipeline") renderBody(false);
+}
+
+function renderPipeline(body) {
+  if (!S.pipeline) { body.innerHTML = `<div class="empty dim">Loading the pipeline…</div>`; return; }
+  body.innerHTML = `<section class="part" id="pipe-live">${pipelinePage(pipelineModel(S.pipeline), {esc, ago})}</section>`;
+  const b = body.querySelector("[data-pipe-refresh]");
+  if (b) b.onclick = () => { S.pipeline = null; renderBody(false); loadPipeline(); };
 }
 
 function renderOverview(body) {
@@ -554,6 +579,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.task) 
 loadList().then(() => {
   if (S.selected && S.runners.some((r) => r.root === S.selected)) {
     renderShell(); loadDetail(); loadTasks();
+    if (S.tab === "pipeline") loadPipeline();
     if (S.task) renderTask();
   }
 });

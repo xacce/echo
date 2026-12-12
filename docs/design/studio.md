@@ -63,6 +63,12 @@ a runner that started once is in Studio.
   page cannot press start). Nothing for the user to set up.
 - **Page**: one static HTML file with plain JS; polls `/api/runners` every 3 s, a project's details while it
   is open. Server: `ThreadingHTTPServer`.
+- **Pipeline**: a project's first tab renders the project's own `echo status --json` (docs/design/status.md) and
+  nothing else: four columns, chains -> dev -> staging -> version, the items with their state, detail and link,
+  and the hold line under each. Studio gathers nothing; it asks the project's CLI and draws the answer. The tab
+  loads when it opens and on a Refresh button, never by polling (the status reporters read git and the stores).
+  A column, a stage or a reporter is the JSON's: a new stage in core shows as a column only after Studio's page
+  knows it, and an older project's status (no such command) is one error line, never a crash.
 
 ## Studio's database
 
@@ -80,6 +86,7 @@ first_seen, forgotten)`. Forget sets `forgotten`; a new beat from that root clea
 | `GET /api/runners/details?root=` | the runner's status and last events (the project's CLI) |
 | `GET /api/tasks?root=` | every task in full and the statuses in order (`tasks list --json`, `tasks statuses --json`) |
 | `GET /api/tasks/log?root=&id=` | one task's log |
+| `GET /api/status?root=` | the project's `echo status --json`, verbatim (the Pipeline tab) |
 | `GET /studio.js`, `/studio.css` | the page's script and style |
 | `POST /api/runners/start` / `stop` / `forget` | `{root}` |
 | `POST /api/exit` | Studio exits (an update) |
@@ -96,3 +103,5 @@ first_seen, forgotten)`. Forget sets `forgotten`; a new beat from that root clea
    done; same filters; zoom. A task's card (from both): status, labels, areas, depends on / needed by, sections,
    fields, findings, time per status, the log on demand. Running tasks pulse. Read only. `?root=&tab=&task=` in
    the address opens a project, a tab, a task.
+6. Pipeline (task 108): the first tab draws the project's `echo status --json` in four columns; a Refresh button;
+   no polling. Studio's server passes the CLI JSON through untouched.

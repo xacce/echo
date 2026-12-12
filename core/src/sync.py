@@ -1,12 +1,14 @@
 """`sync`: the agent files of a worktree, from core:sync contributions (spec/points.md).
 
 Registry `<git-dir>/echo/sync.json`: {path: {"whole": sha} | {"fragments": {marker or json key: sha}}}. A file or
-fragment echo wrote and someone else changed since: sync refuses and names it. Whole files go to info/exclude.
+fragment echo wrote and someone else changed since, a file or a JSON key echo would take that holds something
+else: sync refuses and names it. Whole files, and the files of fragments git does not track, go to info/exclude.
 """
 import json
 from pathlib import Path
 
 from . import build, stores
+from .host import git
 from .errors import EchoError
 
 EXCLUDE_MARK = "# echo: sync"
@@ -81,6 +83,15 @@ def run(rt, api) -> int:
     for path in wanted_files:
         if path not in registry and (root / path).exists():
             problems.append(f"{path}: exists and is not echo's")
+    for path, want in wanted_frags.items():
+        known = registry.get(path, {}).get("fragments", {})
+        body = (root / path).read_text(encoding="utf-8") if (root / path).is_file() else ""
+        for key, value in want.items():
+            if not _is_json_key(key) or key in known:
+                continue
+            cur = _current_fragment(path, body, key)
+            if cur is not None and cur != json.dumps(value, sort_keys=True):
+                problems.append(f"{path} ({key}): holds a value that is not echo's")
     if problems:
         raise EchoError("sync refuses:\n  " + "\n  ".join(problems))
     new_reg: dict[str, dict] = {}
@@ -108,7 +119,8 @@ def run(rt, api) -> int:
         if written:
             new_reg[path] = {"fragments": written}
     stores.write_atomic(reg_path, (json.dumps(new_reg, indent=1, sort_keys=True) + "\n").encode())
-    _exclude(rt, sorted(wanted_files))
+    tracked = set(git(root, "ls-files", "--", *wanted_frags).splitlines()) if wanted_frags else set()
+    _exclude(rt, sorted(set(wanted_files) | {p for p in wanted_frags if p not in tracked}))
     print(f"sync: {len(wanted_files)} file(s), {sum(len(v) for v in wanted_frags.values())} fragment(s)")
     return 0
 
@@ -119,7 +131,10 @@ def _is_json_key(key: str) -> bool:
 
 def _current_fragment(path: str, body: str, key: str) -> str | None:
     if _is_json_key(key):
-        doc = json.loads(body) if body.strip() else {}
+        try:
+            doc = json.loads(body) if body.strip() else {}
+        except ValueError as e:
+            raise EchoError(f"{path}: not JSON ({e})")
         v = _json_get(doc, json.loads(key))
         return None if v is None else json.dumps(v, sort_keys=True)
     span = _find_block(body, key)

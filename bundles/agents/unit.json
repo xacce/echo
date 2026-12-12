@@ -1,13 +1,18 @@
 {
  "name": "agents",
- "description": "Runs claude, codex or opencode agents by model and effort, alone or as a parallel batch.",
+ "description": "Runs claude, codex or opencode agents by model and effort; the agent's session context, hook and skills.",
  "api": 1,
  "exports": {"modules": ["run"]},
- "commands": {"call": "cli:call", "batch": "cli:batch"},
+ "commands": {"call": "cli:call", "batch": "cli:batch", "session": "session:session"},
  "points": {
-  "task-context": {"mode": "provide", "optional": true,
-                   "description": "The project's context put on top of a task prompt for agents whose hooks do not print it (codex, opencode).",
-                   "schema": {"type": "object", "required": ["root"], "properties": {"root": {"type": "string"}}},
-                   "result": {"type": "string"}}
+  "context": {"mode": "call",
+              "description": "What the agent gets when its session starts (and on top of a codex or opencode task's prompt): each contribution's text, in order.",
+              "schema": {"type": "object", "required": ["root"], "properties": {"root": {"type": "string"}}},
+              "result": {"type": "string"}},
+  "skills": {"mode": "data", "dir": "skills",
+             "description": "Agent skills: every unit's skills/<name>/SKILL.md (and its files) becomes .claude/skills/<name>/ on sync."}
+ },
+ "contrib": {
+  "core:sync": [{"id": "agent-files", "run": "session:sync"}]
  }
 }

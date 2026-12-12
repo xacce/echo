@@ -32,7 +32,8 @@ The rules every part of echo is built on. Schemas: `unit.schema.json`, `pin.sche
 | project | `_echo/client/`, `_echo/local/`, `_echo/data/` | client, local unit, git stores | `echo-install`; the project; units through the API |
 
 `ECHO_HOME` is never written in the project. Nothing outside these places belongs to echo, except the agent files
-`sync` generates (registered, git-excluded) and one import line in `CLAUDE.md`/`AGENTS.md` that `init` writes.
+`sync` generates (registered; git-excluded unless git tracks the file a fragment is in): agents' one fixed line in
+`CLAUDE.md`/`AGENTS.md`, its session hook, the agent skills.
 
 ## Names
 

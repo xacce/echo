@@ -12,8 +12,8 @@ from echo.testkit import TestCase, module
 
 agents = module("agents.run")
 
-CONTEXT = {"name": "ctx", "description": "provides the task context.", "api": 1, "requires": {"agents": ">=1"},
-           "contrib": {"agents:task-context": [{"id": "ctx", "run": "ctx:give"}]}}
+CONTEXT = {"name": "ctx", "description": "gives the agent context.", "api": 1, "requires": {"agents": ">=1"},
+           "contrib": {"agents:context": [{"id": "ctx", "run": "ctx:give"}]}}
 
 
 class Tmp(TestCase):
@@ -323,7 +323,7 @@ class AgentJobTests(Tmp):
         argv, _ = agents.command(self.job(backend="opencode", log=str(self.d / "2.log")))
         self.assertEqual(argv[argv.index("-f") + 1], str(self.prompt))
 
-    def test_no_provider_no_context_and_a_failing_one_is_said_in_the_log(self):
+    def test_no_contribution_no_context_and_a_failing_one_is_said_in_the_log(self):
         self.assertEqual(agents.prompt_index(self.api(), self.job(backend="codex", job="task")), ("", ""))
         api = self.api("def give(api, payload):\n    raise api.EchoError('catalog broke')\n")
         log = self.d / "fail.log"
@@ -341,3 +341,54 @@ class AgentJobTests(Tmp):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["code"], 0)
         self.assertEqual((p.root / "a.log").read_text(encoding="utf-8").strip(), "got hello")
+
+
+class SessionTests(Tmp):
+    def ctx_project(self, **kw):
+        d = self.tmpdir() / "ctx"
+        (d / "src").mkdir(parents=True)
+        (d / "skills" / "hello").mkdir(parents=True)
+        (d / "unit.json").write_text(json.dumps({**CONTEXT, "contrib": {"agents:context": [
+            {"id": "one", "run": "ctx:one"}, {"id": "two", "run": "ctx:two"}]}}), encoding="utf-8")
+        (d / "src" / "ctx.py").write_text("def one(api, p):\n    return 'ONE'\ndef two(api, p):\n    return ''\n",
+                                          encoding="utf-8")
+        (d / "skills" / "hello" / "SKILL.md").write_text("---\ndescription: hi\n---\n", encoding="utf-8")
+        return self.project(units=["agents"], extra=[d], **kw)
+
+    def test_the_session_hook_prints_the_context_unless_the_session_has_it(self):
+        p = self.ctx_project()
+        cases = [({}, "startup", "ONE"), ({"ECHO_AGENT_JOB": "tool"}, "startup", ""),
+                 ({"ECHO_AGENT_INDEX": "prompt"}, "startup", ""), ({"ECHO_AGENT_INDEX": "prompt"}, "compact", "ONE"),
+                 ({"ECHO_AGENT_JOB": "task"}, "resume", ""), ({"ECHO_AGENT_JOB": "task"}, "clear", "ONE")]
+        for env, source, want in cases:
+            r = p.run("agents", "session", input=json.dumps({"source": source}), env=env)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, want), (env, source, r.stderr))
+
+    def test_sync_writes_the_line_the_hook_and_the_skills(self):
+        p = self.ctx_project(files={"CLAUDE.md": "team\n"})
+        r = p.run("sync")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("agents session", (p.root / "CLAUDE.md").read_text(encoding="utf-8"))
+        self.assertIn("agents session", (p.root / "AGENTS.md").read_text(encoding="utf-8"))
+        hooks = json.loads((p.root / ".claude/settings.local.json").read_text(encoding="utf-8"))["hooks"]
+        self.assertEqual(hooks["SessionStart"][0]["matcher"], "startup|resume|clear|compact")
+        self.assertTrue((p.root / ".claude/skills/hello/SKILL.md").is_file())
+        self.assertFalse((p.root / ".codex").exists())  # no Codex folder in the project: none made
+        self.assertEqual(p.git("status", "--porcelain").strip(), "M CLAUDE.md")
+        (p.root / ".codex").mkdir()
+        self.assertEqual(p.run("sync").returncode, 0)
+        self.assertIn("SessionStart", (p.root / ".codex/hooks.json").read_text(encoding="utf-8"))
+
+    def test_the_hook_runs_the_session_from_a_subfolder_and_never_fails(self):
+        import subprocess
+        p = self.ctx_project()
+        self.assertEqual(p.run("sync").returncode, 0)
+        command = json.loads((p.root / ".claude/settings.local.json").read_text(encoding="utf-8"))[
+            "hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        sub = p.root / "deep" / "er"
+        sub.mkdir(parents=True)
+        r = subprocess.run(command, shell=True, cwd=sub, input='{"source": "startup"}', capture_output=True,
+                           text=True, encoding="utf-8", env=p.env())
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "ONE"), r.stderr)
+        r = subprocess.run(command, shell=True, cwd=self.tmpdir(), capture_output=True, text=True, env=p.env())
+        self.assertEqual((r.returncode, r.stdout), (0, ""))

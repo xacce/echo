@@ -10,8 +10,8 @@ parts only, without the terminal's banner and tool lines).
 `job`: what the run is for, set as ECHO_AGENT_JOB for the agent's hooks: `task` for a runner task session (the
 project's context), `tool` for a helper call (nothing); default `tool`, and always `tool` with `"tools": false`.
 Claude Code's hook prints the context. opencode has no command hooks, and Codex runs a project's hooks only once a
-person trusted them, so a new `task` on either gets the context on top of its prompt, from the provider of
-`agents:task-context` (ECHO_AGENT_INDEX=prompt: a hook that does run then skips the start and prints after a
+person trusted them, so a new `task` on either gets the context on top of its prompt, the `agents:context`
+contributions (session.py; ECHO_AGENT_INDEX=prompt: a hook that does run then skips the start and prints after a
 compaction); a context that cannot be made is said in the job's log. CLAUDE_PROJECT_DIR of the session that
 started echo is not passed on: the agent's hooks find the project from their own. The agent runs on the set of
 the caller (ECHO_BUILD, ECHO_HOME): a job's `env` cannot change them.
@@ -51,12 +51,14 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .session import INDEX_ENV, JOB_ENV, context
+
 BACKENDS = ("claude", "codex", "opencode", "script")
 LOCAL = ("ollama", "lmstudio")  # codex's local providers: a model `ollama/NAME` runs on the machine
 SESSION_BACKENDS = BACKENDS
 TIMEOUT_CODE, MISSING_CODE = 124, 127
-JOB_ENV, JOBS = "ECHO_AGENT_JOB", ("task", "tool")
-INDEX_ENV, PROMPT_INDEX = "ECHO_AGENT_INDEX", ("codex", "opencode")  # backends whose task prompt carries the index
+JOBS = ("task", "tool")
+PROMPT_INDEX = ("codex", "opencode")  # backends whose task prompt carries the index
 IGNORED_CHANGES = ("_echo/data/",)  # echo's own data: units write it, an agent's echo commands may
 KEPT_ENV = ("ECHO_BUILD", "ECHO_HOME")  # the set the caller runs on: the agent's echo calls stay on it
 
@@ -71,17 +73,14 @@ def job_kind(job: dict) -> str:
 
 def prompt_index(api, job: dict) -> tuple[str, str]:
     """For a new `task` on a backend in PROMPT_INDEX: (the project's context, ""), or ("", why it could not be
-    made). ("", "") for any other job, and when no unit provides `agents:task-context`."""
+    made). ("", "") for any other job, and when no unit contributes to `agents:context`."""
     if job["backend"] not in PROMPT_INDEX or job.get("resume") or job_kind(job) != "task":
         return "", ""
-    provide = api.point("agents:task-context").provider()
-    if provide is None:
-        return "", ""
     try:
-        text = provide({"root": str(job.get("cwd") or api.project.root)})
-    except Exception as e:  # a provider's failure is said in the job's log, the job still runs
+        text = context(api, job.get("cwd") or api.project.root)
+    except Exception as e:  # a contribution's failure is said in the job's log, the job still runs
         return "", str(e).strip()[-500:] or type(e).__name__
-    return (text.strip(), "") if text and text.strip() else ("", "the provider gave nothing")
+    return text.strip(), ""
 
 
 def command(job: dict, head: str = "") -> tuple[list[str], str | None]:

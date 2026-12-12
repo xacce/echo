@@ -260,6 +260,23 @@ class SyncTests(TestCase):
         r = p.run("sync")
         self.assertIn("changed since echo wrote it", r.stderr)
 
+    def test_sync_takes_no_foreign_json_key_and_excludes_only_untracked_files(self):
+        p = self.project(units=[], local={"contrib": {"core:sync": [{"id": "agent", "run": "agent:files"}]}},
+                         files={"AGENTS.md": "team text\n"})
+        p.write("_echo/local/src/agent.py",
+                "def files(api, payload):\n    return {'fragments': [{'path': 'AGENTS.md', 'marker': 'echo', 'text': 'x'},\n"
+                "        {'path': 'local.json', 'json': ['hooks', 'start'], 'value': [1]}]}\n")
+        p.write("local.json", '{"hooks": {"start": ["mine"]}}')
+        r = p.run("sync")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("local.json ([\"hooks\", \"start\"]): holds a value that is not echo's", r.stderr)
+        p.write("local.json", '{"hooks": {}}')
+        r = p.run("sync")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        status = p.git("status", "--porcelain")
+        self.assertIn("AGENTS.md", status)  # the team's file: its echo block shows
+        self.assertNotIn("local.json", status)  # echo's fragment in an untracked file: excluded
+
 
 if __name__ == "__main__":
     unittest.main()

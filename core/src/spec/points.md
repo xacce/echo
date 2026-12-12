@@ -49,8 +49,9 @@ contribution. Its id: `<unit>:knowledge/<relative path>`. A `dir` name is unique
 `core:sync` results: `files` — `{"path": worktree-relative, "text": ...}`, whole files echo owns; `fragments` —
 `{"path": ..., "marker": id, "text": ...}` (a block between `<!-- echo:<id> -->` lines in a text file) or
 `{"path": ..., "json": [key path], "value": ...}` (one key of a JSON file). `sync` writes them, keeps the registry
-(`<git-dir>/echo/sync.json`: what it wrote, with hashes), puts whole files into `info/exclude`, removes what a
-contribution no longer gives, and refuses when a file or fragment it wrote was changed by someone else.
+(`<git-dir>/echo/sync.json`: what it wrote, with hashes), puts whole files and the files of fragments git does not
+track into `info/exclude`, removes what a contribution no longer gives, and refuses when a file or fragment it wrote
+was changed by someone else, or when a file or JSON key it would take holds something that is not echo's.
 
 ## Ids
 

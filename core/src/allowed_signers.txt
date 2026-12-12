@@ -1,3 +1,4 @@
 # The keys echo releases are signed with (ssh-keygen allowed_signers): one line per key,
 #   echo-release <key type> <public key>
 # `echo release` refuses a signature none of them verifies; get-echo.py gives them to a new machine.
+echo-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEJlh/kVARgRvESOAhYISDyIvHsHnAz1K5YtHVSZZdTR

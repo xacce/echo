@@ -1429,7 +1429,8 @@ class ChainEndTests(unittest.TestCase):
             self.answers = [(self.flow.OVER, "over budget")]
             self.finish()
             text = self.sent_back()
-            self.assertIn("took over 600s together and were killed", text)
+            self.assertIn("took over 600s of clean time together (wall time less what the machine's load took) and "
+                          "were killed", text)
             self.assertNotIn("round ", text)  # no round counter in what the agent reads
             self.assertNotIn(("move", "9", "blocked"), self.calls)  # no limit: never blocked for it
 

@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import build, schema, sets, trees
 from .errors import EchoError
-from .host import gh_command, git, terminal_confirm
+from .host import gh_command, git, owner_confirm
 
 NOTHING = 3  # exit code: nothing to release
 BUMPS = ("patch", "minor", "major")
@@ -203,7 +203,7 @@ class Gh:
         return {a["name"] for a in json.loads(r.stdout or "{}").get("assets", [])}
 
 
-def make(rt, argv: list[str], confirm=terminal_confirm) -> int:
+def make(rt, argv: list[str], confirm=owner_confirm) -> int:
     from .api import Api
     from .testkit import Project
     args = list(argv)

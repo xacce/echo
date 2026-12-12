@@ -16,7 +16,7 @@ from pathlib import Path
 from . import build, release, runtime, schema, sets, stores, trees, units
 from .errors import EchoError
 from .commands import STDIN_HOOKS
-from .host import active_runs, common_dir, git, remove_tree, terminal_confirm
+from .host import active_runs, common_dir, git, remove_tree, owner_confirm
 
 RELEASES = "https://github.com/xacce/echo/releases/download"
 REPO = "https://github.com/xacce/echo"
@@ -33,7 +33,7 @@ USAGE = """usage: echo-install get <version>
 
 
 class Installer:
-    def __init__(self, home: Path, confirm=terminal_confirm, releases: str | None = None):
+    def __init__(self, home: Path, confirm=owner_confirm, releases: str | None = None):
         self.home = home
         self.store = home / "store"
         self.confirm = confirm
@@ -423,7 +423,7 @@ class Installer:
         write_shim(self.home, doc["core"]["hash"])
 
 
-def bootstrap(home: Path, version: str, signers: str, releases: str, confirm=terminal_confirm) -> int:
+def bootstrap(home: Path, version: str, signers: str, releases: str, confirm=owner_confirm) -> int:
     """get-echo.py: a machine without echo gets the release key, the release and bin/echo-install (spec/build.md)."""
     inst = Installer(home, confirm, releases)
     try:
@@ -464,7 +464,7 @@ def _take(args: list[str], flag: str) -> str | None:
     return None
 
 
-def main(home: Path, argv: list[str], confirm=terminal_confirm) -> int:
+def main(home: Path, argv: list[str], confirm=owner_confirm) -> int:
     args = list(argv)
     try:
         if not args or args[0] in ("-h", "--help"):

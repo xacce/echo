@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import schema
 from .errors import Busy, EchoError, Refuse, Refused
-from .host import at_terminal, gh_command, python_m
+from .host import gh_command, owner_confirm, python_m
 
 __all__ = ["Api", "Busy", "EchoError", "Refuse", "Refused"]
 
@@ -234,9 +234,10 @@ class Api:
         from .detach import start
         return start(list(argv), cwd or self._rt.root, log, self.env())
 
-    def at_terminal(self) -> bool:
-        """A person's terminal is stdin and stdout (not an agent, a script, a pipe or the null device)."""
-        return at_terminal()
+    def owner_confirm(self, lines: list[str]) -> bool:
+        """The owner's gate (spec/api.md): shows `lines`; True when the owner goes on, False on a no; refuses
+        (EchoError) when no owner acts."""
+        return owner_confirm(lines)
 
     def gh(self) -> list[str]:
         """The gh command line: `gh`, or the Python script ECHO_GH names standing in for it in tests."""

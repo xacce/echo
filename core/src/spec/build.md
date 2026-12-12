@@ -107,8 +107,8 @@ pass (`testkit.alone`), so a unit that leans on a tag, point or area of a unit i
 | `echo-install remove` | take echo out of the project (stores kept unless `--data`) |
 | `echo-install self <release>` | point `bin/echo-install` at a newer core |
 
-Every command that changes something shows what it will do and waits for `yes` on the terminal; without a
-terminal it refuses. The hook dispatcher (one per git hook the core has a point for) runs `<hook>.local` first (a
+Every command that changes something shows what it will do and passes the owner's gate (`api.owner_confirm`,
+api.md): `yes` typed at a terminal, or `ECHO_OWNER=1` set for it by an agent the owner told to; else it refuses. The hook dispatcher (one per git hook the core has a point for) runs `<hook>.local` first (a
 hook that was there before echo), then `_echo/client/echo.py git-hook <hook>`; without a client it does nothing.
 Bootstrap: `get-echo.py`, an asset of every release (stdlib only, the release's version, the core asset's sha256 and
 the keys of `core/src/allowed_signers.txt` written in): downloads the core asset, checks its sha256, and runs that core's

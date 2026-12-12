@@ -45,7 +45,7 @@ def main(argv: list[str], confirm=None) -> int:
         sys.dont_write_bytecode = True
         sys.path.insert(0, str(Path(tmp) / "py"))
         from echo import install
-        return install.bootstrap(home, version, RELEASE["signers"], releases, confirm or install.terminal_confirm)
+        return install.bootstrap(home, version, RELEASE["signers"], releases, confirm or install.owner_confirm)
 
 
 if __name__ == "__main__":

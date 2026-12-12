@@ -53,7 +53,11 @@ folder (its `_echo/local`, its git stores); a folder of another clone or none is
 
 `api.git(*args, cwd=None, check=True) -> str`, `api.git_toplevel(path)`, `api.head(path)`.
 
-`api.at_terminal()`: stdin and stdout are a person's terminal (on Windows the null device is not one).
+`api.owner_confirm(lines) -> bool`: the owner's gate, the one for every change only the owner makes (core's
+`echo-install`, `echo release`; a unit's, like `problems send`): shows `lines`; at a terminal (stdin and stdout a
+person's; on Windows the null device is not one) the owner types `yes` (False otherwise); not at a terminal,
+`ECHO_OWNER=1` (an agent sets it only when the owner told it to, for that one command) goes on; anything else raises
+`EchoError`. `ECHO_OWNER` never reaches a child: `api.env()` and the core's environment drop it.
 `api.gh()`: the gh command line, `["gh"]`, or in tests `[python, $ECHO_GH]` (a script standing in for gh).
 The account is the caller's environment (`GH_TOKEN`).
 

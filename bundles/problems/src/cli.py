@@ -1,7 +1,6 @@
 """problems add | list | close | send; the rule every agent gets at the start of its session."""
 import argparse
 import json
-import os
 
 from . import problems
 
@@ -69,7 +68,7 @@ def close(api, argv) -> int:
 def send(api, argv) -> int:
     """Echo's open problems not sent yet, one report each on echo's repository via gh (a comment on an open issue with
     the same title, else a new issue). Without --yes it only shows the reports: nothing leaves this machine until the
-    owner says so; `--yes 3,5` sends exactly the ids the owner read, from a terminal or with ECHO_OWNER=1."""
+    owner says so; `--yes 3,5` sends exactly the ids the owner read, through the owner's gate (api.owner_confirm)."""
     def b(ap):
         ap.add_argument("--repo", help="OWNER/NAME of echo's repository (default: the setting echo_repo)")
         ap.add_argument("--yes", metavar="IDS", help="the ids the owner read in the preview, comma separated")
@@ -78,10 +77,16 @@ def send(api, argv) -> int:
         ids = None if a.yes is None else [int(x) for x in a.yes.replace(" ", "").split(",") if x]
     except ValueError:
         raise api.EchoError("send --yes: ids like 3,5, the ones the preview printed")
-    if ids is not None and not api.at_terminal() and os.environ.get("ECHO_OWNER") != "1":
-        print("refused, nothing sent: --yes is the owner's. Run it in a terminal; an agent the owner told to send sets "
-              "ECHO_OWNER=1 for the command")
-        return 1
-    n, text = problems.send(api, a.repo or api.settings["echo_repo"], ids)
+    repo = a.repo or api.settings["echo_repo"]
+    if ids is not None:
+        try:
+            go = api.owner_confirm([f"send echo problem(s) {', '.join('#' + str(i) for i in ids) or '(none)'} to {repo}"])
+        except api.EchoError as e:
+            print(f"refused, nothing sent: --yes is the owner's: {e}")
+            return 1
+        if not go:
+            print("nothing sent")
+            return 1
+    n, text = problems.send(api, repo, ids)
     print(text)
     return 1 if n < 0 else 0

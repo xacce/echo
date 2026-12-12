@@ -178,7 +178,7 @@ class ReleaseTests(TestCase):
         r = self.p.run("release", input="", env={k: os.environ[k] for k in ("ECHO_GH", "FAKE_GH_LOG",
                                                                              "FAKE_GH_RELEASES")})
         self.assertEqual(r.returncode, 1)
-        self.assertIn("person at a terminal", r.stderr)
+        self.assertIn("only the owner makes this change", r.stderr)
         self.assertEqual(self.p.git("tag", "--list"), "")
 
     def test_get_echo_puts_the_release_on_a_new_machine(self):

@@ -116,13 +116,21 @@ def at_terminal() -> bool:
     return True
 
 
-def terminal_confirm(lines: list[str]) -> bool:
-    """A change only a person makes (echo-install, echo release): show it, wait for `yes` typed on a terminal; with
-    no terminal (an agent, a script) refuse."""
+OWNER_ENV = "ECHO_OWNER"  # "1": an agent the owner told to make one change; never passed on to children
+
+
+def owner_confirm(lines: list[str]) -> bool:
+    """The one gate of a change only the owner makes (echo-install, echo release, problems send): the change is shown;
+    at a terminal the owner types `yes`; with ECHO_OWNER=1 (set by an agent only when the owner said so, for that
+    command) it goes on and says so; anything else (an agent, a script) is refused."""
     print("\n".join(lines))
-    if not at_terminal():
-        raise EchoError("only a person at a terminal makes this change: run it yourself")
-    return input("type yes to go on: ").strip() == "yes"
+    if at_terminal():
+        return input("type yes to go on: ").strip() == "yes"
+    if os.environ.get(OWNER_ENV) == "1":
+        print(f"{OWNER_ENV}=1: the owner said so, going on")
+        return True
+    raise EchoError("only the owner makes this change: run it in a terminal, or, told by the owner, with "
+                    f"{OWNER_ENV}=1 for this command")
 
 
 def gh_command() -> list[str]:

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import build, schema, sets, stores, trees, units
 from .errors import EchoError
-from .host import build_roots, common_dir, git, git_dir, home
+from .host import OWNER_ENV, build_roots, common_dir, git, git_dir, home
 
 LOCAL_DIR = Path("_echo") / "local"
 
@@ -252,7 +252,7 @@ class Runtime:
         return path, core.path / "py"
 
     def env(self) -> dict:
-        env = {**os.environ, "ECHO_BUILD": str(self.set_path), "ECHO_HOME": str(self.home),
+        env = {**{k: v for k, v in os.environ.items() if k != OWNER_ENV}, "ECHO_BUILD": str(self.set_path), "ECHO_HOME": str(self.home),
                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
         if self.pyenv:
             env["PYTHONPATH"] = os.pathsep.join(p for p in (str(self.pyenv), os.environ.get("PYTHONPATH")) if p)

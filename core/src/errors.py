@@ -2,6 +2,10 @@ class EchoError(Exception):
     """An expected failure: one line for a person, exit code 1, no traceback."""
 
 
+class Busy(EchoError):
+    """A lock asked with a bounded wait (`store.lock(wait=...)`) is still held by another process."""
+
+
 class Refuse(Exception):
     """Raised by a veto handler: the action must not happen, for this reason."""
 

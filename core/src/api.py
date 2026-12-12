@@ -7,10 +7,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import schema
-from .errors import EchoError, Refuse, Refused
+from .errors import Busy, EchoError, Refuse, Refused
 from .host import python_m
 
-__all__ = ["Api", "EchoError", "Refuse", "Refused"]
+__all__ = ["Api", "Busy", "EchoError", "Refuse", "Refused"]
 
 
 @dataclass(frozen=True)
@@ -124,6 +124,7 @@ class Point:
 
 
 class Api:
+    Busy = Busy
     EchoError = EchoError
     Refuse = Refuse
     Refused = Refused

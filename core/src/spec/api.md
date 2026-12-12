@@ -29,7 +29,7 @@ The only module of core a unit imports. Everything a unit gets from core is here
 
 | call | what |
 |---|---|
-| `api.store(name)` | this unit's store: `path`, `lock(shared=False)`, `write(rel, data)`, `append(rel, line)` |
+| `api.store(name)` | this unit's store: `path`, `lock(shared=False, key=None, wait=None)`, `write(rel, data)`, `append(rel, line)` |
 | `api.lock(*stores)` | several in name order |
 
 ## Running
@@ -49,6 +49,7 @@ The only module of core a unit imports. Everything a unit gets from core is here
 
 `api.EchoError(message)`: the unit's expected failure: one line to stderr, exit code 1, no traceback. Anything else
 is a bug: traceback mapped to the source.
+`api.Busy`: an `EchoError` a lock with a bounded wait raises when its holder keeps it (spec/data.md, Locks).
 
 ## Core commands
 

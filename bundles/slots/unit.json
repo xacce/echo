@@ -1,0 +1,47 @@
+{
+ "name": "slots",
+ "description": "Tasks that change files work in reserved worktree slots of the clone; a PR frees the slot. Tags say who may take a slot: Work (the tasks') and others (ARC).",
+ "api": 1,
+ "requires": {"catalog": ">=1", "pr": ">=1"},
+ "exports": {"modules": ["state", "slots"]},
+ "commands": {"init": "cli:init", "status": "cli:status", "prepare": "cli:prepare", "reserve": "cli:reserve",
+              "release": "cli:release"},
+ "points": {
+  "created": {"mode": "veto", "collect": true,
+              "description": "A slot's worktree was made (or a worktree is prepared like one: slot null): the project's preparation of it, in `path`. A refusal leaves it unprepared; no task gets it until a later reserve, init or prepare passes.",
+              "schema": {"type": "object", "required": ["slot", "path", "main"],
+                         "properties": {"slot": {"type": ["integer", "null"]}, "path": {"type": "string"},
+                                        "main": {"type": "string"}}}},
+  "reserved": {"mode": "veto", "collect": true,
+               "description": "A slot was reserved, its branch made (branch \"\": borrowed at a commit). A refusal frees it again.",
+               "schema": {"type": "object", "required": ["slot", "path", "main", "task", "branch", "reservation"],
+                         "properties": {"slot": {"type": "integer"}, "path": {"type": "string"}, "main": {"type": "string"},
+                                        "task": {"type": "string"}, "branch": {"type": "string"}, "reservation": {"type": "string"}}}},
+  "released": {"mode": "veto", "collect": true,
+               "description": "A slot is being released (by hand or after a PR). A refusal is a warning: the slot is freed.",
+               "schema": {"type": "object", "required": ["slot", "path", "main", "task", "branch", "reservation"],
+                         "properties": {"slot": {"type": "integer"}, "path": {"type": "string"}, "main": {"type": "string"},
+                                        "task": {"type": "string"}, "branch": {"type": "string"}, "reservation": {"type": "string"}}}},
+  "note": {"mode": "call", "description": "What `slots status` adds to a reserved slot (a unit that knows what holds the task: a suspended chain); null: nothing.",
+           "schema": {"type": "object", "required": ["slot", "task", "branch"],
+                      "properties": {"slot": {"type": "integer"}, "task": {"type": "string"}, "branch": {"type": "string"}}},
+           "result": {"type": ["string", "null"]}}
+ },
+ "contrib": {
+  "pr:start": [{"id": "reserve", "run": "slots:pr_start"}],
+  "pr:after": [{"id": "free", "run": "slots:pr_after"}],
+  "core:git-pre-commit": [{"id": "guard", "run": "slots:commit_guard"}]
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {
+              "count": {"type": "integer", "minimum": 1, "default": 3, "description": "how many slots the clone has"},
+              "tags": {"type": "object", "default": {}, "propertyNames": {"pattern": "^[A-Za-z][A-Za-z0-9_-]*$"},
+                       "additionalProperties": {"oneOf": [{"const": "all"}, {"type": "array", "items": {"type": "integer", "minimum": 1}}]},
+                       "description": "tag -> \"all\" or the slot numbers carrying it; Work (the tasks') is every slot's unless named"}
+             }}
+ },
+ "data": {
+  "slots": {"scope": "clone", "format": 1}
+ }
+}

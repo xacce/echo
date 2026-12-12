@@ -1,13 +1,16 @@
 """Data stores (spec/data.md): where a unit's store lies, its format stamp, locks, atomic writes."""
 import json
 import os
+import re
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from .errors import EchoError
+from .errors import Busy, EchoError
 
 STAMP = ".format"
+KEY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def location(scope: str, unit: str, store: str, worktree: Path, common_dir: Path, home: Path) -> Path:
@@ -45,9 +48,11 @@ def write_atomic(path: Path, data: bytes) -> None:
 
 class Store:
     def __init__(self, unit: str, name: str, spec: dict, path: Path, lock_path: Path | None = None):
-        """`lock_path`: where the lock file lies; a `git` store's is outside the worktree (git never sees it)."""
+        """`lock_path`: where the lock file lies; a `git` store's is outside the worktree (git never sees it). The
+        keyed locks lie next to it: `<store>/.locks/` or, for a `git` store, `<store>.locks/` by its lock file."""
         self.unit, self.name, self.spec, self.path = unit, name, spec, path
         self.lock_path = lock_path or path / ".lock"
+        self.locks_dir = lock_path.with_name(f"{name}.locks") if lock_path else path / ".locks"
         self.id = f"{unit}:{name}"
 
     def open(self) -> "Store":
@@ -70,16 +75,30 @@ class Store:
         return self
 
     @contextmanager
-    def lock(self, shared: bool = False):
-        """An OS file lock of the store, held until the block ends (or the process dies). Windows has no shared
-        lock in the stdlib: there a shared lock is exclusive."""
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        f = open(self.lock_path, "a+b")
+    def lock(self, shared: bool = False, key: str | None = None, wait: float | None = None):
+        """An OS file lock, held until the block ends (or the process dies): the whole store's, or with `key` one of
+        its own (a record, a slot: `[A-Za-z0-9._-]+`), independent of the store's and of other keys. `wait`: None
+        waits for the holder however long it holds, 0 tries once, a number waits that long; then `Busy`. Windows has
+        no shared lock in the stdlib: there a shared lock is exclusive."""
+        if key is None:
+            path = self.lock_path
+        elif KEY_RE.match(key):
+            path = self.locks_dir / f"{key}.lock"
+        else:
+            raise EchoError(f"store {self.id}: bad lock key {key!r} (letters, digits, . _ -)")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        f = open(path, "a+b")
         try:
-            _lock(f, shared)
-            yield self
+            began = time.monotonic()
+            while not _try_lock(f, shared):
+                if wait is not None and time.monotonic() - began >= wait:
+                    raise Busy(f"store {self.id}: {'lock ' + key if key else 'the store'} is held by another process")
+                time.sleep(0.05)
+            try:
+                yield self
+            finally:
+                _unlock(f)
         finally:
-            _unlock(f)
             f.close()
 
     def write(self, rel: str, data: bytes | str) -> Path:
@@ -116,16 +135,13 @@ def _remove(p: Path) -> None:
 if os.name == "nt":
     import msvcrt
 
-    def _lock(f, shared):
-        import time
-        # LK_LOCK gives up after 10 tries; a store lock waits for its holder however long it holds
-        while True:
-            try:
-                f.seek(0)
-                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                return
-            except OSError:
-                time.sleep(0.05)
+    def _try_lock(f, shared) -> bool:
+        try:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
 
     def _unlock(f):
         try:
@@ -136,8 +152,12 @@ if os.name == "nt":
 else:
     import fcntl
 
-    def _lock(f, shared):
-        fcntl.flock(f.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+    def _try_lock(f, shared) -> bool:
+        try:
+            fcntl.flock(f.fileno(), (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
 
     def _unlock(f):
         fcntl.flock(f.fileno(), fcntl.LOCK_UN)

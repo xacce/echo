@@ -1,0 +1,382 @@
+"""slots: reserve and borrow by tag, pr:start and pr:after, the commit guard, the slots points, the guard's lock."""
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from echo.host import remove_tree
+from echo.testkit import TestCase, module
+
+FAKE_GH = """import json, os, sys
+with open(os.environ["FAKE_GH_LOG"], "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+if os.environ.get("FAKE_GH_FAIL"):
+    print("gh: no permission", file=sys.stderr); sys.exit(1)
+if sys.argv[1:3] == ["pr", "view"]:
+    print("no pull requests found", file=sys.stderr); sys.exit(1)
+print("https://example.test/pr/1")
+"""
+
+HOOK = {"name": "hook", "description": "the project's slot steps.", "api": 1, "requires": {"slots": ">=1"},
+        "commands": {"after": "hook:after"},
+        "contrib": {"slots:created": [{"id": "created", "run": "hook:created"}],
+                    "slots:reserved": [{"id": "reserved", "run": "hook:reserved"}],
+                    "slots:released": [{"id": "released", "run": "hook:released"}],
+                    "slots:note": [{"id": "note", "run": "hook:note"}]}}
+HOOK_PY = """import json, os
+from pathlib import Path
+from echo_ext.slots import state
+
+
+def _log(api, point, p):
+    if os.environ.get("SLOT_LOG"):
+        with open(os.environ["SLOT_LOG"], "a", encoding="utf-8") as f:
+            f.write(json.dumps({"point": point, **p, "expect": os.environ.get(state.EXPECT_ENV)}) + "\\n")
+    if os.environ.get("SLOT_FAIL") == point:
+        raise api.Refuse("failed on purpose")
+
+
+def created(api, p):
+    _log(api, "created", p)
+
+
+def reserved(api, p):
+    _log(api, "reserved", p)
+    if os.environ.get("SLOT_WRITE"):  # a write into the slot under its guard, bound to this reservation
+        with state.write_guard(api, Path(p["path"]), p["reservation"]) as s:
+            (Path(p["path"]) / "written.txt").write_text(str(s.number), encoding="utf-8")
+
+
+def released(api, p):
+    _log(api, "released", p)
+
+
+def note(api, p):
+    return os.environ.get("SLOT_NOTE") or None
+
+
+def after(api, argv):
+    api.of("slots").point("pr:after").call({"branch": argv[0], "base": "main", "url": "u"})
+    return 0
+"""
+
+
+def out(where: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(where), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+class SlotsTest(TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="echo-slots-"))
+        self.addCleanup(remove_tree, self.tmp)
+        hook = self.tmp / "hook"
+        (hook / "src").mkdir(parents=True)
+        (hook / "unit.json").write_text(json.dumps(HOOK), encoding="utf-8")
+        (hook / "src" / "hook.py").write_text(HOOK_PY, encoding="utf-8")
+        (self.tmp / "fake_gh.py").write_text(FAKE_GH, encoding="utf-8")
+        self.gh_log = self.tmp / "gh.log"
+        self.slot_log = self.tmp / "slot.log"
+
+    def proj(self, slots=None, pr=None, origin=True):
+        configure = {"slots": {"count": 2, **(slots or {})}}
+        if pr:
+            configure["pr"] = pr
+        p = self.project(units=["slots"], extra=[self.tmp / "hook"],
+                         local={"requires": {"slots": ">=1", "pr": ">=1"}, "configure": configure})
+        if origin:
+            self.origin = p.tmp / "origin.git"
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
+            p.git("remote", "add", "origin", str(self.origin))
+            p.git("push", "-q", "-u", "origin", "main")
+            p.git("remote", "set-head", "origin", "main")
+        self.slots = p.tmp / "project.slots"
+        return p
+
+    def env(self, **extra) -> dict:
+        return {"ECHO_GH": str(self.tmp / "fake_gh.py"), "FAKE_GH_LOG": str(self.gh_log),
+                "SLOT_LOG": str(self.slot_log), **extra}
+
+    def slots_cmd(self, p, *argv, cwd=None, **env):
+        return p.run("slots", *argv, cwd=cwd, env=self.env(**env))
+
+    def pr_cmd(self, p, *argv, cwd=None, **env):
+        return p.run("pr", *argv, cwd=cwd, env=self.env(**env))
+
+    def commit(self, where: Path, name: str) -> None:
+        (where / name).write_text("work\n", encoding="utf-8")
+        out(where, "add", name)
+        out(where, "commit", "-q", "-m", name)
+
+    def log(self) -> list[dict]:
+        return [json.loads(x) for x in self.slot_log.read_text(encoding="utf-8").splitlines()] \
+            if self.slot_log.exists() else []
+
+    def holder(self, p, n: int) -> Path:
+        return Path(p.git("rev-parse", "--path-format=absolute", "--git-common-dir")) / f"echo/data/slots/slots/{n}.json"
+
+    def lock(self, p, n: int):
+        state = module("slots.state")
+        return state.slot(p.api("slots"), n).locked()
+
+    def test_a_slot_carries_many_tags_and_serves_each(self):
+        p = self.proj(slots={"tags": {"ARC": "all", "Work": [1]}})
+        self.assertEqual(self.slots_cmd(p, "init").returncode, 0)
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1").returncode, 0)
+        r = self.slots_cmd(p, "reserve", "t2")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("all slots are taken, the task cannot start now (1: t1)", r.stderr)
+        r = self.slots_cmd(p, "reserve", "arc-1", "--detach", "HEAD", "--tag", "ARC")
+        self.assertIn("reserved slot 2 for arc-1", r.stdout, r.stderr)
+        self.assertIn("slot 2 [ARC]: reserved: arc-1", self.slots_cmd(p, "status").stdout)
+        r = self.slots_cmd(p, "reserve", "arc-2", "--detach", "HEAD", "--tag", "ARC")
+        self.assertIn("all slots of the tag ARC are taken, the task cannot start now (1: t1, 2: arc-1)", r.stderr)
+        self.assertEqual(self.slots_cmd(p, "release", "--slot", "1", "--force").returncode, 0)
+        r = self.slots_cmd(p, "reserve", "arc-2", "--detach", "HEAD", ECHO_SLOT_TAG="ARC")
+        self.assertIn("reserved slot 1 for arc-2", r.stdout)  # shared with the tasks: ARC took it first
+        self.assertIn("slot 1 [ARC Work]: reserved: arc-2", self.slots_cmd(p, "status").stdout)
+        self.assertIn("all slots are taken, the task cannot start now (1: arc-2)",
+                      self.slots_cmd(p, "reserve", "t2").stderr)
+        self.assertIn("no slot has the tag Other",
+                      self.slots_cmd(p, "reserve", "x", "--detach", "HEAD", ECHO_SLOT_TAG="Other").stderr)
+
+    def test_bad_tags_are_refused(self):
+        r = self.slots_cmd(self.proj(slots={"tags": {"ARC": [3]}}, origin=False), "status")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("slots setting tags: ARC names slots [3], there are 2", r.stderr)
+        r = self.slots_cmd(self.proj(slots={"tags": {"TestsOnly": 2}}, origin=False), "status")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("settings of slots", r.stderr)
+
+    def test_full_cycle(self):
+        p = self.proj()
+        r = self.pr_cmd(p, "start", "t1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("reserved slot 1 for t1: branch task/t1 from origin/main", r.stdout)
+        slot1 = self.slots / "1"
+        self.assertEqual(out(slot1, "branch", "--show-current"), "task/t1")
+        self.assertTrue((slot1 / ".claude" / "settings.local.json").is_file())  # its agent files: sync ran in it
+        self.assertEqual(self.slots_cmd(p, "reserve", "t2").returncode, 0)
+        r = self.slots_cmd(p, "reserve", "t3")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("all slots are taken, the task cannot start now (1: t1, 2: t2)", r.stderr)
+        self.assertIn("slot 1: reserved: t1 on task/t1", self.slots_cmd(p, "status").stdout)
+
+        self.commit(slot1, "feature.txt")
+        r = self.pr_cmd(p, "open", "--title", "Feature", "--body", "Adds it.", cwd=slot1)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("https://example.test/pr/1", r.stdout)
+        self.assertIn("refs/heads/task/t1", out(self.origin, "ls-remote", "--heads", "."))
+        self.assertEqual(out(slot1, "branch", "--list", "task/t1"), "")  # the PR freed the slot, branch deleted
+        self.assertEqual(out(slot1, "branch", "--show-current"), "")
+        self.assertIn("slot 1: free", self.slots_cmd(p, "status").stdout)
+        r = self.slots_cmd(p, "reserve", "t3")
+        self.assertIn("reserved slot 1 for t3", r.stdout)
+        self.assertEqual(out(slot1, "log", "-1", "--format=%s"), "init")  # a fresh branch from main
+
+    def test_base_branch_keep_slot_and_continue(self):
+        p = self.proj()
+        p.git("push", "-q", "origin", "main:refs/heads/chain/x")
+        r = self.pr_cmd(p, "start", "t1", "--base", "chain/x")
+        self.assertIn("branch task/t1 from origin/chain/x", r.stdout, r.stderr)
+        slot1 = self.slots / "1"
+        self.commit(slot1, "a.txt")
+        r = self.pr_cmd(p, "open", "--title", "A", cwd=slot1, ECHO_PR_KEEP_SLOT="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        create = [json.loads(x) for x in self.gh_log.read_text(encoding="utf-8").splitlines()][-1]
+        self.assertEqual(create[2:4], ["--base", "chain/x"])  # the base `start` remembered
+        self.assertIn("slot 1: reserved: t1 on task/t1", self.slots_cmd(p, "status").stdout)  # kept
+        self.slots_cmd(p, "release", "--force", cwd=slot1)
+        r = self.slots_cmd(p, "reserve", "t1", "--base", "chain/x")
+        self.assertIn("branch task/t1 continued from origin/task/t1", r.stdout, r.stderr)
+        self.assertEqual(out(slot1, "log", "-1", "--format=%s"), "a.txt")
+
+    def test_reserve_starts_from_the_dev_branch(self):
+        p = self.proj(pr={"dev": "develop"})
+        p.git("push", "-q", "origin", "main:refs/heads/develop")
+        r = self.pr_cmd(p, "start", "t1")
+        self.assertIn("reserved slot 1 for t1: branch task/t1 from origin/develop", r.stdout, r.stderr)
+        self.assertEqual(self.slots_cmd(p, "release", "--force", "--slot", "1").returncode, 0)
+        r = self.pr_cmd(p, "start", "t2", "--base", "main")  # an explicit base never reads the dev branch
+        self.assertIn("branch task/t2 from origin/main", r.stdout, r.stderr)
+
+    def test_missing_dev_branch_stops_the_start(self):
+        p = self.proj(pr={"dev": "develop"})
+        r = self.pr_cmd(p, "start", "t1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the dev branch 'develop' (pr setting dev) is not on origin", r.stderr)
+        self.assertIn("slot 1: free", self.slots_cmd(p, "status").stdout)
+
+    def test_without_origin_a_local_branch_is_continued(self):
+        p = self.proj(origin=False)
+        p.git("branch", "chain/x")
+        p.git("commit", "-q", "--allow-empty", "-m", "main moves on")
+        r = self.slots_cmd(p, "reserve", "t1", "--branch", "chain/x")
+        self.assertIn("reserved slot 1 for t1: branch chain/x continued", r.stdout, r.stderr)
+        self.assertEqual(out(self.slots / "1", "log", "-1", "--format=%s"), "init")  # its own commit, not main's
+
+    def pre_commit(self, p, where: Path):
+        return p.run("git-hook", "pre-commit", cwd=where, env=self.env())
+
+    def test_commit_guard_and_release(self):
+        p = self.proj()
+        self.slots_cmd(p, "reserve", "t1")
+        slot1 = self.slots / "1"
+        self.assertEqual(self.pre_commit(p, slot1).returncode, 0, self.pre_commit(p, slot1).stderr)
+        self.assertEqual(self.pre_commit(p, p.root).returncode, 0)  # outside slots commits pass
+        self.assertIn("released slot 1; branch task/t1 kept", self.slots_cmd(p, "release", cwd=slot1).stdout)
+        r = self.pre_commit(p, slot1)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("slots:guard: slot 1 is not reserved", r.stderr)
+
+        self.assertIn("reserved slot 1", self.slots_cmd(p, "reserve", "t4").stdout)
+        out(slot1, "switch", "-q", "-c", "elsewhere")
+        self.assertIn("slot 1 is reserved for task/t4, but the commit is on elsewhere", self.pre_commit(p, slot1).stderr)
+        out(slot1, "switch", "-q", "task/t4")
+
+        self.commit(slot1, "z.txt")
+        (slot1 / "dirty.txt").write_text("x\n", encoding="utf-8")
+        self.assertIn("--force", self.slots_cmd(p, "release", cwd=slot1).stderr)
+        r = self.pr_cmd(p, "open", "--title", "T", cwd=slot1, FAKE_GH_FAIL="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("gh: no permission", r.stderr)
+        self.assertIn("slot 1: reserved", self.slots_cmd(p, "status").stdout)
+        r = self.pr_cmd(p, "open", "--title", "T", cwd=slot1)  # untracked work: the PR opens, the slot is kept
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("slot 1 kept: slot 1 has uncommitted changes", r.stderr)
+        self.assertEqual(self.slots_cmd(p, "release", "--force", cwd=slot1).returncode, 0)
+        self.assertFalse((slot1 / "dirty.txt").exists())
+
+    def test_release_with_expectations_leaves_another_tasks_reservation(self):
+        p = self.proj()
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1").returncode, 0)
+        slot1 = self.slots / "1"
+        (slot1 / "dirty.txt").write_text("keep\n", encoding="utf-8")
+        r = self.slots_cmd(p, "release", "--force", "--expect-task", "t2", "--expect-branch", "task/t2", cwd=slot1)
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("reserved for t1 on task/t1", r.stdout)
+        self.assertTrue((slot1 / "dirty.txt").exists())
+        r = self.slots_cmd(p, "release", "--force", "--expect-task", "t1", "--expect-branch", "task/t1", cwd=slot1)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((slot1 / "dirty.txt").exists())
+        r = self.slots_cmd(p, "release", "--force", "--slot", "1", "--expect-task", "t1", "--expect-branch", "task/t1")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("slot 1 is free", r.stdout)
+
+    def test_the_count_defaults_to_three(self):
+        p = self.project(units=["slots"], local={"requires": {"slots": ">=1"}})
+        lines = p.run("slots", "status").stdout.splitlines()
+        self.assertEqual([x[:6] for x in lines], ["slot 1", "slot 2", "slot 3"])
+
+    def test_slot_points(self):
+        p = self.proj()
+        r = self.pr_cmd(p, "start", "t1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        slot1 = self.slots / "1"
+        created, reserved = self.log()
+        self.assertEqual(created, {"point": "created", "slot": 1, "path": str(slot1), "main": str(p.root),
+                                   "expect": None})
+        self.assertEqual((reserved["point"], reserved["task"], reserved["branch"]), ("reserved", "t1", "task/t1"))
+        self.assertEqual(reserved["expect"], reserved["reservation"])
+        self.assertEqual(reserved["reservation"], json.loads(self.holder(p, 1).read_text(encoding="utf-8"))["id"])
+        self.assertEqual(self.slots_cmd(p, "release", cwd=slot1).returncode, 0)
+        self.assertEqual(self.log()[-1]["point"], "released")
+
+        self.slots_cmd(p, "reserve", "t2")  # slot 1 is prepared already: no second created
+        self.assertEqual([e["point"] for e in self.log()[3:]], ["reserved"])
+        self.assertIn("slot 1: reserved: t2 on task/t2 since", self.slots_cmd(p, "status").stdout)
+        self.assertIn(", held by chain #7", self.slots_cmd(p, "status", SLOT_NOTE="held by chain #7").stdout)
+        self.slots_cmd(p, "release", "--slot", "1")
+
+        r = self.slots_cmd(p, "reserve", "t3", SLOT_FAIL="reserved")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("slot 1 not reserved, slots:reserved refused:\nhook:reserved: failed on purpose", r.stderr)
+        self.assertIn("slot 1: free", self.slots_cmd(p, "status").stdout)
+        self.assertEqual(out(slot1, "branch", "--list", "task/t3"), "")
+
+        self.slots_cmd(p, "reserve", "t4")
+        r = self.slots_cmd(p, "release", cwd=slot1, SLOT_FAIL="released")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning: slots:released refused (the slot is free)", r.stderr)
+        self.assertIn("slot 1: free", self.slots_cmd(p, "status").stdout)
+
+    def test_failed_preparation_keeps_the_slot(self):
+        p = self.proj()
+        r = self.slots_cmd(p, "reserve", "t1", SLOT_FAIL="created")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("slot 1 is not prepared, slots:created refused", r.stderr)
+        self.assertIn("slot 2 is not prepared", r.stderr)
+        self.assertTrue((self.slots / "1").is_dir())  # never deleted
+        self.assertIn("slot 1: free, not prepared", self.slots_cmd(p, "status").stdout)
+        self.assertEqual(self.slots_cmd(p, "init", SLOT_FAIL="created").returncode, 1)
+        r = self.slots_cmd(p, "prepare", "--slot", "2")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "slot 2: prepared"), r.stderr)
+        self.assertIn("reserved slot 1 for t1", self.slots_cmd(p, "reserve", "t1").stdout)  # prepared on the way
+        self.assertIn("slot 2: free  ", self.slots_cmd(p, "status").stdout)
+        self.assertIn("slot 1: reserved, skipped\nslot 2: prepared", self.slots_cmd(p, "prepare").stdout)
+
+    def test_each_reservation_gets_a_fresh_opaque_id(self):
+        p = self.proj()
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1").returncode, 0)
+        first = json.loads(self.holder(p, 1).read_text(encoding="utf-8"))
+        self.assertEqual(self.slots_cmd(p, "release", "--slot", "1").returncode, 0)
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1").returncode, 0)
+        self.assertNotEqual(first["id"], json.loads(self.holder(p, 1).read_text(encoding="utf-8"))["id"])
+
+    def test_release_waits_for_the_slots_guard(self):
+        p = self.proj()
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1").returncode, 0)
+        with self.lock(p, 1):
+            release = subprocess.Popen([sys.executable, str(p.root / "_echo/client/echo.py"), "slots", "release",
+                                        "--slot", "1"], cwd=p.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       text=True, encoding="utf-8", env=p.env())
+            time.sleep(0.5)
+            self.assertIsNone(release.poll())  # waiting for the guard, not detaching
+            self.assertTrue(self.holder(p, 1).exists())
+        release.communicate(timeout=60)
+        self.assertEqual(release.returncode, 0)
+        self.assertFalse(self.holder(p, 1).exists())
+
+    def test_reserve_and_borrow_skip_a_busy_slot(self):
+        p = self.proj()
+        self.assertEqual(self.slots_cmd(p, "init").returncode, 0)
+        with self.lock(p, 1):
+            r = self.slots_cmd(p, "reserve", "t1")
+            self.assertIn("reserved slot 2 for t1", r.stdout, r.stderr)
+        self.slots_cmd(p, "release", "--slot", "2")
+        with self.lock(p, 1):
+            r = self.slots_cmd(p, "reserve", "t2", "--detach", "HEAD")
+            self.assertIn("reserved slot 2 for t2", r.stdout, r.stderr)
+
+    def test_a_damaged_holder_is_reported_and_force_recovers_it(self):
+        p = self.proj()
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1").returncode, 0)
+        self.holder(p, 1).write_text("{}", encoding="utf-8")
+        self.assertIn("reservation unreadable", self.slots_cmd(p, "status").stdout)
+        self.assertIn("slots:guard: slot 1: slot 1's reservation is incomplete", self.pre_commit(p, self.slots / "1").stderr)
+        r = self.slots_cmd(p, "release", "--slot", "1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--force", r.stderr)
+        self.assertTrue(self.holder(p, 1).exists())
+        self.assertEqual(self.slots_cmd(p, "release", "--slot", "1", "--force").returncode, 0)
+        self.assertFalse(self.holder(p, 1).exists())
+
+    def test_a_late_pr_after_does_not_free_the_next_reservation(self):
+        p = self.proj()
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1").returncode, 0)
+        self.assertEqual(self.slots_cmd(p, "release", "--slot", "1").returncode, 0)
+        self.assertEqual(self.slots_cmd(p, "reserve", "t2").returncode, 0)
+        r = p.run("hook", "after", "task/t1", cwd=self.slots / "1", env=self.env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.holder(p, 1).exists())  # t2's reservation stays
+        r = p.run("hook", "after", "task/t2", cwd=self.slots / "1", env=self.env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.holder(p, 1).exists())
+
+    def test_a_reserved_handler_may_write_the_slot(self):
+        """slots:reserved runs outside the guard: a write under the slot's guard, bound to the reservation, passes."""
+        p = self.proj()
+        r = self.slots_cmd(p, "reserve", "t1", SLOT_WRITE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.slots / "1" / "written.txt").read_text(encoding="utf-8"), "1")

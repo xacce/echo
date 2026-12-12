@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from echo import build, schema, sets, units
-from echo.errors import EchoError
+from echo.errors import Busy, EchoError
 from echo.testkit import TestCase
 
 
@@ -206,6 +206,24 @@ class ProjectTests(TestCase, Tmp):
         self.assertIs(local.of("local"), local)
         with self.assertRaisesRegex(Exception, "greeter does not require local"):
             p.api("greeter").of("local")
+
+    def test_a_keyed_lock_is_its_own_and_a_bounded_wait_says_busy(self):
+        store = self.greeter().api("greeter").store("log")
+        with store.lock(key="a"):
+            with store.lock(key="b", wait=0), store.lock(wait=0):
+                pass  # other keys and the store's own lock are free
+            with self.assertRaisesRegex(Busy, "store greeter:log: lock a is held"):
+                with store.lock(key="a", wait=0):
+                    pass
+            with self.assertRaises(EchoError):  # Busy is an EchoError: one line when nobody catches it
+                with store.lock(key="a", wait=0.1):
+                    pass
+        with store.lock(key="a", wait=0):
+            pass  # released with the block
+        self.assertTrue((store.path / ".locks" / "a.lock").is_file())
+        with self.assertRaisesRegex(EchoError, "bad lock key"):
+            with store.lock(key="../x"):
+                pass
 
     def test_an_unknown_setting_is_an_error(self):
         p = self.greeter(configure={"greeter": {"colour": "red"}})

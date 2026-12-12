@@ -18,9 +18,35 @@ from unittest import mock
 
 from echo_lib.install import install
 from tests.helpers import git
-from tests.test_slots import FAKE_GH, out
 
 SOURCE = Path(__file__).resolve().parent.parent
+
+FAKE_GH = """import json, os, sys
+with open(os.environ["FAKE_GH_LOG"], "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+if os.environ.get("FAKE_GH_FAIL"):
+    print("gh: no permission", file=sys.stderr); sys.exit(1)
+if os.environ.get("FAKE_GH_TOKENS"):
+    with open(os.environ["FAKE_GH_TOKENS"], "a", encoding="utf-8") as f:
+        f.write(json.dumps([sys.argv[1:3], os.environ.get("GH_TOKEN")]) + "\\n")
+if sys.argv[1:3] == ["auth", "token"]:
+    if sys.argv[4] not in os.environ.get("FAKE_GH_USERS", "").split(","):
+        print("no oauth token found for github.com account " + sys.argv[4], file=sys.stderr); sys.exit(1)
+    print("tok-" + sys.argv[4]); sys.exit(0)
+if sys.argv[1:3] == ["pr", "view"] and os.environ.get("FAKE_GH_VIEW_FAIL"):
+    print("GraphQL: Could not resolve to a Repository", file=sys.stderr); sys.exit(1)
+if sys.argv[1:3] == ["pr", "view"]:
+    if "FAKE_GH_VIEW" not in os.environ:
+        print("no pull requests found", file=sys.stderr); sys.exit(1)
+    print(os.environ["FAKE_GH_VIEW"])
+else:
+    print("https://example.test/pr/1")
+"""
+
+
+def out(root: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True).stdout.strip()
+
 spec = importlib.util.spec_from_file_location("tests_script", SOURCE / "bundles/tests/files/scripts/tests.py")
 script = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(script)

@@ -2,4 +2,4 @@
 
 ## code
 work only in the folder `pr start` printed; all slots taken: stop, tell the user
-give a slot back without a PR: `python _echo/echo.py run slots release`
+give a slot back without a PR: `python _echo/client/echo.py slots release`

@@ -26,6 +26,10 @@ never migrated nor backed up: a format change empties them.
 
 - `with api.store(name).lock():` an exclusive lock of the store (an OS file lock, released with the process; a
   `git` store's lock file is `<git-dir>/echo/locks/<unit>/<store>.lock`, others' `<store>/.lock`). `.lock(shared=True)` for readers that need a consistent view.
+- `.lock(key=K)`: a lock of one thing in the store (a record, a slot; `K` is `[A-Za-z0-9._-]+`), independent of the
+  store's lock and of other keys; its file lies in `<store>/.locks/` (`git` store: `<git-dir>/echo/locks/<unit>/<store>.locks/`).
+- `.lock(wait=W)`: None waits for the holder, 0 tries once, a number waits that long; then `api.Busy` (an
+  `EchoError`: the caller's retryable condition, one line when nobody catches it).
 - Several stores at once: lock them in name order (`api.lock(*stores)` does).
 - Writes: `store.write(path, data)` writes atomically (temp file + replace); `store.append(path, line)` appends one
   line atomically. Reads need no lock unless they need a view across files.

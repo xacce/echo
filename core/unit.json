@@ -1,0 +1,23 @@
+{
+  "name": "core",
+  "description": "The runtime: build, store, pin, points, data, echo.api. Knows no bundle.",
+  "api": 1,
+  "python": {"version": ">=3.11"},
+  "exports": {"modules": ["api", "testkit"]},
+  "points": {
+    "check": {"mode": "veto", "collect": true, "description": "Checks of `echo check` and the PR check.",
+              "schema": {"type": "object", "properties": {"units": {}}}},
+    "sync": {"mode": "call", "description": "Agent files of a worktree: whole files and fragments `sync` writes and tracks.",
+             "schema": {"type": "object", "properties": {"worktree": {"type": "string"}}}},
+    "git-pre-commit": {"mode": "veto", "collect": true, "description": "git pre-commit."},
+    "git-prepare-commit-msg": {"mode": "veto", "collect": true, "description": "git prepare-commit-msg."},
+    "git-commit-msg": {"mode": "veto", "collect": true, "description": "git commit-msg."},
+    "git-pre-merge-commit": {"mode": "veto", "collect": true, "description": "git pre-merge-commit."},
+    "git-pre-push": {"mode": "veto", "collect": true, "description": "git pre-push; stdin: the refs."},
+    "git-pre-rebase": {"mode": "veto", "collect": true, "description": "git pre-rebase."},
+    "git-post-commit": {"mode": "call", "description": "git post-commit."},
+    "git-post-checkout": {"mode": "call", "description": "git post-checkout."},
+    "git-post-merge": {"mode": "call", "description": "git post-merge."},
+    "git-post-rewrite": {"mode": "call", "description": "git post-rewrite; stdin: the rewritten commits."}
+  }
+}

@@ -1,0 +1,174 @@
+"""echo.api: all a unit gets from core (spec/api.md). A handler or command receives an `Api` bound to its unit."""
+import json
+import subprocess
+import sys
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import schema
+from .errors import EchoError, Refuse, Refused
+from .host import python_m
+
+__all__ = ["Api", "EchoError", "Refuse", "Refused"]
+
+
+@dataclass(frozen=True)
+class UnitInfo:
+    name: str
+    version: str
+    contract: int
+    path: Path
+
+    def resource(self, rel: str) -> Path:
+        p = self.path / rel
+        if not p.exists():
+            raise EchoError(f"{self.name}: no resource {rel}")
+        return p
+
+
+@dataclass(frozen=True)
+class ProjectInfo:
+    root: Path
+    git_dir: Path
+    common_dir: Path
+
+
+@dataclass(frozen=True)
+class SetInfo:
+    hash: str
+    path: Path
+
+
+class Point:
+    def __init__(self, api: "Api", qname: str):
+        self.api, self.qname = api, qname
+        self.owner, self.spec = api._rt.point_spec(qname)
+
+    def _mode(self, *modes: str) -> None:
+        if self.spec["mode"] not in modes:
+            raise EchoError(f"{self.qname} is a {self.spec['mode']} point")
+
+    def values(self) -> list[tuple[str, object]]:
+        self._mode("data")
+        if self.spec.get("dir"):
+            raise EchoError(f"{self.qname} takes files: use files()")
+        return [(cid, c["value"]) for cid, _, c in self.api._rt.effective(self.qname)]
+
+    def files(self) -> list[tuple[str, Path]]:
+        self._mode("data")
+        return self.api._rt.files(self.qname)
+
+    def _check_payload(self, payload) -> None:
+        if "schema" in self.spec:
+            errs = schema.errors(payload, self.spec["schema"])
+            if errs:
+                raise EchoError(f"{self.qname}: payload:\n  " + "\n  ".join(errs))
+
+    def _run(self, cid: str, unit, c: dict, payload):
+        rt = self.api._rt
+        if c.get("exec") == "process":
+            r = subprocess.run([*python_m("echo.run"), str(rt.root), cid, self.qname],
+                               input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8",
+                               env={**rt.env(), "PYTHONPATH": str(rt.core_py())})
+            if r.returncode == 2:
+                raise Refuse(r.stderr.strip())
+            if r.returncode != 0:
+                raise EchoError(f"{cid}: failed (exit code {r.returncode}):\n{r.stderr.strip()}")
+            return json.loads(r.stdout) if r.stdout.strip() else None
+        result = rt.handler(unit, c["run"])(Api(rt, unit.name), payload)
+        if "result" in self.spec and self.spec["mode"] in ("call", "provide"):
+            errs = schema.errors(result, self.spec["result"])
+            if errs:
+                raise EchoError(f"{cid}: result for {self.qname}:\n  " + "\n  ".join(errs))
+        return result
+
+    def call(self, payload=None) -> list[tuple[str, object]]:
+        self._mode("call")
+        self._check_payload(payload)
+        return [(cid, self._run(cid, u, c, payload)) for cid, u, c in self.api._rt.effective(self.qname)]
+
+    def veto(self, payload=None) -> None:
+        self._mode("veto")
+        self._check_payload(payload)
+        reasons = []
+        for cid, u, c in self.api._rt.effective(self.qname):
+            try:
+                self._run(cid, u, c, payload)
+            except Refuse as e:
+                reasons.append((cid, str(e)))
+                if not self.spec.get("collect"):
+                    break
+        if reasons:
+            raise Refused(self.qname, reasons)
+
+    def provider(self):
+        self._mode("provide")
+        found = self.api._rt.effective(self.qname)
+        if len(found) > 1:
+            raise EchoError(f"{self.qname}: {len(found)} providers ({', '.join(c for c, _, _ in found)}); one may "
+                            f"provide it: local disables the others")
+        if not found:
+            if self.spec.get("optional", True) is False:
+                raise EchoError(f"{self.qname}: no provider in this set")
+            return None
+        cid, u, c = found[0]
+
+        def provide(payload=None):
+            self._check_payload(payload)
+            return self._run(cid, u, c, payload)
+        return provide
+
+
+class Api:
+    EchoError = EchoError
+    Refuse = Refuse
+    Refused = Refused
+
+    def __init__(self, rt, unit: str):
+        self._rt = rt
+        u = rt.by[unit]
+        self.unit = UnitInfo(u.name, u.hash, u.contract, u.path)
+        self.project = ProjectInfo(rt.root, rt.git_dir, rt.common_dir)
+        self.set = SetInfo(rt.set_hash, rt.set_path)
+
+    @property
+    def machine(self) -> Path:
+        return self._rt.home
+
+    @property
+    def settings(self) -> dict:
+        return self._rt.settings(self.unit.name)
+
+    def units(self) -> list[UnitInfo]:
+        return [UnitInfo(u.name, u.hash, u.contract, u.path) for u in self._rt.members]
+
+    def point(self, qname: str) -> Point:
+        return Point(self, qname)
+
+    def store(self, name: str):
+        return self._rt.store(self.unit.name, name)
+
+    @contextmanager
+    def lock(self, *names: str):
+        with ExitStack() as stack:
+            for n in sorted(names):
+                stack.enter_context(self.store(n).lock())
+            yield
+
+    def env(self) -> dict:
+        return self._rt.env() | {"PYTHONPATH": str(self._rt.core_py())}
+
+    def python(self) -> str:
+        return sys.executable
+
+    def run(self, unit: str, command: str, argv=(), **kw) -> subprocess.CompletedProcess:
+        """Another unit's command in a new process on the same set (spec/api.md)."""
+        client = [*python_m("echo.boot"), str(self._rt.root), str(self._rt.set_path)]
+        kw.setdefault("env", self.env())
+        kw.setdefault("cwd", self._rt.root)
+        return subprocess.run([*client, unit, command, *argv], **kw)
+
+    def git(self, *args: str, cwd: Path | None = None, check: bool = True) -> str:
+        from .runtime import git
+        return git(cwd or self._rt.root, *args, check=check)

@@ -1,0 +1,265 @@
+"""Core: schema, builder, sets, runtime, points, settings, stores, local, client — through real projects."""
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from echo import build, schema, sets, units
+from echo.errors import EchoError
+from echo.testkit import TestCase
+
+
+def unit_dir(root: Path, data: dict, files: dict | None = None) -> Path:
+    d = root / data["name"]
+    d.mkdir(parents=True)
+    (d / "unit.json").write_text(json.dumps({"description": f"{data['name']}.", "api": 1, **data}), encoding="utf-8")
+    for rel, text in (files or {}).items():
+        p = d / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8", newline="")
+    return d
+
+
+class Tmp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="echo-core-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+
+class SchemaTests(Tmp):
+    def test_a_unit_with_an_unknown_key_and_a_bad_name_is_refused_with_both(self):
+        errs = schema.errors({"name": "Bad_Name", "api": 1, "description": "x", "colour": 1}, schema.load_spec("unit"))
+        self.assertTrue(any("colour: unknown key" in e for e in errs), errs)
+        self.assertTrue(any("does not match" in e for e in errs), errs)
+
+    def test_only_local_may_override(self):
+        with self.assertRaisesRegex(EchoError, "only local may use override"):
+            units.check({"name": "tasks", "api": 1, "description": "x", "override": {}}, "t")
+
+    def test_a_reserved_name_is_refused(self):
+        with self.assertRaisesRegex(EchoError, "reserved"):
+            units.check({"name": "check", "api": 1, "description": "x"}, "t")
+
+
+class BuildTests(Tmp):
+    def test_the_hash_ignores_line_ends_and_bom(self):
+        a = unit_dir(self.tmp / "a", {"name": "x"}, {"src/m.py": "x = 1\r\ny = 2\r\n"})
+        b = unit_dir(self.tmp / "b", {"name": "x"}, {"src/m.py": "﻿x = 1\ny = 2\n"})
+        (b / "unit.json").write_bytes((a / "unit.json").read_bytes())
+        self.assertEqual(build.recipe(units.read(a), set())[0], build.recipe(units.read(b), set())[0])
+
+    def test_a_stray_directory_is_not_part_of_a_unit(self):
+        d = unit_dir(self.tmp, {"name": "x"}, {"docs/readme.md": "x"})
+        with self.assertRaisesRegex(EchoError, "not part of a unit"):
+            build.shipped(units.read(d), set())
+
+    def test_a_built_artifact_verifies_to_its_hash(self):
+        d = unit_dir(self.tmp, {"name": "x"}, {"src/__init__.py": "", "src/m.py": "def f(api, argv):\n    return 0\n"})
+        u = units.read(d)
+        h, out = build.build(u, {"x": u}, set(), self.tmp / "store")
+        self.assertEqual(build.verify(out), h)
+        self.assertTrue((out / "py" / "echo_ext" / "x" / "m.py").is_file())
+
+    def test_imports_of_a_unit_not_required_or_not_exported_are_refused(self):
+        lib = units.read(unit_dir(self.tmp, {"name": "lib", "exports": {"modules": ["pub"]}},
+                                  {"src/pub.py": "", "src/priv.py": ""}))
+        app = units.read(unit_dir(self.tmp, {"name": "app", "requires": {"lib": ">=1"}}, {
+            "src/a.py": "from echo_ext.lib import pub\nfrom echo_ext.lib.priv import x\nimport echo.runtime\n"}))
+        with self.assertRaises(EchoError) as e:
+            build.check_imports(app, {"lib": lib})
+        self.assertIn("priv: not exported by lib", str(e.exception))
+        self.assertIn("echo.runtime: a unit imports only echo.api", str(e.exception))
+        self.assertNotIn("pub", str(e.exception).replace("priv", ""))
+
+    def test_a_handler_that_does_not_exist_is_a_build_error(self):
+        d = unit_dir(self.tmp, {"name": "x", "commands": {"go": "m:missing"}}, {"src/m.py": "def other():\n    pass\n"})
+        with self.assertRaisesRegex(EchoError, "no function missing"):
+            build.check_handlers(units.read(d))
+
+
+class SetTests(Tmp):
+    def test_order_follows_requires_then_after_before_then_id(self):
+        core = units.Unit(Path(), {"name": "core", "api": 1, "points": {"p": {"mode": "call", "description": "p"}}})
+        a = units.Unit(Path(), {"name": "a", "api": 1, "requires": {"b": ">=1"},
+                                "contrib": {"core:p": [{"id": "z", "run": "m:f"}, {"id": "y", "run": "m:f"}]}})
+        b = units.Unit(Path(), {"name": "b", "api": 1,
+                                "contrib": {"core:p": [{"id": "x", "run": "m:f", "after": ["a:y"]}]}})
+        members = [core, b, a]
+        # b comes before a (a requires b), but b:x must follow a:y; a:z, free, keeps a after b
+        self.assertEqual([c for c, _, _ in sets.contributions(members, "core:p")], ["a:y", "b:x", "a:z"])
+
+    def test_a_contract_too_old_for_a_dependent_is_refused(self):
+        core = units.Unit(Path(), {"name": "core", "api": 1})
+        a = units.Unit(Path(), {"name": "a", "api": 1, "requires": {"b": ">=3"}})
+        b = units.Unit(Path(), {"name": "b", "api": 2})
+        with self.assertRaisesRegex(EchoError, "a requires b >=3, the set has 2"):
+            sets.check([core, b, a])
+
+    def test_contributing_without_requiring_the_owner_is_refused(self):
+        core = units.Unit(Path(), {"name": "core", "api": 1})
+        a = units.Unit(Path(), {"name": "a", "api": 1, "points": {"p": {"mode": "call", "description": "p"}}})
+        b = units.Unit(Path(), {"name": "b", "api": 1, "contrib": {"a:p": [{"id": "x", "run": "m:f"}]}})
+        with self.assertRaisesRegex(EchoError, "b contributes to a:p without requiring a"):
+            sets.check([core, a, b])
+
+
+GREETER = {
+    "name": "greeter",
+    "exports": {"modules": ["lib"]},
+    "points": {"names": {"mode": "data", "description": "names to greet", "schema": {"type": "string"}},
+               "notes": {"mode": "data", "dir": "notes", "description": "note files"},
+               "before-greet": {"mode": "veto", "collect": True, "description": "may stop a greeting"},
+               "greeted": {"mode": "call", "description": "after a greeting"}},
+    "contrib": {"greeter:names": [{"id": "world", "value": "world"}]},
+    "commands": {"greet": "cli:greet", "count": "cli:count"},
+    "settings": {"schema": {"type": "object", "properties": {"punct": {"type": "string", "default": "!"},
+                                                            "lang": {"type": "string", "default": "en"}}},
+                 "machine": ["lang"]},
+    "data": {"log": {"scope": "clone", "format": 1}},
+}
+GREETER_CLI = '''import sys
+from echo import api as echo_api
+
+
+def greet(api, argv):
+    names = [v for _, v in api.point("greeter:names").values()]
+    try:
+        api.point("greeter:before-greet").veto({"names": names})
+    except echo_api.Refused as e:
+        print("refused: " + "; ".join(f"{c}={r}" for c, r in e.reasons))
+        return 2
+    p = api.settings["punct"]
+    print(" ".join(f"hello {n}{p}" for n in names) + " " + api.settings["lang"])
+    for f, path in api.point("greeter:notes").files():
+        print(f, path.read_text(encoding="utf-8").strip())
+    store = api.store("log")
+    with store.lock():
+        store.append("log.txt", ",".join(names))
+    api.point("greeter:greeted").call({"names": names})
+    return 0
+
+
+def count(api, argv):
+    print(len(api.store("log").path.joinpath("log.txt").read_text().splitlines()))
+'''
+
+
+class ProjectTests(TestCase, Tmp):
+    def greeter(self, **local):
+        g = unit_dir(self.tmp / "units", GREETER, {"src/__init__.py": "", "src/cli.py": GREETER_CLI,
+                                                   "src/lib.py": "", "notes/a.md": "note a"})
+        local.setdefault("requires", {"greeter": ">=1"})
+        return self.project(units=[], extra=[g], local=local)
+
+    def test_context_lists_core_and_its_points(self):
+        p = self.project(units=[])
+        r = p.run("context")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("core:check [veto]", r.stdout)
+
+    def test_a_unit_command_runs_with_points_settings_and_a_store(self):
+        p = self.greeter(contrib={"greeter:names": [{"id": "team", "value": "team"}]},
+                         configure={"greeter": {"punct": "?"}})
+        p.write("_echo/local/notes/b.md", "note b")
+        r = p.run("greeter", "greet")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("hello world? hello team? en", r.stdout)
+        self.assertIn("greeter:notes/a.md note a", r.stdout)
+        self.assertIn("local:notes/b.md note b", r.stdout)
+        p.run("greeter", "greet")
+        self.assertEqual(p.run("greeter", "count").stdout.strip(), "2")
+        self.assertTrue((Path(p.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+                         / "echo/data/greeter/log/log.txt").is_file())
+
+    def test_veto_collects_every_refusal_and_local_disables_one(self):
+        checks = {"greeter:before-greet": [{"id": "no-world", "run": "checks:no_world"},
+                                           {"id": "no-one", "run": "checks:no_one"}]}
+        p = self.greeter(contrib=checks)
+        p.write("_echo/local/src/checks.py",
+                "from echo import api as e\n\ndef no_world(api, payload):\n    raise e.Refuse('not world')\n\n"
+                "def no_one(api, payload):\n    raise e.Refuse('not anyone')\n")
+        r = p.run("greeter", "greet")
+        self.assertIn("refused: local:no-one=not anyone; local:no-world=not world", r.stdout)  # equal ones by id
+        p.write("_echo/local/unit.json", json.dumps({"name": "local", "description": "x", "api": 1,
+                                                     "requires": {"greeter": ">=1"}, "contrib": checks,
+                                                     "disable": ["local:no-one", "greeter:world"]}))
+        r = p.run("greeter", "greet")
+        self.assertIn("refused: local:no-world=not world", r.stdout)
+        self.assertNotIn("not anyone", r.stdout)
+
+    def test_a_machine_may_set_only_declared_keys(self):
+        p = self.greeter()
+        (p.home / "settings.json").write_text(json.dumps({"greeter": {"lang": "ru"}}), encoding="utf-8")
+        self.assertIn(" ru", p.run("greeter", "greet").stdout)
+        (p.home / "settings.json").write_text(json.dumps({"greeter": {"punct": "."}}), encoding="utf-8")
+        r = p.run("greeter", "greet")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("punct may not be set by a machine", r.stderr)
+
+    def test_an_unknown_setting_is_an_error(self):
+        p = self.greeter(configure={"greeter": {"colour": "red"}})
+        r = p.run("greeter", "greet")
+        self.assertIn("unknown colour", r.stderr)
+
+    def test_an_override_of_a_file_is_stale_when_the_original_changes(self):
+        p = self.greeter(override={"greeter:notes/a.md": {"file": "notes-a.md", "base": "0" * 64}})
+        p.write("_echo/local/notes-a.md", "mine")
+        r = p.run("greeter", "greet")
+        self.assertIn("override of greeter:notes/a.md is stale", r.stderr)
+
+    def test_a_store_newer_than_the_unit_is_refused(self):
+        p = self.greeter()
+        common = Path(p.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        store = common / "echo/data/greeter/log"
+        store.mkdir(parents=True)
+        (store / ".format").write_text('{"format": 5}', encoding="utf-8")
+        r = p.run("greeter", "greet")
+        self.assertIn("store greeter:log is format 5, newer than this echo (1)", r.stderr)
+
+    def test_a_missing_artifact_names_the_install_command(self):
+        p = self.project(units=[])
+        shutil.rmtree(p.home / "store" / "core")
+        r = p.run("context")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("run echo-install attach", r.stderr)
+
+    def test_a_unit_package_outside_the_set_is_not_importable(self):
+        p = self.greeter()
+        p.write("_echo/local/src/peek.py", "def run(api, argv):\n    import echo_ext.tasks\n")
+        p.write("_echo/local/unit.json", json.dumps({"name": "local", "description": "x", "api": 1,
+                                                     "requires": {"greeter": ">=1"},
+                                                     "commands": {"peek": "peek:run"}}))
+        r = p.run("local", "peek")
+        self.assertIn("No module named 'echo_ext.tasks'", r.stderr)
+
+    def test_check_refuses_local_importing_what_it_does_not_require(self):
+        p = self.greeter(requires={})
+        p.write("_echo/local/src/x.py", "from echo_ext.greeter import lib\n")
+        r = p.run("check")
+        self.assertIn("not a unit this one requires", r.stderr)
+
+
+class SyncTests(TestCase):
+    def test_sync_writes_owned_files_and_fragments_and_refuses_a_changed_one(self):
+        p = self.project(units=[], local={"contrib": {"core:sync": [{"id": "agent", "run": "agent:files"}]}})
+        p.write("CLAUDE.md", "my own text\n")
+        p.write("_echo/local/src/agent.py",
+                "def files(api, payload):\n    return {'files': [{'path': '.claude/skills/x/SKILL.md', 'text': 'x'}],\n"
+                "            'fragments': [{'path': 'CLAUDE.md', 'marker': 'echo', 'text': '@echo'},\n"
+                "                          {'path': '.claude/settings.json', 'json': ['hooks', 'echo'], 'value': [1]}]}\n")
+        r = p.run("sync")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((p.root / ".claude/skills/x/SKILL.md").read_text(), "x")
+        self.assertIn("my own text", (p.root / "CLAUDE.md").read_text())
+        self.assertIn("@echo", (p.root / "CLAUDE.md").read_text())
+        self.assertEqual(json.loads((p.root / ".claude/settings.json").read_text()), {"hooks": {"echo": [1]}})
+        self.assertNotIn(".claude/skills", p.git("status", "--porcelain"))
+        self.assertEqual(p.run("sync").returncode, 0)
+        (p.root / ".claude/skills/x/SKILL.md").write_text("changed")
+        r = p.run("sync")
+        self.assertIn("changed since echo wrote it", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

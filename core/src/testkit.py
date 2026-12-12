@@ -1,0 +1,122 @@
+"""echo.testkit: what a unit's tests run in (spec/build.md, Tests). Never the real ECHO_HOME, never the clone's data.
+
+`echo test` builds the tree and gives every test process ECHO_TEST_SET (the dev set under test) and
+ECHO_TEST_BUILDS (where its artifacts lie). `Project()` makes a temporary ECHO_HOME holding a copy of that set and a
+temporary git project whose client is pinned to it; `run(...)` calls the project's client.
+
+    class MyTest(testkit.TestCase):
+        def test_it(self):
+            p = self.project(local={"requires": {"tasks": ">=1"}})
+            r = p.run("tasks", "list")
+            self.assertEqual(r.returncode, 0, r.stderr)
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from . import build, sets, trees
+from . import units as units_
+
+CLIENT = Path(__file__).resolve().parent / "client.py"
+
+
+def _git(cwd: Path, *args: str) -> str:
+    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {r.stderr}")
+    return r.stdout.strip()
+
+
+def under_test() -> tuple[dict, Path]:
+    """(the dev set under test, the store layout its artifacts lie in)."""
+    s, b = os.environ.get("ECHO_TEST_SET"), os.environ.get("ECHO_TEST_BUILDS")
+    if not s or not b:
+        raise RuntimeError("not under `echo test`: ECHO_TEST_SET and ECHO_TEST_BUILDS are not set")
+    return json.loads(Path(s).read_text(encoding="utf-8")), Path(b)
+
+
+class Project:
+    """A temporary ECHO_HOME + git project on the set under test (or only `units` of it and what they require)."""
+
+    def __init__(self, units: list[str] | None = None, local: dict | None = None, files: dict | None = None,
+                 extra: list[Path] | None = None):
+        """`units`: the units of the set under test the project needs (default: all); `extra`: unit source
+        directories built into the project's store and added to its set (fixture units); `local`: the project's
+        unit.json beyond its name; `files`: more files of the project, committed with it."""
+        self.tmp = Path(tempfile.mkdtemp(prefix="echo-test-"))
+        self.home = self.tmp / "home"
+        self.root = self.tmp / "project"
+        doc, builds = under_test()
+        names = list(doc["units"]) if units is None else units
+        entries = {"core": doc["core"], **doc["units"]}
+        available = {n: _stub(n, e, builds) for n, e in entries.items()}
+        store = self.home / "store"
+        fixtures = {u.name: u for u in (units_.read(Path(d)) for d in extra or [])}
+        available.update(fixtures)
+        trees.build_units(fixtures, available, store, "release:0.0.0")
+        for n, u in fixtures.items():
+            entries[n] = {"from": "release:0.0.0", "api": u.contract, "hash": u.hash}
+        wanted = sets.closure(available, names + list(fixtures) + list((local or {}).get("requires", {})))
+        for n in wanted:
+            if n not in fixtures:
+                src = build.artifact_dir(builds, available[n], entries[n]["hash"])
+                shutil.copytree(src, build.artifact_dir(store, available[n], entries[n]["hash"]))
+        pin_entries = {n: {**entries[n], "from": "release:0.0.0"} for n in wanted}
+        set_doc = {"set": 1, "core": pin_entries["core"], "units": {n: e for n, e in pin_entries.items() if n != "core"}}
+        sets.write(set_doc, store)
+        self.root.mkdir(parents=True)
+        _git(self.root, "init", "-q", "-b", "main")
+        _git(self.root, "config", "user.email", "test@echo")
+        _git(self.root, "config", "user.name", "echo test")
+        client = self.root / "_echo" / "client"
+        client.mkdir(parents=True)
+        shutil.copyfile(CLIENT, client / "echo.py")
+        (client / "echo.pin").write_text(json.dumps({"client": 1, **set_doc}, indent=1) + "\n", encoding="utf-8")
+        if local is not None:
+            self.write("_echo/local/unit.json", json.dumps({"name": "local", "description": "the test project.",
+                                                            "api": 1, **local}, indent=1))
+        for rel, text in (files or {}).items():
+            self.write(rel, text)
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "init")
+
+    def write(self, rel: str, text: str) -> Path:
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8", newline="\n")
+        return p
+
+    def env(self, **extra) -> dict:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ECHO_") or k.startswith("ECHO_TEST_")}
+        return {**env, "ECHO_HOME": str(self.home), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8",
+                **extra}
+
+    def run(self, *argv: str, input: str | None = None, cwd: Path | None = None, env: dict | None = None):
+        return subprocess.run([sys.executable, str(self.root / "_echo" / "client" / "echo.py"), *argv],
+                              cwd=cwd or self.root, input=input, capture_output=True, text=True, encoding="utf-8",
+                              env=self.env(**(env or {})))
+
+    def git(self, *args: str) -> str:
+        return _git(self.root, *args)
+
+    def close(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def _stub(name: str, entry: dict, builds: Path):
+    d = build.artifact_dir(builds, units_.Unit(Path(), {"name": name}), entry["hash"])
+    u = units_.read(d)
+    u.hash = entry["hash"]
+    return u
+
+
+class TestCase(unittest.TestCase):
+    def project(self, **kw) -> Project:
+        p = Project(**kw)
+        self.addCleanup(p.close)
+        return p

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "echo:pin",
+  "title": "_echo/client/echo.pin: the set the project runs on, and the client format it needs. Written only by echo-install. Its hash is the set's (sha256 of the canonical JSON of core and units); `tree:` sources never appear here.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["client", "set", "core", "units"],
+  "properties": {
+    "client": {"type": "integer", "minimum": 1},
+    "set": {"const": 1},
+    "core": {"$ref": "#/$defs/entry"},
+    "units": {
+      "type": "object",
+      "propertyNames": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+      "additionalProperties": {"$ref": "#/$defs/entry"}
+    }
+  },
+  "$defs": {
+    "entry": {
+      "type": "object", "additionalProperties": false, "required": ["from", "api", "hash"],
+      "properties": {
+        "from": {"type": "string", "pattern": "^(release:[0-9]+\\.[0-9]+\\.[0-9]+|git:[^@\\s]+@[0-9a-f]{40}(#[^\\s]+)?)$"},
+        "api": {"type": "integer", "minimum": 1},
+        "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    }
+  }
+}

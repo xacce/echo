@@ -9,8 +9,9 @@ A release, made by a person, runs the tests at release on dev and brings dev int
     python _echo/echo.py run mattflow plan FILE.json      make the chain's draft tasks; prints their ids as JSON
     python _echo/echo.py run mattflow pick TASK ID ...    the tests a work task's agent chose to run instead of the
                                                           project's (when those did not fit the budget)
-    python _echo/echo.py run mattflow reshape             chains planned before matt-flow 39: the owner check
-                                                          before the tests (their tasks rewired)
+    python _echo/echo.py run mattflow reshape             chains planned before the current shape brought to it:
+                                                          the owner check before the tests (matt-flow 39), the merge
+                                                          into dev as merge-dev, post-merge-tests, land (matt-flow 43)
     python _echo/echo.py run mattflow finish-merge TASK   a merge-dev task of the old shape (planned before matt-flow
                                                           26; done or blocked) runs its finish again
     python _echo/echo.py run mattflow finish-release TASK a release (done or blocked) runs its finish again
@@ -803,14 +804,28 @@ def work_of(task: dict) -> dict | None:
 
 def prepare_tests(data: dict) -> dict:
     work = work_of(data["task"])
-    if work is None or not work["fields"].get("slot"):
-        raise FlowError("the tests task has no work task with a slot")
+    if work is None or not work["fields"].get("chain"):
+        raise FlowError("the tests task has no work task of a chain")
     if work["status"] != "done":  # one an ARC task made waits for it on no dependency: the work is back with its agent
         return {"wait": f"the work #{work['id']} is {work['status']}"}
     check = check_of(data["task"], work)
     if check["status"] != "done":  # one an ARC task made follows it, not the check: the check reviews first
         return {"wait": f"the owner check #{check['id']} is {check['status']}"}
-    return {"agent": "script", "model": str(TESTS_AGENT), "cwd": work["fields"]["slot"], "input": "tests"}
+    cwd = work_folder(work)
+    if isinstance(cwd, str):
+        return {"wait": cwd}
+    return {"agent": "script", "model": str(TESTS_AGENT), "cwd": str(cwd), "input": "tests"}
+
+
+def work_folder(work: dict) -> Path | str:
+    """The folder holding the work's branch, for a step after the work (its owner check, its tests): its slot while
+    that still holds the branch, else one reserved for it again (the slot went back and may hold another task's branch
+    now: a step cut short after an old hand-in freed it, a chain moved to another machine), its field slot set to it;
+    a str says why to wait."""
+    cwd = slot_for(f"t{work['id']}", f"task/{work['id']}", work["fields"]["chain"])
+    if isinstance(cwd, Path) and work["fields"].get("slot") != str(cwd):
+        set_field(work, "slot", str(cwd))
+    return cwd
 
 
 RESHAPE = "python _echo/echo.py run mattflow reshape"
@@ -1144,8 +1159,10 @@ def prepare_check(data: dict) -> dict:
     if work is None:
         return {}
     check_of(task, work)  # a chain of the old shape: refused before a model is spent
-    slot = work["fields"].get("slot")
-    return {"input": check_input(task, work), "ttl": SHORT_TTL, **({"cwd": slot} if slot else {})}
+    cwd = work_folder(work) if work["fields"].get("chain") else None
+    if isinstance(cwd, str):
+        return {"wait": cwd}
+    return {"input": check_input(task, work), "ttl": SHORT_TTL, **({"cwd": str(cwd)} if cwd else {})}
 
 
 def accept(work: dict) -> None:
@@ -3119,6 +3136,40 @@ STEPS = {("work", "prepare"): prepare_work, ("work", "finish"): finish_work,
 
 
 def reshape() -> list[str]:
+    """Chains planned before the current shape brought to it, as a plan makes them now: the owner check before the
+    tests (turn_round), the merge into dev as three tasks (split_merges)."""
+    return turn_round() + split_merges() or ["no chain of the old shape"]
+
+
+def split_merges() -> list[str]:
+    """merge-dev tasks planned before the split (no field `land`) that have not started: their tests after the merge
+    and their landing become tasks of their own after them (post-merge-tests, land), as a plan makes them. `tasks
+    spawn` puts each in the chain's head: land heads the chain from then on, with its mode, suspension and keys. One
+    started already finishes in the old shape (it tests and lands in its own finish)."""
+    said = []
+    for m in tasks("list", "--type", "merge-dev"):
+        f, mid = m["fields"], str(m["id"])
+        if f.get("land") or f.get("resolved_by") or m["status"] in ("done", "dropped", "closed"):
+            continue
+        if m["status"] not in ("draft", "open") or f.get("merged") or f.get("slot"):
+            said.append(f"#{mid}: {m['status']}, merging already: it finishes in the old shape")
+            continue
+        chain, title = f["chain"], m["title"].removeprefix("Merge into dev: ")
+        common = [a for x in m["labels"] for a in ("--label", x)] + ["--field", f"chain={chain}", "--field",
+                                                                      f"merge={mid}"]
+        if f.get("priority"):
+            common += ["--field", f"priority={f['priority']}"]
+        tested = tasks("spawn", mid, f"Tests after the merge: {title}", "--type", "post-merge-tests", *common,
+                       "--body", f"The chain's tests on {chain} with the dev branch merged in.")["id"]
+        land = tasks("spawn", str(tested), f"Land: {title}", "--type", "land", *common,
+                     "--body", f"Push {chain} and squash-merge its PR into the dev branch.")["id"]
+        tasks("field", mid, "post_merge", str(tested))
+        tasks("field", mid, "land", str(land))  # last: the mark of the split
+        said.append(f"#{mid}: merge-dev, then tests after the merge #{tested}, then land #{land}")
+    return said
+
+
+def turn_round() -> list[str]:
     """Chains planned before matt-flow 39 (work -> tests -> owner check) turned round: work -> owner check -> tests, so
     the tests answer the work once with the check's notes. What waited for the check waits for the tests; a tests task
     done while its check is not runs again after it. A static chain is made dynamic for the rewiring and static again."""
@@ -3132,7 +3183,7 @@ def reshape() -> list[str]:
             continue
         units.append((w, tasks("show", str(w["fields"]["tests"])), tasks("show", str(h["id"]))))
     if not units:
-        return ["no chain of the old shape"]
+        return []
     static = [c["root"] for c in tasks("chains") if c["mode"] == "static"
               and any(h["id"] in c["tasks"] for _, _, h in units)]
     for root in static:
@@ -3179,7 +3230,8 @@ def pick(tid: str, ids: list[str]) -> None:
 COMMANDS = {  # the commands a person runs: usage line, what it does
     "plan": ("plan FILE.json", "make the chain's draft tasks from a plan file; prints their ids as JSON"),
     "pick": ("pick TASK ID ...", "the tests a work task's agent chose to run instead of the project's"),
-    "reshape": ("reshape", "chains planned before matt-flow 39: the owner check before the tests, one answer"),
+    "reshape": ("reshape", "chains planned before the current shape brought to it: the owner check before the "
+                "tests, one answer (matt-flow 39); the merge into dev as merge-dev, post-merge-tests, land (43)"),
     "arc-result": ("arc-result", "an ARC task's callback (bundle arc): its task and request as JSON on stdin"),
     "finish-merge": ("finish-merge TASK", "a merge-dev task (done or blocked) runs its finish again"),
     "finish-release": ("finish-release TASK", "a release (done or blocked) runs its finish again"),

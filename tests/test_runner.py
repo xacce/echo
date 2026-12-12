@@ -71,6 +71,13 @@ if step == "finish" and data["task"]["handed_in"] and not data["task"]["fields"]
         subprocess.run([sys.executable, "_echo/echo.py", "run", "tasks", *a], check=True, capture_output=True)
 """
 
+# Type `full`: its prepare gives the whole input to a fresh session, nothing to a resumed one.
+FULL_TYPE = """import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "prepare":
+    print(json.dumps({} if data["resume"] else {"input": "THE WHOLE INPUT"}))
+"""
+
 # Type `gated`, no hand-in type: its `finish` does its work only on a task at done, as a type script from before the
 # hand-in did.
 GATED_TYPE = """import json, subprocess, sys
@@ -1135,6 +1142,27 @@ class HandInTests(RunnerRepo, unittest.TestCase):
         self.assertNotIn("Cover the empty list.", calls[0]["prompt"])
         self.assertIn("## test wishes\nCover the empty list.", calls[1]["prompt"])
         self.assertEqual(self.task(1)["status"], "done")
+
+    def test_a_repeat_whose_session_is_gone_starts_fresh_with_the_whole_input(self):
+        """Its session is no more where its backend keeps it (another machine): a resume would go on in an empty
+        session with only the note; the task starts a fresh session, and prepare gives its whole input."""
+        self.type_script("full", FULL_TYPE, hand_in=False)
+        self.add("A", "--type", "full")
+        self.tasks("release", "1")
+        self.run_once()
+        db = sqlite3.connect(self.repo / "_echo/tasks/tasks.db")
+        with db:
+            (chat,) = db.execute("SELECT chat FROM runs WHERE task=1").fetchone()
+        db.close()
+        Path(chat).unlink()  # script's chat is its log: gone as a session of another machine
+        self.tasks("section", "1", "notes", "Rename the handler.")
+        self.tasks("move", "1", "repeat")
+        self.run_once()
+        first, again = self.calls()
+        self.assertEqual(again["resume"], "")
+        self.assertNotEqual(again["session"], first["session"])
+        self.assertIn("THE WHOLE INPUT", again["prompt"])
+        self.assertIn("Rename the handler.", again["prompt"])  # the note it came back for, before the input
 
     def test_a_failed_finish_of_a_hand_in_blocks_it_never_done(self):
         self.type_script("failing", FAILING_TYPE, hand_in=True)

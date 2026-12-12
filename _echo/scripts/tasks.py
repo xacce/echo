@@ -61,7 +61,7 @@ also {"types": {"TYPE": "scripts/x.py"}}: a task type's script, for the runner; 
 whose finish knows the hand-in (below).
 A section with --opens-at shows only once the task has reached that status.
 ECHO_TASK_SCOPE=ID: the caller works on task ID; it reads that task, what it depends on, the tasks those made in turn,
-and any backlog item (by id or `list --backlog`), and changes only task ID and the tasks it made.
+for a sync task the chain it syncs, and any backlog item (by id or `list --backlog`), and changes only task ID and the tasks it made.
 Hand-in: the runner gives its agent ECHO_TASK_RUN=RUN too. That agent moving its task (of a type in `hand_in`) to
 done hands it in: the task
 stays in `work`, `list` marks it `[handed in]`, `show` says since when; the runner runs its type's finish and moves it

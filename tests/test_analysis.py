@@ -261,6 +261,29 @@ class AgentsTest(unittest.TestCase):
         self.assertEqual(got, {"input": 7, "output": 3, "reasoning": 1, "cache_read": 9, "cache_write": 2,
                                "messages": 1, "cost": 0.25})
 
+    def test_a_session_is_resumable_only_where_its_backend_still_holds_it(self):
+        import sqlite3
+        d = make_git_dir(self, commit=False)
+        old = os.environ.get("XDG_DATA_HOME")
+        os.environ["XDG_DATA_HOME"] = str(d)
+        self.addCleanup(lambda: os.environ.pop("XDG_DATA_HOME") if old is None else
+                        os.environ.__setitem__("XDG_DATA_HOME", old))
+        self.assertFalse(agents.resumable("opencode", "ses_1", None))  # no database: another machine
+        (d / "opencode").mkdir()
+        c = sqlite3.connect(d / "opencode" / "opencode.db")
+        with c:
+            c.execute("CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, time_created INTEGER, "
+                      "data TEXT)")
+            c.execute("INSERT INTO session_message VALUES ('a', 'ses_1', 'user', 1, '{}')")
+        c.close()
+        self.assertTrue(agents.resumable("opencode", "ses_1", None))
+        self.assertFalse(agents.resumable("opencode", "ses_gone", None))  # opencode would start it empty
+        chat = d / "chat.jsonl"
+        self.assertFalse(agents.resumable("claude", "s", str(chat)))  # its transcript is gone
+        chat.write_text("{}\n", encoding="utf-8")
+        self.assertTrue(agents.resumable("claude", "s", str(chat)))
+        self.assertFalse(agents.resumable("claude", None, str(chat)))
+
     def test_sessions_of_codex_and_opencode(self):
         d = make_git_dir(self, commit=False)
         p = d / "p.md"

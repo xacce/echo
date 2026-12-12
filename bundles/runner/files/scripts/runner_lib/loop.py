@@ -223,8 +223,14 @@ class Runner:
         task = self.store.get(tid)
         deps = [self.store.get(d) for d in task["deps"]]
         last = self.db.last_run(tid)
+        limits = self.db.limits()
+        # Its session goes on only where the backend still holds it and is not limited; else a fresh session, and
+        # prepare hears so (it gives the whole input, not only what a resume needs).
+        going_on = bool(resume and last and last["session"] and last["backend"] in agents.SESSION_BACKENDS
+                      and last["backend"] not in limits
+                      and agents.resumable(last["backend"], last["session"], last["chat"]))
         code, out = self.type_script(task, "prepare", {"task": task, "deps": deps, "message": message,
-                                                       "resume": resume, "attempt": self.db.count(tid, "ended") + 1})
+                                                       "resume": going_on, "attempt": self.db.count(tid, "ended") + 1})
         if code != 0:
             self.step_failed(task, "prepare", out)
             self.block(tid, f"prepare failed: {out[-500:]}")
@@ -242,16 +248,14 @@ class Runner:
         for p in problems.items(root=self.root):  # the task has its model now: its waiting problem is over
             if p["task"] == tid and p["source"] == "runner" and WAITS in p["text"]:
                 problems.close([p["id"]], root=self.root)
-        limits = self.db.limits()
-        if resume and last and last["session"] and last["backend"] in agents.SESSION_BACKENDS \
-                and last["backend"] not in limits and (not last["chat"] or Path(last["chat"]).exists()):
+        if going_on:
             self.waiting.pop(tid, None)
             self.check_ttl(task, chosen, last)
             chain[0] = {"backend": last["backend"], "model": last["model"], "effort": chain[0]["effort"]}
             self.start(task, chain, chosen, message, resume_session=last["session"],
                        cwd=chosen.get("cwd") or last["cwd"])
             return True
-        # A fresh session: the last one is on a limited backend, or never got as far as writing its chat.
+        # A fresh session: the last one is on a limited backend, or its backend holds it no more.
         free = [a for a in chain if a["backend"] not in limits]
         if not free:
             b = last["backend"] if resume and last and last["backend"] in limits else chain[0]["backend"]

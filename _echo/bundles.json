@@ -2,9 +2,9 @@
  "agents": {
   "includes": [],
   "items": {
-   "file:scripts/agents.py": "e0b4e58625c57ed5"
+   "file:scripts/agents.py": "3a46eaf3abfa12b1"
   },
-  "version": "14"
+  "version": "15"
  },
  "arc": {
   "includes": [
@@ -79,7 +79,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "5e0505193752eb6b",
-   "file:scripts/mattflow.py": "b6ed23642797c3c2",
+   "file:scripts/mattflow.py": "f05af31de482b532",
    "file:scripts/mattflow_tests.py": "6ab71833c8139503",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "57710eb1cbe4ceb2",
@@ -90,7 +90,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "42"
+  "version": "43"
  },
  "mattpocock-skills": {
   "includes": [
@@ -221,11 +221,11 @@
    "file:knowledge/runner.md": "6917245c2cfdb7cb",
    "file:scripts/runner.py": "130c5656cc957a70",
    "file:scripts/runner_lib/db.py": "c1e84cd801a9cfed",
-   "file:scripts/runner_lib/loop.py": "14e07b06106d170f",
+   "file:scripts/runner_lib/loop.py": "2330f05a85d41f3c",
    "file:scripts/runner_lib/procs.py": "cc4b29cd3708465f",
    "file:scripts/runner_lib/services.py": "bc7864f79e4ebbf3"
   },
-  "version": "24"
+  "version": "25"
  },
  "slots": {
   "includes": [
@@ -264,18 +264,18 @@
   ],
   "items": {
    "area:tasks": "Tasks: make, plan, run, check or cancel them.",
-   "file:knowledge/tasks.md": "ed5951a489d53e05",
+   "file:knowledge/tasks.md": "a7befe9780201b8d",
    "file:scripts/tasks.d/tasks.json": "1ff4ff49bae48b82",
-   "file:scripts/tasks.py": "91f8346a093110f5",
+   "file:scripts/tasks.py": "4d43a9305714aded",
    "file:scripts/tasks_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/tasks_lib/exclusion.py": "f0343efaf9b34937",
-   "file:scripts/tasks_lib/hooks.py": "4cb324d41ea0550d",
-   "file:scripts/tasks_lib/store.py": "53432a1afbb91fde",
+   "file:scripts/tasks_lib/hooks.py": "bbca5c76a3b07e98",
+   "file:scripts/tasks_lib/store.py": "babcf944a5f1132c",
    "file:scripts/tasks_lib/tiers.py": "589028d91add19aa",
-   "file:skills/tasks/SKILL.md": "9b19d37356556833",
+   "file:skills/tasks/SKILL.md": "9c3738f3542cda2f",
    "skill:tasks tasks *": "bound"
   },
-  "version": "22"
+  "version": "23"
  },
  "tests": {
   "includes": [

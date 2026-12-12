@@ -747,6 +747,7 @@ class TestsStepTests(unittest.TestCase):
         self.flow.accept = lambda work: self.accepted.append(work["id"])
         self.flow.bring_chain = lambda work, cwd: self.merge_note
         self.flow.chain_moved = lambda work, cwd: self.moved
+        self.flow.slot_for = lambda name, branch, base: Path("slot")
         self.merge_note, self.moved = "", False
 
     def step(self, *codes: int) -> None:
@@ -834,6 +835,25 @@ class TestsStepTests(unittest.TestCase):
         self.moved = True
         self.step(0, 0)
         self.assertEqual((moves, self.prs, self.accepted, self.backs), ([("move", "8", "open")], [], [], []))
+
+    def test_a_work_s_slot_holding_another_branch_is_reserved_again_for_the_check_and_the_tests(self):
+        """The slot went back (a step cut short after an old hand-in freed it) and holds another task's branch now:
+        the check and the tests get a folder that holds the work's branch, and the work's field slot says it."""
+        self.work["status"] = "done"
+        asked, fields = [], []
+        self.flow.slot_for = lambda name, branch, base: asked.append((name, branch, base)) or Path("slot2")
+        tasks = self.flow.tasks
+        self.flow.tasks = lambda *a: fields.append(a) if a[0] == "field" else tasks(*a)
+        self.flow.check_input = lambda task, work: f"review {work['fields']['slot']}"
+        got = self.flow.prepare_check({"task": {"id": 9, "fields": {"work": 7}}})
+        self.assertEqual((got["cwd"], got["input"]), (str(Path("slot2")), f"review {Path('slot2')}"))
+        self.assertEqual(asked, [("t7", "task/7", "chain/x")])
+        self.assertEqual(fields, [("field", "7", "slot", json.dumps(str(Path("slot2"))))])
+        self.assertEqual(self.flow.prepare_tests({"task": {"id": 8, "fields": {"work": 7, "check": 9}}})["cwd"],
+                         str(Path("slot2")))
+        self.flow.slot_for = lambda name, branch, base: "all slots are taken"
+        self.assertEqual(self.flow.prepare_check({"task": {"id": 9, "fields": {"work": 7}}}),
+                         {"wait": "all slots are taken"})
 
     def test_the_tests_wait_for_the_owner_check(self):
         self.work["status"] = "done"
@@ -954,6 +974,7 @@ class ArcStepTests(unittest.TestCase):
         f.tasks = self.tasks
         f.echo = lambda *a, **k: self.echoes.append((a, k)) or self.answer
         f.git = lambda *a, **k: self.gits.append(a) or "c1ea2c0mmit"
+        f.slot_for = lambda name, branch, base: Path("slot7")
 
     def tasks(self, *a):
         self.calls.append(a)
@@ -3833,6 +3854,39 @@ class ReshapeTests(unittest.TestCase):
         self.assertEqual([self.task(t)["status"] for t in (1, 2, 3)], ["done", "open", "open"])
         chain = next(c for c in json.loads(self.run_echo("tasks", "chains", "--json")) if c["root"] == 7)
         self.assertEqual(chain["mode"], "static")  # static again after the rewiring
+        self.assertIn("no chain of the old shape", self.run_echo("mattflow", "reshape"))  # once is enough
+
+    def test_an_old_merge_into_dev_becomes_merge_dev_post_merge_tests_and_land(self):
+        (self.repo / "plan.json").write_text(json.dumps({"name": "login", "title": "Login", "unit": "u", "priority": 2,
+                                                         "tasks": [{"key": "api", "title": "Login API",
+                                                                    "tier": "middle"}]}), encoding="utf-8")
+        made = json.loads(self.run_echo("mattflow", "plan", "plan.json"))
+        merge, tested, land = made["merge"], made["post_merge"], made["land"]
+        new = {t: self.task(t)["deps"] for t in (tested, land)}
+        # the graph planned before the split: merge-dev heads the chain, it tests and lands in its own finish
+        self.run_echo("tasks", "dep", str(land), str(tested), "--remove")
+        self.run_echo("tasks", "dep", str(tested), str(merge), "--remove")
+        for name in ("post_merge", "land"):
+            self.run_echo("tasks", "field", str(merge), name, "--remove")
+        for t in (tested, land):
+            self.run_echo("tasks", "move", str(t), "dropped", "--reason", "planned before the split")
+        self.run_echo("tasks", "release", str(merge), "--suspended")
+
+        out = self.run_echo("mattflow", "reshape")
+        m = self.task(merge)
+        tested2, land2 = m["fields"]["post_merge"], m["fields"]["land"]
+        self.assertIn(f"#{merge}: merge-dev, then tests after the merge #{tested2}, then land #{land2}", out)
+        self.assertEqual([self.task(tested2)["deps"], self.task(land2)["deps"]], [[merge], [tested2]])
+        for t, kind, title in ((tested2, "post-merge-tests", "Tests after the merge: Login"), (land2, "land",
+                                                                                         "Land: Login")):
+            got = self.task(t)
+            self.assertEqual((got["type"], got["title"], got["status"]), (kind, title, "open"))
+            self.assertEqual({k: got["fields"].get(k) for k in ("chain", "merge", "priority")},
+                             {"chain": "chain/login", "merge": merge, "priority": 2})
+        self.assertEqual(new[tested], [merge])  # the graph a plan makes
+        (chain,) = json.loads(self.run_echo("tasks", "chains", "--json"))
+        self.assertEqual((chain["root"], chain["mode"], chain["suspended"]), (land2, "static", True))  # it heads it
+        self.assertIn(merge, chain["tasks"])
         self.assertIn("no chain of the old shape", self.run_echo("mattflow", "reshape"))  # once is enough
 
 

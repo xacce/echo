@@ -98,6 +98,6 @@ static chain too.
   it on the side.
 - Write the result into the task: `run tasks section ID result "what was done, where, what is left"`.
 - When you were started on one task (ECHO_TASK_SCOPE is set) you read your task, what it depends on, the tasks those
-  made in turn, and any backlog item (`show ID`, `list --backlog`); `list` shows only what you work with. You change
+  made in turn, for a sync task the chain it syncs, and any backlog item (`show ID`, `list --backlog`); `list` shows only what you work with. You change
   only your task and the ones you made, anything else is refused. In a static chain you make no tasks: what you found
   goes to the backlog.

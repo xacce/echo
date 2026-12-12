@@ -14,6 +14,8 @@ from urllib.parse import parse_qs, urlsplit
 from . import paths
 
 DEAD_AFTER = 30  # seconds without a beat: the runner is gone
+REPORTER_TIMEOUT = 10.0  # core's `echo_lib.status.TIMEOUT`: one `echo:status` reporter's ceiling
+STATUS_TIMEOUT = 4 * REPORTER_TIMEOUT  # reporters run in parallel; core's git reads and the process start on top
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runners (root TEXT PRIMARY KEY, name TEXT, host TEXT, pid INTEGER, started TEXT,
     last_beat TEXT, stopped INTEGER NOT NULL DEFAULT 0, threads INTEGER, busy INTEGER, version TEXT, python TEXT,
@@ -22,7 +24,7 @@ CREATE TABLE IF NOT EXISTS runners (root TEXT PRIMARY KEY, name TEXT, host TEXT,
 BEAT_FIELDS = ("name", "host", "pid", "started", "threads", "busy", "version", "python", "path")
 STATIC = Path(__file__).resolve().parent / "static"
 STATIC_FILES = {"studio.js": "text/javascript; charset=utf-8", "tests_view.js": "text/javascript; charset=utf-8",
-                "studio.css": "text/css; charset=utf-8"}
+                "pipeline_view.js": "text/javascript; charset=utf-8", "studio.css": "text/css; charset=utf-8"}
 
 
 def now() -> str:
@@ -76,8 +78,8 @@ class DB:
             return bool(c.execute("UPDATE runners SET forgotten=1 WHERE root=?", (root,)).rowcount)
 
 
-def project_cli(r: dict, *args: str, timeout: float = 20) -> subprocess.CompletedProcess:
-    """`python _echo/echo.py run ...` in the runner's project, with the python and PATH of its last beat.
+def project_call(r: dict, *args: str, timeout: float = 20) -> subprocess.CompletedProcess:
+    """`python _echo/echo.py ...` in the runner's project, with the python and PATH of its last beat.
     Without the variables of whatever run started Studio: a pipeline's test selection hides no test here."""
     env = {**os.environ}
     for k in ("ECHO_ROOT", "ECHO_TASK_SCOPE", "ECHO_TASK", "ECHO_TESTS_NOT", "ECHO_PR_BASE"):
@@ -86,14 +88,19 @@ def project_cli(r: dict, *args: str, timeout: float = 20) -> subprocess.Complete
         env["PATH"] = r["path"]
     python = r.get("python") if r.get("python") and Path(r["python"]).exists() else sys.executable
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    return subprocess.run([python, "_echo/echo.py", "run", *args], cwd=r["root"], capture_output=True, text=True,
+    return subprocess.run([python, "_echo/echo.py", *args], cwd=r["root"], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", env=env, timeout=timeout, creationflags=flags,
                           stdin=subprocess.DEVNULL)
 
 
-def cli_json(r: dict, *args: str, timeout: float = 20):
+def project_cli(r: dict, *args: str, timeout: float = 20) -> subprocess.CompletedProcess:
+    """`python _echo/echo.py run ...` in the runner's project (a bundle's script)."""
+    return project_call(r, "run", *args, timeout=timeout)
+
+
+def call_json(r: dict, args: tuple[str, ...], timeout: float = 20):
     try:
-        p = project_cli(r, *args, "--json", timeout=timeout)
+        p = project_call(r, *args, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
         return {"error": str(e)}
     if p.returncode != 0:
@@ -102,6 +109,18 @@ def cli_json(r: dict, *args: str, timeout: float = 20):
         return json.loads(p.stdout)
     except ValueError:
         return {"error": p.stdout.strip()[:500]}
+
+
+def cli_json(r: dict, *args: str, timeout: float = 20):
+    """A bundle script's `--json` output (`python _echo/echo.py run ... --json`)."""
+    return call_json(r, ("run", *args, "--json"), timeout)
+
+
+def status(r: dict) -> dict:
+    """The project's `echo status --json`, verbatim: Studio gathers nothing of its own."""
+    if not (Path(r["root"]) / "_echo" / "echo.py").exists():
+        return {"missing": True}
+    return call_json(r, ("status", "--json"), timeout=STATUS_TIMEOUT)
 
 
 def details(r: dict) -> dict:
@@ -177,7 +196,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"version": paths.version(), "pid": os.getpid()})
         if u.path == "/api/runners":
             return self.reply(200, self.db.runners())
-        if u.path in ("/api/runners/details", "/api/tasks", "/api/tasks/log", "/api/tests"):
+        if u.path in ("/api/runners/details", "/api/tasks", "/api/tasks/log", "/api/tests", "/api/status"):
             r = self.db.get(q.get("root", ""))
             if not r:
                 return self.reply(404, {"error": "unknown runner"})
@@ -187,6 +206,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, cli_json(r, "tasks", "log", q["id"]))
             if u.path == "/api/tests":
                 return self.reply(200, tests(r))
+            if u.path == "/api/status":
+                return self.reply(200, status(r))
             return self.reply(200, (details if u.path.endswith("details") else tasks)(r))
         self.reply(404, {"error": "not found"})
 

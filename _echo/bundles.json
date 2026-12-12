@@ -251,13 +251,14 @@
    "file:scripts/studio_lib/client.py": "f517aaac8c82b5b0",
    "file:scripts/studio_lib/detach.py": "10496b0489d9265c",
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
-   "file:scripts/studio_lib/server.py": "04989b9add552866",
-   "file:scripts/studio_lib/static/index.html": "603ea95d85253d34",
-   "file:scripts/studio_lib/static/studio.css": "f3cdbbaa89b00a46",
-   "file:scripts/studio_lib/static/studio.js": "75c3781cd38ff6fd",
+   "file:scripts/studio_lib/server.py": "7f5cd0503e4f6a16",
+   "file:scripts/studio_lib/static/index.html": "2f932af5c04eb674",
+   "file:scripts/studio_lib/static/pipeline_view.js": "38c47d1ff1f95daa",
+   "file:scripts/studio_lib/static/studio.css": "a05d392ba281ef99",
+   "file:scripts/studio_lib/static/studio.js": "7ee0490a167f396a",
    "file:scripts/studio_lib/static/tests_view.js": "b03778e4673a78b3"
   },
-  "version": "14"
+  "version": "15"
  },
  "tasks": {
   "includes": [

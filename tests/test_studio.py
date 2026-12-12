@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
 
+from echo_lib import versions
 from echo_lib.install import install
 from tests.helpers import git
 
@@ -76,10 +77,31 @@ class StudioServerTests(unittest.TestCase):
         status, page = request(self.port, "GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b"echo studio", page)
-        for name in ("studio.js", "tests_view.js", "studio.css"):
+        self.assertIn(b"pipeline_view.js", page)
+        for name in ("studio.js", "tests_view.js", "pipeline_view.js", "studio.css"):
             self.assertEqual(request(self.port, "GET", "/" + name)[0], 200)
         for name in ("/server.py", "/../server.py", "/static/index.html"):
             self.assertEqual(request(self.port, "GET", name)[0], 404)
+
+    def test_the_pipeline_is_the_projects_status_json(self):
+        """`/api/status` is the project's `echo status --json`, verbatim: Studio adds and reads nothing of its own."""
+        repo = self.home / "statusrepo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        install(SOURCE, repo)
+        (repo / "README").write_text("x\n", encoding="utf-8")
+        git(repo, "add", "README")
+        git(repo, "commit", "-q", "--no-verify", "-m", "init")
+        root = str(repo)
+        request(self.port, "POST", "/api/beat", {"root": root, "name": "repo", "python": sys.executable})
+        direct = subprocess.run([sys.executable, "_echo/echo.py", "status", "--json"], cwd=repo,
+                                capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(direct.returncode, 0, direct.stderr)
+        self.assertEqual(request(self.port, "GET", "/api/status?root=" + quote(root))[1],
+                         json.loads(direct.stdout))
+        self.assertEqual(request(self.port, "GET", "/api/status?root=nowhere")[0], 404)
 
     def test_tasks_of_a_project(self):
         repo = self.home / "repo"
@@ -254,6 +276,210 @@ class TestsTabTests(unittest.TestCase):
         varied = '[{id: "a", actuality: 0, last: null}, {id: "b", actuality: 0.1, last: null}]'
         self.assertEqual(self.view(f"[v.autoSort({flat}), v.autoSort({varied}), v.sameValues({flat}, 'actuality')]"),
                          [["last", 1], ["actuality", 1], True])
+
+
+@unittest.skipUnless(shutil.which("node"), "node runs the pipeline tab's pure functions")
+class PipelineTabTests(unittest.TestCase):
+    """pipeline_view.js: `echo status --json` laid out in its three blocks, run by node, like the tests tab's view."""
+    VIEW = SOURCE / "bundles/studio/files/scripts/studio_lib/static/pipeline_view.js"
+    STATUS = {
+        "in_work": {"title": "in work", "summary": "1 unit(s)", "reporters": 1, "holds": [],
+                    "hold": "nothing holds them", "items": [
+            {"id": "#72", "title": "status-core", "state": "work", "detail": "#73 идёт",
+             "branch": "chain/status-core", "since": "2026-12-01T10:00:00+00:00",
+             "link": "https://example.test/72", "progress": {"done": 5, "total": 10}}]},
+        "not_in_dev": {"dev": "origin/dev", "title": "done, not in dev",
+                       "summary": "1 branch(es) origin/dev lacks", "hold": "nothing holds them",
+                       "items": [{"branch": "chain/open", "head": "abc1234",
+                                  "since": "2026-12-08T10:00:00+00:00", "unit": "#72 status-core"}]},
+        "in_dev": {
+            "title": "in dev, not in a version",
+            "dev": {"branch": "dev", "ref": "origin/dev", "head": "1a2b3c4"},
+            "staging": {"branch": "main", "ref": "origin/main", "head": "5d6e7f8"}, "same_as_staging": False,
+            "version": "1.0.0", "next": "1.1.0", "count": 1, "not_in_staging": 1,
+            "commits": [{"commit": "f" * 40, "id": "f" * 7, "title": "#6 Finish: feature B",
+                         "since": "2026-12-04T10:00:00+00:00", "items": [
+                             {"id": "#6", "title": "Finish: feature B", "state": "in dev",
+                              "detail": "chain/login, not in staging",
+                              "link": "https://example.test/pull/6", "commit": "f" * 40},
+                             {"id": "#7", "title": "Another", "state": "in dev",
+                              "detail": "chain/two, not in staging",
+                              "link": "https://example.test/pull/7", "commit": "f" * 40}]}],
+            "migrations": [{"id": "task-5.md", "title": "Run the thing.", "bump": "minor"}],
+            "items": [{"id": "#8", "title": "Unhung", "state": "in dev", "detail": "chain/unhung, not in staging",
+                       "branch": "chain/unhung", "since": "2026-12-02T10:00:00+00:00"}],
+            "holds": [],
+            "staging_report": {"label": "staging", "items": [
+                {"id": "#123", "title": "Release", "state": "blocked", "detail": "the tests fail at dev"}],
+                "holds": ["dev red (1 failed)"]},
+            "summary": "1 since v1.0.0, 1 not in staging", "hold": "held: dev red (1 failed)",
+            "where": "origin/dev @1a2b3c4 · staging origin/main @5d6e7f8 · v1.0.0; next 1.1.0 "
+                     "(1 unreleased migration(s))",
+            "version_known": True},
+        "problems": ["status reporter scripts/x.py: timed out after 10s"],
+    }
+    EMPTY = {
+        "in_work": {"title": "in work", "summary": "no reporter: a bundle binds `echo:status` (echo README: Status)",
+                    "reporters": 0, "items": [], "holds": [], "hold": "nothing reported"},
+        "not_in_dev": {"dev": "origin/dev", "title": "done, not in dev",
+                       "summary": "none, every branch is in origin/dev", "hold": "nothing holds them", "items": []},
+        "in_dev": {"title": "in dev, not in a version",
+                   "dev": {"branch": "dev", "ref": "origin/dev", "head": None},
+                   "staging": {"branch": "main", "ref": "origin/main", "head": None},
+                   "same_as_staging": False, "version": None, "next": None, "count": 0, "not_in_staging": 0,
+                   "commits": [], "migrations": [], "items": [], "holds": [],
+                   "staging_report": {"label": "staging", "items": [], "holds": []},
+                   "summary": "none", "hold": "nothing holds it",
+                   "where": "dev unknown · staging unknown · version unknown", "version_known": False},
+        "problems": [],
+    }
+
+    def view(self, expr: str):
+        r = subprocess.run(["node", "-e", f"const v = require(process.argv[1]); console.log(JSON.stringify({expr}))",
+                            str(self.VIEW)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_three_blocks_carry_the_items_cells_summaries_and_holds(self):
+        model = self.view(f"v.pipelineModel({json.dumps(self.STATUS)})")
+        self.assertEqual([(c["key"], c["title"]) for c in model["columns"]],
+                         [("work", "in work"), ("not-in-dev", "done, not in dev"),
+                          ("in-dev", "in dev, not in a version")])
+        work, lacked, dev = model["columns"]
+        self.assertEqual((work["summary"], work["hold"]), ("1 unit(s)", "nothing holds them"))
+        self.assertEqual((lacked["summary"], lacked["hold"]),
+                         ("1 branch(es) origin/dev lacks", "nothing holds them"))
+        self.assertEqual((dev["summary"], dev["hold"]),
+                         ("1 since v1.0.0, 1 not in staging", "held: dev red (1 failed)"))
+        self.assertTrue(dev["where"].startswith("origin/dev @1a2b3c4"), dev["where"])
+        # in work: the card's id, progress, one line of what happens now, its link; no branch or date
+        self.assertEqual(work["items"][0]["progress"], {"done": 5, "total": 10})
+        self.assertEqual((work["items"][0]["id"], work["items"][0]["now"], work["items"][0]["link"]),
+                         ("#72", "work: #73 идёт", "https://example.test/72"))
+        self.assertEqual((work["items"][0]["branch"], work["items"][0]["date"]), ("", ""))
+        # done, not in dev: the branch, its unit and the last commit date
+        self.assertEqual((lacked["items"][0]["title"], lacked["items"][0]["unit"], lacked["items"][0]["date"]),
+                         ("chain/open", "#72 status-core", "2026-12-08"))
+        # in dev: commit (both hung items), migration, unhung card, the staging label, the staging card
+        self.assertEqual([i["kind"] for i in dev["items"]], ["commit", "migration", "card", "heading", "card"])
+        self.assertEqual([(i["detail"], i["link"]) for i in dev["items"][0]["items"]],
+                         [("chain/login, not in staging", "https://example.test/pull/6"),
+                          ("chain/two, not in staging", "https://example.test/pull/7")])
+        self.assertEqual((dev["items"][2]["id"], dev["items"][2]["branch"], dev["items"][2]["date"]),
+                         ("#8", "chain/unhung", "2026-12-02"))
+        self.assertEqual((dev["items"][3]["kind"], dev["items"][3]["title"]), ("heading", "staging"))
+        self.assertEqual((dev["items"][4]["id"], dev["items"][4]["now"]),
+                         ("#123", "blocked: the tests fail at dev"))
+        self.assertEqual(model["problems"], ["status reporter scripts/x.py: timed out after 10s"])
+
+    def test_the_page_draws_the_three_blocks_the_links_and_the_problems(self):
+        stubs = "{esc: (x) => String(x)}"
+        html = self.view(f"v.pipelinePage(v.pipelineModel({json.dumps(self.STATUS)}), {stubs})")
+        for part in ('data-col="work"', 'data-col="not-in-dev"', 'data-col="in-dev"',
+                     "<h3>in work</h3>", "<h3>done, not in dev</h3>", "<h3>in dev, not in a version</h3>",
+                     "1 unit(s)", "1 branch(es) origin/dev lacks", "1 since v1.0.0, 1 not in staging",
+                     "origin/dev @1a2b3c4", "#72", "status-core", "chain/open", "chain/unhung",
+                     'class="pipe-heading dim mono">staging:', "Release",
+                     'href="https://example.test/72"', 'href="https://example.test/pull/6"',
+                     'href="https://example.test/pull/7"', "chain/login, not in staging",
+                     "chain/two, not in staging", "hold:", "nothing holds them", "held: dev red (1 failed)",
+                     "! status reporter scripts/x.py: timed out after 10s", "data-pipe-refresh"):
+            self.assertIn(part, html)
+        self.assertEqual(html.count("f" * 7), 1)  # the commit's short id once: the title, not the date line
+        self.assertNotIn("chain/status-core", html)  # in-work cards have no branch line
+
+    def test_an_empty_pipeline_renders_three_blocks_with_their_own_words(self):
+        model = self.view(f"v.pipelineModel({json.dumps(self.EMPTY)})")
+        self.assertEqual([(c["key"], c["items"]) for c in model["columns"]],
+                         [("work", []), ("not-in-dev", []), ("in-dev", [])])
+        work, lacked, dev = model["columns"]
+        self.assertEqual((work["summary"], work["hold"]),
+                         ("no reporter: a bundle binds `echo:status` (echo README: Status)", "nothing reported"))
+        self.assertEqual((lacked["summary"], lacked["hold"]),
+                         ("none, every branch is in origin/dev", "nothing holds them"))
+        self.assertEqual((dev["summary"], dev["hold"], dev["where"]),
+                         ("none", "nothing holds it", "dev unknown · staging unknown · version unknown"))
+        self.assertEqual(model["problems"], [])
+        html = self.view(f"v.pipelinePage(v.pipelineModel({json.dumps(self.EMPTY)}), "
+                         f"{{esc: (x) => String(x)}})")
+        for part in ("<h3>in work</h3>", "<h3>done, not in dev</h3>", "<h3>in dev, not in a version</h3>",
+                     "no reporter: a bundle binds", "none, every branch is in origin/dev",
+                     "dev unknown · staging unknown · version unknown", "nothing reported", "nothing holds them",
+                     "nothing holds it"):
+            self.assertIn(part, html)
+
+    def test_a_failing_reporters_line_reaches_the_page(self):
+        data = {**self.EMPTY, "problems": ["status reporter scripts/x.py: timed out after 10s"]}
+        html = self.view(f"v.pipelinePage(v.pipelineModel({json.dumps(data)}), {{esc: (x) => String(x)}})")
+        self.assertIn("! status reporter scripts/x.py: timed out after 10s", html)
+
+    def test_an_error_or_a_gone_folder_is_said_not_drawn_as_blocks(self):
+        self.assertEqual(self.view("v.pipelineModel({error: 'no status'})"), {"error": "no status"})
+        self.assertEqual(self.view("v.pipelineModel({missing: true})"), {"missing": True})
+        self.assertIn("no status", self.view("v.pipelinePage({error: 'no status'}, {esc: (x) => x})"))
+        for word in ("in work", "pipe-col"):
+            self.assertNotIn(word, self.view("v.pipelinePage({error: 'no status'}, {esc: (x) => x})"))
+
+
+class FailingReporterViewTests(unittest.TestCase):
+    """A reporter that fails is one `!` line in the project's `status --json`, and the Pipeline view draws it."""
+
+    VIEW = SOURCE / "bundles/studio/files/scripts/studio_lib/static/pipeline_view.js"
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "repo"
+        root.mkdir()
+        git(root, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(root, "config", k, v)
+        install(SOURCE, root)
+        (root / "_echo/scripts").mkdir(parents=True, exist_ok=True)
+        (root / "_echo/scripts/boom.py").write_text("import sys\nprint('boom', file=sys.stderr)\nsys.exit(1)\n",
+                                                    encoding="utf-8", newline="\n")
+        (root / "_echo/triggers.txt").write_text("echo:status scripts/boom.py\n", encoding="utf-8", newline="\n")
+        (root / "README").write_text("x\n", encoding="utf-8")
+        git(root, "add", "README")
+        git(root, "commit", "-q", "--no-verify", "-m", "init")
+        r = subprocess.run([sys.executable, "_echo/echo.py", "status", "--json"], cwd=root, capture_output=True,
+                           text=True, encoding="utf-8")
+        if r.returncode != 0:
+            raise AssertionError(r.stderr)
+        cls.data = json.loads(r.stdout)
+
+    def test_the_status_json_names_the_failing_reporter(self):
+        self.assertEqual(self.data["problems"], ["status reporter scripts/boom.py: exit code 1: boom"])
+
+    @unittest.skipUnless(shutil.which("node"), "node runs the pipeline tab's pure functions")
+    def test_the_pipeline_view_shows_the_line(self):
+        r = subprocess.run(
+            ["node", "-e", "const v = require(process.argv[1]); console.log(v.pipelinePage("
+             "v.pipelineModel(JSON.parse(process.argv[2])), {esc: (x) => String(x)}))",
+             str(self.VIEW), json.dumps(self.data)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("! status reporter scripts/boom.py: exit code 1: boom", r.stdout)
+
+
+class PipelineMigrationNoteTests(unittest.TestCase):
+    def test_the_pipeline_migration_note(self):
+        note = SOURCE / "migrations/unreleased/studio-pipeline-tab.md"
+        self.assertEqual(versions.check_migration(note), ("minor", []))
+        text = note.read_text(encoding="utf-8")
+        self.assertIn("status --json", text)
+        self.assertIn("Pipeline", text)
+        self.assertIn("bundle upgrade", text)
+
+
+class PipelineSourceTests(unittest.TestCase):
+    def test_the_pipeline_is_a_tab_with_a_load_and_no_polling_loop(self):
+        static = SOURCE / "bundles/studio/files/scripts/studio_lib/static"
+        studio = (static / "studio.js").read_text(encoding="utf-8")
+        self.assertIn('"pipeline", "overview"', studio)  # the first tab
+        self.assertIn('url.get("tab") || "pipeline"', studio)  # and the page's first screen
+        self.assertIn("/api/status", studio)
+        self.assertNotIn("setInterval(loadPipeline", studio)  # refreshed on load and on the button only
 
 
 class StudioWithRunnerTests(unittest.TestCase):

@@ -122,8 +122,11 @@ def _branch(project, role: str, problems: list[str]) -> str | None:
 def not_in_dev(root, dev_ref: str | None, skip: set[str], problems: list[str]) -> dict:
     """Done, not in dev: every branch, local and origin's, but `skip` (dev, staging), with commits dev lacks
     (`git log DEV..BRANCH` not empty: not merged into dev), newest first. A local branch and origin's at the same
-    head are one, under the local name. {dev, items: [{branch, head, since, unit}] (None: unknown)}."""
-    block = {"dev": dev_ref, "items": None}
+    head are one, under the local name. {dev, title, items: [{branch, head, since, unit}] (None: unknown), summary,
+    hold}: `title` and `summary` are the block's line, `hold` what keeps them there (nothing does: they wait for the
+    merge), all core's words, for every view to lay out."""
+    block = {"dev": dev_ref, "title": "done, not in dev", "items": None,
+             "summary": "unknown, no dev branch", "hold": "unknown, no dev branch"}
     if not dev_ref:
         return block
     fmt = "%(refname)%00%(objectname:short)%00%(committerdate:iso-strict)"
@@ -132,6 +135,7 @@ def not_in_dev(root, dev_ref: str | None, skip: set[str], problems: list[str]) -
                              "refs/remotes/origin").splitlines()
     except EchoError as e:
         problems.append(f"not in dev: {e}")
+        block["summary"] = block["hold"] = "unknown: see the problem below"
         return block
     local, items = {}, []
     for line in lines:
@@ -147,6 +151,9 @@ def not_in_dev(root, dev_ref: str | None, skip: set[str], problems: list[str]) -
     block["items"] = sorted((b for b in items if not (b["branch"].startswith("origin/")
                                                        and local.get(b["branch"][len("origin/"):]) == b["head"])),
                             key=lambda b: b["since"], reverse=True)
+    n = len(block["items"])
+    block["summary"] = (f"{n} branch(es) {dev_ref} lacks" if n else f"none, every branch is in {dev_ref}")
+    block["hold"] = "nothing holds them"
     return block
 
 
@@ -182,11 +189,11 @@ def in_dev(project, dev: str | None, staging: str | None, problems: list[str]) -
     root, same = project.root, bool(dev) and dev == staging
     staging_ref = _ref(root, staging) if staging else None
     dev_ref = staging_ref if same else _ref(root, dev) if dev else None
-    block = {"dev": {"branch": dev, "ref": dev_ref, "head": None},
+    block = {"title": "in dev, not in a version", "dev": {"branch": dev, "ref": dev_ref, "head": None},
              "staging": {"branch": staging, "ref": staging_ref, "head": None}, "same_as_staging": same,
              "version": None, "next": None, "count": None, "not_in_staging": 0, "commits": [], "migrations": [],
-             "items": [], "holds": [], "staging_report": {"items": [], "holds": []}, "summary": "", "hold": "",
-             "version_known": False}
+             "items": [], "holds": [], "staging_report": {"items": [], "holds": [], "label": "staging"},
+             "summary": "", "hold": "", "where": "", "version_known": False}
     if staging and not staging_ref:
         problems.append(f"staging: {_missing('staging', staging)}")
     if staging_ref:
@@ -223,6 +230,7 @@ def in_dev(project, dev: str | None, staging: str | None, problems: list[str]) -
                             else (f"none, dev = v{last}" if last else "none") if not n
                             else (f"{n} since v{last}" if last else f"{n}, no version yet")
                             + ("" if same else f", {block['not_in_staging']} not in staging"))
+    block["where"] = _where(block)
     return block
 
 
@@ -241,10 +249,11 @@ def _in_dev_hold(block: dict) -> str:
 def collect(project, timeout: float = TIMEOUT) -> dict:
     """The picture, the three blocks as the text shows them: {"in_work", "not_in_dev", "in_dev", "problems"}.
 
-    in_work: {summary, reporters (how many are bound), items, holds, hold}; not_in_dev: see `not_in_dev`, an
-    item's `unit` is the reported unit whose `branch` it is; in_dev: see `in_dev`, plus the reporters' `dev` items
-    and holds, their `staging` items in `staging_report`, and the hold. Never raises for a git, config or reporter
-    fault: it is a problem."""
+    in_work: {summary, reporters (how many are bound), items, holds, hold}; not_in_dev: see `not_in_dev` (summary
+    and hold too), an item's `unit` is the reported unit whose `branch` it is; in_dev: see `in_dev` (summary, hold
+    and where too), plus the reporters' `dev` items and holds, their `staging` items in `staging_report`. A `dev`
+    item that names one of core's commits is hung there (`commits[i].items`) and leaves `items`; every view lays the
+    same picture out. Never raises for a git, config or reporter fault: it is a problem."""
     problems: list[str] = []
     dev, staging = _branch(project, "dev", problems), _branch(project, "staging", problems)
     with ThreadPoolExecutor(max_workers=1) as pool:  # reporters run while git is asked
@@ -252,7 +261,7 @@ def collect(project, timeout: float = TIMEOUT) -> dict:
         dev_block = in_dev(project, dev, staging, problems)
         lacked = not_in_dev(project.root, dev_block["dev"]["ref"], {b for b in (dev, staging) if b}, problems)
         bound, reports, failed = pending.result()
-    work = {"summary": "", "reporters": bound, "items": [], "holds": [], "hold": ""}
+    work = {"title": "in work", "summary": "", "reporters": bound, "items": [], "holds": [], "hold": ""}
     blocks = {"work": work, "dev": dev_block, "staging": dev_block["staging_report"]}
     for source, rep in reports:
         block = blocks[rep["stage"]]
@@ -270,6 +279,17 @@ def collect(project, timeout: float = TIMEOUT) -> dict:
              if it.get("branch")}
     for b in lacked["items"] or []:
         b["unit"] = units.get(b["branch"]) or units.get(b["branch"].removeprefix("origin/"))
+    # a reporter's `dev` item that names one of core's commits hangs there (`commit.items`); `items` keeps the rest,
+    # so every view lays out the same picture without repeating this join, and two items on one commit both stay
+    by_commit = {c["commit"]: c for c in dev_block["commits"]}
+    rest = []
+    for it in dev_block["items"]:
+        commit = by_commit.get(it.get("commit"))
+        if commit is None:
+            rest.append(it)
+        else:
+            commit.setdefault("items", []).append(it)
+    dev_block["items"] = rest
     return {"in_work": work, "not_in_dev": lacked, "in_dev": dev_block, "problems": problems + failed}
 
 
@@ -309,37 +329,31 @@ def _where(block: dict) -> str:
 
 
 def render(data: dict, verbose: bool = False) -> list[str]:
-    """The three blocks, then the problems (`!` each); -v adds the units' links."""
+    """The three blocks, then the problems (`!` each); -v adds the units' links. Every word of a block — title,
+    summary, hold, where — is the JSON's; this only lays it out."""
     work, lacked, dev = data["in_work"], data["not_in_dev"], data["in_dev"]
-    out = [f"in work: {work['summary']}" + ("" if work["items"] else f" -> {work['hold']}")]
+    out = [f"{work['title']}: {work['summary']}" + ("" if work["items"] else f" -> {work['hold']}")]
     if work["items"]:
         for it in work["items"]:
             out += card(it, verbose)
         out.append(f"  -> {work['hold']}")
 
-    if lacked["items"] is None:
-        out.append("done, not in dev: unknown: see the problem below" if lacked["dev"]
-                   else "done, not in dev: unknown, no dev branch")
-    elif not lacked["items"]:
-        out.append(f"done, not in dev: none, every branch is in {lacked['dev']}")
-    else:
-        out.append(f"done, not in dev: {len(lacked['items'])} branch(es) {lacked['dev']} lacks")
+    out.append(f"{lacked['title']}: {lacked['summary']}")
+    if lacked["items"]:
         out += ["  " + " · ".join(x for x in (b["branch"], b["unit"], b["since"][:10]) if x) for b in lacked["items"]]
+    out.append(f"  -> {lacked['hold']}")
 
-    out += [f"in dev, not in a version: {dev['summary']}", f"  {_where(dev)}"]
-    commits = {c["commit"] for c in dev["commits"]}
-    named = {it["commit"]: it for it in dev["items"] if it.get("commit") in commits}
+    out += [f"{dev['title']}: {dev['summary']}", f"  {dev['where']}"]
     for c in dev["commits"]:  # a reported unit on a commit hangs on its line: one line per merge
-        it = named.get(c["commit"])
-        parts = [c["title"], c["since"][:10], it and it.get("detail"), verbose and it and it.get("link")]
+        parts = [c["title"], c["since"][:10]]
+        parts += [it.get("detail") for it in c.get("items", []) if it.get("detail")]
+        parts += [it.get("link") for it in c.get("items", []) if verbose and it.get("link")]
         out.append("  " + " · ".join(p for p in parts if p))
     out += [f"  migration {m['id']}: {m['title']} ({m['bump']})" for m in dev["migrations"]]
     for it in dev["items"]:
-        if it.get("commit") in named:
-            continue
         out += card(it, verbose)
     if dev["staging_report"]["items"]:
-        out.append("  staging:")
+        out.append(f"  {dev['staging_report']['label']}:")
         for it in dev["staging_report"]["items"]:
             out += card(it, verbose, 4)
     out.append(f"  -> {dev['hold']}")

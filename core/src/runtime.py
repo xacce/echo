@@ -234,7 +234,8 @@ class Runtime:
         if spec is None:
             raise EchoError(f"{unit} has no store {name!r}")
         path = stores.location(spec["scope"], unit, name, self.root, self.common_dir, self.home)
-        return stores.Store(unit, name, spec, path).open()
+        lock = self.git_dir / "echo" / "locks" / unit / f"{name}.lock" if spec["scope"] == "git" else None
+        return stores.Store(unit, name, spec, path, lock).open()
 
     # processes ----------------------------------------------------------------------------------------------------
 

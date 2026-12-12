@@ -2,7 +2,7 @@
  "name": "agents",
  "description": "Runs claude, codex or opencode agents by model and effort; the agent's session context, hook and skills.",
  "api": 1,
- "exports": {"modules": ["run"]},
+ "exports": {"modules": ["run", "session"]},
  "commands": {"call": "cli:call", "batch": "cli:batch", "session": "session:session"},
  "points": {
   "context": {"mode": "call",

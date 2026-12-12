@@ -24,8 +24,8 @@ never migrated nor backed up: a format change empties them.
 
 ## Locks
 
-- `with api.store(name).lock():` an exclusive lock of the store (`<store>/.lock`, OS file lock, released with the
-  process). `.lock(shared=True)` for readers that need a consistent view.
+- `with api.store(name).lock():` an exclusive lock of the store (an OS file lock, released with the process; a
+  `git` store's lock file is `<git-dir>/echo/locks/<unit>/<store>.lock`, others' `<store>/.lock`). `.lock(shared=True)` for readers that need a consistent view.
 - Several stores at once: lock them in name order (`api.lock(*stores)` does).
 - Writes: `store.write(path, data)` writes atomically (temp file + replace); `store.append(path, line)` appends one
   line atomically. Reads need no lock unless they need a view across files.

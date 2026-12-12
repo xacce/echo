@@ -15,6 +15,9 @@ import sys
 
 JOB_ENV = "ECHO_AGENT_JOB"  # `tool`: a helper call (nothing); `task`: a runner task session
 INDEX_ENV = "ECHO_AGENT_INDEX"  # `prompt`: the task's first prompt carries the context already
+# Who is an agent: a job of this unit, or a session of a known agent harness (claude, codex, opencode, others that
+# set AI_AGENT). Units that refuse agents something (catalog's knowledge guard) ask `is_agent`.
+AGENT_ENV = (JOB_ENV, "CLAUDECODE", "AI_AGENT", "CODEX_SANDBOX", "OPENCODE")
 
 LINE = ("The echo context is printed into your session when it starts; if you do not see it, run "
         "`python _echo/client/echo.py agents session` before any task and follow what it prints.")
@@ -72,3 +75,8 @@ def sync(api, payload) -> dict:
     return {"files": files,
             "fragments": [{"path": f, "marker": "agents", "text": LINE} for f in AGENT_FILES]
             + [{"path": f, "json": ["hooks", "SessionStart"], "value": [group]} for f in hook_files]}
+
+
+def is_agent(env=None) -> bool:
+    env = os.environ if env is None else env
+    return any(env.get(k) for k in AGENT_ENV)

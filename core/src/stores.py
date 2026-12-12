@@ -44,8 +44,10 @@ def write_atomic(path: Path, data: bytes) -> None:
 
 
 class Store:
-    def __init__(self, unit: str, name: str, spec: dict, path: Path):
+    def __init__(self, unit: str, name: str, spec: dict, path: Path, lock_path: Path | None = None):
+        """`lock_path`: where the lock file lies; a `git` store's is outside the worktree (git never sees it)."""
         self.unit, self.name, self.spec, self.path = unit, name, spec, path
+        self.lock_path = lock_path or path / ".lock"
         self.id = f"{unit}:{name}"
 
     def open(self) -> "Store":
@@ -71,8 +73,8 @@ class Store:
     def lock(self, shared: bool = False):
         """An OS file lock of the store, held until the block ends (or the process dies). Windows has no shared
         lock in the stdlib: there a shared lock is exclusive."""
-        self.path.mkdir(parents=True, exist_ok=True)
-        f = open(self.path / ".lock", "a+b")
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        f = open(self.lock_path, "a+b")
         try:
             _lock(f, shared)
             yield self

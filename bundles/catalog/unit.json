@@ -1,0 +1,44 @@
+{
+ "name": "catalog",
+ "description": "Knowledge by area and tag in place of CLAUDE.md: index, prompt, search, hints and requests, usage stats, skills by area and tag.",
+ "api": 1,
+ "requires": {"agents": ">=1"},
+ "commands": {
+  "index": "cli:index", "prompt": "cli:prompt", "search": "cli:search",
+  "set": "cli:set_", "unset": "cli:unset", "area": "cli:area", "tag": "cli:tag",
+  "hint": "cli:hint", "request": "cli:request", "stats": "cli:stats", "keys": "cli:keys", "skills": "cli:skills"
+ },
+ "points": {
+  "knowledge": {"mode": "data", "dir": "knowledge",
+                "description": "Knowledge files: the first line is the area (* = any area), the text before the first header the area's common text, a `## <tag>` section the tag's text."},
+  "areas": {"mode": "data", "dir": "areas", "description": "Areas: areas/<name>.json, {\"description\": \"...\"}; names nest by dots."},
+  "tags": {"mode": "data", "dir": "tags", "description": "Tags: tags/<name>.json, {\"description\": \"...\"}."},
+  "skills": {"mode": "data", "dir": "catalog-skills",
+             "description": "Skills prompt names by area and tag: catalog-skills/<name>/SKILL.md (and its files), never loaded into the agent's context."},
+  "bindings": {"mode": "data", "description": "Which catalog skill prompt names for which area and tag (* = any).",
+               "schema": {"type": "object", "additionalProperties": false, "required": ["skill", "area", "tag"],
+                          "properties": {"skill": {"type": "string"}, "area": {"type": "string"}, "tag": {"type": "string"}}}},
+  "changed": {"mode": "call", "description": "The project's knowledge text of a section was set.",
+              "schema": {"type": "object", "required": ["area", "tag", "path", "ref"],
+                         "properties": {"area": {"type": "string"}, "tag": {"type": ["string", "null"]},
+                                        "path": {"type": "string"}, "ref": {"type": ["string", "null"]}}}}
+ },
+ "contrib": {
+  "agents:context": [{"id": "index", "run": "index:context"}],
+  "core:check": [{"id": "catalog", "run": "check:check"}],
+  "core:git-pre-commit": [{"id": "knowledge-guard", "run": "check:guard"}]
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {
+              "max_lines": {"type": "integer", "minimum": 1, "default": 200, "description": "non-blank lines one area and one tag serve"},
+              "max_width": {"type": "integer", "minimum": 1, "default": 500, "description": "characters of a knowledge line"},
+              "nested_ignore": {"type": "array", "items": {"type": "string"}, "default": [], "description": "globs of CLAUDE.md / AGENTS.md below the root that check keeps"}
+             }}
+ },
+ "data": {
+  "records": {"scope": "git", "format": 1},
+  "hits": {"scope": "git", "format": 1},
+  "keys": {"scope": "git", "format": 1}
+ }
+}

@@ -76,3 +76,31 @@ def check_groups(api, staged: bool, group_of, suffix: str, describe, limit: int,
 def refuse(api, errors: list[str], guidance: str) -> None:
     if errors:
         raise api.Refuse("\n".join(errors + ["", guidance]))
+
+
+def echo1_limit(api, payload: dict, script: str) -> dict:
+    """core:import of a limit unit: echo 1 set the limit as the argument of its check's trigger line (`git:pre-commit
+    <script> LIMIT [--all] [--ext .a,.b]`, file-limits' alone taking --ext); the line the project kept is the unit's
+    max_lines (and extensions). Two lines of one check, or an argument echo 1 did not take, refuse."""
+    p = Path(payload["v1"]) / "triggers.txt"
+    lines = [" ".join(l.split()) for l in p.read_text(encoding="utf-8-sig").splitlines()] if p.is_file() else []
+    mine = [l for l in lines if l.split()[1:2] == [script]]
+    if not mine:
+        return {}
+    if len(mine) > 1:
+        raise api.EchoError(f"triggers.txt runs {script} {len(mine)} times: one limit per unit in echo 2")
+    words, settings, notes = mine[0].split(), {}, []
+    if words[0] != "git:pre-commit" or len(words) < 3 or not words[2].isdigit():
+        raise api.EchoError(f"triggers.txt: {mine[0]}: not `git:pre-commit {script} LIMIT`")
+    settings["max_lines"] = int(words[2])
+    rest = words[3:]
+    while rest:
+        flag = rest.pop(0)
+        if flag == "--all":
+            notes.append(f"{script} --all: echo 2 checks the whole tree in `check`, a commit only what it changes")
+        elif flag == "--ext" and rest and api.unit.name == "file-limits":
+            settings["extensions"] = [e.strip().lower() for e in rest.pop(0).split(",") if e.strip()]
+        else:
+            raise api.EchoError(f"triggers.txt: {mine[0]}: {flag} is not an argument of echo 1's {script}")
+    settings = {k: v for k, v in settings.items() if v != api.settings.get(k)}  # the default: nothing to set
+    return {"configure": {api.unit.name: settings} if settings else {}, "took": [f"triggers.txt:{mine[0]}"], "notes": notes}

@@ -10,6 +10,7 @@
                "description": "Analysis profiles: analysis-profiles/<name>.md (the agent's prompt) and <name>.json (grades, kinds, sources, returns_kinds, guidance) of one unit; a name is given by one unit only."}
  },
  "contrib": {
+  "core:import": [{"id": "import", "run": "echo1:take"}],
   "pr:before": [{"id": "gate", "run": "gate:gate"}]
  },
  "settings": {

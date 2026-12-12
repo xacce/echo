@@ -242,6 +242,16 @@ class Api:
         """The gh command line: `gh`, or the Python script ECHO_GH names standing in for it in tests."""
         return gh_command()
 
+    def echo1_config(self, v1: Path | str) -> dict:
+        """An importer's view of echo 1's `config.json` ({} when there is none)."""
+        from . import echo1
+        return echo1.config(Path(v1))
+
+    def echo1_tables(self, src: Path | str, db, drop: tuple[str, ...] = ()) -> dict[str, int]:
+        """An importer's copy of an echo 1 sqlite database into its own (spec/api.md, Import)."""
+        from . import echo1
+        return echo1.tables(Path(src), db, tuple(drop))
+
     def git(self, *args: str, cwd: Path | None = None, check: bool = True) -> str:
         from .runtime import git
         return git(cwd or self._rt.root, *args, check=check)

@@ -48,6 +48,7 @@
                       "runs_unavailable": {"type": "boolean"}}}}
  },
  "contrib": {
+  "core:import": [{"id": "import", "run": "echo1:take"}],
   "tasks:workflow": [{"id": "base", "value": {
    "statuses": ["draft", "open", "work", "repeat", "blocked", "done", "dropped", "closed"],
    "moves": [["draft", "open"], ["open", "draft"], ["open", "work"], ["open", "blocked"],

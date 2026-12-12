@@ -5,6 +5,7 @@
  "requires": {"tests": ">=1"},
  "commands": {"adapter": "adapter:adapter"},
  "contrib": {
+  "core:import": [{"id": "import", "run": "echo1:take"}],
   "tests:adapters": [{"id": "dotnet", "value": {"name": "dotnet", "command": "adapter"}}]
  },
  "settings": {

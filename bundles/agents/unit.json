@@ -13,6 +13,7 @@
              "description": "Agent skills: every unit's skills/<name>/SKILL.md (and its files) becomes .claude/skills/<name>/ on sync."}
  },
  "contrib": {
+  "core:import": [{"id": "import", "run": "echo1:take"}],
   "core:sync": [{"id": "agent-files", "run": "session:sync"}]
  }
 }

@@ -12,6 +12,7 @@
                                          "args": {"type": "array", "items": {"type": "string"}}}}}
  },
  "contrib": {
+  "core:import": [{"id": "import", "run": "echo1:take"}],
   "tasks:live": [{"id": "live", "run": "live:snapshot"}],
   "slots:note": [{"id": "suspended", "run": "live:slot_note"}]
  },

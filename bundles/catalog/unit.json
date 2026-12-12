@@ -25,6 +25,7 @@
                                         "path": {"type": "string"}, "ref": {"type": ["string", "null"]}}}}
  },
  "contrib": {
+  "core:import": [{"id": "import", "run": "echo1:take"}],
   "agents:context": [{"id": "index", "run": "index:context"}],
   "core:check": [{"id": "catalog", "run": "check:check"}],
   "core:git-pre-commit": [{"id": "knowledge-guard", "run": "check:guard"}]

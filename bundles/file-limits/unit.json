@@ -13,6 +13,7 @@
   }
  },
  "contrib": {
+  "core:import": [{"id": "import", "run": "echo1:take"}],
   "core:git-pre-commit": [{"id": "max-file-lines-commit", "run": "check:staged"}],
   "core:check": [{"id": "max-file-lines", "run": "check:everything"}]
  }

@@ -6,7 +6,6 @@ from pathlib import Path
 from . import build, sets, units
 from .api import Api
 from .errors import EchoError
-from .stores import write_atomic
 
 STDIN_HOOKS = ("pre-push", "post-rewrite")
 USAGE = """usage: python _echo/client/echo.py <unit> <command> [args]
@@ -249,29 +248,11 @@ def release_cmd(rt, argv) -> int:
 
 
 def import_cmd(rt, argv) -> int:
-    """`import <echo 1 _echo/>`, run once by `echo-install import`: every core:import contribution takes its unit's
-    data and settings; their `configure` goes into local's unit.json, their notes are printed. Twice is refused."""
+    """`import <echo 1 _echo/>`, run once by `echo-install import` (echo1.py)."""
     if len(argv) != 1:
         raise EchoError("usage: import <the echo 1 _echo/ directory>")
-    v1 = Path(argv[0]).resolve()
-    if not (v1 / "echo.py").is_file():
-        raise EchoError(f"{v1}: not an echo 1 _echo/ (no echo.py)")
-    mark = rt.common_dir / "echo" / "imported"
-    if mark.exists():
-        raise EchoError(f"this clone imported echo 1 already ({mark.read_text(encoding='utf-8').strip()})")
-    local = rt.root / "_echo" / "local" / "unit.json"
-    doc = json.loads(local.read_text(encoding="utf-8"))
-    for cid, result in Api(rt, "core").point("core:import").call({"v1": str(v1), "common": str(rt.common_dir)}):
-        unit = cid.split(":", 1)[0]
-        if (result or {}).get("configure"):
-            doc.setdefault("configure", {}).setdefault(unit, {}).update(result["configure"])
-        for note in (result or {}).get("notes", []):
-            print(f"{unit}: {note}")
-    write_atomic(local, (json.dumps(doc, indent=2) + "\n").encode())
-    mark.parent.mkdir(parents=True, exist_ok=True)
-    mark.write_text(str(v1) + "\n", encoding="utf-8")
-    return 0
-
+    from . import echo1
+    return echo1.run(rt, Path(argv[0]).resolve())
 
 CORE = {"context": context, "explain": explain, "where": where, "check": check, "new": new, "git-hook": git_hook,
         "sync": sync_cmd, "test": test_cmd, "release": release_cmd,

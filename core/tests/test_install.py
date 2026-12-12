@@ -1,15 +1,18 @@
 """echo-install: signed releases and published commits into the store, init / attach / use / remove, the hook
 dispatcher. Releases are local folders (the URL base is a path); commits come from a local bare repo."""
+import contextlib
+import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from echo import build, install, release, stores, trees, units
+from echo import build, echo1, install, release, stores, trees, units
 from echo.errors import EchoError
 from echo.host import remove_tree
 from echo.testkit import under_test
@@ -188,10 +191,11 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(pin["units"]["notes"]["from"], f"git:{repo}@{sha}")
         self.assertEqual(self.run_client("notes", "add", "x").returncode, 0)
 
-    def importing_notes(self, tag: str, fail: bool = False) -> Path:
+    def importing_notes(self, tag: str, fail: bool = False, scope: str = "git", fail_after: bool = False) -> Path:
         """notes with an importer: echo 1 kept them in `_echo/notes.txt` and a config key."""
         d = self.notes(tag)
         data = json.loads((d / "unit.json").read_text(encoding="utf-8"))
+        data["data"]["n"]["scope"] = scope
         data["contrib"] = {"core:import": [{"id": "notes", "run": "imp:take"}]}
         data["settings"] = {"schema": {"type": "object", "properties": {"loud": {"type": "boolean", "default": False}}}}
         (d / "unit.json").write_text(json.dumps(data), encoding="utf-8")
@@ -202,7 +206,9 @@ class InstallTests(unittest.TestCase):
             "    for line in (v1 / 'notes.txt').read_text(encoding='utf-8').split():\n"
             "        api.store('n').append('notes.txt', line)\n"
             "    cfg = json.loads((v1 / 'config.json').read_text(encoding='utf-8'))\n"
-            "    return {'configure': {'loud': cfg['notes_loud']}, 'notes': ['took the notes']}\n",
+            + ("    raise api.EchoError('broke after writing')\n" if fail_after else "")
+            + "    return {'configure': {'notes': {'loud': cfg['notes_loud']}}, 'notes': ['took the notes'],\n"
+            "            'took': ['notes.txt', 'config.json:notes_loud']}\n",
             encoding="utf-8", newline="\n")
         return d
 
@@ -233,6 +239,65 @@ class InstallTests(unittest.TestCase):
         with self.assertRaisesRegex(EchoError, "the old notes do not parse"):
             self.yes.import_v1(self.root, {"release": "1.0.0"}, None)
         self.assertEqual(sorted(p.name for p in (self.root / "_echo").iterdir()), ["config.json", "echo.py", "notes.txt"])
+
+    def test_import_says_what_of_echo_1_nobody_carried(self):
+        self.publish("1.0.0", self.importing_notes("a"))
+        self.echo1()
+        old = self.root / "_echo"
+        (old / "own.txt").write_text("mine\n", encoding="utf-8")
+        (old / "knowledge").mkdir()
+        (old / "knowledge" / "same.md").write_text("*\nsame\n", encoding="utf-8")
+        (old / "knowledge" / "changed.md").write_text("*\nchanged here\n", encoding="utf-8")
+        record = {"files": {"file:knowledge/same.md": "", "file:knowledge/changed.md": "0" * 16,
+                            "trigger:git:pre-commit checks/x.py": ""}}
+        record["files"]["file:knowledge/same.md"] = echo1.file_hash(old / "knowledge" / "same.md")
+        (old / "bundles.json").write_text(json.dumps({"files": {"items": record["files"], "version": "1"}}),
+                                          encoding="utf-8")
+        (old / "triggers.txt").write_text("git:pre-commit checks/x.py\ngit:pre-commit checks/mine.py\n",
+                                          encoding="utf-8")
+        (old / "config.json").write_text('{"notes_loud": true, "mode": "private"}', encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.yes.import_v1(self.root, {"release": "1.0.0"}, None)
+        left = [line for line in out.getvalue().splitlines() if line.startswith("not carried: ")]
+        self.assertEqual(left, ["not carried: knowledge/changed.md (a bundle's file, changed in the project)",
+                                "not carried: own.txt", "not carried: triggers.txt: git:pre-commit checks/mine.py",
+                                "not carried: config.json: mode"])
+
+    def test_a_failed_import_takes_back_the_clone_stores_it_made(self):
+        self.publish("1.0.0", self.importing_notes("a", scope="clone", fail_after=True))
+        self.echo1()
+        with self.assertRaisesRegex(EchoError, "broke after writing"):
+            self.yes.import_v1(self.root, {"release": "1.0.0"}, None)
+        self.assertFalse((self.root / ".git/echo/data/notes/n").exists())
+        self.assertTrue((self.root / "_echo/echo.py").is_file())
+
+    def test_settings_two_importers_give_add_up_and_a_clash_refuses(self):
+        into = {"type_agents": {"a": 1}}
+        echo1._merge(into, {"type_agents": {"b": 2}}, "tasks' settings", "compress")
+        self.assertEqual(into, {"type_agents": {"a": 1, "b": 2}})
+        with self.assertRaisesRegex(EchoError, r"compress's import sets tasks' settings.type_agents.a to 3, already 1"):
+            echo1._merge(into, {"type_agents": {"a": 3}}, "tasks' settings", "compress")
+
+    def test_echo_1_tables_go_into_an_empty_database_by_column_with_ids_kept(self):
+        src = self.tmp / "old.db"
+        old = sqlite3.connect(src)
+        old.execute("PRAGMA journal_mode=WAL")
+        old.executescript("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT); CREATE TABLE gone (x); "
+                          "CREATE TABLE dead (x); INSERT INTO t VALUES (7, 'seven'); INSERT INTO dead VALUES (1);")
+        old.commit()  # the rows stay in the write-ahead log while this connection is open
+        new = sqlite3.connect(":memory:")
+        new.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT DEFAULT 'b')")
+        try:
+            with self.assertRaisesRegex(EchoError, "table dead has no place"):
+                echo1.tables(src, new, ("gone",))
+            self.assertEqual(echo1.tables(src, new, ("gone", "dead")), {"t": 1, "-dead": 1})
+            self.assertEqual(new.execute("SELECT * FROM t").fetchall(), [(7, "seven", "b")])
+            with self.assertRaisesRegex(EchoError, "holds rows already"):
+                echo1.tables(src, new, ("gone", "dead"))
+        finally:
+            old.close()
+            new.close()
 
     def test_attach_on_a_new_machine_installs_what_the_pin_names(self):
         self.publish("1.0.0", self.notes("a"))

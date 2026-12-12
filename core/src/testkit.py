@@ -111,6 +111,23 @@ class Project:
     def git(self, *args: str) -> str:
         return _git(self.root, *args)
 
+    def echo1(self, files: dict[str, str | bytes], installed: dict | None = None) -> Path:
+        """An echo 1 `_echo/` beside the project, as `echo-install import` keeps it: `files` under it (text or
+        bytes), `installed` its bundles.json items ({"file:<rel>": hash, "area:<name>": ..., ...}). For a core:import
+        test: `run("import", str(path))`."""
+        v1 = self.tmp / "v1" / "_echo"
+        for rel, data in {"echo.py": "", **files}.items():
+            f = v1 / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+        if installed is not None:
+            (v1 / "bundles.json").write_text(json.dumps({"b": {"items": installed}}), encoding="utf-8")
+        return v1
+
+    def local_doc(self) -> dict:
+        """The project's `_echo/local/unit.json` as it is now."""
+        return json.loads((self.root / "_echo" / "local" / "unit.json").read_text(encoding="utf-8"))
+
     def api(self, unit: str = "local"):
         """An echo.api of `unit` on this project, in the test's own process (for calling a unit's functions)."""
         from .api import Api

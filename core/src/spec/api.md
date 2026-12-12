@@ -57,6 +57,13 @@ folder (its `_echo/local`, its git stores); a folder of another clone or none is
 `api.gh()`: the gh command line, `["gh"]`, or in tests `[python, $ECHO_GH]` (a script standing in for gh).
 The account is the caller's environment (`GH_TOKEN`).
 
+## Import (core:import, points.md)
+
+| call | what |
+|---|---|
+| `api.echo1_config(v1)` | echo 1's `config.json` as a dict ({} when there is none) |
+| `api.echo1_tables(src, db, drop=())` | every row of the echo 1 sqlite `src` into `db` (the unit's own schema, empty tables), by column, ids kept, its WAL included; a table or column `db` lacks is refused unless the table is in `drop`; `{table: rows}`, `-table` for dropped ones that held rows |
+
 ## Errors
 
 `api.EchoError(message)`: the unit's expected failure: one line to stderr, exit code 1, no traceback. Anything else

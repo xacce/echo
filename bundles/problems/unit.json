@@ -6,6 +6,7 @@
  "exports": {"modules": ["problems"]},
  "commands": {"add": "cli:add", "list": "cli:list_", "close": "cli:close", "send": "cli:send"},
  "contrib": {
+  "core:import": [{"id": "import", "run": "echo1:take"}],
   "agents:context": [{"id": "echo-failure", "run": "cli:context"}]
  },
  "settings": {

@@ -6,6 +6,7 @@
  "settings": {"schema": {"type": "object", "additionalProperties": false,
                          "properties": {"max_lines": {"type": "integer", "minimum": 1, "default": 10000}}}},
  "contrib": {
+  "core:import": [{"id": "import", "run": "echo1:take"}],
   "core:git-pre-commit": [{"id": "max-crate-lines-commit", "run": "check:staged"}],
   "core:check": [{"id": "max-crate-lines", "run": "check:everything"}]
  }

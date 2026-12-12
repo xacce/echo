@@ -28,6 +28,7 @@
            "result": {"type": ["string", "null"]}}
  },
  "contrib": {
+  "core:import": [{"id": "import", "run": "echo1:take"}],
   "pr:start": [{"id": "reserve", "run": "slots:pr_start"}],
   "pr:after": [{"id": "free", "run": "slots:pr_after"}],
   "core:git-pre-commit": [{"id": "guard", "run": "slots:commit_guard"}]

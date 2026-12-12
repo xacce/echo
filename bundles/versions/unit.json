@@ -39,6 +39,7 @@
                            "properties": {"version": {"type": "string"}, "commit": {"type": "string"}}}}
  },
  "contrib": {
+  "core:import": [{"id": "import", "run": "echo1:take"}],
   "versions:report": [{"id": "tasks", "run": "reports:tasks"}]
  },
  "settings": {

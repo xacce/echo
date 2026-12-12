@@ -45,7 +45,7 @@ contribution. Its id: `<unit>:knowledge/<relative path>`. A `dir` name is unique
 | `core:check` | veto, collect | `{}` | `echo check [unit ...]` (only the named units' checks); the PR check runs the same |
 | `core:sync` | call | `{"worktree": path}` -> `{"files": [...], "fragments": [...]}` | `echo sync`, `echo-install attach` |
 | `core:release` | veto, collect | `{"version", "commit", "branch"}` | `echo release`, before the tag (build.md, Release) |
-| `core:import` | call | `{"v1", "common"}` -> `{"configure"?, "notes"?}` | once, `echo-install import`: each unit takes its own data and settings out of an echo 1 `_echo/` |
+| `core:import` | call | `{"v1", "common", "installed"}` -> `{"configure"?, "contrib"?, "disable"?, "took"?, "notes"?}` | once, `echo-install import`: each unit takes its own data and settings out of an echo 1 `_echo/` (Import below) |
 | `core:git-<hook>` | `pre-*`, `commit-msg`, `prepare-commit-msg`, `push-to-checkout`: veto collect; others: call | `{"args": [...], "stdin": text}` | the clone's git hook dispatcher |
 
 `core:sync` results: `files` — `{"path": worktree-relative, "text": ...}`, whole files echo owns; `fragments` —
@@ -54,6 +54,19 @@ contribution. Its id: `<unit>:knowledge/<relative path>`. A `dir` name is unique
 (`<git-dir>/echo/sync.json`: what it wrote, with hashes), puts whole files and the files of fragments git does not
 track into `info/exclude`, removes what a contribution no longer gives, and refuses when a file or fragment it wrote
 was changed by someone else, or when a file or JSON key it would take holds something that is not echo's.
+
+## Import
+
+`echo-install import` runs core:import once per clone. Payload: `v1` (the old `_echo/`, kept out of the worktree),
+`common` (the clone's git common dir), `installed` (what echo 1's bundles put there, from its `bundles.json`; the
+rest is the project's own: only that is carried). A unit writes its stores itself and returns `configure`
+(`{unit: settings}`: its own or a required unit's), `contrib` (local's contributions, e.g. the project's
+`catalog:bindings`), `disable` (`<unit>:<id>` local leaves out, e.g. an area the project
+removed in echo 1), `took` (old paths, `config.json:<key>` and `triggers.txt:<line>` it carried or settled) and `notes`. Core checks the
+settings and contributions, writes local's unit.json, and prints `not carried:` for every file, trigger line and
+config key of the old `_echo/` nobody took (echo 1's machinery and unchanged bundle files aside). A failure leaves
+nothing: the clone's and machine's stores the import made are removed, `echo-install` puts echo 1 back. An old
+shape a unit does not know is a failure (`api.EchoError`), never a guess.
 
 ## Ids
 

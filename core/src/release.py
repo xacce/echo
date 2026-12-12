@@ -1,9 +1,11 @@
-"""echo's own release (spec/build.md, Release): `echo release` in the echo repo builds the committed tree once, checks
-it against the last release and on a clean project, signs a manifest of its artifacts, tags `v<version>` and puts
-the assets on a GitHub Release through `gh`. No GitHub Actions; only a person at a terminal releases.
+"""echo's own release (spec/build.md, Release). The version and its tag are made by `versions make` on the staging
+branch like any project's (the echo repo's local unit feeds versions:notes from the units' changes/ notes and asks
+`release check` in versions:new-version). `echo release [VERSION]` publishes that tag: builds its commit once, checks
+it against the last release and on a clean project, signs a manifest of its artifacts and puts them on a GitHub
+Release through `gh`, behind the owner's gate. No GitHub Actions.
 
-A release that stopped half way is finished by running `echo release` again on the same commit: the tag, the push and
-the GitHub Release are each made only when they are missing.
+A publication that stopped half way is finished by `echo release VERSION` again: the push of the tag and the GitHub
+Release are each made only when missing.
 """
 import io
 import json
@@ -22,7 +24,7 @@ BUMPS = ("patch", "minor", "major")
 TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 SIGNERS = Path("core") / "src" / "allowed_signers.txt"  # in the tree released: the keys its releases are signed with
 GET_ECHO = Path("core") / "src" / "get_echo.py"
-USAGE = "usage: release [--version X.Y.Z]"
+USAGE = "usage: release [VERSION] | release check [REV]"
 
 
 # assets -------------------------------------------------------------------------------------------------------------
@@ -113,37 +115,55 @@ def release_tags(root: Path, rev: str = "HEAD") -> list[str]:
     return sorted((t for t in git(root, "tag", "--merged", rev, "--list", "v*").split() if TAG.match(t)), key=parse)
 
 
-def note(path: Path) -> tuple[str, str]:
+def note(text: str, where: str) -> tuple[str, str]:
     """(bump, text) of a changes/ note: first line `bump: major|minor|patch`, then the text."""
-    first, _, text = path.read_text(encoding="utf-8-sig").partition("\n")
+    first, _, rest = text.lstrip("\ufeff").partition("\n")
     key, _, bump = first.partition(":")
     if key.strip() != "bump" or bump.strip() not in BUMPS:
-        raise EchoError(f"{path}: the first line is `bump: major|minor|patch`")
-    return bump.strip(), text.strip()
+        raise EchoError(f"{where}: the first line is `bump: major|minor|patch`")
+    return bump.strip(), rest.strip()
 
 
-def notes_since(root: Path, prev: str | None, tree: Path, found: dict) -> dict[str, list[tuple[str, str]]]:
-    """unit -> [(bump, text)] of the changes/ notes added or changed since the release `prev` (all of them when there
-    is none), read from the tree released."""
-    dirs = {u.path.relative_to(tree).as_posix(): n for n, u in found.items()}
-    if prev is None:
-        paths = [p.relative_to(tree).as_posix() for u in found.values() for p in sorted((u.path / "changes").glob("*.md"))]
-    else:
-        paths = git(root, "diff", "--name-only", "--diff-filter=AMR", prev, "HEAD").splitlines()
-    out: dict[str, list[tuple[str, str]]] = {}
-    for rel in paths:
-        head, _, name = rel.rpartition("/changes/")
-        if head in dirs and "/" not in name and name.endswith(".md"):
-            out.setdefault(dirs[head], []).append(note(tree / rel))
+def unit_dirs(root: Path, ref: str) -> dict[str, str]:
+    """{unit dir: unit name} of commit `ref` (the layout trees.discover reads: core/, bundles/<b>/)."""
+    out = {}
+    for path in git(root, "ls-tree", "-r", "--name-only", ref, "--", "core/unit.json", "bundles").splitlines():
+        head, _, name = path.rpartition("/")
+        if name == "unit.json" and (head == "core" or (head.startswith("bundles/") and head.count("/") == 1)):
+            out[head] = json.loads(git(root, "show", f"{ref}:{path}"))["name"]
     return out
 
 
-def body(version: str, notes: dict, order: list[str]) -> str:
+def last_release(root: Path, ref: str, below: str | None = None) -> str | None:
+    """The newest release tag `ref` holds (below the tag `below` when given)."""
+    tags = [t for t in release_tags(root, ref) if below is None or parse(t) < parse(below)]
+    return tags[-1] if tags else None
+
+
+def notes(root: Path, ref: str, prev: str | None) -> list[dict]:
+    """The changes/ notes of commit `ref` added or changed since the release `prev` (None: every note):
+    [{unit, path, bump, text}], by path. Git only, nothing is built."""
+    dirs = unit_dirs(root, ref)
+    if prev is None:
+        paths = git(root, "ls-tree", "-r", "--name-only", ref, "--", *dirs).splitlines()
+    else:
+        paths = git(root, "diff", "--name-only", "--diff-filter=AMR", prev, ref, "--", *dirs).splitlines()
+    out = []
+    for rel in sorted(paths):
+        head, _, name = rel.rpartition("/changes/")
+        if head in dirs and "/" not in name and name.endswith(".md"):
+            bump, text = note(git(root, "show", f"{ref}:{rel}"), rel)
+            out.append({"unit": dirs[head], "path": rel, "bump": bump, "text": text})
+    return out
+
+
+def body(version: str, found: list[dict], order: list[str]) -> str:
     parts = [f"echo {version}. A new machine: `python get-echo.py` (an asset of this release). A project: "
              f"`echo-install use {version}`."]
     for n in order:
-        for _, text in notes.get(n, []):
-            parts.append(f"## {n}\n\n{text or '-'}")
+        for x in found:
+            if x["unit"] == n:
+                parts.append(f"## {n}\n\n{x['text'] or '-'}")
     return "\n\n".join(parts) + "\n"
 
 
@@ -203,63 +223,68 @@ class Gh:
         return {a["name"] for a in json.loads(r.stdout or "{}").get("assets", [])}
 
 
-def make(rt, argv: list[str], confirm=owner_confirm) -> int:
-    from .api import Api
-    from .testkit import Project
-    args = list(argv)
-    wanted = None
-    if args[:1] == ["--version"] and len(args) == 2:
-        wanted = args[1]
-        parse("v" + wanted)
-    elif args:
-        raise EchoError(USAGE)
-    root = rt.root
+def _echo_repo(root: Path) -> None:
     if not (root / "core" / "unit.json").is_file():
         raise EchoError(f"{root}: echo release runs in the echo repo (core/, bundles/)")
-    if git(root, "status", "--porcelain", "--untracked-files=no"):
-        raise EchoError("uncommitted changes: a release is made of a commit")
+
+
+def releasable(root: Path, rev: str, tmp: Path, below: str | None = None) -> tuple[Path, dict, str | None, list, list]:
+    """Commit `rev` against the last release before it (below the tag `below`): (tree, units, the last release, its
+    notes, the changed units). Refuses a tree without core/, a change with no note, a contract change without a
+    bigger `api`, and no change at all."""
+    tree, found = built(root, rev, tmp, "head") or (None, None)
+    if found is None or "core" not in found:
+        raise EchoError(f"{rev}: no core/ in the commit")
+    prev_tag = last_release(root, rev, below)
+    prev = built(root, prev_tag, tmp, "prev") if prev_tag else None
+    found_notes = notes(root, rev, prev_tag)
+    by_unit: dict[str, list] = {}
+    for x in found_notes:
+        by_unit.setdefault(x["unit"], []).append(x)
+    changed = changes(prev[1] if prev else None, found, by_unit, prev_tag)
+    if not changed:
+        raise EchoError(f"nothing to release: the units are those of {prev_tag}")
+    return tree, found, prev_tag, found_notes, changed
+
+
+def check(root: Path, rev: str = "HEAD") -> list[str]:
+    """`release check [REV]`: may REV be the next release (versions:new-version of the echo repo asks it before the
+    tag)? The changed units; EchoError when not."""
+    _echo_repo(root)
+    with tempfile.TemporaryDirectory(prefix="echo-release-check-") as tmp:
+        return releasable(root, git(root, "rev-parse", rev), Path(tmp))[4]
+
+
+def make(rt, argv: list[str], confirm=owner_confirm) -> int:
+    """`release [VERSION]`: publish the version tag `vVERSION` (default: the last release tag HEAD holds), made by
+    `versions make` on the staging branch: its artifacts, signed, on a GitHub Release. `release check [REV]`: may REV
+    be released."""
+    from .api import Api
+    from .testkit import Project
+    root = rt.root
+    if argv[:1] == ["check"] and len(argv) <= 2:
+        changed = check(root, argv[1] if len(argv) == 2 else "HEAD")
+        print(f"release check: releasable, changed: {', '.join(changed)}")
+        return 0
+    if len(argv) > 1:
+        raise EchoError(USAGE)
+    _echo_repo(root)
     if "origin" not in git(root, "remote").split():
         raise EchoError("no origin to publish to")
-    commit = git(root, "rev-parse", "HEAD")
-    branch = git(root, "branch", "--show-current")
     key = Api(rt, "core").settings["release_key"]
     if not key or not Path(key).is_file():
         raise EchoError(f"no release key: set core's release_key in {rt.home / 'settings.json'} "
                         "({\"core\": {\"release_key\": \"<path of the private key>\"}})")
-    at_head = sorted((t for t in git(root, "tag", "--points-at", "HEAD", "--list", "v*").split() if TAG.match(t)),
-                     key=parse)
-    tags = release_tags(root)
-    if at_head:
-        tag = at_head[-1]
-        if wanted and f"v{wanted}" != tag:
-            raise EchoError(f"HEAD is released as {tag} already")
-        older = [t for t in tags if parse(t) < parse(tag)]
-        prev_tag = older[-1] if older else None
-    else:
-        prev_tag = tags[-1] if tags else None
-        tag = None
+    tag = f"v{argv[0].removeprefix('v')}" if argv else last_release(root, "HEAD")
+    if tag is None or not git(root, "tag", "--list", tag):
+        raise EchoError(f"no version tag {tag or 'in HEAD'}: a version is made by `versions make` on the staging "
+                        "branch (the release task of the flow)")
+    parse(tag)
+    version, commit = tag[1:], git(root, "rev-list", "-n", "1", tag)
     gh = Gh(root)
     with tempfile.TemporaryDirectory(prefix="echo-release-") as tmp_:
         tmp = Path(tmp_)
-        tree, found = built(root, commit, tmp, "head") or (None, None)
-        if found is None or "core" not in found:
-            raise EchoError(f"{commit[:12]}: no core/ in the commit")
-        prev = built(root, prev_tag, tmp, "prev") if prev_tag else None
-        notes = notes_since(root, prev_tag if prev else None, tree, found)
-        changed = changes(prev[1] if prev else None, found, notes, prev_tag)
-        if tag is None:
-            if not changed:
-                print(f"release: nothing to release: the units are those of {prev_tag}")
-                return NOTHING
-            base = parse(prev_tag) if prev_tag else (0, 0, 0)
-            bumps = [b for items in notes.values() for b, _ in items]
-            if not wanted and not bumps:
-                raise EchoError("no changes/ note says how big the release is: add one, or give --version")
-            version = wanted or bumped(base, max(bumps, key=BUMPS.index))
-            if parse("v" + version) <= base:
-                raise EchoError(f"{version} is not above {prev_tag}")
-            tag = f"v{version}"
-        version = tag[1:]
+        tree, found, prev_tag, found_notes, changed = releasable(root, commit, tmp, below=tag)
         published = gh.published(tag)
         members = [found[n] for n in sets.closure(found, list(found))]
         sets.check(members)
@@ -271,7 +296,6 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
         if published is not None and names <= published:
             print(f"release: {tag} is published already")
             return NOTHING
-        Api(rt, "core").point("core:release").veto({"version": version, "commit": commit, "branch": branch})
         consumer = Project(under=(sets.document(members), tmp / "head" / "build"))
         try:
             r = consumer.run("check")
@@ -285,32 +309,28 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
         (out / "get-echo.py").write_text(get_echo(tree, version, core_entry, _releases_url(root)), encoding="utf-8",
                                          newline="\n")
         notes_file = tmp / "notes.md"
-        notes_file.write_text(body(version, notes, [u.name for u in members]), encoding="utf-8", newline="\n")
-        tagged = bool(at_head)
+        notes_file.write_text(body(version, found_notes, [u.name for u in members]), encoding="utf-8", newline="\n")
         on_origin = bool(git(root, "ls-remote", "--tags", "origin", f"refs/tags/{tag}"))
-        if not confirm([f"release echo {version} at {commit[:12]} ({branch or 'detached'}):",
-                        *(f"  {c}" for c in changed or ["(the tagged commit, again)"]),
-                        f"  tag {tag}" + (" (there already)" if tagged else ""),
+        if not confirm([f"publish echo {version} ({tag} at {commit[:12]}, since {prev_tag or 'the start'}):",
+                        *(f"  {c}" for c in changed),
                         f"  push {tag} to origin" + (" (there already)" if on_origin else ""),
                         f"  GitHub Release {tag} with {len(names)} assets through gh"
                         + (" (exists: its missing assets)" if published is not None else "")]):
             raise EchoError("nothing was done")
-        if not tagged:
-            git(root, "tag", tag, commit)
         if not on_origin:
             r = subprocess.run(["git", "-C", str(root), "push", "-q", "origin", f"refs/tags/{tag}"], capture_output=True,
                                text=True, encoding="utf-8")
             if r.returncode != 0:
-                raise EchoError(f"{tag} is tagged at {commit[:12]} but the push failed: {(r.stderr or r.stdout).strip()}"
-                                f"\n  fix it, then `echo release` again pushes and publishes it")
+                raise EchoError(f"the push of {tag} failed: {(r.stderr or r.stdout).strip()}\n  fix it, then "
+                                f"`echo release {version}` again")
         files = [str(out / n) for n in sorted(names)]
         if published is None:
             r = gh("release", "create", tag, "--verify-tag", "--title", tag, "--notes-file", str(notes_file), *files)
         else:
             r = gh("release", "upload", tag, "--clobber", *files)
         if r.returncode != 0:
-            raise EchoError(f"{tag} is tagged at {commit[:12]} and pushed, the GitHub Release failed: "
-                            f"{(r.stderr or r.stdout).strip()}\n  `echo release` again publishes it")
+            raise EchoError(f"{tag} is on origin, the GitHub Release failed: {(r.stderr or r.stdout).strip()}\n"
+                            f"  `echo release {version}` again publishes it")
     print(f"release: echo {version} is published: {r.stdout.strip()}")
     return 0
 

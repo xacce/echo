@@ -19,8 +19,7 @@
  },
  "contrib": {
   "core:import": [{"id": "import", "run": "echo1:take"}],
-  "core:git-pre-push": [{"id": "push-guard", "run": "pr:push_guard"}],
-  "core:release": [{"id": "staging", "run": "pr:release_branch"}]
+  "core:git-pre-push": [{"id": "push-guard", "run": "pr:push_guard"}]
  },
  "settings": {
   "schema": {"type": "object", "additionalProperties": false,

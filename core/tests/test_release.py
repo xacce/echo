@@ -85,6 +85,10 @@ class ReleaseTests(TestCase):
     def release(self, *argv, confirm=yes):
         return release.make(self.p.api("core")._rt, list(argv), confirm=confirm)
 
+    def tag(self, version):
+        """What `versions make` does on staging: the version tag on HEAD."""
+        self.p.git("tag", f"v{version}")
+
     def on_origin(self, tag):
         return subprocess.run(["git", "-C", str(self.origin), "rev-parse", "--verify", "--quiet", f"{tag}^{{commit}}"],
                               capture_output=True, text=True).stdout.strip()
@@ -92,7 +96,8 @@ class ReleaseTests(TestCase):
     def gh_calls(self):
         return [json.loads(x)[:2] for x in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
 
-    def test_a_release_is_tagged_pushed_published_and_not_made_twice(self):
+    def test_a_tag_is_published_once(self):
+        self.tag("0.1.0")
         self.assertEqual(self.release(), 0)
         head = self.p.git("rev-parse", "HEAD")
         self.assertEqual(self.on_origin("v0.1.0"), head)
@@ -106,29 +111,50 @@ class ReleaseTests(TestCase):
         self.assertEqual((doc["release"], doc["commit"], sorted(doc["units"])), ("0.1.0", head, ["notes"]))
         text = (self.releases / "v0.1.0.notes.md").read_text(encoding="utf-8")
         self.assertIn("## core\n\nThe first echo 2.", text)
+        self.assertEqual(self.release(), release.NOTHING)  # published already
+        self.assertEqual(self.release("0.1.0"), release.NOTHING)
 
-        self.assertEqual(self.release(), release.NOTHING)  # the same commit: published already
         self.commit("nothing for a unit")
-        self.p.git("push", "-q", "origin", "main")
-        self.assertEqual(self.release(), release.NOTHING)  # the same artifacts
-        self.assertEqual(self.p.git("tag", "--points-at", "HEAD"), "")
+        with self.assertRaisesRegex(EchoError, "nothing to release: the units are those of v0.1.0"):
+            release.check(self.p.root)
+        self.tag("0.1.1")
+        with self.assertRaisesRegex(EchoError, "nothing to release: the units are those of v0.1.0"):
+            self.release()
+
+    def test_the_notes_and_the_check_feed_versions(self):
+        api = self.p.api("core")
+        self.assertEqual([(n["unit"], n["bump"], n["text"]) for n in api.release_notes()],
+                         [("core", "minor", "The first echo 2.")])
+        self.assertEqual(sorted(api.release_check()), ["core", "notes"])  # a first release: every unit
+        self.tag("0.1.0")
+        self.assertEqual(api.release_notes(), [])  # nothing since v0.1.0
+        self.p.write("bundles/notes/changes/two.md", "bump: patch\nShows notes 2.\n")
+        self.commit("a note")
+        self.assertEqual([(n["unit"], n["path"]) for n in api.release_notes()],
+                         [("notes", "bundles/notes/changes/two.md")])
+        self.p.write("bundles/notes/changes/bad.md", "big\n")
+        self.commit("a bad note")
+        with self.assertRaisesRegex(EchoError, "bad.md: the first line is `bump: major|minor|patch`"):
+            api.release_notes()
 
     def test_a_change_needs_a_note_and_a_changed_contract_a_bigger_api(self):
+        self.tag("0.1.0")
         self.assertEqual(self.release(), 0)
         self.p.write("bundles/notes/src/cli.py", CLI.replace("'notes'", "'notes 2'"))
         self.commit("notes 2")
         with self.assertRaisesRegex(EchoError, "notes changed since v0.1.0 without a note"):
-            self.release()
+            release.check(self.p.root)
         self.p.write("bundles/notes/changes/two.md", "bump: patch\nShows notes 2.\n")
         self.p.write("bundles/notes/unit.json", json.dumps({**NOTES, "commands": {"show": "cli:show", "all": "cli:show"}}))
         self.commit("notes: a command")
         with self.assertRaisesRegex(EchoError, "notes: its exports, points, commands, settings or stores changed "
                                                "since v0.1.0: raise its api above 1"):
-            self.release()
+            release.check(self.p.root)
         self.p.write("bundles/notes/unit.json", json.dumps({**NOTES, "api": 2,
                                                             "commands": {"show": "cli:show", "all": "cli:show"}}))
         self.commit("notes api 2")
-        self.p.git("push", "-q", "origin", "main")
+        self.assertEqual(release.check(self.p.root), ["notes"])
+        self.tag("0.1.1")
         self.assertEqual(self.release(), 0)
         self.assertTrue(self.on_origin("v0.1.1"))
         text = (self.releases / "v0.1.1.notes.md").read_text(encoding="utf-8")
@@ -136,35 +162,34 @@ class ReleaseTests(TestCase):
         self.assertNotIn("The first echo 2.", text)
 
     def test_a_failed_push_or_github_release_is_finished_by_releasing_again(self):
+        self.tag("0.1.0")
         self.p.git("remote", "set-url", "--push", "origin", str(self.tmp / "missing.git"))
-        with self.assertRaisesRegex(EchoError, "v0.1.0 is tagged at .* but the push failed"):
+        with self.assertRaisesRegex(EchoError, "the push of v0.1.0 failed"):
             self.release()
-        self.assertTrue(self.p.git("tag", "--list", "v0.1.0"))
         self.p.git("config", "--unset", "remote.origin.pushurl")
         with mock.patch.dict(os.environ, {"FAKE_GH_FAIL": "1"}):
-            with self.assertRaisesRegex(EchoError, "v0.1.0 is tagged at .* and pushed, the GitHub Release failed"):
+            with self.assertRaisesRegex(EchoError, "v0.1.0 is on origin, the GitHub Release failed"):
                 self.release()
         self.assertTrue(self.on_origin("v0.1.0"))
         self.assertEqual(self.release(), 0)
         (self.releases / "v0.1.0" / "get-echo.py").unlink()  # an upload that stopped half way
-        self.assertEqual(self.release(), 0)
+        self.assertEqual(self.release("0.1.0"), 0)
         self.assertTrue((self.releases / "v0.1.0" / "get-echo.py").is_file())
         self.assertEqual(self.gh_calls()[-1], ["release", "upload"])
 
-    def test_off_the_staging_branch_or_without_yes_nothing_is_tagged(self):
-        self.p.git("checkout", "-q", "-b", "other")
-        with self.assertRaisesRegex(EchoError, "released from the staging branch main, not other"):
+    def test_no_tag_or_no_yes_nothing_is_published(self):
+        with self.assertRaisesRegex(EchoError, "no version tag in HEAD: a version is made by `versions make`"):
             self.release()
-        self.p.git("checkout", "-q", "main")
+        with self.assertRaisesRegex(EchoError, "no version tag v9.9.9"):
+            self.release("9.9.9")
+        self.tag("0.1.0")
         with self.assertRaisesRegex(EchoError, "nothing was done"):
             self.release(confirm=lambda lines: False)
-        self.assertEqual(self.p.git("tag", "--list"), "")
+        self.assertFalse(self.on_origin("v0.1.0"))
         self.assertNotIn(["release", "create"], self.gh_calls())
-        self.p.write("core/changes/first.md", "bump: minor\nchanged\n")
-        with self.assertRaisesRegex(EchoError, "uncommitted changes"):
-            self.release()
 
-    def test_without_a_key_its_signature_or_a_terminal_nothing_is_made(self):
+    def test_without_a_key_its_signature_or_the_owner_nothing_is_published(self):
+        self.tag("0.1.0")
         (self.p.home / "settings.json").write_text("{}", encoding="utf-8")
         with self.assertRaisesRegex(EchoError, "no release key"):
             self.release()
@@ -179,9 +204,10 @@ class ReleaseTests(TestCase):
                                                                              "FAKE_GH_RELEASES")})
         self.assertEqual(r.returncode, 1)
         self.assertIn("only the owner makes this change", r.stderr)
-        self.assertEqual(self.p.git("tag", "--list"), "")
+        self.assertFalse(self.on_origin("v0.1.0"))
 
     def test_get_echo_puts_the_release_on_a_new_machine(self):
+        self.tag("0.1.0")
         self.assertEqual(self.release(), 0)
         script = self.releases / "v0.1.0" / "get-echo.py"
         home = self.tmp / "machine"
@@ -209,6 +235,7 @@ class ReleaseTests(TestCase):
         self.assertEqual(r.stdout.strip(), "notes", r.stderr)
 
     def test_a_tampered_get_echo_core_is_refused(self):
+        self.tag("0.1.0")
         self.assertEqual(self.release(), 0)
         doc = json.loads((self.releases / "v0.1.0" / "manifest.json").read_text(encoding="utf-8"))
         asset = self.releases / "v0.1.0" / doc["core"]["asset"]

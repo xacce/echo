@@ -134,14 +134,6 @@ def push_guard(api, payload) -> None:
                          "`python _echo/client/echo.py pr open --title ... --body ...`")
 
 
-def release_branch(api, payload) -> None:
-    """core:release: echo is released from the staging branch only."""
-    staging = branches.role(api, "staging")
-    if payload["branch"] != staging:
-        raise api.Refuse(f"echo is released from the staging branch {staging}, "
-                         f"not {payload['branch'] or 'a detached HEAD'}")
-
-
 # commands -----------------------------------------------------------------------------------------------------------
 
 def cmd_start(api, argv) -> int:

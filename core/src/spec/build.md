@@ -117,23 +117,26 @@ written. It asks `yes` like every installer command.
 
 ## Release
 
-`python _echo/client/echo.py release [--version X.Y.Z]` in the echo repo; only a person at a terminal (`yes`), like
-`echo-install`. Every unit of the commit `HEAD` (`git archive`: nothing of the worktree) is built once.
+One path, the one every project has: the flow's release task runs `versions make` on the staging branch. In the echo
+repo its local unit feeds `versions:notes` from the units' `changes/` notes (`api.release_notes`) and refuses in
+`versions:new-version` a commit that is not releasable (`api.release_check`): versions computes the version (semver,
+the biggest `bump:` of the notes) and tags it. Publishing that tag is the owner's:
 
-1. The last release: the highest tag `vX.Y.Z` `HEAD` holds (below `HEAD`'s own when it has one). An echo 1 tag
-   (no `core/unit.json` in it) counts for the version only: the release is a first one.
-2. Changes since it: units whose artifact hash differs, units added or removed. None: nothing to do (exit 3).
-   Every changed unit has a note in its `changes/` added since the last release; a changed contract needs a bigger
-   `api`, and `api` never goes down. A first release needs no note per unit.
-3. Version: `--version`, else the last one bumped by the biggest `bump:` of the notes since it.
-4. `core:release` (veto; `{version, commit, branch}`): pr refuses any branch but staging.
-5. `check` of the artifacts on a clean project (`echo.testkit`, a temporary `ECHO_HOME`).
-6. Assets: `<unit>-<hash12>.zip` each, `manifest.json` + `manifest.json.sig` (core's machine setting `release_key`,
+`python _echo/client/echo.py release [VERSION]` (default: the last release tag `HEAD` holds), behind the owner's gate
+(`api.owner_confirm`). Every unit of the tag's commit (`git archive`: nothing of the worktree) is built once.
+
+1. The last release before it: the highest tag `vX.Y.Z` below it in its history. An echo 1 tag (no
+   `core/unit.json` in it) counts for the version only: the release is a first one.
+2. Changes since it: units whose artifact hash differs, units added or removed; none is refused. Every changed unit
+   has a note in its `changes/` added since the last release; a changed contract needs a bigger `api`, and `api`
+   never goes down. A first release needs no note per unit. `release check [REV]` runs only this.
+3. `check` of the artifacts on a clean project (`echo.testkit`, a temporary `ECHO_HOME`).
+4. Assets: `<unit>-<hash12>.zip` each, `manifest.json` + `manifest.json.sig` (core's machine setting `release_key`,
    the private key; the signature must verify against `core/src/allowed_signers.txt` of the commit), `get-echo.py`. The
    Release's text: the notes since the last release, by unit.
-7. Tag `v<version>` on `HEAD`, push the tag to origin, `gh release create` with every asset (`gh` acts as the
-   caller's environment: `GH_TOKEN`). No GitHub Actions.
+5. Push the tag to origin when it is not there, `gh release create` with every asset (`gh` acts as the caller's
+   environment: `GH_TOKEN`). No GitHub Actions.
 
-Each of the tag, the push and the GitHub Release is made only when missing: after a failure, `echo release` again on
-the same commit finishes it (a Release missing assets gets them with `gh release upload --clobber`); a Release with
-every asset: nothing to do. The notes in `changes/` stay: they are the units' history.
+The push and the GitHub Release are each made only when missing: after a failure, `echo release VERSION` again
+finishes it (a Release missing assets gets them with `gh release upload --clobber`); a Release with every asset:
+nothing to do. The notes in `changes/` stay: they are the units' history.

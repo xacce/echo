@@ -239,6 +239,17 @@ class Api:
         (EchoError) when no owner acts."""
         return owner_confirm(lines)
 
+    def release_notes(self, ref: str = "HEAD") -> list[dict]:
+        """In the echo repo: the units' changes/ notes at `ref` since the last release it holds (spec/api.md)."""
+        from . import release
+        root = self._rt.root
+        return release.notes(root, ref, release.last_release(root, ref))
+
+    def release_check(self, rev: str = "HEAD") -> list[str]:
+        """In the echo repo: may `rev` be the next release? Its changed units; EchoError when not (spec/api.md)."""
+        from . import release
+        return release.check(self._rt.root, rev)
+
     def gh(self) -> list[str]:
         """The gh command line: `gh`, or the Python script ECHO_GH names standing in for it in tests."""
         return gh_command()

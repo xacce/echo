@@ -61,6 +61,14 @@ person's; on Windows the null device is not one) the owner types `yes` (False ot
 `api.gh()`: the gh command line, `["gh"]`, or in tests `[python, $ECHO_GH]` (a script standing in for gh).
 The account is the caller's environment (`GH_TOKEN`).
 
+## Release (the echo repo, build.md Release)
+
+`api.release_notes(ref="HEAD") -> [{unit, path, bump, text}]`: the units' `changes/` notes added or changed at `ref`
+since the last release tag `ref` holds (every note when there is none); git only. `api.release_check(rev="HEAD") ->
+[unit]`: builds `rev` and the last release, refuses (`EchoError`) a changed unit with no note, a contract change
+without a bigger `api`, and no change; else the changed units. The echo repo's local unit feeds them to
+`versions:notes` and `versions:new-version`.
+
 ## Import (core:import, points.md)
 
 | call | what |
@@ -77,4 +85,4 @@ is a bug: traceback mapped to the source.
 ## Core commands
 
 `context`, `explain <point>`, `new <point|unit> <name>`, `where <unit:id|command>`, `test [unit ...]`, `check`,
-`sync`, `release [--version X.Y.Z]` (spec/build.md, Release), `git-hook <hook> [args]` (the dispatcher's entry). A unit may not be named like one.
+`sync`, `release [VERSION] | release check [REV]` (spec/build.md, Release), `git-hook <hook> [args]` (the dispatcher's entry). A unit may not be named like one.

@@ -8,7 +8,8 @@
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
   run   [SELECT] [--force] [--budget SECONDS] [--fill]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
-                            --budget: the whole run's wall clock; over it the run is killed (exit code 3).
+                            --budget: the whole run's clean seconds (below); spent, the run is killed (exit
+                            code 3).
                             --fill (needs --budget): the time the budget has left after them goes to the filler
   merged BRANCH --into B [--conflicts] [--no-decay]
                             BRANCH was merged into B: B takes each test's higher actuality; into the dev branch,
@@ -31,7 +32,16 @@
                             the tests listed now that are in no catalog file and in a file the branch changed
                             since its base (ECHO_PR_BASE, else the dev branch) are the task's: added to its file,
                             committed on the current branch (only that file); other ids in no file stay unowned and
-                            are named; run by the workflow at hand-in
+                            are named; run by the workflow at hand-in. Ids in the task's file no longer listed (the
+                            task deleted them) leave it; the task's tests, and those it deleted, leave perma red (the
+                            branch carries that into the dev branch only with its merge)
+  owners bind --task N [--chain C] --id ID ...
+                            these listed tests are the task's from its start: into its file, committed on the current
+                            branch (only that file); --task selects them, whatever their speed (a chain that fixes them)
+  perma [--json]            the perma red tests: each with its file (none: no longer listed), since and why
+  perma add ID ... --why TEXT
+                            mark them perma red (_echo/tests/perma_red.json, tracked in git; not committed)
+  perma clear ID ...        take the mark off (not committed)
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (the task's tests by the owner catalog
 below: its chain's and its new ones not recorded yet; a test it only edited that another task or base.json owns is
@@ -48,6 +58,8 @@ load-adjusted times (seconds / the load's multiplier, 1 for runs without one, of
 in runs.jsonl; of an even count the lower middle one, so one outlier never moves a test. A test without such a run
 is new: it runs with the very-slow limit and that run gives its speed; until then it selects as very-slow, but as
 one of the task's own tests (--task) or with --unmeasured it has no speed, so `--not very-slow` runs it only there.
+A perma red test (`perma`: it failed outside the responsibility of whoever ran it) is never selected, nor picked by
+the filler: only as one of the task's own tests (--task, the task that fixes it) or named with --id.
 The runs, so the speeds, are local to the clone: another clone measures its own, a fresh one starts with every test
 new (`run --unmeasured` measures them). A speed tag in a source is ignored; `lint` refuses it and `list` marks it. A
 passed test fails (too-slow; one such run can be noise: run it again) only over the limit of the next slower speed,
@@ -77,6 +89,16 @@ Parallel: on a clean working tree, a run that would take over 30s (by the tests'
 borrows free prepared slots (bundle slots, `slots reserve --detach`) at the same commit, splits the tests between
 them and this folder and gives the slots back after. "tests": {"parallel": N} caps the slots (default 4, 0: off).
 A killed run (budget) kills the adapters' whole process trees.
+
+Budget: in clean seconds, never for the time the machine's load took. While the run goes its process samples the
+load by others (scripts/machine_load.py Budget: every second, CPU of everything but the run's own process tree,
+ended processes included; not disk, which has no per-process split) and each wall second spends
+1 / min(cap, 1 / (1 - u)) of the budget, the multiplier the limits use: an idle machine spends it at wall speed, a
+loaded one up to cap times slower. The run is killed only when the clean seconds are spent. Without psutil clean
+seconds are wall seconds. A run with a budget ends with its verdict, one line: `budget: Cs clean of Bs spent in Ws
+wall; load by others: cpu (mean and peak), the multiplier`; with --fill it comes after the filler and counts its
+window too, and the time between (the report, the filler's pick) spends the run's budget before the filler takes
+what is left; a window grown for the filler's minimum shows in it: `of Bs + Gs for the filler`.
 
 Groups: tests that share their preparation (a unittest class, a .NET fixture) are one group. A parallel run gives
 whole groups to the parts, never part of one (exclusive tests are the exception: each runs alone). A test without a
@@ -184,6 +206,7 @@ PROJECT_ADAPTERS = "echo-adapters"  # the project's own folder: `tests.adapters`
 LIST_TIMEOUT = 15.0  # `adapter check`: seconds its `list` gets; the one test gets the very-slow limit plus a minute
 OWNERS = ECHO / "tests" / "owners"  # the owner catalog, tracked in git: TASK.json per task and base.json
 BASE = "base"  # owners/base.json: the tests there before the catalog, no owner
+PERMA = "perma_red.json"  # next to owners/: {ID: {"since": COMMIT, "why": TEXT}}, tracked in git
 UNOWNED = "owners: unowned "  # the line of `owners record` naming listed ids in no catalog file that are not the task's
 NO_CATALOG = ("no owner catalog ({}): --task takes the tests in the files the branch changed, the old rule; "
               "`python _echo/echo.py run tests owners base` on the dev branch starts it")  # stderr, each --task
@@ -734,9 +757,10 @@ def dev_branch(which: str = "dev") -> str:
 
 
 def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] | None, ids: list[str] = (),
-           new_free: bool = False) -> list[Test]:
+           new_free: bool = False, perma: set[str] = frozenset()) -> list[Test]:
     """mine: only the task's tests (--task: task_tests), None: no such filter. new_free: an unmeasured test has no
-    speed (as the task's own tests), so no speed selection hides it."""
+    speed (as the task's own tests), so no speed selection hides it. perma: perma red tests, left out unless the
+    task's own or named with --id."""
     unknown = set(ids) - {t.id for t in tests}
     if unknown:
         raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`run tests list` shows the ids)")
@@ -744,16 +768,16 @@ def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] |
     for t in tests:
         eff = t.effective_tags(own=new_free or (mine is not None and t.id in mine))
         if all(x in eff for x in tags) and not any(x in eff for x in nots) and (mine is None or t.id in mine) \
-                and (not ids or t.id in ids):
+                and (not ids or t.id in ids) and (t.id not in perma or t.id in (mine or ()) or t.id in ids):
             out.append(t)
     return out
 
 
 def hidden_new(tests: list[Test], chosen: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
-               ids: list[str]) -> str:
+               ids: list[str], perma: set[str] = frozenset()) -> str:
     """The line for unmeasured tests the selection left out only for counting as very-slow; empty when none."""
     picked = {t.id for t in chosen}
-    new = [t for t in select(tests, tags, nots, mine, ids, new_free=True)  # all: --id may name measured ones
+    new = [t for t in select(tests, tags, nots, mine, ids, new_free=True, perma=perma)  # --id may name measured ones
            if t.speed.name is None and t.id not in picked]
     if not new:
         return ""
@@ -777,18 +801,60 @@ def kill_tree(p: subprocess.Popen) -> None:
 
 
 class Run:
-    """One `run`: its deadline (budget) and the limits; over the deadline every adapter still running is killed."""
+    """One `run`: its budget of clean seconds (machine_load.Budget: spent at the machine's load, sampled while the run
+    goes) and the limits; when the budget is spent every adapter still running is killed."""
 
-    def __init__(self, budget: float | None, limits: dict[str, float], cap: float = machine_load.CAP):
+    def __init__(self, budget: float | None, limits: dict[str, float], cap: float = machine_load.CAP,
+                 clock: "machine_load.Budget | None" = None, tick: float = machine_load.TICK):
         self.budget = budget
-        self.deadline = None if budget is None else time.monotonic() + budget
         self.limits = limits
         self.cap = cap
         self.over = threading.Event()
         self.unordered: set[str] = set()  # adapters whose report did not say the order of the ids was kept
+        self.clock = None if budget is None else clock or machine_load.Budget(budget, cap)
+        self.lock = threading.Lock()  # an adapter starts only while the budget lasts; spent: every one is killed
+        self.procs: set[subprocess.Popen] = set()
+        self.done = threading.Event()
+        self.ticker = None
+        if self.clock is not None:
+            self.ticker = threading.Thread(target=self.spend, args=(tick,), daemon=True)
+            self.ticker.start()
+
+    def spend(self, tick: float) -> None:
+        """The budget's clock: a load sample every tick, sooner when less is left (a clean second takes at least a
+        wall second); spent: over, every adapter killed."""
+        left = self.clock.left()
+        while not self.done.wait(min(tick, max(left, 0.01))):
+            left = self.clock.tick()
+            if left <= 0:
+                with self.lock:
+                    self.over.set()
+                    for p in list(self.procs):
+                        kill_tree(p)
+                return
+
+    def finish(self) -> None:
+        """The clock stops (once); the verdict counts the run up to now."""
+        if self.done.is_set():
+            return
+        self.done.set()
+        if self.ticker is not None:
+            self.ticker.join()
+            if not self.over.is_set():
+                self.clock.tick()
 
     def left(self) -> float | None:
-        return None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
+        """The clean seconds the budget has left (None: no budget)."""
+        return None if self.clock is None else self.clock.left()
+
+    def start(self, args: list[str], folder: Path, **extra) -> subprocess.Popen | None:
+        """An adapter started; None when the budget is spent."""
+        with self.lock:
+            if self.over.is_set():
+                return None
+            p = subprocess.Popen(args, cwd=folder, **extra)
+            self.procs.add(p)
+            return p
 
     def call(self, folder: Path, adapter: str, tests: list[Test]) -> tuple[dict[str, dict], dict[str, dict]]:
         """The adapter of `folder` on the tests: (the tests' results, the groups' times by group id). Over the budget:
@@ -800,12 +866,11 @@ class Run:
                 ids.write_text("".join(t.local_id + "\n" for t in tests), encoding="utf-8")
                 script = folder / tests[0].path
                 extra = {} if os.name == "nt" else {"start_new_session": True}
-                p = subprocess.Popen([sys.executable, str(script), "run", str(ids), str(report)], cwd=folder, **extra)
-                try:
-                    p.wait(timeout=self.left())
-                except subprocess.TimeoutExpired:
-                    self.over.set()
-                    kill_tree(p)
+                p = self.start([sys.executable, str(script), "run", str(ids), str(report)], folder, **extra)
+                if p is not None:
+                    p.wait()  # the clock kills it when the budget is spent
+                    with self.lock:
+                        self.procs.discard(p)
                 try:
                     got = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
                 except ValueError:
@@ -1011,41 +1076,51 @@ def pick(pool: list[Test], actual: dict[str, float], cost, prep, left: float, rn
     return picked
 
 
-def filler_pool(tests: list[Test], chosen: list[Test]) -> list[Test]:
-    """What the filler picks from: the tests not selected, measured and not very-slow, classified."""
-    ids = {t.id for t in chosen}
+def filler_pool(tests: list[Test], chosen: list[Test], perma: set[str] = frozenset()) -> list[Test]:
+    """What the filler picks from: the tests not selected, measured and not very-slow, classified, not perma red."""
+    ids = {t.id for t in chosen} | set(perma)
     return [t for t in tests if t.id not in ids and t.speed.name not in (None, SPEED[-1]) and not t.problems()]
 
 
-def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> None:
+def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> Run | None:
     """The filler: after the selected tests, the time `run` has left goes to tests of `pool` by pick(), in a shuffled
-    order. Recorded like any run; prints its section (FILLER); never changes the exit code."""
+    order. Recorded like any run; prints its section (FILLER); never changes the exit code. Its window (None: no
+    test to fill with)."""
     dev = dev_branch()
     cost = lambda t: estimate(t, runs, run.limits)  # noqa: E731
+    if run.clock is not None:  # the report after the selected tests is the run's time too, as is the pick below
+        run.clock.tick()
     left = run.left() or 0.0
     picked = pick(pool, runs.actuality.of(dev), cost, lambda t: overhead(t, runs), left, rng)
     if not picked:
         print(f"{FILLER}{runs.head}: no test to fill with")
-        return
+        return None
     need = sum(map(cost, picked)) + sum(overhead(g[0], runs) for g in by_group(picked))
-    window = Run(None, run.limits, run.cap)
-    window.deadline = time.monotonic() + max(left, need)
+    if run.clock is not None:
+        run.clock.tick()
+        left = run.left() or 0.0
+        run.clock.grow(max(0.0, need - left))  # the verdict names it: "of Bs + Gs for the filler"
+    window = Run(max(left, need), run.limits, run.cap)
     grown = f"; the window grows by {need - left:.1f}s for {FILL_MIN} tests" if need > left else ""
     rng.shuffle(picked)
     print(f"filler: {len(picked)} test(s) by the lowest actuality on {dev}, shuffled{grown}", flush=True)
-    results, walls = execute(picked, runs, window, clean=True)
-    costs = group_costs(results, picked, walls)  # the shuffled call's: a rerun below is not its group's time
-    ordered = {t.adapter: t.adapter not in window.unordered for t in picked}  # the shuffled call's word
-    for t in picked:  # alone, in no order but its own, without the parallel window's load: this result counts
-        first = results[t.id]
-        if first["result"] in ("failed", TOO_SLOW):
-            again = None if window.over.is_set() else window.call(ROOT, t.adapter, [t])[0][t.id]
-            results[t.id] = confirmed(first, again, ordered[t.adapter])
+    try:
+        results, walls = execute(picked, runs, window, clean=True)
+        costs = group_costs(results, picked, walls)  # the shuffled call's: a rerun below is not its group's time
+        ordered = {t.adapter: t.adapter not in window.unordered for t in picked}  # the shuffled call's word
+        for t in picked:  # alone, in no order but its own, without the parallel window's load: this result counts
+            first = results[t.id]
+            if first["result"] in ("failed", TOO_SLOW):
+                again = None if window.over.is_set() else window.call(ROOT, t.adapter, [t])[0][t.id]
+                results[t.id] = confirmed(first, again, ordered[t.adapter])
+    finally:
+        window.finish()
     moved = settle(picked, runs, run.limits, results)
     report_moved(moved, runs, changed=[])
     keep_run(runs, picked, results, costs)
     for line in filler_lines(runs.head, [t.id for t in picked], results):
         print(line)
+    return window
 
 
 def confirmed(first: dict, again: dict | None, ordered: bool) -> dict:
@@ -1283,20 +1358,31 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     changed = dirty(runs.globs)
     cfg = settings()
     run = Run(budget, limits_of(cfg), load_cap(cfg))
-    code = run_selected(todo, runs, run, changed) if todo else 0
-    if pool is not None:
-        if changed:
-            print("no filler: uncommitted changes (nothing it ran would be recorded)")
-        elif run.over.is_set():
-            print("no filler: the selected tests went over the budget")
-        else:
-            fill(pool, runs, run, rng or random.Random())
+    try:
+        code = run_selected(todo, runs, run, changed, verdict=pool is None) if todo else 0
+    finally:
+        run.finish()  # the filler takes the clean seconds left
+    if pool is None:
+        return code
+    window = None
+    if changed:
+        print("no filler: uncommitted changes (nothing it ran would be recorded)")
+    elif run.over.is_set():
+        print("no filler: the selected tests went over the budget")
+    else:
+        window = fill(pool, runs, run, rng or random.Random())
+    if run.clock is not None:  # one verdict, after the filler: what the whole run spent
+        if window is not None and window.clock is not None:
+            run.clock.absorb(window.clock)
+        print(run.clock.verdict() + ("; the filler's window included" if window is not None else ""))
     return code
 
 
-def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str]) -> int:
-    """The selected tests run, reported and recorded: the exit code."""
+def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], verdict: bool = True) -> int:
+    """The selected tests run, reported and recorded: the exit code. verdict: the budget's line ends the report
+    (False: the caller prints it after the filler)."""
     results, walls = execute(todo, runs, run, clean=not changed)
+    run.finish()
     moved = settle(todo, runs, run.limits, results)
     bad = {tid: r for tid, r in results.items() if r["result"] not in OK}
     for tid, r in results.items():
@@ -1315,11 +1401,13 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str]) -> 
     for line in unscaled(todo, results):
         print(line)
     if run.over.is_set():
-        print(f"over budget: the run took longer than {run.budget:g}s and was killed")
+        print(f"over budget: the run spent its {run.budget:g}s of clean time and was killed")
         slowest = sorted(((r["seconds"], tid) for tid, r in results.items()
                           if isinstance(r.get("seconds"), (int, float))), reverse=True)[:10]
         if slowest:
             print("slowest: " + ", ".join(f"{tid} {sec:.1f}s" for sec, tid in slowest))
+    if verdict and run.clock is not None:
+        print(run.clock.verdict())
     if changed:
         print(f"not recorded: uncommitted changes ({', '.join(changed[:5])}{', ...' if len(changed) > 5 else ''}); "
               "commit and run again to prove these tests")
@@ -1604,6 +1692,71 @@ def write_owners(name: str, data: dict) -> Path:
     return path
 
 
+def perma_red() -> dict[str, dict]:
+    """The perma red tests: {id: {"since", "why"}}; none without the file. A file that is no such map is an error."""
+    path = OWNERS.parent / PERMA
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as e:
+        raise TestsError(f"{rel(path)}: not JSON ({e}); fix the file")
+    if not (isinstance(data, dict) and all(isinstance(v, dict) for v in data.values())):
+        raise TestsError(f"{rel(path)}: no perma red map ({{ID: {{\"since\", \"why\"}}}}); fix the file")
+    return data
+
+
+def write_perma(data: dict[str, dict]) -> Path:
+    path = OWNERS.parent / PERMA
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(dict(sorted(data.items())), indent=1) + "\n", encoding="utf-8", newline="\n")
+    return path
+
+
+def cmd_perma(tests: list[Test] | None, action: str | None, ids: list[str], why: str | None, as_json: bool) -> int:
+    """The perma red tests: list them, mark (add) or unmark (clear) ids. Not committed."""
+    data = perma_red()
+    if action == "add":
+        unknown = set(ids) - {t.id for t in tests}
+        if unknown:
+            raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`run tests list` shows the ids)")
+        since = git("rev-parse", "HEAD", check=False)
+        path = write_perma({**data, **{i: {"since": since, "why": why} for i in ids}})
+        print(f"perma red: {len(ids)} test(s) in {rel(path)}; commit it")
+        return 0
+    if action == "clear":
+        path = write_perma({i: v for i, v in data.items() if i not in ids})
+        print(f"perma red: {len(set(ids) & set(data))} test(s) cleared in {rel(path)}; commit it")
+        return 0
+    files = {t.id: t.file for t in tests or []}
+    rows = [{"id": i, "file": files.get(i), "since": v.get("since"), "why": v.get("why")} for i, v in sorted(data.items())]
+    if as_json:
+        print(json.dumps(rows))
+        return 0
+    for r in rows:
+        print(f"{r['id']}  {r['file'] or '(not listed)'}  since {(r['since'] or '-')[:10]}  {r['why'] or ''}")
+    print(f"{len(rows)} perma red test{'s' * (len(rows) != 1)}")
+    return 0
+
+
+def cmd_owners_bind(tests: list[Test], task: int, chain: str | None, ids: list[str]) -> int:
+    """These listed tests are the task's from its start: into its file, committed on the current branch."""
+    unknown = set(ids) - {t.id for t in tests}
+    if unknown:
+        raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`run tests list` shows the ids)")
+    old = catalog().get(str(task), {})
+    have = set(old.get("tests", []))
+    if set(ids) <= have:
+        print(f"owners: the {len(ids)} test(s) are #{task}'s already")
+        return 0
+    path = write_owners(str(task), {"task": task, "chain": chain or old.get("chain"),
+                                    "areas": sorted(old.get("areas") or []), "tests": sorted(have | set(ids))})
+    git("add", "--", rel(path))
+    git("commit", "-q", "-m", f"#{task} tests: bound {len(set(ids) - have)} test(s)", "--", rel(path))
+    print(f"owners: {len(set(ids) - have)} test(s) bound to #{task} in {rel(path)}, committed")
+    return 0
+
+
 def cmd_owners(task: int | None, chain: str | None, areas: list[str], as_json: bool) -> int:
     """Each test's owner as the catalog holds it; a filter (all of them together) leaves base.json's tests out."""
     rows = []
@@ -1654,16 +1807,33 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
         raise TestsError("no base to compare the branch with (ECHO_PR_BASE or the dev branch): without it no "
                          "new test can be told from an unowned one")
     new, others = unrecorded(tests, cat)
-    if not new:
+    old = cat.get(str(task), {})
+    gone = set(old.get("tests", [])) - {t.id for t in tests}  # the task deleted them
+    mine = (set(old.get("tests", [])) | new) - gone
+    perma = perma_red()
+    cleared = sorted((mine | gone) & set(perma))
+    paths, what = [], []
+    if new or gone:
+        paths.append(write_owners(str(task), {"task": task, "chain": chain or old.get("chain"),
+                                              "areas": sorted(set(old.get("areas") or []) | set(areas)),
+                                              "tests": sorted(mine)}))
+        what += [f"owner of {len(new)} new test(s)"] * bool(new) + [f"{len(gone)} deleted test(s) out"] * bool(gone)
+    if cleared:
+        paths.append(write_perma({i: v for i, v in perma.items() if i not in cleared}))
+        what.append(f"{len(cleared)} test(s) out of perma red")
+    if not paths:
         print("owners: no new test on this branch")
     else:
-        old = cat.get(str(task), {})
-        path = write_owners(str(task), {"task": task, "chain": chain or old.get("chain"),
-                                        "areas": sorted(set(old.get("areas") or []) | set(areas)),
-                                        "tests": sorted(set(old.get("tests", [])) | new)})
-        git("add", "--", rel(path))
-        git("commit", "-q", "-m", f"#{task} tests: owner of {len(new)} new test(s)", "--", rel(path))
-        print(f"owners: {len(new)} new test(s) of #{task} in {rel(path)}, committed: " + ", ".join(sorted(new)))
+        files = [rel(p) for p in paths]
+        git("add", "--", *files)
+        git("commit", "-q", "-m", f"#{task} tests: " + "; ".join(what), "--", *files)
+        own = f"{rel(OWNERS)}/{task}.json"
+        if new:
+            print(f"owners: {len(new)} new test(s) of #{task} in {own}, committed: " + ", ".join(sorted(new)))
+        if gone:
+            print(f"owners: {len(gone)} deleted test(s) out of {own}, committed: " + ", ".join(sorted(gone)))
+        if cleared:
+            print(f"owners: {len(cleared)} test(s) of #{task} out of perma red, committed: " + ", ".join(cleared))
     if others:
         print(f"{UNOWNED}{len(others)} test(s) in no catalog file and in no file this branch changed, so not "
               f"#{task}'s: {', '.join(others)}; `python _echo/echo.py run tests owners base` on the dev branch gives "
@@ -1701,15 +1871,27 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("adapter").add_subparsers(dest="adapter_cmd", required=True)
     s.add_parser("check", help="run the adapter's `list` and one `run`; says what breaks the contract").add_argument(
         "name", help="an adapter's name: echo-adapters/NAME.py or _echo/scripts/test-adapters/NAME.py")
-    s = sub.add_parser("owners", help="the owner catalog: read it (no ACTION), base, record")
-    s.add_argument("action", nargs="?", choices=("base", "record"))
+    s = sub.add_parser("owners", help="the owner catalog: read it (no ACTION), base, record, bind")
+    s.add_argument("action", nargs="?", choices=("base", "record", "bind"))
     s.add_argument("--task", type=int)
     s.add_argument("--chain")
     s.add_argument("--area", dest="areas", action="append", default=[])
+    s.add_argument("--id", dest="ids", action="append", default=[])
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("perma", help="the perma red tests: list (no ACTION), add, clear")
+    s.add_argument("action", nargs="?", choices=("add", "clear"))
+    s.add_argument("ids", nargs="*")
+    s.add_argument("--why")
     s.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
-    if args.cmd == "owners" and args.action == "record" and args.task is None:
-        p.error("owners record needs --task: the task the new tests belong to")
+    if args.cmd == "owners" and args.action in ("record", "bind") and args.task is None:
+        p.error(f"owners {args.action} needs --task: the task the tests belong to")
+    if args.cmd == "owners" and args.action == "bind" and not args.ids:
+        p.error("owners bind needs --id: the tests to bind")
+    if args.cmd == "perma" and args.action and not args.ids:
+        p.error(f"perma {args.action} needs the ids")
+    if args.cmd == "perma" and args.action == "add" and not args.why:
+        p.error("perma add needs --why: where the test failed and why it is no one's now")
     if args.cmd == "deps":
         return cmd_deps()
     if args.cmd == "run" and args.fill and args.budget is None:
@@ -1721,8 +1903,14 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_adapter_check(args.name)
         if args.cmd == "owners" and not args.action:
             return cmd_owners(args.task, args.chain, args.areas, args.json)
+        if args.cmd == "perma" and args.action == "clear":
+            return cmd_perma(None, args.action, args.ids, None, False)
         tests = discover()
+        if args.cmd == "perma":
+            return cmd_perma(tests, args.action, args.ids, args.why, args.json)
         if args.cmd == "owners":
+            if args.action == "bind":
+                return cmd_owners_bind(tests, args.task, args.chain, args.ids)
             return (cmd_owners_record(tests, args.task, args.chain, args.areas) if args.action == "record"
                     else cmd_owners_base(tests))
         if args.cmd == "lint":
@@ -1740,8 +1928,9 @@ def main(argv: list[str] | None = None) -> int:
             print(NO_CATALOG.format(f"{rel(OWNERS)}/{BASE}.json"), file=sys.stderr)
         own = task_tests(tests) if args.task else set()
         mine = own if args.task else None
-        chosen = select(tests, args.tag, nots, mine, args.ids, new_free=args.unmeasured)
-        hidden = "" if args.unmeasured else hidden_new(tests, chosen, args.tag, nots, mine, args.ids)
+        perma = set(perma_red())
+        chosen = select(tests, args.tag, nots, mine, args.ids, new_free=args.unmeasured, perma=perma)
+        hidden = "" if args.unmeasured else hidden_new(tests, chosen, args.tag, nots, mine, args.ids, perma)
         if hidden:  # never silent: a fresh clone would otherwise select nothing and pass
             print(hidden, file=sys.stderr if args.cmd == "list" else sys.stdout)
         tests = chosen
@@ -1751,7 +1940,7 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_groups(tests, runs, args.all)
         if args.cmd == "run":
             return cmd_run(tests, runs, args.force, args.budget,
-                           filler_pool(everything, tests) if args.fill else None)
+                           filler_pool(everything, tests, perma) if args.fill else None)
         return cmd_check(tests, runs, argv[1:])
     except TestsError as e:
         print(f"tests: {e}", file=sys.stderr)

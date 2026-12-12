@@ -1,10 +1,43 @@
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from echo_lib.errors import EchoError, check_name, has_cyrillic
 from echo_lib import gitinfo
-from echo_lib.gitinfo import head_sha, verify_sha
+from echo_lib.gitinfo import head_sha, verify_sha, worktree
 from echo_lib.project import Dictionary, Project
 from tests.helpers import make_git_dir, make_repo
+
+
+class WorktreeTests(unittest.TestCase):
+    """`gitinfo.worktree`: the checkout a command runs in, never the runner's ECHO_ROOT of the main checkout."""
+
+    def test_the_toplevel_of_the_start_even_under_another_echo_root(self):
+        root = make_git_dir(self, commit=False)  # a toplevel needs no commit
+        sub = root / "src"
+        sub.mkdir()
+        other = tempfile.TemporaryDirectory()  # the foreign ECHO_ROOT: no repo, and never read
+        self.addCleanup(other.cleanup)
+        with mock.patch.dict(os.environ, {"ECHO_ROOT": other.name}):
+            self.assertTrue(worktree(sub).samefile(root))  # git prints the long path, the temp dir may be short
+
+    def test_the_cwd_by_default(self):
+        root = make_git_dir(self, commit=False)
+        sub = root / "src"
+        sub.mkdir()
+        old = os.getcwd()
+        self.addCleanup(os.chdir, old)
+        os.chdir(sub)
+        with mock.patch.dict(os.environ, {"ECHO_ROOT": "elsewhere"}):
+            self.assertTrue(worktree().samefile(root))
+
+    def test_a_directory_outside_git_is_itself(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        outside = Path(tmp.name)
+        self.assertEqual(worktree(outside), outside)
 
 
 class ProjectTests(unittest.TestCase):

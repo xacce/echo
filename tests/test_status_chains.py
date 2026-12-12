@@ -128,17 +128,22 @@ def status(root: Path, *args: str) -> tuple[list[str], dict]:
 
 @contextmanager
 def tasks_source():
-    """The tasks bundle's sources on the path, before importing them (a fresh interpreter needs this first), and
-    off again after: the modules loaded from them go too, so a later import takes the code under test, not a stale
-    source copy."""
+    """The tasks bundle's sources on the path, before importing them (a fresh interpreter needs this first). A
+    `tasks_lib` another test loaded from an installed copy is dropped first and after, so the import always takes
+    the code under test, never a stale package that may lack a module (a slot's older copy, a fixture's install)."""
     path = str(SOURCE / "bundles/tasks/files/scripts")
+
+    def purge() -> None:
+        for name in [n for n in sys.modules if n == "tasks_lib" or n.startswith("tasks_lib.")]:
+            del sys.modules[name]
+
+    purge()
     sys.path.insert(0, path)
     try:
         yield
     finally:
         sys.path.remove(path)
-        for name in [n for n in sys.modules if n == "tasks_lib" or n.startswith("tasks_lib.")]:
-            del sys.modules[name]
+        purge()
 
 
 def config() -> dict:
@@ -794,6 +799,17 @@ class ScopeAndHistoryTests(unittest.TestCase):
             self.assertEqual(wf.status_steps["merge-dev"], "into dev")  # the workflow's word, not tasks'
             self.assertEqual(wf.status_stages["release"], "dev")  # the workflow's stage, not tasks'
             self.assertEqual(wf.status_work_fields, ["about", "work"])  # the workflow's field is tried first
+
+    def test_a_stale_tasks_lib_is_replaced_by_the_source(self):
+        installed = str(self.template / "_echo/scripts")
+        sys.path.insert(0, installed)
+        try:
+            import tasks_lib.store  # noqa: F401  a fixture's installed copy, as another test leaves it
+        finally:
+            sys.path.remove(installed)
+        with tasks_source():
+            from tasks_lib import status
+            self.assertTrue(Path(status.__file__).is_relative_to(SOURCE))  # the source, not the stale package
 
 
 class CombinedWorkflowTests(unittest.TestCase):

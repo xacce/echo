@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "echo:manifest",
+  "title": "manifest.json of a GitHub Release of echo: every artifact of the release, as a set, with its asset. Signed: manifest.json.sig (ssh-keygen -Y sign, namespace echo-release); echo-install verifies it against the keys it trusts.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["release", "commit", "core", "units"],
+  "properties": {
+    "release": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+    "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "core": {"$ref": "#/$defs/asset"},
+    "units": {
+      "type": "object",
+      "propertyNames": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+      "additionalProperties": {"$ref": "#/$defs/asset"}
+    }
+  },
+  "$defs": {
+    "asset": {
+      "type": "object", "additionalProperties": false, "required": ["api", "hash", "asset", "sha256"],
+      "properties": {
+        "api": {"type": "integer", "minimum": 1},
+        "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "the artifact's recipe hash"},
+        "asset": {"type": "string", "description": "the release asset: <unit>-<hash12>.zip"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "of the asset file"},
+        "requires": {"type": "object", "additionalProperties": {"type": "string"}}
+      }
+    }
+  }
+}

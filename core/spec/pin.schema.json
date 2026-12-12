@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "echo:pin",
+  "title": "_echo/client/echo.pin: the set the project runs on. Written only by echo-install. `tree:` sources are refused here.",
+  "allOf": [
+    {"$ref": "echo:set"},
+    {"type": "object",
+     "properties": {
+       "core": {"properties": {"from": {"not": {"pattern": "^tree:"}}}},
+       "units": {"additionalProperties": {"properties": {"from": {"not": {"pattern": "^tree:"}}}}}
+     }}
+  ]
+}

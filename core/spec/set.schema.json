@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "echo:set",
+  "title": "A resolved set: core + units, each an artifact by hash. Stored as sets/<hash>.json in the store or a dev build; the hash is sha256 of the canonical JSON of `core` and `units`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["set", "core", "units"],
+  "properties": {
+    "set": {"const": 1},
+    "core": {"$ref": "#/$defs/entry"},
+    "units": {
+      "type": "object",
+      "propertyNames": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+      "additionalProperties": {"$ref": "#/$defs/entry"}
+    }
+  },
+  "$defs": {
+    "entry": {
+      "type": "object", "additionalProperties": false, "required": ["from", "api", "hash"],
+      "properties": {
+        "from": {"type": "string", "pattern": "^(release:[0-9]+\\.[0-9]+\\.[0-9]+|git:[^@\\s]+@[0-9a-f]{40}(#[^\\s]+)?|tree:.+)$",
+                 "description": "release:<version>; git:<url>@<commit>[#<subdir>] (a published commit); tree:<path> (dev builds only, never in a pin)"},
+        "api": {"type": "integer", "minimum": 1},
+        "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    }
+  }
+}

@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "echo:unit",
+  "title": "unit.json: one unit (core, a bundle, a third-party bundle, local)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "api", "description"],
+  "properties": {
+    "name": {"$ref": "#/$defs/unitName"},
+    "description": {"type": "string", "minLength": 1, "maxLength": 200},
+    "api": {
+      "description": "The contract version: grows whenever exports, points, commands, settings or store formats change in a way a dependent can see. The builder compares the contract with the last released one and refuses an unbumped change.",
+      "type": "integer", "minimum": 1
+    },
+    "python": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "version": {"type": "string", "description": "a PEP 440 specifier, e.g. >=3.11"},
+        "deps": {"type": "array", "items": {"type": "string"}, "description": "PEP 508 requirements; echo-install puts them into the set's environment"}
+      }
+    },
+    "requires": {
+      "description": "Direct dependencies with the lowest contract version each needs. Also the order of contributions. A unit imports, contributes to and calls only what it requires.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/unitName"},
+      "additionalProperties": {"type": "string", "pattern": "^>=[1-9][0-9]*$"}
+    },
+    "exports": {
+      "description": "Modules (dotted, relative to the unit's package) and resource files (paths in the artifact) other units may use.",
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "modules": {"type": "array", "items": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*(\\.[a-z_][a-z0-9_]*)*$"}},
+        "files": {"type": "array", "items": {"$ref": "#/$defs/relPath"}}
+      }
+    },
+    "points": {
+      "description": "Extension slots this unit offers. Every extension of echo goes through one.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/localName"},
+      "additionalProperties": {"$ref": "#/$defs/point"}
+    },
+    "contrib": {
+      "description": "Contributions to other units' points (or this unit's own). Key: <owner>:<point>.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/qualified"},
+      "additionalProperties": {"type": "array", "items": {"$ref": "#/$defs/contribution"}}
+    },
+    "commands": {
+      "description": "Commands: echo.py <unit> <name> [args]. Value: module:function, the module relative to the unit's package; the function takes (api, argv) and returns an exit code or None.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/localName"},
+      "additionalProperties": {"$ref": "#/$defs/handler"}
+    },
+    "settings": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "schema": {"type": "object", "description": "JSON Schema (object) of the unit's settings; defaults in it. An unknown key anywhere is an error."},
+        "machine": {"type": "array", "items": {"type": "string"}, "description": "top-level keys a machine may set in ECHO_HOME/settings.json (paths, resources, personal)"}
+      }
+    },
+    "data": {
+      "description": "Named stores the unit owns.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/localName"},
+      "additionalProperties": {"$ref": "#/$defs/store"}
+    },
+    "configure": {
+      "description": "local only: settings of the enabled units, {unit: {key: value}}.",
+      "type": "object", "additionalProperties": {"type": "object"}
+    },
+    "disable": {
+      "description": "local only: contribution ids (<unit>:<id>) or file contributions (<unit>:<dir>/<path>) the set leaves out.",
+      "type": "array", "items": {"type": "string"}
+    },
+    "override": {
+      "description": "local only: replace a contribution or a file contribution by local's own. base: the sha256 of the original it was written against; check says 'override is stale' when the original changed.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["base"],
+        "properties": {
+          "base": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "run": {"$ref": "#/$defs/handler"},
+          "file": {"$ref": "#/$defs/relPath"}
+        },
+        "oneOf": [{"required": ["run"]}, {"required": ["file"]}]
+      }
+    }
+  },
+  "$defs": {
+    "unitName": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+    "localName": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"},
+    "qualified": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}:[a-z][a-z0-9-]{0,63}$"},
+    "relPath": {"type": "string", "pattern": "^(?![/\\\\])(?!.*\\.\\.)(?!.*\\\\)[^:]+$"},
+    "handler": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*(\\.[a-z_][a-z0-9_]*)*:[a-z_][a-z0-9_]*$"},
+    "point": {
+      "type": "object", "additionalProperties": false, "required": ["mode", "description"],
+      "properties": {
+        "description": {"type": "string", "minLength": 1},
+        "mode": {"enum": ["data", "call", "veto", "provide"]},
+        "dir": {"$ref": "#/$defs/localName", "description": "data points only: contributions are files under this top-level directory of every unit (e.g. knowledge, skills); unique in the set"},
+        "schema": {"type": "object", "description": "JSON Schema of a data value, or of the payload a handler gets"},
+        "result": {"type": "object", "description": "JSON Schema of what a call/provide handler returns"},
+        "optional": {"type": "boolean", "default": true, "description": "provide only: false = the set must have exactly one provider"},
+        "collect": {"type": "boolean", "default": false, "description": "veto only: run every handler and report every refusal (default: stop at the first)"}
+      }
+    },
+    "contribution": {
+      "type": "object", "additionalProperties": false, "required": ["id"],
+      "properties": {
+        "id": {"$ref": "#/$defs/localName"},
+        "value": {"description": "data points without dir: the contributed value, valid against the point's schema"},
+        "run": {"$ref": "#/$defs/handler"},
+        "exec": {"enum": ["inline", "process"], "default": "inline", "description": "process: run in its own python process of the same set (JSON on stdin and stdout)"},
+        "after": {"type": "array", "items": {"type": "string"}, "description": "contribution ids (<unit>:<id>) this one runs after"},
+        "before": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "store": {
+      "type": "object", "additionalProperties": false, "required": ["scope", "format"],
+      "properties": {
+        "scope": {"enum": ["git", "clone", "machine"]},
+        "kind": {"enum": ["data", "cache", "scratch"], "default": "data", "description": "cache and scratch are never migrated nor backed up; a format change empties them"},
+        "format": {"type": "integer", "minimum": 1, "description": "the format this unit reads and writes; migrate/<store>/<N>.py goes N -> N+1"}
+      }
+    }
+  }
+}

@@ -1,0 +1,54 @@
+# echo.api
+
+The only module of core a unit imports. Everything a unit gets from core is here; the rest of core is private.
+
+## Context
+
+| name | what |
+|---|---|
+| `api.unit` | this unit: `name`, `version` (hash), `contract` (api), `path` (its artifact), `resource(path)` |
+| `api.units` | the set: `names()`, `get(name)` -> the same shape, `requires(name)` |
+| `api.project` | `root` (the worktree the command runs in), `common_dir`, `git_dir`, `is_echo_tree` (False) |
+| `api.machine` | `home` (`ECHO_HOME`), nothing writable but `state` stores |
+| `api.set` | the running set: `hash`, `path` (what to pass as `ECHO_BUILD` to keep it) |
+| `api.settings` | this unit's settings: unit defaults < local `configure` < machine keys |
+
+## Points
+
+| call | what |
+|---|---|
+| `api.point("owner:name").values()` | data: contributed values in order, as `(id, value)` |
+| `.files()` | data with `dir`: `(id, path)` in order |
+| `.call(payload)` | call: `[(id, result)]` |
+| `.veto(payload)` | veto: None, or raises `api.Refused` with every `(id, reason)` |
+| `.provider()` | provide: a callable or None |
+| `raise api.Refuse(reason)` | a veto handler refuses |
+
+## Data
+
+| call | what |
+|---|---|
+| `api.store(name)` | this unit's store: `path`, `lock(shared=False)`, `write(rel, data)`, `append(rel, line)` |
+| `api.lock(*stores)` | several in name order |
+
+## Running
+
+| call | what |
+|---|---|
+| `api.run(unit, command, argv, **subprocess)` | another unit's command, in a new process on the same set (`ECHO_BUILD` kept) |
+| `api.python()` | the interpreter and env of the set, for processes the unit starts |
+| `api.env()` | the environment a child must get to stay on this set |
+
+## Git
+
+`api.git(*args, cwd=None, check=True) -> str`, `api.git_toplevel(path)`, `api.head(path)`.
+
+## Errors
+
+`api.EchoError(message)`: the unit's expected failure: one line to stderr, exit code 1, no traceback. Anything else
+is a bug: traceback mapped to the source.
+
+## Core commands
+
+`context`, `explain <point>`, `new <point|unit> <name>`, `where <unit:id|command>`, `test [unit ...]`, `check`,
+`sync`, `release`, `git-hook <hook> [args]` (the dispatcher's entry). A unit may not be named like one.

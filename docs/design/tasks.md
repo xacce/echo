@@ -179,7 +179,9 @@ slots, git or PRs.
 - Gives the agent only its input; knowledge and skills from the catalog the agent asks for itself.
 - `ECHO_TASK_SCOPE=<id>` (`ECHO_TASK` is taken by slots): `tasks` commands read that task, what it depends on,
   the tasks those made in turn, and any backlog item (`show`, `list --backlog`); `list` and `export` show only
-  what the run works with. They change only that task and the tasks it made.
+  what the run works with. They change only that task and the tasks it made. `run tasks status` is the exception
+  the other way: it is the person's whole picture (read only, no scope), and a task run may not ask for it; core
+  runs it through the `echo:status` trigger, for the person.
 
 ## First workflow: Matt's skills + owner check (bundle `matt-flow`)
 

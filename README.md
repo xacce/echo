@@ -217,9 +217,10 @@ Nothing to release (the bump script printed nothing): exit code 3, apart from a 
 work (a card each, from the bundles' reporters), the branches done and not in dev (local and origin's with commits
 dev lacks, by git alone), and dev's commits since the last version tag, with the next version and the unreleased
 migrations; then problems. Branch names come from `branches` in _echo/config.json. Bundles report units through
-scripts bound to `echo:status`: the `matt-flow` bundle lists the chains merged into dev and not yet in staging and
-the release task, the `tests` bundle the tests' actuality at the dev and staging heads and what holds the release.
-The contract for a reporter: [docs/design/status.md](docs/design/status.md).
+scripts bound to `echo:status`: the `tasks` bundle gives every chain in flight (its step, what runs, what waits) and,
+when no workflow's reporter has it, a release; the `matt-flow` bundle lists the chains merged into dev and not yet
+in staging and the release task; the `tests` bundle the tests' actuality at the dev and staging heads and what holds
+the release. The contract for a reporter: [docs/design/status.md](docs/design/status.md).
 
 ## Triggers and checks
 
@@ -297,8 +298,8 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `agents` | `run agents call|batch`: claude, codex, opencode (or a project script) agents by model and effort, alone or in parallel; session ids and resume for every backend; `ECHO_AGENT_JOB` (`task` or `tool`) for the agent's hooks; codex and opencode found outside PATH on Windows |
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
-| `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers; reports every chain in flight into `echo status` (the step, what runs, what waits) |
-| `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take; keeps the bundles' services (`scripts/services.d`) running beside it; its runs and waiting reasons feed `echo status` (`runner_lib/live.py`, read only) |
+| `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers; reports every chain in flight into `echo status` (the step, what runs, what waits; the merge into dev and its phases under `dev`, a release under `staging`) |
+| `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take; keeps the bundles' services (`scripts/services.d`) running beside it; its current runs, waits and waiting reasons feed `echo status` (`runner_lib/live.py`, read only) |
 | `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's tasks with filters and its task graph; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
 | `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, an owner check, its tests run as a task and the work gets one answer (the check's notes and the failures), else a PR into the chain's branch. The chain starts from the dev branch and ends with a hand-in: its fast and medium tests, the filler, a PR into it |
 | `tests-repair` | (+matt-flow, tests) a `tests-repair` task, started by a person, takes the perma red tests no chain works on, one work task per test file with those tests bound to it, and releases that chain |
@@ -520,8 +521,10 @@ however many tasks it holds, and takes the lowest id of the level, so a low-prio
 equal priorities go by id as before. Sessions to continue and `repeat` tasks go first, whatever their priority.
 `list` shows `pN`, Studio a tag.
 With `ECHO_TASK_SCOPE=ID` a caller changes only task ID and the tasks it made; it reads those, what they depend on,
-the tasks those made in turn, and every backlog item (`list --backlog`, `show ID`). Triggers: `echo:task-created`,
-`echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
+the tasks those made in turn, and every backlog item (`list --backlog`, `show ID`). `run tasks status` is the
+person's dashboard: it reads the whole project and writes nothing, and a task run may not ask for it (core runs it
+through the `echo:status` trigger on the person's behalf; a run reads its view with `show ID`). Triggers:
+`echo:task-created`, `echo:task-changed`, `echo:finding-added`, `echo:task-pre-move`
 (a failure refuses the move), `echo:task-moved`; scripts get `ECHO_TASK_ID` and, for moves, `ECHO_TASK_FROM`,
 `ECHO_TASK_TO`.
 

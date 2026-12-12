@@ -1,6 +1,7 @@
 """The tasks bundle's `echo:status` reporter: one card per unit in work (a chain in flight, or a task outside any
-chain): its name, done/total, the step now, what runs, what waits and why, its PR link; a merge into dev under stage
-`dev`; a finished chain absent. One installed fixture project per class, copied per test."""
+chain): its name and title, done/total, the step now, what runs, what waits and why, its PR link; the whole merge
+into dev under stage `dev`; a release under `staging`; a finished chain absent. One installed fixture project per
+class, copied per test."""
 import json
 import os
 import re
@@ -17,7 +18,11 @@ from echo_lib.install import install
 from tests.helpers import copy_of, git, template_of
 
 SOURCE = Path(__file__).resolve().parent.parent
-TITLES = ("Write the thing", "Test the thing", "Check the thing", "Finish: alpha", "Merge into dev: alpha")
+TITLES = ("Write the thing", "Check the thing", "Test the thing", "Finish: alpha",
+          "Merge into dev: alpha", "Tests after the merge: alpha", "Land: alpha")
+STEPS = ("work", "owner check", "tests", "hand-in", "merge", "tests", "merge")
+ROOT_TITLE = TITLES[6]
+CARD_TITLE = f"alpha · {ROOT_TITLE}"
 
 
 def configure(root: Path) -> None:
@@ -65,8 +70,9 @@ def tasks(root: Path) -> list[dict]:
     return json.loads(r.stdout)
 
 
-def tid(root: Path, title: str) -> int:
-    return next(t["id"] for t in tasks(root) if t["title"] == title)
+def by_title(root: Path) -> dict[str, int]:
+    """One read for every title: the fixture's five `list` calls per setUp became one."""
+    return {t["title"]: t["id"] for t in tasks(root)}
 
 
 def make(root: Path, title: str, type_: str, chain: str | None, *extra: str) -> int:
@@ -83,6 +89,11 @@ def move(root: Path, task: int, to: str, reason: str = "") -> None:
     assert r.returncode == 0, r.stderr
 
 
+def field(root: Path, task: int, key: str, value: str | None) -> None:
+    r = echo(root, "run", "tasks", "field", str(task), key, *([value] if value is not None else ["--remove"]))
+    assert r.returncode == 0, r.stderr
+
+
 def runner(root: Path, alive: bool = True) -> None:
     """The runner's row: alive now, or gone (its heartbeat whatever it was)."""
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -96,10 +107,14 @@ def add_run(root: Path, task: int, minutes: int = 12, backend: str = "claude", m
        (task, backend, model, started))
 
 
-def waiting(root: Path, task: int, why: str) -> None:
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+def waiting(root: Path, task: int, why: str, when: str | None = None) -> None:
+    at = when or datetime.now(timezone.utc).isoformat(timespec="seconds")
     db(root, "INSERT INTO runner_events (time, task, event, data) VALUES (?,?, 'waiting', ?)",
-       (now, task, json.dumps({"why": why})))
+       (at, task, json.dumps({"why": why})))
+
+
+def limit(root: Path, backend: str, until: str) -> None:
+    db(root, "INSERT OR REPLACE INTO limits (backend, until) VALUES (?,?)", (backend, until))
 
 
 def status(root: Path, *args: str) -> tuple[list[str], dict]:
@@ -115,8 +130,8 @@ def config() -> dict:
 
 
 def build(case: unittest.TestCase) -> Path:
-    """A project with echo, the runner (the tasks bundle comes with it) and one released chain: work -> tests ->
-    owner check -> hand-in -> merge, each open, plus the runner's tables."""
+    """echo, the runner (the tasks bundle comes with it) and one released chain in today's shape: work -> owner
+    check -> tests -> hand-in -> merge-dev -> post-merge-tests -> land, each open, plus the runner's tables."""
     tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
     case.addCleanup(tmp.cleanup)
     root = Path(tmp.name)
@@ -126,14 +141,17 @@ def build(case: unittest.TestCase) -> Path:
     (root / "_echo/config.json").write_text(json.dumps(config()), encoding="utf-8")
     commit(root, "echo", {"README": "x\n"})
     git(root, "branch", "dev")
-    before = {t["title"] for t in tasks(root)}
+    assert not tasks(root)
     w = make(root, TITLES[0], "work", "alpha")
-    t = make(root, TITLES[1], "tests", "alpha", "--dep", str(w))
-    c = make(root, TITLES[2], "owner-check", "alpha", "--dep", str(t))
-    e = make(root, TITLES[3], "chain-end", "alpha", "--dep", str(c))
+    c = make(root, TITLES[1], "owner-check", "alpha", "--dep", str(w), "--field", f"work={w}")
+    t = make(root, TITLES[2], "tests", "alpha", "--dep", str(c), "--field", f"work={w}", "--field", f"check={c}")
+    e = make(root, TITLES[3], "chain-end", "alpha", "--dep", str(t))
     m = make(root, TITLES[4], "merge-dev", "alpha", "--dep", str(e))
-    assert not before
-    released = echo(root, "run", "tasks", "release", str(m))
+    p = make(root, TITLES[5], "post-merge-tests", "alpha", "--dep", str(m), "--field", f"merge={m}")
+    l = make(root, TITLES[6], "land", "alpha", "--dep", str(p), "--field", f"merge={m}")
+    field(root, m, "post_merge", str(p))
+    field(root, m, "land", str(l))
+    released = echo(root, "run", "tasks", "release", str(l))
     assert released.returncode == 0, released.stderr
     echo(root, "run", "runner", "status", "--json")  # the runner's tables, without a runner
     runner(root)
@@ -149,18 +167,21 @@ class ChainTests(unittest.TestCase):
     def setUp(self):
         self.repo = copy_of(self, self.template)
         runner(self.repo)  # the heartbeat is fresh, however long the class took
-        self.w, self.t, self.c, self.e, self.m = (tid(self.repo, x) for x in TITLES)
+        ids = by_title(self.repo)
+        self.w, self.c, self.t, self.e, self.m, self.p, self.l = (ids[x] for x in TITLES)
 
-    def step(self, data: dict) -> dict:
-        return (data["in_work"]["items"] or data["in_dev"]["items"])[0]
+    def cards(self, data: dict) -> list[dict]:
+        return data["in_work"]["items"] + data["in_dev"]["items"] + data["in_dev"]["staging_report"]["items"]
+
+    def card(self, data: dict) -> dict:
+        return next(i for i in self.cards(data) if i["id"] == f"#{self.l}")
 
     def test_every_step_is_named_with_its_counts(self):
-        for done, (task, word) in enumerate(zip((self.w, self.t, self.c, self.e, self.m),
-                                                ("work", "tests", "owner check", "hand-in", "merge"))):
+        for done, (task, word) in enumerate(zip((self.w, self.c, self.t, self.e, self.m, self.p, self.l), STEPS)):
             lines, data = status(self.repo)
-            item = self.step(data)
+            item = self.card(data)
             self.assertEqual((item["state"], item["progress"]["done"], item["progress"]["total"]),
-                             (word, done, 5))
+                             (word, done, 7))
             self.assertIn(f"    {word}: ", "\n".join(lines))
             move(self.repo, task, "work")
             move(self.repo, task, "done")
@@ -170,18 +191,18 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(len(data["in_work"]["items"]), 1)
         item = data["in_work"]["items"][0]
         self.assertEqual((item["id"], item["title"], item["branch"], item["state"], item["progress"]),
-                         (f"#{self.m}", "alpha", "chain/alpha", "work", {"done": 0, "total": 5}))
+                         (f"#{self.l}", CARD_TITLE, "chain/alpha", "work", {"done": 0, "total": 7}))
         self.assertTrue(item["detail"].startswith("ждёт: the runner has not taken it yet"), item["detail"])
-        self.assertIn(f"  #{self.m} alpha [----------] 0/5", lines)
+        self.assertIn(f"  #{self.l} {CARD_TITLE} [----------] 0/7", lines)
         self.assertIn("    work: ждёт: the runner has not taken it yet", lines)
         self.assertIn("  -> nothing holds them", lines)  # nothing keeps the runner from taking it
-        for t in (self.w, self.t, self.c, self.e):
+        for t in (self.w, self.c, self.t, self.e, self.m, self.p):
             self.assertNotIn(f"#{t} ", "\n".join(lines))  # no list of the chain's tasks
 
     def test_a_running_step_shows_agent_model_and_minutes(self):
         add_run(self.repo, self.w, minutes=12, backend="claude", model="sonnet")
         lines, data = status(self.repo)
-        item = self.step(data)
+        item = self.card(data)
         self.assertEqual(item["state"], "work")
         self.assertRegex(item["detail"], rf"^#{self.w} идёт · claude sonnet, 12m$")
         self.assertIn(f"    work: #{self.w} идёт · claude sonnet, 12m", lines)
@@ -191,52 +212,69 @@ class ChainTests(unittest.TestCase):
         db(self.repo, "UPDATE runs SET ended=?, state='ended', finish='running', finish_started=?",
            (datetime.now(timezone.utc).isoformat(timespec="seconds"),) * 2)
         _, data = status(self.repo)
-        self.assertEqual(self.step(data)["state"], "tests")
-        self.assertIn(f"#{self.t} идёт · claude sonnet", self.step(data)["detail"])
+        self.assertEqual(self.card(data)["state"], "tests")
+        self.assertIn(f"#{self.t} идёт · claude sonnet", self.card(data)["detail"])
 
     def test_a_prepare_wait_shows_its_own_text(self):
         waiting(self.repo, self.w, "no free slot: all 9 are taken")
         _, data = status(self.repo)
-        self.assertEqual(self.step(data)["detail"], "ждёт: no free slot: all 9 are taken")
+        self.assertEqual(self.card(data)["detail"], f"#{self.w} ждёт: no free slot: all 9 are taken")
 
     def test_a_usage_limit_is_the_reason_and_the_hold(self):
         until = "2999-01-01T00:00:00+00:00"
+        limit(self.repo, "claude", until)
         waiting(self.repo, self.w, f"claude: usage limit until {until}")
         lines, data = status(self.repo)
-        self.assertEqual(self.step(data)["detail"], f"ждёт: claude: usage limit until {until}")
-        self.assertIn(f"  -> held: the runner waits: claude: usage limit until {until}", lines)
+        self.assertEqual(self.card(data)["detail"], f"#{self.w} ждёт: claude: usage limit until {until}")
+        self.assertIn(f"  -> held: #{self.w} waits: claude: usage limit until {until}", lines)
 
     def test_a_prepare_wait_is_in_the_hold_too(self):
         waiting(self.repo, self.w, "all slots are taken")
         lines, _ = status(self.repo)
-        self.assertIn("  -> held: the runner waits: all slots are taken", lines)  # not "nothing holds them"
+        self.assertIn(f"  -> held: #{self.w} waits: all slots are taken", lines)  # not "nothing holds them"
+
+    def test_two_parallel_steps_each_show_their_own_wait(self):
+        """A unit with two eligible branches, both waiting: both named, each with its own reason, both in the hold."""
+        a = make(self.repo, "Branch a", "work", "beta")
+        b = make(self.repo, "Branch b", "work", "beta")
+        end = make(self.repo, "Finish: beta", "chain-end", "beta", "--dep", str(a), "--dep", str(b))
+        self.assertEqual(echo(self.repo, "run", "tasks", "release", str(end)).returncode, 0)
+        waiting(self.repo, a, "all slots are taken")
+        waiting(self.repo, b, "a higher-priority task goes first")
+        lines, data = status(self.repo)
+        item = next(i for i in data["in_work"]["items"] if i["id"] == f"#{end}")
+        self.assertIn(f"#{a} ждёт: all slots are taken", item["detail"])
+        self.assertIn(f"#{b} ждёт: a higher-priority task goes first", item["detail"])
+        text = "\n".join(lines)
+        self.assertIn(f"#{a} waits: all slots are taken", text)
+        self.assertIn(f"#{b} waits: a higher-priority task goes first", text)
 
     def test_a_blocked_step_and_the_chain_that_holds_it(self):
         move(self.repo, self.t, "blocked", "tests red on dev")
         lines, data = status(self.repo)
-        item = self.step(data)
+        item = self.card(data)
         self.assertEqual((item["state"], item["detail"]), ("tests", f"#{self.t} blocked: tests red on dev"))
         self.assertIn(f"    tests: #{self.t} blocked: tests red on dev", lines)
         self.assertIn(f"  -> held: #{self.t} blocked", lines)
 
     def test_a_suspended_chain_says_so(self):
-        r = echo(self.repo, "run", "tasks", "chain", str(self.m), "suspend")
+        r = echo(self.repo, "run", "tasks", "chain", str(self.l), "suspend")
         self.assertEqual(r.returncode, 0, r.stderr)
         lines, data = status(self.repo)
-        self.assertEqual(self.step(data)["detail"], "ждёт: chain suspended")
+        self.assertEqual(self.card(data)["detail"], "ждёт: chain suspended")
         self.assertIn("  -> held: chain alpha suspended", lines)
-        echo(self.repo, "run", "tasks", "chain", str(self.m), "resume")
+        echo(self.repo, "run", "tasks", "chain", str(self.l), "resume")
         self.assertNotIn("suspended", "\n".join(status(self.repo)[0]))
 
     def test_a_chain_suspended_for_a_sync_says_which(self):
         tasks_d = self.repo / "_echo/scripts/tasks.d/sync.json"
         tasks_d.write_text(json.dumps({"types": {"sync": "scripts/none.py"},
                                        "default_tier": {"sync": "middle"}}), encoding="utf-8")
-        r = echo(self.repo, "run", "tasks", "chain", str(self.m), "sync", "--json")
+        r = echo(self.repo, "run", "tasks", "chain", str(self.l), "sync", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         sync = json.loads(r.stdout)["sync"]
         lines, data = status(self.repo)
-        item = next(i for i in data["in_work"]["items"] if i["id"] == f"#{self.m}")
+        item = self.card(data)
         self.assertEqual(item["detail"], f"ждёт: chain suspended for sync #{sync}")
         self.assertIn(f"  -> held: chain alpha suspended for sync #{sync}", lines)
         sync_item = next(i for i in data["in_work"]["items"] if i["id"] == f"#{sync}")
@@ -245,13 +283,13 @@ class ChainTests(unittest.TestCase):
     def test_a_dropped_dependency_is_a_hard_stop_with_a_hold(self):
         move(self.repo, self.w, "work")
         move(self.repo, self.w, "done")
-        move(self.repo, self.t, "dropped")  # the owner check's only dependency is gone: the unit cannot go on
+        move(self.repo, self.c, "dropped")  # the tests task's only dependency is gone: the unit cannot go on
         lines, data = status(self.repo)
-        item = self.step(data)
+        item = self.card(data)
         self.assertEqual((item["state"], item["detail"]),
-                         ("owner check", f"ждёт: dep #{self.t} dropped: the unit cannot go on"))
-        self.assertIn(f"    owner check: ждёт: dep #{self.t} dropped: the unit cannot go on", lines)
-        self.assertIn(f"  -> held: #{self.c} waits on dropped dep #{self.t}: the unit cannot go on", lines)
+                         ("tests", f"ждёт: dep #{self.c} dropped: the unit cannot go on"))
+        self.assertIn(f"    tests: ждёт: dep #{self.c} dropped: the unit cannot go on", lines)
+        self.assertIn(f"  -> held: #{self.t} waits on dropped dep #{self.c}: the unit cannot go on", lines)
         self.assertNotIn("deps not done", "\n".join(lines))
 
     def test_a_merely_open_dependency_is_still_deps_not_done(self):
@@ -259,45 +297,68 @@ class ChainTests(unittest.TestCase):
         branch is what a merely open or blocked dependency hits when nothing else can be chosen."""
         sys.path.insert(0, str(SOURCE / "bundles/tasks/files/scripts"))
         try:
-            from tasks_lib.status import _why
+            from tasks_lib.status import _View, _why
             from tasks_lib.store import Store as TaskStore
         finally:
             sys.path.pop(0)
         store = TaskStore(self.repo)
-        live = {"alive": True, "runs": {}, "waiting": {}}
-        self.assertEqual(_why(store, store.brief(self.c), live, store.suspended(), store.syncs()),
-                         f"deps not done: #{self.t}")  # #t is open, not dropped
+        view = _View(store, {"alive": True, "runs": {}, "waiting": {}}, store.suspended(), store.syncs(), None)
+        self.assertEqual(_why(view, store.brief(self.c)), f"deps not done: #{self.w}")  # #w is open, not dropped
 
     def test_a_dropped_task_counts_in_neither(self):
         move(self.repo, self.c, "dropped")
         _, data = status(self.repo)
-        self.assertEqual(self.step(data)["progress"], {"done": 0, "total": 4})
+        self.assertEqual(self.card(data)["progress"], {"done": 0, "total": 6})
 
     def test_a_finished_chain_is_not_reported(self):
-        for task in (self.w, self.t, self.c, self.e, self.m):
+        for task in (self.w, self.c, self.t, self.e, self.m, self.p, self.l):
             move(self.repo, task, "work")
             move(self.repo, task, "done")
         lines, data = status(self.repo)
         self.assertEqual((data["in_work"]["items"], data["in_work"]["summary"]), ([], "none"))
         self.assertIn("in work: none -> nothing in work", lines)
-        self.assertNotIn(f"#{self.m} ", "\n".join(lines))
+        self.assertNotIn(f"#{self.l} ", "\n".join(lines))
 
-    def test_a_merge_into_dev_is_reported_under_dev(self):
-        for task in (self.w, self.t, self.c, self.e):
+    def test_the_whole_merge_into_dev_is_under_dev(self):
+        for task in (self.w, self.c, self.t, self.e):
             move(self.repo, task, "work")
             move(self.repo, task, "done")
         lines, data = status(self.repo)
         self.assertEqual(data["in_work"]["items"], [])
-        self.assertEqual(len(data["in_dev"]["items"]), 1)
-        item = data["in_dev"]["items"][0]
+        item = self.card(data)
         self.assertEqual((item["id"], item["title"], item["state"], item["progress"]),
-                         (f"#{self.m}", "alpha", "merge", {"done": 4, "total": 5}))
-        self.assertIn(f"  #{self.m} alpha [########--] 4/5", lines)
+                         (f"#{self.l}", CARD_TITLE, "merge", {"done": 4, "total": 7}))
+        self.assertIn(f"  #{self.l} {CARD_TITLE} [######----] 4/7", lines)
         self.assertIn("    merge: ждёт: the runner has not taken it yet", lines)
         add_run(self.repo, self.m)
         _, data = status(self.repo)
         self.assertEqual(data["in_work"]["items"], [])
-        self.assertIn(f"#{self.m} идёт · claude sonnet, 12m", data["in_dev"]["items"][0]["detail"])
+        self.assertIn(f"#{self.m} идёт · claude sonnet, 12m", self.card(data)["detail"])
+
+    def test_the_tests_after_the_merge_and_land_are_under_dev_and_retry(self):
+        for task in (self.w, self.c, self.t, self.e, self.m):
+            move(self.repo, task, "work")
+            move(self.repo, task, "done")
+        _, data = status(self.repo)
+        self.assertEqual(data["in_work"]["items"], [])
+        item = self.card(data)
+        self.assertEqual((item["state"], item["progress"]), ("tests", {"done": 5, "total": 7}))
+        add_run(self.repo, self.p)
+        self.assertIn(f"#{self.p} идёт · claude sonnet, 12m", self.card(status(self.repo)[1])["detail"])
+        db(self.repo, "UPDATE runs SET ended=?, state='ended' WHERE task=?",
+           (datetime.now(timezone.utc).isoformat(timespec="seconds"), self.p))
+        move(self.repo, self.p, "work")
+        move(self.repo, self.p, "done")
+        item = self.card(status(self.repo)[1])
+        self.assertEqual((item["state"], item["progress"]), ("merge", {"done": 6, "total": 7}))
+        move(self.repo, self.l, "blocked", "dev is red")
+        item = self.card(status(self.repo)[1])
+        self.assertEqual((item["state"], item["detail"]), ("merge", f"#{self.l} blocked: dev is red"))
+        move(self.repo, self.l, "repeat")  # retried: the runner continues it in place
+        item = self.card(status(self.repo)[1])
+        self.assertEqual((item["state"], item["detail"]), ("merge", "ждёт: waits for the runner to continue it"))
+        add_run(self.repo, self.l)
+        self.assertIn(f"#{self.l} идёт · claude sonnet", self.card(status(self.repo)[1])["detail"])
 
     def test_a_task_outside_any_chain_is_the_same_card(self):
         lone = make(self.repo, "Lone fix", "work", None)
@@ -307,42 +368,131 @@ class ChainTests(unittest.TestCase):
         item = next(i for i in data["in_work"]["items"] if i["id"] == f"#{lone}")
         self.assertEqual((item["title"], item["progress"], item["state"], item["detail"]),
                          ("Lone fix", {"done": 0, "total": 1}, "work", f"#{lone} blocked: needs a decision"))
+        self.assertNotIn("branch", item)
+
+    def test_a_lone_task_with_a_chain_field_keeps_its_own_title(self):
+        lone = make(self.repo, "Not released yet", "work", "other")  # a chain field, but no chain in flight
+        move(self.repo, lone, "open")
+        _, data = status(self.repo)
+        item = next(i for i in data["in_work"]["items"] if i["id"] == f"#{lone}")
+        self.assertEqual((item["title"], item["state"]), ("Not released yet", "work"))
 
     def test_the_pr_link_is_the_units_and_shows_with_v(self):
         url = "https://example.test/pr/7"
-        r = echo(self.repo, "run", "tasks", "field", str(self.e), "pr", url)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        field(self.repo, self.e, "pr", url)  # the chain-end's PR into dev
         plain, data = status(self.repo)
-        self.assertEqual(data["in_work"]["items"][0]["link"], url)
+        self.assertEqual(self.card(data)["link"], url)
         self.assertNotIn(url, "\n".join(plain))
         self.assertIn(url, "\n".join(status(self.repo, "-v")[0]))
 
-    def test_the_pr_link_precedence_is_step_then_chain_end_then_root(self):
+    def test_the_pr_link_precedence_is_step_then_work_then_chain_end_then_root(self):
         def link() -> str | None:
-            return status(self.repo)[1]["in_work"]["items"][0].get("link")
+            return self.card(status(self.repo)[1]).get("link")
 
-        def field(task: int, url: str | None) -> None:
-            r = echo(self.repo, "run", "tasks", "field", str(task), "pr", *([url] if url else ["--remove"]))
-            self.assertEqual(r.returncode, 0, r.stderr)
-
-        field(self.c, "https://example.test/owner-check")  # another task's PR is not the unit's link
+        field(self.repo, self.c, "pr", "https://example.test/owner-check")  # another task's PR is not the unit's
         self.assertIsNone(link())
-        field(self.e, "https://example.test/chain-end")  # the chain-end's PR into dev
+        field(self.repo, self.e, "pr", "https://example.test/chain-end")  # the PR into dev
         self.assertEqual(link(), "https://example.test/chain-end")
-        field(self.w, "https://example.test/step")  # the step's own wins
+        field(self.repo, self.w, "pr", "https://example.test/step")  # the step's own wins
         self.assertEqual(link(), "https://example.test/step")
-        field(self.w, None)
-        field(self.e, None)
-        field(self.m, "https://example.test/root")  # the root's, when neither the step nor the chain end has one
+        field(self.repo, self.w, "pr", None)
+        field(self.repo, self.e, "pr", None)
+        field(self.repo, self.l, "pr", "https://example.test/root")  # the root's, when neither is there
         self.assertEqual(link(), "https://example.test/root")
 
-    def test_the_run_scope_is_ignored(self):
+    def test_the_owner_checks_link_is_the_work_it_reviews(self):
+        # the step is the owner check, its explicit work is #w: its PR is the unit's
+        move(self.repo, self.w, "work")
+        move(self.repo, self.w, "done")
+        field(self.repo, self.w, "pr", "https://example.test/work")
+        field(self.repo, self.e, "pr", "https://example.test/chain-end")
+        item = self.card(status(self.repo)[1])
+        self.assertEqual((item["state"], item["link"]), ("owner check", "https://example.test/work"))
+
+    def test_a_chain_end_from_another_chain_is_not_the_units(self):
+        # a lower-id member (an ancestor) made a chain-end with a PR: the unit's own chain-end still gives the link
+        r = echo(self.repo, "run", "tasks", "edit", str(self.w), "--type", "chain-end")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        field(self.repo, self.c, "work", None)  # no work reference: only the chain-end's own PR is left
+        field(self.repo, self.w, "pr", "https://example.test/another-chain")
+        field(self.repo, self.e, "pr", "https://example.test/the-unit")
+        move(self.repo, self.w, "work")
+        move(self.repo, self.w, "done")
+        self.assertEqual(self.card(status(self.repo)[1])["link"], "https://example.test/the-unit")
+
+    def test_the_name_comes_from_the_root_not_a_members_chain(self):
+        field(self.repo, self.w, "chain", "chain/other")  # a member that came in from another chain
+        item = self.card(status(self.repo)[1])
+        self.assertEqual((item["title"], item["branch"]), (CARD_TITLE, "chain/alpha"))
+
+    def test_an_invalid_branch_field_falls_back_to_the_title(self):
+        field(self.repo, self.l, "chain", "123")
+        field(self.repo, self.m, "chain", "123")
+        lone = make(self.repo, "A healthy unit", "work", None)
+        self.assertEqual(echo(self.repo, "run", "tasks", "release", str(lone)).returncode, 0)
+        _, data = status(self.repo)  # the whole report survives one bad field
+        item = self.card(data)
+        self.assertEqual((item["title"], item.get("branch")), (ROOT_TITLE, None))
+        self.assertIn(f"#{lone}", [i["id"] for i in data["in_work"]["items"]])
+
+    def test_a_wait_for_an_exclusion_key_names_it_and_its_release(self):
+        for task in (self.w, self.c, self.t, self.e):
+            move(self.repo, task, "work")
+            move(self.repo, task, "done")
+        holder = make(self.repo, "Another merge", "work", None)
+        self.assertEqual(echo(self.repo, "run", "tasks", "release", str(holder)).returncode, 0)
+        field(self.repo, holder, "exclusive", "dev")
+        add_run(self.repo, holder)  # it holds the key now
+        field(self.repo, self.m, "exclusive", "dev")
+        item = self.card(status(self.repo)[1])
+        self.assertEqual((item["state"], item["detail"]), ("merge", f"#{self.m} ждёт: dev held by #{holder}"))
+        move(self.repo, holder, "work")
+        move(self.repo, holder, "done")  # its run ended and it left the key
+        db(self.repo, "UPDATE runs SET ended=? WHERE task=?",
+           (datetime.now(timezone.utc).isoformat(timespec="seconds"), holder))
+        item = self.card(status(self.repo)[1])
+        self.assertEqual(item["detail"], "ждёт: the runner has not taken it yet")
+
+    def test_stale_waits_are_not_current_ones(self):
+        # an old runner generation, an expired limit, a started task and a dropped one keep their old events: none
+        # of them is a wait now
+        old = make(self.repo, "Old generation", "work", None)
+        self.assertEqual(echo(self.repo, "run", "tasks", "release", str(old)).returncode, 0)
+        waiting(self.repo, old, "all slots are taken", when="2000-01-01T00:00:00+00:00")  # another generation
+        waiting(self.repo, self.w, "claude: usage limit until 2000-01-01T00:00:00+00:00")  # reset since
+        limit(self.repo, "claude", "2000-01-01T00:00:00+00:00")
+        started = make(self.repo, "Started", "work", None)
+        self.assertEqual(echo(self.repo, "run", "tasks", "release", str(started)).returncode, 0)
+        add_run(self.repo, started)  # it runs: its old wait is not a wait
+        waiting(self.repo, started, "all slots are taken")
+        dropped = make(self.repo, "Dropped", "work", None)
+        self.assertEqual(echo(self.repo, "run", "tasks", "release", str(dropped)).returncode, 0)
+        waiting(self.repo, dropped, "the dropped one's old wait")
+        move(self.repo, dropped, "dropped")
+        lines, data = status(self.repo)
+        text = "\n".join(lines)
+        self.assertNotIn("all slots are taken", text)
+        self.assertNotIn("usage limit", text)
+        self.assertNotIn("the dropped one's old wait", text)
+        started_item = next(i for i in self.cards(data) if i["id"] == f"#{started}")
+        self.assertIn(f"#{started} идёт", started_item["detail"])
+
+    def test_the_run_scope_is_ignored_by_the_dashboard(self):
         lone = make(self.repo, "Lone scope", "work", None)
         self.assertEqual(echo(self.repo, "run", "tasks", "release", str(lone)).returncode, 0)
         r = echo_env(self.repo, {"ECHO_TASK_SCOPE": str(self.w)}, "status", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         ids = {i["id"] for i in json.loads(r.stdout)["in_work"]["items"]}
-        self.assertEqual(ids, {f"#{self.m}", f"#{lone}"})  # the whole picture, not the scope's task
+        self.assertEqual(ids, {f"#{self.l}", f"#{lone}"})  # the whole picture, not the scope's task
+
+    def test_a_direct_status_from_a_task_run_is_refused(self):
+        r = echo_env(self.repo, {"ECHO_TASK_SCOPE": str(self.w)}, "run", "tasks", "status")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("person's whole picture", r.stderr)
+        direct = echo(self.repo, "run", "tasks", "status")  # no scope: the same read-only view as the dashboard
+        self.assertEqual(direct.returncode, 0, direct.stderr)
+        stages = {rep["stage"]: rep for rep in json.loads(direct.stdout)}
+        self.assertEqual([i["id"] for i in stages["work"]["items"]], [f"#{self.l}"])
 
     def test_a_plain_task_reads_work_and_a_slow_tests_task_reads_tests(self):
         plain = make(self.repo, "Plain task", "task", None)
@@ -357,24 +507,82 @@ class ChainTests(unittest.TestCase):
     def test_the_newest_of_two_runs_is_shown(self):
         add_run(self.repo, self.w, minutes=30)
         add_run(self.repo, self.w, minutes=2)
-        detail = self.step(status(self.repo)[1])["detail"]
+        detail = self.card(status(self.repo)[1])["detail"]
         self.assertRegex(detail, rf"^#{self.w} идёт · claude sonnet, 2m$")
 
-    def test_an_old_runs_table_does_not_hide_the_units(self):
+    def test_an_old_runs_table_loses_the_runs_not_the_liveness(self):
         db(self.repo, "DROP TABLE runs")
         db(self.repo, "CREATE TABLE runs (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, backend TEXT, model TEXT, "
                       "session TEXT, chat TEXT, log TEXT, cwd TEXT, pid INTEGER, started TEXT NOT NULL, ended TEXT, "
                       "code INTEGER, state TEXT NOT NULL, note TEXT)")
         lines, data = status(self.repo)  # no finish/finish_started: the view is empty, the cards stay
         self.assertEqual(len(data["in_work"]["items"]), 1)
-        self.assertEqual(self.step(data)["detail"], "ждёт: the runner is not running")
-        self.assertIn("  -> held: the runner is not running", lines)
+        self.assertEqual(self.card(data)["detail"],
+                         "ждёт: the runner runs, but its runs cannot be read: upgrade the runner bundle")
+        self.assertIn("  -> held: the runner runs, but its runs cannot be read: upgrade the runner bundle", lines)
+
+    def test_a_bad_waiting_event_is_skipped_and_the_good_one_shows(self):
+        db(self.repo, "INSERT INTO runner_events (time, task, event, data) VALUES (?,?, 'waiting', 'null')",
+           (datetime.now(timezone.utc).isoformat(timespec="seconds"), self.w))
+        db(self.repo, "INSERT INTO runner_events (time, task, event, data) VALUES (?,?, 'waiting', 'not json')",
+           (datetime.now(timezone.utc).isoformat(timespec="seconds"), self.w))
+        good = make(self.repo, "A current wait", "work", None)
+        self.assertEqual(echo(self.repo, "run", "tasks", "release", str(good)).returncode, 0)
+        waiting(self.repo, good, "the owner check is next")
+        _, data = status(self.repo)  # no crash; the good event is still a reason
+        item = next(i for i in self.cards(data) if i["id"] == f"#{good}")
+        self.assertEqual(item["detail"], f"#{good} ждёт: the owner check is next")
+
+    def test_a_pre_sync_schema_still_reports(self):
+        for table in ("syncs", "suspended", "joined", "chain_keys"):
+            db(self.repo, f"DROP TABLE {table}")
+        _, data = status(self.repo)  # the first status after an upgrade, before any writable command
+        self.assertEqual(self.card(data)["id"], f"#{self.l}")
 
     def test_a_dead_runner_is_the_hold(self):
         runner(self.repo, alive=False)
         lines, data = status(self.repo)
-        self.assertEqual(self.step(data)["detail"], "ждёт: the runner is not running")
+        self.assertEqual(self.card(data)["detail"], "ждёт: the runner is not running")
         self.assertIn("  -> held: the runner is not running", lines)
+
+
+class ScopeAndHistoryTests(unittest.TestCase):
+    """The parts that read the store directly: SQL volume and the read transaction."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.template = template_of(cls, build)
+
+    def test_an_empty_report_does_not_walk_the_history(self):
+        from tasks_lib.status import report
+        from tasks_lib.store import Store as TaskStore
+        repo = copy_of(self, self.template)
+        runner(repo)
+        db(repo, "UPDATE tasks SET status='done'")  # the fixture's chain is over: nothing is in work
+        conn = sqlite3.connect(repo / "_echo/tasks/tasks.db", timeout=20)
+        try:
+            with conn:
+                conn.executemany("INSERT INTO tasks (id, type, title, status, created, updated) "
+                                 "VALUES (?, 'task', ?, 'done', '2001-01-01', '2001-01-01')",
+                                 [(1000 + i, f"old {i}") for i in range(300)])  # 300 finished tasks more
+        finally:
+            conn.close()
+        sys.path.insert(0, str(SOURCE / "bundles/tasks/files/scripts"))
+        try:
+            store = TaskStore(repo, scoped=False)
+            count = 0
+
+            def traced(sql: str) -> None:
+                nonlocal count
+                count += 1
+
+            store.db.set_trace_callback(traced)
+            report(store, live={"alive": True, "runs": {}, "waiting": {}, "limits": {}})
+            store.db.set_trace_callback(None)
+            self.assertLess(count, 60, f"{count} statements for an empty view")
+            self.assertFalse(store.db.in_transaction)
+        finally:
+            sys.path.pop(0)
 
 
 class NoRunnerTests(unittest.TestCase):
@@ -409,6 +617,15 @@ class NoRunnerTests(unittest.TestCase):
         self.assertIn("the runner bundle is too old to show its runs", detail)
         self.assertIn("bundle upgrade runner", detail)
 
+    def test_a_release_is_a_staging_card_when_no_workflow_owns_it(self):
+        root = self.project()
+        rel = make(root, "Release", "release", None)
+        move(root, rel, "open")
+        _, data = status(root)
+        staging = data["in_dev"]["staging_report"]["items"]
+        self.assertEqual([i["id"] for i in staging], [f"#{rel}"])
+        self.assertEqual(data["in_work"]["items"], [])
+
 
 class NoDbTests(unittest.TestCase):
     def test_a_project_that_never_ran_a_task_reports_nothing_and_creates_no_db(self):
@@ -436,6 +653,8 @@ class MigrationNoteTests(unittest.TestCase):
         self.assertIn("echo:status", text)
         self.assertIn("tasks", text)
         self.assertIn("runner", text)
+        self.assertIn("read only", text)
+        self.assertIn("staging", text)
         self.assertTrue(re.search(r"^Nothing to do", text, re.M), text)
 
 

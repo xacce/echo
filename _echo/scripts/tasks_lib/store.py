@@ -52,6 +52,7 @@ SCOPE_ENV = "ECHO_TASK_SCOPE"  # set by whoever runs an agent on one task: it re
 RUN_ENV = "ECHO_TASK_RUN"  # set by the runner with the scope: the run (its `runs` table) the agent belongs to
 MODES = ("static", "dynamic")  # a chain's plan is fixed once released, or may grow
 FINISHED = ("done", "dropped")  # a chain whose root is here holds nothing any more
+CANDIDATE_STATUSES = ("work", "repeat", "blocked")  # and `open`: the statuses a status view may show a task in
 BACKLOG = "backlog"  # the label of a backlog item: a draft with no chain, no dependencies; it lies there until sorted out
 CLOSED = "closed"  # a backlog item that went into a chain: only `backlog close` moves a task here
 CLOSED_BY = "closed_by"  # the field of a closed backlog item: the id of the chain it went into
@@ -335,8 +336,12 @@ class Store:
         return roots[0]
 
     def syncs(self) -> dict[int, int]:
-        """The chains being synced: root -> its sync task."""
-        return {r[0]: r[1] for r in self.db.execute("SELECT root, task FROM syncs ORDER BY root")}
+        """The chains being synced: root -> its sync task. A database from before syncs existed (a first status after
+        the upgrade, read only) has no table: nothing is being synced."""
+        try:
+            return {r[0]: r[1] for r in self.db.execute("SELECT root, task FROM syncs ORDER BY root")}
+        except sqlite3.OperationalError:
+            return {}
 
     def check_sync(self, tid: int) -> int:
         """The root of the chain to sync, after checking it can be: one chain going, no sync of it going, a workflow
@@ -454,9 +459,14 @@ class Store:
             self._log(tid, "started", run=run)
 
     def members(self, root: int) -> set[int]:
-        """The tasks of the chain: the root, what it depends on, and what joined it while it was dynamic."""
-        return {root} | self._ancestors(root) | {r[0] for r in self.db.execute(
-            "SELECT task FROM joined WHERE root=?", (root,))}
+        """The tasks of the chain: the root, what it depends on, and what joined it while it was dynamic. A database
+        written before `joined` existed (a first status after the upgrade, read only) has no such table: nothing
+        joined then."""
+        try:
+            joined = {r[0] for r in self.db.execute("SELECT task FROM joined WHERE root=?", (root,))}
+        except sqlite3.OperationalError:
+            joined = set()
+        return {root} | self._ancestors(root) | joined
 
     def _no_chain(self, tid: int, word: str) -> str:
         """Why there is no chain to suspend or resume for `tid`."""
@@ -471,8 +481,12 @@ class Store:
                 + ("; `release ID --suspended` releases a chain and keeps it out" if word == "suspend" else ""))
 
     def suspended(self) -> dict[int, set[int]]:
-        """The chains going that are suspended: root -> every task of the chain (the root and what it depends on)."""
-        roots = [r[0] for r in self.db.execute("SELECT root FROM suspended ORDER BY root")]
+        """The chains going that are suspended: root -> every task of the chain (the root and what it depends on). A
+        database from before suspension existed (a first status after the upgrade, read only) has no table: none."""
+        try:
+            roots = [r[0] for r in self.db.execute("SELECT root FROM suspended ORDER BY root")]
+        except sqlite3.OperationalError:
+            return {}
         if not roots:
             return {}
         live = set(self.live_chains())
@@ -849,16 +863,56 @@ class Store:
             status, since = m["new"], m["time"]
         return out
 
+    def active(self) -> list[int]:
+        """The tasks a person's view may show as units outside a chain: open, repeat, work or blocked, not a backlog
+        item. One SQL read, never `ids()`: history is not walked for a picture that has nothing in it."""
+        vis = self.readable()
+        rows = self.db.execute(
+            "SELECT t.id FROM tasks t WHERE t.status IN (?,?,?,?) AND NOT EXISTS "
+            "(SELECT 1 FROM labels l WHERE l.task=t.id AND l.label=?) ORDER BY t.id",
+            (POOL, *CANDIDATE_STATUSES, BACKLOG)).fetchall()
+        return [r[0] for r in rows if vis is None or r[0] in vis]
+
     def brief(self, tid: int) -> dict:
         """A task as a status reporter reads many: id, type, title, status, fields, deps, backlog, without sections,
         findings or the log (what `get` adds for a person reading one task)."""
-        row = self._get(tid)
-        fields = {r["key"]: json.loads(r["value"]) for r in
-                  self.db.execute("SELECT key, value FROM fields WHERE task=? ORDER BY key", (tid,))}
-        return {"id": tid, "type": row["type"], "title": row["title"], "status": row["status"], "fields": fields,
-                "deps": [r[0] for r in self.db.execute("SELECT on_task FROM deps WHERE task=? ORDER BY on_task",
-                                                       (tid,))],
-                "backlog": self.is_backlog(tid)}
+        return self.briefs([tid])[0]
+
+    def briefs(self, tids) -> list[dict]:
+        """`brief` for many tasks in a handful of reads: the status view walks a chain, not each task with its own
+        four queries."""
+        tids = list(tids)
+        if not tids:
+            return []
+        if len(tids) > 900:  # a chain longer than SQLite's parameters: read it in slices, in id order
+            return [row for i in range(0, len(tids), 900) for row in self.briefs(tids[i:i + 900])]
+        vis = self.readable()
+        marks = ",".join("?" * len(tids))
+        rows = [r for r in self.db.execute(f"SELECT * FROM tasks WHERE id IN ({marks}) ORDER BY id", tids)
+                if vis is None or r["id"] in vis]
+        ids = [r["id"] for r in rows]
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        fields: dict[int, dict] = {}
+        for r in self.db.execute(f"SELECT task, key, value FROM fields WHERE task IN ({marks}) ORDER BY task, key",
+                                 ids):
+            fields.setdefault(r["task"], {})[r["key"]] = json.loads(r["value"])
+        deps: dict[int, list[int]] = {}
+        for r in self.db.execute(f"SELECT task, on_task FROM deps WHERE task IN ({marks}) ORDER BY task, on_task",
+                                 ids):
+            deps.setdefault(r["task"], []).append(r["on_task"])
+        backlog = {r[0] for r in self.db.execute(
+            f"SELECT task FROM labels WHERE label=? AND task IN ({marks})", (BACKLOG, *ids))}
+        return [self._base(row, fields.get(row["id"], {}), deps.get(row["id"], []), row["id"] in backlog)
+                for row in rows]
+
+    @staticmethod
+    def _base(row, fields: dict, deps: list[int], backlog: bool) -> dict:
+        """The projection `brief`/`briefs` and `get` share: what is one task, without the parts only one reader
+        needs."""
+        return {"id": row["id"], "type": row["type"], "title": row["title"], "status": row["status"],
+                "fields": fields, "deps": deps, "backlog": backlog}
 
     def get(self, tid: int, all_sections: bool = False, suspended: dict[int, set[int]] | None = None,
             exclusion: excl.Exclusion | bool = False) -> dict:
@@ -880,9 +934,8 @@ class Store:
         fields = {r["key"]: json.loads(r["value"]) for r in
                   self.db.execute("SELECT key, value FROM fields WHERE task=? ORDER BY key", (tid,))}
         out = {
-            "id": tid, "type": row["type"], "title": row["title"], "status": row["status"],
+            **self._base(row, fields, q("SELECT on_task FROM deps WHERE task=? ORDER BY on_task"), self.is_backlog(tid)),
             "priority": priority_of(fields),
-            "backlog": self.is_backlog(tid),
             "created": row["created"], "updated": row["updated"], "origin": row["origin"],
             "labels": q("SELECT label FROM labels WHERE task=? ORDER BY label"),
             "areas": q("SELECT area FROM areas WHERE task=? ORDER BY area"),
@@ -890,10 +943,8 @@ class Store:
             "handed_in": self.handed_in(tid),
             "sync": {str(root): syncs[root] for root in held if root in syncs},  # suspended for these sync tasks
             "waits_for_suspended": self._waits_for(tid, suspended),
-            "deps": q("SELECT on_task FROM deps WHERE task=? ORDER BY on_task"),
             "dependents": [d for d in q("SELECT task FROM deps WHERE on_task=? ORDER BY task")
                            if vis is None or d in vis],
-            "fields": fields,
             "sections": sections,
             "findings": [dict(r) for r in self.db.execute("SELECT id, text, time FROM findings WHERE task=? ORDER BY id",
                                                           (tid,))],

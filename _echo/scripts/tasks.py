@@ -45,7 +45,8 @@
   finding ID TEXT                   a note found while working, kept on the task
   log ID                            every change of the task
   statuses                          statuses, allowed moves and task types
-  status                            the `echo:status` report (JSON): every chain in flight, its step and what waits
+  status                            the person's `echo status` picture (JSON, read only): every chain in flight, its
+                                    step and what waits; bound to the trigger, a task run may not ask for it
   export [FILE] | import FILE       JSONL, one task per line
 
 Priority: the field `priority`, an integer from -10 to 10, default 0 (`field ID priority N`, `--field priority=N` on
@@ -124,8 +125,8 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 from tasks_lib.hooks import fire, move, warn  # noqa: E402
-from tasks_lib.store import (BACKLOG, CLOSED, CLOSED_BY, FINISHED, GONE, POOL, PRIORITY_LIMIT, START, SYNC,  # noqa: E402
-                             SYNC_OF, Store, TaskError, main_checkout, priority_problem)
+from tasks_lib.store import (BACKLOG, CLOSED, CLOSED_BY, FINISHED, GONE, POOL, PRIORITY_LIMIT, SCOPE_ENV, START,  # noqa: E402
+                             SYNC, SYNC_OF, Store, TaskError, main_checkout, priority_problem)
 from tasks_lib.tiers import TIERS, check_given  # noqa: E402
 
 
@@ -583,7 +584,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         root = checkout()
         main_dir = main_checkout(root)
-        if args.cmd == "status":  # the person's view, read only: no scope, no DB created, nothing written
+        if args.cmd == "status":
+            # The person's dashboard: core runs it as the `echo:status` trigger for `echo status`, whole project and
+            # read only. A task run may not ask for it (its scope is what it reads and changes); `show ID` is its view.
+            dashboard = os.environ.get("ECHO_TRIGGER") == "echo:status"
+            if os.environ.get(SCOPE_ENV) and not dashboard:
+                raise TaskError("status is the person's whole picture, not a task run's: `show ID` reads one task")
             if not (main_dir / "_echo/tasks/tasks.db").exists():
                 print("[]")
                 return 0

@@ -184,6 +184,7 @@ class StatusReporterTests(unittest.TestCase):
         self.assertNotIn("  #1 Finish: feature B", lines)  # one line per merge: no card as well
         release = next(i for i in data["in_dev"]["staging_report"]["items"] if i["id"] == f"#{rel}")
         self.assertEqual((release["title"], release["state"], release["detail"]), ("Release", "draft", "not released"))
+        self.assertNotIn(f"#{rel}", [i["id"] for i in data["in_work"]["items"]])  # matt-flow owns that card, once
         self.assertIn(f"    #{rel} Release", lines)
         self.assertIn("      draft: not released", lines)
         verbose = status_lib.render(data, verbose=True)
@@ -211,6 +212,7 @@ class StatusReporterTests(unittest.TestCase):
         lines, data = status(repo)
         release = next(i for i in data["in_dev"]["staging_report"]["items"] if i["id"] == f"#{rel}")
         self.assertEqual((release["state"], release["detail"]), ("blocked", "the tests fail at dev"))
+        self.assertNotIn(f"#{rel}", [i["id"] for i in data["in_work"]["items"]])  # matt-flow owns that card, once
         self.assertIn("      blocked: the tests fail at dev", lines)
 
 

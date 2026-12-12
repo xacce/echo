@@ -13,7 +13,7 @@ from echo_lib import bundles, local, triggers, versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
-from tests.helpers import git, make_git_dir
+from tests.helpers import git, make_git_dir, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 SESSION = local.hook_command("hook session")
@@ -80,6 +80,7 @@ class HookPlacementTests(unittest.TestCase):
             self.assertNotIn("UserPromptSubmit", data.get("hooks", {}), name)
         self.assertEqual(commands(read(self.root / ".claude/settings.json"), "SessionStart"), ["echo mine", SESSION])
 
+    @tags("disk-mid")
     def test_upgrade_removes_the_prompt_hook_and_keeps_session_and_foreign(self):
         # a project still on the old catalog: echo's SessionStart and UserPromptSubmit hooks, plus the project's own.
         prompt = local.hook_command("hook prompt")

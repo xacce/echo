@@ -8,9 +8,10 @@ from echo_lib.errors import EchoError, check_name, has_cyrillic
 from echo_lib import gitinfo
 from echo_lib.gitinfo import head_sha, verify_sha, worktree
 from echo_lib.project import Dictionary, Project
-from tests.helpers import make_git_dir, make_repo
+from tests.helpers import make_git_dir, make_repo, tags
 
 
+@tags("disk-low")
 class WorktreeTests(unittest.TestCase):
     """`gitinfo.worktree`: the checkout a command runs in, never the runner's ECHO_ROOT of the main checkout."""
 

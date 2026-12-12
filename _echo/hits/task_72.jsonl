@@ -9,3 +9,8 @@
 {"time": "2026-12-10T13:38:53+00:00", "sha": "b63b93ce1e3fc6c47ac1723037bc153396160071", "query": ["tags", "tests"], "found": [["*", "code"], ["*", "tests"], ["tasks.plan", null]]}
 {"time": "2026-12-10T13:40:45+00:00", "sha": "b63b93ce1e3fc6c47ac1723037bc153396160071", "query": ["upgrade", "bundle"], "found": [["bundles", null], ["bundles", "code"], ["knowledge", "code"], ["tasks.plan", null]]}
 {"time": "2026-12-10T13:40:50+00:00", "sha": "b63b93ce1e3fc6c47ac1723037bc153396160071", "areas": ["install"], "tags": [], "served": [["*", null], ["install", null]], "missing": []}
+{"time": "2026-12-12T11:34:24+00:00", "sha": "f9d51a39b17248a2cbe46b40c1b9574caa02753b", "areas": ["tasks", "triggers"], "tags": ["merge", "tests"], "served": [["*", null], ["*", "merge"], ["*", "tests"], ["tasks", null], ["triggers", null]], "missing": []}
+{"time": "2026-12-12T11:34:46+00:00", "sha": "f9d51a39b17248a2cbe46b40c1b9574caa02753b", "areas": ["tasks", "triggers"], "tags": [], "served": [["*", null], ["tasks", null], ["triggers", null]], "missing": []}
+{"time": "2026-12-12T11:34:54+00:00", "sha": "f9d51a39b17248a2cbe46b40c1b9574caa02753b", "areas": ["triggers"], "tags": ["merge", "tests"], "served": [["*", null], ["*", "merge"], ["*", "tests"], ["triggers", null]], "missing": []}
+{"time": "2026-12-12T11:35:18+00:00", "sha": "f9d51a39b17248a2cbe46b40c1b9574caa02753b", "areas": ["triggers"], "tags": ["code"], "served": [["*", null], ["*", "code"], ["triggers", null], ["triggers", "code"]], "missing": []}
+{"time": "2026-12-12T11:37:25+00:00", "sha": "f9d51a39b17248a2cbe46b40c1b9574caa02753b", "areas": ["knowledge"], "tags": ["code"], "served": [["*", null], ["*", "code"], ["knowledge", null], ["knowledge", "code"]], "missing": []}

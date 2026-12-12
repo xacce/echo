@@ -11,7 +11,7 @@ from catalog_lib.changes import set_text
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
-from tests.helpers import make_git_dir, make_repo
+from tests.helpers import make_git_dir, make_repo, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -190,6 +190,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.proj.tags().description("code"), "Our own meaning.")
 
 
+@tags("disk-mid")
 class ProjectInstallTests(unittest.TestCase):
     def test_install_with_bundles(self):
         repo = make_git_dir(self)

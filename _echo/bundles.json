@@ -33,7 +33,7 @@
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
    "file:knowledge/checks.md": "33010616c6be2ece",
    "file:knowledge/echo-failure.md": "a057f98022a3bb2e",
-   "file:scripts/catalog.py": "a32318f732b0924a",
+   "file:scripts/catalog.py": "038625b729de9537",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "0bc3a76cb74c409f",
    "file:scripts/catalog_lib/changes.py": "0f59e392e44b088b",
@@ -56,7 +56,7 @@
    "trigger:git:pre-commit checks/catalog_check.py": "bound",
    "trigger:git:pre-commit checks/catalog_knowledge_guard.py": "bound"
   },
-  "version": "13"
+  "version": "14"
  },
  "core": {
   "includes": [],

@@ -3,6 +3,7 @@
 """
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -219,9 +220,11 @@ def main(argv: list[str] | None = None) -> int:
               "`python _echo/echo.py bundle upgrade`", file=sys.stderr)
         return 1
     try:
-        # the worktree this script runs in (`gitinfo.worktree`): a slot's knowledge is the slot's, never the main
-        # checkout's; echo.py starts it in the project root it serves
-        return run(Project(gitinfo.worktree()), args)
+        # the project echo.py hands over (ECHO_PROJECT: `--root`, resolved), else the worktree this script runs in
+        # (`gitinfo.worktree`): a slot's knowledge is the slot's, and an explicit --root is the project it names,
+        # even when that directory is inside another repository. Direct checks keep the git toplevel.
+        root = os.environ.get("ECHO_PROJECT")
+        return run(Project(Path(root).resolve()) if root else Project(gitinfo.worktree()), args)
     except EchoError as e:
         print(f"echo: {e}", file=sys.stderr)
         return 1

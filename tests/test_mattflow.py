@@ -1841,11 +1841,9 @@ class MergeDevGitTests(unittest.TestCase):
         self.assertEqual(self.flow.lost_changes(self.task, self.repo), [])
 
 
-class MergeDevTests(unittest.TestCase):
-    """merge-dev's prepare, finish and what follows the merge, on stand-ins (the old shape: one merge-dev does it all;
-    one at a time is the key `dev`, the runner's: test_exclusion, MattFlowKeysTests); the tests run again
-    only when the merge changed the chain; dev moving during the finish comes in; a refusal goes back to the agent
-    only when the agent can fix it; after the merge the actuality, the event with the merge commit, the branch."""
+class FlowFixture:
+    """The flow on its stand-ins: the tasks, git, git_code, echo and subprocess stubs, and the test's
+    helpers; MergeDevTests and AfterMergeTests share them (a changed stub lives here once)."""
 
     def setUp(self):
         self.flow = f = load_flow()
@@ -1859,6 +1857,7 @@ class MergeDevTests(unittest.TestCase):
         self.others = []
         self.head, self.states, self.green, self.why, self.files = "aaa", ["OPEN"], True, None, []
         self.inside, self.brought, self.commit, self.trigger_code, self.fetch_code = [True], 0, "m1", 0, 0
+        self.release_code = 0  # `slots release`: 3 another reservation's or free, 1 a genuine failure
         f.tasks = self.tasks
         f.config = lambda: {}
         f.dev_branch = lambda: "develop"
@@ -1915,7 +1914,8 @@ class MergeDevTests(unittest.TestCase):
 
     def echo(self, *a, **k):
         self.runs.append(a)
-        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        code = self.release_code if a[:2] == ("slots", "release") else 0
+        return types.SimpleNamespace(returncode=code, stdout="", stderr="")
 
     def subprocess_run(self, cmd, **k):
         if cmd[0] == "git":  # fetching dev
@@ -1935,7 +1935,7 @@ class MergeDevTests(unittest.TestCase):
     def cleanup_stand_in(self):
         """after_merge's deletion seen alone: the steps before it done, both refs at the merged head, and a `git_code`
         whose refs the test moves (REFS) and whose deletions it makes fail."""
-        self.task["fields"].update(actuality=True, fired="m1", landed_head="h1")
+        self.task["fields"].update(actuality=True, fired="m1", merged_head="h1")
         self.flow.has_origin = lambda cwd: True
         self.refs = {"remote": "h1", "local": "h1"}
         self.push_code = self.update_code = 0
@@ -1982,13 +1982,21 @@ class MergeDevTests(unittest.TestCase):
         self.assertNotIn("merge", [c[2] for c in self.calls if c[0] == "section"])
         self.assertFalse(self.merged())
 
+
+class MergeDevTests(FlowFixture, unittest.TestCase):
+    """merge-dev's prepare, finish and what follows the merge, on stand-ins (the old shape: one merge-dev does it all;
+    one at a time is the key `dev`, the runner's: test_exclusion, MattFlowKeysTests); the tests run again
+    only when the merge changed the chain; dev moving during the finish comes in; a refusal goes back to the agent
+    only when the agent can fix it; after the merge the actuality, the event with the merge commit, the branch."""
+
     # --- finish ---
 
     def test_a_merge_that_changed_nothing_merges_without_tests(self):
         self.finish()
         self.assertEqual(self.tested, [])
         self.assertTrue(self.merged())
-        self.assertIn(("slots", "release", "--force"), self.runs)
+        self.assertIn(("slots", "release", "--force", "--expect-task", "merge8", "--expect-branch",
+                       "chain/login"), self.runs)
         self.assertIn(("field", "8", "slot", "--remove"), self.calls)  # it holds the lock no more
         # the event carries the PR's merge commit, not whatever dev's head is now
         self.assertEqual(self.triggered, [["trigger", "run", "echo:merged-dev", "--", "chain/login", "m1"]])
@@ -2151,7 +2159,8 @@ class MergeDevTests(unittest.TestCase):
         self.assertTrue(self.merged())
         self.assertEqual(self.moves(), [("move", "8", "open")])
         self.assertEqual(self.field("cleanup_attempts"), [1])
-        self.assertIn(("slots", "release", "--force"), self.runs)
+        self.assertIn(("slots", "release", "--force", "--expect-task", "merge8", "--expect-branch",
+                       "chain/login"), self.runs)
         self.assertNotIn(("field", "8", "slot", "--remove"), self.calls)  # a retry runs the release again
         self.assertEqual(self.triggered, [])  # after_merge is not reached
 
@@ -2192,6 +2201,7 @@ class MergeDevTests(unittest.TestCase):
         self.flow.after_merge(self.task, "https://x/pr/1")
         self.assertEqual(self.runs, [("tests", "merged", "chain/login", "--into", "develop")])
 
+    @tags("cpu-low")
     def test_the_event_is_written_down_before_the_branch_goes(self):
         self.flow.after_merge(self.task, "https://x/pr/1")
         sections = [c[3] for c in self.calls if c[:3] == ("section", "8", "merged-dev")]
@@ -2205,6 +2215,7 @@ class MergeDevTests(unittest.TestCase):
         section = [c for c in self.calls if c[:3] == ("section", "8", "merged-dev")][-1]
         self.assertIn("gh did not name the merge commit", section[3])
 
+    @tags("cpu-low")
     def test_no_merge_commit_and_no_fetch_fires_nothing_and_keeps_the_branch(self):
         self.commit, self.fetch_code = "", 1
         self.flow.has_origin = lambda cwd: True
@@ -2300,6 +2311,80 @@ class MergeDevTests(unittest.TestCase):
         self.flow.worktree_of = lambda branch: None  # the hold is gone: the retry deletes the branch
         self.assertTrue(self.flow.after_merge(self.task, "https://x/pr/1"))
         self.assertEqual(len(self.called("update-ref")), 1)
+
+    @tags("cpu-low")
+    def test_the_merged_head_is_deleted_not_the_attempted_one(self):
+        # a refused attempt recorded aaa; the PR was merged by hand at bbb: only bbb is ours to delete
+        self.cleanup_stand_in()
+        del self.task["fields"]["merged_head"]
+        self.task["fields"]["attempted_head"] = "aaa"
+        self.head = "bbb"  # the merge commit's second parent
+        self.refs = {"remote": "bbb", "local": "bbb"}
+        self.assertTrue(self.flow.after_merge(self.task, "https://x/pr/1"))
+        self.assertEqual((len(self.called("push")), len(self.called("update-ref"))), (1, 1))
+        self.assertEqual(self.field("merged_head"), ["bbb"])  # verified, kept for a later retry
+
+    @tags("cpu-low")
+    def test_a_ref_at_the_attempted_head_only_is_left(self):
+        self.cleanup_stand_in()
+        del self.task["fields"]["merged_head"]
+        self.task["fields"]["attempted_head"] = "aaa"
+        self.head = "bbb"
+        self.refs = {"local": "aaa"}  # never landed: bbb was merged
+        self.assertTrue(self.flow.after_merge(self.task, "https://x/pr/1"))
+        self.assertEqual(self.called("update-ref"), [])
+        self.assertIn("the local branch chain/login is at aaa", self.cleanup()[-1])
+
+    @tags("cpu-low")
+    def test_without_a_verifiable_merged_head_the_refs_are_left(self):
+        self.cleanup_stand_in()
+        del self.task["fields"]["merged_head"]
+        self.commit = ""  # gh cannot name the merge commit: what landed is unknowable
+        self.assertTrue(self.flow.after_merge(self.task, "https://x/pr/1"))
+        self.assertEqual((self.called("push"), self.called("update-ref")), ([], []))
+        self.assertIn("the chain's branch is left", self.cleanup()[-1])
+
+    @tags("cpu-low")
+    def test_a_left_remote_keeps_its_note_after_the_local_retry(self):
+        self.cleanup_stand_in()
+        self.refs = {"remote": "h2", "local": "h1"}  # moved remote, our local
+        self.update_code = 1
+        self.assertFalse(self.flow.after_merge(self.task, "https://x/pr/1"))
+        self.assertIn("origin/chain/login is at h2", self.cleanup()[-1])
+        self.update_code = 0
+        self.assertTrue(self.flow.after_merge(self.task, "https://x/pr/1"))
+        self.assertIn("origin/chain/login is at h2", self.cleanup()[-1])  # still said after the retry
+        self.assertEqual(len(self.field("cleanup_remote_left")), 1)
+
+    @tags("cpu-low")
+    def test_a_left_local_keeps_its_note_after_the_remote_retry(self):
+        self.cleanup_stand_in()
+        self.refs = {"remote": "h1", "local": "h2"}  # ours remote, moved local
+        self.push_code = 1
+        self.assertFalse(self.flow.after_merge(self.task, "https://x/pr/1"))
+        self.push_code = 0
+        self.assertTrue(self.flow.after_merge(self.task, "https://x/pr/1"))
+        self.assertIn("the local branch chain/login is at h2", self.cleanup()[-1])
+        self.assertEqual(len(self.field("cleanup_local_left")), 1)
+
+    @tags("cpu-low")
+    def test_a_reassigned_slot_after_a_cut_run_is_not_released(self):
+        self.task["fields"]["merged"] = True  # the merge landed; only the slot field is stale
+        self.release_code = 3  # another task's, or already free: `slots release` left it
+        self.finish()
+        self.assertIn(("field", "8", "slot", "--remove"), self.calls)  # our stale field goes
+        self.assertEqual(self.moves(), [])  # not retried: the slot is not ours any more
+        self.assertEqual(len(self.triggered), 1)  # the merge is finished
+
+    @tags("cpu-low")
+    def test_a_release_failing_for_another_reason_is_retried(self):
+        self.task["fields"]["merged"] = True
+        self.release_code = 1  # a dirty worktree we could not clean, a lock: ours to try again
+        self.finish()
+        self.assertEqual(self.moves(), [("move", "8", "open")])
+        self.assertEqual(self.field("cleanup_attempts"), [1])
+        self.assertNotIn(("field", "8", "slot", "--remove"), self.calls)
+        self.assertEqual(self.triggered, [])  # after_merge waits
 
     # --- prepare, the script session, finish-merge ---
 
@@ -2428,18 +2513,13 @@ class MergeDevTests(unittest.TestCase):
         self.assertEqual((taken, self.brought), ([], 0))
 
 
-class AfterMergeTests(unittest.TestCase):
-    """post-merge-tests #9 and land #10 after merge-dev #8 (fields post_merge, land), on MergeDevTests' stand-ins: red or
-    conflicts go back to merge-dev and open both again; retries and the attempts are theirs; land merges the tested
-    commit and does what follows."""
-
-    setUp_stand_ins = MergeDevTests.setUp
-    git, bring_dev, merge_pr, echo, subprocess_run, moves, git_code, failing_code = (
-        MergeDevTests.git, MergeDevTests.bring_dev, MergeDevTests.merge_pr, MergeDevTests.echo,
-        MergeDevTests.subprocess_run, MergeDevTests.moves, MergeDevTests.git_code, MergeDevTests.failing_code)
+class AfterMergeTests(FlowFixture, unittest.TestCase):
+    """post-merge-tests #9 and land #10 after merge-dev #8 (fields post_merge, land), on the flow's stand-ins:
+    red or conflicts go back to merge-dev and open both again; retries and the attempts are theirs; land merges the
+    tested commit and does what follows."""
 
     def setUp(self):
-        self.setUp_stand_ins()
+        super().setUp()
         self.task["fields"].update(post_merge=9, land=10, before="aaa", merge_head="aaa")
         self.task["type"] = "merge-dev"
         self.post = {"id": 9, "type": "post-merge-tests", "status": "work", "deps": [8], "sections": [],
@@ -2559,7 +2639,8 @@ class AfterMergeTests(unittest.TestCase):
         self.assertEqual(merged, [(8, Path(self.slot), "https://x/pr/1")])  # merge-dev's result, its slot
         self.assertEqual(self.field(8, "merged"), [True])
         self.assertIn(("field", "8", "slot", "--remove"), self.calls)
-        self.assertIn(("slots", "release", "--force"), self.runs)
+        self.assertIn(("slots", "release", "--force", "--expect-task", "merge8", "--expect-branch",
+                       "chain/login"), self.runs)
         self.assertIn(("tests", "merged", "chain/login", "--into", "develop", "--conflicts"), self.runs)  # merge-dev's
         self.assertEqual(self.field(10, "fired"), ["m1"])  # the steps after the merge are land's
         self.assertEqual(self.moves(), [("move", "10", "done")])
@@ -2607,6 +2688,7 @@ class AfterMergeTests(unittest.TestCase):
         self.run_land()
         self.assertEqual(self.moves()[0][:3], ("move", "10", "blocked"))
 
+    @tags("cpu-low")
     def test_a_land_cut_short_does_only_what_is_left(self):
         self.task["fields"]["merged"] = True
         self.land["fields"].update(actuality=True)
@@ -2633,11 +2715,12 @@ class AfterMergeTests(unittest.TestCase):
     def test_the_retry_deletes_the_branch_and_settles_the_note(self):
         self.flow.git_code = self.failing_code("update-ref", "-d")
         self.run_land()
-        self.flow.git = self.git  # the retry: merged already, the deletion works now
+        self.flow.git_code = self.git_code  # the retry: merged already, the deletion works now
         self.flow.run_land(10)
         self.assertIn(("section", "10", "cleanup", "--remove"), self.calls)
         self.assertIn(("move", "10", "done"), self.moves())
         self.assertEqual(self.runs.count(("tests", "merged", "chain/login", "--into", "develop")), 1)  # not again
+        self.assertEqual(len([a for a in self.gits if a[:1] == ("update-ref",)]), 2)  # failed once, then deleted
 
     @tags("cpu-low")
     def test_the_fifth_cleanup_failure_blocks_land(self):
@@ -2656,7 +2739,8 @@ class AfterMergeTests(unittest.TestCase):
         self.assertEqual(self.field(8, "merged"), [True])
         self.assertEqual(self.moves(), [("move", "10", "open")])
         self.assertEqual(self.field(10, "cleanup_attempts"), [1])
-        self.assertIn(("slots", "release", "--force"), self.runs)
+        self.assertIn(("slots", "release", "--force", "--expect-task", "merge8", "--expect-branch",
+                       "chain/login"), self.runs)
         self.assertNotIn(("field", "8", "slot", "--remove"), self.calls)  # kept for the retry
         self.assertEqual(self.field(10, "fired"), [])  # after_merge is not reached
 
@@ -2671,6 +2755,26 @@ class AfterMergeTests(unittest.TestCase):
         self.flow.run_land(10)
         self.assertIn(("field", "8", "slot", "--remove"), self.calls)
         self.assertIn(("move", "10", "done"), self.moves())
+
+    @tags("cpu-low")
+    def test_a_reassigned_slot_is_not_released_and_land_finishes(self):
+        self.task["fields"]["merged"] = True  # the merge landed; only the slot field is stale
+        self.release_code = 3
+        self.post["status"] = "done"
+        self.flow.run_land(10)
+        self.assertIn(("field", "8", "slot", "--remove"), self.calls)
+        self.assertIn(("move", "10", "done"), self.moves())  # the slot is another task's: not ours to wait for
+
+    @tags("cpu-low")
+    def test_a_release_failure_for_another_reason_keeps_land_open(self):
+        self.task["fields"]["merged"] = True
+        self.release_code = 1
+        self.post["status"] = "done"
+        self.flow.run_land(10)
+        self.assertEqual(self.moves(), [("move", "10", "open")])
+        self.assertEqual(self.field(10, "cleanup_attempts"), [1])
+        self.assertNotIn(("field", "8", "slot", "--remove"), self.calls)
+        self.assertEqual(self.field(10, "fired"), [])  # after_merge waits
 
 
 def load_refresh():

@@ -87,7 +87,11 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   `--delete-branch`). gh's local delete of the chain's branch fails while the slot holds it: that failure alone is
   tolerated once the PR is merged, the merge's steps delete the branch; any other failure after the merge is not a
   refused merge but the note `cleanup`, and the merge's steps retry the deletion (5 attempts, then blocked; the merge
-  stands). The repository must allow merge commits (a repository setting), and before the next owner check
+  stands). A deletion touches a ref only at the head the PR really went in at (the merge commit's second parent,
+  verified on a resume): origin goes with a lease, the local ref with a guarded `update-ref -d`. A ref that moved on
+  is left and written down, and a merge head that cannot be verified leaves its refs for a person; gh's own
+  `--delete-branch` runs inside gh and is not leased. The repository must allow merge commits (a repository
+  setting), and before the next owner check
   "require linear history" must be off and no merge queue required on dev and on `chain/*` (the owner check's PR is
   merged into the chain first, in `accept`): the migration says so, and such a refusal, like a permission or a
   review, goes to a person at once (blocked). A merge queue refuses `--delete-branch` before merging (gh cannot do
@@ -121,9 +125,10 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
     tests run again first, an attempt), push, the merge commit with `--match-head-commit` and `--delete-branch`
     (gh's local delete of the branch merge-dev's slot holds tolerated as above; a dev with linear history or a merge
     queue refuses the merge for a person, and a chain with either fails earlier, in `accept`), the refusals and
-    retries above (counted on land), then merge-dev's slot freed (a failure keeps it for the retry), `run tests
-    merged`, `echo:merged-dev`, the branch deleted (each ref only while it still points at the head the merge
-    landed; a failure reopens land for it). A land cut short or blocked runs again when moved to open, only what is
+    retries above (counted on land), then merge-dev's slot freed (the release names the reservation it expects, so a
+    slot re-reserved after a cut run is left alone; a genuine failure keeps it for the retry), `run tests merged`,
+    `echo:merged-dev`, the branch deleted (each ref only while it still points at the head the merge landed; a
+    failure reopens land for it). A land cut short or blocked runs again when moved to open, only what is
     left. Land is the chain's root: `run tasks release <land id>`.
   - Chains planned before (no field `land`) keep their single merge-dev, which still does it all in its finish
     (`finish-merge` stays for it) and holds `dev` too.

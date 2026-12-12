@@ -54,6 +54,11 @@ class BuildTests(Tmp):
         with self.assertRaisesRegex(EchoError, "not part of a unit"):
             build.shipped(units.read(d), set())
 
+    def test_a_directory_left_with_only_bytecode_is_skipped(self):
+        d = unit_dir(self.tmp, {"name": "x"}, {"src/m.py": "x = 1\n", "files/scripts/__pycache__/m.cpython-314.pyc": "",
+                                               "files/old.pyc": ""})
+        self.assertEqual([r for r, _ in build.shipped(units.read(d), set())], ["py/echo_ext/x/m.py", "unit.json"])
+
     def test_a_built_artifact_verifies_to_its_hash(self):
         d = unit_dir(self.tmp, {"name": "x"}, {"src/__init__.py": "", "src/m.py": "def f(api, argv):\n    return 0\n"})
         u = units.read(d)

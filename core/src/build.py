@@ -70,6 +70,8 @@ def shipped(unit: units.Unit, dirs: set[str]) -> list[tuple[str, Path]]:
             out += list(_walk(entry, "migrate"))
         elif name in dirs and entry.is_dir():
             out += list(_walk(entry, name))
+        elif entry.is_dir() and not any(_walk(entry, name)):
+            continue  # holds only what is never built (__pycache__, *.pyc): a leftover of removed sources
         else:
             raise EchoError(f"{entry}: not part of a unit (src/, migrate/, changes/, tests/, unit.json, or the dir "
                             f"of a data point: {', '.join(sorted(dirs)) or 'none here'})")

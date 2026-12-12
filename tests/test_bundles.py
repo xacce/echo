@@ -224,7 +224,7 @@ class ProjectInstallTests(unittest.TestCase):
         record["compress"]["version"] = version("compress")
         record["slots"]["version"] = "17"
         (repo / "_echo/bundles.json").write_text(json.dumps(record), encoding="utf-8")
-        with self.assertRaisesRegex(bundles.BundleConflict, "slots 18"):
+        with self.assertRaisesRegex(bundles.BundleConflict, "slots 19"):
             bundles.upgrade(Project(repo), SOURCE / "bundles", ["compress"])
         record["slots"]["version"] = version("slots")
         (repo / "_echo/bundles.json").write_text(json.dumps(record), encoding="utf-8")

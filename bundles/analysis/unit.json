@@ -1,0 +1,47 @@
+{
+ "name": "analysis",
+ "description": "LLM code analysis by profile: scripts split the code into units, agents return strict JSONL, a script validates and merges it; pr open refuses while a blocking problem sits on a changed line.",
+ "api": 1,
+ "requires": {"agents": ">=1", "catalog": ">=1", "pr": ">=1"},
+ "exports": {"modules": ["analysis"]},
+ "commands": {"run": "cli:run", "split": "cli:split", "merge": "cli:merge", "profiles": "cli:profiles"},
+ "points": {
+  "profiles": {"mode": "data", "dir": "analysis-profiles",
+               "description": "Analysis profiles: analysis-profiles/<name>.md (the agent's prompt) and <name>.json (grades, kinds, sources, returns_kinds, guidance) of one unit; a name is given by one unit only."}
+ },
+ "contrib": {
+  "pr:before": [{"id": "gate", "run": "gate:gate"}]
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {
+              "analyses": {"type": "array", "default": [],
+                           "description": "what to analyse: profile, paths (and exclude, models, notes, block: the grades that refuse a PR, default [\"A\"])",
+                           "items": {"type": "object", "additionalProperties": false, "required": ["profile", "paths"],
+                                     "properties": {
+                                      "name": {"type": "string"},
+                                      "profile": {"type": "string"},
+                                      "paths": {"type": "array", "items": {"type": "string"}},
+                                      "exclude": {"type": "array", "items": {"type": "string"}},
+                                      "models": {"$ref": "#/$defs/models"},
+                                      "notes": {"type": "string"},
+                                      "block": {"type": "array", "items": {"type": "string"}}
+                                     }}},
+              "models": {"$ref": "#/$defs/models",
+                         "default": [{"backend": "claude", "model": "haiku"},
+                                     {"backend": "opencode", "model": "opencode-go/deepseek-v4.1-flash"}],
+                         "description": "the agents every unit of code is given to, each analysis' own models first"},
+              "max_lines": {"type": "integer", "minimum": 1, "default": 1500, "description": "lines of code one agent job reads"},
+              "parallel": {"type": "integer", "minimum": 1, "default": 8, "description": "agent jobs at once"},
+              "retries": {"type": "integer", "minimum": 0, "default": 2, "description": "runs again of a job that failed or wrote broken output"},
+              "timeout": {"type": ["integer", "null"], "minimum": 1, "default": null, "description": "seconds one job may run; a timed-out job is not run again and the run is not trusted"}
+             },
+             "$defs": {"models": {"type": "array",
+                                  "items": {"type": "object", "additionalProperties": false, "required": ["backend", "model"],
+                                            "properties": {"backend": {"type": "string"}, "model": {"type": "string"},
+                                                           "effort": {"type": "string"}}}}}}
+ },
+ "data": {
+  "runs": {"scope": "clone", "kind": "scratch", "format": 1}
+ }
+}

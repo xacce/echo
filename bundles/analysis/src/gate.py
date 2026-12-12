@@ -1,28 +1,17 @@
-"""PR gate: run the analyses of _echo/analysis.json on the files changed since the PR base, block on problems.
+"""PR gate (pr:before): run the analyses on the files the PR changed since its base, refuse on blocking problems.
 
-Runs on `echo:pre-pr` (pr open). A problem blocks when its grade is in the analysis' `block` list (default ["A"])
-and its line, or one of its `returns` exits, is a line the PR added or changed. Problems on untouched lines are
-in the report only. A run that cannot be trusted (agent failed, no output, working tree changed) blocks too.
-Output follows the check contract: exit 0 = pass, otherwise one line per problem, `path:line: GRADE KIND: why`,
-then the profile's `guidance` for the kinds found (the `_` note first, each kind once).
+A problem blocks when its grade is in the analysis' `block` list (default ["A"]) and its line, or one of its
+`returns` exits, is a line the PR added or changed. Problems on untouched lines are in the report only. A run that
+cannot be trusted (agent failed, no output, working tree changed) refuses too. The refusal: one line per problem,
+`path:line: GRADE KIND: why`, then the profile's `guidance` for the kinds found (the `_` note first, each kind once),
+then where the full report is. Runs in the worktree `pr open` runs in; turn it off with local's
+`disable: ["analysis:gate"]`.
 """
-import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # _echo/: echo_lib of the checkout the check is in
-from echo_lib import gitinfo  # noqa: E402
-
-if not hasattr(gitinfo, "worktree"):  # a bundle newer than the core: say what to do, never a traceback
-    print("echo's core is older than this bundle: `python echo.py install <project>` first, then "
-          "`python _echo/echo.py bundle upgrade`")
-    sys.exit(1)
-
-ROOT = gitinfo.worktree()  # the worktree this check runs in, never a runner's ECHO_ROOT of the main checkout
-sys.path.insert(0, str(ROOT / "_echo" / "scripts"))
-import analysis  # noqa: E402
+from . import analysis
 
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
@@ -66,36 +55,21 @@ def guidance(schema: dict, problems: list[dict]) -> list[str]:
     return [""] + ([g["_"]] if "_" in g else []) + [f"{k}: {g[k]}" for k in kinds] + [""]
 
 
-def pr_base(root: Path) -> str:
-    if os.environ.get("ECHO_PR_BASE"):
-        return os.environ["ECHO_PR_BASE"]
-    import pr
-    return pr.base(root, fetch=False)
-
-
-def main() -> int:
+def gate(api, payload) -> None:
+    root, base = api.project.root, payload["base"]
     try:
-        cfg = analysis.load_config(ROOT)
-        base = pr_base(ROOT)
-        changed = changed_lines(ROOT, base)
+        cfg = analysis.config(api)
+        changed = changed_lines(root, base)
         out = []
-        for res in analysis.run(ROOT, base=base):
+        for res in analysis.run(api, base=base):
             a = next(x for x in cfg["analyses"] if x["name"] == res["name"])
-            report = Path(res["dir"]) / "report.md"
             lines = [f"{res['name']}: run not trusted: {e}" for e in res["errors"]]
             found = blocking(res["problems"], changed, a.get("block", ["A"]))
             lines += [f"{p['path']}:{p['line']}: {p['grade']} {p['kind']}: {p['why']}" for p in found]
-            lines += guidance(analysis.find_profile(a["profile"], ROOT)[1], found)
+            lines += guidance(res["schema"], found)
             if lines:
-                out += lines + [f"{res['name']}: full report {report.as_posix()}"]
+                out += lines + [f"{res['name']}: full report {(Path(res['dir']) / 'report.md').as_posix()}"]
     except analysis.AnalysisError as e:
-        print(f"analysis gate: {e}")
-        return 1
+        raise api.Refuse(f"analysis gate: {e}")
     if out:
-        print("\n".join(out))
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+        raise api.Refuse("\n".join(out))

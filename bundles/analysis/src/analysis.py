@@ -1,54 +1,39 @@
-"""LLM code analysis: split the code into units, run agents on every unit, validate and merge their JSONL.
+"""LLM code analysis: split the code into units, run agents on every unit, validate and merge their JSONL (exported).
 
-    python _echo/echo.py run analysis run [--only NAME ...] [--changed-from BASE] [--out DIR]
-    python _echo/echo.py run analysis split --paths P [P ...] [--max-lines N]
-    python _echo/echo.py run analysis merge --profile NAME --out DIR INPUT.jsonl [...]
-    python _echo/echo.py run analysis profiles
+    python _echo/client/echo.py analysis run [--only NAME ...] [--changed-from BASE] [--out DIR]
+    python _echo/client/echo.py analysis split --paths P [P ...] [--max-lines N]
+    python _echo/client/echo.py analysis merge --profile NAME --out DIR INPUT.jsonl [...]
+    python _echo/client/echo.py analysis profiles
 
-`run` takes every analysis from the project config `_echo/analysis.json` (see the analysis-gate knowledge):
-which profile, on which paths, by which models. Steps, all scripts except the agent:
+`run` takes every analysis of the unit's settings (`configure.analysis` of `_echo/local/unit.json`): which profile,
+on which paths, by which models. Steps, all scripts except the agent:
 
 1. split: source files in scope -> units. Unit = module (nearest dir with a build manifest), chunked and packed
-   to `max_lines`. With --changed-from only files changed since BASE are in scope.
-2. agents: one job per unit per model (agents bundle). Message: SCOPE, OWN (the unit's files), OUT, NOTES.
+   to `max_lines`. With a base only files changed since it are in scope.
+2. agents: one job per unit per model (the agents unit's `batch`). Message: SCOPE, OWN (the unit's files), OUT, NOTES.
 3. merge: every record is validated against the profile schema and the source; invalid records are rejected
    and listed, never fixed. Models are united: same location -> the higher grade wins.
-   A job whose agent failed, wrote no summary or mostly invalid records runs again (`retries`, default 2).
-   A job that hit its `timeout` (optional, none by default) is not run again: the run is not
-   trusted and the gate blocks the PR.
+   A job whose agent failed, wrote no summary or mostly invalid records runs again (`retries`).
+   A job that hit its `timeout` (none by default) is not run again: the run is not trusted and the gate refuses.
 
 Profile = `<name>.md` (the agent prompt) + `<name>.json` (grades, kinds, sources; optional `guidance`: advice per kind
-that the gate prints, `_` = the general note), looked up in
-`_echo/analysis/profiles/` (project) first, then `_echo/scripts/analysis_profiles/` (bundled).
-Run output (outside the repo, so agents never see earlier reports): DIR/<analysis>/{report.md, merged.jsonl,
-units.json, <unit>@<model>.jsonl, <unit>@<model>.log}.
+that the gate prints, `_` = the general note): files of the point analysis:profiles (dir `analysis-profiles/`) of
+any unit, the project's own in `_echo/local/analysis-profiles/`. A name is one unit's: two units giving it is an
+error (replace a profile with local's `override`).
+Run output lies in the clone store `runs` (outside the worktree, so agents never see earlier reports):
+<run>/<analysis>/{report.md, merged.jsonl, units.json, <unit>@<model>.jsonl, <unit>@<model>.log}.
 """
-import argparse
 import fnmatch
 import json
 import os
 import re
 import subprocess
-import sys
-import tempfile
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # _echo/: echo_lib
-import agents  # noqa: E402
-from echo_lib import gitinfo  # noqa: E402
+from echo_ext.agents import run as agents
 
-if not hasattr(gitinfo, "worktree"):  # a bundle newer than the core: say what to do, never a traceback
-    print("echo's core is older than this bundle: `python echo.py install <project>` first, then "
-          "`python _echo/echo.py bundle upgrade`", file=sys.stderr)
-    raise SystemExit(1)
-
-ROOT = gitinfo.worktree()  # the checkout this run analyses, never a caller's ECHO_ROOT
-CONFIG = "_echo/analysis.json"
-PROFILE_DIRS = ("_echo/analysis/profiles", "_echo/scripts/analysis_profiles")
-DEFAULT_MODELS = [{"backend": "claude", "model": "haiku"},
-                  {"backend": "opencode", "model": "opencode-go/deepseek-v4.1-flash"}]
+PROFILES = "analysis:profiles"
 
 MANIFESTS = ("*.asmdef", "*.csproj", "*.fsproj", "package.json", "Cargo.toml", "go.mod", "pyproject.toml",
              "setup.py", "pom.xml", "build.gradle", "build.gradle.kts", "CMakeLists.txt", "*.gemspec", "mix.exs",
@@ -76,33 +61,41 @@ class AnalysisError(Exception):
 
 # ---------- config and profiles
 
-def load_config(root: Path = ROOT) -> dict:
-    p = root / CONFIG
-    if not p.exists():
-        raise AnalysisError(f"no {CONFIG}: the project config says what to analyse (see the analysis-gate knowledge)")
-    cfg = json.loads(p.read_text(encoding="utf-8-sig"))
-    if not cfg.get("analyses"):
-        raise AnalysisError(f"{CONFIG}: 'analyses' is empty")
+def config(api) -> dict:
+    """The unit's settings with every analysis named; refuses when nothing is configured."""
+    cfg = api.settings
+    if not cfg["analyses"]:
+        raise AnalysisError("no analyses: say what to analyse in `configure.analysis.analyses` of "
+                            "_echo/local/unit.json (see the analysis knowledge)")
+    analyses = []
     for a in cfg["analyses"]:
-        if not a.get("profile") or not a.get("paths"):
-            raise AnalysisError(f"{CONFIG}: every analysis needs 'profile' and 'paths'")
-        a.setdefault("name", a["profile"])
-    return cfg
+        if not a["paths"]:
+            raise AnalysisError(f"analysis {a.get('name', a['profile'])!r}: 'paths' is empty")
+        analyses.append({"name": a["profile"], **a})
+    return {**cfg, "analyses": analyses}
 
 
-def find_profile(name: str, root: Path = ROOT) -> tuple[Path, dict]:
-    for d in PROFILE_DIRS:
-        md, js = root / d / f"{name}.md", root / d / f"{name}.json"
-        if md.exists() and js.exists():
-            return md, json.loads(js.read_text(encoding="utf-8-sig"))
-    raise AnalysisError(f"profile {name!r} not found (needs {name}.md and {name}.json in {' or '.join(PROFILE_DIRS)})")
+def profiles(api) -> dict[str, tuple[Path, Path]]:
+    """name -> (prompt .md, schema .json) of every complete profile the set gives."""
+    found: dict[str, dict] = {}
+    for cid, path in api.point(PROFILES).files():
+        if path.suffix not in (".md", ".json") or path.parent.name != "analysis-profiles":
+            continue
+        unit = cid.split(":", 1)[0]
+        by = found.setdefault(path.stem, {"unit": unit})
+        if by["unit"] != unit:
+            raise AnalysisError(f"profile {path.stem!r} is given by both {by['unit']} and {unit}: a profile is one "
+                                f"unit's (replace one with local's override)")
+        by[path.suffix] = path
+    return {n: (f[".md"], f[".json"]) for n, f in sorted(found.items()) if ".md" in f and ".json" in f}
 
 
-def list_profiles(root: Path = ROOT) -> list[str]:
-    names = set()
-    for d in PROFILE_DIRS:
-        names |= {p.stem for p in (root / d).glob("*.json") if (root / d / f"{p.stem}.md").exists()}
-    return sorted(names)
+def find_profile(api, name: str) -> tuple[Path, dict]:
+    p = profiles(api).get(name)
+    if p is None:
+        raise AnalysisError(f"profile {name!r} not found: it needs analysis-profiles/{name}.md and {name}.json of "
+                            f"one unit (the project's: _echo/local/analysis-profiles/)")
+    return p[0], json.loads(p[1].read_text(encoding="utf-8-sig"))
 
 
 # ---------- split
@@ -378,24 +371,25 @@ def _failure(code: int) -> str:
     return "timed out" if code == agents.TIMEOUT_CODE else f"agent exit code {code}"
 
 
-def run_one(root: Path, cfg: dict, a: dict, out: Path, base: str | None = None) -> dict:
-    """Run one analysis of the config. Returns {"name", "dir", "units", ...merge result} with "errors" holding
-    every reason the run cannot be trusted (agent failed, no output, working tree changed)."""
-    prompt, schema = find_profile(a["profile"], root)
+def run_one(api, cfg: dict, a: dict, out: Path, base: str | None = None) -> dict:
+    """Run one analysis of the config in the worktree the command runs in. Returns {"name", "dir", "units",
+    ...merge result} with "errors" holding every reason the run cannot be trusted (agent failed, no output, working
+    tree changed)."""
+    root = api.project.root
+    prompt, schema = find_profile(api, a["profile"])
     only = changed_files(root, base) if base else None
     files = select(root, a["paths"], a.get("exclude", ()), only)
     d = out / _slug(a["name"])
     d.mkdir(parents=True, exist_ok=True)
-    units = split(root, files, int(cfg.get("max_lines", 1500)))
+    units = split(root, files, cfg["max_lines"])
     (d / "units.json").write_text(json.dumps(units, indent=1), encoding="utf-8")
-    res = {"name": a["name"], "dir": str(d), "units": units}
+    res = {"name": a["name"], "dir": str(d), "units": units, "schema": schema}
     if not units:
         return {**res, "problems": [], "findings": [], "keeps": [], "rejected": [], "errors": [],
                 "total": dict.fromkeys(TYPES["summary"], 0)}
-    models = a.get("models") or cfg.get("models") or DEFAULT_MODELS
     jobs, own = [], {}
     for u in units:
-        for mdl in models:
+        for mdl in a.get("models") or cfg["models"]:
             jid = f"{u['name']}@{_slug(mdl['model'])}"
             own[jid] = set(u["files"])
             msg = (f"Execute the task below.\nSCOPE: {' '.join(a['paths'])}\nOWN:\n"
@@ -403,9 +397,9 @@ def run_one(root: Path, cfg: dict, a: dict, out: Path, base: str | None = None) 
                    + f"\nOUT: {(d / (jid + '.jsonl')).as_posix()}\nNOTES: {a.get('notes', '')}")
             jobs.append({"id": jid, "backend": mdl["backend"], "model": mdl["model"], "effort": mdl.get("effort"),
                          "prompt_file": str(prompt), "message": msg, "cwd": str(root),
-                         "timeout": cfg.get("timeout"), "log": str(d / f"{jid}.log")})
-    results, left = agents.batch(jobs, int(cfg.get("parallel", 8)), str(root))
-    for attempt in range(1, int(cfg.get("retries", 2)) + 1):
+                         "timeout": cfg["timeout"], "log": str(d / f"{jid}.log")})
+    results, left = agents.batch(api, jobs, cfg["parallel"], str(root))
+    for attempt in range(1, cfg["retries"] + 1):
         redo = [j for j, r in zip(jobs, results) if _broken(root, schema, d, j, r, own)]
         if not redo:
             break
@@ -414,7 +408,7 @@ def run_one(root: Path, cfg: dict, a: dict, out: Path, base: str | None = None) 
                 p = d / f"{j['id']}{ext}"
                 if p.exists():
                     p.replace(d / f"{j['id']}.try{attempt}{ext}")
-        again, more = agents.batch(redo, int(cfg.get("parallel", 8)), str(root))
+        again, more = agents.batch(api, redo, cfg["parallel"], str(root))
         by_id = {r["id"]: r for r in again}
         results = [by_id.get(r["id"], r) for r in results]
         left = sorted(set(left) | set(more))
@@ -428,55 +422,19 @@ def run_one(root: Path, cfg: dict, a: dict, out: Path, base: str | None = None) 
     return {**res, **m}
 
 
-def run(root: Path = ROOT, only_names=None, base: str | None = None, out: Path | None = None) -> list[dict]:
-    cfg = load_config(root)
-    out = out or Path(tempfile.gettempdir()) / "echo-analysis" / f"{_slug(root.name)}-{time.strftime('%Y%m%d-%H%M%S')}"
-    return [run_one(root, cfg, a, out, base) for a in cfg["analyses"] if not only_names or a["name"] in only_names]
+def run_dir(api) -> Path:
+    """A new directory of the clone store `runs` for one run: the worktree's name and the time."""
+    base = api.store("runs").path / f"{_slug(api.project.root.name)}-{time.strftime('%Y%m%d-%H%M%S')}"
+    d, n = base, 1
+    while d.exists():
+        n += 1
+        d = base.with_name(f"{base.name}-{n}")
+    d.mkdir(parents=True)
+    return d
 
 
-def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="analysis")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    r = sub.add_parser("run", help="run the analyses of _echo/analysis.json")
-    r.add_argument("--only", nargs="*")
-    r.add_argument("--changed-from", metavar="BASE")
-    r.add_argument("--out")
-    s = sub.add_parser("split", help="print the units for paths")
-    s.add_argument("--paths", nargs="+", required=True)
-    s.add_argument("--exclude", nargs="*", default=[])
-    s.add_argument("--max-lines", type=int, default=1500)
-    g = sub.add_parser("merge", help="validate and merge JSONL files")
-    g.add_argument("--profile", required=True)
-    g.add_argument("--out", required=True)
-    g.add_argument("inputs", nargs="+")
-    sub.add_parser("profiles", help="list the available profiles")
-    a = ap.parse_args(argv)
-    try:
-        if a.cmd == "profiles":
-            print("\n".join(list_profiles()))
-            return 0
-        if a.cmd == "split":
-            print(json.dumps(split(ROOT, select(ROOT, a.paths, a.exclude), a.max_lines), indent=1))
-            return 0
-        if a.cmd == "merge":
-            _, schema = find_profile(a.profile)
-            m = merge(ROOT, schema, [Path(p) for p in a.inputs])
-            Path(a.out).mkdir(parents=True, exist_ok=True)
-            (Path(a.out) / "report.md").write_text(report(m, a.profile, schema["grades"]), encoding="utf-8")
-            print(f"problems={len(m['problems'])} findings={len(m['findings'])} rejected={len(m['rejected'])}")
-            return 1 if m["rejected"] or m["errors"] else 0
-        bad = False
-        for res in run(ROOT, a.only, a.changed_from, Path(a.out) if a.out else None):
-            print(f"{res['name']}: problems={len(res['problems'])} findings={len(res['findings'])} "
-                  f"rejected={len(res['rejected'])} report={res['dir']}/report.md")
-            for e in res["errors"]:
-                print(f"  error: {e}")
-            bad |= bool(res["errors"])
-        return 1 if bad else 0
-    except AnalysisError as e:
-        print(f"analysis: {e}", file=sys.stderr)
-        return 2
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+def run(api, only_names=None, base: str | None = None, out: Path | None = None) -> list[dict]:
+    """Every analysis of the settings (or the named ones) on the worktree the command runs in."""
+    cfg = config(api)
+    out = out or run_dir(api)
+    return [run_one(api, cfg, a, out, base) for a in cfg["analyses"] if not only_names or a["name"] in only_names]

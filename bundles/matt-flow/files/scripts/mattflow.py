@@ -494,6 +494,12 @@ def worktree_of(branch: str) -> Path | None:
     return None
 
 
+def merge_slot_name(chain: str) -> str:
+    """The reservation of a chain's merge slot: named by the chain, not by a task, so the merge-dev task, the task it
+    hands the merge to (`resolved_by`) and land all reserve, find and free the same one."""
+    return f"merge-{chain}"
+
+
 def slot_for(task_name: str, branch: str, base: str) -> Path | str:
     """The folder holding `branch` (reserving a slot when none does); a str says why to wait."""
     clear_left_syncs()  # a dropped sync's folder would hold the chain's branch for the chain's next steps
@@ -1797,7 +1803,7 @@ def prepare_merge(data: dict) -> dict:
         return script_session(task, root(), retry.get("why", "after the merge"), wait)
     if pr_state(url) == "MERGED":  # by a person, or by an earlier finish cut short
         return script_session(task, root(), retry.get("why", "the PR is merged already"), wait)
-    cwd = slot_for(f"merge{task['id']}", chain, dev_branch())
+    cwd = slot_for(merge_slot_name(chain), chain, dev_branch())
     if isinstance(cwd, str):
         return {"wait": cwd}
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
@@ -1996,15 +2002,16 @@ def free_slot(task: dict) -> bool:
         return True
     code = 0
     if Path(slot).exists():
-        r = echo("slots", "release", "--force", "--expect-task", f"merge{task['id']}", "--expect-branch",
-                 task["fields"]["chain"], cwd=Path(slot), check=False)
+        chain = task["fields"]["chain"]
+        r = echo("slots", "release", "--force", "--expect-task", merge_slot_name(chain), "--expect-branch", chain,
+                 cwd=Path(slot), check=False)
         code = r.returncode
+    held = worktree_of(task["fields"]["chain"])
+    if held is not None and os.path.normcase(str(held)) == os.path.normcase(str(Path(slot))):
+        return False  # the slot still holds the chain's branch: not freed, whatever the release said
     if code == 3:  # not our reservation any more (a reassigned slot, or one already free): our field is stale
         tasks("field", str(task["id"]), "slot", "--remove")
         return True
-    held = worktree_of(task["fields"]["chain"])
-    if held is not None and os.path.normcase(str(held)) == os.path.normcase(str(Path(slot))):
-        return False
     if code:  # a genuine release failure (a dirty worktree, a lock): retried
         return False
     tasks("field", str(task["id"]), "slot", "--remove")
@@ -2464,7 +2471,7 @@ def prepare_after(data: dict) -> dict:
     _, url = chain_pr(merge)
     cwd: Path | str = root()
     if not landed(merge, url):
-        cwd = slot_for(f"merge{merge['id']}", chain, dev_branch())
+        cwd = slot_for(merge_slot_name(chain), chain, dev_branch())
         if isinstance(cwd, str):
             return {"wait": cwd}
         if merge["fields"].get("slot") != str(cwd):

@@ -79,7 +79,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "5e0505193752eb6b",
-   "file:scripts/mattflow.py": "72f62eed38b8fb30",
+   "file:scripts/mattflow.py": "3c80e43b18880114",
    "file:scripts/mattflow_tests.py": "6ab71833c8139503",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "f598b61e9268c928",
@@ -91,7 +91,7 @@
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound",
    "trigger:echo:status scripts/mattflow.py status": "bound"
   },
-  "version": "50"
+  "version": "51"
  },
  "mattpocock-skills": {
   "includes": [

@@ -1335,6 +1335,9 @@ class MattFlowConflictedMergeTests(TestsBundleEndToEnd):
         merged = subprocess.run(["git", "-C", str(self.origin), "show", "main:task1.txt"], capture_output=True,
                                 text=True).stdout
         self.assertEqual(merged.splitlines(), ["work", "dev's line"])  # neither side lost
+        held = subprocess.run(["git", "-C", str(self.repo), "worktree", "list", "--porcelain"], capture_output=True,
+                              text=True).stdout
+        self.assertNotIn("refs/heads/chain/t", held)  # the merge slot is free after the handed-off merge
 
 
 class MattFlowSyncTestsTests(TestsBundleEndToEnd):
@@ -2068,7 +2071,7 @@ class MergeDevTests(FlowFixture, unittest.TestCase):
         self.finish()
         self.assertEqual(self.tested, [])
         self.assertTrue(self.merged())
-        self.assertIn(("slots", "release", "--force", "--expect-task", "merge8", "--expect-branch",
+        self.assertIn(("slots", "release", "--force", "--expect-task", "merge-chain/login", "--expect-branch",
                        "chain/login"), self.runs)
         self.assertIn(("field", "8", "slot", "--remove"), self.calls)  # it holds the lock no more
         # the event carries the PR's merge commit, not whatever dev's head is now
@@ -2232,7 +2235,7 @@ class MergeDevTests(FlowFixture, unittest.TestCase):
         self.assertTrue(self.merged())
         self.assertEqual(self.moves(), [("move", "8", "open")])
         self.assertEqual(self.field("cleanup_attempts"), [1])
-        self.assertIn(("slots", "release", "--force", "--expect-task", "merge8", "--expect-branch",
+        self.assertIn(("slots", "release", "--force", "--expect-task", "merge-chain/login", "--expect-branch",
                        "chain/login"), self.runs)
         self.assertNotIn(("field", "8", "slot", "--remove"), self.calls)  # a retry runs the release again
         self.assertEqual(self.triggered, [])  # after_merge is not reached
@@ -2712,7 +2715,7 @@ class AfterMergeTests(FlowFixture, unittest.TestCase):
         self.assertEqual(merged, [(8, Path(self.slot), "https://x/pr/1")])  # merge-dev's result, its slot
         self.assertEqual(self.field(8, "merged"), [True])
         self.assertIn(("field", "8", "slot", "--remove"), self.calls)
-        self.assertIn(("slots", "release", "--force", "--expect-task", "merge8", "--expect-branch",
+        self.assertIn(("slots", "release", "--force", "--expect-task", "merge-chain/login", "--expect-branch",
                        "chain/login"), self.runs)
         self.assertIn(("tests", "merged", "chain/login", "--into", "develop", "--conflicts"), self.runs)  # merge-dev's
         self.assertEqual(self.field(10, "fired"), ["m1"])  # the steps after the merge are land's
@@ -2812,7 +2815,7 @@ class AfterMergeTests(FlowFixture, unittest.TestCase):
         self.assertEqual(self.field(8, "merged"), [True])
         self.assertEqual(self.moves(), [("move", "10", "open")])
         self.assertEqual(self.field(10, "cleanup_attempts"), [1])
-        self.assertIn(("slots", "release", "--force", "--expect-task", "merge8", "--expect-branch",
+        self.assertIn(("slots", "release", "--force", "--expect-task", "merge-chain/login", "--expect-branch",
                        "chain/login"), self.runs)
         self.assertNotIn(("field", "8", "slot", "--remove"), self.calls)  # kept for the retry
         self.assertEqual(self.field(10, "fired"), [])  # after_merge is not reached

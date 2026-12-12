@@ -1,0 +1,30 @@
+{
+ "name": "studio",
+ "description": "Studio: one local web page per machine with every runner that beats to it, alive or not.",
+ "api": 1,
+ "exports": {"modules": ["beacon"]},
+ "commands": {
+  "start": "cli:start",
+  "open": "cli:open",
+  "status": "cli:status",
+  "stop": "cli:stop",
+  "remove": "cli:remove",
+  "serve": "cli:serve",
+  "feed": "cli:feed"
+ },
+ "settings": {
+  "schema": {
+   "type": "object", "additionalProperties": false,
+   "properties": {
+    "port": {"type": "integer", "minimum": 1, "maximum": 65535, "default": 4747},
+    "autostart": {"type": "boolean", "default": true},
+    "enabled": {"type": "boolean", "default": true}
+   }
+  },
+  "machine": ["port", "autostart", "enabled"]
+ },
+ "data": {
+  "runners": {"scope": "machine", "format": 1},
+  "log": {"scope": "machine", "kind": "scratch", "format": 1}
+ }
+}

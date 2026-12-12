@@ -38,6 +38,7 @@ The only module of core a unit imports. Everything a unit gets from core is here
 | `api.run(unit, command, argv, **subprocess)` | another unit's command, in a new process on the same set (`ECHO_BUILD` kept) |
 | `api.python()` | the interpreter and env of the set, for processes the unit starts |
 | `api.env()` | the environment a child must get to stay on this set |
+| `api.detach(argv, cwd=None, log=None)` | a process that outlives the caller and its session (Windows: breakaway, else WMI), on `api.env()`; "" or a warning |
 
 ## Git
 

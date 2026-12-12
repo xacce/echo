@@ -172,6 +172,12 @@ class Api:
         kw.setdefault("cwd", self._rt.root)
         return subprocess.run([*client, unit, command, *argv], **kw)
 
+    def detach(self, argv: list[str], cwd: Path | None = None, log: Path | None = None) -> str:
+        """`argv` as a process that outlives this one and its session, on this set's environment; output appended
+        to `log`. "" or a warning: the process could not leave the session's job and dies with it."""
+        from .detach import start
+        return start(list(argv), cwd or self._rt.root, log, self.env())
+
     def git(self, *args: str, cwd: Path | None = None, check: bool = True) -> str:
         from .runtime import git
         return git(cwd or self._rt.root, *args, check=check)

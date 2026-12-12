@@ -1,6 +1,6 @@
 """Studio starts with the user's session, user level only (no admin rights): Windows HKCU Run key, Linux a
-systemd user unit (else crontab @reboot), macOS a LaunchAgent. When none works, the next runner start brings
-Studio back."""
+systemd user unit (else crontab @reboot), macOS a LaunchAgent. The entry runs `studio serve` through the project's
+client, so it starts the set the project pins. When none works, the next runner start brings Studio back."""
 import os
 import shutil
 import subprocess
@@ -26,15 +26,11 @@ def run(*args: str) -> bool:
         return False
 
 
-def command(python: str, app: Path) -> list[str]:
-    return [python, str(app / "studio.py"), "serve"]
-
-
 # --- Windows ---
 
-def _win_register(python: str, app: Path) -> bool:
+def _win_register(argv: list[str], cwd: Path) -> bool:
     import winreg
-    line = subprocess.list2cmdline(command(python, app))
+    line = subprocess.list2cmdline(argv)  # the Run key has no working directory: argv holds absolute paths
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
                         winreg.KEY_SET_VALUE) as k:
         winreg.SetValueEx(k, NAME, 0, winreg.REG_SZ, line)
@@ -62,15 +58,15 @@ def _systemd() -> bool:
     return bool(shutil.which("systemctl")) and run("systemctl", "--user", "show-environment")
 
 
-def _linux_register(python: str, app: Path) -> bool:
+def _linux_register(argv: list[str], cwd: Path) -> bool:
     if _systemd():
         unit = _unit_file()
         unit.parent.mkdir(parents=True, exist_ok=True)
         unit.write_text(
             "[Unit]\nDescription=echo studio: every runner on this machine\n\n"
             "[Service]\n"
-            f"ExecStart={' '.join(_quote(a) for a in command(python, app))}\n"
-            f"WorkingDirectory={app}\n"
+            f"ExecStart={' '.join(_quote(a) for a in argv)}\n"
+            f"WorkingDirectory={cwd}\n"
             "Restart=on-failure\nRestartSec=5\n"
             "KillMode=process\n"  # runners started from the page outlive a Studio restart
             "\n[Install]\nWantedBy=default.target\n", encoding="utf-8")
@@ -78,7 +74,7 @@ def _linux_register(python: str, app: Path) -> bool:
         if shutil.which("loginctl"):
             run("loginctl", "enable-linger")  # up after a reboot without a login; refused somewhere: fine
         return run("systemctl", "--user", "enable", NAME) and run("systemctl", "--user", "restart", NAME)
-    _cron_register(python, app)
+    _cron_register(argv)
     return False
 
 
@@ -97,12 +93,12 @@ def _cron_write(lines: list[str]) -> None:
     subprocess.run(["crontab", "-"], input="".join(x + "\n" for x in lines), text=True, capture_output=True)
 
 
-def _cron_register(python: str, app: Path) -> None:
+def _cron_register(argv: list[str]) -> None:
     lines = _cron_lines()
     if lines is None:
         return
     import shlex
-    entry = f"@reboot {shlex.join(command(python, app))} >/dev/null 2>&1 # {NAME}"
+    entry = f"@reboot {shlex.join(argv)} >/dev/null 2>&1 # {NAME}"
     _cron_write([x for x in lines if not x.endswith(f"# {NAME}")] + [entry])
 
 
@@ -122,13 +118,13 @@ def _plist() -> Path:
     return Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 
 
-def _mac_register(python: str, app: Path) -> bool:
+def _mac_register(argv: list[str], cwd: Path) -> bool:
     import plistlib
     p = _plist()
     p.parent.mkdir(parents=True, exist_ok=True)
     run("launchctl", "unload", str(p))
     p.write_bytes(plistlib.dumps({
-        "Label": LABEL, "ProgramArguments": command(python, app), "WorkingDirectory": str(app),
+        "Label": LABEL, "ProgramArguments": argv, "WorkingDirectory": str(cwd),
         "RunAtLoad": True, "KeepAlive": {"SuccessfulExit": False},
         "AbandonProcessGroup": True,  # runners started from the page outlive a Studio restart
         "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null"}))
@@ -141,17 +137,15 @@ def _mac_remove() -> None:
         _plist().unlink(missing_ok=True)
 
 
-def register(python: str, app: Path) -> bool:
-    """Writes the autostart entry; True when the service manager has already started Studio.
-    ECHO_STUDIO_AUTOSTART=0: none (tests)."""
-    if os.environ.get("ECHO_STUDIO_AUTOSTART", "") == "0":
-        return False
+def register(argv: list[str], cwd: Path) -> bool:
+    """Writes the autostart entry (replacing echo's earlier one of the same name); True when the service manager
+    has already started Studio."""
     try:
         if os.name == "nt":
-            return _win_register(python, app)
+            return _win_register(argv, cwd)
         if sys.platform == "darwin":
-            return _mac_register(python, app)
-        return _linux_register(python, app)
+            return _mac_register(argv, cwd)
+        return _linux_register(argv, cwd)
     except OSError:
         return False
 

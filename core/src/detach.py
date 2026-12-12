@@ -1,4 +1,5 @@
-"""A process of its own that outlives whoever starts it: Studio, a background runner.
+"""A process of its own that outlives whoever starts it (`api.detach`): Studio, a background runner. Standard
+library only and no imports of echo: the WMI side runs this file as a script.
 
 Windows: an agent's or a terminal's session keeps its processes in a job that kills them all when the session
 closes, often with no breakaway allowed. Then the process is created by WMI (Win32_Process.Create), outside any
@@ -60,9 +61,9 @@ def via_wmi(args: list[str], cwd: Path, log: Path | None, env: dict) -> bool:
 
 
 def start(args: list[str], cwd: Path, log: Path | None = None, env: dict | None = None) -> str:
-    """Starts `args` in `cwd`, output appended to `log` (none: dropped), with os.environ plus `env`.
+    """Starts `args` in `cwd`, output appended to `log` (none: dropped), with `env` (None: os.environ).
     Returns "" or a warning to show: the process could not leave the caller's job and dies with its session."""
-    env = {**os.environ, **(env or {})}
+    env = dict(os.environ if env is None else env)
     if os.name != "nt":
         _popen(args, cwd, log, env)
         return ""

@@ -1,4 +1,6 @@
-"""Studio's server: runners' beats in, the page and its API out. Standard library only, one process."""
+"""Studio's server: runners' beats in, the page and its API out. Standard library only, one process per machine.
+Every project's data comes from the project itself: `studio feed <unit> <command>` through its own client, on the set
+it pins, with the python and PATH of its runner's last beat."""
 import json
 import os
 import socket
@@ -6,16 +8,18 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import paths
+from .beacon import client_of
 
 DEAD_AFTER = 30  # seconds without a beat: the runner is gone
-REPORTER_TIMEOUT = 10.0  # core's `echo_lib.status.TIMEOUT`: one `echo:status` reporter's ceiling
-STATUS_TIMEOUT = 4 * REPORTER_TIMEOUT  # reporters run in parallel; core's git reads and the process start on top
+DEFAULT_PORT = 4747  # with it Studio also takes port 80, for http://echo.localhost
+HOSTS = ("localhost", "127.0.0.1", "echo.localhost", "[::1]")  # what the browser may call Studio
+STATUS_TIMEOUT = 40  # the pipeline status: its reporters run in parallel, git reads on top
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runners (root TEXT PRIMARY KEY, name TEXT, host TEXT, pid INTEGER, started TEXT,
     last_beat TEXT, stopped INTEGER NOT NULL DEFAULT 0, threads INTEGER, busy INTEGER, version TEXT, python TEXT,
@@ -45,10 +49,16 @@ class DB:
         with self.connect() as c:
             c.executescript(SCHEMA)
 
-    def connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def connect(self):
+        """One connection per use, committed and closed: an open one keeps the file busy (Windows)."""
         c = sqlite3.connect(self.file, timeout=10)
         c.row_factory = sqlite3.Row
-        return c
+        try:
+            with c:
+                yield c
+        finally:
+            c.close()
 
     def beat(self, data: dict) -> None:
         root = str(data["root"])
@@ -65,7 +75,7 @@ class DB:
         for r in rows:
             del r["path"]  # for starting the runner only
             r["alive"] = not r["stopped"] and ago(r["last_beat"]) < DEAD_AFTER
-            r["missing"] = not (Path(r["root"]) / "_echo" / "echo.py").exists()
+            r["missing"] = not client_of(r["root"]).exists()
         return rows
 
     def get(self, root: str) -> dict | None:
@@ -78,85 +88,91 @@ class DB:
             return bool(c.execute("UPDATE runners SET forgotten=1 WHERE root=?", (root,)).rowcount)
 
 
-def project_call(r: dict, *args: str, timeout: float = 20) -> subprocess.CompletedProcess:
-    """`python _echo/echo.py ...` in the runner's project, with the python and PATH of its last beat.
-    Without the variables of whatever run started Studio: a pipeline's test selection hides no test here."""
-    env = {**os.environ}
-    for k in ("ECHO_ROOT", "ECHO_TASK_SCOPE", "ECHO_TASK", "ECHO_TESTS_NOT", "ECHO_PR_BASE"):
-        env.pop(k, None)
+def project_env(r: dict) -> dict:
+    """The project's own environment: none of the echo variables of the run that started Studio (its set, a
+    chain's build, a pipeline's test selection) and no PYTHONPATH of Studio's set; the PATH of the runner's beat."""
+    env = {k: v for k, v in os.environ.items() if k == "ECHO_HOME" or not k.startswith("ECHO_")}
+    env.pop("PYTHONPATH", None)
     if r.get("path"):
         env["PATH"] = r["path"]
+    return env
+
+
+def project_call(r: dict, *args: str, timeout: float = 20) -> subprocess.CompletedProcess:
+    """`python _echo/client/echo.py ...` in the runner's project, with the python of its last beat."""
     python = r.get("python") if r.get("python") and Path(r["python"]).exists() else sys.executable
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    return subprocess.run([python, "_echo/echo.py", *args], cwd=r["root"], capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", env=env, timeout=timeout, creationflags=flags,
-                          stdin=subprocess.DEVNULL)
+    return subprocess.run([python, str(client_of(r["root"])), *args], cwd=r["root"], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", env=project_env(r), timeout=timeout,
+                          creationflags=flags, stdin=subprocess.DEVNULL)
 
 
-def project_cli(r: dict, *args: str, timeout: float = 20) -> subprocess.CompletedProcess:
-    """`python _echo/echo.py run ...` in the runner's project (a bundle's script)."""
-    return project_call(r, "run", *args, timeout=timeout)
+ABSENT = object()
 
 
-def call_json(r: dict, args: tuple[str, ...], timeout: float = 20):
+def feed(r: dict, unit: str, command: str, *args: str, timeout: float = 20, absent=None):
+    """A unit's `--json` output in the project; {"error"} when it fails; `absent` (None: an error saying so) when
+    the project's set has no `unit`."""
     try:
-        p = project_call(r, *args, timeout=timeout)
+        p = project_call(r, "studio", "feed", unit, command, *args, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
         return {"error": str(e)}
     if p.returncode != 0:
         return {"error": (p.stderr or p.stdout).strip()}
     try:
-        return json.loads(p.stdout)
+        data = json.loads(p.stdout)
     except ValueError:
         return {"error": p.stdout.strip()[:500]}
+    if data == {"absent": unit}:
+        return {"error": f"the project has no {unit} unit"} if absent is None else absent
+    return data
 
 
-def cli_json(r: dict, *args: str, timeout: float = 20):
-    """A bundle script's `--json` output (`python _echo/echo.py run ... --json`)."""
-    return call_json(r, ("run", *args, "--json"), timeout)
+def missing(r: dict) -> bool:
+    return not client_of(r["root"]).exists()
 
 
 def status(r: dict) -> dict:
-    """The project's `echo status --json`, verbatim: Studio gathers nothing of its own."""
-    if not (Path(r["root"]) / "_echo" / "echo.py").exists():
+    """The project's pipeline status, verbatim (`release status`): Studio gathers nothing of its own."""
+    if missing(r):
         return {"missing": True}
-    return call_json(r, ("status", "--json"), timeout=STATUS_TIMEOUT)
+    return feed(r, "release", "status", timeout=STATUS_TIMEOUT)
 
 
 def details(r: dict) -> dict:
-    if not (Path(r["root"]) / "_echo" / "echo.py").exists():
+    if missing(r):
         return {"missing": True}
-    out = {"status": cli_json(r, "runner", "status"), "events": cli_json(r, "runner", "log", "--tail", "30")}
-    if (Path(r["root"]) / "_echo" / "scripts" / "problems.py").exists():
-        out["problems"] = cli_json(r, "problems", "list")
+    out = {"status": feed(r, "runner", "status"), "events": feed(r, "runner", "log", "--tail", "30")}
+    problems = feed(r, "problems", "list", absent=ABSENT)
+    if problems is not ABSENT:
+        out["problems"] = problems
     return out
 
 
 def tasks(r: dict) -> dict:
     """Every task in full (deps, fields, sections, findings, times) and the statuses in their order."""
-    if not (Path(r["root"]) / "_echo" / "echo.py").exists():
+    if missing(r):
         return {"missing": True}
-    return {"tasks": cli_json(r, "tasks", "list"), "statuses": cli_json(r, "tasks", "statuses")}
+    return {"tasks": feed(r, "tasks", "list"), "statuses": feed(r, "tasks", "statuses")}
 
 
 def tests(r: dict) -> dict:
-    """Every test: group, measured speed and its median, actuality on dev, last run and its commit (bundle tests)."""
-    if not (Path(r["root"]) / "_echo" / "scripts" / "tests.py").exists():
-        return {"tests": []}  # no tests bundle: nothing to list, not an error
-    return {"tests": cli_json(r, "tests", "list", timeout=60)}
+    """Every test: group, measured speed and its median, actuality on dev, last run and its commit."""
+    return {"tests": feed(r, "tests", "list", timeout=60, absent=[])}  # no tests unit: nothing to list
 
 
 def host_ok(host: str | None) -> bool:
     if not host:
         return False
     name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
-    return name.lower() in paths.HOSTS
+    return name.lower() in HOSTS
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "echo-studio"
     db: DB
     stop: threading.Event
+    about: dict  # /api/health: contract (what runners compare), version (the unit's hash), pid
 
     def log_message(self, *args) -> None:  # quiet: no console under autostart
         pass
@@ -193,7 +209,7 @@ class Handler(BaseHTTPRequestHandler):
         if name in STATIC_FILES:
             return self.reply(200, (STATIC / name).read_bytes(), STATIC_FILES[name])
         if u.path == "/api/health":
-            return self.reply(200, {"version": paths.version(), "pid": os.getpid()})
+            return self.reply(200, self.about)
         if u.path == "/api/runners":
             return self.reply(200, self.db.runners())
         if u.path in ("/api/runners/details", "/api/tasks", "/api/tasks/log", "/api/tests", "/api/status"):
@@ -203,7 +219,7 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/tasks/log":
                 if not q.get("id", "").isdigit():
                     return self.reply(400, {"error": "id is required"})
-                return self.reply(200, cli_json(r, "tasks", "log", q["id"]))
+                return self.reply(200, feed(r, "tasks", "log", q["id"]))
             if u.path == "/api/tests":
                 return self.reply(200, tests(r))
             if u.path == "/api/status":
@@ -241,11 +257,11 @@ class Handler(BaseHTTPRequestHandler):
             action = path.rsplit("/", 1)[1]
             if action == "forget":
                 return self.reply(200, {"ok": self.db.forget(r["root"])})
-            if not (Path(r["root"]) / "_echo" / "echo.py").exists():
+            if missing(r):
                 return self.reply(409, {"error": "the project folder is gone"})
             args = ("runner", "start", "--detach") if action == "start" else ("runner", "stop")
             try:
-                p = project_cli(r, *args)
+                p = project_call(r, *args)
             except (OSError, subprocess.TimeoutExpired) as e:
                 return self.reply(500, {"error": str(e)})
             return self.reply(200 if p.returncode == 0 else 500,
@@ -264,16 +280,19 @@ class Server(ThreadingHTTPServer):
         super().server_bind()
 
 
-def serve(port: int | None = None, home: Path | None = None) -> int:
-    """Serves until /api/exit. The main port must bind (else another Studio runs: exit 1). Port 80, for
+def serve(api, port: int | None = None) -> int:
+    """Serves until /api/exit. The port must bind (else another Studio runs: exit 1). Port 80, for
     http://echo.localhost without a port, only with the default port; taken (also by a Studio being replaced):
     tried again every 10 s."""
+    port = port or api.settings["port"]
     stop = threading.Event()
-    handler = type("H", (Handler,), {"db": DB((home or paths.home()) / "studio.db"), "stop": stop})
+    # version: a text, so a runner from before units (it compares a number) never takes this Studio for older
+    about = {"contract": api.unit.contract, "version": api.unit.version, "pid": os.getpid()}
+    handler = type("H", (Handler,), {"db": DB(api.store("runners").path / "studio.db"), "stop": stop, "about": about})
     try:
-        servers = [Server(("127.0.0.1", port or paths.port()), handler)]
+        servers = [Server(("127.0.0.1", port), handler)]
     except OSError as e:
-        print(f"studio: port {port or paths.port()} is taken ({e})", file=sys.stderr)
+        print(f"studio: port {port} is taken ({e})", file=sys.stderr)
         return 1
     lock = threading.Lock()
 
@@ -296,7 +315,7 @@ def serve(port: int | None = None, home: Path | None = None) -> int:
             return
 
     threading.Thread(target=run, args=(servers[0],), daemon=True).start()
-    if (port or paths.port()) == paths.PORT:
+    if port == DEFAULT_PORT:
         threading.Thread(target=port80, daemon=True).start()
     try:
         while not stop.wait(1):  # a timeout keeps Ctrl+C working on Windows

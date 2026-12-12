@@ -9,11 +9,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-SOURCE = Path(__file__).resolve().parent.parent
-SCRIPTS = SOURCE / "bundles" / "studio" / "files" / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+from echo import detach
 
-from studio_lib import detach  # noqa: E402
+HERE = Path(detach.__file__).resolve().parent  # detach.py is standalone: the job script imports it from here
 
 
 # A process started by detach: writes its pid, whether a console window came to a console child of it, then sleeps.
@@ -33,8 +31,9 @@ SLEEPER = textwrap.dedent("""
 IN_JOB = textwrap.dedent("""
     import ctypes, ctypes.wintypes as w, sys, time
     from pathlib import Path
+    import os
     sys.path.insert(0, sys.argv[1])
-    from studio_lib import detach
+    import detach
     k = ctypes.WinDLL("kernel32")
     k.CreateJobObjectW.restype = w.HANDLE
     job = k.CreateJobObjectW(None, None)
@@ -44,7 +43,7 @@ IN_JOB = textwrap.dedent("""
     assert k.AssignProcessToJobObject(w.HANDLE(job), w.HANDLE(-1))
     out, sleeper, log = sys.argv[2], sys.argv[3], sys.argv[4]
     print(detach.start([sys.executable, sleeper, out], cwd=Path(log).parent, log=Path(log),
-                       env={"ECHO_DETACH_TEST": "yes"}))
+                       env={**os.environ, "ECHO_DETACH_TEST": "yes"}))
     end = time.time() + 60
     while time.time() < end and not Path(out).exists():
         time.sleep(0.1)
@@ -88,7 +87,7 @@ class DetachWindowsTests(unittest.TestCase):
 
     def test_outlives_the_session_that_started_it(self):
         out, log = self.tmp / "sleeper.json", self.tmp / "sleeper.log"
-        r = subprocess.run([sys.executable, str(self.tmp / "in_job.py"), str(SCRIPTS), str(out),
+        r = subprocess.run([sys.executable, str(self.tmp / "in_job.py"), str(HERE), str(out),
                             str(self.tmp / "sleeper.py"), str(log)], capture_output=True, text=True, timeout=90)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "")  # left the job: nothing to warn about

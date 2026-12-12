@@ -32,6 +32,8 @@ a run journal and a check.
 - Runs are local: `<git-common-dir>/echo-tests/runs.jsonl`, shared by worktrees and slots, never pushed.
   Reviewers and CI do not see them.
 - Runs on a tree with uncommitted non-ignored changes are not recorded: their commit would not be the code.
+- A run takes a budget in seconds (`--budget S`): over it the run is killed and exits 3. A run that would take long
+  borrows free prepared slots and runs in parallel by itself.
 - One core bundle `tests` (journal, selection, checks) and one bundle per language with an adapter script.
   Adapters are found by folder: echo's own `_echo/scripts/test-adapters/*.py`, where only a bundle may write - a
   file no installed bundle delivered (`file:scripts/test-adapters/NAME.py` in `_echo/bundles.json`) is refused by

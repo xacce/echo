@@ -1,0 +1,8 @@
+{
+ "time": "2026-12-12T12:18:54.347038+00:00",
+ "event": "bundle_upgraded",
+ "sha": "49ec1ea051004992039be075d87a51d1e7f03fca",
+ "name": "arc",
+ "old": "3",
+ "new": "4"
+}

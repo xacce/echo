@@ -87,7 +87,11 @@ in the tree.
 ## Tests
 
 `echo test [unit ...]`: builds the tree's units as `--from` does; runs `unittest` discovery over `tests/` of the
-named units and of every unit that requires them (all units when core, the spec or the builder changed), each test
+named units and of every unit that requires them (all units when core is named or none is). A test's id is
+`<unit>/<module.Class.method>`, its group (one process, several at once) `<unit>/<module.Class>`; `<unit>/alone` is the
+unit's alone check (below). The same runner speaks the tests:adapters contract: `test --list [unit ...]` prints
+`[{id, file, tags, group}]`, `test --run IDS REPORT` writes `{id: {result, seconds}, "$ordered", "$groups"}`; a project
+that develops echo contributes an adapter whose command calls these. Each test runs
 with the `echo.testkit` environment: temporary `ECHO_HOME` holding the dev set, a temporary git project with a
 client pinned to it (`Project.local(unit)` writes the project's own unit.json, configured again within a test). No test sees the real `ECHO_HOME` or the clone's data.
 A stand-in agent is a command of the project's unit (`testkit.stand_in`: a script the local command `stand` runs, the

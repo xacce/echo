@@ -1,6 +1,8 @@
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -21,13 +23,60 @@ class CliTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
         return r
 
+    def test_outside_a_repository_says_use_root(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = {k: v for k, v in os.environ.items() if k != "ECHO_ROOT"}
+        env["PYTHONIOENCODING"] = "utf-8"
+        r = subprocess.run([sys.executable, str(ECHO), "prompt", "--tag", "code"], cwd=tmp.name,
+                           capture_output=True, text=True, encoding="utf-8", env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("not inside a git repository (use --root)", r.stderr)  # the CLI's message, not a traceback
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+
+    def test_an_older_core_says_how_to_update_it(self):
+        """`prompt` is the command every agent runs: a catalog newer than the core must say so, not traceback."""
+        git_info = self.root / "_echo/echo_lib/gitinfo.py"
+        git_info.write_text(git_info.read_text(encoding="utf-8").replace("def worktree(", "def was_worktree("),
+                            encoding="utf-8")
+        r = self.run_echo("prompt", "--tag", "code", check=False)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("python echo.py install <project>", r.stderr)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+
+    def test_a_relative_root_and_the_run_cwd(self):
+        """`--root rel` from the parent, and `run NAME` started in the project root: one project, absolute."""
+        (self.root / "_echo/scripts/where.py").write_text("import os\nprint(os.getcwd())\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_AGENT_JOB", "ECHO_AGENT_INDEX")}
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(ECHO), "--root", self.root.name, *args], cwd=self.root.parent,
+                                  capture_output=True, text=True, encoding="utf-8", env=env)
+
+        r = run("tag", "add", "zone", "Some place.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = run("prompt", "--no-count", "--tag", "zone")
+        self.assertEqual(r.returncode, 0, r.stderr)  # the alias starts catalog.py in the project, so rel resolves
+        self.assertIn("echo failure (a skill, script, default or rule of echo failed)", r.stdout)
+        self.assertIn("A check judges the git toplevel", r.stdout)  # the catalog's new rule, served with no tags
+        r = run("run", "where")  # the script is started in the project root, not the caller's folder
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Path(r.stdout.strip()).resolve(), self.root.resolve())
+        r = run("hook", "session")  # a relative root costs the agent nothing: the hook still prints the index
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("# echo: project knowledge", r.stdout)
+
     def test_cli_flow(self):
         self.run_echo("area", "add", "server", "Some description.")
         self.run_echo("tag", "add", "tests", "Some description.")
         self.run_echo("set", "server", "--tag", "tests", "Use EditMode.")
         out = self.run_echo("prompt", "--area", "server", "--tag", "tests").stdout
         self.assertTrue(out.endswith("# area: server\n\n## tag: tests\nUse EditMode.\n"), out)
-        self.assertTrue(out.startswith("# any area\necho failure"), out)  # the catalog's rule
+        self.assertTrue(out.startswith("# any area\n"), out)
+        for rule in ("A check judges the git toplevel",  # the catalog's rules: any area's common text
+                     "echo failure (a skill, script, default or rule of echo failed)"):
+            self.assertIn(rule, out)
 
     def test_cli_stats(self):
         self.run_echo("area", "add", "server", "Some description.")

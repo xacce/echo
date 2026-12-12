@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -18,10 +19,16 @@ from echo_lib.project import Project  # noqa: E402
 
 
 def _git_root() -> Path:
-    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    if r.returncode != 0:
+    """The project of the cwd, by the one resolver every script uses (`gitinfo.worktree`)."""
+    if not gitinfo.inside_worktree():
         raise EchoError("not inside a git repository (use --root)")
-    return Path(r.stdout.strip())
+    return gitinfo.worktree()
+
+
+def _project(root: Path | None) -> Project:
+    """`--root` or the git toplevel of the cwd, absolute: the project's scripts are started in it, so a relative
+    `--root` names the same files for them."""
+    return Project((root or _git_root()).resolve())
 
 
 def _mode_flags(s) -> None:
@@ -65,6 +72,8 @@ def _parser() -> argparse.ArgumentParser:
         s.add_argument("args", nargs=argparse.REMAINDER)
     t.add_parser("list")
     t.add_parser("install", help="write git hook stubs for the triggers in _echo/triggers.txt")
+    t.add_parser("check", help="fire echo:bundles-changed if the bundles in HEAD differ from the last state this "
+                 "worktree saw (every other echo command runs it first)")
     s = t.add_parser("run"); s.add_argument("trigger"); s.add_argument("args", nargs=argparse.REMAINDER)
 
     b = sub.add_parser("bundle").add_subparsers(dest="bundle_cmd", required=True)
@@ -97,27 +106,54 @@ def _catalog_alias(argv: list[str]) -> tuple[Path | None, list[str]] | None:
     return (root, argv[i:]) if i < len(argv) and argv[i] in CATALOG_COMMANDS else None
 
 
+def _bundles_check(proj) -> None:
+    """What no git hook saw (`reset --hard`, a fresh clone, the team's hooksPath) fires on echo's next command."""
+    for e in triggers.fire_if_bundles_changed(proj):
+        print(f"echo: echo:bundles-changed failed: {e}", file=sys.stderr)
+
+
+def _bundles_check_later(proj) -> None:
+    """The agent's hook never waits for the scripts (its caller kills it, and the lock would stay): with a change
+    pending it starts `trigger check` detached, says nothing, and the next echo command says a failure."""
+    try:
+        if not triggers.bundles_changed(proj):
+            return
+        flags = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+                 if os.name == "nt" else {"start_new_session": True})
+        with warnings.catch_warnings():  # never waited for: its Popen dropped while it runs says nothing
+            warnings.simplefilter("ignore", ResourceWarning)
+            subprocess.Popen([sys.executable, str(proj.echo_dir / "echo.py"), "--root", str(proj.root), "trigger",
+                              "check"], cwd=proj.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, **flags)  # cwd: never the caller's folder, which it would hold
+    except Exception:  # noqa: BLE001 - a hook never fails
+        pass
+
+
 def _run_catalog(root: Path | None, args: list[str]) -> int:
-    proj = Project(root or _git_root())
+    proj = _project(root)
+    _bundles_check(proj)
     script = proj.scripts_dir / "catalog.py"
     if not script.exists():
         raise EchoError(f"`{args[0]}` is a command of the catalog bundle, which is not installed: "
                         "`python _echo/echo.py bundle install catalog`")
     sys.stdout.flush()
     env = {**os.environ, "ECHO_ROOT": str(proj.root), "PYTHONIOENCODING": "utf-8"}
-    return subprocess.run([sys.executable, str(script), *args], env=env).returncode
+    # the script reads the work tree from its cwd (`gitinfo.worktree`): start it in the project it serves
+    return subprocess.run([sys.executable, str(script), *args], env=env, cwd=str(proj.root)).returncode
 
 
 def _hook(root: Path | None, args: list[str]) -> int:
     """An agent's hook (`hook session`): whatever goes wrong, nothing printed and exit 0. A hook that fails
     shows the person an error, and exit 2 on a prompt hook blocks their prompt."""
     try:
-        proj = Project(root or _git_root())
+        proj = _project(root)
+        _bundles_check_later(proj)
         script = proj.scripts_dir / "catalog.py"
         if script.exists():
             sys.stdout.flush()
             env = {**os.environ, "ECHO_ROOT": str(proj.root), "PYTHONIOENCODING": "utf-8"}
-            r = subprocess.run([sys.executable, str(script), *args], env=env, capture_output=True)
+            r = subprocess.run([sys.executable, str(script), *args], env=env, capture_output=True,
+                               cwd=str(proj.root))
             if r.returncode == 0:
                 sys.stdout.buffer.write(r.stdout)
     except Exception:  # noqa: BLE001 - a hook never fails
@@ -153,6 +189,8 @@ def _trigger(proj, args) -> int:
             print(bd.line())
     elif args.trigger_cmd == "install":
         print("hooks: " + (", ".join(triggers.install_hooks(proj)) or "(none)"))
+    elif args.trigger_cmd == "check":
+        _bundles_check(proj)
     else:
         stdin = b"" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.buffer.read()
         errors = triggers.run(proj, args.trigger, _rest(args.args), stdin)
@@ -223,7 +261,7 @@ def _run_script(proj, args) -> int:
     if not path.exists():
         raise EchoError(f"no script _echo/scripts/{args.name}.py")
     env = {**os.environ, "ECHO_ROOT": str(proj.root)}
-    return subprocess.run([sys.executable, str(path), *_rest(args.args)], env=env).returncode
+    return subprocess.run([sys.executable, str(path), *_rest(args.args)], env=env, cwd=str(proj.root)).returncode
 
 
 def run(args) -> int:
@@ -233,11 +271,15 @@ def run(args) -> int:
                             bundles.parse_mapping(args.area)):
             print(line)
         return 0
-    proj = Project(args.root or _git_root())
+    proj = _project(args.root)
+    if args.cmd == "trigger":  # the stubs' own call, and the check's: never a second check inside
+        return _trigger(proj, args)
+    if args.cmd == "run" and args.name == "catalog" and args.args[:1] == ["hook"]:
+        _bundles_check_later(proj)  # the agent's hook (agents' index), as `_hook`
+    else:
+        _bundles_check(proj)
     if args.cmd == "migrations":
         return _migrations(proj, args)
-    if args.cmd == "trigger":
-        return _trigger(proj, args)
     if args.cmd == "bundle":
         return _bundle(proj, args)
     if args.cmd == "run":

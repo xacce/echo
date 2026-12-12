@@ -48,6 +48,7 @@ button:disabled { opacity: .5; cursor: default; }
 .tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 8px 10px;
                color: var(--dim); }
 .tabs button.on { color: var(--fg); border-bottom-color: var(--accent); }
+.tabs .bad { color: var(--bad); font-weight: 600; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 td, th { text-align: left; padding: 5px 8px 5px 0; vertical-align: top; }
 th { color: var(--dim); font-weight: 500; }

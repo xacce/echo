@@ -1,0 +1,6 @@
+{
+ "own_model": ["arc"],
+ "types": {
+  "arc": "scripts/arc.py"
+ }
+}

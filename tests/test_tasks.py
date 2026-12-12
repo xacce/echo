@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -23,6 +24,16 @@ with open(os.environ["HOOK_LOG"], "a", encoding="utf-8") as f:
 
 
 class TaskTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        """echo installed once: every test copies it (an install per test is ~1.4s of the file's time)."""
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.installed = Path(tmp.name).resolve() / "repo"
+        cls.installed.mkdir()
+        git(cls.installed, "init", "-q", "-b", "main")
+        install(SOURCE, cls.installed, ["tasks"])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
@@ -32,7 +43,8 @@ class TaskTests(unittest.TestCase):
         git(self.repo, "init", "-q", "-b", "main")
         for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
             git(self.repo, "config", k, v)
-        install(SOURCE, self.repo, ["tasks"])
+        shutil.copytree(self.installed / "_echo", self.repo / "_echo")
+        shutil.copy2(self.installed / ".gitignore", self.repo / ".gitignore")
         self.set_tiers({t: {"agent": "claude", "model": "m-" + t} for t in ("junior", "middle", "senior")})
         self.hook_log = self.tmp / "hooks.jsonl"
 
@@ -51,7 +63,8 @@ class TaskTests(unittest.TestCase):
         e.pop("ECHO_TASK_SCOPE", None)
         if scope is not None:
             e["ECHO_TASK_SCOPE"] = str(scope)
-        r = subprocess.run([sys.executable, str((cwd or self.repo) / "_echo/echo.py"), "run", "tasks", *args],
+        # the script `run tasks` starts, without the second Python `run` would pay for: this file's ~450 calls
+        r = subprocess.run([sys.executable, str((cwd or self.repo) / "_echo/scripts/tasks.py"), *args],
                            cwd=cwd or self.repo, capture_output=True, text=True, encoding="utf-8", env=e)
         if check and r.returncode != 0:
             self.fail(f"tasks {args}: {r.stdout}{r.stderr}")
@@ -73,6 +86,25 @@ class TaskTests(unittest.TestCase):
         for ev in events:
             subprocess.run([sys.executable, "_echo/echo.py", "trigger", "add", f"echo:{ev}", "scripts/hook_log.py"],
                            cwd=self.repo, check=True, capture_output=True)
+
+    def test_a_trigger_leaves_an_empty_variable_for_what_runs_after_it(self):
+        """An agent's session sets GIT_CONFIG_VALUE_0 to the empty string; the trigger putting the environment back
+        must keep it for what the same process starts after (Windows drops an empty variable from a refilled
+        environment, and git after it dies with `missing config value`)."""
+        self.bind("task-moved")
+        self.out("add", "A")
+        probe = ("import subprocess, sys\n"
+                 "sys.path[:0] = [sys.argv[1], sys.argv[1] + '/..']\n"
+                 "from tasks_lib import hooks\n"
+                 "hooks.fire(__import__('pathlib').Path(sys.argv[2]), 'echo:task-moved', 1)\n"
+                 "r = subprocess.run([sys.executable, '-c', 'import os; print(repr(os.environ.get(\"GIT_CONFIG_VALUE_0\")))'],"
+                 " capture_output=True, text=True)\n"
+                 "print(r.stdout.strip())\n")
+        e = {**os.environ, "HOOK_LOG": str(self.hook_log), "GIT_CONFIG_VALUE_0": ""}
+        e.pop("ECHO_ROOT", None)
+        r = subprocess.run([sys.executable, "-c", probe, str(self.repo / "_echo/scripts"), str(self.repo)],
+                           cwd=self.repo, capture_output=True, text=True, encoding="utf-8", env=e)
+        self.assertEqual(r.stdout.strip(), "''", r.stderr)
 
     def test_graph_ready_and_moves(self):
         self.assertEqual(self.out("add", "Form", "--label", "ui", "--body", "Posts to /login."), "1")
@@ -234,6 +266,64 @@ class TaskTests(unittest.TestCase):
         self.out("field", "4", "k", "v", scope=2)
         self.assertEqual([t["id"] for t in self.js("list", scope=2)], [1, 2, 4])
 
+    def test_scope_reads_the_backlog_its_run_filed(self):
+        self.out("add", "earliest")  # 1: a dependency of a dependency
+        self.out("add", "work", "--dep", "1")  # 2: the task a run works on
+        self.out("add", "owner check", "--dep", "2")  # 3: its check, which waits for it
+        self.assertEqual(self.out("add", "made by the dep's dep", scope=1), "4")
+        self.assertEqual(self.out("backlog", "a bug seen on the side", scope=2), "5")
+        self.assertEqual(self.out("backlog", "an idea from the run", scope=2), "6")
+        self.assertEqual(self.out("add", "made by the run", scope=2), "7")
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog", scope=3)], [6, 5])
+        self.assertEqual(self.js("show", "5", scope=3)["title"], "a bug seen on the side")
+        self.assertEqual(self.js("show", "6", scope=3)["title"], "an idea from the run")
+        self.assertEqual(self.js("show", "7", scope=3)["title"], "made by the run")  # made by a dependency
+        self.assertEqual(self.js("show", "4", scope=3)["title"], "made by the dep's dep")  # two hops deep
+        self.assertEqual([t["id"] for t in self.js("list", scope=3)], [1, 2, 3, 4, 5, 6, 7])  # what the run works with
+        self.assertEqual(self.out("backlog", "someone else's item"), "8")
+        self.assertEqual([t["id"] for t in self.js("list", scope=3)], [1, 2, 3, 4, 5, 6, 7])  # but not the backlog
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog", scope=3)], [8, 6, 5])  # asked for, it is there
+        self.assertEqual(self.js("show", "8", scope=3)["title"], "someone else's item")
+
+    def test_run_tasks_through_echo(self):
+        """The entry a person and the runner use: `echo.py run tasks` (the file otherwise starts the script)."""
+        self.out("add", "A")
+        r = subprocess.run([sys.executable, str(self.repo / "_echo/echo.py"), "run", "tasks", "show", "1"],
+                           cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+                           env={k: v for k, v in os.environ.items() if k not in ("ECHO_ROOT", "ECHO_TASK_SCOPE")})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("#1 [draft] A", r.stdout)
+
+    def test_scope_reads_a_backlog_item_of_no_relation(self):
+        self.out("add", "mine")  # 1
+        self.assertEqual(self.out("backlog", "nothing to do with me"), "2")
+        self.assertEqual([t["id"] for t in self.js("list", "--backlog", scope=1)], [2])
+        self.assertEqual(self.js("show", "2", scope=1)["title"], "nothing to do with me")
+        self.assertEqual([t["id"] for t in self.js("list", scope=1)], [1])  # a plain list leaves it out
+
+    def test_scope_changes_only_its_own(self):
+        self.out("add", "dep")  # 1: what my task waits for
+        self.out("add", "mine", "--dep", "1")  # 2: the task I work on
+        self.out("backlog", "an item")  # 3
+        self.assertEqual(self.out("add", "made by my run", scope=2), "4")
+        for args in (("edit", "1", "--title", "x"), ("label", "1", "x"), ("move", "1", "dropped"),
+                     ("section", "1", "result", "t"), ("edit", "3", "--title", "x"), ("label", "3", "x"),
+                     ("move", "3", "dropped"), ("section", "3", "result", "t"), ("finding", "3", "t")):
+            r = self.run_tasks(*args, scope=2, check=False)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("only it and the tasks you made", r.stderr)
+        self.out("label", "2", "x", scope=2)  # my own task still changes
+        self.out("label", "4", "x", scope=2)  # and so does what my run made
+
+    def test_scope_hides_the_tasks_of_other_chains(self):
+        self.out("add", "mine")  # 1
+        self.out("add", "theirs")  # 2
+        self.out("add", "theirs too", "--dep", "2")  # 3
+        self.assertEqual(self.js("release", "3"), [2, 3])  # another chain, released
+        self.assertEqual([t["id"] for t in self.js("list", scope=1)], [1])
+        for tid in ("2", "3"):
+            self.assertIn(f"no task {tid}", self.run_tasks("show", tid, scope=1, check=False).stderr)
+
     def test_static_chain_takes_no_new_tasks(self):
         self.out("add", "API")
         self.out("add", "Login", "--dep", "1")
@@ -254,6 +344,36 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("show", self.out("add", "More", "--dep", "1"))["status"], "open")
         self.assertEqual(self.js("show", self.out("add", "Sub", scope=1))["status"], "open")
         self.out("dep", "3", "1")
+
+    def test_a_running_task_spawns_one_in_its_place(self):
+        self.out("add", "API")
+        self.out("add", "Merge", "--dep", "1")
+        self.out("add", "Land", "--dep", "2")
+        self.out("add", "Elsewhere")
+        self.out("release", "3")
+        self.out("chain", "3", "exclusive", "dev")
+        self.assertIn("you work on task 3",
+                      self.run_tasks("spawn", "2", "x", "--tier", "junior", scope=3, check=False).stderr)
+        self.assertIn("--tier", self.run_tasks("spawn", "2", "x", check=False).stderr)  # a task with no model refused
+
+        r = self.js("spawn", "2", "Resolve", "--tier", "senior", "--body", "what is left", scope=2)  # static: allowed
+        self.assertEqual(r, {"id": 5, "status": "open"})
+        new = self.js("show", "5")
+        self.assertEqual((new["deps"], new["fields"]["tier"]), ([2], "senior"))
+        self.assertEqual(self.js("show", "3")["deps"], [5])  # what waited for 2 waits for the new one
+        self.out("field", "5", "k", "v", scope=2)  # the spawner's own
+        self.assertEqual([e["event"] for e in self.js("log", "2")][-1], "spawned")
+
+        self.out("chain", "3", "suspend")
+        self.assertEqual(self.js("spawn", "3", "Tail", "--tier", "junior"), {"id": 6, "status": "open"})
+        self.assertEqual([(c["root"], c["mode"], c["suspended"]) for c in self.js("chains")], [(6, "static", True)])
+        self.assertEqual(self.js("chain", "6", "exclusive")["keys"], ["dev"])
+        self.assertIn("6", [str(t) for t in self.js("show", "1")["suspended"]])
+
+        self.assertEqual(self.js("spawn", "4", "Draft one", "--tier", "junior"), {"id": 7, "status": "draft"})
+        self.out("move", "4", "dropped", "--reason", "no")
+        self.assertIn("finished task spawns nothing", self.run_tasks("spawn", "4", "x", "--tier", "junior",
+                                                                     check=False).stderr)
 
     def test_suspend_and_resume_a_chain(self):
         self.out("add", "API")
@@ -350,6 +470,20 @@ class TaskTests(unittest.TestCase):
     def done(self, tid: str) -> None:
         for status in ("work", "done"):
             self.out("move", tid, status)
+
+    def test_a_sync_reads_the_tasks_of_the_chain_it_syncs(self):
+        """Its prompt sends it to `tasks show ID` for each task branch it merges: those tasks are in its scope."""
+        self.sync_type()
+        self.out("add", "API")  # 1
+        self.out("add", "Login", "--dep", "1")  # 2
+        self.out("add", "other")  # 3
+        self.out("release", "2")
+        self.out("release", "3")
+        self.assertEqual(self.js("chain", "2", "sync")["sync"], 4)
+        self.assertEqual([t["id"] for t in self.js("list", scope=4)], [1, 2, 4])
+        self.assertEqual(self.js("show", "1", scope=4)["title"], "API")
+        self.assertIn("no task 3", self.run_tasks("show", "3", scope=4, check=False).stderr)  # another chain
+        self.assertIn("only it and the tasks you made", self.run_tasks("label", "1", "x", scope=4, check=False).stderr)
 
     def test_sync_needs_a_workflow_with_the_type(self):
         self.out("add", "API")

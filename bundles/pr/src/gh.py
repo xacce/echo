@@ -3,12 +3,6 @@ push of `pr open`, gets GH_TOKEN of that account (`gh auth token -u NAME`); the 
 not touched. Empty: gh as it is. A caller passes its own api (it requires pr)."""
 import os
 import subprocess
-import sys
-
-
-def command() -> list[str]:
-    fake = os.environ.get("ECHO_GH")  # tests: a python script standing in for gh
-    return [sys.executable, fake] if fake else ["gh"]
 
 
 def env(api) -> dict:
@@ -16,7 +10,7 @@ def env(api) -> dict:
     user = api.of("pr").settings["gh_user"]
     if not user:
         return dict(os.environ)
-    r = subprocess.run([*command(), "auth", "token", "-u", user], cwd=api.project.root, capture_output=True,
+    r = subprocess.run([*api.gh(), "auth", "token", "-u", user], cwd=api.project.root, capture_output=True,
                        text=True, encoding="utf-8")
     token = r.stdout.strip()
     if r.returncode != 0 or not token:
@@ -26,5 +20,5 @@ def env(api) -> dict:
 
 
 def run(api, *args: str, env_: dict | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run([*command(), *args], cwd=api.project.root, capture_output=True, text=True, encoding="utf-8",
+    return subprocess.run([*api.gh(), *args], cwd=api.project.root, capture_output=True, text=True, encoding="utf-8",
                           env=env_ if env_ is not None else env(api))

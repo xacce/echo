@@ -44,6 +44,7 @@ contribution. Its id: `<unit>:knowledge/<relative path>`. A `dir` name is unique
 |---|---|---|---|
 | `core:check` | veto, collect | `{}` | `echo check [unit ...]` (only the named units' checks); the PR check runs the same |
 | `core:sync` | call | `{"worktree": path}` -> `{"files": [...], "fragments": [...]}` | `echo sync`, `echo-install attach` |
+| `core:release` | veto, collect | `{"version", "commit", "branch"}` | `echo release`, before the tag (build.md, Release) |
 | `core:git-<hook>` | `pre-*`, `commit-msg`, `prepare-commit-msg`, `push-to-checkout`: veto collect; others: call | `{"args": [...], "stdin": text}` | the clone's git hook dispatcher |
 
 `core:sync` results: `files` — `{"path": worktree-relative, "text": ...}`, whole files echo owns; `fragments` —

@@ -147,6 +147,13 @@ class PrTest(TestCase):
         p.git("switch", "-q", "main")
         self.assertIn("not on a task branch (on main)", self.pr(p, "open", "--title", "F").stderr)
 
+    def test_echo_is_released_from_the_staging_branch_only(self):
+        p = self.proj({"staging": "stage"})
+        point = p.api("core").point("core:release")
+        with self.assertRaisesRegex(Exception, "released from the staging branch stage, not main"):
+            point.veto({"version": "1.0.0", "commit": "0" * 40, "branch": "main"})
+        point.veto({"version": "1.0.0", "commit": "0" * 40, "branch": "stage"})
+
     def test_verify(self):
         p = self.proj()
         ok = json.dumps({"body": "x\n<!-- echo-pr: branch=task/a -->", "headRefName": "task/a"})

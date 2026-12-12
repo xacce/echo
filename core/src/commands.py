@@ -11,7 +11,7 @@ STDIN_HOOKS = ("pre-push", "post-rewrite")
 USAGE = """usage: python _echo/client/echo.py <unit> <command> [args]
        python _echo/client/echo.py [--from <tree>] <core command> [args]
 core commands: context, explain <unit:point>, new <unit:point|unit> <name> [--dir D], where <unit:id|unit command>,
-               check, sync, test [unit ...], git-hook <hook> [args]"""
+               check, sync, test [unit ...], release [--version X.Y.Z], git-hook <hook> [args]"""
 
 
 def dispatch(rt, argv: list[str]) -> int | None:
@@ -241,5 +241,10 @@ def test_cmd(rt, argv) -> int:
     return testing.run(rt, argv)
 
 
+def release_cmd(rt, argv) -> int:
+    from . import release
+    return release.make(rt, argv)
+
+
 CORE = {"context": context, "explain": explain, "where": where, "check": check, "new": new, "git-hook": git_hook,
-        "sync": sync_cmd, "test": test_cmd}
+        "sync": sync_cmd, "test": test_cmd, "release": release_cmd}

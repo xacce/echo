@@ -50,6 +50,9 @@ units; a set whose file or core is no longer installed is an `EchoError`, never 
 
 `api.git(*args, cwd=None, check=True) -> str`, `api.git_toplevel(path)`, `api.head(path)`.
 
+`api.gh()`: the gh command line, `["gh"]`, or in tests `[python, $ECHO_GH]` (a script standing in for gh).
+The account is the caller's environment (`GH_TOKEN`).
+
 ## Errors
 
 `api.EchoError(message)`: the unit's expected failure: one line to stderr, exit code 1, no traceback. Anything else
@@ -59,4 +62,4 @@ is a bug: traceback mapped to the source.
 ## Core commands
 
 `context`, `explain <point>`, `new <point|unit> <name>`, `where <unit:id|command>`, `test [unit ...]`, `check`,
-`sync`, `release`, `git-hook <hook> [args]` (the dispatcher's entry). A unit may not be named like one.
+`sync`, `release [--version X.Y.Z]` (spec/build.md, Release), `git-hook <hook> [args]` (the dispatcher's entry). A unit may not be named like one.

@@ -45,14 +45,15 @@ class Project:
     """A temporary ECHO_HOME + git project on the set under test (or only `units` of it and what they require)."""
 
     def __init__(self, units: list[str] | None = None, local: dict | None = None, files: dict | None = None,
-                 extra: list[Path] | None = None):
+                 extra: list[Path] | None = None, under: tuple[dict, Path] | None = None):
         """`units`: the units of the set under test the project needs (default: all); `extra`: unit source
         directories built into the project's store and added to its set (fixture units); `local`: the project's
-        unit.json beyond its name; `files`: more files of the project, committed with it."""
+        unit.json beyond its name; `files`: more files of the project, committed with it; `under`: (a set, the store
+        layout of its artifacts) in place of the set under test (`echo release` checks its artifacts so)."""
         self.tmp = Path(tempfile.mkdtemp(prefix="echo-test-"))
         self.home = self.tmp / "home"
         self.root = self.tmp / "project"
-        doc, builds = under_test()
+        doc, builds = under or under_test()
         names = list(doc["units"]) if units is None else units
         entries = {"core": doc["core"], **doc["units"]}
         available = {n: _stub(n, e, builds) for n, e in entries.items()}

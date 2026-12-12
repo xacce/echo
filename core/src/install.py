@@ -2,23 +2,21 @@
 
 Every command that changes something shows its plan and needs `yes` typed on a terminal; without one it refuses.
 """
-import io
 import json
 import os
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 import urllib.request
 import zipfile
 from pathlib import Path
 
-from . import build, runtime, schema, sets, stores, trees, units
+from . import build, release, runtime, schema, sets, stores, trees, units
 from .errors import EchoError
 from .commands import STDIN_HOOKS
-from .host import active_runs, common_dir, git, remove_tree
+from .host import active_runs, common_dir, git, remove_tree, terminal_confirm
 
 RELEASES = "https://github.com/xacce/echo/releases/download"
 REPO = "https://github.com/xacce/echo"
@@ -31,13 +29,6 @@ USAGE = """usage: echo-install get <version>
        echo-install use <version | commit SHA [--repo URL]>
        echo-install remove [--data]
        echo-install self <version>"""
-
-
-def terminal_confirm(lines: list[str]) -> bool:
-    print("\n".join(lines))
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise EchoError("echo-install changes echo only with a person at a terminal: run it yourself")
-    return input("type yes to go on: ").strip() == "yes"
 
 
 class Installer:
@@ -76,13 +67,15 @@ class Installer:
         signers = self.home / "trust" / "allowed_signers"
         if not signers.is_file():
             raise EchoError(f"no trusted keys in {signers}: install echo with get-echo.py")
-        with tempfile.TemporaryDirectory() as tmp:
-            s = Path(tmp) / "manifest.json.sig"
-            s.write_bytes(sig)
-            r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "echo-release", "-n",
-                                "echo-release", "-s", str(s)], input=data, capture_output=True)
-        if r.returncode != 0:
-            raise EchoError(f"release manifest signature does not verify: {r.stderr.decode(errors='replace')}")
+        release.verify(data, sig, signers)
+
+    def trust(self, signers: str) -> None:
+        """Add the release keys `signers` (allowed_signers lines) to trust/allowed_signers; a key there stays."""
+        path = self.home / "trust" / "allowed_signers"
+        have = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+        new = [x for x in signers.splitlines() if x.strip() and not x.startswith("#") and x not in have]
+        if new:
+            stores.write_atomic(path, ("\n".join(have + new) + "\n").encode())
 
     def put(self, name: str, h: str, files_dir: Path) -> None:
         """Move a built or downloaded artifact into the store after checking its contents give its hash."""
@@ -146,12 +139,7 @@ class Installer:
         full = git(cache, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
         with tempfile.TemporaryDirectory(dir=self._tmp_root()) as tmp:
             tree = Path(tmp) / "tree"
-            tree.mkdir()
-            archive = subprocess.run(["git", "-C", str(cache), "archive", "--format=tar", full], capture_output=True)
-            if archive.returncode != 0:
-                raise EchoError(f"git archive {full}: {archive.stderr.decode(errors='replace')}")
-            with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tf:
-                tf.extractall(tree, filter="data")
+            trees.archive(cache, full, tree)
             found = trees.discover(tree)
             origin = f"git:{repo}@{full}"
             out = Path(tmp) / "build"
@@ -404,6 +392,22 @@ class Installer:
         doc = self.get_release(version)
         self.ask([f"point echo-install at core of {version} ({doc['core']['hash'][:12]})"])
         write_shim(self.home, doc["core"]["hash"])
+
+
+def bootstrap(home: Path, version: str, signers: str, releases: str, confirm=terminal_confirm) -> int:
+    """get-echo.py: a machine without echo gets the release key, the release and bin/echo-install (spec/build.md)."""
+    inst = Installer(home, confirm, releases)
+    try:
+        inst.ask([f"install echo {version} into {home}:", "  trust/allowed_signers: the key echo releases are signed with",
+                  "  store/: every artifact of the release", "  bin/echo-install"])
+        inst.trust(signers)
+        doc = inst.get_release(version)
+        write_shim(home, doc["core"]["hash"])
+    except EchoError as e:
+        print(f"get-echo: {e}", file=sys.stderr)
+        return 1
+    print(f"echo {version} is in {home}. In a git project: {home / 'bin' / 'echo-install'} init --release {version}")
+    return 0
 
 
 def write_shim(home: Path, core_hash: str) -> None:

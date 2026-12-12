@@ -1,5 +1,8 @@
 """Source trees: the units a tree holds, built into the clone's dev builds, and the dev set `--from` runs on."""
+import io
 import json
+import subprocess
+import tarfile
 from pathlib import Path
 
 from . import build, schema, sets, units
@@ -30,6 +33,17 @@ def discover(tree: Path) -> dict[str, units.Unit]:
             raise EchoError(f"units {packages[u.package]} and {u.name} map to the same package {u.package}")
         packages[u.package] = u.name
     return found
+
+
+def archive(repo: Path, rev: str, dest: Path) -> Path:
+    """The tree of commit `rev` of the git repository `repo`, as committed (nothing of a worktree), into `dest`."""
+    r = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", rev], capture_output=True)
+    if r.returncode != 0:
+        raise EchoError(f"git archive {rev}: {r.stderr.decode(errors='replace').strip()}")
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tf:
+        tf.extractall(dest, filter="data")
+    return dest
 
 
 def read_pin(root: Path) -> dict | None:

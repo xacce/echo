@@ -95,3 +95,20 @@ def remove_tree(path: Path) -> None:
             shutil.rmtree(path, onexc=again)
         else:
             shutil.rmtree(path, onerror=again)
+
+
+def terminal_confirm(lines: list[str]) -> bool:
+    """A change only a person makes (echo-install, echo release): show it, wait for `yes` typed on a terminal; with
+    no terminal (an agent, a script) refuse."""
+    import sys
+    print("\n".join(lines))
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise EchoError("only a person at a terminal makes this change: run it yourself")
+    return input("type yes to go on: ").strip() == "yes"
+
+
+def gh_command() -> list[str]:
+    """The gh command line: `gh`, or in tests the Python script ECHO_GH names standing in for it."""
+    import sys
+    fake = os.environ.get("ECHO_GH")
+    return [sys.executable, fake] if fake else ["gh"]

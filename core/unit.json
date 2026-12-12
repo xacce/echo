@@ -18,6 +18,18 @@
     "git-post-commit": {"mode": "call", "description": "git post-commit."},
     "git-post-checkout": {"mode": "call", "description": "git post-checkout."},
     "git-post-merge": {"mode": "call", "description": "git post-merge."},
-    "git-post-rewrite": {"mode": "call", "description": "git post-rewrite; stdin: the rewritten commits."}
+    "git-post-rewrite": {"mode": "call", "description": "git post-rewrite; stdin: the rewritten commits."},
+    "release": {"mode": "veto", "collect": true, "description": "Checks before `echo release` tags and publishes echo.",
+                "schema": {"type": "object", "required": ["version", "commit", "branch"],
+                           "properties": {"version": {"type": "string"}, "commit": {"type": "string"},
+                                          "branch": {"type": "string", "description": "the current branch; empty: a detached HEAD"}}}}
+  },
+  "settings": {
+    "schema": {"type": "object", "additionalProperties": false,
+               "properties": {
+                 "release_key": {"type": "string", "default": "",
+                                 "description": "the private key `echo release` signs with (its public key is in core/src/allowed_signers.txt)"}
+               }},
+    "machine": ["release_key"]
   }
 }

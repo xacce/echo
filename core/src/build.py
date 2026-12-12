@@ -93,6 +93,15 @@ def recipe(unit: units.Unit, dirs: set[str]) -> tuple[str, list[tuple[str, Path,
     return sha(canonical(doc)), files
 
 
+CONTRACT = ("exports", "points", "commands", "settings", "data")
+
+
+def contract(unit: units.Unit) -> str:
+    """What dependents and projects see of a unit, as a hash: its exports, points, commands, settings, stores. When it
+    changes, the unit's `api` must grow (checked against the last release)."""
+    return sha(canonical({k: unit.data.get(k) for k in CONTRACT}))
+
+
 # imports ----------------------------------------------------------------------------------------------------------
 
 def _imports(tree: ast.AST):

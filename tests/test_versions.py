@@ -1,5 +1,3 @@
-import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -7,11 +5,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from echo_lib import gitinfo, history, versions
+from echo_lib import history, versions
 from echo_lib.errors import EchoError
 from echo_lib.install import install
 from echo_lib.project import Project
-from tests.helpers import copy_of, git, make_git_dir, template_of
+from tests.helpers import git, make_git_dir
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -65,167 +63,6 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(versions.source_problems(self.root), [])
         self.assertEqual(versions.release(self.root, "3.0.0"), ("3.0.0", ["a.md", "b.md"]))
         self.assertEqual((self.root / "VERSION").read_text(), "3.0.0\n")
-
-
-def out(*cmd, cwd=None, env=None) -> subprocess.CompletedProcess:
-    return subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8")
-
-
-def undo_commands(message: str) -> list[list[str]]:
-    """The recovery `make` prints after "to drop them: `...`", as argv lists."""
-    line = message.split("to drop them: `", 1)[1].split("`", 1)[0]
-    return [shlex.split(c) for c in line.split(" && ")]
-
-
-FAKE_GH = """import os, sys
-if os.environ.get("FAKE_GH_FAIL"):
-    sys.exit("gh is down")
-args = sys.argv[1:]
-notes = open(args[args.index("--notes-file") + 1], encoding="utf-8").read()
-with open(os.environ["FAKE_GH_LOG"], "w", encoding="utf-8") as f:
-    f.write(" ".join(args[:args.index("--notes-file")]) + "\\n" + notes)
-print("https://github.com/x/echo/releases/tag/" + args[2])
-"""
-
-
-def echo_source(case: unittest.TestCase) -> Path:
-    """A folder with `repo/` (a copy of the echo source, released at VERSION, with two unreleased migrations on
-    top, echo's release config and bindings) and `origin.git/` (its bare origin, current)."""
-    tmp = tempfile.TemporaryDirectory()
-    case.addCleanup(tmp.cleanup)
-    top = Path(tmp.name)
-    repo = top / "repo"
-    repo.mkdir()
-    git(repo, "init", "-q")
-    for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
-        git(repo, "config", k, v)
-    for f in ("echo.py", "VERSION"):
-        shutil.copy2(SOURCE / f, repo / f)
-    for d in ("echo_lib", "bundles"):
-        shutil.copytree(SOURCE / d, repo / d, ignore=shutil.ignore_patterns("__pycache__"))
-    write(repo / ".gitignore", "__pycache__/\n")
-    install(repo, repo)
-    (repo / "_echo/scripts").mkdir(exist_ok=True)
-    for f in ("release.py", "gh_account.py"):
-        shutil.copy2(SOURCE / "_echo/scripts" / f, repo / "_echo/scripts" / f)
-    branch = out("git", "-C", repo, "branch", "--show-current").stdout.strip()
-    Project(repo).save_config({"branches": {"staging": branch},
-                               "versioning": {"scheme": "semver", "bump": "scripts/release.py bump"}})
-    write(repo / "_echo/triggers.txt", "echo:new-version scripts/release.py new-version\n"
-                                       "echo:version-published scripts/release.py published\n")
-    (top / "origin.git").mkdir()
-    git(top / "origin.git", "init", "-q", "--bare")
-    git(repo, "remote", "add", "origin", "../origin.git")
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", "echo source")
-    git(repo, "tag", "v" + versions.read_version(repo / "VERSION"))
-    write(repo / "migrations/unreleased/a.md", "bump: patch\nRun bundle upgrade.\n")
-    write(repo / "migrations/unreleased/b.md", "bump: minor\nRename x.\n")
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", "work since the last version")
-    git(repo, "push", "-q", "origin", branch, "--tags")
-    write(top / "gh.py", FAKE_GH)
-    return top
-
-
-class EchoReleaseTests(unittest.TestCase):
-    """echo's own release on a copy of the echo source: `_echo/scripts/release.py` is the versioning.bump script,
-    the echo:new-version subscriber (moves the migrations, commits) and the echo:version-published one (GitHub
-    release)."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.template = template_of(cls, echo_source)
-
-    def setUp(self):
-        top = copy_of(self, self.template)
-        self.repo, self.bare = top / "repo", top / "origin.git"
-        self.branch = out("git", "-C", self.repo, "branch", "--show-current").stdout.strip()
-        self.old = versions.read_version(self.repo / "VERSION")
-        self.new = versions.bumped(self.old, "minor")
-        self.base = gitinfo.head_sha(self.repo)
-        self.log = top / "gh.log"
-        self.env = {**os.environ, "ECHO_ROOT": str(self.repo), "ECHO_GH": str(top / "gh.py"),
-                    "FAKE_GH_LOG": str(self.log)}
-
-    def release(self, *args: str, **env: str) -> subprocess.CompletedProcess:
-        return out(sys.executable, "_echo/scripts/release.py", *args, cwd=self.repo, env={**self.env, **env})
-
-    def on_origin(self, ref: str) -> str:
-        return out("git", "-C", self.bare, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").stdout.strip()
-
-    def test_release_moves_migrations_tags_and_publishes(self):
-        r = self.release()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(versions.read_version(self.repo / "VERSION"), self.new)
-        for d in ("migrations", "_echo/migrations"):
-            self.assertEqual(sorted(p.name for p in (self.repo / d / self.new).iterdir()), ["a.md", "b.md"])
-        head = gitinfo.head_sha(self.repo)
-        self.assertEqual(out("git", "-C", self.repo, "log", "-1", "--format=%s").stdout.strip(), f"release v{self.new}")
-        self.assertEqual(gitinfo.verify_sha(self.repo, f"v{self.new}"), head)
-        self.assertEqual(out("git", "-C", self.repo, "status", "--porcelain").stdout, "")
-        self.assertEqual([self.on_origin(f"v{self.new}"), self.on_origin(self.branch)], [head, head])
-        published = self.log.read_text(encoding="utf-8")
-        self.assertTrue(published.startswith(f"release create v{self.new} --verify-tag --title v{self.new}\n"))
-        self.assertIn("### a\n\nRun bundle upgrade.", published)
-        self.assertIn("### b\n\nRename x.", published)
-
-        self.assertEqual(self.release("bump").stdout.strip(), "")
-        git(self.repo, "commit", "-q", "--allow-empty", "-m", "no migration")
-        again = self.release()
-        self.assertEqual(again.returncode, versions.NOTHING_EXIT, again.stderr)
-        self.assertIn("nothing to release", again.stderr)
-        self.assertEqual(out("git", "-C", self.repo, "tag", "--points-at", "HEAD").stdout, "")
-
-    def test_failed_install_tags_nothing_and_says_how_to_undo(self):
-        write(self.repo / "echo.py", "import sys\nsys.exit('install broke')\n")
-        git(self.repo, "commit", "-q", "-am", "broken echo.py")
-        git(self.repo, "push", "-q", "origin", self.branch)
-        base = gitinfo.head_sha(self.repo)
-        r = self.release()
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("install broke", r.stderr)
-        self.assertIn(f"`git reset --hard {base} && git clean -fd -- migrations/{self.new}/`", r.stderr)
-        self.assertEqual(out("git", "-C", self.repo, "tag", "--list", f"v{self.new}").stdout, "")
-        self.assertEqual(self.on_origin(f"v{self.new}"), "")
-        for cmd in undo_commands(r.stderr):
-            out(*cmd, cwd=self.repo)
-        self.assertEqual(out("git", "-C", self.repo, "status", "--porcelain").stdout, "")
-        self.assertFalse((self.repo / "migrations" / self.new).exists())
-        self.assertEqual(versions.read_version(self.repo / "VERSION"), self.old)
-        self.assertEqual(sorted(p.name for p in (self.repo / "migrations/unreleased").iterdir()), ["a.md", "b.md"])
-
-        # the undone tree is retryable: fix the cause, release again
-        git(self.repo, "checkout", "HEAD~1", "--", "echo.py")
-        git(self.repo, "commit", "-q", "-m", "echo.py fixed")
-        git(self.repo, "push", "-q", "origin", self.branch)
-        r = self.release()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.on_origin(f"v{self.new}"), gitinfo.head_sha(self.repo))
-
-    def test_failed_push_says_how_to_push_and_publish(self):
-        git(self.repo, "remote", "set-url", "--push", "origin", "../missing.git")
-        r = self.release()
-        head = gitinfo.head_sha(self.repo)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn(f"v{self.new} is tagged at {head[:12]} but the push failed", r.stderr)
-        self.assertFalse(self.log.exists())
-        git(self.repo, "config", "--unset", "remote.origin.pushurl")
-        git(self.repo, "push", "-q", "origin", self.branch, f"refs/tags/v{self.new}")
-        r = out(sys.executable, "_echo/echo.py", "trigger", "run", "echo:version-published", "--", self.new, head,
-                cwd=self.repo, env=self.env)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.on_origin(f"v{self.new}"), head)
-        self.assertIn(f"release create v{self.new}", self.log.read_text(encoding="utf-8"))
-
-    def test_failed_github_release_says_how_to_rerun(self):
-        r = self.release(FAKE_GH_FAIL="1")
-        head = gitinfo.head_sha(self.repo)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("gh is down", r.stderr)
-        self.assertIn(f"v{self.new} is made at {head[:12]} and pushed", r.stderr)
-        self.assertIn(f"trigger run echo:version-published -- {self.new} {head}", r.stderr)
-        self.assertEqual(self.on_origin(f"v{self.new}"), head)
 
 
 class ProjectTests(unittest.TestCase):

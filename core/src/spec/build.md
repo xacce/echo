@@ -32,8 +32,8 @@ Any other top-level entry is a build error. `__pycache__`, `*.pyc` are ignored.
 - Same sources -> same hash on every machine and OS. Paths are checked: no case-insensitive collisions, no Windows
   reserved names, no links, length under 200.
 - The builder checks: the unit against `unit.schema.json`; imports (AST) — `echo.api` only from core, other units
-  only their `exports.modules` and only from `requires`; every contribution's handler exists; the contract against
-  the last release (`api` must grow when it changed).
+  only their `exports.modules` and only from `requires`; every contribution's handler exists. The contract (hash of
+  `exports`, `points`, `commands`, `settings`, `data`) is checked against the last release by `echo release`.
 - A set: units resolved by `requires`, contract versions satisfied, no cycle of contributions, unique ids and
   `dir` names. The set's hash = sha256 of its canonical JSON (`set.schema.json`).
 
@@ -106,11 +106,30 @@ client pinned to it. No test sees the real `ECHO_HOME` or the clone's data.
 Every command that changes something shows what it will do and waits for `yes` on the terminal; without a
 terminal it refuses. The hook dispatcher (one per git hook the core has a point for) runs `<hook>.local` first (a
 hook that was there before echo), then `_echo/client/echo.py git-hook <hook>`; without a client it does nothing.
-Bootstrap: `get-echo.py` from the release assets creates `ECHO_HOME` and runs `get`.
+Bootstrap: `get-echo.py`, an asset of every release (stdlib only, the release's version, the core asset's sha256 and
+the keys of `core/src/allowed_signers.txt` written in): downloads the core asset, checks its sha256, and runs that core's
+installer: `trust/allowed_signers` gets the keys, `get` puts the release into the store, `bin/echo-install` is
+written. It asks `yes` like every installer command.
 
 ## Release
 
-`echo release` in the echo repo, on the staging branch, at a commit whose `check` is green: build every unit once
--> `check` of those artifacts on a clean consumer project -> version from `changes/` (the biggest bump) ->
-`manifest.json` + `manifest.json.sig` -> tag `v<version>` -> GitHub Release with every asset, through `gh`.
-The same contents again: nothing to do. No GitHub Actions.
+`python _echo/client/echo.py release [--version X.Y.Z]` in the echo repo; only a person at a terminal (`yes`), like
+`echo-install`. Every unit of the commit `HEAD` (`git archive`: nothing of the worktree) is built once.
+
+1. The last release: the highest tag `vX.Y.Z` `HEAD` holds (below `HEAD`'s own when it has one). An echo 1 tag
+   (no `core/unit.json` in it) counts for the version only: the release is a first one.
+2. Changes since it: units whose artifact hash differs, units added or removed. None: nothing to do (exit 3).
+   Every changed unit has a note in its `changes/` added since the last release; a changed contract needs a bigger
+   `api`, and `api` never goes down. A first release needs no note per unit.
+3. Version: `--version`, else the last one bumped by the biggest `bump:` of the notes since it.
+4. `core:release` (veto; `{version, commit, branch}`): pr refuses any branch but staging.
+5. `check` of the artifacts on a clean project (`echo.testkit`, a temporary `ECHO_HOME`).
+6. Assets: `<unit>-<hash12>.zip` each, `manifest.json` + `manifest.json.sig` (core's machine setting `release_key`,
+   the private key; the signature must verify against `core/src/allowed_signers.txt` of the commit), `get-echo.py`. The
+   Release's text: the notes since the last release, by unit.
+7. Tag `v<version>` on `HEAD`, push the tag to origin, `gh release create` with every asset (`gh` acts as the
+   caller's environment: `GH_TOKEN`). No GitHub Actions.
+
+Each of the tag, the push and the GitHub Release is made only when missing: after a failure, `echo release` again on
+the same commit finishes it (a Release missing assets gets them with `gh release upload --clobber`); a Release with
+every asset: nothing to do. The notes in `changes/` stay: they are the units' history.

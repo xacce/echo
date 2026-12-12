@@ -74,7 +74,7 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   tests" and what failed (rework first, then fix the tests against the new code); the work repeats in its session,
   the check and the tests open again (the check reviews the changed work, then the tests run); 99 rounds of failed
   tests: blocked. Neither: the PR into the chain's branch (`pr open`, the slot kept; refused: back to the work, 5
-  times: blocked), merged, the work's slot freed; done. Without a tests unit (the provider of matt-flow:tests): only the check and the PR. After
+  times: blocked), merged, the work's slot freed; done. Without a test adapter (no contribution to tests:adapters): only the check and the PR. After
   the work's own tests ran (not when killed) the work gets the section `group cost`: the costliest groups of its
   tests (wall time against the sum of the tests' times, and the groups' setup); a note, never a failure.
 - owner-check: an agent reads the work (the task, its result, the diff) and writes its opinion: OK, or CHANGES and
@@ -200,6 +200,7 @@ from echo_ext.slots import slots, state
 from echo_ext.tasks import tiers
 from echo_ext.tasks.runs import Runs
 from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, priority_problem
+from echo_ext.tests import engine as tests_engine
 
 TIERS = tiers.TIERS
 API = None  # the unit's api: every entry (a command, a handler) binds it first
@@ -254,10 +255,13 @@ def settings() -> dict:
 
 
 def tests_info() -> dict | None:
-    """What the provider of matt-flow:tests says: {unit (whose commands run the project's tests for the flow), perma
-    (the file `perma add` writes, from the project's root)}; None: no tests, the flow is the check and the PR."""
-    provide = API.point("matt-flow:tests").provider()
-    return provide({}) if provide else None
+    """The tests unit for the flow: {unit (whose commands run the project's tests), perma (the file `tests perma add`
+    writes, from the project's root)}; None: no test adapter in the set (nothing to run), the flow is the check and
+    the PR."""
+    if not API.point("tests:adapters").values():
+        return None
+    perma = API.of("tests").store("perma").path / tests_engine.PERMA
+    return {"unit": "tests", "perma": perma.relative_to(API.project.root).as_posix()}
 
 
 def tests_unit() -> str | None:
@@ -292,10 +296,10 @@ def echo(*args: str, cwd: Path | None = None, env: dict | None = None, check: bo
 
 
 def tests_cli(*args: str, **kw):
-    """A command of the tests unit (matt-flow:tests), as `echo`; refused without one."""
+    """A command of the tests unit, as `echo`; refused without a test adapter (nothing to run)."""
     unit = tests_unit()
     if unit is None:
-        raise FlowError("no tests unit (no provider of matt-flow:tests)")
+        raise FlowError("no test adapter (no contribution to tests:adapters): no tests to run")
     return echo(unit, *args, **kw)
 
 
@@ -2738,7 +2742,7 @@ def release_tests(task: dict, cwd: Path) -> bool:
     tests run or passed on this code, none left unmeasured; what ran goes into the section `gate`. True when green."""
     tid = str(task["id"])
     if not has_tests():
-        block(task, "the release's gate is the tests, and no unit provides matt-flow:tests: nothing would run")
+        block(task, "the release's gate is the tests, and there is no test adapter (tests:adapters): nothing would run")
         return False
     budget = float(settings().get("budget_release", BUDGET_RELEASE))
     fresh = count_tests(cwd, "--unmeasured") or 0

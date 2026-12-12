@@ -1,5 +1,5 @@
 """Stale tests: what a merge into dev drafts (matt-flow's own handler of matt-flow:merged-dev), and the task type
-tests-refresh (no model, draft only). Nothing without a tests unit (matt-flow:tests).
+tests-refresh (no model, draft only). Nothing without a test adapter (tests:adapters).
 
 After each merge into the dev branch (merged-dev): tests the filler can pick (measured, not very-slow, classified) at
 or below REFRESH_AT on dev and no refresh task in draft, open, work or repeat (a blocked one is a failed run, not a
@@ -95,7 +95,7 @@ def refresh_branch(tid: int | str) -> str:
 
 def prepare_refresh(data: dict) -> dict:
     if not flow.has_tests():
-        raise flow.FlowError("a tests refresh runs the tests: no unit provides matt-flow:tests")
+        raise flow.FlowError("a tests refresh runs the tests: there is no test adapter (tests:adapters)")
     task = data["task"]
     cwd = flow.slot_for(f"refresh{task['id']}", refresh_branch(task["id"]), flow.dev_branch())  # its own branch at dev
     if isinstance(cwd, str):

@@ -16,7 +16,7 @@ from echo.testkit import TestCase, module
 
 SOURCE = Path(__file__).resolve().parents[1]  # the unit's sources
 CLIENT = "_echo/client/echo.py"
-TESTS = {"unit": "tests", "perma": "_echo/tests/perma_red.json"}  # what a provider of matt-flow:tests answers
+TESTS = {"unit": "tests", "perma": "_echo/tests/perma_red.json"}  # what tests_info() answers with a test adapter
 TIERS = {"junior": {"agent": "codex", "model": "mini"}, "middle": {"agent": "claude", "model": "sonnet"},
          "senior": {"agent": "claude", "model": "opus"}}
 
@@ -619,6 +619,30 @@ def load_flow():
     flow = fresh("flow")
     flow.bind(shared_api())
     return flow
+
+
+class TestsInfoTests(TestCase):
+    """The flow runs tests when the set has a test adapter (tests:adapters), through the tests unit it requires."""
+
+    def flow_of(self, units):
+        p = testkit.Project(units, local={"requires": {"matt-flow": ">=1"}})
+        self.addCleanup(p.close)
+        flow = fresh("flow")
+        flow.bind(p.api("matt-flow"))
+        return flow, p
+
+    def test_no_adapter_no_tests(self):
+        flow, _ = self.flow_of(["matt-flow"])
+        self.assertIsNone(flow.tests_info())
+        self.assertFalse(flow.has_tests())
+
+    def test_an_adapter_runs_the_tests_unit_with_its_perma_file(self):
+        flow, p = self.flow_of(["matt-flow", "tests-python"])
+        self.assertTrue(flow.has_tests())
+        info = flow.tests_info()
+        self.assertEqual(info["unit"], "tests")
+        perma = p.api("tests").store("perma").path / "red.json"
+        self.assertEqual(info["perma"], perma.relative_to(p.root).as_posix())
 
 
 class GroupNoteTests(TestCase):
@@ -2623,7 +2647,7 @@ class TestsRefreshTests(TestCase):
     def test_prepare_refuses_without_a_tests_unit_before_taking_a_slot(self):
         self.flow.tests_info = lambda: None
         self.flow.slot_for = lambda *a: self.fail("a slot was taken")
-        with self.assertRaisesRegex(self.flow.FlowError, "no unit provides matt-flow:tests"):
+        with self.assertRaisesRegex(self.flow.FlowError, "no test adapter"):
             self.refresh.prepare_refresh({"task": {"id": 12}})
 
     def test_the_run_is_only_the_filler_on_dev_s_head_within_the_budget(self):
@@ -3085,7 +3109,7 @@ class ReleaseTests(TestCase):
     def test_no_tests_unit_is_never_green(self):
         self.flow.tests_info = lambda: None
         self.finish()
-        self.assertIn("no unit provides matt-flow:tests", self.blocked())
+        self.assertIn("no test adapter", self.blocked())
         self.assertEqual((self.runs, self.staged), ([], []))
 
     def test_a_gate_that_ran_no_test_is_never_green(self):

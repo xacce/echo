@@ -161,7 +161,7 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(lines[-5:], [
             "! status reporter scripts/fail.py: exit code 1: boom",
             "! status reporter scripts/garbage.py: printed no JSON (Expecting value: line 1 column 1 (char 0))",
-            "! status reporter scripts/shape.py: stage must be one of work, dev, not 'nowhere'",
+            "! status reporter scripts/shape.py: stage must be one of work, dev, staging, not 'nowhere'",
             "! status reporter scripts/gone.py: script not found",
             "! status reporter scripts/slow.py: timed out after 2s"])
         self.assertEqual(lines[0], "in work: 2 unit(s)")

@@ -11,6 +11,11 @@
                             --budget: the whole run's clean seconds (below); spent, the run is killed (exit
                             code 3).
                             --fill (needs --budget): the time the budget has left after them goes to the filler
+  status                    the journal's verdict at the dev and staging heads for `echo status` (JSON): green
+                            when every test the last discovery listed passed on that code, red when some failed,
+                            stale when a test has no run at it; holds the release when the dev branch has work to
+                            move into staging and its tests are red (failed or over the limit); stale stays in
+                            the card and holds nothing
   merged BRANCH --into B [--conflicts] [--no-decay]
                             BRANCH was merged into B: B takes each test's higher actuality; into the dev branch,
                             then every test that did not run on BRANCH loses 0.1 (0.2 with --conflicts; --no-decay:
@@ -182,6 +187,7 @@ the branch changed, the old rule, and says so on stderr each time; `owners base`
 import argparse
 import contextlib
 import fnmatch
+import hashlib
 import importlib.util
 import json
 import math
@@ -549,6 +555,56 @@ def journal_record(line: str) -> dict | None:
     return rec if ok else None
 
 
+def same_code(commit: str, head: str, globs: list[str], cache: dict[tuple[str, str], bool]) -> bool:
+    """`commit` differs from `head` only in ignored files (so a run there proves the code at `head` too)."""
+    key = (commit, head)
+    if key not in cache:
+        r = subprocess.run(["git", "diff", "--name-only", commit, head], cwd=ROOT, capture_output=True,
+                           text=True, encoding="utf-8")
+        cache[key] = r.returncode == 0 and all(ignored(f, globs) for f in lines_of(r.stdout))
+    return cache[key]
+
+
+def tree_code(commit: str, globs: list[str]) -> str:
+    """The commit's tree without the ignored files: a run there proves any head with the same hash, and status
+    compares strings instead of running a diff per journal line."""
+    tree = git("ls-tree", "-r", "--full-tree", commit)
+    keep = sorted(line for line in tree.splitlines() if line and not ignored(line.split("\t", 1)[1], globs))
+    return hashlib.sha256("\n".join(keep).encode("utf-8")).hexdigest()
+
+
+class CodeCache:
+    """commit -> tree hash, kept in codes.json next to the runs: a journal line without `code` costs one hash per
+    new commit, not one per status call (the journal is never pruned)."""
+
+    def __init__(self, folder: Path, globs: list[str]):
+        self.path = folder / "codes.json"
+        self.globs = globs
+        try:
+            got = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            got = {}
+        self.codes = ({k: v for k, v in got.items() if isinstance(k, str) and isinstance(v, str)}
+                      if isinstance(got, dict) else {})
+        self.changed = False
+
+    def of(self, commit: str) -> str:
+        if commit not in self.codes:
+            try:
+                self.codes[commit] = tree_code(commit, self.globs)
+            except TestsError:  # a line another bundle version wrote with no commit here: it proves nothing
+                self.codes[commit] = ""
+            self.changed = True
+        return self.codes[commit]
+
+    def save(self) -> None:
+        if self.changed:
+            try:
+                replace_json(self.path, self.codes)
+            except OSError:  # a read-only clone keeps hashing old commits
+                pass
+
+
 class Runs:
     """The run journal and what it proves about HEAD."""
 
@@ -558,7 +614,11 @@ class Runs:
         self.globs = globs
         self.head = git("rev-parse", "HEAD")
         self.by_test: dict[str, list[dict]] = {}
-        self._same: dict[str, bool] = {self.head: True}
+        self._same: dict[tuple[str, str], bool] = {}
+        self._head_code: str | None = None
+        self.known_path = self.path.with_name("tests.json")
+        self.known_code: str | None = None
+        self.known = self.read_known()  # the last discovery's ids: the journal keeps runs of tests that are gone
         self.groups_path = self.path.with_name("groups.json")
         self.by_group: dict[str, dict] = {}  # the last cost of each group
         self.actuality = Actuality(self.path.parent)
@@ -570,17 +630,20 @@ class Runs:
         self.by_group = self.read_groups()
 
     def same_code(self, commit: str) -> bool:
-        if commit not in self._same:
-            r = subprocess.run(["git", "diff", "--name-only", commit, self.head], cwd=ROOT, capture_output=True,
-                               text=True, encoding="utf-8")
-            self._same[commit] = r.returncode == 0 and all(ignored(f, self.globs) for f in lines_of(r.stdout))
-        return self._same[commit]
+        return same_code(commit, self.head, self.globs, self._same)
+
+    def head_code(self) -> str:
+        """HEAD's tree hash without ignored files (cache: a run of many tests asks once)."""
+        if self._head_code is None:
+            self._head_code = tree_code(self.head, self.globs)
+        return self._head_code
 
     def state(self, test_id: str) -> str:
         """passed / skipped / failed / missing on HEAD; stale: runs only on other code; never: no runs."""
         runs = self.by_test.get(test_id, [])
+        code = self.head_code() if any("code" in r for r in runs) else None
         for rec in reversed(runs):
-            if self.same_code(rec["commit"]):
+            if (rec["code"] == code) if "code" in rec else self.same_code(rec["commit"]):
                 return rec["result"]
         return "stale" if runs else "never"
 
@@ -596,9 +659,11 @@ class Runs:
     def append(self, results: dict[str, dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        code = self.head_code()
         with self.path.open("a", encoding="utf-8") as f:
             for tid, r in results.items():
-                rec = {"test": tid, "commit": self.head, "result": r["result"], "seconds": r.get("seconds"), "at": at}
+                rec = {"test": tid, "commit": self.head, "code": code, "result": r["result"],
+                       "seconds": r.get("seconds"), "at": at}
                 if "multiplier" in r:
                     rec.update(load=r["load"], multiplier=r["multiplier"])
                 if r.get("moved"):
@@ -606,6 +671,35 @@ class Runs:
                 if r.get("shuffled"):  # a filler test run again alone: what it gave in the shuffled order
                     rec.update(shuffled=r["shuffled"], **{k: True for k in ("order_dependent", "flaky") if r.get(k)})
                 f.write(json.dumps(rec) + "\n")
+
+    def read_known(self) -> list[str] | None:
+        """The tests the last discovery listed and the tree it listed them on, or None without the file (a clone
+        that never ran a tests command, or a list from another tree: a branch may list fewer tests)."""
+        try:
+            data = json.loads(self.known_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        ids = data.get("tests") if isinstance(data, dict) else data
+        if not isinstance(ids, list):
+            return None
+        self.known_code = data.get("code") if isinstance(data, dict) and isinstance(data.get("code"), str) else None
+        return [i for i in ids if isinstance(i, str)]
+
+    def keep_known(self, ids: list[str]) -> None:
+        """Remembers what discovery listed and the tree it listed it on: status counts these there, so a test
+        removed from the sources stops counting (its runs stay in the journal) and another branch's shorter list
+        is not believed at this head. A read-only clone keeps the old list."""
+        ids = sorted(set(ids))
+        if not ids:
+            return
+        code = self.head_code()
+        if ids == self.known and code == self.known_code:
+            return
+        try:
+            replace_json(self.known_path, {"commit": self.head, "code": code, "tests": ids})
+        except OSError:
+            return
+        self.known, self.known_code = ids, code
 
     def read_groups(self) -> dict[str, dict]:
         try:
@@ -1663,6 +1757,86 @@ def cmd_merged(branch: str, into: str, conflicts: bool, no_decay: bool = False) 
     return 0
 
 
+def ref_of(name: str) -> str | None:
+    """origin's branch when the clone has one (what the team sees), else the local branch; None without either."""
+    from echo_lib import gitinfo
+    return gitinfo.branch_ref(ROOT, name)
+
+
+def journal_state(runs: "Runs", code: str, ids: list[str], codes: "CodeCache") -> dict:
+    """What the journal proves at the tree `code`: green (every test it knows passed there), red (some failed or went
+    over their limit), stale (a test has no run at it, or the journal knows no test at all). A skipped run is not
+    proof, as actuality reads it. The newest run at the head's tree is the one that counts, whatever ran after it on
+    other branches: a run elsewhere proves nothing here (same rule as `Runs.state`)."""
+    failed, over, stale = [], [], []
+    for tid in ids:
+        rec = next((r for r in reversed(runs.by_test.get(tid, []))
+                    if ((r["code"] == code) if "code" in r else codes.of(r["commit"]) == code)), None)
+        if rec is None or rec["result"] == "skipped":
+            stale.append(tid)
+        elif rec["result"] == "failed":
+            failed.append(tid)
+        elif rec["result"] == TOO_SLOW:
+            over.append(tid)
+    n = len(ids)
+    if failed or over:
+        return {"state": "red", "tests": n, "failed": len(failed), "over": len(over), "stale": len(stale)}
+    if stale or not n:
+        return {"state": "stale", "tests": n, "failed": 0, "over": 0, "stale": len(stale) or n}
+    return {"state": "green", "tests": n, "failed": 0, "over": 0, "stale": 0}
+
+
+def head_item(branch: str, ref: str, verdict: dict) -> dict:
+    """One card for a head: `tests dev @abc1234`, then green/red/stale and how many tests."""
+    n = verdict["tests"]
+    if verdict["state"] == "green":
+        detail = f"{n} test(s) passed at this code"
+    elif verdict["state"] == "red":
+        if verdict["failed"] and verdict["over"]:
+            detail = f"{verdict['failed']} failed, {verdict['over']} over the limit of {n}"
+        elif verdict["failed"]:
+            detail = f"{verdict['failed']} of {n} failed"
+        else:
+            detail = f"{verdict['over']} of {n} over the limit"
+    else:
+        detail = f"{verdict['stale']} of {n} without proof at this code" if n else "no runs in the journal"
+    return {"id": "tests", "title": f"{branch} @{git('rev-parse', '--short', ref)}", "state": verdict["state"],
+            "detail": detail}
+
+
+def cmd_status() -> int:
+    """The `echo:status` report (JSON): the tests at the dev and staging heads, and what holds the release (red
+    only: stale stays in the card, it does not hold)."""
+    globs = ignore_globs()
+    runs = Runs(globs)
+    codes = CodeCache(runs.path.parent, globs)
+    dev, staging = dev_branch(), dev_branch("staging")
+    dev_ref, staging_ref = ref_of(dev), ref_of(staging)
+    dev_sha = git("rev-parse", dev_ref) if dev_ref else ""
+    staging_sha = git("rev-parse", staging_ref) if staging_ref else ""
+    dev_code = codes.of(dev_sha) if dev_ref else ""
+    staging_code = codes.of(staging_sha) if staging_ref else ""
+    dev_ids = (runs.known if runs.known is not None and runs.known_code == dev_code
+               else sorted(runs.by_test))
+    staging_ids = (runs.known if runs.known is not None and runs.known_code == staging_code
+                   else sorted(runs.by_test))
+    dev_at = journal_state(runs, dev_code, dev_ids, codes) if dev_ref else None
+    staging_at = journal_state(runs, staging_code, staging_ids, codes) if staging_ref else None
+    codes.save()
+    holds = []
+    if dev_ref and staging_ref and dev != staging and dev_at:  # dev has nothing staging lacks: nothing to hold
+        ahead = int(git("rev-list", "--count", "--first-parent", f"{staging_ref}..{dev_ref}"))
+        if ahead and dev_at["state"] == "red":
+            why = ", ".join(([f"{dev_at['failed']} failed"] if dev_at["failed"] else [])
+                            + ([f"{dev_at['over']} over the limit"] if dev_at["over"] else []))
+            holds.append(f"dev red ({why})")
+    reports = [{"stage": "dev", "items": [head_item(dev, dev_ref, dev_at)], "holds": holds}] if dev_at else []
+    if staging_at and dev != staging:  # one branch: its head is reported once, under dev
+        reports.append({"stage": "staging", "items": [head_item(staging, staging_ref, staging_at)]})
+    print(json.dumps(reports))
+    return 0
+
+
 def catalog() -> dict[str, dict]:
     """The owner catalog: {file stem: its record} (base.json as BASE). A file that is no record is an error naming it
     (conflict markers a merge left, a hand edit): the catalog is read whole or not at all."""
@@ -1868,6 +2042,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--no-decay", action="store_true")
     s = sub.add_parser("lint"); s.add_argument("--staged", action="store_true")
     sub.add_parser("deps")
+    sub.add_parser("status")
     s = sub.add_parser("adapter").add_subparsers(dest="adapter_cmd", required=True)
     s.add_parser("check", help="run the adapter's `list` and one `run`; says what breaks the contract").add_argument(
         "name", help="an adapter's name: echo-adapters/NAME.py or _echo/scripts/test-adapters/NAME.py")
@@ -1897,6 +2072,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "run" and args.fill and args.budget is None:
         p.error("--fill needs --budget: the filler fills the time the budget has left")
     try:
+        if args.cmd == "status":
+            return cmd_status()
         if args.cmd == "merged":
             return cmd_merged(args.branch, args.into, args.conflicts, args.no_decay)
         if args.cmd == "adapter":
@@ -1921,6 +2098,7 @@ def main(argv: list[str] | None = None) -> int:
         never = [t for t in os.environ.get("ECHO_TESTS_NOT", "").split(",") if t.strip()]
         nots = args.nots + never
         runs = Runs(ignore_globs())
+        runs.keep_known([t.id for t in tests])
         tests = everything = runs.measure(tests, limits_of(settings()))
         if args.unmeasured:  # each once, with the very-slow limit, whatever a speed selection says
             tests = [t for t in tests if t.speed.name is None]

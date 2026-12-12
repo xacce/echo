@@ -111,6 +111,18 @@ def main_branch(root: Path) -> str:
     return _quiet(root, "branch", "--show-current")
 
 
+def branch_ref(root: Path, name: str) -> str | None:
+    """origin's branch when the clone has one (what the team sees), else the local branch; None without either.
+    The one place status and the bundles read "which ref is this branch"."""
+    for ref, shown in ((f"refs/remotes/origin/{name}", f"origin/{name}"), (f"refs/heads/{name}", name)):
+        try:
+            read(root, "rev-parse", "--verify", "--quiet", ref)
+            return shown
+        except EchoError:
+            pass
+    return None
+
+
 def fetch_branch(root: Path, branch: str, role: str = "dev") -> str:
     """Fetches `branch` from origin and returns `origin/BRANCH`; says what to do when origin lacks it."""
     if not _git(root, "ls-remote", "--heads", "origin", branch):

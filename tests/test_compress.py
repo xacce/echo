@@ -433,7 +433,7 @@ class CompressTests(unittest.TestCase):
         self.assertEqual(prepared.returncode, 0, prepared.stderr)
         log = self.tmp / "keys.log"
         log.write_text("<<<KEYS\nmoney\nKEYS>>>\n", encoding="utf-8")
-        log.with_suffix(".prompt.md").write_text(json.loads(prepared.stdout)["input"] + "\n", encoding="utf-8")
+        log.with_suffix(".prompt.md").write_text(json.loads(prepared.stdout)["input"], encoding="utf-8")
         with slotstate.slot_of(slot).locked():
             p = self.start_finish({"task": self.task(keys["id"]), "run": {"log": str(log)}})
             time.sleep(0.4)

@@ -125,7 +125,10 @@ def _slot_held(where: Path, want: str | None):
         return
     try:
         with slotstate.guard(slot):
-            data = slot.read()
+            try:
+                data = slot.read()
+            except slotstate.Unverifiable as e:
+                raise Failed(unverifiable(where, e)) from None
             yield slot, _check(slot, data, want)
     except EchoError as e:
         raise Failed(str(e)) from None

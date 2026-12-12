@@ -3,6 +3,7 @@
  "chain": "chain/status-core",
  "areas": [],
  "tests": [
+  "python:tests.test_status.StatusTests.test_two_dev_cards_on_one_commit_both_stay",
   "python:tests.test_studio.FailingReporterViewTests.test_the_pipeline_view_shows_the_line",
   "python:tests.test_studio.FailingReporterViewTests.test_the_status_json_names_the_failing_reporter",
   "python:tests.test_studio.PipelineMigrationNoteTests.test_the_pipeline_migration_note",

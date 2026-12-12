@@ -19,7 +19,7 @@
    "file:scripts/services.d/arc.json": "d6608719560d0b74",
    "file:scripts/tasks.d/arc.json": "0608e605c4e2cb08"
   },
-  "version": "4"
+  "version": "5"
  },
  "catalog": {
   "generated": [
@@ -90,7 +90,7 @@
    "skill:to-spec tasks.plan *": "bound",
    "trigger:echo:merged-dev scripts/mattrefresh.py merged-dev": "bound"
   },
-  "version": "46"
+  "version": "47"
  },
  "mattpocock-skills": {
   "includes": [
@@ -290,7 +290,7 @@
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "24"
+  "version": "25"
  },
  "tests-python": {
   "includes": [

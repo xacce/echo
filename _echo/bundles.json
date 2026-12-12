@@ -33,7 +33,7 @@
    "file:claude-skills/echo/SKILL.md": "7b71b80efbb2d169",
    "file:knowledge/checks.md": "33010616c6be2ece",
    "file:knowledge/echo-failure.md": "a057f98022a3bb2e",
-   "file:scripts/catalog.py": "038625b729de9537",
+   "file:scripts/catalog.py": "3088ebfca9a29ab8",
    "file:scripts/catalog_lib/__init__.py": "e3b0c44298fc1c14",
    "file:scripts/catalog_lib/base.py": "0bc3a76cb74c409f",
    "file:scripts/catalog_lib/changes.py": "0f59e392e44b088b",
@@ -56,7 +56,7 @@
    "trigger:git:pre-commit checks/catalog_check.py": "bound",
    "trigger:git:pre-commit checks/catalog_knowledge_guard.py": "bound"
   },
-  "version": "14"
+  "version": "15"
  },
  "core": {
   "includes": [],
@@ -234,11 +234,11 @@
   "items": {
    "file:checks/slot_guard.py": "0878c22915b1b663",
    "file:knowledge/slots.md": "64eca5b28d30850f",
-   "file:scripts/slots.py": "32b8c77dc53c9239",
+   "file:scripts/slots.py": "b448952537477787",
    "trigger:echo:post-pr scripts/slots.py after-pr": "bound",
    "trigger:git:pre-commit checks/slot_guard.py": "bound"
   },
-  "version": "17"
+  "version": "18"
  },
  "studio": {
   "includes": [],

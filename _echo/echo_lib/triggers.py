@@ -69,7 +69,8 @@ def script_path(project, script: str) -> Path:
 
 
 def script_env(project, trigger: str) -> dict:
-    return {**os.environ, "ECHO_TRIGGER": trigger, "ECHO_ROOT": str(project.root), "PYTHONIOENCODING": "utf-8"}
+    return {**os.environ, "ECHO_TRIGGER": trigger, "ECHO_ROOT": str(project.root),
+            "ECHO_PROJECT": str(project.root), "PYTHONIOENCODING": "utf-8"}
 
 
 def load(project) -> list[Binding]:

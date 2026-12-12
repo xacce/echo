@@ -1,22 +1,18 @@
 bump: patch
 
-Checks judge the worktree they run in, never ECHO_ROOT. The runner starts a slot's agent with the main checkout's
-ECHO_ROOT, so the pre-commit checks and the analysis gate, run by hand in a slot, validated main. They take the
-worktree from their cwd (`echo_lib.gitinfo.worktree()`: the git toplevel, a hook its repository). Catalog, compress,
-analysis and release do the same. ECHO_ROOT stays for what every worktree shares: the runner's checkout, the task
-and problems dbs, the slots.
+Checks judge the worktree they run in, never ECHO_ROOT. The runner starts a slot's agent with main's ECHO_ROOT, so
+checks run by hand in a slot validated main. They and the catalog, compress, analysis and release read their
+checkout from the cwd (`echo_lib.gitinfo.worktree()`; a hook: its repository). ECHO_ROOT stays for shared state: the
+runner's checkout, the task and problems dbs, the slots, Studio, ARC's and matt-flow's `root()`. The agents prompt
+index still reads it (a slot shows main's; deferred: backlog 96, 206).
 
-A compress or keys task that writes files records its checkout (`worktree`) and, in a slot, that slot's reservation
-(`reservation`: slots.py's holder). If the slot was released and reserved for another task before it runs, it
-blocks with the reason and how to requeue, instead of reading the new text or writing it into its knowledge. A
-file-writing task from an older compress has no `worktree`: it is blocked too, never run in the runner's checkout;
-requeue it where the text is (`set`, `run compress add`).
+A compress/keys/hint task binds to its checkout and, in a slot, to the reservation's `id`, under a per-slot OS lock
+shared with reserve, borrow and release: a release waits for a read or write; a freed, re-reserved or unreadable
+slot blocks the task with how to requeue. A file job in a free slot is refused; a result-only `compress add` needs
+no checkout. An older task without `worktree` is blocked, never in the runner's checkout; requeue it where the text
+is. A holder without an id keeps its old identity: reserve the slot again for a fresh one.
 
-`--root DIR` names the project for the catalog's changes even inside another repository (ECHO_PROJECT); the checks
-still judge the git toplevel. `run NAME`, the catalog and the hook start in the project root, so relative paths and
-`--root` resolve there.
-
-Update echo's core first (`python <echo-clone>/echo.py install .`), then the bundles: an older core with these files
-stops the checks, catalog, compress and analysis with a message, not a traceback.
-
-    python _echo/echo.py bundle upgrade
+`--root DIR` resolved from the caller names the project for the catalog and its compress/keys follow-ups, even in
+another repository (ECHO_PROJECT, scoped to the dispatch; a stale one is ignored; an older core uses the cwd when it
+is an echo project). Update echo's core first (`python <echo-clone>/echo.py install .`), then the bundles (`python
+_echo/echo.py bundle upgrade`); an older core says so, not a traceback.

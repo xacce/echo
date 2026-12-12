@@ -7,8 +7,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from echo_lib import slots as slotstate
 from echo_lib.install import install
-from tests.helpers import git
+from tests.helpers import git, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -344,6 +345,34 @@ class SlotTests(unittest.TestCase):
         self.assertIn("slot 2: free  ", self.slots_cmd("status").stdout)
         r = self.slots_cmd("prepare", **env)
         self.assertIn("slot 1: reserved, skipped\nslot 2: prepared", r.stdout)
+
+    @tags("disk-mid")
+    def test_reserve_gives_each_reservation_a_fresh_opaque_id(self):
+        """The same task and branch reserved again is another reservation: the holder's id says which."""
+        self.assertEqual(self.slots_cmd("init").returncode, 0)
+        self.assertEqual(self.slots_cmd("reserve", "t1").returncode, 0)
+        holder = self.repo / ".git" / "echo-slots" / "1.json"
+        first = json.loads(holder.read_text(encoding="utf-8"))
+        self.assertTrue(first["id"])
+        self.assertEqual(self.slots_cmd("release", "--slot", "1").returncode, 0)
+        self.assertEqual(self.slots_cmd("reserve", "t1").returncode, 0)
+        second = json.loads(holder.read_text(encoding="utf-8"))
+        self.assertNotEqual(first["id"], second["id"])
+
+    @tags("disk-mid")
+    def test_release_waits_for_the_slots_guard(self):
+        """A compression holding the slot's guard keeps the release out: no detach under a running write."""
+        self.assertEqual(self.slots_cmd("init").returncode, 0)
+        self.assertEqual(self.slots_cmd("reserve", "t1").returncode, 0)
+        holder = self.repo / ".git" / "echo-slots" / "1.json"
+        with slotstate.slot_of(self.slots / "1").locked():
+            r = self.slots_cmd("release", "--slot", "1", ECHO_SLOT_GUARD_WAIT="0.3")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("busy", r.stderr)
+            self.assertTrue(holder.exists())
+        r = self.slots_cmd("release", "--slot", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(holder.exists())
 
     def test_verify(self):
         def verify(body: str, head: str = "task/t1") -> subprocess.CompletedProcess:

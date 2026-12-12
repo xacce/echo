@@ -124,6 +124,17 @@ def _bundles_check_later(proj) -> None:
         pass
 
 
+def _script_env(proj, handoff: bool = True) -> dict:
+    """A started script's environment: its project root as cwd and ECHO_ROOT. `handoff` names the project in
+    ECHO_PROJECT for a script that serves a selected project (the catalog, which may be a --root inside another
+    repository); other scripts take their project from the cwd and are left without another's ECHO_PROJECT."""
+    env = {**os.environ, "ECHO_ROOT": str(proj.root), "PYTHONIOENCODING": "utf-8"}
+    env.pop("ECHO_PROJECT", None)
+    if handoff:
+        env["ECHO_PROJECT"] = str(proj.root)
+    return env
+
+
 def _run_catalog(root: Path | None, args: list[str]) -> int:
     proj = _project(root)
     _bundles_check(proj)
@@ -132,10 +143,8 @@ def _run_catalog(root: Path | None, args: list[str]) -> int:
         raise EchoError(f"`{args[0]}` is a command of the catalog bundle, which is not installed: "
                         "`python _echo/echo.py bundle install catalog`")
     sys.stdout.flush()
-    env = {**os.environ, "ECHO_ROOT": str(proj.root), "ECHO_PROJECT": str(proj.root), "PYTHONIOENCODING": "utf-8"}
-    # the script reads the work tree from its cwd (`gitinfo.worktree`) and its project from ECHO_PROJECT (the
-    # explicit --root): start it in the project it serves
-    return subprocess.run([sys.executable, str(script), *args], env=env, cwd=str(proj.root)).returncode
+    # the script reads its project from ECHO_PROJECT (the explicit --root) and its work tree from the cwd
+    return subprocess.run([sys.executable, str(script), *args], env=_script_env(proj), cwd=str(proj.root)).returncode
 
 
 def _hook(root: Path | None, args: list[str]) -> int:
@@ -147,9 +156,7 @@ def _hook(root: Path | None, args: list[str]) -> int:
         script = proj.scripts_dir / "catalog.py"
         if script.exists():
             sys.stdout.flush()
-            env = {**os.environ, "ECHO_ROOT": str(proj.root), "ECHO_PROJECT": str(proj.root),
-                   "PYTHONIOENCODING": "utf-8"}
-            r = subprocess.run([sys.executable, str(script), *args], env=env, capture_output=True,
+            r = subprocess.run([sys.executable, str(script), *args], env=_script_env(proj), capture_output=True,
                                cwd=str(proj.root))
             if r.returncode == 0:
                 sys.stdout.buffer.write(r.stdout)
@@ -257,8 +264,10 @@ def _run_script(proj, args) -> int:
     path = proj.scripts_dir / f"{args.name}.py"
     if not path.exists():
         raise EchoError(f"no script _echo/scripts/{args.name}.py")
-    env = {**os.environ, "ECHO_ROOT": str(proj.root), "ECHO_PROJECT": str(proj.root)}
-    return subprocess.run([sys.executable, str(path), *_rest(args.args)], env=env, cwd=str(proj.root)).returncode
+    # only the catalog serves a selected project; the others take their project from the cwd (a stale ECHO_PROJECT
+    # from another process must not decide it)
+    return subprocess.run([sys.executable, str(path), *_rest(args.args)], env=_script_env(proj, args.name == "catalog"),
+                          cwd=str(proj.root)).returncode
 
 
 def run(args) -> int:

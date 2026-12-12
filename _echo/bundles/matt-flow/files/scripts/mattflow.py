@@ -252,23 +252,13 @@ def root() -> Path:
     return Path(os.environ.get("ECHO_ROOT") or HERE.parent.parent)
 
 
-def child_env(env: dict | None = None, drop: tuple[str, ...] = ()) -> dict:
-    """The environment of a child `run`: the session's, `env` laid over it, the prefixes in `drop` left out, and what
-    is the session's own never passed on (ECHO_TASK_SCOPE, ECHO_ROOT)."""
+def echo(*args: str, cwd: Path | None = None, env: dict | None = None, check: bool = True):
     e = {**os.environ, "PYTHONIOENCODING": "utf-8", **(env or {})}
-    if drop:
-        e = {k: v for k, v in e.items() if not k.startswith(drop)}
     e.pop("ECHO_TASK_SCOPE", None)
     e.pop("ECHO_ROOT", None)
-    return e
-
-
-def echo(*args: str, cwd: Path | None = None, env: dict | None = None, check: bool = True,
-         drop: tuple[str, ...] = ()):
-    """`run ...` in the folder; drop: variable prefixes the child must not see."""
     where = cwd or root()
     r = subprocess.run([sys.executable, str(where / "_echo" / "echo.py"), "run", *args], cwd=where,
-                       capture_output=True, text=True, encoding="utf-8", env=child_env(env, drop))
+                       capture_output=True, text=True, encoding="utf-8", env=e)
     if check and r.returncode != 0:
         raise FlowError(f"{' '.join(args[:2])}: {(r.stdout + r.stderr).strip()}")
     return r
@@ -704,9 +694,7 @@ def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None
         return 0, ""
     env = {**({"ECHO_TESTS_NOT": ",".join(never)} if never else {}), **({"ECHO_PR_BASE": base} if base else {})}
     args = (*select, *(("--budget", f"{budget:g}") if budget else ()), *(("--fill",) if fill else ()))
-    # The project's tests run without the agent session's injected git config: on Windows an empty GIT_CONFIG_VALUE
-    # (a credential reset) cannot be put back once a test clears os.environ, and git then refuses the dangling count.
-    r = echo("tests", "run", *args, cwd=cwd, env=env, check=False, drop=("GIT_CONFIG_",))
+    r = echo("tests", "run", *args, cwd=cwd, env=env, check=False)
     out = (r.stdout + r.stderr).strip()
     return r.returncode, out if whole else out[-TAIL:]
 

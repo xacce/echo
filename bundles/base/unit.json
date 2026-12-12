@@ -1,0 +1,6 @@
+{
+ "name": "base",
+ "description": "The base tags every project starts with: code, feature.",
+ "api": 1,
+ "requires": {"catalog": ">=1"}
+}

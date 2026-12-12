@@ -1,0 +1,6 @@
+{
+ "name": "mattpocock-skills",
+ "description": "Matt Pocock's agent skills (grilling, spec, tickets, TDD, code review, ...) in the catalog, not bound.",
+ "api": 1,
+ "requires": {"catalog": ">=1"}
+}

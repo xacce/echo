@@ -35,3 +35,8 @@ if _git_count.isdigit():
 
 # the catalog bundle's code (catalog_lib) is tested from its source, like echo_lib
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bundles" / "catalog" / "files" / "scripts"))
+
+# an agent session sets GIT_CONFIG_* for its `gh` (a credential helper pair); a pair without its value makes every
+# git command of a fixture fail ("missing config value GIT_CONFIG_VALUE_0"), so the fixtures' git is nobody's gh
+for name in [n for n in os.environ if n.startswith("GIT_CONFIG_")]:
+    del os.environ[name]

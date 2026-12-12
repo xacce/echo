@@ -1,6 +1,6 @@
 bump: minor
 
-Bundle `matt-flow` 27: no more squash. An owner check's PR is merged into the chain's branch, and the chain's PR
+Bundle `matt-flow` 44: no more squash. An owner check's PR is merged into the chain's branch, and the chain's PR
 into dev, with `gh pr merge --merge` (a merge commit, the merge-dev result as its body, `--match-head-commit` and
 `--delete-branch`): git then holds the merged branch's head as an ancestor of the branch it went into, not one
 squashed commit with no ancestry.

@@ -1,7 +1,7 @@
 {
  "name": "slots",
- "version": "15",
- "description": "Tasks that change files work in reserved worktree slots; a PR frees the slot.",
+ "version": "17",
+ "description": "Tasks that change files work in reserved worktree slots; a PR frees the slot. A slot carries any number of tags, who may take it: Work (the tasks', every slot unless `slot_tags` names its slots) and those of `slot_tags` (ARC: the ARC system's).",
  "includes": ["pr"],
  "triggers": [
   ["git:pre-commit", "checks/slot_guard.py"],

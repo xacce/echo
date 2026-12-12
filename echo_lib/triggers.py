@@ -10,6 +10,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,19 +28,20 @@ ECHO_EVENTS = ("pre-pr", "post-pr", "slot-created", "slot-reserved", "slot-relea
                # run by the core; never by git
                "dictionary-changed", "bundles-changed", "new-version", "version-published")
 STUB_MARK = "# echo: trigger stub"
-# echo's own hooks, stubbed whether bound or not (not into the team's tracked hooks: `wanted_hooks`): HEAD moved
-# across a change of the bundle record or the bundle sources (`bundle_paths`) -> echo:bundles-changed once, as
-# `bundle install|upgrade|remove` fires it; its scripts must be idempotent (see `--amend` below). Value: when the hook
-# looks (shell) and the range HEAD moved through. Not seen: a squash merge, `reset`, a fresh clone (no old HEAD).
-CORE_HOOKS = {
-    "post-merge": ("", "ORIG_HEAD HEAD"),  # a pull or merge; a rebase pull that fast-forwards
-    # a branch checkout, a file one (0) is not; a rebase pull's onto: it fires before the local commits are replayed,
-    # so it sees the upstream's bundles, and a local commit's bundle change fires nothing after the replay
-    "post-checkout": ('[ "$3" = 1 ]', '"$1" "$2"'),
-    # the commit that concludes a conflicted merge: git runs no post-merge for it, and a merge that commits by
-    # itself runs no post-commit, so neither fires twice. `commit --amend` of such a merge fires again (harmless)
-    "post-commit": ('git -C "$top" rev-parse -q --verify HEAD^2 >/dev/null', "HEAD^1 HEAD"),
-}
+# echo's own hooks, stubbed whether bound or not (not into the team's tracked hooks: `wanted_hooks`). Each compares
+# the bundle state of HEAD (`git ls-tree`, `bundle_paths`) with the last one seen in this worktree (`SEEN`, a git path)
+# and, when it differs or none was seen, fires echo:bundles-changed as `bundle install|upgrade|remove` does; the state is
+# written once every script passed, so a failure fires again next time. Its scripts must be idempotent. A state, not a
+# range: a squash merge, a rebase, an amend count by what HEAD holds after. A run claims `SEEN.lock` (O_EXCL): a
+# parallel one skips. No hook runs on `reset --hard` or a fresh clone: echo's commands run the same check
+# (`fire_if_bundles_changed`).
+CORE_HOOKS = (
+    "post-merge",  # a pull or merge; a rebase pull that fast-forwards
+    "post-checkout",  # a branch checkout, a rebase's onto; a file checkout leaves HEAD and so the state as it was
+    "post-commit",  # any commit: the one that concludes a conflicted merge, a squash, a rebase's replayed commits
+)
+SEEN = "echo-bundles-seen"
+STALE_LOCK = 3600  # seconds: a lock this old is a run that died (the stub's shell never takes one over)
 
 
 @dataclass(frozen=True)
@@ -131,8 +133,9 @@ def run(project, trigger: str, hook_args: list[str], stdin: bytes = b"") -> list
     return errors
 
 
-def hooks_dir(project) -> Path:
-    r = subprocess.run(["git", "-C", str(project.root), "rev-parse", "--git-path", "hooks"],
+def git_path(project, name: str) -> Path:
+    """`git rev-parse --git-path NAME`, absolute (no `--path-format`: git before 2.31 lacks it)."""
+    r = subprocess.run(["git", "-C", str(project.root), "rev-parse", "--git-path", name],
                        capture_output=True, text=True)
     if r.returncode != 0:
         raise EchoError(f"git rev-parse: {r.stderr.strip()}")
@@ -140,9 +143,68 @@ def hooks_dir(project) -> Path:
     return p if p.is_absolute() else project.root / p
 
 
+def hooks_dir(project) -> Path:
+    return git_path(project, "hooks")
+
+
 def bundle_paths(project) -> list[str]:
-    """What a pull must change for echo:bundles-changed: the bundle record and the bundle sources `install` copies."""
+    """What echo:bundles-changed watches: the bundle record and the bundle sources `install` copies."""
     return [p.relative_to(project.root).as_posix() for p in (project.bundles_path, project.echo_dir / "bundles")]
+
+
+def _claim(lock: Path) -> bool:
+    for _ in range(2):
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime < STALE_LOCK:
+                    return False
+                lock.unlink()
+            except FileNotFoundError:
+                pass
+    return False
+
+
+def _bundles_state(project) -> tuple[Path, str] | None:
+    """(the state file of this worktree, the bundle state of HEAD); None with no echo installed (as the stub), out
+    of a git checkout or with no commit yet."""
+    if not (project.echo_dir / "echo.py").exists():
+        return None
+    try:
+        return git_path(project, SEEN), _git(project.root, "ls-tree", "HEAD", "--", *bundle_paths(project)).rstrip("\n")
+    except EchoError:
+        return None
+
+
+def bundles_changed(project) -> bool:
+    """The bundle state of HEAD differs from the last one this worktree saw, or none was seen: two git calls."""
+    st = _bundles_state(project)
+    return st is not None and not (st[0].exists() and st[0].read_text(encoding="utf-8").rstrip("\n") == st[1])
+
+
+def fire_if_bundles_changed(project) -> list[str]:
+    """The stubs' check in Python, for what runs no hook (`reset --hard`, a fresh clone, the team's hooks): the
+    bundle state of HEAD differs from the last one seen in this worktree (or none was seen) -> echo:bundles-changed;
+    once every script passed the state is seen. Returns the error texts (a bad triggers.txt is one), never raises
+    them. The value is byte for byte the stubs' one; a run already going (the lock) is left to finish."""
+    if not bundles_changed(project):
+        return []
+    seen, now = _bundles_state(project)
+    lock = seen.with_name(SEEN + ".lock")
+    if not _claim(lock):
+        return []
+    try:
+        try:
+            errors = run(project, "echo:bundles-changed", [])
+        except EchoError as e:  # triggers.txt cannot be read: not seen, so it fires again once fixed
+            errors = [str(e)]
+        if not errors:
+            write_text(seen, now + "\n")
+        return errors
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 def _stub(project, hook: str) -> str:
@@ -158,17 +220,20 @@ def _stub(project, hook: str) -> str:
                 f'rc=$?; [ -n "$in" ] && rm -f "$in"; exit {rc}\n')
     elif hook in CORE_HOOKS:
         local = '  "$here/$hook.local" "$@" || exit $?\n'
-        # the no-change path is shell only: python starts for a binding of this hook or a range that changed bundles
-        # diff-tree: plumbing, so no diff.external or textconv of the user's decides the exit code
-        when, moved = CORE_HOOKS[hook]
+        # the same-state path is shell only: python starts for a binding of this hook or a state not seen yet.
+        # ls-tree, not rev-parse HEAD:<path>: a path HEAD lacks is no entry (rev-parse fails on it); no HEAD fails.
+        # --git-path is relative to $top unless absolute (a linked worktree's); `set -C`: the lock is O_EXCL
         paths = shlex.join(bundle_paths(project))
-        changed = f'git -C "$top" diff-tree -r --quiet {moved} -- {paths} 2>/dev/null; [ $? -eq 1 ]'
-        if when:
-            changed = f'{when} && {{ {changed}; }}'
-        tail =(f'if grep -Eq "^[[:space:]]*git:$hook([[:space:]]|$)" "$top/_echo/triggers.txt" 2>/dev/null; then\n'
+        tail = (f'if grep -Eq "^[[:space:]]*git:$hook([[:space:]]|$)" "$top/_echo/triggers.txt" 2>/dev/null; then\n'
                 f'  {cmd} || echo "echo: git:$hook failed (ignored)" >&2\nfi\n'
-                f'if {changed}; then\n'
-                f'  {echo} echo:bundles-changed || echo "echo: echo:bundles-changed failed (ignored)" >&2\nfi\n'
+                f'seen="$(git -C "$top" rev-parse --git-path {SEEN} 2>/dev/null)" || exit 0\n'
+                'case "$seen" in /*|[A-Za-z]:*) ;; *) seen="$top/$seen" ;; esac\n'
+                f'if now="$(git -C "$top" ls-tree HEAD -- {paths} 2>/dev/null)" &&\n'
+                '  { [ ! -f "$seen" ] || [ "$now" != "$(cat "$seen")" ]; } &&\n'
+                '  ( set -C; : > "$seen.lock" ) 2>/dev/null; then\n'
+                f'  if {echo} echo:bundles-changed; then printf \'%s\\n\' "$now" > "$seen"\n'
+                '  else echo "echo: echo:bundles-changed failed (ignored)" >&2; fi\n'
+                '  rm -f "$seen.lock"\nfi\n'
                 'exit 0\n')
     else:
         local = '  "$here/$hook.local" "$@" || exit $?\n'

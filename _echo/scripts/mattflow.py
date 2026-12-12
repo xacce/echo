@@ -245,6 +245,7 @@ CHECK_MIN = "middle"  # the owner check is the one who catches weak work: never 
 SHORT_TTL = "5m"  # one-prompt tasks: the cache is not read again an hour later
 IGNORED = ("_echo/hits.jsonl", "_echo/hits/")  # echo's usage stats: the old file, the branches' files
 KEEP = {"ECHO_PR_KEEP_SLOT": "1"}  # the work's slot stays until its owner check accepts it
+LAND_BODY = "Push {chain} and merge its PR into the dev branch (a merge commit)."  # the land task's body, plan and split
 
 
 class FlowError(Exception):
@@ -441,7 +442,7 @@ def plan(path: Path) -> dict:
                    "--body", f"The chain's tests on {chain} with the dev branch merged in.")["id"]
     land = tasks("add", f"Land: {title}", "--type", "land", "--label", label, "--field", f"chain={chain}",
                  "--field", f"merge={merge}", *extra, "--dep", str(tested),
-                 "--body", f"Push {chain} and merge its PR into the dev branch (a merge commit).")["id"]
+                 "--body", LAND_BODY.format(chain=chain))["id"]
     tasks("field", str(merge), "post_merge", str(tested))  # the new shape: its tests and its landing are tasks of their
     tasks("field", str(merge), "land", str(land))  # own; `land` last, the mark of that shape (split)
     return {"chain": chain, "end": end, "merge": merge, "post_merge": tested, "land": land, "tasks": made,
@@ -1183,8 +1184,13 @@ def accept(work: dict) -> None:
             raise FlowError(str(e))
         r = subprocess.run([*gh(), "pr", "merge", url, "--merge", "--delete-branch"], cwd=root(),
                            capture_output=True, text=True, encoding="utf-8", env=env)
-        if r.returncode != 0 and pr_state(url) != "MERGED":
-            raise FlowError(f"merging {url}: {(r.stderr or r.stdout).strip()}")
+        if r.returncode != 0:
+            said = (r.stderr or r.stdout).strip()
+            if pr_state(url) != "MERGED":
+                raise FlowError(f"merging {url}: {said}")
+            # the work landed; its cleanup failed. Not a refused merge: written down, the chain goes on (the slot was
+            # freed first, so even a local delete failure here is a real one, not the merge-dev slot's)
+            tasks("section", str(work["id"]), "cleanup", f"the PR is merged; gh's cleanup failed:\n{said}"[-TAIL:])
     tasks("field", str(work["id"]), "merged", "true")
 
 
@@ -1906,9 +1912,20 @@ def lost_side(cwd: Path, base: str, ref: str, side: str, own: dict, other_name: 
 MAX_DEV_ROUNDS = 3  # the dev branch moved during the tests this often in one finish: try again later
 NO_AGENT = re.compile(r"(?i)\b(401|403|forbidden|permission|not authori[sz]ed|authentication|gh auth login|"
                       r"review is required|approving review|must be reviewed|base branch policy prohibits|"
-                      r"merge commits are not allowed|linear history)")  # refusals a person fixes, not the agent
-# gh merged but could not delete the local chain branch: the merge-dev slot still holds it. Not a failed merge.
-LOCAL_DELETE = re.compile(r"(?i)failed to delete (the )?local branch|used by worktree")
+                      r"merge commits are not allowed|linear history|merge queue)")  # refusals a person fixes, not the agent
+# gh refuses --delete-branch where the base branch requires a merge queue, before it merges: a person's setting.
+MERGE_QUEUE = re.compile(r"(?i)--delete-branch[^\n]*merge queue|merge queue[^\n]*--delete-branch|"
+                         r"when merge queue enabled")
+LOCAL_DELETE = re.compile(r"(?i)failed to delete (?:the )?local branch ([^:\s]+)")
+
+
+def local_delete(said: str, branch: str) -> bool:
+    """gh merged, and its only failure is deleting the local branch `branch` its worktree still holds:
+    `failed to delete local branch chain/login: failed to run git: error: cannot delete branch 'chain/login'
+    used by worktree at ...`. The branch and that cause both have to be named: another local delete failure (a
+    permission-denied ref lock) is a real one."""
+    found = LOCAL_DELETE.search(said)
+    return bool(found) and found.group(1).strip("'\"") == branch and "used by worktree" in said.lower()
 
 
 def finish_merge(data: dict) -> None:
@@ -2051,6 +2068,11 @@ def merge_refused(task: dict, cwd: Path, url: str, why: str, merge: dict | None 
     if pr_state(url) == "CLOSED":
         tasks("move", tid, "blocked", "--reason", f"the PR {url} is closed: a person decides")
         return
+    if MERGE_QUEUE.search(why):
+        tasks("section", tid, "merge", why[-TAIL:])
+        tasks("move", tid, "blocked", "--reason", f"the {dev_branch()} branch requires a merge queue, and gh cannot "
+              "merge with --delete-branch there: a person merges the PR or turns the merge queue off (see `merge`)")
+        return
     if NO_AGENT.search(why):
         tasks("section", tid, "merge", why[-TAIL:])
         tasks("move", tid, "blocked", "--reason", "the merge was refused for a reason a person fixes (see `merge`)")
@@ -2074,7 +2096,8 @@ def merge_pr(task: dict, cwd: Path, url: str) -> str | None:
     message's body, only when the PR's head is the commit tested here: None when merged, else why not. The merge
     commit keeps the chain's head as an ancestor of dev: git itself knows the chain is in. gh's `--delete-branch`
     fails on the local branch the slot still holds; that failure alone is tolerated once the PR is merged (the
-    merge's steps delete the branch afterwards), any other one is not. A repository that does not allow merge commits
+    merge's steps delete the branch afterwards), any other one is not: the PR landed, so it is the note `cleanup`,
+    not a refusal, and the steps after the merge retry the deletion. A repository that does not allow merge commits
     refuses with a reason a person fixes (NO_AGENT). Dev moving after the last fetch is closed only by branch
     protection ("require branches to be up to date"): the key `dev` covers matt-flow's tasks, not a person merging
     into dev."""
@@ -2094,9 +2117,13 @@ def merge_pr(task: dict, cwd: Path, url: str) -> str | None:
                        capture_output=True, text=True, encoding="utf-8", env=env)
     if r.returncode != 0:
         said = (r.stderr or r.stdout).strip()
-        # only the local branch the slot holds may keep gh from a clean exit: anything else after the merge counts
-        if pr_state(url) != "MERGED" or not LOCAL_DELETE.search(said):
-            return f"gh pr merge: {said}"
+        if pr_state(url) != "MERGED":
+            return f"gh pr merge: {said}"  # the PR did not land: a refusal (merge_refused decides what follows)
+        if not local_delete(said, task["fields"]["chain"]):
+            # the PR landed; only its cleanup failed. Not a refused merge: written down, the steps after the merge
+            # resume it (after_merge deletes the branches again and says so when that keeps failing)
+            tasks("section", str(task["id"]), "cleanup",
+                  f"the PR is merged; gh's cleanup failed:\n{said}"[-TAIL:])
     return None
 
 
@@ -2114,13 +2141,15 @@ def merge_commit(url: str) -> str:
         return ""
 
 
-def after_merge(task: dict, url: str, merge: dict | None = None) -> None:
+def after_merge(task: dict, url: str, merge: dict | None = None) -> bool:
     """What follows the merge into dev, each step once (a land task moved to open, or `mattflow finish-merge` for a
     merge-dev of the old shape, runs what a cut one left; `task` keeps the steps, `merge` the merge-dev task): the
     actuality merge (`tests merged CHAIN --into DEV`, --conflicts when the merge had any), the event
     `echo:merged-dev CHAIN COMMIT` (COMMIT: the PR's merge commit; dev's head just fetched when gh cannot name it;
     neither known: not fired, written down), then the chain's branch deleted. Each step is written into the task; a
-    failing one never undoes the merge."""
+    failing one never undoes the merge. The deletion is the one kept outstanding: its failure is written down (the
+    note `cleanup`, and `merge`'s own when gh failed it) and the task retried after a wait; after MAX_PR attempts it
+    blocks. False: it did not finish, the task was moved to open for the retry."""
     tid, chain, dev, main = str(task["id"]), task["fields"]["chain"], dev_branch(), root()
     again = f"run tasks move {tid} open" if task.get("type") == "land" else f"run mattflow finish-merge {tid}"
     if has_tests() and not task["fields"].get("actuality"):
@@ -2140,7 +2169,7 @@ def after_merge(task: dict, url: str, merge: dict | None = None) -> None:
                     tasks("section", tid, "merged-dev", f"{MERGED_DEV} not fired: gh did not name the merge commit and "
                           f"fetching {dev} failed; the merge stands. When fixed: `python _echo/echo.py {again}`\n"
                           + (r.stderr or r.stdout).strip()[-TAIL:])
-                    return
+                    return True  # the branch stays until that person runs this again
             commit = git("rev-parse", f"origin/{dev}" if has_origin(main) else dev, cwd=main)
             note = f" (gh did not name the merge commit: {dev}'s head after the merge)"
         set_field(task, "merged_commit", commit)
@@ -2155,10 +2184,28 @@ def after_merge(task: dict, url: str, merge: dict | None = None) -> None:
         else:
             tasks("section", tid, "merged-dev", f"{MERGED_DEV} {chain} {commit}{note}: fired")
         set_field(task, "fired", commit)
+    trouble = []
     if has_origin(main):
-        git("push", "-q", "origin", "--delete", chain, cwd=main, check=False)
+        try:
+            git("push", "-q", "origin", "--delete", chain, cwd=main)
+        except FlowError as e:
+            if "remote ref does not exist" not in str(e).lower():  # already deleted by gh's --delete-branch
+                trouble.append(str(e))
     if not worktree_of(chain):
-        git("branch", "-D", chain, cwd=main, check=False)
+        try:
+            git("branch", "-D", chain, cwd=main)
+        except FlowError as e:
+            if "not found" not in str(e).lower():  # already gone
+                trouble.append(str(e))
+    if trouble:
+        why = ("the PR is merged; the chain's branch could not be deleted:\n" + "\n".join(trouble))[-TAIL:]
+        tasks("section", tid, "cleanup", why)
+        later(task, why, "the chain's branch could not be deleted")
+        return False
+    tasks("section", tid, "cleanup", "--remove")  # gh's cleanup note, if it left one: the step passes now
+    if merge and str(merge["id"]) != tid:
+        tasks("section", str(merge["id"]), "cleanup", "--remove")
+    return True
 
 
 # --- types: post-merge-tests, land (after merge-dev; each holds the key `dev`, handed on with no gap) ---
@@ -2288,7 +2335,8 @@ def run_land(tid: int) -> None:
             echo("slots", "release", "--force", cwd=Path(slot), check=False)
         if slot:
             tasks("field", str(merge["id"]), "slot", "--remove")
-    after_merge(task, url, merge)
+    if not after_merge(task, url, merge):  # merged, but its cleanup is left: this task runs again for it
+        return
     tasks("section", str(tid), "result", f"{chain} is merged into {dev_branch()}: {url}")
     tasks("move", str(tid), "done")
 
@@ -3176,7 +3224,7 @@ def split_merges() -> list[str]:
         tested = tasks("spawn", mid, f"Tests after the merge: {title}", "--type", "post-merge-tests", *common,
                        "--body", f"The chain's tests on {chain} with the dev branch merged in.")["id"]
         land = tasks("spawn", str(tested), f"Land: {title}", "--type", "land", *common,
-                     "--body", f"Push {chain} and merge its PR into the dev branch (a merge commit).")["id"]
+                     "--body", LAND_BODY.format(chain=chain))["id"]
         tasks("field", mid, "post_merge", str(tested))
         tasks("field", mid, "land", str(land))  # last: the mark of the split
         said.append(f"#{mid}: merge-dev, then tests after the merge #{tested}, then land #{land}")

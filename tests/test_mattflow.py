@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from echo_lib.install import install
-from tests.helpers import git
+from tests.helpers import git, tags
 
 SOURCE = Path(__file__).resolve().parent.parent
 
@@ -330,6 +330,7 @@ class EndToEnd(unittest.TestCase):
 class MattFlowTests(EndToEnd):
     DEV = "develop"
 
+    @tags("cpu-mid", "disk-mid")  # an install, a runner and several git repos in processes of their own
     def test_chain_from_plan_to_dev(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "login", "title": "Login", "unit": "one endpoint or form", "tasks": [
@@ -1909,6 +1910,15 @@ class MergeDevTests(unittest.TestCase):
         self.triggered.append(cmd[2:])
         return types.SimpleNamespace(returncode=self.trigger_code, stdout="", stderr="on_merged.py: boom")
 
+    def failing_git(self, *prefix):
+        """`git` of the flow, raising on calls that start with PREFIX: a real git failure after the merge."""
+        def git(*a, **k):
+            self.gits.append(a)
+            if a[:len(prefix)] == prefix:
+                raise self.flow.FlowError(f"git {' '.join(a)}: boom")
+            return self.head if a[:1] == ("rev-parse",) else ""
+        return git
+
     def finish(self):
         self.flow.finish_merge({"task": {"id": 8}})
 
@@ -2026,6 +2036,7 @@ class MergeDevTests(unittest.TestCase):
         self.finish()
         self.assertEqual(self.moves()[0][:3], ("move", "8", "blocked"))
 
+    @tags("cpu-low")  # the flow's own code on stand-ins: no git, no gh
     def test_a_repository_that_does_not_allow_merge_commits_is_blocked_at_once(self):
         self.why = "gh pr merge: GraphQL: Merge commits are not allowed on this repository."
         self.finish()
@@ -2033,10 +2044,23 @@ class MergeDevTests(unittest.TestCase):
         said = next(c[3] for c in self.calls if c[:3] == ("section", "8", "merge"))
         self.assertIn("Merge commits are not allowed", said)
 
+    @tags("cpu-low")
     def test_a_repository_that_requires_a_linear_history_is_blocked_at_once(self):
         self.why = "gh pr merge: GraphQL: This repository requires a linear history."
         self.finish()
         self.assertEqual([m[:3] for m in self.moves()], [("move", "8", "blocked")])
+
+    @tags("cpu-low")
+    def test_a_merge_queue_blocks_at_once_and_names_the_way_out(self):
+        # gh 2.91.0 refuses --delete-branch where the base branch requires a merge queue, before it merges
+        self.why = ("gh pr merge: X Cannot use `-d` or `--delete-branch` when merge queue enabled")
+        self.finish()
+        (move,) = self.moves()
+        self.assertEqual(move[:3], ("move", "8", "blocked"))
+        self.assertIn("merge queue", move[4])
+        self.assertIn("a person merges the PR", move[4])
+        said = next(c[3] for c in self.calls if c[:3] == ("section", "8", "merge"))
+        self.assertIn("--delete-branch", said)
 
     def test_a_head_pushed_meanwhile_is_tried_later(self):
         self.why = "gh pr merge: GraphQL: Head branch was modified. Review and try the merge again."
@@ -2061,6 +2085,19 @@ class MergeDevTests(unittest.TestCase):
         self.flow.merge_ready = lambda task, cwd: self.fail("nothing to check: it is merged")
         self.finish()
         self.assertEqual(len(self.triggered), 1)
+
+    @tags("cpu-low")
+    def test_a_branch_that_cannot_be_deleted_after_the_merge_is_retried(self):
+        # the PR landed, the cleanup failed: not a refused merge (no bring_dev, no block), the finish runs again
+        self.flow.git = self.failing_git("branch", "-D")
+        self.finish()
+        self.assertTrue(self.merged())
+        self.assertEqual(self.moves(), [("move", "8", "open")])
+        self.assertEqual(self.field("merge_attempts"), [1])
+        note = next(c[3] for c in self.calls if c[:3] == ("section", "8", "cleanup"))
+        self.assertIn("could not be deleted", note)
+        self.assertFalse([c for c in self.calls if c[:3] == ("section", "8", "merge")])
+        self.assertEqual(self.brought, 1)  # the look at dev before the tests only, not a merge_refused's
 
     def test_a_closed_pr_found_at_finish_is_blocked(self):
         self.states = ["CLOSED"]
@@ -2226,9 +2263,9 @@ class AfterMergeTests(unittest.TestCase):
     commit and does what follows."""
 
     setUp_stand_ins = MergeDevTests.setUp
-    git, bring_dev, merge_pr, echo, subprocess_run, moves = (
+    git, bring_dev, merge_pr, echo, subprocess_run, moves, failing_git = (
         MergeDevTests.git, MergeDevTests.bring_dev, MergeDevTests.merge_pr, MergeDevTests.echo,
-        MergeDevTests.subprocess_run, MergeDevTests.moves)
+        MergeDevTests.subprocess_run, MergeDevTests.moves, MergeDevTests.failing_git)
 
     def setUp(self):
         self.setUp_stand_ins()
@@ -2408,6 +2445,29 @@ class AfterMergeTests(unittest.TestCase):
         self.assertEqual(self.field(10, "fired"), ["m1"])
         self.assertEqual(self.moves(), [("move", "10", "done")])
 
+    @tags("cpu-low")
+    def test_a_cleanup_that_fails_keeps_land_open_for_it(self):
+        # merged; only the branch deletion failed: land runs again for that, it is not moved done
+        self.flow.git = self.failing_git("branch", "-D")
+        self.run_land()
+        self.assertEqual(self.field(8, "merged"), [True])
+        self.assertIn(("move", "10", "open"), self.moves())
+        self.assertNotIn(("move", "10", "done"), self.moves())
+        self.assertEqual(self.field(10, "merge_attempts"), [1])
+        note = next(c[3] for c in self.calls if c[:3] == ("section", "10", "cleanup"))
+        self.assertIn("could not be deleted", note)
+        self.assertEqual(self.field(10, "fired"), ["m1"])  # what came before it ran once
+
+    @tags("cpu-low")
+    def test_the_retry_deletes_the_branch_and_settles_the_note(self):
+        self.flow.git = self.failing_git("branch", "-D")
+        self.run_land()
+        self.flow.git = self.git  # the retry: merged already, the deletion works now
+        self.flow.run_land(10)
+        self.assertIn(("section", "10", "cleanup", "--remove"), self.calls)
+        self.assertIn(("move", "10", "done"), self.moves())
+        self.assertEqual(self.runs.count(("tests", "merged", "chain/login", "--into", "develop")), 1)  # not again
+
 
 def load_refresh():
     """mattrefresh.py from the bundle's sources, over a fresh mattflow (the module it imports as `flow`)."""
@@ -2427,21 +2487,31 @@ def load_refresh():
     return refresh
 
 
+@tags("cpu-low")  # git and gh stand-ins: the arguments merge_pr hands them
 class MergePrCommandTests(unittest.TestCase):
     """`merge_pr` alone: what it hands to git and gh - the chain's branch pushed, gh merging it with a merge commit,
-    the commit tested here matched and the branch deleted, merge-dev's result as the merge commit's body."""
+    the commit tested here matched and the branch deleted, merge-dev's result as the merge commit's body. A nonzero
+    once the PR is MERGED is cleanup, not a refused merge: written down on the task unless it is the slot's own local
+    branch, which the merge's steps delete afterwards."""
 
     def setUp(self):
         self.flow = f = load_flow()
-        self.runs = []
+        self.runs, self.calls = [], []
         f.has_origin = lambda cwd: True
         f.root = lambda: Path("main")
         f.git = lambda *a, **k: "h1"
         f.gh = lambda: ["gh"]
         f.gh_account = types.SimpleNamespace(env=lambda root: {})
-        f.tasks = lambda *a: {"id": 8, "fields": {}, "sections": [{"name": "result", "text": "merged cleanly"}]}
+        f.tasks = self.tasks
         f.subprocess = types.SimpleNamespace(run=self.spawn)
         self.task = {"id": 8, "fields": {"chain": "chain/login"}}
+
+    def tasks(self, *a):
+        self.calls.append(a)
+        return {"id": 8, "fields": {}, "sections": [{"name": "result", "text": "merged cleanly"}]}
+
+    def cleanup(self) -> list[str]:
+        return [c[3] for c in self.calls if c[:3] == ("section", "8", "cleanup")]
 
     def spawn(self, cmd, **k):
         self.runs.append(cmd)
@@ -2457,6 +2527,7 @@ class MergePrCommandTests(unittest.TestCase):
         self.assertEqual(merge[merge.index("--match-head-commit") + 1], "h1")  # only the commit tested lands
         self.assertIn("--delete-branch", merge)
         self.assertEqual(merge[merge.index("--body") + 1], "merged cleanly")  # merge-dev's result
+        self.assertEqual(self.cleanup(), [])  # a clean merge leaves no note
 
     def gh_fails(self, state: str, said: str = "GraphQL: boom") -> None:
         """gh says SAID and exits 1 (a refusal, or the local branch it could not delete); the push works."""
@@ -2469,14 +2540,85 @@ class MergePrCommandTests(unittest.TestCase):
     def test_a_refused_merge_is_reported(self):
         self.gh_fails("OPEN")
         self.assertIn("GraphQL: boom", self.flow.merge_pr(self.task, Path("slot"), "https://x/pr/1"))
+        self.assertEqual(self.cleanup(), [])  # a refusal, not a merge to write down
 
     def test_gh_only_failing_on_the_branch_the_slot_holds_is_merged(self):
-        self.gh_fails("MERGED", "failed to delete local branch chain/login: used by worktree")  # the slot holds it
+        self.gh_fails("MERGED", "failed to delete local branch chain/login: failed to run git: error: cannot delete "
+                                "branch 'chain/login' used by worktree at '/slots/9'")
         self.assertIsNone(self.flow.merge_pr(self.task, Path("slot"), "https://x/pr/1"))
+        self.assertEqual(self.cleanup(), [])  # the merge's steps delete that branch once the slot is freed
+
+    def test_a_local_delete_that_is_not_the_slot_s_is_written_down(self):
+        # the same prefix, another cause: a permission-denied ref lock would have been swallowed as the slot's
+        self.gh_fails("MERGED", "failed to delete local branch chain/login: failed to run git: error: cannot lock ref "
+                                "'refs/heads/chain/login': Unable to create 'chain/login.lock': Permission denied")
+        self.assertIsNone(self.flow.merge_pr(self.task, Path("slot"), "https://x/pr/1"))  # it did land
+        (note,) = self.cleanup()
+        self.assertIn("Permission denied", note)
 
     def test_a_merge_that_fails_for_another_reason_after_the_merge_is_reported(self):
         self.gh_fails("MERGED", "failed to delete remote branch: the network")  # merged, but not only the slot's
-        self.assertIn("the network", self.flow.merge_pr(self.task, Path("slot"), "https://x/pr/1"))
+        self.assertIsNone(self.flow.merge_pr(self.task, Path("slot"), "https://x/pr/1"))
+        (note,) = self.cleanup()
+        self.assertIn("the network", note)
+
+
+@tags("cpu-low")  # gh and the slot released first are stand-ins
+class AcceptTests(unittest.TestCase):
+    """`accept`: an owner check's PR merged into the chain with a merge commit. A nonzero once the PR is MERGED is
+    cleanup, not a refusal: written down and the chain goes on. The slot is freed first, so even a local delete
+    failure here is not the merge-dev slot's: it is written down too."""
+
+    def setUp(self):
+        self.flow = f = load_flow()
+        self.calls = []
+        self.state, self.code, self.said = "OPEN", 0, ""
+        f.root = lambda: Path("main")
+        f.gh = lambda: ["gh"]
+        f.gh_account = types.SimpleNamespace(env=lambda root: {})
+        f.echo = self.echo
+        f.tasks = self.tasks
+        f.pr_state = lambda url: self.state
+        f.subprocess = types.SimpleNamespace(run=self.run)
+        self.work = {"id": 7, "fields": {"pr": "https://x/pr/1"}}
+
+    def echo(self, *a, **k):
+        self.calls.append(a)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def tasks(self, *a):
+        self.calls.append(a)
+        return None
+
+    def run(self, cmd, **k):
+        return types.SimpleNamespace(returncode=self.code, stdout="", stderr=self.said)
+
+    def field(self, name):
+        return [c[3] for c in self.calls if c[:3] == ("field", "7", name)]
+
+    def cleanup(self):
+        return [c[3] for c in self.calls if c[:3] == ("section", "7", "cleanup")]
+
+    def test_a_clean_merge_takes_the_work(self):
+        self.state = "MERGED"
+        self.flow.accept(self.work)
+        self.assertEqual((self.field("merged"), self.cleanup()), (["true"], []))
+
+    def test_a_refused_merge_is_an_error(self):
+        self.code, self.said = 1, "GraphQL: boom"
+        with self.assertRaises(self.flow.FlowError) as caught:
+            self.flow.accept(self.work)
+        self.assertIn("GraphQL: boom", str(caught.exception))
+        self.assertEqual(self.field("merged"), [])
+
+    def test_a_nonzero_after_the_merge_is_written_down_and_the_work_takes_it(self):
+        self.state, self.code = "MERGED", 1
+        self.said = ("failed to delete local branch task/7: failed to run git: error: cannot delete branch 'task/7' "
+                     "used by worktree at '/slots/9'")
+        self.flow.accept(self.work)
+        self.assertEqual(self.field("merged"), ["true"])
+        (note,) = self.cleanup()
+        self.assertIn("failed to delete local branch task/7", note)
 
 
 class TestsRefreshTests(unittest.TestCase):
@@ -3625,14 +3767,17 @@ class OwnerCheckWordTests(unittest.TestCase):
         self.assertEqual(left, [])
 
 
+@tags("disk-low")  # reads the bundle's sources and its installed copies; no run
 class NoSquashTests(unittest.TestCase):
-    """matt-flow merges every PR with a merge commit: no `--squash` left in the bundle, source or installed copy."""
+    """matt-flow merges every PR with a merge commit: no `--squash` left in the bundle's sources, its installed copy or
+    the executable `_echo/scripts/mattflow.py` install puts there (an old one would still squash)."""
 
     def test_no_squash_is_left_in_matt_flow(self):
-        hits = []
+        files = [SOURCE / "_echo" / "scripts" / "mattflow.py"]
         for d in (SOURCE / "bundles" / "matt-flow", SOURCE / "_echo" / "bundles" / "matt-flow"):
-            hits += sorted(str(p.relative_to(SOURCE)) for p in d.rglob("*") if p.is_file() and p.suffix in (
-                ".py", ".md", ".json") and "--squash" in p.read_text(encoding="utf-8", errors="replace"))
+            files += [p for p in d.rglob("*") if p.is_file() and p.suffix in (".py", ".md", ".json")]
+        hits = sorted(str(p.relative_to(SOURCE)) for p in files if p.is_file()
+                      and "--squash" in p.read_text(encoding="utf-8", errors="replace"))
         self.assertEqual(hits, [])
 
 

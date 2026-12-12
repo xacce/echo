@@ -20,6 +20,7 @@ in work: 2 unit(s)
   -> nothing holds them
 done, not in dev: 1 branch(es) origin/dev lacks
   chain/open · #72 status-core · 2026-12-08
+  -> nothing holds them
 in dev, not in a version: 3 since v1.0.0, 2 not in staging
   origin/dev @1a2b3c4 · staging origin/main @5d6e7f8 · v1.0.0; next 1.1.0 (1 unreleased migration(s))
   #6 Finish: feature B · 2026-12-04 · chain/login, not in staging
@@ -41,7 +42,7 @@ in dev, not in a version: 3 since v1.0.0, 2 not in staging
    the branch, and the leftovers from before dev are cleaned once, separately. A line: the branch, its unit (the
    reported unit whose `branch` it is), its last commit date; newest first. A local branch and origin's at the same
    head are one line, under the local name; at different heads, two. By this rule a unit's branch in work shows in
-   both blocks 1 and 2.
+   both blocks 1 and 2. Ends with its hold (`nothing holds them`: they wait for the merge).
 3. **In dev, not in a version**: every commit of dev after the last version tag on staging, one line each (subject
    and date; the first-parent line, so a merge stands for the branch it merged), after a line with the dev and
    staging heads, the version and the next one, and then the unreleased migrations (migrations/unreleased/ on dev),
@@ -52,18 +53,20 @@ in dev, not in a version: 3 since v1.0.0, 2 not in staging
    never runs the `versioning.bump` script); otherwise `python _echo/echo.py version next` gives it.
 
    Reporters add to this block: a stage `dev` item that names a `commit` (full sha) is not a card: its `detail`
-   (and `-v` link) hangs on that commit's line, one line per merge; other `dev` items are cards after the
-   migrations. Then, under the line `staging:`, stage `staging` (the release task and its state; the tests at the
-   staging head), cards one level deeper.
+   (and `-v` link) hangs on that commit's line, one line per merge; every item on that commit is kept. Other `dev`
+   items are cards after the migrations. Then, under the line `staging:` (the label the `staging_report` carries,
+   not a word a view writes), stage `staging` (the release task and its state; the tests at the staging head), cards
+   one level deeper.
 
 Problems come last, one line each, starting with `!`. A branch is read at origin's ref when the clone has one
 (`origin/dev`, as of the last fetch; status never fetches), else at the local branch.
 
 ## Holds
 
-Blocks 1 and 3 end with one plain line, their hold: what holds the next step (the reporters' holds, joined:
+All three blocks end with one plain line, their hold: what holds the next step (the reporters' holds, joined:
 `held: ...`), or that nothing does: `nothing holds them`, `nothing in work`, `nothing reported` (no reporter bound)
-for block 1; `nothing holds it`, `nothing to move into staging`, `nothing to release` for block 3. Block 3 joins
+for block 1; `nothing holds them` for block 2 (`unknown, no dev branch` / `unknown: see the problem below` when it
+has none); `nothing holds it`, `nothing to move into staging`, `nothing to release` for block 3. Block 3 joins
 what dev's and staging's reporters hold: `held: dev red (2 failed)` reads that the release waits for its dev tests
 to pass; `held: dev red (1 over the limit)` that one went over its time limit. A run older than the dev head's tree
 (stale) is named in the tests card but does not hold the release: no flow runs every test at every head.
@@ -73,20 +76,21 @@ to pass; `held: dev red (1 over the limit)` that one went over its time limit. A
 `{"in_work": WORK, "not_in_dev": BRANCHES, "in_dev": DEV, "problems": [TEXT, ...]}`, what the text shows and
 nothing else; the text is drawn from it alone (`render`).
 
-- WORK = `{summary, reporters, items, holds, hold}`; `reporters`: how many are bound; every item carries `source`,
-  the reporter's script line.
-- BRANCHES = `{dev, items, summary, hold}`; `dev`: the ref compared with; `items`: `[{branch, head, since, unit}]`,
-  `null` when unknown (no dev branch, a git fault); `summary` is the line after "done, not in dev:" and `hold` what
-  holds them (nothing does: they wait for the merge), both core's words.
-- DEV = `{dev, staging, same_as_staging, version, next, count, not_in_staging, commits, migrations, items, holds,
-  staging_report, summary, hold, where, version_known}`; `dev` and `staging` are `{branch, ref, head}`; `count` is
-  `null` when unknown; `commits`: `[{commit, id, title, since, item?}]`; `migrations`: `[{id, title, bump}]`; `items`:
-  the reporters' `dev` items that name no commit of `commits`; `staging_report`: `{items, holds}`, the reporters'
-  `staging` items; `where` is core's heads/version/next/migrations line.
+- WORK = `{title, summary, reporters, items, holds, hold}`; `reporters`: how many are bound; every item carries
+  `source`, the reporter's script line; `title` is the block's name.
+- BRANCHES = `{dev, title, items, summary, hold}`; `dev`: the ref compared with; `items`: `[{branch, head, since,
+  unit}]`, `null` when unknown (no dev branch, a git fault); `title` and `summary` are the block's line and `hold`
+  what holds them (nothing does: they wait for the merge), all core's words.
+- DEV = `{title, dev, staging, same_as_staging, version, next, count, not_in_staging, commits, migrations, items,
+  holds, staging_report, summary, hold, where, version_known}`; `dev` and `staging` are `{branch, ref, head}`;
+  `count` is `null` when unknown; `commits`: `[{commit, id, title, since, items?}]`; `migrations`: `[{id, title,
+  bump}]`; `items`: the reporters' `dev` items that name no commit of `commits`; `staging_report`: `{items, holds,
+  label}`, the reporters' `staging` items under core's label (`label`, not a word a view writes); `where` is core's
+  heads/version/next/migrations line; `title` is the block's name.
 
 A reporter's `dev` item that names a commit (its full sha) is not in `items`: it hangs on that commit as
-`commits[i].item`, the one join both the text and Studio use. `render()` and Studio's Pipeline tab lay this JSON out
-and add no words of their own.
+`commits[i].items` (a list: two reporters on one commit both stay), the one join both the text and Studio use.
+`render()` and Studio's Pipeline tab lay this JSON out and add no words of their own.
 
 Studio's Pipeline tab is this JSON and nothing else (docs/design/studio.md): its three blocks, in work -> done, not
 in dev -> in dev, not in a version, and no data of its own.

@@ -157,7 +157,7 @@ async function loadDetail() {
   const runs = (d.status || {}).runs || [], before = [...S.running.keys()].join();
   S.running = new Map(runs.map((x) => [x.task, x]));
   if (S.tab === "overview" || S.tab === "problems") renderBody(false);
-  else if (S.data && before !== [...S.running.keys()].join()) renderBody(false);
+  else if (S.tab !== "pipeline" && S.data && before !== [...S.running.keys()].join()) renderBody(false);
   else renderCounts();
 }
 
@@ -170,7 +170,8 @@ async function loadTasks() {
   const key = JSON.stringify(d);
   if (key === S.dataKey) return;
   S.data = d; S.dataKey = key;
-  renderBody(S.tab !== "overview" && !$("filters"));
+  if (S.tab === "pipeline") renderCounts();  // the pipeline is not polled: never rewrite it under the reader
+  else renderBody(S.tab !== "overview" && !$("filters"));
   if (S.task) renderTask();
 }
 

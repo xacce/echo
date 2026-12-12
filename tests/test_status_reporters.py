@@ -177,7 +177,7 @@ class StatusReporterTests(unittest.TestCase):
         rel = add_release(repo)
         lines, data = status(repo)
         items = data["in_dev"]["items"]
-        hung = next(c["item"] for c in data["in_dev"]["commits"] if (c.get("item") or {}).get("id") == "#1")
+        hung = next(i for c in data["in_dev"]["commits"] for i in c.get("items", []) if i["id"] == "#1")
         self.assertEqual((hung["id"], hung["title"], hung["state"], hung["detail"]),
                          ("#1", "Finish: feature B", "in dev", "chain/login, not in staging"))  # the direct fix absent
         self.assertNotIn("#1", [i["id"] for i in items])  # hung on its commit, not a second card
@@ -197,8 +197,8 @@ class StatusReporterTests(unittest.TestCase):
         repo = copy_of(self, self.repo)
         commit(repo, "Merge pull request #77 from acme/chain/login", 4, {"merge.txt": "m\n"})
         lines, data = status(repo)
-        item = next(c["item"] for c in data["in_dev"]["commits"]
-                    if (c.get("item") or {}).get("id") == "chain/login")
+        item = next(i for c in data["in_dev"]["commits"] for i in c.get("items", [])
+                    if i["id"] == "chain/login")
         self.assertEqual((item["title"], item["detail"], item["link"]),
                          ("Merge pull request #77 from acme/chain/login", "chain/login, not in staging",
                           "https://github.com/acme/demo/pull/77"))

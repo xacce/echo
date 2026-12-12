@@ -253,9 +253,9 @@
    "file:scripts/studio_lib/paths.py": "877a778953c82e8d",
    "file:scripts/studio_lib/server.py": "7f5cd0503e4f6a16",
    "file:scripts/studio_lib/static/index.html": "2f932af5c04eb674",
-   "file:scripts/studio_lib/static/pipeline_view.js": "fd55443b567070f2",
-   "file:scripts/studio_lib/static/studio.css": "160245820d22a85e",
-   "file:scripts/studio_lib/static/studio.js": "1f02f497368b9b11",
+   "file:scripts/studio_lib/static/pipeline_view.js": "b5e46adb8710aa22",
+   "file:scripts/studio_lib/static/studio.css": "a05d392ba281ef99",
+   "file:scripts/studio_lib/static/studio.js": "7ee0490a167f396a",
    "file:scripts/studio_lib/static/tests_view.js": "b03778e4673a78b3"
   },
   "version": "15"

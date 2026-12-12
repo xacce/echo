@@ -65,11 +65,12 @@ a runner that started once is in Studio.
   is open. Server: `ThreadingHTTPServer`.
 - **Pipeline**: a project's first tab renders the project's own `echo status --json` (docs/design/status.md) and
   nothing else: its three blocks, in work -> done, not in dev -> in dev, not in a version, the items with their
-  state, detail and link, each block's summary and hold, and block 3's heads/version/migrations line and staging
-  cards. Studio gathers nothing and words nothing: core owns the summaries, holds and the hung items, and the tab
-  loads them when it opens and on a Refresh button, never by polling (the status reporters read git and the
-  stores). A block or a reporter is the JSON's; an older project's status (no such command) is one error line,
-  never a crash.
+  state, detail and link, each block's title, summary and hold, and block 3's heads/version/migrations line, its
+  commits, its migrations and the staging cards under core's `staging_report.label`. In-work cards show only the
+  name, progress and the one line of what happens now; the branch and date stay on the staging cards. Studio
+  gathers nothing and words nothing: core owns the titles, summaries, holds and the hung items, and the tab loads
+  them when it opens and on a Refresh button, never by polling (the status reporters read git and the stores). A
+  block or a reporter is the JSON's; an older project's status (no such command) is one error line, never a crash.
 
 ## Studio's database
 

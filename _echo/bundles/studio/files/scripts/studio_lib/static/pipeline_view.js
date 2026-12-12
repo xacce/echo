@@ -6,12 +6,13 @@ const pstr = (v) => (v === null || v === undefined ? "" : String(v));
 const pday = (v) => pstr(v).slice(0, 10);
 const pnow = (...xs) => xs.filter((x) => x !== null && x !== undefined && x !== "").join(": ");
 
-function pcard(it) {
+function pcard(it, meta = true) {
   const p = it.progress;
   return {
     kind: "card", id: pstr(it.id), title: pstr(it.title),
     progress: p && Number(p.total) > 0 ? {done: Number(p.done) || 0, total: Number(p.total)} : null,
-    now: pnow(it.state, it.detail), branch: pstr(it.branch), date: pday(it.since), link: pstr(it.link),
+    now: pnow(it.state, it.detail), branch: meta ? pstr(it.branch) : "", date: meta ? pday(it.since) : "",
+    link: pstr(it.link),
   };
 }
 
@@ -20,17 +21,17 @@ function pbranch(it) {
 }
 
 function pcommit(c) {
-  const it = c.item;
   return {kind: "commit", id: pstr(c.id), title: pstr(c.title), date: pday(c.since),
-          detail: pstr(it && it.detail), link: pstr(it && it.link)};
+          items: (Array.isArray(c.items) ? c.items : []).map((it) => ({detail: pstr(it.detail), link: pstr(it.link)}))};
 }
 
 function pmigration(m) {
   return {kind: "migration", id: pstr(m.id), title: pstr(m.title), bump: pstr(m.bump)};
 }
 
-// The three columns and the problems, from the status JSON alone. `commits[i].item` is core's hang of a reporter's
-// `dev` item on the commit it names; `items` holds only the unhung ones. No summary, hold or line is made here.
+// The three blocks and the problems, from the status JSON alone. `commits[i].items` is core's hang of the reporters'
+// `dev` items on the commit they name; `items` holds only the unhung ones. No title, summary, hold or line is made
+// here: core owns every word.
 function pipelineModel(data) {
   if (!data || typeof data !== "object") return {error: "Studio got no answer from `echo status --json`"};
   if (data.error) return {error: pstr(data.error)};
@@ -40,15 +41,18 @@ function pipelineModel(data) {
   const inDev = [
     ...(Array.isArray(dev.commits) ? dev.commits : []).map(pcommit),
     ...(Array.isArray(dev.migrations) ? dev.migrations : []).map(pmigration),
-    ...(Array.isArray(dev.items) ? dev.items : []).map(pcard),
-    ...(Array.isArray(report.items) ? report.items : []).map(pcard),
+    ...(Array.isArray(dev.items) ? dev.items : []).map((it) => pcard(it, true)),
   ];
+  if (Array.isArray(report.items) && report.items.length) {
+    inDev.push({kind: "heading", title: pstr(report.label)});
+    inDev.push(...report.items.map((it) => pcard(it, true)));
+  }
   const columns = [
-    {key: "work", title: "in work", summary: pstr(work.summary), where: "",
-     items: (Array.isArray(work.items) ? work.items : []).map(pcard), hold: pstr(work.hold)},
-    {key: "not-in-dev", title: "done, not in dev", summary: pstr(lacked.summary), where: "",
+    {key: "work", title: pstr(work.title), summary: pstr(work.summary), where: "",
+     items: (Array.isArray(work.items) ? work.items : []).map((it) => pcard(it, false)), hold: pstr(work.hold)},
+    {key: "not-in-dev", title: pstr(lacked.title), summary: pstr(lacked.summary), where: "",
      items: (Array.isArray(lacked.items) ? lacked.items : []).map(pbranch), hold: pstr(lacked.hold)},
-    {key: "in-dev", title: "in dev, not in a version", summary: pstr(dev.summary), where: pstr(dev.where),
+    {key: "in-dev", title: pstr(dev.title), summary: pstr(dev.summary), where: pstr(dev.where),
      items: inDev, hold: pstr(dev.hold)},
   ];
   return {columns, problems: Array.isArray(data.problems) ? data.problems.map(pstr) : []};
@@ -63,12 +67,13 @@ function pbar(p) {
 // h: the page's esc (it lives in studio.js, with the DOM's world).
 function pipelineItem(it, h) {
   const title = (it.id ? `<span class="mono">${h.esc(it.id)}</span> ` : "") + h.esc(it.title);
+  if (it.kind === "heading") return `<div class="pipe-heading dim mono">${h.esc(it.title)}:</div>`;
   if (it.kind === "branch") return `<div class="pipe-card"><div class="pipe-title mono">${h.esc(it.title)}</div>
     ${it.unit ? `<div>${h.esc(it.unit)}</div>` : ""}${it.date ? `<div class="dim">${h.esc(it.date)}</div>` : ""}</div>`;
   if (it.kind === "commit") return `<div class="pipe-card"><div class="pipe-title">${title}</div>
     <div class="dim mono">${h.esc(it.id)}${it.date ? ` · ${h.esc(it.date)}` : ""}</div>
-    ${it.detail ? `<div>${h.esc(it.detail)}</div>` : ""}
-    ${it.link ? `<a href="${h.esc(it.link)}" target="_blank" rel="noopener">PR</a>` : ""}</div>`;
+    ${it.items.map((x) => `${x.detail ? `<div>${h.esc(x.detail)}</div>` : ""}
+      ${x.link ? `<a href="${h.esc(x.link)}" target="_blank" rel="noopener">PR</a>` : ""}`).join("")}</div>`;
   if (it.kind === "migration") return `<div class="pipe-card"><div class="pipe-title mono">${h.esc(it.id)}</div>
     <div>${h.esc(it.title)}</div>${it.bump ? `<div class="dim">${h.esc(it.bump)}</div>` : ""}</div>`;
   return `<div class="pipe-card"><div class="pipe-title">${title}</div>

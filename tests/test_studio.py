@@ -283,26 +283,35 @@ class PipelineTabTests(unittest.TestCase):
     """pipeline_view.js: `echo status --json` laid out in its three blocks, run by node, like the tests tab's view."""
     VIEW = SOURCE / "bundles/studio/files/scripts/studio_lib/static/pipeline_view.js"
     STATUS = {
-        "in_work": {"summary": "1 unit(s)", "reporters": 1, "holds": [], "hold": "nothing holds them", "items": [
-            {"id": "#72", "title": "status-core", "state": "work", "detail": "#73 идёт", "branch": "chain/status-core",
+        "in_work": {"title": "in work", "summary": "1 unit(s)", "reporters": 1, "holds": [],
+                    "hold": "nothing holds them", "items": [
+            {"id": "#72", "title": "status-core", "state": "work", "detail": "#73 идёт",
+             "branch": "chain/status-core", "since": "2026-12-01T10:00:00+00:00",
              "link": "https://example.test/72", "progress": {"done": 5, "total": 10}}]},
-        "not_in_dev": {"dev": "origin/dev", "summary": "1 branch(es) origin/dev lacks", "hold": "nothing holds them",
+        "not_in_dev": {"dev": "origin/dev", "title": "done, not in dev",
+                       "summary": "1 branch(es) origin/dev lacks", "hold": "nothing holds them",
                        "items": [{"branch": "chain/open", "head": "abc1234",
                                   "since": "2026-12-08T10:00:00+00:00", "unit": "#72 status-core"}]},
         "in_dev": {
+            "title": "in dev, not in a version",
             "dev": {"branch": "dev", "ref": "origin/dev", "head": "1a2b3c4"},
             "staging": {"branch": "main", "ref": "origin/main", "head": "5d6e7f8"}, "same_as_staging": False,
             "version": "1.0.0", "next": "1.1.0", "count": 1, "not_in_staging": 1,
             "commits": [{"commit": "f" * 40, "id": "f" * 7, "title": "#6 Finish: feature B",
-                         "since": "2026-12-04T10:00:00+00:00",
-                         "item": {"id": "#6", "title": "Finish: feature B", "state": "in dev",
-                                  "detail": "chain/login, not in staging",
-                                  "link": "https://example.test/pull/6", "commit": "f" * 40}}],
+                         "since": "2026-12-04T10:00:00+00:00", "items": [
+                             {"id": "#6", "title": "Finish: feature B", "state": "in dev",
+                              "detail": "chain/login, not in staging",
+                              "link": "https://example.test/pull/6", "commit": "f" * 40},
+                             {"id": "#7", "title": "Another", "state": "in dev",
+                              "detail": "chain/two, not in staging",
+                              "link": "https://example.test/pull/7", "commit": "f" * 40}]}],
             "migrations": [{"id": "task-5.md", "title": "Run the thing.", "bump": "minor"}],
-            "items": [],
+            "items": [{"id": "#8", "title": "Unhung", "state": "in dev", "detail": "chain/unhung, not in staging",
+                       "branch": "chain/unhung", "since": "2026-12-02T10:00:00+00:00"}],
             "holds": [],
-            "staging_report": {"items": [{"id": "#123", "title": "Release", "state": "blocked",
-                                          "detail": "the tests fail at dev"}], "holds": ["dev red (1 failed)"]},
+            "staging_report": {"label": "staging", "items": [
+                {"id": "#123", "title": "Release", "state": "blocked", "detail": "the tests fail at dev"}],
+                "holds": ["dev red (1 failed)"]},
             "summary": "1 since v1.0.0, 1 not in staging", "hold": "held: dev red (1 failed)",
             "where": "origin/dev @1a2b3c4 · staging origin/main @5d6e7f8 · v1.0.0; next 1.1.0 "
                      "(1 unreleased migration(s))",
@@ -310,15 +319,16 @@ class PipelineTabTests(unittest.TestCase):
         "problems": ["status reporter scripts/x.py: timed out after 10s"],
     }
     EMPTY = {
-        "in_work": {"summary": "no reporter: a bundle binds `echo:status` (echo README: Status)", "reporters": 0,
-                    "items": [], "holds": [], "hold": "nothing reported"},
-        "not_in_dev": {"dev": "origin/dev", "summary": "none, every branch is in origin/dev",
-                       "hold": "nothing holds them", "items": []},
-        "in_dev": {"dev": {"branch": "dev", "ref": "origin/dev", "head": None},
+        "in_work": {"title": "in work", "summary": "no reporter: a bundle binds `echo:status` (echo README: Status)",
+                    "reporters": 0, "items": [], "holds": [], "hold": "nothing reported"},
+        "not_in_dev": {"dev": "origin/dev", "title": "done, not in dev",
+                       "summary": "none, every branch is in origin/dev", "hold": "nothing holds them", "items": []},
+        "in_dev": {"title": "in dev, not in a version",
+                   "dev": {"branch": "dev", "ref": "origin/dev", "head": None},
                    "staging": {"branch": "main", "ref": "origin/main", "head": None},
                    "same_as_staging": False, "version": None, "next": None, "count": 0, "not_in_staging": 0,
                    "commits": [], "migrations": [], "items": [], "holds": [],
-                   "staging_report": {"items": [], "holds": []},
+                   "staging_report": {"label": "staging", "items": [], "holds": []},
                    "summary": "none", "hold": "nothing holds it",
                    "where": "dev unknown · staging unknown · version unknown", "version_known": False},
         "problems": [],
@@ -342,18 +352,23 @@ class PipelineTabTests(unittest.TestCase):
         self.assertEqual((dev["summary"], dev["hold"]),
                          ("1 since v1.0.0, 1 not in staging", "held: dev red (1 failed)"))
         self.assertTrue(dev["where"].startswith("origin/dev @1a2b3c4"), dev["where"])
-        # in work: the card's id, progress, one line of what happens now, its link
+        # in work: the card's id, progress, one line of what happens now, its link; no branch or date
         self.assertEqual(work["items"][0]["progress"], {"done": 5, "total": 10})
         self.assertEqual((work["items"][0]["id"], work["items"][0]["now"], work["items"][0]["link"]),
                          ("#72", "work: #73 идёт", "https://example.test/72"))
+        self.assertEqual((work["items"][0]["branch"], work["items"][0]["date"]), ("", ""))
         # done, not in dev: the branch, its unit and the last commit date
         self.assertEqual((lacked["items"][0]["title"], lacked["items"][0]["unit"], lacked["items"][0]["date"]),
                          ("chain/open", "#72 status-core", "2026-12-08"))
-        # in dev: the commit (its item hangs there), the migration and the staging card, in render's order
-        self.assertEqual([i["kind"] for i in dev["items"]], ["commit", "migration", "card"])
-        self.assertEqual((dev["items"][0]["detail"], dev["items"][0]["link"]),
-                         ("chain/login, not in staging", "https://example.test/pull/6"))
-        self.assertEqual((dev["items"][2]["id"], dev["items"][2]["now"]),
+        # in dev: commit (both hung items), migration, unhung card, the staging label, the staging card
+        self.assertEqual([i["kind"] for i in dev["items"]], ["commit", "migration", "card", "heading", "card"])
+        self.assertEqual([(i["detail"], i["link"]) for i in dev["items"][0]["items"]],
+                         [("chain/login, not in staging", "https://example.test/pull/6"),
+                          ("chain/two, not in staging", "https://example.test/pull/7")])
+        self.assertEqual((dev["items"][2]["id"], dev["items"][2]["branch"], dev["items"][2]["date"]),
+                         ("#8", "chain/unhung", "2026-12-02"))
+        self.assertEqual((dev["items"][3]["kind"], dev["items"][3]["title"]), ("heading", "staging"))
+        self.assertEqual((dev["items"][4]["id"], dev["items"][4]["now"]),
                          ("#123", "blocked: the tests fail at dev"))
         self.assertEqual(model["problems"], ["status reporter scripts/x.py: timed out after 10s"])
 
@@ -363,11 +378,14 @@ class PipelineTabTests(unittest.TestCase):
         for part in ('data-col="work"', 'data-col="not-in-dev"', 'data-col="in-dev"',
                      "<h3>in work</h3>", "<h3>done, not in dev</h3>", "<h3>in dev, not in a version</h3>",
                      "1 unit(s)", "1 branch(es) origin/dev lacks", "1 since v1.0.0, 1 not in staging",
-                     "origin/dev @1a2b3c4", "#72", "status-core", "chain/open",
+                     "origin/dev @1a2b3c4", "#72", "status-core", "chain/open", "chain/unhung",
+                     'class="pipe-heading dim mono">staging:', "Release",
                      'href="https://example.test/72"', 'href="https://example.test/pull/6"',
-                     "hold:", "nothing holds them", "held: dev red (1 failed)",
+                     'href="https://example.test/pull/7"', "chain/login, not in staging",
+                     "chain/two, not in staging", "hold:", "nothing holds them", "held: dev red (1 failed)",
                      "! status reporter scripts/x.py: timed out after 10s", "data-pipe-refresh"):
             self.assertIn(part, html)
+        self.assertNotIn("chain/status-core", html)  # in-work cards have no branch line
 
     def test_an_empty_pipeline_renders_three_blocks_with_their_own_words(self):
         model = self.view(f"v.pipelineModel({json.dumps(self.EMPTY)})")

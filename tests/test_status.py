@@ -30,6 +30,12 @@ BAD = {
     "slow.py": "import time\ntime.sleep(30)\n",
 }
 
+HANG = """import json, subprocess
+sha = subprocess.run(["git", "rev-parse", "dev"], capture_output=True, text=True).stdout.strip()
+print(json.dumps([{"stage": "dev", "items": [{"id": "%s", "title": "%s", "state": "in dev",
+    "detail": "%s detail", "commit": sha}], "holds": []}]))
+"""
+
 
 def write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -86,6 +92,18 @@ def reporter_bundle(case: unittest.TestCase) -> Path:
     return src
 
 
+def hang_bundle(case: unittest.TestCase, name: str, item: str) -> Path:
+    """A bundle whose reporter hangs one `dev` card on the head of `dev`, as any reporter may name a commit."""
+    tmp = tempfile.TemporaryDirectory()
+    case.addCleanup(tmp.cleanup)
+    src = Path(tmp.name)
+    write(src / name / "bundle.json", json.dumps({
+        "name": name, "version": "1", "description": "A dev card on a commit.",
+        "triggers": [["echo:status", f"scripts/{name}.py", name]]}))
+    write(src / name / f"files/scripts/{name}.py", HANG % (item, name, name))
+    return src
+
+
 def cli(root: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, str(SOURCE / "echo.py"), "--root", str(root), "status", *args],
                           capture_output=True, text=True, encoding="utf-8")
@@ -111,6 +129,7 @@ class StatusTests(unittest.TestCase):
             "in work: no reporter: a bundle binds `echo:status` (echo README: Status) -> nothing reported",
             "done, not in dev: 1 branch(es) dev lacks",
             "  chain/open · 2001-01-05",
+            "  -> nothing holds them",
             "in dev, not in a version: 3 since v1.0.0, 2 not in staging",
             f"  dev @{self.sha('dev')} · staging main @{self.sha('main')} · v1.0.0; next 1.1.0 "
             "(1 unreleased migration(s))",
@@ -120,11 +139,14 @@ class StatusTests(unittest.TestCase):
             "  migration task-5.md: Run the thing. (minor)",
             "  -> nothing holds it"])
         self.assertEqual(list(data), ["in_work", "not_in_dev", "in_dev", "problems"])
+        self.assertEqual([data["in_work"]["title"], data["not_in_dev"]["title"], data["in_dev"]["title"]],
+                         ["in work", "done, not in dev", "in dev, not in a version"])
         dev = data["in_dev"]
         self.assertEqual((dev["dev"]["branch"], dev["staging"]["branch"], dev["count"], dev["not_in_staging"]),
                          ("dev", "main", 3, 2))
         self.assertEqual((dev["version"], dev["next"]), ("1.0.0", "1.1.0"))
         self.assertEqual(dev["migrations"], [{"id": "task-5.md", "title": "Run the thing.", "bump": "minor"}])
+        self.assertEqual(dev["staging_report"]["label"], "staging")
         self.assertEqual([(b["branch"], b["head"]) for b in data["not_in_dev"]["items"]],
                          [("chain/open", self.sha("chain/open"))])
         self.assertEqual((data["not_in_dev"]["summary"], data["not_in_dev"]["hold"]),
@@ -150,6 +172,7 @@ class StatusTests(unittest.TestCase):
                                      "  -> nothing holds them",
                                      "done, not in dev: 1 branch(es) dev lacks",
                                      "  chain/open · #72 status-core · 2001-01-05"])
+        self.assertEqual(lines[8], "  -> nothing holds them")
         self.assertEqual(lines[-1], "  -> held: dev tests stale")
         self.assertNotIn("https://example.test/72", "\n".join(lines))
         self.assertEqual([i["source"] for i in data["in_work"]["items"]], ["scripts/board.py now"] * 2)
@@ -178,11 +201,27 @@ class StatusTests(unittest.TestCase):
         git(repo, "checkout", "-q", "chain/open")
         commit(repo, "more work", 6, {"o.txt": "o2\n"})  # the local branch is ahead of origin's: both are listed
         lines = status.render(status.collect(Project(repo)))
-        self.assertEqual(lines[1:5], ["done, not in dev: 2 branch(es) origin/dev lacks",
+        self.assertEqual(lines[1:6], ["done, not in dev: 2 branch(es) origin/dev lacks",
                                       "  chain/open · 2001-01-06",
                                       "  origin/chain/open · 2001-01-05",
+                                      "  -> nothing holds them",
                                       "in dev, not in a version: 2 since v1.0.0, 1 not in staging"])
-        self.assertTrue(lines[5].startswith(f"  origin/dev @{self.sha('dev~1')} · "), lines[5])
+        self.assertTrue(lines[6].startswith(f"  origin/dev @{self.sha('dev~1')} · "), lines[6])
+
+    def test_two_dev_cards_on_one_commit_both_stay(self):
+        repo = copy_of(self, self.repo)
+        for name, item in (("one", "#1"), ("two", "#2")):
+            src = hang_bundle(self, name, item)
+            self.assertEqual(bundles.validate(src), [])
+            bundles.install(Project(repo), src, name)
+        lines, data = text_and_json(self, repo)
+        head = out(repo, "rev-parse", "dev")
+        commit = next(c for c in data["in_dev"]["commits"] if c["commit"] == head)
+        self.assertEqual([(i["id"], i["detail"]) for i in commit["items"]],
+                         [("#1", "one detail"), ("#2", "two detail")])  # both stay: no overwrite
+        self.assertEqual([i["id"] for i in data["in_dev"]["items"]], [])  # neither is a second card
+        self.assertIn("one detail", "\n".join(lines))
+        self.assertIn("two detail", "\n".join(lines))
 
 
 class OneBranchTests(unittest.TestCase):
@@ -197,16 +236,18 @@ class OneBranchTests(unittest.TestCase):
         git(self.repo, "tag", "v1.0.0")
         self.assertEqual(status.render(status.collect(Project(self.repo)))[1:], [
             f"done, not in dev: none, every branch is in {self.branch}",
+            "  -> nothing holds them",
             "in dev, not in a version: none, dev = v1.0.0",
             f"  {self.branch} @{self.head} = staging · v1.0.0",
             "  -> nothing to release"])
 
     def test_no_version_yet(self):
         lines = status.render(status.collect(Project(self.repo)))
-        self.assertEqual(lines[2:4], ["in dev, not in a version: 1, no version yet",
+        self.assertEqual(lines[2], "  -> nothing holds them")
+        self.assertEqual(lines[3:5], ["in dev, not in a version: 1, no version yet",
                                       f"  {self.branch} @{self.head} = staging · no version yet"])
-        self.assertRegex(lines[4], r"^  init · \d{4}-\d\d-\d\d$")
-        self.assertEqual(lines[5:], ["  -> nothing holds it"])
+        self.assertRegex(lines[5], r"^  init · \d{4}-\d\d-\d\d$")
+        self.assertEqual(lines[6:], ["  -> nothing holds it"])
 
     def test_bad_config_is_a_problem_not_a_crash(self):
         write(self.repo / "_echo/config.json",
@@ -214,6 +255,7 @@ class OneBranchTests(unittest.TestCase):
         r = cli(self.repo)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("done, not in dev: unknown, no dev branch\n"
+                      "  -> unknown, no dev branch\n"
                       "in dev, not in a version: no dev branch: see the problem below\n"
                       f"  dev unknown · staging {self.branch} @{self.head} · version unknown\n", r.stdout)
         self.assertIn("! dev: _echo/config.json: branches.dev must be a branch name", r.stdout)

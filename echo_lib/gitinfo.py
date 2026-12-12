@@ -57,8 +57,31 @@ def uncommitted_files(root: Path) -> list[str]:
 
 
 def _quiet(root: Path, *args: str) -> str:
-    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    except FileNotFoundError:  # no git: an optional query has no answer (the callers that need it use _git)
+        return ""
     return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def inside_worktree(start: Path | None = None) -> bool:
+    """Whether `start` (default: cwd) is inside a git worktree. No git is `git not found`, not "no repository"."""
+    start = Path(start) if start is not None else Path.cwd()
+    try:
+        r = subprocess.run(["git", "-C", str(start), "rev-parse", "--is-inside-work-tree"],
+                           capture_output=True, text=True)
+    except FileNotFoundError:
+        raise EchoError("git not found")
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
+def worktree(start: Path | None = None) -> Path:
+    """The checkout a command runs in: the git toplevel of `start` (default: cwd), `start` itself outside a git
+    worktree. Never ECHO_ROOT: the runner starts a slot's agent with the main checkout's ECHO_ROOT, and a check run
+    by hand in the slot must judge the slot (a trigger runs its scripts with their project as cwd)."""
+    start = Path(start) if start is not None else Path.cwd()
+    top = _quiet(start, "rev-parse", "--show-toplevel")
+    return Path(top) if top else start
 
 
 def origin_default(root: Path) -> str:

@@ -1,6 +1,5 @@
-"""The agent of matt-flow's `tests` and `tests-slow` tasks, and of a merge-dev finish tried again (backend script, no
-model): runs the task in
-ECHO_TASK_SCOPE through mattflow.py. A line every minute keeps the runner from taking a long test run for a stuck
+"""The agent of matt-flow's `tests`, `tests-slow`, `post-merge-tests` and `land` tasks, and of a merge-dev or release
+finish tried again (backend script, no model): runs the task in ECHO_TASK_SCOPE through mattflow.py. A line every minute keeps the runner from taking a long test run for a stuck
 session."""
 import sys
 import threading

@@ -1,0 +1,9 @@
+{
+ "name": "tests-repair",
+ "version": "1",
+ "description": "Perma red tests fixed by a chain: a person starts a tests-repair task; it takes the perma red tests no chain works on yet, one work task per test file with those tests bound to it, and releases that matt-flow chain.",
+ "includes": [
+  "matt-flow",
+  "tests"
+ ]
+}

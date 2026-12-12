@@ -1,5 +1,5 @@
 """Problems: what went wrong in the project's machinery (a red flag a person must see), written by any script.
-Studio shows the open ones in red at the top. Run through `python _echo/echo.py run problems ...`.
+Studio shows the open ones on its Problems tab. Run through `python _echo/echo.py run problems ...`.
 
   add TEXT [--source S] [--task ID] [--echo] [--kind K]
                                       record a problem; prints its id. --echo: echo itself failed (its runner, a
@@ -24,6 +24,7 @@ From Python (scripts in _echo/scripts): `import problems; problems.add("text", s
 Kept in the main checkout, `_echo/problems/problems.db` (not in git), shared by every worktree.
 """
 import argparse
+import functools
 import json
 import os
 import platform
@@ -46,11 +47,18 @@ LABEL = "from-consumer"
 
 
 def main_checkout(cwd: Path) -> Path:
+    """The folder's main checkout, asked of git once per folder in a process: every record, list and report needs it,
+    and a long-lived caller (the runner, at every launch) would start a git process each time."""
+    return Path(_main_checkout(str(cwd)))
+
+
+@functools.lru_cache(maxsize=None)
+def _main_checkout(cwd: str) -> str:
     r = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=cwd, capture_output=True, text=True,
                        encoding="utf-8")
     if r.returncode != 0 or not r.stdout:
         return cwd
-    return Path(r.stdout.splitlines()[0].split(" ", 1)[1])
+    return r.stdout.splitlines()[0].split(" ", 1)[1]
 
 
 def connect(root: Path | None = None) -> sqlite3.Connection:

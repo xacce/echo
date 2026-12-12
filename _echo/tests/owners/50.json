@@ -1,0 +1,18 @@
+{
+ "task": 50,
+ "chain": "chain/exclusive",
+ "areas": [],
+ "tests": [
+  "python:tests.test_runner.HandInTests.test_a_failed_finish_of_a_hand_in_blocks_it_never_done",
+  "python:tests.test_runner.HandInTests.test_a_hand_in_cut_by_a_stop_finishes_on_the_next_start",
+  "python:tests.test_runner.HandInTests.test_a_hand_in_stays_in_work_until_its_finish_passes",
+  "python:tests.test_runner.HandInTests.test_a_hand_in_whose_runs_were_pruned_is_blocked_on_start",
+  "python:tests.test_runner.HandInTests.test_a_lingering_agent_is_stopped_after_its_hand_in_and_the_finish_runs",
+  "python:tests.test_runner.HandInTests.test_a_move_after_its_runner_died_is_a_hand_in_finished_on_the_next_start",
+  "python:tests.test_runner.HandInTests.test_a_section_opening_at_done_opens_at_the_hand_in",
+  "python:tests.test_runner.HandInTests.test_a_start_kills_a_survivor_of_a_dead_runners_run_by_its_session",
+  "python:tests.test_runner.HandInTests.test_a_type_without_hand_in_keeps_the_old_order",
+  "python:tests.test_runner.HandInTests.test_stop_kills_an_agent_process_that_left_its_tree_by_its_session",
+  "python:tests.test_runner.HandInTests.test_the_agent_of_a_stopped_run_changes_nothing"
+ ]
+}

@@ -2,7 +2,7 @@
  "name": "pr",
  "description": "Branches and pull requests: the dev and staging branches, task branches, PRs opened by a script, pushes only through it.",
  "api": 1,
- "requires": {"catalog": ">=1"},
+ "requires": {"base": ">=1", "catalog": ">=1"},
  "exports": {"modules": ["branches", "gh", "pr"]},
  "commands": {"start": "pr:cmd_start", "open": "pr:cmd_open", "verify": "pr:cmd_verify"},
  "points": {

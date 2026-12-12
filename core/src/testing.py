@@ -51,7 +51,7 @@ def run_tree(root: Path, common_dir: Path, argv: list[str]) -> int:
     unknown = [n for n in args if n not in found]
     if unknown:
         raise EchoError(f"no unit {', '.join(unknown)} in {tree}")
-    selected = [n for n in dependents(found, args or list(found)) if (found[n].path / "tests").is_dir()]
+    selected = dependents(found, args or list(found))
     core = found["core"]
     core_py = build.artifact_dir(out, core, core.hash) / "py"
     env = {**{k: v for k, v in os.environ.items() if not k.startswith("ECHO_")},
@@ -59,7 +59,17 @@ def run_tree(root: Path, common_dir: Path, argv: list[str]) -> int:
            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
 
     def one(name: str):
+        """The unit alone (its `check` with only what it requires), then its tests."""
+        alone = f"import sys; from echo import testkit; sys.exit(testkit.alone({name!r}))"
+        r = subprocess.run([sys.executable, "-c", alone],
+                           cwd=out, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            r.stderr = r.stdout + r.stderr
+            return name, r
         tests = found[name].path / "tests"
+        if not tests.is_dir():
+            r.stderr = "OK (alone; no tests)"
+            return name, r
         r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(tests), "-t", str(tests)],
                            cwd=tests, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
         return name, r

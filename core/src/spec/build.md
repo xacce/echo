@@ -90,6 +90,8 @@ in the tree.
 named units and of every unit that requires them (all units when core, the spec or the builder changed), each test
 with the `echo.testkit` environment: temporary `ECHO_HOME` holding the dev set, a temporary git project with a
 client pinned to it. No test sees the real `ECHO_HOME` or the clone's data.
+Before its tests every such unit runs alone: `check` of a project holding only it and what it requires must
+pass (`testkit.alone`), so a unit that leans on a tag, point or area of a unit it does not require fails there.
 
 ## Install
 

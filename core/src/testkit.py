@@ -121,6 +121,19 @@ class Project:
         remove_tree(self.tmp)
 
 
+def alone(name: str) -> int:
+    """`check` of a project holding only `name` and what it requires (spec/build.md, Tests): a unit that leans on
+    something it does not require fails here; prints check's output on failure."""
+    p = Project([name], local={"requires": {name: ">=1"}} if name != "core" else None)
+    try:
+        r = p.run("check")
+        if r.returncode != 0:
+            print(f"{name} alone: check failed\n{r.stdout}{r.stderr}")
+        return r.returncode
+    finally:
+        p.close()
+
+
 def module(dotted: str):
     """A module of a unit of the set under test, e.g. `module("agents.run")` -> echo_ext.agents.run: for testing a
     unit's functions without a project."""

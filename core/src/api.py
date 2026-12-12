@@ -88,11 +88,14 @@ class Point:
         self._check_payload(payload)
         return [(cid, self._run(cid, u, c, payload)) for cid, u, c in self.api._rt.effective(self.qname)]
 
-    def veto(self, payload=None) -> None:
+    def veto(self, payload=None, units: list[str] | None = None) -> None:
+        """`units`: only the contributions of these units (all when None)."""
         self._mode("veto")
         self._check_payload(payload)
         reasons = []
         for cid, u, c in self.api._rt.effective(self.qname):
+            if units is not None and u.name not in units:
+                continue
             try:
                 self._run(cid, u, c, payload)
             except Refuse as e:

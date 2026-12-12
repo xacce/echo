@@ -6,7 +6,7 @@
   "exports": {"modules": ["api", "testkit"]},
   "points": {
     "check": {"mode": "veto", "collect": true, "description": "Checks of `echo check` and the PR check.",
-              "schema": {"type": "object", "properties": {"units": {}}}},
+              "schema": {"type": "object", "additionalProperties": false}},
     "sync": {"mode": "call", "description": "Agent files of a worktree: whole files and fragments `sync` writes and tracks.",
              "schema": {"type": "object", "properties": {"worktree": {"type": "string"}}}},
     "git-pre-commit": {"mode": "veto", "collect": true, "description": "git pre-commit."},

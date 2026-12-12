@@ -143,7 +143,10 @@ def check(rt, argv) -> int:
             rt.effective(target)  # stale overrides refuse here
     for d, point in sets.point_dirs(rt.members).items():
         rt.files(point)
-    Api(rt, "core").point("core:check").veto({"units": argv or None})
+    unknown = [n for n in argv if n not in rt.by]
+    if unknown:
+        raise EchoError(f"check: no unit {', '.join(unknown)} in this set")
+    Api(rt, "core").point("core:check").veto({}, units=list(argv) or None)
     print("check: ok")
     return 0
 

@@ -1,0 +1,12 @@
+{
+ "name": "rust-limits",
+ "description": "File limits plus: a Rust crate has at most max_lines lines in src/.",
+ "api": 1,
+ "requires": {"file-limits": ">=1"},
+ "settings": {"schema": {"type": "object", "additionalProperties": false,
+                         "properties": {"max_lines": {"type": "integer", "minimum": 1, "default": 10000}}}},
+ "contrib": {
+  "core:git-pre-commit": [{"id": "max-crate-lines-commit", "run": "check:staged"}],
+  "core:check": [{"id": "max-crate-lines", "run": "check:everything"}]
+ }
+}

@@ -1,0 +1,19 @@
+{
+ "name": "file-limits",
+ "description": "A source file has at most max_lines lines; the line counting the other limits build on.",
+ "api": 1,
+ "exports": {"modules": ["lines"]},
+ "settings": {
+  "schema": {
+   "type": "object", "additionalProperties": false,
+   "properties": {
+    "max_lines": {"type": "integer", "minimum": 1, "default": 800},
+    "extensions": {"type": "array", "items": {"type": "string"}, "default": [".cs", ".rs", ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".java", ".kt", ".swift", ".c", ".h", ".cpp", ".hpp", ".cc", ".m", ".mm", ".lua", ".shader", ".hlsl", ".cginc", ".compute", ".gd", ".rb", ".php"]}
+   }
+  }
+ },
+ "contrib": {
+  "core:git-pre-commit": [{"id": "max-file-lines-commit", "run": "check:staged"}],
+  "core:check": [{"id": "max-file-lines", "run": "check:everything"}]
+ }
+}

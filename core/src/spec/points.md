@@ -42,7 +42,7 @@ contribution. Its id: `<unit>:knowledge/<relative path>`. A `dir` name is unique
 
 | point | mode | payload | when |
 |---|---|---|---|
-| `core:check` | veto, collect | `{"units": [names] or null}` | `echo check`; the PR check runs the same |
+| `core:check` | veto, collect | `{}` | `echo check [unit ...]` (only the named units' checks); the PR check runs the same |
 | `core:sync` | call | `{"worktree": path}` -> `{"files": [...], "fragments": [...]}` | `echo sync`, `echo-install attach` |
 | `core:git-<hook>` | `pre-*`, `commit-msg`, `prepare-commit-msg`, `push-to-checkout`: veto collect; others: call | `{"args": [...], "stdin": text}` | the clone's git hook dispatcher |
 

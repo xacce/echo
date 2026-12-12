@@ -1,0 +1,12 @@
+{
+ "name": "dotnet-limits",
+ "description": "File limits plus: a .csproj project has at most max_lines lines of C#.",
+ "api": 1,
+ "requires": {"file-limits": ">=1"},
+ "settings": {"schema": {"type": "object", "additionalProperties": false,
+                         "properties": {"max_lines": {"type": "integer", "minimum": 1, "default": 10000}}}},
+ "contrib": {
+  "core:git-pre-commit": [{"id": "max-project-lines-commit", "run": "check:staged"}],
+  "core:check": [{"id": "max-project-lines", "run": "check:everything"}]
+ }
+}

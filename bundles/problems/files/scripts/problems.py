@@ -1,5 +1,5 @@
 """Problems: what went wrong in the project's machinery (a red flag a person must see), written by any script.
-Studio shows the open ones in red at the top. Run through `python _echo/echo.py run problems ...`.
+Studio shows the open ones on its Problems tab. Run through `python _echo/echo.py run problems ...`.
 
   add TEXT [--source S] [--task ID] [--echo] [--kind K]
                                       record a problem; prints its id. --echo: echo itself failed (its runner, a

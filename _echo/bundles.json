@@ -79,7 +79,7 @@
   "items": {
    "area:tasks.plan": "Planning a feature into a chain of tasks.",
    "file:knowledge/matt-flow.md": "5e0505193752eb6b",
-   "file:scripts/mattflow.py": "828fe5c8e6831707",
+   "file:scripts/mattflow.py": "563458a8d090e1f6",
    "file:scripts/mattflow_tests.py": "6ab71833c8139503",
    "file:scripts/mattrefresh.py": "c2edfa625ed3f0e1",
    "file:scripts/tasks.d/matt-flow.json": "57710eb1cbe4ceb2",

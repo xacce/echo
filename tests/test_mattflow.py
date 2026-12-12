@@ -723,6 +723,38 @@ class GroupNoteTests(unittest.TestCase):
         self.assertEqual(self.calls, [("show", "7"), ("section", "7", "group cost", "--remove")])
 
 
+class ChildEnvTests(unittest.TestCase):
+    """The environment of a child `run`: a project's tests get the project's environment, never the agent session's
+    git config (an empty GIT_CONFIG_VALUE cannot be put back on Windows once a test clears os.environ)."""
+
+    def setUp(self):
+        self.flow = load_flow()
+
+    def test_a_dropped_prefix_is_left_out_and_the_rest_is_kept(self):
+        env = self.flow.child_env({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "credential.helper",
+                                   "GIT_CONFIG_VALUE_0": "", "KEEP": "it"}, drop=("GIT_CONFIG_",))
+        self.assertEqual([k for k in env if k.startswith("GIT_CONFIG_")], [])
+        self.assertEqual((env["KEEP"], env["PYTHONIOENCODING"]), ("it", "utf-8"))
+
+    def test_without_a_drop_they_are_passed_on(self):
+        self.assertEqual(self.flow.child_env({"GIT_CONFIG_COUNT": "2"})["GIT_CONFIG_COUNT"], "2")
+
+    def test_the_session_s_scope_and_root_never_reach_the_child(self):
+        env = self.flow.child_env({"ECHO_TASK_SCOPE": "7", "ECHO_ROOT": "elsewhere", "KEEP": "it"})
+        self.assertNotIn("ECHO_TASK_SCOPE", env)
+        self.assertNotIn("ECHO_ROOT", env)
+        self.assertEqual(env["KEEP"], "it")
+
+    def test_the_hand_in_s_test_run_drops_that_git_config(self):
+        """The wiring: suite() asks for it, so the hand-in's tests never inherit what the agent's gh set."""
+        seen = {}
+        answer = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        with mock.patch.object(self.flow, "has_tests", return_value=True), \
+                mock.patch.object(self.flow, "echo", side_effect=lambda *a, **k: seen.update(k) or answer):
+            self.flow.suite(Path("slot"), "--task")
+        self.assertEqual(seen["drop"], ("GIT_CONFIG_",))
+
+
 class TestsStepTests(unittest.TestCase):
     """The tests step, after the owner check: the task's own tests (`--task`: its chain's by the owner catalog), then
     FAST, the project's fast and medium tests (nothing added by file), or the agent's pick; then one answer to the

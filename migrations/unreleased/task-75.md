@@ -1,12 +1,9 @@
 bump: patch
 
-`mattflow plan BAD.json` with a plan file that is not valid JSON now stops with one line naming the file and the
-position (`plan file is not valid JSON: <file>: line L, column C: <reason>`), like a missing plan file. It used to
-print a Python traceback (JSONDecodeError). A file that is not UTF-8 (`plan file is not UTF-8: <file>: byte N:
-<reason>`) or valid JSON that is no object such as `[]`, `null` or `"x"` (`plan file is not a JSON object: <file>`)
-is refused the same one-line way. Nothing is made when the plan is refused.
-
-The hand-in also runs the project's tests without the agent session's injected `GIT_CONFIG_*` variables: on Windows an
-empty value cannot be put back once a test clears the environment, and git then refuses the dangling count.
+The hand-in runs a project's tests without the agent session's injected `GIT_CONFIG_*` variables. An agent session
+sets them for its own `gh` (a credential helper pair); on Windows an empty value cannot be put back once a test
+clears `os.environ`, and git then refuses the dangling count (`missing config value GIT_CONFIG_VALUE_0`), so tests
+fail for a reason that is not the project's. A project's tests now run in the project's git environment, not the
+agent session's.
 
 Projects: run `python _echo/echo.py bundle upgrade` to get the fixed matt-flow; nothing else to do.

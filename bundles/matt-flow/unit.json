@@ -18,6 +18,7 @@
                             "properties": {"chain": {"type": "string", "minLength": 1}, "commit": {"type": "string", "minLength": 1}}}}
  },
  "contrib": {
+  "core:import": [{"id": "import", "run": "echo1:take"}],
   "tasks:types": [
    {"id": "work", "value": {"type": "work", "command": "step", "hand_in": true, "step": "work"}},
    {"id": "tests", "value": {"type": "tests", "command": "step", "own_model": true, "step": "tests"}},

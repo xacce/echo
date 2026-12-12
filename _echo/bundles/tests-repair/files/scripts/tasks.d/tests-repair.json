@@ -1,6 +1,0 @@
-{
- "own_model": ["tests-repair"],
- "types": {
-  "tests-repair": "scripts/testsrepair.py"
- }
-}

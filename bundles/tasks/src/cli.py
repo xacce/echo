@@ -95,7 +95,7 @@ chain for a new open task of the type `sync`, outside the chain, field `sync_of`
 `list`, `show` and `chains` mark the chain suspended for sync #N. When the sync's workflow calls `chain ID synced` the
 chain resumes by itself; one suspended by hand before (or with `suspend` during the sync) stays suspended, synced;
 `resume` during the sync lets it go on after. The sync task dropped: the chain stays suspended (resume it by hand).
-Exclusion (docs/design/exclusion.md): tasks or chains that never run at the same time. A key is a string (no spaces
+Exclusion: tasks or chains that never run at the same time. A key is a string (no spaces
 or commas). A task holds the keys of its type (`exclusive` of its `tasks:types` entry) and of its field
 `exclusive` (a key or a list), from its first start until it is done or dropped (every round, repeat, retry and its
 finish; blocked keeps holding: dropping it releases them). A task depending on it (directly or along any dependency

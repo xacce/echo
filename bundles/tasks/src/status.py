@@ -1,4 +1,4 @@
-"""`tasks status`: every unit in work as one card (docs/design/status.md).
+"""`tasks status`: every unit in work as one card.
 
 A unit is a chain in flight (the released root and everything it depends on) or a task outside any chain: both the
 same card. The card says its name and title, done/total, the step now, what runs, what waits and why, and its PR

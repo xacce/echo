@@ -1,8 +1,0 @@
-{
- "time": "2026-12-12T14:02:56.535768+00:00",
- "event": "bundle_upgraded",
- "sha": "7af6af021e2659a516bc54ba868f0321f4c20e4b",
- "name": "studio",
- "old": "14",
- "new": "15"
-}

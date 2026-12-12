@@ -1,4 +1,4 @@
-"""Exclusion keys: tasks and chains that never run at the same time (docs/design/exclusion.md).
+"""Exclusion keys: tasks and chains that never run at the same time.
 
 A key is a string. A holder declares keys: a task (its type's keys, `exclusive` of its `tasks:types` entry, plus
 its field `exclusive`) or a chain (`chain ID exclusive KEY...`, `release ID --exclusive KEY`). A task holds its keys

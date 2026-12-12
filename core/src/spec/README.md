@@ -57,4 +57,4 @@ The rules every part of echo is built on. Schemas: `unit.schema.json`, `pin.sche
 | run your own tree | `--from <tree>` (a dev build) |
 | test | `echo test [unit]`, temporary `ECHO_HOME` and project |
 | verify everything | `echo check`, the same run in the PR check |
-| release echo | `echo release` in the echo repo, by a person |
+| release echo | in the echo repo: `versions make` (the version from the `changes/` notes, the tag), then `echo release` publishes the tag, by the owner |

@@ -1,0 +1,17 @@
+{
+ "name": "tests-dotnet",
+ "description": ".NET tests (NUnit, xUnit, MSTest) for unit tests: found in the C# sources, run with dotnet test.",
+ "api": 1,
+ "requires": {"tests": ">=1"},
+ "commands": {"adapter": "adapter:adapter"},
+ "contrib": {
+  "tests:adapters": [{"id": "dotnet", "value": {"name": "dotnet", "command": "adapter"}}]
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {
+              "target": {"type": "string", "default": "",
+                         "description": "the .sln or .csproj dotnet builds and tests, from the repo root (empty: the one in the root)"}
+             }}
+ }
+}

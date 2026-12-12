@@ -272,6 +272,23 @@ class ProjectTests(TestCase, Tmp):
         r = p.run("greeter", "greet")
         self.assertIn("override of greeter:notes/a.md is stale", r.stderr)
 
+    def test_a_write_waits_for_a_reader_holding_the_file(self):
+        """Windows refuses to replace a file a reader holds open: the write tries again instead of failing."""
+        from unittest import mock
+        from echo import stores
+        store = self.greeter().api("greeter").store("log")
+        real, refused = stores.os.replace, []
+
+        def replace(src, dst):
+            if len(refused) < 3:
+                refused.append(dst)
+                raise PermissionError(13, "held by a reader")
+            real(src, dst)
+        with mock.patch.object(stores.os, "replace", replace):
+            store.write("a.json", "{}")
+        self.assertEqual((len(refused), (store.path / "a.json").read_text()), (3, "{}"))
+        self.assertEqual([p.name for p in store.path.iterdir() if p.name.startswith(".a.json")], [])
+
     def test_a_store_newer_than_the_unit_is_refused(self):
         p = self.greeter()
         common = Path(p.git("rev-parse", "--path-format=absolute", "--git-common-dir"))

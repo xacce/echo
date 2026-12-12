@@ -1,19 +1,23 @@
-"""Test adapter for Python unittest. See scripts/tests.py for the contract.
+"""Test adapter for Python unittest: the command `tests-python adapter`, contributed to tests:adapters as `python`
+(the contract: unit tests, `tests adapter python` checks it).
 
-list: reads the sources (tracked and untracked, not ignored), no import. Test files: test_*.py and *_test.py,
-in "dirs" of _echo/tests-python.json (default: the whole repo but _echo/). A test is a method test* of a class
+list FOLDER: reads the sources (tracked and untracked, not ignored), no import. Test files: test_*.py and *_test.py,
+in setting `dirs` (default: the whole repo but _echo/). A test is a method test* of a class
 in such a file; a class also gets the test methods of its bases defined in the same file. Tags: the string
 arguments of a decorator named `tags` (`@tags("exclusive")`, `@helpers.tags("cpu-high", "exclusive")`) on the method and
 on its class. Id: the unittest name, module.Class.method; the group (tests sharing setUpClass): module.Class.
 
-run: each group in its own `python` process (several at once: "jobs", default the CPU count up to 16), or each
-test ("isolate": "test"); the groups start and their tests run in the order of the ids (the report says
+run FOLDER IDS REPORT: each group in its own `python` process in FOLDER (several at once: setting `jobs`, default the
+CPU count up to 16), or each test (setting `isolate`: "test"); the groups start and their tests run in the order of the ids (the report says
 "$ordered": true). Seconds per test: from setUp to tearDown; setUpClass is the group's. Load per test: the
-machine's CPU and disk load by others than the test over the same span (scripts/machine_load.py of bundle tests),
+machine's CPU and disk load by others than the test over the same span (machine_load of unit tests),
 by which the runner scales the speed limit. The report's "$groups" gives each group's wall time (its process:
 interpreter start and imports included) and its setup (the time of its setUpClass and tearDownClass). With
-"isolate": "test" no test shares a process, so none has a group (list gives none, the report no "$groups"). The
+isolate "test" no test shares a process, so none has a group (list gives none, the report no "$groups"). The
 output of a group with failures is printed.
+
+A group's process runs this file as a script: FOLDER is first on sys.path, never this file's folder, and only the
+standard library is imported before the project's tests.
 """
 import ast
 import importlib.util
@@ -27,13 +31,12 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
-CONFIG = ROOT / "_echo" / "tests-python.json"
+ROOT = Path.cwd()  # the folder of the tests: FOLDER of list and run, the child's cwd
+machine_load = None  # the child's: machine_load of unit tests, loaded by its path
 
 
-def load_machine_load():
-    """scripts/machine_load.py by its path: scripts/ on sys.path would shadow the project's modules in its tests."""
-    path = Path(__file__).resolve().parents[1] / "machine_load.py"
+def load_machine_load(path: str):
+    """machine_load by its path, under a name of its own: the project's modules keep theirs."""
     try:
         spec = importlib.util.spec_from_file_location("echo_machine_load", path)
         module = importlib.util.module_from_spec(spec)
@@ -41,16 +44,6 @@ def load_machine_load():
         return module
     except (OSError, ImportError):  # without it the runner keeps the bare limits
         return None
-
-
-machine_load = load_machine_load()
-
-
-def config() -> dict:
-    try:
-        return json.loads(CONFIG.read_text(encoding="utf-8-sig")) if CONFIG.exists() else {}
-    except ValueError:
-        return {}
 
 
 def files(dirs: list[str]) -> list[str]:
@@ -110,10 +103,10 @@ def parse(source: str, module: str) -> list[tuple[str, str, set[str]]]:
     return out
 
 
-def cmd_list() -> int:
+def cmd_list(cfg: dict) -> int:
     tests = []
-    isolated = config().get("isolate") == "test"  # a process per test: nothing is shared, no group
-    for f in files(config().get("dirs") or []):
+    isolated = cfg["isolate"] == "test"  # a process per test: nothing is shared, no group
+    for f in files(cfg["dirs"]):
         module = f[:-3].replace("/", ".")
         try:
             found = parse((ROOT / f).read_text(encoding="utf-8-sig"), module)
@@ -201,10 +194,12 @@ def time_fixtures(suite: unittest.TestSuite) -> list[float]:
     return spent
 
 
-def cmd_child(report: str, ids: list[str]) -> int:
+def cmd_child(load: str, report: str, ids: list[str]) -> int:
     """In the group's process: the tests by name; a test its group's setup broke fails. The report's "$setup": what the
-    classes' fixtures took."""
-    sys.path.insert(0, str(ROOT))
+    classes' fixtures took. LOAD: machine_load's path ("": none)."""
+    global machine_load
+    machine_load = load_machine_load(load) if load else None
+    sys.path[0] = str(ROOT)  # the project's modules, never this file's folder
     suite = unittest.TestLoader().loadTestsFromNames(ids)
     setup = time_fixtures(suite)
     runner = unittest.TextTestRunner(stream=sys.stdout, verbosity=1, resultclass=Timed)
@@ -217,12 +212,12 @@ def cmd_child(report: str, ids: list[str]) -> int:
     return 0
 
 
-def run_part(ids: list[str], whole_group: bool = True) -> tuple[dict, str, dict]:
+def run_part(ids: list[str], load: str, whole_group: bool = True) -> tuple[dict, str, dict]:
     """(the tests' results, the output when something failed, the group's times: {group: {"seconds", "setup"}})."""
     with tempfile.TemporaryDirectory() as d:
         report = Path(d) / "part.json"
         began = time.perf_counter()
-        r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "child", str(report), *ids], cwd=ROOT,
+        r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "child", load, str(report), *ids], cwd=ROOT,
                            capture_output=True, text=True, encoding="utf-8", errors="replace")
         try:
             got = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
@@ -235,16 +230,15 @@ def run_part(ids: list[str], whole_group: bool = True) -> tuple[dict, str, dict]
     return got, (r.stdout + r.stderr) if bad else "", groups
 
 
-def cmd_run(ids_file: str, report: str) -> int:
+def cmd_run(cfg: dict, ids_file: str, report: str, load: str) -> int:
     ids = [l.strip() for l in Path(ids_file).read_text(encoding="utf-8").splitlines() if l.strip()]
-    cfg = config()
     parts: dict[str, list[str]] = {}
     for i in ids:
-        parts.setdefault(i if cfg.get("isolate") == "test" else i.rsplit(".", 1)[0], []).append(i)
-    jobs = int(cfg.get("jobs") or min(os.cpu_count() or 4, 16))
+        parts.setdefault(i if cfg["isolate"] == "test" else i.rsplit(".", 1)[0], []).append(i)
+    jobs = int(cfg["jobs"] or min(os.cpu_count() or 4, 16))
     results, groups = {}, {}
     with ThreadPoolExecutor(max(1, jobs)) as pool:
-        for got, out, times in pool.map(lambda p: run_part(p, cfg.get("isolate") != "test"), parts.values()):
+        for got, out, times in pool.map(lambda p: run_part(p, load, cfg["isolate"] != "test"), parts.values()):
             results.update(got)
             groups.update(times)
             if out:
@@ -254,18 +248,25 @@ def cmd_run(ids_file: str, report: str) -> int:
     return 0
 
 
-def main(argv: list[str]) -> int:
+USAGE = "usage: tests-python adapter list FOLDER | run FOLDER IDS REPORT"
+
+
+def adapter(api, argv: list[str]) -> int:
+    """The command `adapter`: list or run in FOLDER with the unit's settings."""
+    global ROOT
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
-    if argv[:1] == ["list"]:
-        return cmd_list()
-    if argv[:1] == ["run"] and len(argv) == 3:
-        return cmd_run(argv[1], argv[2])
-    if argv[:1] == ["child"] and len(argv) >= 2:
-        return cmd_child(argv[1], argv[2:])
-    print(__doc__)
-    return 2
+    if not ((argv[:1] == ["list"] and len(argv) == 2) or (argv[:1] == ["run"] and len(argv) == 4)):
+        print(USAGE, file=sys.stderr)
+        return 2
+    ROOT = Path(argv[1]).resolve()
+    if argv[0] == "list":
+        return cmd_list(api.settings)
+    from echo_ext.tests import machine_load as ml
+    return cmd_run(api.settings, argv[2], argv[3], ml.__file__ or "")
 
 
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+if __name__ == "__main__":  # a group's process: `adapter.py child LOAD REPORT ID...`, cwd FOLDER
+    if sys.argv[1:2] != ["child"] or len(sys.argv) < 4:
+        sys.exit(USAGE)
+    sys.exit(cmd_child(sys.argv[2], sys.argv[3], sys.argv[4:]))

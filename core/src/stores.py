@@ -31,13 +31,25 @@ def set_stamp(path: Path, fmt: int) -> None:
     write_atomic(path / STAMP, (json.dumps({"format": fmt}) + "\n").encode())
 
 
+REPLACE_TRIES = 10  # Windows: a reader holding the file open refuses the replace for a moment
+
+
 def write_atomic(path: Path, data: bytes) -> None:
+    """Temp file + replace: a reader never sees the file torn. A reader holding it open (Windows refuses the replace
+    then) is waited for, REPLACE_TRIES times 50 ms."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        os.replace(tmp, path)
+        for attempt in range(REPLACE_TRIES):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == REPLACE_TRIES - 1:
+                    raise
+                time.sleep(0.05)
     except BaseException:
         try:
             os.unlink(tmp)

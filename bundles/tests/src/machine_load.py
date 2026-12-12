@@ -44,7 +44,7 @@ import time
 
 try:
     import psutil
-except ImportError:  # the tests bundle installs it (tests.py deps); limits are then unscaled
+except ImportError:  # optional: `pip install psutil` for the interpreter of the set; limits are then unscaled
     psutil = None
 
 CAP = 5.0  # the most a limit grows under load

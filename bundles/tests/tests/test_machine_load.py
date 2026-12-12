@@ -1,4 +1,4 @@
-import importlib.util
+"""tests.machine_load and what tests.engine makes of the load: limits, the budget of clean seconds."""
 import io
 import os
 import subprocess
@@ -11,19 +11,12 @@ from collections import namedtuple
 from pathlib import Path
 from unittest import mock
 
-
-SCRIPTS = Path(__file__).resolve().parent.parent / "bundles/tests/files/scripts"
-
-
-def load_module(name: str, file: str):
-    spec = importlib.util.spec_from_file_location(name, SCRIPTS / file)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from echo.testkit import module
+from fixture import scripts_api
 
 
-machine_load = load_module("machine_load_under_test", "machine_load.py")
-tests_script = load_module("tests_script_under_test", "tests.py")
+machine_load = module("tests.machine_load")
+tests_script = module("tests.engine")
 
 WinCpu = namedtuple("scputimes", "user system idle interrupt dpc")
 LinuxCpu = namedtuple("scputimes", "user nice system idle iowait irq softirq steal guest guest_nice")
@@ -153,64 +146,13 @@ class JudgeTests(unittest.TestCase):
         self.assertNotIn("under_load", r)
 
 
-class FakePsutil:
-    """Counts the counter reads; anything else psutil offers (cpu_percent, a sampling thread) is not there."""
-
-    def __init__(self):
-        self.reads = 0
-
-    def cpu_times(self):
-        self.reads += 1
-        return WinCpu(self.reads, 0, 100, 0, 0)
-
-    def disk_io_counters(self):
-        return WinDisk(0, 0, 0, 0, 0, 0)
-
-    def Process(self):  # noqa: N802
-        own = namedtuple("pcputimes", "user system children_user children_system")
-        return types.SimpleNamespace(cpu_times=lambda: own(0.0, 0.0, 0.0, 0.0))
-
-
-class CounterReadsTests(unittest.TestCase):
-    """Counters are read when a test starts and ends, nothing in between (no polling)."""
-
-    def test_two_reads_per_test_in_the_python_adapter(self):
-        adapter = importlib.util.spec_from_file_location(
-            "python_adapter_reads", SCRIPTS.parents[2] / "tests-python/files/scripts/test-adapters/python.py")
-        python = importlib.util.module_from_spec(adapter)
-        adapter.loader.exec_module(python)
-
-        class Case(unittest.TestCase):
-            def test_a(self): pass
-
-            def test_b(self): pass
-
-            def test_c(self): self.fail("no")
-
-        fake = FakePsutil()
-        with mock.patch.object(machine_load, "psutil", fake), mock.patch.object(machine_load, "_process", None), \
-                mock.patch.object(python, "machine_load", machine_load):
-            suite = unittest.TestLoader().loadTestsFromTestCase(Case)
-            result = unittest.TextTestRunner(stream=io.StringIO(), resultclass=python.Timed).run(suite)
-        self.assertEqual(fake.reads, 6)
-        self.assertEqual(len(result.report), 3)
-        self.assertTrue(all(set(r["load"]) == {"cpu", "own", "disk"} for r in result.report.values()), result.report)
-
-    def test_the_adapter_leaves_sys_path_alone(self):
-        before = list(sys.path)
-        spec = importlib.util.spec_from_file_location(
-            "python_adapter_path", SCRIPTS.parents[2] / "tests-python/files/scripts/test-adapters/python.py")
-        spec.loader.exec_module(importlib.util.module_from_spec(spec))
-        self.assertEqual(sys.path, before)  # scripts/ on it would shadow a project's own modules in its tests
-
-
 class UnscaledTests(unittest.TestCase):
     """`run` says which passed tests kept their bare limits, and why."""
 
     def setUp(self):
         self.records = []
-        self.problems = types.SimpleNamespace(items=lambda: list(self.records),
-                                              add=lambda text, source, echo=False, kind=None: self.records.append(
+        self.problems = types.SimpleNamespace(items=lambda api: list(self.records),
+                                              add=lambda api, text, source, echo=False, kind=None: self.records.append(
                                                   {"text": text, "source": source, "echo": echo, "kind": kind}))
         self.run_ = tests_script.Run(None, dict(tests_script.LIMITS))
         self.tests = {"python": tests_script.Test("python:t1", "python", "a.py", frozenset(), FAST),
@@ -219,7 +161,7 @@ class UnscaledTests(unittest.TestCase):
     def unscaled(self, reports: dict[str, dict]) -> list[str]:
         """reports: adapter -> the adapter's report of its test; judged by the runner, then told."""
         results = {self.tests[a].id: self.run_.judge(self.tests[a], r) for a, r in reports.items()}
-        with mock.patch.dict(sys.modules, {"problems": self.problems}):
+        with mock.patch.object(tests_script, "problems", self.problems):
             return tests_script.unscaled(list(self.tests.values()), results)
 
     def test_every_test_scaled_nothing_to_say(self):
@@ -240,22 +182,12 @@ class UnscaledTests(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertIn("limits unscaled for 1 test(s): psutil is missing for", lines[0])
         self.assertIn("(adapter python)", lines[0])
-        self.assertIn("run tests deps", lines[0])
+        self.assertIn("-m pip install psutil", lines[0])
         self.assertEqual(lines[1], "limits unscaled for 1 test(s): adapter dotnet reports no load per test")
         self.assertEqual(len(self.records), 1)
         self.assertTrue(self.records[0]["text"].startswith("tests: psutil is missing"))
         self.assertTrue(self.records[0]["echo"])  # echo's own failure
         self.assertEqual(self.records[0]["kind"], tests_script.NO_PSUTIL)  # one report title for every consumer
-
-    def test_without_the_problems_bundle_the_warning_still_prints(self):
-        # no problems bundle: the record is skipped, the warning line still comes out and nothing crashes
-        results = {self.tests["python"].id: self.run_.judge(self.tests["python"],
-                                                            {"result": "passed", "seconds": 1, "load": None})}
-        with mock.patch.dict(sys.modules, {"problems": None}):
-            lines = tests_script.unscaled([self.tests["python"]], results)
-        self.assertEqual(len(lines), 1)
-        self.assertIn("psutil is missing for", lines[0])
-        self.assertIn("run tests deps", lines[0])
 
     def test_only_passed_tests_count(self):
         # a group that died in setUpClass: failed, seconds 0, no load; a limit does not apply to it
@@ -263,14 +195,6 @@ class UnscaledTests(unittest.TestCase):
                                "dotnet": {"result": "skipped", "seconds": 0, "load": None}})
         self.assertEqual(lines, [])
         self.assertEqual(self.records, [])
-
-    def test_a_bad_load_cap_falls_back_to_the_default(self):
-        with mock.patch("sys.stdout"):
-            self.assertEqual(tests_script.load_cap({"load_cap": "x"}), machine_load.CAP)
-            self.assertEqual(tests_script.load_cap({"load_cap": 0.5}), machine_load.CAP)
-        self.assertEqual(tests_script.load_cap({"load_cap": 1}), 1.0)
-        self.assertEqual(tests_script.load_cap({}), machine_load.CAP)
-
 
 class CloseTests(unittest.TestCase):
     """An open 'psutil is missing' problem closes once psutil is importable again."""
@@ -280,23 +204,19 @@ class CloseTests(unittest.TestCase):
         self.open = [{"id": 7, "text": f"{tests_script.NO_PSUTIL} for python (adapter python); ..."},
                      {"id": 8, "text": "another open problem"}]
         self.problems = types.SimpleNamespace(
-            items=lambda: [dict(p) for p in self.open],
-            close=lambda ids, root=None: self.closed.extend(ids))
+            items=lambda api: [dict(p) for p in self.open],
+            close=lambda api, ids: self.closed.extend(ids))
 
     def test_closes_the_open_psutil_problem_only(self):
-        with mock.patch.dict(sys.modules, {"problems": self.problems}):
-            self.assertTrue(tests_script.close(tests_script.NO_PSUTIL))
+        with mock.patch.object(tests_script, "problems", self.problems):
+            tests_script.close(tests_script.NO_PSUTIL)
         self.assertEqual(self.closed, [7])
 
     def test_without_a_matching_problem_nothing_closes(self):
         self.open = [self.open[1]]
-        with mock.patch.dict(sys.modules, {"problems": self.problems}):
+        with mock.patch.object(tests_script, "problems", self.problems):
             tests_script.close(tests_script.NO_PSUTIL)
         self.assertEqual(self.closed, [])
-
-    def test_without_the_problems_bundle_it_is_a_noop(self):
-        with mock.patch.dict(sys.modules, {"problems": None}):
-            self.assertFalse(tests_script.close(tests_script.NO_PSUTIL))
 
     def test_a_run_closes_it_when_psutil_is_importable(self):
         with mock.patch.object(tests_script.importlib.util, "find_spec", return_value=object()), \
@@ -309,55 +229,6 @@ class CloseTests(unittest.TestCase):
                 mock.patch.object(tests_script, "close") as closed:
             self.assertEqual(tests_script.cmd_run([], None, False), 0)
         closed.assert_not_called()
-
-
-class DepsTests(unittest.TestCase):
-    """`tests.py deps` on echo:bundles-changed: psutil by pip, else one open record in problems."""
-
-    def setUp(self):
-        self.records = []
-        self.problems = types.SimpleNamespace(items=lambda: list(self.records),
-                                              add=lambda text, source, echo=False, kind=None: self.records.append(
-                                                  {"text": text, "source": source, "echo": echo, "kind": kind}))
-
-    def deps(self, found: bool, pip_code: int):
-        pip = subprocess.CompletedProcess([], pip_code, "", "ERROR: no network\n")
-        with mock.patch.object(tests_script.importlib.util, "find_spec", return_value=object() if found else None), \
-                mock.patch.object(tests_script.subprocess, "run", return_value=pip) as run, \
-                mock.patch.dict(sys.modules, {"problems": self.problems}), mock.patch("sys.stdout"):
-            return tests_script.cmd_deps(), run
-
-    def test_present_nothing_to_do(self):
-        code, run = self.deps(True, 1)
-        self.assertEqual(code, 0)
-        run.assert_not_called()
-        self.assertEqual(self.records, [])
-
-    def test_installed_by_pip(self):
-        code, run = self.deps(False, 0)
-        self.assertEqual(code, 0)
-        cmd = run.call_args[0][0]
-        self.assertEqual(cmd[:4], [sys.executable, "-m", "pip", "install"])
-        self.assertEqual(cmd[-1], "psutil")
-        self.assertEqual("--user" in cmd, sys.prefix == sys.base_prefix)
-        self.assertEqual(self.records, [])
-
-    def test_pip_fails_one_problem_and_the_install_goes_on(self):
-        self.assertEqual(self.deps(False, 1)[0], 0)
-        self.assertEqual(self.deps(False, 1)[0], 0)
-        self.assertEqual(len(self.records), 1)
-        self.assertEqual(self.records[0]["source"], "tests")
-        self.assertTrue(self.records[0]["echo"])
-        self.assertIn("could not install psutil (ERROR: no network)", self.records[0]["text"])
-        self.assertIn("not scaled by the machine's load", self.records[0]["text"])
-
-    def test_pip_fails_without_problems_bundle_the_trigger_fails(self):
-        with mock.patch.dict(sys.modules, {"problems": None}):
-            pip = subprocess.CompletedProcess([], 1, "", "ERROR: no network\n")
-            with mock.patch.object(tests_script.importlib.util, "find_spec", return_value=None), \
-                    mock.patch.object(tests_script.subprocess, "run", return_value=pip), \
-                    mock.patch("sys.stderr"):
-                self.assertEqual(tests_script.cmd_deps(), 1)
 
 
 class Clock:
@@ -557,9 +428,9 @@ class BudgetTests(unittest.TestCase):
 
 SLEEPER = """import json, sys, time
 from pathlib import Path
-ids = Path(sys.argv[2]).read_text().split()
+ids = Path(sys.argv[3]).read_text().split()
 time.sleep(sum(20.0 if i == "long" else 0.8 for i in ids))
-Path(sys.argv[3]).write_text(json.dumps({i: {"result": "passed", "seconds": 0.8} for i in ids}))
+Path(sys.argv[4]).write_text(json.dumps({i: {"result": "passed", "seconds": 0.8} for i in ids}))
 """
 IDLE, BUSY = {"cpu": 0.0, "own": 0.1, "disk": 0.0}, {"cpu": 0.8, "own": 0.1, "disk": 0.0}  # x1, x5
 # a copy- and git-heavy adapter: 200 short processes one after another, each burning 20ms of CPU (it writes what it
@@ -591,8 +462,7 @@ class BudgetRunTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cls.addClassCleanup(tmp.cleanup)
         cls.folder = Path(tmp.name)
-        adapters = cls.folder / tests_script.ADAPTERS.relative_to(tests_script.ROOT)
-        adapters.mkdir(parents=True)
+        adapters = cls.folder
         (adapters / "sleeper.py").write_text(SLEEPER, encoding="utf-8")
         (adapters / "spawner.py").write_text(SPAWNER, encoding="utf-8")
         (adapters / "burn.py").write_text(BURN, encoding="utf-8")
@@ -600,6 +470,12 @@ class BudgetRunTests(unittest.TestCase):
         cls.tests = {n: tests_script.Test(f"sleeper:{n}", "sleeper", "a.sleep", frozenset(), FAST)
                      for n in ("short", "long")}
         cls.tests["spawn"] = tests_script.Test("spawner:spawn", "spawner", "a.spawn", frozenset(), FAST)
+
+    def setUp(self):
+        known = {n: tests_script.Adapter(n, "local", n, f"local:{n}") for n in ("sleeper", "spawner")}
+        patched = mock.patch.multiple(tests_script, API=scripts_api(self.folder), KNOWN=known)
+        patched.start()
+        self.addCleanup(patched.stop)
 
     def call(self, name: str, budget: float, load: dict, then: dict | None = None,
              after: float = 0.0) -> "tests_script.Run":
@@ -686,26 +562,6 @@ class BudgetRunTests(unittest.TestCase):
             self.assertIsNone(tests_script.fill([], runs, run, None))
         self.assertEqual(offered, [3.0])
         self.assertEqual(run.clock.wall(), 7.0)
-
-
-class MigrationNoteTests(unittest.TestCase):
-    """The unreleased migration note names the fix and its bump."""
-
-    def test_the_clean_budget_migration_note(self):
-        (note,) = (Path(__file__).resolve().parent.parent / "migrations").glob("*/task-201.md")
-        text = note.read_text(encoding="utf-8-sig")
-        self.assertTrue(text.startswith("bump: minor\n"), text[:30])
-        self.assertIn("bundle upgrade", text)
-        self.assertIn("clean seconds", text)
-
-    def test_the_psutil_migration_note(self):
-        note = Path(__file__).resolve().parent.parent / "migrations/unreleased/task-7.md"
-        text = note.read_text(encoding="utf-8-sig")
-        self.assertTrue(text.startswith("bump: patch\n"), text[:30])
-        self.assertIn("tests` 15", text)
-        self.assertIn("bundle upgrade", text)
-        self.assertIn("psutil is missing", text)
-        self.assertIn("importable", text)
 
 
 if __name__ == "__main__":

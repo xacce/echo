@@ -1,14 +1,11 @@
-import importlib.util
+""".NET adapter `dotnet` of tests:adapters: tests found in the C# sources, results read from TRX."""
 import tempfile
 import unittest
 from pathlib import Path
 
+from echo.testkit import module
 
-SOURCE = Path(__file__).resolve().parent.parent
-spec = importlib.util.spec_from_file_location(
-    "dotnet_adapter", SOURCE / "bundles/tests-dotnet/files/scripts/test-adapters/dotnet.py")
-dotnet = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(dotnet)
+dotnet = module("tests-dotnet.adapter")
 
 NUNIT = """using NUnit.Framework;
 namespace Calc.Tests

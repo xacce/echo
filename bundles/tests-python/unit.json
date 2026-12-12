@@ -1,0 +1,22 @@
+{
+ "name": "tests-python",
+ "description": "Python unittest tests for unit tests: found in the sources, tagged with @tags(...), run a group per process.",
+ "api": 1,
+ "requires": {"catalog": ">=1", "tests": ">=1"},
+ "commands": {"adapter": "adapter:adapter"},
+ "contrib": {
+  "tests:adapters": [{"id": "python", "value": {"name": "python", "command": "adapter"}}]
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {
+              "dirs": {"type": "array", "items": {"type": "string"}, "default": [],
+                       "description": "folders of the test files from the repo root (none: the whole repo but _echo/)"},
+              "isolate": {"enum": ["group", "test"], "default": "group",
+                          "description": "a process per group (tests sharing setUpClass) or per test"},
+              "jobs": {"type": "integer", "minimum": 0, "default": 0,
+                       "description": "processes at once (0: the CPU count up to 16)"}
+             }},
+  "machine": ["jobs"]
+ }
+}

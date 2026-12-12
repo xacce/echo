@@ -1,0 +1,40 @@
+{
+ "name": "tests",
+ "description": "Tests by tag and measured speed, run in borrowed slots within a budget; the journal proves the code at HEAD passed them; the owner catalog says whose a test is; a PR needs its task's tests passed.",
+ "api": 1,
+ "requires": {"catalog": ">=1", "pr": ">=1", "problems": ">=1", "slots": ">=1", "tasks": ">=1", "versions": ">=1"},
+ "exports": {"modules": ["machine_load", "engine"]},
+ "commands": {"list": "cli:list_", "groups": "cli:groups_", "run": "cli:run_", "check": "cli:check_",
+              "lint": "cli:lint_", "merged": "cli:merged_", "adapter": "cli:adapter_", "owners": "cli:owners_",
+              "perma": "cli:perma_"},
+ "points": {
+  "adapters": {"mode": "data",
+               "description": "A test adapter: NAME starts its tests' ids (NAME:ID); COMMAND is a command of the contributing unit, run as `COMMAND list FOLDER` (prints [{id, file, tags, group}]) and `COMMAND run FOLDER IDS REPORT` (IDS a file of the ids, one a line; REPORT the JSON file it writes, {id: {result, seconds}}). `tests adapter NAME` checks the contract.",
+               "schema": {"type": "object", "additionalProperties": false, "required": ["name", "command"],
+                          "properties": {"name": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+$"},
+                                         "command": {"type": "string", "pattern": "\\S"}}}}
+ },
+ "contrib": {
+  "pr:before": [{"id": "check", "run": "hooks:before"}],
+  "core:git-pre-commit": [{"id": "lint", "run": "hooks:lint"}],
+  "versions:report": [{"id": "heads", "run": "hooks:report"}]
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {
+              "limits": {"type": "object", "default": {}, "propertyNames": {"enum": ["fast", "medium", "slow", "very-slow"]},
+                         "additionalProperties": {"type": "number", "exclusiveMinimum": 0},
+                         "description": "a speed's limit in seconds (default fast 1.5, medium 5, slow 15, very-slow 150)"},
+              "load_cap": {"type": "number", "minimum": 1, "default": 5, "description": "the most a limit grows under the machine's load (1: off)"},
+              "parallel": {"type": "integer", "minimum": 0, "default": 4, "description": "slots a long run borrows at most (0: none)"},
+              "ignore": {"type": "array", "items": {"type": "string"}, "default": ["*.md", "_echo/*"],
+                         "description": "globs of files whose change keeps a run's proof (the code is the same)"}
+             }},
+  "machine": ["load_cap", "parallel"]
+ },
+ "data": {
+  "journal": {"scope": "clone", "format": 1},
+  "owners": {"scope": "git", "format": 1},
+  "perma": {"scope": "git", "format": 1}
+ }
+}

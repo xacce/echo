@@ -1,4 +1,4 @@
-"""Tests: tags, runs, and proof that the code at HEAD passed them. Run through `python _echo/echo.py run tests ...`.
+"""Tests: tags, runs, and proof that the code at HEAD passed them: `python _echo/client/echo.py tests <command>`.
 
   list  [SELECT] [--json] [--branch B]
                             tests, their measured speed and its median, groups, tags, state on HEAD, number of runs
@@ -11,20 +11,14 @@
                             --budget: the whole run's clean seconds (below); spent, the run is killed (exit
                             code 3).
                             --fill (needs --budget): the time the budget has left after them goes to the filler
-  status                    the journal's verdict at the dev and staging heads for `echo status` (JSON): green
-                            when every test the last discovery listed passed on that code, red when some failed,
-                            stale when a test has no run at it; holds the release when the dev branch has work to
-                            move into staging and its tests are red (failed or over the limit); stale stays in
-                            the card and holds nothing
+  check [SELECT]            every selected test is classified and passed on HEAD (pr:before runs `check --task`)
+  lint  [--staged]          every test is classified and has no speed tag (only tests in staged files with --staged;
+                            the git pre-commit runs it)
   merged BRANCH --into B [--conflicts] [--no-decay]
                             BRANCH was merged into B: B takes each test's higher actuality; into the dev branch,
                             then every test that did not run on BRANCH loses 0.1 (0.2 with --conflicts; --no-decay:
                             none, for runs on a side branch that merged nothing, e.g. a tests refresh)
-  check [SELECT]            every selected test is classified and passed on HEAD
-  lint  [--staged]          every test is classified and has no speed tag (only tests in staged files with --staged)
-  deps                      install psutil for the load below (pip, user site), run on echo:bundles-changed;
-                            when pip fails, a record in `problems` and limits work unscaled
-  adapter check NAME        the adapter answers its contract: `list` prints valid JSON, every test an id and a
+  adapter NAME              the adapter answers its contract: `list` prints valid JSON, every test an id and a
                             file, the ids unique; `run` of one test writes its report; says what is wrong. Each
                             call is bounded (list 15s, the test the very-slow limit plus a minute) and its whole
                             tree killed at the bound
@@ -33,9 +27,9 @@
                             its chain and areas, or `base` (it was there before the catalog); the filters together
   owners base               every listed test in no catalog file goes into base.json (once, on the dev branch, when
                             the catalog ships; again only for tests that came in without an owner)
-  owners record --task N [--chain C] [--area A ...]
+  owners record --task N [--chain C] [--area A ...] [--base REF]
                             the tests listed now that are in no catalog file and in a file the branch changed
-                            since its base (ECHO_PR_BASE, else the dev branch) are the task's: added to its file,
+                            since its base (--base, else the dev branch) are the task's: added to its file,
                             committed on the current branch (only that file); other ids in no file stay unowned and
                             are named; run by the workflow at hand-in. Ids in the task's file no longer listed (the
                             task deleted them) leave it; the task's tests, and those it deleted, leave perma red (the
@@ -45,86 +39,86 @@
                             branch (only that file); --task selects them, whatever their speed (a chain that fixes them)
   perma [--json]            the perma red tests: each with its file (none: no longer listed), since and why
   perma add ID ... --why TEXT
-                            mark them perma red (_echo/tests/perma_red.json, tracked in git; not committed)
+                            mark them perma red (store tests:perma, _echo/data/tests/perma/, in git; not committed)
   perma clear ID ...        take the mark off (not committed)
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (the task's tests by the owner catalog
 below: its chain's and its new ones not recorded yet; a test it only edited that another task or base.json owns is
 not the task's; without base.json it says so on stderr), --id ID (only these tests, NAME:ID as `list` prints them),
-ECHO_TESTS_NOT=T,T adds `--not` for each (a
-pipeline that never runs some speed, e.g. very-slow, sets it for the PR check; it holds for --id too). A speed selects by the measured speed below. --unmeasured: only the tests without a measured
-run, each with the very-slow limit (a fresh clone measures them once); a selection that leaves unmeasured tests out
-(they count as very-slow) says how many.
+--base REF (where the branch's own changes start, for --task: the PR's base; default the dev branch),
+ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs some speed, e.g. very-slow, sets it for the PR
+check; it holds for --id too). A speed selects by the measured speed below. --unmeasured: only the tests without a
+measured run, each with the very-slow limit (a fresh clone measures them once); a selection that leaves unmeasured
+tests out (they count as very-slow) says how many.
 
 Tags are the test framework's categories. Speed is measured, never tagged: fast, medium, slow, very-slow, each a
-limit on one test's time: fast 1.5s, medium 5s, slow 15s, very-slow 150s ("tests": {"limits": {...}} in
-_echo/config.json changes them). A test's speed is the first whose limit holds the median of its last 5
-load-adjusted times (seconds / the load's multiplier, 1 for runs without one, of runs that passed or were too-slow)
-in runs.jsonl; of an even count the lower middle one, so one outlier never moves a test. A test without such a run
-is new: it runs with the very-slow limit and that run gives its speed; until then it selects as very-slow, but as
-one of the task's own tests (--task) or with --unmeasured it has no speed, so `--not very-slow` runs it only there.
-A perma red test (`perma`: it failed outside the responsibility of whoever ran it) is never selected, nor picked by
-the filler: only as one of the task's own tests (--task, the task that fixes it) or named with --id.
-The runs, so the speeds, are local to the clone: another clone measures its own, a fresh one starts with every test
-new (`run --unmeasured` measures them). A speed tag in a source is ignored; `lint` refuses it and `list` marks it. A
-passed test fails (too-slow; one such run can be noise: run it again) only over the limit of the next slower speed,
-at most 4 x its own (slow: 60s): headroom, as the speed tags had, so a run under load near its limit is no red
-(very-slow and new tests: 150s); every run counts in the median. When the median with this run puts it in a slower
-speed it passes and moves there, and on a recorded run echo makes a draft task "make test ID faster" with the commit
-(bundle tasks; one while it is not finished, under an OS lock on faster.lock next to runs.jsonl; when it cannot be
-made the output says to add it by hand). `check` lists the tests that moved in runs of the branch's commits. The
-limit grows with the machine's load by others while the test ran, when its adapter reports that load
-(scripts/machine_load.py: CPU and disk busy share u, from psutil counters read when the test starts and ends, its
-own CPU time left out): too-slow only over limit x min(cap, 1 / (1 - u)), cap 5 ("tests": {"load_cap": N}, 1: off);
-a run keeping every core busy gets the cap. The output names a test that passed only thanks to that, and the tests
-whose limits were not scaled (psutil missing, or an adapter that reports no load, e.g. dotnet). On a quiet machine
-the multiplier is 1, so a test really over its limit fails there; a test that is too slow but always runs under load
-is not caught (runs.jsonl keeps the data). Load tags, at most one level per resource: cpu-, gpu-, disk-
-low|mid|high; none means low. perf: the test proves performance. exclusive: the test runs alone. staging: the test
-must pass before the dev branch goes into the staging branch (matt-flow's release task runs it whatever its speed,
-very-slow too). Other categories are allowed and ignored.
+limit on one test's time: fast 1.5s, medium 5s, slow 15s, very-slow 150s (setting `limits` changes them). A test's
+speed is the first whose limit holds the median of its last 5 load-adjusted times (seconds / the load's multiplier, 1
+for runs without one, of runs that passed or were too-slow) in the journal; of an even count the lower middle one, so
+one outlier never moves a test. A test without such a run is new: it runs with the very-slow limit and that run gives
+its speed; until then it selects as very-slow, but as one of the task's own tests (--task) or with --unmeasured it has
+no speed, so `--not very-slow` runs it only there. A perma red test (`perma`: it failed outside the responsibility of
+whoever ran it) is never selected, nor picked by the filler: only as one of the task's own tests (--task, the task
+that fixes it) or named with --id. The runs, so the speeds, are local to the clone: another clone measures its own, a
+fresh one starts with every test new (`run --unmeasured` measures them). A speed tag in a source is ignored; `lint`
+refuses it and `list` marks it. A passed test fails (too-slow; one such run can be noise: run it again) only over the
+limit of the next slower speed, at most 4 x its own (slow: 60s): headroom, so a run under load near its limit is no
+red (very-slow and new tests: 150s); every run counts in the median. When the median with this run puts it in a
+slower speed it passes and moves there, and on a recorded run echo makes a draft task "make test ID faster" with the
+commit (unit tasks; one while it is not finished, under the journal's lock `faster`; when it cannot be made the
+output says to add it by hand). `check` lists the tests that moved in runs of the branch's commits. The limit grows
+with the machine's load by others while the test ran, when its adapter reports that load (machine_load: CPU and disk
+busy share u, from psutil counters read when the test starts and ends, its own CPU time left out): too-slow only over
+limit x min(cap, 1 / (1 - u)), cap 5 (setting `load_cap`, 1: off); a run keeping every core busy gets the cap. The
+output names a test that passed only thanks to that, and the tests whose limits were not scaled (psutil missing, or
+an adapter that reports no load, e.g. dotnet). On a quiet machine the multiplier is 1, so a test really over its
+limit fails there; a test that is too slow but always runs under load is not caught (the journal keeps the data).
+Load tags, at most one level per resource: cpu-, gpu-, disk- low|mid|high; none means low. perf: the test proves
+performance. exclusive: the test runs alone. staging: the test must pass before the dev branch goes into the staging
+branch (matt-flow's release task runs it whatever its speed, very-slow too). Other categories are allowed and
+ignored.
 
 A test passed on HEAD when its latest run on a commit that differs from HEAD only in ignored files passed (or was
-skipped by the framework). Ignored files: `_echo/tests-ignore.txt`, one glob per line (`*` also matches `/`);
-without the file: *.md and _echo/*. Runs on a working tree with other uncommitted changes are not recorded.
-Runs are kept in <git-common-dir>/echo-tests/runs.jsonl: local to the clone, shared by its worktrees; each with
-its seconds, the load ({"cpu": u, "disk": u}) and the limit's multiplier.
+skipped by the framework). Ignored files: setting `ignore`, globs (`*` also matches `/`), default *.md and _echo/*.
+Runs on a working tree with other uncommitted changes are not recorded. Runs are kept in the clone store
+tests:journal (<git-common-dir>/echo/data/tests/journal/runs.jsonl): local to the clone, shared by its worktrees; each
+with its seconds, the load ({"cpu": u, "disk": u}) and the limit's multiplier.
 
 Parallel: on a clean working tree, a run that would take over 30s (by the tests' last times, else their limits)
-borrows free prepared slots (bundle slots, `slots reserve --detach`) at the same commit, splits the tests between
-them and this folder and gives the slots back after. "tests": {"parallel": N} caps the slots (default 4, 0: off).
-A killed run (budget) kills the adapters' whole process trees.
+borrows free prepared slots (unit slots, detached at HEAD) at the same commit, splits the tests between them and this
+folder and gives the slots back after. Setting `parallel` caps the slots (default 4, 0: off). A killed run (budget)
+kills the adapters' whole process trees.
 
 Budget: in clean seconds, never for the time the machine's load took. While the run goes its process samples the
-load by others (scripts/machine_load.py Budget: every second, CPU of everything but the run's own process tree,
-ended processes included; not disk, which has no per-process split) and each wall second spends
-1 / min(cap, 1 / (1 - u)) of the budget, the multiplier the limits use: an idle machine spends it at wall speed, a
-loaded one up to cap times slower. The run is killed only when the clean seconds are spent. Without psutil clean
-seconds are wall seconds. A run with a budget ends with its verdict, one line: `budget: Cs clean of Bs spent in Ws
-wall; load by others: cpu (mean and peak), the multiplier`; with --fill it comes after the filler and counts its
-window too, and the time between (the report, the filler's pick) spends the run's budget before the filler takes
-what is left; a window grown for the filler's minimum shows in it: `of Bs + Gs for the filler`.
+load by others (machine_load Budget: every second, CPU of everything but the run's own process tree, ended processes
+included; not disk, which has no per-process split) and each wall second spends 1 / min(cap, 1 / (1 - u)) of the
+budget, the multiplier the limits use: an idle machine spends it at wall speed, a loaded one up to cap times slower.
+The run is killed only when the clean seconds are spent. Without psutil clean seconds are wall seconds. A run with a
+budget ends with its verdict, one line: `budget: Cs clean of Bs spent in Ws wall; load by others: cpu (mean and
+peak), the multiplier`; with --fill it comes after the filler and counts its window too, and the time between (the
+report, the filler's pick) spends the run's budget before the filler takes what is left; a window grown for the
+filler's minimum shows in it: `of Bs + Gs for the filler`.
 
 Groups: tests that share their preparation (a unittest class, a .NET fixture) are one group. A parallel run gives
 whole groups to the parts, never part of one (exclusive tests are the exception: each runs alone). A test without a
-group is its own. After a run the costliest groups that reported their wall time are printed with their cost: the wall
-time against the sum of their tests' times; a group that also reports its setup (what its fixtures take once for all
-its tests) is judged by that, else by the difference. Only a group whose tests all passed has a cost. `groups` shows
-the last numbers, one per group, kept in <git-common-dir>/echo-tests/groups.json next to the runs; a rerun of fewer
-tests than the group has updates only the setup.
+group is its own. After a run the costliest groups that reported their wall time are printed with their cost: the
+wall time against the sum of their tests' times; a group that also reports its setup (what its fixtures take once for
+all its tests) is judged by that, else by the difference. Only a group whose tests all passed has a cost. `groups`
+shows the last numbers, one per group, kept in the journal (groups.json); a rerun of fewer tests than the group has
+updates only the setup.
 
-Actuality: a number 0..1 per test and branch, kept in <git-common-dir>/echo-tests/actuality.json next to the runs. A
-recorded run that finished a test (passed, failed or too-slow) sets it to 1 on the current branch; a test killed by
-the budget, skipped or missing, a run that is not recorded (uncommitted changes) and a detached HEAD (no branch)
-change nothing. A test the file does not hold is at 0. Like the runs it is local to the clone: another clone, a
-colleague's or CI's, has its own. `merged BRANCH --into B` (called by whoever merged: a squash merge leaves no ancestry
-to read): each test that ran on BRANCH since its last merge is at the higher of the two on B; when B is the dev branch
-every other test then loses 0.1, 0.2 with --conflicts, floor 0 (--no-decay: nothing is lost, for BRANCH that
-merged no code, such as a refresh run on its own branch). Merges into other branches never decay; they hand
-BRANCH's runs on to B (a task's runs count for its chain), but a merge out of the dev or staging branch (bringing a
-branch up to date) hands none on. Then BRANCH's record is dropped: its runs are handed in, its next merge counts only
-new ones, and a branch name used again starts at 0 (the dev and staging branches keep theirs). A BRANCH that is no
-branch (local or origin's) and has nothing kept is refused, as is a B that is no branch.
+Actuality: a number 0..1 per test and branch, kept in the journal (actuality.json). A recorded run that finished a
+test (passed, failed or too-slow) sets it to 1 on the current branch; a test killed by the budget, skipped or missing,
+a run that is not recorded (uncommitted changes) and a detached HEAD (no branch) change nothing. A test the file does
+not hold is at 0. Like the runs it is local to the clone: another clone, a colleague's or CI's, has its own. `merged
+BRANCH --into B` (called by whoever merged: a squash merge leaves no ancestry to read): each test that ran on BRANCH
+since its last merge is at the higher of the two on B; when B is the dev branch every other test then loses 0.1, 0.2
+with --conflicts, floor 0 (--no-decay: nothing is lost, for BRANCH that merged no code, such as a refresh run on its
+own branch). Merges into other branches never decay; they hand BRANCH's runs on to B (a task's runs count for its
+chain), but a merge out of the dev or staging branch (bringing a branch up to date) hands none on. Then BRANCH's
+record is dropped: its runs are handed in, its next merge counts only new ones, and a branch name used again starts at
+0 (the dev and staging branches keep theirs). A BRANCH that is no branch (local or origin's) and has nothing kept is
+refused, as is a B that is no branch.
 
 A run's bad tests: one line each, `RESULT: ID` (failed, too-slow, timeout, missing) at the line's start; no other
 line starts with one of those words and a colon (`note: ...` explains too-slow), so scripts read them by that shape.
@@ -145,18 +139,14 @@ Filler outcomes never change the exit code; the section that starts with the lin
 them, one per line: `  failed: ID`, `  order-dependent: ID`, `  flaky: ID`, `  too-slow: ID`. No filler on a run
 with uncommitted changes (nothing would be recorded) or after the selected tests went over the budget.
 
-Adapters run the tests of one language or runner. Echo's own live in `_echo/scripts/test-adapters/NAME.py` and only a
-bundle may put a file there (one it did not deliver is refused by name, so a project's adapter is moved out, not
-copied; without that record, echo cannot tell); a project's own live in `echo-adapters/NAME.py` (`tests.adapters` in
-_echo/config.json: another folder, never inside _echo, which is refused; install and upgrade never touch it), and a
-`_`-prefixed file or `__init__.py` is a helper, not an adapter, in either folder. A name belongs to echo: a name in
-both folders is an error naming both files, and avoiding it means another name, whose test ids (NAME:ID) differ, so
-the journal, the actuality and the proof start over (an own `pytest` beside the installed `python` runs every test
-twice). From the repo root:
-  NAME.py list              stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": G}, ...]
-                            id: unique in the adapter; file: the test's file from the repo root, forward slashes
+Adapters run the tests of one language or runner. An adapter is a contribution to the point tests:adapters: {"name":
+NAME, "command": C}, C a command of the contributing unit (tests-python, tests-dotnet; a project's own through its
+local unit). A name is one adapter's: two contributions of one name are an error naming both. Test ids are NAME:ID.
+echo calls `<unit> C ...` on its set, in the folder (the worktree or a borrowed slot) it names:
+  C list FOLDER             stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": G}, ...]
+                            id: unique in the adapter; file: the test's file from FOLDER, forward slashes
                             ("tests/test_x.py"); group: optional, a name of the group inside the adapter
-  NAME.py run IDS REPORT    IDS: a file, one ID per line, in the order to run them (as far as the framework can
+  C run FOLDER IDS REPORT   IDS: a file, one ID per line, in the order to run them (as far as the framework can
                             order tests: the filler's order is shuffled). Writes REPORT: JSON {ID: {"result":
                             "passed" | "failed" | "skipped", "seconds": N}}. A test missing from the report did not
                             run (an error). "$ordered": true when the tests ran in the order of the ids (without
@@ -167,38 +157,43 @@ twice). From the repo root:
                             Optional per test: "load": machine_load.between() over the test itself, in its
                             process; null: the adapter could not measure it (psutil missing). Without a load
                             the test's limit is not scaled.
-An adapter with no test yet is fine (`list` prints `[]`). `adapter check NAME` bounds both calls: list 15s, the one
-test the very-slow limit plus a minute; the whole process tree is killed at the bound (an adapter that starts a build
+An adapter with no test yet is fine (`list` prints `[]`). `adapter NAME` bounds both calls: list 15s, the one test
+the very-slow limit plus a minute; the whole process tree is killed at the bound (an adapter that starts a build
 holds the pipes, so the kill comes first and the reading after) and the timeout is the problem it names.
-Test ids are NAME:ID.
 
-Owners: a catalog tracked in git, _echo/tests/owners/: a file per task, TASK.json {"task": N, "chain": C, "areas":
-[A, ...], "tests": [ID, ...]}, so tasks in parallel never write the same file, and base.json {"tests": [ID, ...]}:
-the tests that were there before the catalog, with no owner. At hand-in the workflow (matt-flow) runs `owners
-record`: the tests the adapters list on the task's branch that are in no catalog file and in a file the branch
-changed since its base (ECHO_PR_BASE, else the dev branch) are new and go into the task's file, which echo commits
-there; it travels with the branch into dev like any change. Any other id in no catalog file (a record that failed, a branch
-from before the catalog) is not this task's: it stays unowned, named in the output (`owners: unowned ...`), until
-`owners base` takes it. A renamed test is a new id. Nothing is read from test code: an adapter only lists an id and
-its file. Without base.json `record` refuses (every test would be new): `owners base` on the dev branch first.
---task: the tests of each catalog file (not base.json) that changed between the branch's fork from the dev branch and
-HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file and those merged into the chain's
-branch before it), plus the new tests `record` would take now. Areas are recorded only; no selection reads them.
-Without base.json every test is unrecorded, so only that new-test rule decides: --task is then the tests in the files
-the branch changed, the old rule, and says so on stderr each time; `owners base` on the dev branch starts the catalog.
+Owners: a catalog in git, the store tests:owners (_echo/data/tests/owners/): a file per task, TASK.json {"task": N,
+"chain": C, "areas": [A, ...], "tests": [ID, ...]}, so tasks in parallel never write the same file, and base.json
+{"tests": [ID, ...]}: the tests that were there before the catalog, with no owner. At hand-in the workflow
+(matt-flow) runs `owners record`: the tests the adapters list on the task's branch that are in no catalog file and in
+a file the branch changed since its base (--base, else the dev branch) are new and go into the task's file, which
+echo commits there; it travels with the branch into dev like any change. Any other id in no catalog file (a record
+that failed, a branch from before the catalog) is not this task's: it stays unowned, named in the output (`owners:
+unowned ...`), until `owners base` takes it. A renamed test is a new id. Nothing is read from test code: an adapter
+only lists an id and its file. Without base.json `record` refuses (every test would be new): `owners base` on the dev
+branch first. --task: the tests of each catalog file (not base.json) that changed between the branch's fork from the
+dev branch and HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file and those merged into
+the chain's branch before it), plus the new tests `record` would take now. Areas are recorded only; no selection
+reads them. Without base.json every test is unrecorded, so only that new-test rule decides: --task is then the tests
+in the files the branch changed, the old rule, and says so on stderr each time; `owners base` on the dev branch
+starts the catalog.
+
+versions:report: the journal's verdict at the dev and staging heads for `versions status`: green when every test the
+last discovery listed passed on that code, red when some failed, stale when a test has no run at it; holds the
+release when the dev branch has work to move into staging and its tests are red (failed or over the limit); stale
+stays in the card and holds nothing.
 """
-import argparse
 import contextlib
 import fnmatch
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
 import random
 import shlex
-import subprocess
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -206,50 +201,58 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-ECHO = HERE.parent
-ROOT = ECHO.parent
-ADAPTERS = HERE / "test-adapters"  # echo's own, only what a bundle delivered; a project's live outside _echo
-PROJECT_ADAPTERS = "echo-adapters"  # the project's own folder: `tests.adapters` in _echo/config.json
-LIST_TIMEOUT = 15.0  # `adapter check`: seconds its `list` gets; the one test gets the very-slow limit plus a minute
-OWNERS = ECHO / "tests" / "owners"  # the owner catalog, tracked in git: TASK.json per task and base.json
+from echo import api as echo_api
+from echo_ext.pr import branches
+from echo_ext.problems import problems
+from echo_ext.slots import slots
+from echo_ext.tasks.store import SCOPE_ENV
+
+from . import machine_load
+
+API = None  # the tests unit's api: bind() sets it for a command or a handler
+ROOT = Path.cwd()  # the worktree the tests are of (api.project.root)
+BASE_REF: str | None = None  # --base, a PR's base: where the branch's own changes start; None: the dev branch
+CMD = "python _echo/client/echo.py tests"
+LIST_TIMEOUT = 15.0  # `adapter`: seconds its `list` gets; the one test gets the very-slow limit plus a minute
 BASE = "base"  # owners/base.json: the tests there before the catalog, no owner
-PERMA = "perma_red.json"  # next to owners/: {ID: {"since": COMMIT, "why": TEXT}}, tracked in git
+PERMA = "red.json"  # in the store tests:perma: {ID: {"since": COMMIT, "why": TEXT}}, in git
 UNOWNED = "owners: unowned "  # the line of `owners record` naming listed ids in no catalog file that are not the task's
 NO_CATALOG = ("no owner catalog ({}): --task takes the tests in the files the branch changed, the old rule; "
-              "`python _echo/echo.py run tests owners base` on the dev branch starts it")  # stderr, each --task
-
-import machine_load  # noqa: E402
+              f"`{CMD} owners base` on the dev branch starts it")  # stderr, each --task
+NO_ADAPTERS = ("no test adapters: a unit contributes one to tests:adapters (tests-python, tests-dotnet), a project "
+               "its own through its local unit (`python _echo/client/echo.py explain tests:adapters`)")
 
 SPEED = ("fast", "medium", "slow", "very-slow")
 RECENT = 5  # a test's speed: the median of its last RECENT load-adjusted times
 MEASURED = ("passed", "too-slow")  # results whose seconds measure the test
 LIMITS = {"fast": 1.5, "medium": 5.0, "slow": 15.0, "very-slow": 150.0}
-PARALLEL = 4
 PARALLEL_FROM = 30.0  # seconds a run would take before it borrows slots
 TOO_SLOW, TIMEOUT = "too-slow", "timeout"
 HEADROOM = 4  # a run is too-slow over the next speed's limit, at most this times its own
 LOADS = ("cpu", "gpu", "disk")
 LEVELS = ("low", "mid", "high")
-DEFAULT_IGNORE = ("*.md", "_echo/*")
 OK = ("passed", "skipped")
 GROUPS_KEY = "$groups"  # in an adapter's report: the groups' times
 ORDERED_KEY = "$ordered"  # in an adapter's report: true when the tests ran in the order of the ids
 GROUP_SHOWN, GROUPS_SHOWN = 1.0, 10  # a run prints the costliest groups, those with this many seconds of preparation
-PIP_FAILED = "tests: pip could not install psutil"
 NO_PSUTIL = "tests: psutil is missing"
-DEPS = "python _echo/echo.py run tests deps"
 FASTER = "make test {} faster"
 FINISHED = ("passed", "failed", TOO_SLOW)  # a run that finished a test: its actuality on the branch is 1
 DECAY, DECAY_CONFLICTS = 0.1, 0.2  # what a merge into the dev branch takes from each test that did not run
 FILL_MIN, FILL_GROUP = 3, 0.5  # the filler: at least this many tests; a pick's group mates, this share of the time left
 FILLER = "filler at "  # the first line of the filler's section
-FASTER_TIER = "middle"  # the draft task's model tier (`"tiers"` in _echo/config.json)
+FASTER_TIER = "middle"  # the draft task's model tier (unit tasks)
 
 
-class TestsError(Exception):
+class TestsError(echo_api.EchoError):
     pass
+
+
+def bind(api) -> None:
+    """The unit's api for the command or handler at hand: its project, settings, stores, points."""
+    global API, ROOT, BASE_REF
+    API, ROOT, BASE_REF = api, api.project.root, None
+    KNOWN.clear()
 
 
 def git(*args: str, check: bool = True) -> str:
@@ -286,13 +289,11 @@ class Test:
     speed: Speed | None = None
     group: str = ""
     group_size: int = 1  # the tests the adapter lists in this test's group, selected or not
-    path: str = ""  # the adapter's file from the repo root (echo's folder or the project's)
 
     def __post_init__(self):
         self.speed_tags = frozenset(t for t in self.tags if t in SPEED)
         self.tags = self.tags - self.speed_tags
         self.speed = self.speed or Speed()
-        self.path = self.path or f"{rel(ADAPTERS)}/{self.adapter}.py"
 
     @property
     def local_id(self) -> str:
@@ -360,29 +361,9 @@ def measure(records: list[dict], limits: dict[str, float]) -> Speed:
     return Speed(speed_of(median, limits), round(median, 3), len(times))
 
 
-def main_root() -> Path:
-    first = git("worktree", "list", "--porcelain", check=False).splitlines()
-    return Path(first[0].split(" ", 1)[1]) if first and first[0].startswith("worktree ") else ROOT
-
-
-SETTINGS: dict | None = None  # `tests` of _echo/config.json, read once per process: several places ask for it
-
-
 def settings() -> dict:
-    """"tests" in _echo/config.json (the main checkout's: slots may not have it)."""
-    global SETTINGS
-    if SETTINGS is not None:
-        return SETTINGS
-    SETTINGS = {}
-    for base in (main_root(), ROOT):
-        p = base / "_echo" / "config.json"
-        if p.exists():
-            try:
-                SETTINGS = json.loads(p.read_text(encoding="utf-8-sig")).get("tests") or {}
-            except ValueError:
-                SETTINGS = {}
-            break
-    return SETTINGS
+    """The unit's settings: limits, load_cap, parallel, ignore (unit.json gives the defaults)."""
+    return API.settings
 
 
 def rel(p: Path) -> str:
@@ -393,81 +374,50 @@ def rel(p: Path) -> str:
         return p.as_posix()
 
 
-def project_adapters() -> Path:
-    """The project's own adapter folder: `tests.adapters` in _echo/config.json, default echo-adapters. It must lie
-    outside _echo: that folder is a bundle's, so a file there is refused as echo's and a setting pointing into it
-    leaves no way out."""
-    name = settings().get("adapters", PROJECT_ADAPTERS)
-    if not isinstance(name, str) or not name.strip():
-        raise TestsError(f"tests.adapters in _echo/config.json must be a folder path, not {name!r}")
-    given = Path(name.strip())
-    p = (given if given.is_absolute() else ROOT / given).resolve()
-    echo = ECHO.resolve()
-    if p == echo or echo in p.parents:
-        raise TestsError(f"tests.adapters in _echo/config.json points into _echo ({rel(p)}); a project's adapters "
-                         f"live outside it, e.g. {PROJECT_ADAPTERS}/")
-    return p
+@dataclass(frozen=True)
+class Adapter:
+    """A contribution to tests:adapters: the name its tests' ids start with, the command of its unit that lists and
+    runs them, the contribution's id."""
+    name: str
+    unit: str
+    command: str
+    cid: str
+
+    def argv(self, *args) -> list[str]:
+        """`<unit> <command> ARGS` on this set, as a process of its own (killed with its tree on a budget)."""
+        return API.command(self.unit, self.command, [str(a) for a in args])
 
 
-def adapter_dirs() -> list[Path]:
-    """Echo's own adapters, then the project's; a missing folder has none."""
-    return [ADAPTERS, project_adapters()]
+KNOWN: dict[str, Adapter] = {}  # this process's adapters by name: adapters() fills it
 
 
-def delivered() -> set[str]:
-    """The files echo's bundles put in _echo (`file:` items of _echo/bundles.json), e.g. scripts/tests.py.
-    Empty when the record is missing or torn: an old install is then not told what is not echo's."""
-    try:
-        record = json.loads((ECHO / "bundles.json").read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return set()
-    return {str(i).removeprefix("file:") for b in record.values() if isinstance(b, dict)
-            for i in (b.get("items") or {})}
-
-
-def echo_adapters() -> list[Path]:
-    """Echo's own adapters (`_`-prefixed files are helpers, as in the project's folder): a file no bundle delivered
-    is a project's, written by hand where echo writes, and is refused by name (a name in both folders would stop
-    every tests command, the pre-commit lint too)."""
-    found = sorted(p for p in ADAPTERS.glob("*.py") if not p.name.startswith("_")) if ADAPTERS.exists() else []
-    known = delivered()
-    for p in found:
-        if known and f"scripts/test-adapters/{p.name}" not in known:
-            raise TestsError(f"adapter {p.stem}: {rel(p)} is not echo's (no bundle wrote it); move it to "
-                             f"{rel(project_adapters())}/{p.name} - nothing removes the old copy for you")
-    return found
-
-
-def adapters() -> list[Path]:
-    """One file per adapter name: echo's own, then the project's (`*_`-prefixed and `__init__.py` are helpers, not
-    adapters). A name in both is an error naming both files."""
-    found: dict[str, Path] = {}
-    for p in echo_adapters():
-        found[p.stem] = p
-    base = project_adapters()
-    for p in sorted(base.glob("*.py")) if base.exists() else []:
-        if p.name.startswith("_"):
-            continue
-        if p.stem in found:
-            raise TestsError(f"adapter {p.stem}: {rel(found[p.stem])} and {rel(p)}: one name, one adapter; a name "
-                             "belongs to echo, so pick another one (its ids change with it)")
-        found[p.stem] = p
+def adapters() -> list[Adapter]:
+    """One adapter per name, from tests:adapters; a name contributed twice is an error naming both contributions."""
+    found: dict[str, Adapter] = {}
+    for cid, value in API.point("tests:adapters").values():
+        a = Adapter(value["name"], cid.split(":", 1)[0], value["command"], cid)
+        if a.name in found:
+            raise TestsError(f"adapter {a.name}: {found[a.name].cid} and {a.cid}: one name, one adapter; one of them "
+                             "takes another name (its test ids change with it)")
+        found[a.name] = a
+    KNOWN.clear()
+    KNOWN.update(found)
     return [found[k] for k in sorted(found)]
 
 
 def discover() -> list[Test]:
     tests = []
     for a in adapters():
-        r = subprocess.run([sys.executable, str(a), "list"], cwd=ROOT, capture_output=True, text=True,
-                           encoding="utf-8")
+        r = subprocess.run(a.argv("list", ROOT), cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", env=API.env())
         if r.returncode != 0:
-            raise TestsError(f"adapter {a.stem}: list failed: {(r.stderr or r.stdout).strip()}")
+            raise TestsError(f"adapter {a.name} ({a.cid}): list failed: {(r.stderr or r.stdout).strip()}")
         try:
             items = json.loads(r.stdout)
-            tests += [Test(f"{a.stem}:{t['id']}", a.stem, t["file"], frozenset(t.get("tags", [])),
-                           group=str(t.get("group") or ""), path=rel(a)) for t in items]
+            tests += [Test(f"{a.name}:{t['id']}", a.name, t["file"], frozenset(t.get("tags", [])),
+                           group=str(t.get("group") or "")) for t in items]
         except (ValueError, KeyError, TypeError) as e:
-            raise TestsError(f"adapter {a.stem}: bad list output: {e}")
+            raise TestsError(f"adapter {a.name} ({a.cid}): bad list output: {e}")
     sizes: dict[str, int] = {}
     for t in tests:
         sizes[t.group_id] = sizes.get(t.group_id, 0) + 1
@@ -476,11 +426,22 @@ def discover() -> list[Test]:
     return tests
 
 
+def journal():
+    """The clone store of runs, their groups' costs, the tests listed last, the actuality: shared by the worktrees."""
+    return API.store("journal")
+
+
+def owners_dir() -> Path:
+    """The owner catalog: the git store tests:owners."""
+    return API.store("owners").path
+
+
+def perma_path() -> Path:
+    return API.store("perma").path / PERMA
+
+
 def ignore_globs() -> list[str]:
-    p = ECHO / "tests-ignore.txt"
-    if not p.exists():
-        return list(DEFAULT_IGNORE)
-    return [l.strip() for l in p.read_text(encoding="utf-8-sig").splitlines() if l.strip() and not l.startswith("#")]
+    return list(settings()["ignore"])
 
 
 def ignored(path: str, globs: list[str]) -> bool:
@@ -492,11 +453,14 @@ def dirty(globs: list[str]) -> list[str]:
     return [f for f in files if not ignored(f, globs)]
 
 
+def dev_base() -> str:
+    """The dev branch as branches start from it: origin's when the clone has origin."""
+    return branches.base(API, fetch_it=False)
+
+
 def fork_point() -> str:
-    """Where the current branch left the dev branch (ECHO_PR_BASE: another base); empty when unknown."""
-    import pr
-    b = os.environ.get("ECHO_PR_BASE") or pr.base(ROOT, fetch=False)
-    return git("merge-base", b, "HEAD", check=False)
+    """Where the current branch left its base (--base, else the dev branch); empty when unknown."""
+    return git("merge-base", BASE_REF or dev_base(), "HEAD", check=False)
 
 
 def task_files() -> set[str]:
@@ -507,19 +471,18 @@ def task_files() -> set[str]:
 def chain_records() -> set[str]:
     """The catalog files (their stems, not base.json) the branch brought since it left the dev branch: its chain's
     tasks', on a task's branch also those merged into the chain's branch before it started. Against the dev branch,
-    never ECHO_PR_BASE (fork_point): a task's base is its chain's branch, which already holds task 1's file, so that
-    diff would drop task 1's tests from task 2."""
-    import pr
+    never --base (fork_point): a task's base is its chain's branch, which already holds task 1's file, so that diff
+    would drop task 1's tests from task 2."""
     try:
-        dev = pr.base(ROOT, fetch=False)
-    except pr.PrError as e:
-        dev = os.environ.get("ECHO_PR_BASE")  # no dev branch to read: the base it was given
+        dev = dev_base()
+    except echo_api.EchoError as e:
+        dev = BASE_REF  # no dev branch to read: the base it was given
         if not dev:
             raise TestsError(f"--task: {e}")
     mb = git("merge-base", dev, "HEAD", check=False)
     if not mb:
         return set()
-    changed = lines_of(git("diff", "--name-only", mb, "HEAD", "--", rel(OWNERS)))
+    changed = lines_of(git("diff", "--name-only", mb, "HEAD", "--", rel(owners_dir())))
     return {Path(f).stem for f in changed if f.endswith(".json")} - {BASE}
 
 
@@ -580,8 +543,8 @@ class CodeCache:
     """commit -> tree hash, kept in codes.json next to the runs: a journal line without `code` costs one hash per
     new commit, not one per status call (the journal is never pruned)."""
 
-    def __init__(self, folder: Path, globs: list[str]):
-        self.path = folder / "codes.json"
+    def __init__(self, store, globs: list[str]):
+        self.store, self.path = store, store.path / "codes.json"
         self.globs = globs
         try:
             got = json.loads(self.path.read_text(encoding="utf-8"))
@@ -603,7 +566,7 @@ class CodeCache:
     def save(self) -> None:
         if self.changed:
             try:
-                replace_json(self.path, self.codes)
+                replace_json(self.store, self.path.name, self.codes)
             except OSError:  # a read-only clone keeps hashing old commits
                 pass
 
@@ -611,9 +574,9 @@ class CodeCache:
 class Runs:
     """The run journal and what it proves about HEAD."""
 
-    def __init__(self, globs: list[str]):
-        common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
-        self.path = common / "echo-tests" / "runs.jsonl"
+    def __init__(self, globs: list[str], store=None):
+        self.store = store or journal()
+        self.path = self.store.path / "runs.jsonl"
         self.globs = globs
         self.head = git("rev-parse", "HEAD")
         self.by_test: dict[str, list[dict]] = {}
@@ -624,7 +587,7 @@ class Runs:
         self.known = self.read_known()  # the last discovery's ids: the journal keeps runs of tests that are gone
         self.groups_path = self.path.with_name("groups.json")
         self.by_group: dict[str, dict] = {}  # the last cost of each group
-        self.actuality = Actuality(self.path.parent)
+        self.actuality = Actuality(self.store)
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 rec = journal_record(line)
@@ -660,20 +623,18 @@ class Runs:
         return tests
 
     def append(self, results: dict[str, dict]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         at = time.strftime("%Y-%m-%dT%H:%M:%S")
         code = self.head_code()
-        with self.path.open("a", encoding="utf-8") as f:
-            for tid, r in results.items():
-                rec = {"test": tid, "commit": self.head, "code": code, "result": r["result"],
-                       "seconds": r.get("seconds"), "at": at}
-                if "multiplier" in r:
-                    rec.update(load=r["load"], multiplier=r["multiplier"])
-                if r.get("moved"):
-                    rec.update(moved=r["moved"], speed=r["speed"])
-                if r.get("shuffled"):  # a filler test run again alone: what it gave in the shuffled order
-                    rec.update(shuffled=r["shuffled"], **{k: True for k in ("order_dependent", "flaky") if r.get(k)})
-                f.write(json.dumps(rec) + "\n")
+        for tid, r in results.items():
+            rec = {"test": tid, "commit": self.head, "code": code, "result": r["result"],
+                   "seconds": r.get("seconds"), "at": at}
+            if "multiplier" in r:
+                rec.update(load=r["load"], multiplier=r["multiplier"])
+            if r.get("moved"):
+                rec.update(moved=r["moved"], speed=r["speed"])
+            if r.get("shuffled"):  # a filler test run again alone: what it gave in the shuffled order
+                rec.update(shuffled=r["shuffled"], **{k: True for k in ("order_dependent", "flaky") if r.get(k)})
+            self.store.append(self.path.name, json.dumps(rec))  # a write a line: runs in slots append at once
 
     def read_known(self) -> list[str] | None:
         """The tests the last discovery listed and the tree it listed them on, or None without the file (a clone
@@ -699,7 +660,7 @@ class Runs:
         if ids == self.known and code == self.known_code:
             return
         try:
-            replace_json(self.known_path, {"commit": self.head, "code": code, "tests": ids})
+            replace_json(self.store, self.known_path.name, {"commit": self.head, "code": code, "tests": ids})
         except OSError:
             return
         self.known, self.known_code = ids, code
@@ -723,22 +684,12 @@ class Runs:
                 c = {**old, "setup": old.get("setup") if c.get("setup") is None else c["setup"]}
             kept[c["group"]] = c
         self.by_group = kept
-        replace_json(self.groups_path, kept)
+        replace_json(self.store, self.groups_path.name, kept)
 
 
-def replace_json(path: Path, data) -> None:
-    """The file replaced whole: a reader never sees it torn."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-    for attempt in range(10):  # a reader holding the file open can refuse the replace for a moment (Windows)
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if attempt == 9:
-                raise
-            time.sleep(0.05)
+def replace_json(store, name: str, data) -> None:
+    """The file of the store replaced whole: a reader never sees it torn."""
+    store.write(name, json.dumps(data, indent=1))
 
 
 def number(v) -> float:
@@ -749,11 +700,11 @@ def number(v) -> float:
 class Actuality:
     """Each test's actuality 0..1 per branch, in actuality.json: {BRANCH: {"tests": {ID: N}, "ran": [ID, ...]}}.
     ran: the tests a finished run set on the branch since its last merge. A test the file does not hold is at 0. Every
-    change is made under an OS lock and replaces the file whole (runs in other slots of the clone change it too)."""
+    change is made under the journal's lock `actuality` and replaces the file whole (runs in other slots of the clone
+    change it too)."""
 
-    def __init__(self, folder: Path):
-        self.path = folder / "actuality.json"
-        self.lock = folder / "actuality.lock"
+    def __init__(self, store):
+        self.store, self.path = store, store.path / "actuality.json"
 
     def read(self) -> dict:
         try:
@@ -768,10 +719,10 @@ class Actuality:
 
     @contextlib.contextmanager
     def changing(self):
-        with locked(self.lock):
+        with self.store.lock(key="actuality", wait=60):
             data = self.read()
             yield data
-            replace_json(self.path, data)
+            replace_json(self.store, self.path.name, data)
 
     def finished(self, branch: str, ids: list[str]) -> None:
         """A finished run of these tests on the branch: each at 1."""
@@ -845,12 +796,8 @@ def current_branch() -> str:
 
 
 def dev_branch(which: str = "dev") -> str:
-    """The project's dev branch (which: or its staging branch)."""
-    import pr
-    try:
-        return pr.project_branch(ROOT, which)
-    except pr.PrError as e:
-        raise TestsError(str(e))
+    """The project's dev branch (which: or its staging branch), unit pr's setting."""
+    return branches.role(API, which)
 
 
 def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] | None, ids: list[str] = (),
@@ -860,7 +807,7 @@ def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] |
     task's own or named with --id."""
     unknown = set(ids) - {t.id for t in tests}
     if unknown:
-        raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`run tests list` shows the ids)")
+        raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`{CMD} list` shows the ids)")
     out = []
     for t in tests:
         eff = t.effective_tags(own=new_free or (mine is not None and t.id in mine))
@@ -879,7 +826,7 @@ def hidden_new(tests: list[Test], chosen: list[Test], tags: list[str], nots: lis
     if not new:
         return ""
     return (f"{len(new)} unmeasured test(s) not selected (very-slow until their first run, e.g. {new[0].id}): "
-            "`python _echo/echo.py run tests run --unmeasured` measures them")
+            f"`{CMD} run --unmeasured` measures them")
 
 
 def unclassified(tests: list[Test]) -> list[str]:
@@ -961,9 +908,8 @@ class Run:
             with tempfile.TemporaryDirectory() as d:
                 ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
                 ids.write_text("".join(t.local_id + "\n" for t in tests), encoding="utf-8")
-                script = folder / tests[0].path
                 extra = {} if os.name == "nt" else {"start_new_session": True}
-                p = self.start([sys.executable, str(script), "run", str(ids), str(report)], folder, **extra)
+                p = self.start(KNOWN[adapter].argv("run", folder, ids, report), folder, env=API.env(), **extra)
                 if p is not None:
                     p.wait()  # the clock kills it when the budget is spent
                     with self.lock:
@@ -1068,25 +1014,29 @@ def split(tests: list[Test], n: int, cost) -> list[list[Test]]:
 
 
 def borrow(n: int) -> list[Path]:
-    """Up to n free prepared slots at HEAD (bundle slots)."""
-    if n < 1 or not (HERE / "slots.py").exists():
+    """Up to n free prepared slots, detached at HEAD (unit slots; the tag the caller's slots take)."""
+    if n < 1:
         return []
-    head, got = git("rev-parse", "HEAD"), []
+    s, head, got = slots.Slots(API), git("rev-parse", "HEAD"), []
     for i in range(n):
-        r = subprocess.run([sys.executable, str(ECHO / "echo.py"), "run", "slots", "reserve",
-                            f"tests-{os.getpid()}-{i}", "--detach", head], cwd=ROOT, capture_output=True, text=True,
-                           encoding="utf-8")
-        where = next((l.split(":", 1)[1].strip() for l in r.stdout.splitlines() if l.startswith("work only in:")), "")
-        if r.returncode != 0 or not where:
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                got.append(slots.borrow(s, f"tests-{os.getpid()}-{i}", head, slots.chosen_tag(None)))
+        except echo_api.EchoError:  # no free prepared slot: the run goes on with those it has
             break
-        got.append(Path(where))
     return got
 
 
 def give_back(folders: list[Path]) -> None:
+    if not folders:
+        return
+    s = slots.Slots(API)
     for f in folders:
-        subprocess.run([sys.executable, str(ECHO / "echo.py"), "run", "slots", "release", "--force"], cwd=f,
-                       capture_output=True)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                slots.release(s, int(f.name), force=True)
+        except echo_api.EchoError as e:
+            print(f"tests: slot {f.name} not given back: {e}", file=sys.stderr)
 
 
 def add_walls(into: dict[str, dict], more: dict[str, dict]) -> None:
@@ -1110,7 +1060,7 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
     cost = lambda g: sum(estimate(t, runs, run.limits) for t in g) + overhead(g[0], runs)  # noqa: E731
     groups = by_group(shared)
     total, longest = sum(map(cost, groups)), max(map(cost, groups), default=0.0)
-    want = int(settings().get("parallel", PARALLEL)) if clean and total > PARALLEL_FROM else 0
+    want = int(settings()["parallel"]) if clean and total > PARALLEL_FROM else 0
     # a part is worth a slot only while the longest group leaves room for it
     extra = borrow(min(want, len(groups) - 1, math.ceil(total / longest) - 1 if longest else 0))
     results: dict[str, dict] = {}
@@ -1356,61 +1306,28 @@ def settle(tests: list[Test], runs: Runs, limits: dict[str, float], results: dic
     return moved
 
 
-@contextlib.contextmanager
-def locked(path: Path, wait: float = 60.0):
-    """An OS lock on a file shared by the clone's worktrees and slots (runs in parallel folders): the OS frees it
-    when its holder ends, so a killed run leaves nothing to take over."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    end = time.monotonic() + wait
-    with open(path, "a+b") as f:
-        while True:
-            try:
-                lock_file(f, True)
-                break
-            except OSError:
-                if time.monotonic() > end:
-                    raise TestsError(f"{path} is held by another run")
-                time.sleep(0.2)
-        try:
-            yield
-        finally:
-            lock_file(f, False)
-
-
-def lock_file(f, on: bool) -> None:
-    """Lock (raises OSError when held) or unlock the file's first byte, without waiting."""
-    if os.name == "nt":
-        import msvcrt
-        f.seek(0)
-        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK if on else msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
-        fcntl.flock(f, (fcntl.LOCK_EX | fcntl.LOCK_NB) if on else fcntl.LOCK_UN)
-
-
-def faster_task(t: Test, before: Speed, after: Speed, commit: str, lock: Path) -> str:
-    """A draft task to make the moved test faster (bundle tasks), unless one with its title is not finished yet:
-    what was done. Under `lock`: runs in several slots of one clone see the same move."""
-    if not (HERE / "tasks.py").exists():
-        return "make it faster (no tasks bundle for a task)"
-    env = {k: v for k, v in os.environ.items() if k != "ECHO_TASK_SCOPE"}  # echo makes it, outside any agent's chain
+def faster_task(t: Test, before: Speed, after: Speed, commit: str) -> str:
+    """A draft task to make the moved test faster (unit tasks), unless one with its title is not finished yet:
+    what was done. Under the journal's lock `faster`: runs in several slots of one clone see the same move."""
+    env = {k: v for k, v in API.env().items() if k != SCOPE_ENV}  # echo makes it, outside any agent's chain
 
     def tasks(*args: str):
-        r = subprocess.run([sys.executable, str(ECHO / "echo.py"), "run", "tasks", *args, "--json"], cwd=ROOT,
-                           capture_output=True, text=True, encoding="utf-8", env=env)
+        r = API.run("tasks", args[0], [*args[1:], "--json"], capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", env=env)
         if r.returncode != 0:
             raise TestsError(f"tasks {args[0]}: {(r.stderr or r.stdout).strip()}")
         return json.loads(r.stdout)
 
     title = FASTER.format(t.id)
     try:
-        with locked(lock):
+        with journal().lock(key="faster", wait=60):
             same = [x for x in tasks("list") if x["title"] == title and x["status"] not in ("done", "dropped")]
             if same:
                 return f"task #{same[0]['id']} is already there"
-            made = tasks("add", title, "--tier", FASTER_TIER, "--label", "tests", "--body", faster_body(t, before, after, commit))
+            made = tasks("add", title, "--tier", FASTER_TIER, "--label", "tests", "--body",
+                         faster_body(t, before, after, commit))
             return f"draft task #{made['id']}: {title}"
-    except (TestsError, ValueError, KeyError) as e:
+    except (echo_api.EchoError, ValueError, KeyError) as e:
         return f"no task made: {e}"
 
 
@@ -1418,15 +1335,15 @@ def faster_body(t: Test, before: Speed, after: Speed, commit: str) -> str:
     return (f"Test {t.id} ({t.file}) moved from {before.name} to {after.name} at commit {commit}: the median of its "
             f"last {after.runs} load-adjusted times is {after.median:.2f}s, over the {before.name} limit. Make the "
             "test (or the code it runs) faster so that it is back in its speed; never move a test to a slower speed "
-            "by hand (speeds are measured, `python _echo/echo.py run tests list` shows them).")
+            f"by hand (speeds are measured, `{CMD} list` shows them).")
 
 
 def report_moved(moved: list[tuple], runs: Runs, changed: list[str]) -> None:
     for t, before, after in moved:
         made = ("; no draft task: this run is not recorded (uncommitted changes), the draft comes with the recorded run"
-                if changed else "; " + faster_task(t, before, after, runs.head, runs.path.parent / "faster.lock"))
+                if changed else "; " + faster_task(t, before, after, runs.head))
         if made.startswith("; no task made"):  # the move is recorded: no later run sees it again
-            made += (f"; the move is recorded, so add the task yourself: `python _echo/echo.py run tasks add "
+            made += (f"; the move is recorded, so add the task yourself: `python _echo/client/echo.py tasks add "
                      f"\"{FASTER.format(t.id)}\" --tier {FASTER_TIER} --label tests`")
         print(f"slower: {t.id} moved from {before.name} to {after.text()}{made}")
 
@@ -1454,7 +1371,7 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
         return 0
     changed = dirty(runs.globs)
     cfg = settings()
-    run = Run(budget, limits_of(cfg), load_cap(cfg))
+    run = Run(budget, limits_of(cfg), float(cfg["load_cap"]))
     try:
         code = run_selected(todo, runs, run, changed, verdict=pool is None) if todo else 0
     finally:
@@ -1517,20 +1434,6 @@ def limits_of(cfg: dict) -> dict[str, float]:
     return {**LIMITS, **(cfg.get("limits") or {})}
 
 
-def load_cap(cfg: dict) -> float:
-    """"tests": {"load_cap": N}, a number >= 1; else the default, said once."""
-    value = cfg.get("load_cap", machine_load.CAP)
-    try:
-        cap = float(value)
-    except (TypeError, ValueError):
-        cap = 0.0
-    if cap < 1:
-        print(f"tests.load_cap in _echo/config.json must be a number >= 1 (1: off), got {value!r}; using "
-              f"{machine_load.CAP:g}")
-        return machine_load.CAP
-    return cap
-
-
 def unscaled(tests: list[Test], results: dict[str, dict]) -> list[str]:
     """A line per reason on the passed tests (the ones a limit applies to) that kept bare limits: their adapter
     could not read the load (psutil missing; also a record in `problems`), or reports none."""
@@ -1545,34 +1448,23 @@ def unscaled(tests: list[Test], results: dict[str, dict]) -> list[str]:
             out.append(f"limits unscaled for {len(bare)} test(s): adapter {names} reports no load per test")
             continue
         text = (f"{NO_PSUTIL} for {sys.executable} (adapter {names}); speed limits are not scaled by the machine's "
-                f"load (`{DEPS}` installs it)")
+                f"load (`{sys.executable} -m pip install psutil` installs it)")
         record(NO_PSUTIL, text)
         out.append(f"limits unscaled for {len(bare)} test(s): {text[len('tests: '):]}")
     return out
 
 
-def record(prefix: str, text: str) -> bool:
-    """A record in `problems`, once while one with the same prefix is open; False without the problems bundle."""
-    try:
-        import problems
-    except ImportError:
-        return False
-    if not any(p["text"].startswith(prefix) for p in problems.items()):
-        problems.add(text, source="tests", echo=True, kind=prefix)
-    return True
+def record(prefix: str, text: str) -> None:
+    """A record in `problems`, once while one with the same prefix is open."""
+    if not any((p.get("text") or "").startswith(prefix) for p in problems.items(API)):
+        problems.add(API, text, source="tests", echo=True, kind=prefix)
 
 
-def close(prefix: str) -> bool:
-    """Close every open problem whose text starts with `prefix` (the cause went away: psutil is importable
-    again); False without the problems bundle."""
-    try:
-        import problems
-    except ImportError:
-        return False
-    for p in problems.items():
-        if (p.get("text") or "").startswith(prefix):
-            problems.close([p["id"]])
-    return True
+def close(prefix: str) -> None:
+    """Close every open problem whose text starts with `prefix` (the cause went away: psutil is importable again)."""
+    ids = [p["id"] for p in problems.items(API) if (p.get("text") or "").startswith(prefix)]
+    if ids:
+        problems.close(API, ids)
 
 
 def cmd_check(tests: list[Test], runs: Runs, argv: list[str]) -> int:
@@ -1581,7 +1473,7 @@ def cmd_check(tests: list[Test], runs: Runs, argv: list[str]) -> int:
         errors = ["tests without classification; tag them:"] + [f"  {e}" for e in errors]
     pending = [f"  {t.id}: {runs.state(t.id)}" for t in tests if not runs.proven(t.id)]
     if pending:
-        cmd = shlex.join(["python", "_echo/echo.py", "run", "tests", "run", *argv])
+        cmd = shlex.join(["python", "_echo/client/echo.py", "tests", "run", *argv])
         errors += ["tests not passed on this commit:"] + pending + [
             f"run `{cmd}`; for each failure find out whether the code or the test is wrong and fix that cause "
             "(never loosen or skip a test to make it pass), commit"]
@@ -1606,36 +1498,13 @@ def cmd_lint(tests: list[Test], staged: bool) -> int:
     return 0
 
 
-def cmd_deps() -> int:
-    """psutil for machine_load; when pip fails, a record in `problems` (once while it is open)."""
-    if importlib.util.find_spec("psutil") is not None:
-        return 0
-    venv = sys.prefix != getattr(sys, "base_prefix", sys.prefix)  # pip refuses --user in a virtualenv
-    cmd = [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
-           *([] if venv else ["--user"]), "psutil"]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
-        ok, why = r.returncode == 0, ((r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"])[-1]
-    except (OSError, subprocess.TimeoutExpired) as e:
-        ok, why = False, str(e)
-    if ok:
-        print("tests: installed psutil (speed limits now scale with the machine's load)")
-        return 0
-    text = (f"{PIP_FAILED} ({why}); speed limits are not scaled by the machine's load until it is installed: "
-            f"`{shlex.join(cmd)}`")
-    if not record(PIP_FAILED, text):
-        print(text, file=sys.stderr)
-        return 1
-    return 0
-
-
 def bounded(cmd: list[str], timeout: float) -> tuple[int, str, str] | None:
     """`cmd` from the repo root with its whole process tree killed at `timeout`. None: no answer in time. The pipes
     are read after the kill: a child the adapter started (dotnet's MSBuild, VBCSCompiler) holds them, and waiting for
     the read first is no bound at all."""
     extra = {} if os.name == "nt" else {"start_new_session": True}
     p = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                         encoding="utf-8", errors="replace", **extra)
+                         encoding="utf-8", errors="replace", env=API.env(), **extra)
     try:
         out, err = p.communicate(timeout=timeout)
         return p.returncode, out, err
@@ -1652,15 +1521,17 @@ def check_bound() -> float:
 
 
 def cmd_adapter_check(name: str) -> int:
-    """`adapter check NAME`: the adapter answers its contract (`list` and `run`); says what is wrong."""
-    found = [p for p in adapters() if p.stem == name]
+    """`adapter NAME`: the adapter answers its contract (`list` and `run`); says what is wrong."""
+    known = adapters()
+    found = [a for a in known if a.name == name]
     if not found:
-        print(f"tests: no adapter {name} in " + " or ".join(f"{rel(d)}/" for d in adapter_dirs()), file=sys.stderr)
+        print(f"tests: no adapter {name} in tests:adapters (there: {', '.join(a.name for a in known) or 'none'})",
+              file=sys.stderr)
         return 1
-    path = found[0]
+    a = found[0]
     problems: list[str] = []
     items: list[dict] = []
-    listed = bounded([sys.executable, str(path), "list"], LIST_TIMEOUT)
+    listed = bounded(a.argv("list", ROOT), LIST_TIMEOUT)
     if listed is None:
         problems.append(f"list: no answer in {LIST_TIMEOUT:g}s (a list that waits on stdin, on a lock or on a build?)")
     elif listed[0] != 0:
@@ -1699,23 +1570,23 @@ def cmd_adapter_check(name: str) -> int:
         problems.append(f"list: id {dup} is listed {ids.count(dup)} times; an id names one test")
     ran = ""
     if items and ids:
-        problems += check_run(path, ids[0])
+        problems += check_run(a, ids[0])
         ran = f", run {ids[0]}"
     if problems:
         for p in problems:
-            print(f"adapter {name} ({rel(path)}): {p}", file=sys.stderr)
+            print(f"adapter {name} ({a.cid}): {p}", file=sys.stderr)
         return 1
-    print(f"adapter {name} ({rel(path)}): list {len(ids)} test(s){ran}: the contract holds")
+    print(f"adapter {name} ({a.cid}): list {len(ids)} test(s){ran}: the contract holds")
     return 0
 
 
-def check_run(path: Path, tid: str) -> list[str]:
-    """`NAME.py run` of one test: writes REPORT in the contract's format; what is wrong with it."""
+def check_run(a: Adapter, tid: str) -> list[str]:
+    """`run` of one test: writes REPORT in the contract's format; what is wrong with it."""
     bound = check_bound()
     with tempfile.TemporaryDirectory() as d:
         ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
         ids.write_text(tid + "\n", encoding="utf-8")
-        got = bounded([sys.executable, str(path), "run", str(ids), str(report)], bound)
+        got = bounded(a.argv("run", ROOT, ids, report), bound)
         if got is None:
             return [f"run {tid}: no report in {bound:g}s (a test that waits on stdin, on a lock or on a build?)"]
         if got[0] != 0:
@@ -1750,10 +1621,9 @@ def cmd_merged(branch: str, into: str, conflicts: bool, no_decay: bool = False) 
     """no_decay: the branch is no merge into dev, only runs handed in (a tests refresh run on its own branch)."""
     if not is_branch(into):
         raise TestsError(f"no branch {into} to merge into")
-    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
     lasting = {dev_branch(), dev_branch("staging")}
     decay = (DECAY_CONFLICTS if conflicts else DECAY) if into == dev_branch() and not no_decay else 0.0
-    handed, decayed = Actuality(common / "echo-tests").merged(branch, into, decay, keep=branch in lasting)
+    handed, decayed = Actuality(journal()).merged(branch, into, decay, keep=branch in lasting)
     print(f"actuality: {branch} merged into {into}: {handed} test(s) run on it handed in, at the higher of the two"
           + (f"; {decayed} test(s) that did not run on {branch} lost {decay:g}" if decay else
              " (no decay: " + ("--no-decay" if no_decay else "not the dev branch") + ")"))
@@ -1762,8 +1632,7 @@ def cmd_merged(branch: str, into: str, conflicts: bool, no_decay: bool = False) 
 
 def ref_of(name: str) -> str | None:
     """origin's branch when the clone has one (what the team sees), else the local branch; None without either."""
-    from echo_lib import gitinfo
-    return gitinfo.branch_ref(ROOT, name)
+    return branches.ref(API, name)
 
 
 def journal_state(runs: "Runs", code: str, ids: list[str], codes: "CodeCache") -> dict:
@@ -1807,12 +1676,12 @@ def head_item(branch: str, ref: str, verdict: dict) -> dict:
             "detail": detail}
 
 
-def cmd_status() -> int:
-    """The `echo:status` report (JSON): the tests at the dev and staging heads, and what holds the release (red
-    only: stale stays in the card, it does not hold)."""
+def report() -> list[dict]:
+    """versions:report: the tests at the dev and staging heads, and what holds the release (red only: stale stays in
+    the card, it does not hold)."""
     globs = ignore_globs()
     runs = Runs(globs)
-    codes = CodeCache(runs.path.parent, globs)
+    codes = CodeCache(runs.store, globs)
     dev, staging = dev_branch(), dev_branch("staging")
     dev_ref, staging_ref = ref_of(dev), ref_of(staging)
     dev_sha = git("rev-parse", dev_ref) if dev_ref else ""
@@ -1836,15 +1705,14 @@ def cmd_status() -> int:
     reports = [{"stage": "dev", "items": [head_item(dev, dev_ref, dev_at)], "holds": holds}] if dev_at else []
     if staging_at and dev != staging:  # one branch: its head is reported once, under dev
         reports.append({"stage": "staging", "items": [head_item(staging, staging_ref, staging_at)]})
-    print(json.dumps(reports))
-    return 0
+    return reports
 
 
 def catalog() -> dict[str, dict]:
     """The owner catalog: {file stem: its record} (base.json as BASE). A file that is no record is an error naming it
     (conflict markers a merge left, a hand edit): the catalog is read whole or not at all."""
     out = {}
-    for p in sorted(OWNERS.glob("*.json")) if OWNERS.exists() else []:
+    for p in sorted(owners_dir().glob("*.json")):
         try:
             data = json.loads(p.read_text(encoding="utf-8-sig"))
         except ValueError as e:
@@ -1863,7 +1731,7 @@ def owned(cat: dict[str, dict]) -> set[str]:
 
 
 def write_owners(name: str, data: dict) -> Path:
-    path = OWNERS / f"{name}.json"
+    path = owners_dir() / f"{name}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8", newline="\n")
     return path
@@ -1871,7 +1739,7 @@ def write_owners(name: str, data: dict) -> Path:
 
 def perma_red() -> dict[str, dict]:
     """The perma red tests: {id: {"since", "why"}}; none without the file. A file that is no such map is an error."""
-    path = OWNERS.parent / PERMA
+    path = perma_path()
     if not path.exists():
         return {}
     try:
@@ -1883,8 +1751,15 @@ def perma_red() -> dict[str, dict]:
     return data
 
 
+def committed(paths: list[Path], message: str) -> None:
+    """These files of git stores committed on the current branch, with their stores' format stamps, nothing else."""
+    files = sorted({rel(p) for p in paths} | {rel(p.parent / ".format") for p in paths})
+    git("add", "--", *files)
+    git("commit", "-q", "-m", message, "--", *files)
+
+
 def write_perma(data: dict[str, dict]) -> Path:
-    path = OWNERS.parent / PERMA
+    path = perma_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(dict(sorted(data.items())), indent=1) + "\n", encoding="utf-8", newline="\n")
     return path
@@ -1896,7 +1771,7 @@ def cmd_perma(tests: list[Test] | None, action: str | None, ids: list[str], why:
     if action == "add":
         unknown = set(ids) - {t.id for t in tests}
         if unknown:
-            raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`run tests list` shows the ids)")
+            raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`{CMD} list` shows the ids)")
         since = git("rev-parse", "HEAD", check=False)
         path = write_perma({**data, **{i: {"since": since, "why": why} for i in ids}})
         print(f"perma red: {len(ids)} test(s) in {rel(path)}; commit it")
@@ -1920,7 +1795,7 @@ def cmd_owners_bind(tests: list[Test], task: int, chain: str | None, ids: list[s
     """These listed tests are the task's from its start: into its file, committed on the current branch."""
     unknown = set(ids) - {t.id for t in tests}
     if unknown:
-        raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`run tests list` shows the ids)")
+        raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`{CMD} list` shows the ids)")
     old = catalog().get(str(task), {})
     have = set(old.get("tests", []))
     if set(ids) <= have:
@@ -1928,8 +1803,7 @@ def cmd_owners_bind(tests: list[Test], task: int, chain: str | None, ids: list[s
         return 0
     path = write_owners(str(task), {"task": task, "chain": chain or old.get("chain"),
                                     "areas": sorted(old.get("areas") or []), "tests": sorted(have | set(ids))})
-    git("add", "--", rel(path))
-    git("commit", "-q", "-m", f"#{task} tests: bound {len(set(ids) - have)} test(s)", "--", rel(path))
+    committed([path], f"#{task} tests: bound {len(set(ids) - have)} test(s)")
     print(f"owners: {len(set(ids) - have)} test(s) bound to #{task} in {rel(path)}, committed")
     return 0
 
@@ -1951,9 +1825,8 @@ def cmd_owners(task: int | None, chain: str | None, areas: list[str], as_json: b
     if as_json:
         print(json.dumps(rows))
         return 0
-    if not OWNERS.exists():
-        print(f"no owner catalog in {rel(OWNERS)}/ yet: `python _echo/echo.py run tests owners base` starts it",
-              file=sys.stderr)
+    if not (owners_dir() / f"{BASE}.json").exists():
+        print(f"no owner catalog in {rel(owners_dir())}/ yet: `{CMD} owners base` starts it", file=sys.stderr)
     for r in rows:
         print(f"{r['id']}  " + (f"#{r['task']}  {r['chain'] or '-'}  {', '.join(r['areas']) or '-'}"
                                 if r["task"] is not None else "base"))
@@ -1978,11 +1851,11 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
     committed on the current branch. Any other id in no catalog file is not the task's: it stays unowned, named."""
     cat = catalog()
     if BASE not in cat:
-        raise TestsError(f"no {rel(OWNERS)}/{BASE}.json: every test would be new; run `python _echo/echo.py run "
-                         "tests owners base` on the dev branch and commit it first")
+        raise TestsError(f"no {rel(owners_dir())}/{BASE}.json: every test would be new; run `{CMD} owners base` on "
+                         "the dev branch and commit it first")
     if not fork_point():
-        raise TestsError("no base to compare the branch with (ECHO_PR_BASE or the dev branch): without it no "
-                         "new test can be told from an unowned one")
+        raise TestsError("no base to compare the branch with (--base or the dev branch): without it no new test can "
+                         "be told from an unowned one")
     new, others = unrecorded(tests, cat)
     old = cat.get(str(task), {})
     gone = set(old.get("tests", [])) - {t.id for t in tests}  # the task deleted them
@@ -2001,10 +1874,8 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
     if not paths:
         print("owners: no new test on this branch")
     else:
-        files = [rel(p) for p in paths]
-        git("add", "--", *files)
-        git("commit", "-q", "-m", f"#{task} tests: " + "; ".join(what), "--", *files)
-        own = f"{rel(OWNERS)}/{task}.json"
+        committed(paths, f"#{task} tests: " + "; ".join(what))
+        own = f"{rel(owners_dir())}/{task}.json"
         if new:
             print(f"owners: {len(new)} new test(s) of #{task} in {own}, committed: " + ", ".join(sorted(new)))
         if gone:
@@ -2013,120 +1884,40 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
             print(f"owners: {len(cleared)} test(s) of #{task} out of perma red, committed: " + ", ".join(cleared))
     if others:
         print(f"{UNOWNED}{len(others)} test(s) in no catalog file and in no file this branch changed, so not "
-              f"#{task}'s: {', '.join(others)}; `python _echo/echo.py run tests owners base` on the dev branch gives "
-              f"them to {BASE}.json")
+              f"#{task}'s: {', '.join(others)}; `{CMD} owners base` on the dev branch gives them to {BASE}.json")
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    p = argparse.ArgumentParser(prog="tests", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("list", "groups", "run", "check"):
-        s = sub.add_parser(name)
-        if name == "groups":
-            s.add_argument("--all", action="store_true")
-        s.add_argument("--tag", action="append", default=[])
-        s.add_argument("--not", dest="nots", action="append", default=[])
-        s.add_argument("--task", action="store_true")
-        s.add_argument("--id", dest="ids", action="append", default=[])
-        if name == "list":
-            s.add_argument("--json", action="store_true")
-            s.add_argument("--branch")
-        s.add_argument("--unmeasured", action="store_true")
-        if name == "run":
-            s.add_argument("--force", action="store_true")
-            s.add_argument("--budget", type=float)
-            s.add_argument("--fill", action="store_true")
-    s = sub.add_parser("merged")
-    s.add_argument("branch")
-    s.add_argument("--into", required=True)
-    s.add_argument("--conflicts", action="store_true")
-    s.add_argument("--no-decay", action="store_true")
-    s = sub.add_parser("lint"); s.add_argument("--staged", action="store_true")
-    sub.add_parser("deps")
-    sub.add_parser("status")
-    s = sub.add_parser("adapter").add_subparsers(dest="adapter_cmd", required=True)
-    s.add_parser("check", help="run the adapter's `list` and one `run`; says what breaks the contract").add_argument(
-        "name", help="an adapter's name: echo-adapters/NAME.py or _echo/scripts/test-adapters/NAME.py")
-    s = sub.add_parser("owners", help="the owner catalog: read it (no ACTION), base, record, bind")
-    s.add_argument("action", nargs="?", choices=("base", "record", "bind"))
-    s.add_argument("--task", type=int)
-    s.add_argument("--chain")
-    s.add_argument("--area", dest="areas", action="append", default=[])
-    s.add_argument("--id", dest="ids", action="append", default=[])
-    s.add_argument("--json", action="store_true")
-    s = sub.add_parser("perma", help="the perma red tests: list (no ACTION), add, clear")
-    s.add_argument("action", nargs="?", choices=("add", "clear"))
-    s.add_argument("ids", nargs="*")
-    s.add_argument("--why")
-    s.add_argument("--json", action="store_true")
-    args = p.parse_args(argv)
-    if args.cmd == "owners" and args.action in ("record", "bind") and args.task is None:
-        p.error(f"owners {args.action} needs --task: the task the tests belong to")
-    if args.cmd == "owners" and args.action == "bind" and not args.ids:
-        p.error("owners bind needs --id: the tests to bind")
-    if args.cmd == "perma" and args.action and not args.ids:
-        p.error(f"perma {args.action} needs the ids")
-    if args.cmd == "perma" and args.action == "add" and not args.why:
-        p.error("perma add needs --why: where the test failed and why it is no one's now")
-    if args.cmd == "deps":
-        return cmd_deps()
-    if args.cmd == "run" and args.fill and args.budget is None:
-        p.error("--fill needs --budget: the filler fills the time the budget has left")
-    try:
-        if args.cmd == "status":
-            return cmd_status()
-        if args.cmd == "merged":
-            return cmd_merged(args.branch, args.into, args.conflicts, args.no_decay)
-        if args.cmd == "adapter":
-            return cmd_adapter_check(args.name)
-        if args.cmd == "owners" and not args.action:
-            return cmd_owners(args.task, args.chain, args.areas, args.json)
-        if args.cmd == "perma" and args.action == "clear":
-            return cmd_perma(None, args.action, args.ids, None, False)
-        tests = discover()
-        if args.cmd == "perma":
-            return cmd_perma(tests, args.action, args.ids, args.why, args.json)
-        if args.cmd == "owners":
-            if args.action == "bind":
-                return cmd_owners_bind(tests, args.task, args.chain, args.ids)
-            return (cmd_owners_record(tests, args.task, args.chain, args.areas) if args.action == "record"
-                    else cmd_owners_base(tests))
-        if args.cmd == "lint":
-            return cmd_lint(tests, args.staged)
-        if not adapters():
-            print("no test adapters in " + " or ".join(f"{rel(d)}/" for d in adapter_dirs()) + "; install one "
-                  "(e.g. bundle tests-dotnet) or write your own in " + f"{rel(project_adapters())}/")
-        never = [t for t in os.environ.get("ECHO_TESTS_NOT", "").split(",") if t.strip()]
-        nots = args.nots + never
-        runs = Runs(ignore_globs())
-        runs.keep_known([t.id for t in tests])
-        tests = everything = runs.measure(tests, limits_of(settings()))
-        if args.unmeasured:  # each once, with the very-slow limit, whatever a speed selection says
-            tests = [t for t in tests if t.speed.name is None]
-        if args.task and not (OWNERS / f"{BASE}.json").exists():  # the fallback is the old rule: never silent
-            print(NO_CATALOG.format(f"{rel(OWNERS)}/{BASE}.json"), file=sys.stderr)
-        own = task_tests(tests) if args.task else set()
-        mine = own if args.task else None
-        perma = set(perma_red())
-        chosen = select(tests, args.tag, nots, mine, args.ids, new_free=args.unmeasured, perma=perma)
-        hidden = "" if args.unmeasured else hidden_new(tests, chosen, args.tag, nots, mine, args.ids, perma)
-        if hidden:  # never silent: a fresh clone would otherwise select nothing and pass
-            print(hidden, file=sys.stderr if args.cmd == "list" else sys.stdout)
-        tests = chosen
-        if args.cmd == "list":
-            return cmd_list(tests, runs, args.json, args.branch)
-        if args.cmd == "groups":
-            return cmd_groups(tests, runs, args.all)
-        if args.cmd == "run":
-            return cmd_run(tests, runs, args.force, args.budget,
-                           filler_pool(everything, tests, perma) if args.fill else None)
-        return cmd_check(tests, runs, argv[1:])
-    except TestsError as e:
-        print(f"tests: {e}", file=sys.stderr)
-        return 1
+@dataclass
+class Chosen:
+    """The tests a command works on: `tests` the selection, `everything` all measured (the filler's pool), their
+    journal, the perma red ids."""
+    tests: list[Test]
+    everything: list[Test]
+    runs: Runs
+    perma: set[str]
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str], unmeasured: bool) -> Chosen:
+    """The selection of list, groups, run and check: tags, --not (and ECHO_TESTS_NOT), --task, --id, --unmeasured.
+    A new test a selection hides is said, never silent: a fresh clone would otherwise select nothing and pass."""
+    tests = discover()
+    if not KNOWN:
+        print(NO_ADAPTERS, file=sys.stderr)
+    never = [t for t in os.environ.get("ECHO_TESTS_NOT", "").split(",") if t.strip()]
+    nots = list(nots) + never
+    runs = Runs(ignore_globs())
+    runs.keep_known([t.id for t in tests])
+    tests = everything = runs.measure(tests, limits_of(settings()))
+    if unmeasured:  # each once, with the very-slow limit, whatever a speed selection says
+        tests = [t for t in tests if t.speed.name is None]
+    base = owners_dir() / f"{BASE}.json"
+    if task and not base.exists():  # the fallback is the old rule: never silent
+        print(NO_CATALOG.format(rel(base)), file=sys.stderr)
+    mine = task_tests(tests) if task else None
+    perma = set(perma_red())
+    picked = select(tests, tags, nots, mine, ids, new_free=unmeasured, perma=perma)
+    hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, ids, perma)
+    if hidden:
+        print(hidden, file=sys.stderr if cmd == "list" else sys.stdout)
+    return Chosen(picked, everything, runs, perma)

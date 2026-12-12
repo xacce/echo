@@ -1,15 +1,16 @@
-"""Test adapter for .NET (NUnit, xUnit, MSTest) through `dotnet test`. See scripts/tests.py for the contract.
+"""Test adapter for .NET (NUnit, xUnit, MSTest) through `dotnet test`: the command `tests-dotnet adapter`,
+contributed to tests:adapters as `dotnet` (`tests adapter dotnet` checks the contract).
 
-list: reads the C# sources (tracked and untracked, not ignored; bin/ obj/ skipped), no build. A test is a method
+list FOLDER: reads the C# sources (tracked and untracked, not ignored; bin/ obj/ skipped), no build. A test is a method
 with [Test], [TestCase], [TestCaseSource], [UnityTest], [Fact], [Theory] or [TestMethod]. Its tags: [Category("x")]
 (NUnit), [Trait("Category", "x")] (xUnit), [TestCategory("x")] (MSTest), on the method and on its class.
 Id: Namespace.Class.Method, nested classes as Outer+Inner. Group (tests sharing a fixture's preparation): the
 class, Namespace.Class; the classes of an xUnit [Collection("x")] are one group, x. No group times yet: a run of
 this adapter reports none, so no group cost is shown for .NET.
 
-run: `dotnet build TARGET`, then `dotnet test TARGET --no-build` filtered to the ids, results read from TRX.
-TARGET: the first line of `_echo/tests-dotnet.txt` (a .sln or .csproj path); without it dotnet picks the one in
-the repo root. dotnet test runs the tests in its own order, not the order of the ids (the filler's shuffle does not
+run FOLDER IDS REPORT: `dotnet build TARGET`, then `dotnet test TARGET --no-build` filtered to the ids, results read
+from TRX, in FOLDER. TARGET: setting `target` (a .sln or .csproj path from the repo root); empty: dotnet picks the one
+in the repo root. dotnet test runs the tests in its own order, not the order of the ids (the filler's shuffle does not
 reach .NET tests), so the report has no "$ordered": a filler test that passes alone is flaky.
 """
 import json
@@ -20,8 +21,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
-CONFIG = ROOT / "_echo" / "tests-dotnet.txt"
+ROOT = Path.cwd()  # FOLDER of list and run
 TEST_ATTRS = {"Test", "TestCase", "TestCaseSource", "UnityTest", "Fact", "Theory", "TestMethod", "DataTestMethod"}
 TRX = "{http://microsoft.com/schemas/VisualStudio/TeamTest/2010}"
 FILTER_CHUNK = 6000
@@ -158,12 +158,8 @@ def cmd_list() -> int:
     return 0
 
 
-def target() -> list[str]:
-    if CONFIG.exists():
-        for line in CONFIG.read_text(encoding="utf-8-sig").splitlines():
-            if line.strip() and not line.startswith("#"):
-                return [line.strip()]
-    return []
+def target(cfg: dict) -> list[str]:
+    return [cfg["target"]] if cfg["target"].strip() else []
 
 
 def filters(ids: list[str]) -> list[str]:
@@ -207,14 +203,14 @@ def read_trx(path: Path, wanted: set[str], into: dict[str, dict]) -> None:
         into[tid] = {"result": res, "seconds": round(sec, 3)}
 
 
-def cmd_run(ids_file: str, report: str) -> int:
+def cmd_run(cfg: dict, ids_file: str, report: str) -> int:
     ids = [l.strip() for l in Path(ids_file).read_text(encoding="utf-8").splitlines() if l.strip()]
     results: dict[str, dict] = {}
-    if subprocess.run(["dotnet", "build", *target()], cwd=ROOT).returncode == 0:
+    if subprocess.run(["dotnet", "build", *target(cfg)], cwd=ROOT).returncode == 0:
         with tempfile.TemporaryDirectory() as d:
             for i, flt in enumerate(filters(ids)):
                 out = Path(d) / str(i)
-                subprocess.run(["dotnet", "test", *target(), "--no-build", "--results-directory", str(out),
+                subprocess.run(["dotnet", "test", *target(cfg), "--no-build", "--results-directory", str(out),
                                 "--logger", "trx", "--filter", flt], cwd=ROOT)
                 for trx in sorted(out.rglob("*.trx")):
                     read_trx(trx, set(ids), results)
@@ -222,14 +218,11 @@ def cmd_run(ids_file: str, report: str) -> int:
     return 0
 
 
-def main(argv: list[str]) -> int:
-    if argv[:1] == ["list"]:
-        return cmd_list()
-    if argv[:1] == ["run"] and len(argv) == 3:
-        return cmd_run(argv[1], argv[2])
-    print("usage: dotnet.py list | run IDS REPORT", file=sys.stderr)
-    return 2
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+def adapter(api, argv: list[str]) -> int:
+    """The command `adapter`: list or run in FOLDER with the unit's settings."""
+    global ROOT
+    if not ((argv[:1] == ["list"] and len(argv) == 2) or (argv[:1] == ["run"] and len(argv) == 4)):
+        print("usage: tests-dotnet adapter list FOLDER | run FOLDER IDS REPORT", file=sys.stderr)
+        return 2
+    ROOT = Path(argv[1]).resolve()
+    return cmd_list() if argv[0] == "list" else cmd_run(api.settings, argv[2], argv[3])

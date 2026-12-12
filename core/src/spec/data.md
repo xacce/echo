@@ -31,7 +31,8 @@ never migrated nor backed up: a format change empties them.
 - `.lock(wait=W)`: None waits for the holder, 0 tries once, a number waits that long; then `api.Busy` (an
   `EchoError`: the caller's retryable condition, one line when nobody catches it).
 - Several stores at once: lock them in name order (`api.lock(*stores)` does).
-- Writes: `store.write(path, data)` writes atomically (temp file + replace); `store.append(path, line)` appends one
+- Writes: `store.write(path, data)` writes atomically (temp file + replace; a reader holding the file open,
+  which makes Windows refuse the replace, is waited for up to half a second); `store.append(path, line)` appends one
   line atomically. Reads need no lock unless they need a view across files.
 - `echo-install use` takes every lock of the clone exclusively for the migration.
 

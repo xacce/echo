@@ -1,3 +1,4 @@
+"""tests.engine: actuality per branch, the filler (its lines, the run alone that confirms, the pick)."""
 import json
 import random
 import tempfile
@@ -6,7 +7,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.test_tests import script
+from echo.stores import Store
+from echo.testkit import module
+
+script = module("tests.engine")
 
 
 def make(tid: str, group: str = "", speed: str | None = "fast") -> "script.Test":
@@ -93,7 +97,7 @@ class ActualityTests(unittest.TestCase):
         self.assertEqual(store["task/2"]["tests"], {"fake:b": 1.0})  # dev's gain is not task/2's
 
     def test_the_shared_journal_skips_what_another_bundle_version_wrote(self):
-        """runs.jsonl is shared by every worktree of the clone; another branch's tests bundle may write other records."""
+        """runs.jsonl is shared by every worktree of the clone; another branch's tests unit may write other records."""
         run = {"test": "fake:a", "commit": "c1", "result": "passed", "seconds": 0.1}
         self.assertEqual(script.journal_record(json.dumps(run)), run)
         for line in ('{"adapter": "python", "group": "G", "commit": "c1", "wall": 1.0}', '{"test": "fake:a"}',
@@ -106,7 +110,7 @@ class ActualityTests(unittest.TestCase):
 
     def test_the_file_survives_garbage_and_is_kept_under_a_lock(self):
         with tempfile.TemporaryDirectory() as d:
-            store = script.Actuality(Path(d))
+            store = script.Actuality(Store("tests", "journal", {"format": 1}, Path(d)).open())
             self.assertEqual(store.of("dev"), {})  # no file: every test at 0
             store.path.write_text("{torn", encoding="utf-8")
             self.assertEqual(store.read(), {})

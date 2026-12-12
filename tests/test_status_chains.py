@@ -129,13 +129,16 @@ def status(root: Path, *args: str) -> tuple[list[str], dict]:
 @contextmanager
 def tasks_source():
     """The tasks bundle's sources on the path, before importing them (a fresh interpreter needs this first), and
-    off again after."""
+    off again after: the modules loaded from them go too, so a later import takes the code under test, not a stale
+    source copy."""
     path = str(SOURCE / "bundles/tasks/files/scripts")
     sys.path.insert(0, path)
     try:
         yield
     finally:
         sys.path.remove(path)
+        for name in [n for n in sys.modules if n == "tasks_lib" or n.startswith("tasks_lib.")]:
+            del sys.modules[name]
 
 
 def config() -> dict:
@@ -153,9 +156,14 @@ def build(case: unittest.TestCase) -> Path:
     configure(root)
     install(SOURCE, root, ["runner"])
     (root / "_echo/scripts/tasks.d/status-fixture.json").write_text(json.dumps({
-        "status_steps": {"post-merge-tests": "tests", "land": "merge"},
-        "status_stages": {"merge-dev": "dev", "post-merge-tests": "dev", "land": "dev"},
-        "status_cards": {"release": "matt-flow"}}), encoding="utf-8")  # the workflow's own metadata (matt-flow's)
+        "status_steps": {"work": "work", "tests": "tests", "tests-slow": "tests", "owner-check": "owner check",
+                         "chain-end": "hand-in", "merge-dev": "merge", "post-merge-tests": "tests", "land": "merge",
+                         "release": "release", "sync": "sync"},
+        "status_stages": {"merge-dev": "dev", "post-merge-tests": "dev", "land": "dev", "release": "staging"},
+        "status_cards": {"release": "matt-flow"},
+        "status_work_fields": ["work"], "status_merge_fields": ["merge"],
+        "status_roles": {"chain-end": "pr-into-dev", "merge-dev": "merge"}}),
+        encoding="utf-8")  # the workflow's own metadata (matt-flow's)
     (root / "_echo/config.json").write_text(json.dumps(config()), encoding="utf-8")
     commit(root, "echo", {"README": "x\n"})
     git(root, "branch", "dev")
@@ -253,6 +261,11 @@ class ChainTests(unittest.TestCase):
         self.assertNotIn("usage limit", "\n".join(status(self.repo)[0]))
         limit(self.repo, "claude", until)
         self.assertIn(f"#{self.w} ждёт: claude: usage limit until {until}", self.card(status(self.repo)[1])["detail"])
+
+    def test_an_extended_limit_keeps_the_wait(self):
+        waiting(self.repo, self.w, "claude: usage limit until 2030-01-01T00:00:00+00:00")
+        limit(self.repo, "claude", "2999-01-01T00:00:00+00:00")  # extended since the event: still limited
+        self.assertIn("usage limit", self.card(status(self.repo)[1])["detail"])
 
     def test_a_prepare_wait_is_in_the_hold_too(self):
         waiting(self.repo, self.w, "all slots are taken")
@@ -468,6 +481,14 @@ class ChainTests(unittest.TestCase):
         field(self.repo, self.e, "pr", "https://example.test/the-unit")
         move(self.repo, self.w, "work")
         move(self.repo, self.w, "done")
+        self.assertEqual(self.card(status(self.repo)[1])["link"], "https://example.test/the-unit")
+
+    def test_a_workflows_role_finds_the_chain_end_after_a_rename(self):
+        (self.repo / "_echo/scripts/tasks.d/zz-roles.json").write_text(
+            json.dumps({"status_roles": {"gate": "pr-into-dev"}}), encoding="utf-8")
+        r = echo(self.repo, "run", "tasks", "edit", str(self.e), "--type", "gate")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        field(self.repo, self.e, "pr", "https://example.test/the-unit")
         self.assertEqual(self.card(status(self.repo)[1])["link"], "https://example.test/the-unit")
 
     def test_the_name_comes_from_the_root_not_a_members_chain(self):
@@ -758,6 +779,64 @@ class ScopeAndHistoryTests(unittest.TestCase):
         _, data = status(repo)  # no chains table: every open task is its own unit
         self.assertIn(f"#{by_title(repo)[TITLES[0]]}", [i["id"] for i in data["in_work"]["items"]])
 
+    def test_a_workflow_overrides_the_tasks_defaults(self):
+        with tasks_source():
+            from tasks_lib.store import Workflow
+            tmp = Path(tempfile.mkdtemp())
+            self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+            (tmp / "tasks.json").write_text(json.dumps({
+                "statuses": ["draft", "open"], "status_steps": {"task": "work", "merge-dev": "merge"},
+                "status_stages": {"release": "staging"}, "status_work_fields": ["work"]}), encoding="utf-8")
+            (tmp / "a-workflow.json").write_text(json.dumps({
+                "status_steps": {"merge-dev": "into dev"}, "status_stages": {"release": "dev"},
+                "status_work_fields": ["about"]}), encoding="utf-8")
+            wf = Workflow(sorted(tmp.glob("*.json")))
+            self.assertEqual(wf.status_steps["merge-dev"], "into dev")  # the workflow's word, not tasks'
+            self.assertEqual(wf.status_stages["release"], "dev")  # the workflow's stage, not tasks'
+            self.assertEqual(wf.status_work_fields, ["about", "work"])  # the workflow's field is tried first
+
+
+class CombinedWorkflowTests(unittest.TestCase):
+    """matt-flow and the runner installed: the workflow's card, this view's holds for the delegated unit."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.template = template_of(cls, combined)
+
+    def test_a_delegated_release_keeps_its_key_wait_as_the_stage_hold(self):
+        repo = copy_of(self, self.template)
+        ids = by_title(repo)
+        rel, holder = ids["Release"], ids["Holder"]
+        lines, data = status(repo)
+        self.assertEqual([i["id"] for i in data["in_dev"]["staging_report"]["items"] if i["id"] == f"#{rel}"],
+                         [f"#{rel}"])  # matt-flow's card, once
+        self.assertNotIn(f"#{rel}", [i["id"] for i in data["in_work"]["items"]])
+        self.assertIn(f"#{rel} waits: dev held by #{holder}", "\n".join(lines))  # tasks' hold, kept
+
+
+def combined(case: unittest.TestCase) -> Path:
+    """matt-flow and the runner, a release and a running holder of the `dev` key it needs."""
+    tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    case.addCleanup(tmp.cleanup)
+    root = Path(tmp.name)
+    git(root, "init", "-q", "-b", "main")
+    configure(root)
+    install(SOURCE, root, ["matt-flow", "runner"])
+    (root / "_echo/config.json").write_text(json.dumps(config()), encoding="utf-8")
+    commit(root, "echo", {"README": "x\n"})
+    git(root, "branch", "dev")
+    echo(root, "run", "runner", "status", "--json")  # the runner's tables
+    runner(root)
+    rel = make(root, "Release", "release", None)
+    holder = make(root, "Holder", "work", None)
+    self_release = echo(root, "run", "tasks", "release", str(holder))
+    assert self_release.returncode == 0, self_release.stderr
+    field(root, holder, "exclusive", "dev")
+    add_run(root, holder)  # it holds the key
+    released = echo(root, "run", "tasks", "release", str(rel))
+    assert released.returncode == 0, released.stderr
+    return root
+
 
 class NoRunnerTests(unittest.TestCase):
     def project(self) -> Path:
@@ -768,7 +847,8 @@ class NoRunnerTests(unittest.TestCase):
         configure(root)
         install(SOURCE, root, ["tasks"])  # the tasks bundle alone: no runner_lib
         (root / "_echo/scripts/tasks.d/status-fixture.json").write_text(
-            json.dumps({"status_cards": {"release": "matt-flow"}}), encoding="utf-8")  # a workflow's mapping
+            json.dumps({"status_steps": {"release": "release"}, "status_stages": {"release": "staging"},
+                        "status_cards": {"release": "matt-flow"}}), encoding="utf-8")  # a workflow's mapping
         (root / "_echo/config.json").write_text(json.dumps(config()), encoding="utf-8")
         commit(root, "echo", {"README": "x\n"})
         return root

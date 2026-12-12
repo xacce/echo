@@ -115,10 +115,12 @@ class Workflow:
     type is moved to done by its agent, then its finish runs (a finish gated on the status done would pass a hand-in
     in work).
 
-    A workflow also says how the generic `echo status` view reads its types, in its own tasks.d (the tasks bundle
-    gives the defaults): `status_steps` {TYPE: plain word}, `status_stages` {TYPE: work|dev|staging},
-    `status_cards` {TYPE: the bundle that reports its card}, `status_work_fields` and `status_merge_fields` (the
-    fields by which a step names its work and a root its merge task)."""
+    A workflow also says how the generic `echo status` view reads its types, in its own tasks.d: `status_steps`
+    {TYPE: plain word}, `status_stages` {TYPE: work|dev|staging}, `status_cards` {TYPE: the bundle that reports its
+    card}, `status_work_fields` and `status_merge_fields` (the fields by which a step names its work and a root its
+    merge task) and `status_roles` {TYPE: pr-into-dev|merge}. The tasks bundle's own `tasks.json` is read first as
+    the defaults; every other file is read after it, so a workflow's entry overrides a default of the same key (its
+    list entries come first: a field it names is tried before the default one)."""
 
     def __init__(self, files: list[Path]):
         self.statuses: list[str] = []
@@ -133,7 +135,9 @@ class Workflow:
         self.status_cards: dict[str, str] = {}
         self.status_work_fields: list[str] = []
         self.status_merge_fields: list[str] = []
-        for f in sorted(files):
+        self.status_roles: dict[str, str] = {}
+        # tasks.json is the bundle's own defaults; any workflow file (sorted) is read after it and overrides.
+        for f in sorted(files, key=lambda p: (p.name != "tasks.json", str(p))):
             try:
                 d = json.loads(f.read_text(encoding="utf-8-sig"))
                 for s in d.get("statuses", []):
@@ -147,12 +151,15 @@ class Workflow:
                 self.status_steps.update(d.get("status_steps", {}))
                 self.status_stages.update(d.get("status_stages", {}))
                 self.status_cards.update(d.get("status_cards", {}))
-                for name in d.get("status_work_fields", []):
-                    if name not in self.status_work_fields:
-                        self.status_work_fields.append(name)
-                for name in d.get("status_merge_fields", []):
-                    if name not in self.status_merge_fields:
-                        self.status_merge_fields.append(name)
+                self.status_roles.update(d.get("status_roles", {}))
+                for name in reversed(d.get("status_work_fields", [])):  # a workflow's fields come first
+                    if name in self.status_work_fields:
+                        self.status_work_fields.remove(name)
+                    self.status_work_fields.insert(0, name)
+                for name in reversed(d.get("status_merge_fields", [])):
+                    if name in self.status_merge_fields:
+                        self.status_merge_fields.remove(name)
+                    self.status_merge_fields.insert(0, name)
                 for type_, keys in d.get("exclusive", {}).items():
                     for k in keys:
                         if excl.key_problem(k):

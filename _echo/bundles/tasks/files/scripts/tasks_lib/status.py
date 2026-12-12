@@ -112,6 +112,7 @@ class _View:
         self.steps = workflow.status_steps
         self.stages = workflow.status_stages
         self.cards = workflow.status_cards
+        self.roles = workflow.status_roles
         self.work_fields = workflow.status_work_fields or ("work",)
         self.merge_fields = workflow.status_merge_fields or ("merge",)
         self._status: dict[int, str | None] = {t["id"]: t["status"] for t in tasks}
@@ -142,10 +143,11 @@ class _View:
         return f" for sync #{self.syncs[root]}" if root in self.syncs else ""
 
     def exclusion_wait(self, tid: int) -> str:
-        """Why an exclusion key of the task may not go now, the store's current view: "dev held by chain #5"."""
+        """Why an exclusion key of the task may not go now, the store's current view: "dev held by chain #5". The
+        runner's own busy tasks are skipped, as the runner skips them, so the line never names a task it ignores."""
         if self.exclusion is None:
             return ""
-        wait = self.exclusion.waits(tid)
+        wait = self.exclusion.waits(tid, skip=set(self.live.get("runs", {})))
         if not wait:
             return ""
         text = _text(wait.get("text"))
@@ -197,20 +199,21 @@ def _unit_chain(view: _View, unit: dict) -> str | None:
 
 
 def _chain_end(view: _View, unit: dict) -> dict | None:
-    """The unit's chain-end: the one the root's merge task depends on (its PR is the one into dev), not simply the
-    first one in the unit (a prerequisite chain's chain-end is not this unit's)."""
+    """The unit's chain-end: the one the root's merge task depends on (its PR is the one into dev), found by the
+    workflow's roles, never by a type name. Not simply the first such task in the unit (a prerequisite chain's is
+    not this unit's)."""
     root = _root(unit)
     merge = next((_task(unit, root["fields"].get(name)) for name in view.merge_fields
                   if _task(unit, root["fields"].get(name)) is not None), None)
-    if merge is None and root["type"] == "merge-dev":
+    if merge is None and view.roles.get(root["type"]) == "merge":
         merge = root
     if merge is not None:
         for dep in merge["deps"]:
             task = _task(unit, dep)
-            if task is not None and task["type"] == "chain-end":
+            if task is not None and view.roles.get(task["type"]) == "pr-into-dev":
                 return task
     chain = _text(root["fields"].get("chain"))
-    return next((t for t in unit["tasks"] if t["type"] == "chain-end"
+    return next((t for t in unit["tasks"] if view.roles.get(t["type"]) == "pr-into-dev"
                  and (not chain or _text(t["fields"].get("chain")) == chain)), None)
 
 
@@ -356,7 +359,8 @@ def _now(view: _View, tasks: list[dict], primary: dict | None, waiters: list[tup
 
 def _owns(store: Store, owner: str, bundles: dict) -> bool:
     """That bundle is installed and binds its own `echo:status` reporter: an older install without the binding must
-    not swallow a card this view can give."""
+    not swallow a card this view can give. It reads core's install record, `_echo/bundles.json`: an item
+    `trigger:echo:status <script> ...` marked `bound`. A change to that record's format is a change here too."""
     record = bundles.get(owner)
     if not isinstance(record, dict):
         return False
@@ -364,15 +368,21 @@ def _owns(store: Store, owner: str, bundles: dict) -> bool:
                for k, v in (record.get("items") or {}).items())
 
 
-def _stage(view: _View, primary: dict | None, bundles: dict) -> str | None:
-    """The stage the card goes under; None when the workflow's own bound reporter owns the card (a release with
-    matt-flow installed and reporting). A release root is delegated too, registered in `chains` or not."""
-    if primary is None:
-        return "work"
-    owner = view.cards.get(primary["type"])
-    if owner and _owns(view.store, owner, bundles):
+def _delegated(view: _View, unit: dict, bundles: dict) -> str | None:
+    """The stage a unit is reported under by another bundle, when any of its tasks names that bundle as its card's
+    owner and the bundle binds its reporter; None when this view keeps the unit. Ownership is per unit, not per
+    primary: a release with an open dep is still the workflow's card."""
+    owners = {view.cards.get(t["type"]) for t in unit["tasks"]} - {None}
+    owner = next((o for o in owners if _owns(view.store, o, bundles)), None)
+    if owner is None:
         return None
-    return view.stages.get(primary["type"], "work")
+    task = next((t for t in unit["tasks"] if view.cards.get(t["type"]) == owner), unit["tasks"][0])
+    return view.stages.get(task["type"], "work")
+
+
+def _stage(view: _View, primary: dict | None) -> str:
+    """The stage this view reports the card under."""
+    return view.stages.get(primary["type"], "work") if primary is not None else "work"
 
 
 def _holds(view: _View, unit: dict, chain: str | None, waiters: list[tuple[dict, str]]) -> list[str]:
@@ -426,11 +436,13 @@ def _report(store: Store, live: dict | None) -> list[dict]:
     for unit in units:
         runs = live.get("runs", {}) if live.get("alive") else {}
         primary = _primary(view, unit["tasks"], runs)
-        stage = _stage(view, primary, bundles)
-        if stage is None:
-            continue
         chain = _unit_chain(view, unit)
         waiters = _waiters(view, unit)
+        delegated = _delegated(view, unit, bundles)
+        if delegated is not None:  # another bundle reports the card; its holds stay this view's facts
+            holds[delegated] += _holds(view, unit, chain, waiters)
+            continue
+        stage = _stage(view, primary)
         state, detail = _now(view, unit["tasks"], primary, waiters)
         done, total = _done_total(unit["tasks"])
         item = {"id": f"#{unit['root']}", "title": _name(unit, chain), "progress": {"done": done, "total": total},
@@ -444,8 +456,8 @@ def _report(store: Store, live: dict | None) -> list[dict]:
         holds[stage] += _holds(view, unit, chain, waiters)
     reports = []
     for stage in ("work", "dev", "staging"):
-        if not stages[stage]:
-            continue
+        if not stages[stage] and not holds[stage]:
+            continue  # a delegated unit leaves its holds here, with no card
         mine = holds[stage] + _stage_holds(live)
         reports.append({"stage": stage, "items": stages[stage], "holds": list(dict.fromkeys(mine))})
     return reports

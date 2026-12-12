@@ -71,13 +71,14 @@ def _markers(values) -> str:
 
 
 def _runner(db):
-    """(row, the event id at this start) or (None, None); an old table without `events` gives (row, None)."""
-    try:
+    """(row, the event id at this start) or (None, None); an old table without `events` gives (row, None). The column
+    is checked, not guessed from a failed query: a busy database is not an old table."""
+    columns = {r[1] for r in db.execute("PRAGMA table_info(runner)")}
+    if "events" in columns:
         row = db.execute("SELECT pid, heartbeat, started, events FROM runner WHERE id=1").fetchone()
         return row, (row[3] if row else None)
-    except sqlite3.OperationalError:  # a runner table from before restarts were told apart by an event id
-        row = db.execute("SELECT pid, heartbeat, started FROM runner WHERE id=1").fetchone()
-        return row, None
+    row = db.execute("SELECT pid, heartbeat, started FROM runner WHERE id=1").fetchone()
+    return row, None
 
 
 def snapshot(db, tasks: set[int] | None = None) -> dict:
@@ -161,8 +162,8 @@ def snapshot(db, tasks: set[int] | None = None) -> dict:
                         continue
                     why = why.strip().splitlines()[0]
                     m = LIMIT.match(why)
-                    if m and out["limits"].get(m.group(1)) != m.group(2):
-                        continue  # that backend's own limit has reset (or belongs to none): the wait is over
+                    if m and m.group(1) not in out["limits"]:
+                        continue  # that backend has no unexpired limit now: the wait is over (an extended one keeps it)
                     out["waiting"][r[0]] = why
             except sqlite3.Error:
                 break

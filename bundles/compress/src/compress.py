@@ -327,10 +327,7 @@ def step(api, name: str, data: dict) -> int:
     try:
         where = checkout(task)
     except Failed as e:
-        if name == "finish":
-            tasks(api, "move", str(task["id"]), "blocked", "--reason", str(e)[-500:])
-            return 0
-        raise
+        return blocked(api, name, task, e)
     if where is not None and not _same(where, api.project.root):
         client = where / "_echo" / "client" / "echo.py"
         if os.environ.get(MOVED) or not client.is_file():
@@ -341,7 +338,20 @@ def step(api, name: str, data: dict) -> int:
                            encoding="utf-8")
         return r.returncode
     if name == "prepare":
-        print(json.dumps(prepare(api, task), ensure_ascii=False))
+        try:
+            print(json.dumps(prepare(api, task), ensure_ascii=False))
+        except Failed as e:
+            return blocked(api, name, task, e)
     else:
         finish(api, task, data["run"])
+    return 0
+
+
+def blocked(api, name: str, task: dict, e: Exception) -> int:
+    """The task cannot go on (its checkout or slot is gone): blocked with why, never echo's failure. prepare says so
+    in its answer; finish moves the task itself."""
+    if name == "prepare":
+        print(json.dumps({"block": str(e)}, ensure_ascii=False))
+    else:
+        tasks(api, "move", str(task["id"]), "blocked", "--reason", str(e)[-500:])
     return 0

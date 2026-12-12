@@ -95,13 +95,14 @@ class CompressTests(TestCase):
 
     # --- the steps, as the runner calls them (in the main checkout) ---
 
-    def prepare(self, tid, ok=True) -> str:
-        """The task to work (as the runner takes it) and its prepare; its input."""
+    def prepare(self, tid, block=False) -> str:
+        """The task to work (as the runner takes it) and its prepare; its input, or with block why it blocks."""
         if self.task(tid)["status"] == "open":
             self.echo("tasks", "move", str(tid), "work")
-        out = self.echo("compress", "step", "prepare", ok=ok, input=json.dumps(
-            {"task": self.task(tid), "deps": [], "message": "", "resume": False, "attempt": 1}))
-        return json.loads(out)["input"] if ok else out
+        answer = json.loads(self.echo("compress", "step", "prepare", input=json.dumps(
+            {"task": self.task(tid), "deps": [], "message": "", "resume": False, "attempt": 1})))
+        self.assertEqual("block" in answer, block, answer)
+        return answer["block"] if block else answer["input"]
 
     def finish(self, tid, answer: str, given: str | None = None) -> None:
         """The run's log holds `answer`, its prompt `given` (default: what prepare gives now); then its finish."""
@@ -283,7 +284,7 @@ class CompressTests(TestCase):
         self.set_in(slot, "Text here. Alpha.")
         [t] = self.tasks()
         self.holder().holder.write_text("", encoding="utf-8")  # damaged: it authorizes nothing
-        self.assertIn("cannot be read", self.prepare(t["id"], ok=False))
+        self.assertIn("cannot be read", self.prepare(t["id"], block=True))
         self.finish(t["id"], "<<<TEXT\ntext here\nTEXT>>>\n", given="")
         self.assertEqual(self.task(t["id"])["status"], "blocked")
         self.assertIn("release --slot", self.reason(t["id"]))

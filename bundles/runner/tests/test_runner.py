@@ -527,6 +527,23 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertIn("prepare step fake:step failed (boom): boom", got[0]["text"])  # the first line shows
         self.assertEqual(got[0]["kind"], "step-failed:prepare:fake:step")
 
+    def test_a_prepare_that_answers_block_blocks_the_task_with_no_echo_problem(self):
+        fake = unit_dir(self.tmp / "units", {
+            "name": "fake", "description": "a unit with a task type.", "api": 1, "requires": {"tasks": ">=1"},
+            "commands": {"step": "gone:step"},
+            "contrib": {"tasks:types": [{"id": "gone", "value": {"type": "gone", "command": "step"}}]}},
+            {"src/gone.py": "import json, sys\n\n\ndef step(api, argv):\n    sys.stdin.read()\n"
+                            "    print(json.dumps({'block': 'its checkout is gone: requeue it'}))\n    return 0\n"})
+        self.make(extra=[fake])
+        self.add("A", "--type", "gone")
+        self.tasks("release", "1")
+        self.run_once()
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.task(1)["status"], "blocked")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        self.assertEqual(next(e["reason"] for e in log if e["event"] == "blocked"), "its checkout is gone: requeue it")
+        self.assertEqual(self.problems("--echo"), [])  # the task's matter, not echo's failure
+
     def test_resume_past_the_cache_ttl_is_a_problem(self):
         self.add("A", "--field", "ttl=1m")
         chat = self.tmp / "chat.jsonl"

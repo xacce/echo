@@ -245,6 +245,9 @@ class Runner:
         chosen = json.loads(out) if out else {}
         if chosen.get("wait"):
             return self.wait(tid, chosen["wait"])
+        if chosen.get("block"):  # the step found the task cannot go on: the task's matter, not echo's failure
+            self.block(tid, str(chosen["block"])[-500:])
+            return True
         try:
             chain = agent_chain(self.api, task, chosen)
         except TaskError as e:  # nothing wrong with the task's work: it waits, open, until someone fixes the model

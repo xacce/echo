@@ -197,17 +197,36 @@ class Api:
     def python(self) -> str:
         return sys.executable
 
-    def command(self, unit: str, command: str, argv=(), build: Path | str | None = None) -> list[str]:
-        """The argv of a unit's command on this set or on `build`; run it with `env(build)` (spec/api.md)."""
+    def _worktree(self, root: Path | str | None) -> Path:
+        """The project root a child runs for: this one, or another worktree of this clone (a borrowed slot)."""
+        if root is None:
+            return self._rt.root
+        from .host import common_dir, git
+        root = Path(root)
+        try:
+            same = (root.is_dir() and Path(git(root, "rev-parse", "--show-toplevel")).resolve() == root.resolve()
+                    and common_dir(root).resolve() == Path(self._rt.common_dir).resolve())
+        except EchoError:
+            same = False
+        if not same:
+            raise EchoError(f"{root} is not a worktree of this clone ({self._rt.common_dir})")
+        return root
+
+    def command(self, unit: str, command: str, argv=(), build: Path | str | None = None,
+                root: Path | str | None = None) -> list[str]:
+        """The argv of a unit's command on this set or on `build`, for this worktree or `root` (another worktree of
+        this clone); run it with `env(build)` (spec/api.md)."""
         set_path, _ = self._rt.target(build)
-        return [*python_m("echo.boot"), str(self._rt.root), str(set_path), unit, command, *map(str, argv)]
+        return [*python_m("echo.boot"), str(self._worktree(root)), str(set_path), unit, command, *map(str, argv)]
 
     def run(self, unit: str, command: str, argv=(), build: Path | str | None = None,
-            **kw) -> subprocess.CompletedProcess:
-        """Another unit's command in a new process on this set or on `build` (spec/api.md)."""
+            root: Path | str | None = None, **kw) -> subprocess.CompletedProcess:
+        """Another unit's command in a new process on this set or on `build`, for this worktree or `root`
+        (spec/api.md)."""
+        argv = self.command(unit, command, argv, build, root)
         kw.setdefault("env", self.env(build))
-        kw.setdefault("cwd", self._rt.root)
-        return subprocess.run(self.command(unit, command, argv, build), **kw)
+        kw.setdefault("cwd", self._worktree(root))
+        return subprocess.run(argv, **kw)
 
     def detach(self, argv: list[str], cwd: Path | None = None, log: Path | None = None) -> str:
         """`argv` as a process that outlives this one and its session, on this set's environment; output appended

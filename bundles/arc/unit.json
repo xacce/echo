@@ -1,0 +1,15 @@
+{
+ "name": "arc",
+ "description": "ARC (auto revert check): runs given tests at a given commit on the slots tagged ARC and says per test whether it passed; a task of type arc waits for a request and hands its results to a callback.",
+ "api": 1,
+ "requires": {"catalog": ">=1", "runner": ">=1", "slots": ">=1", "tasks": ">=1", "tests": ">=1"},
+ "commands": {"request": "cli:request", "show": "cli:show", "list": "cli:list_", "serve": "cli:serve",
+              "tick": "cli:tick", "exec": "cli:exec_", "step": "cli:step"},
+ "contrib": {
+  "tasks:types": [{"id": "arc", "value": {"type": "arc", "command": "step", "own_model": true}}],
+  "runner:services": [{"id": "serve", "value": {"command": "serve"}}]
+ },
+ "data": {
+  "requests": {"scope": "clone", "format": 1}
+ }
+}

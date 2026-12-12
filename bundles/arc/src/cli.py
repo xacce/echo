@@ -1,0 +1,85 @@
+"""arc commands: python _echo/client/echo.py arc <command> [args].
+
+  request --commit C --id ID [--id ID ...] [--json]   queue a run; prints its number
+  show N                                             a request as JSON: state, slot, results
+  list [--json]                                      the requests, newest first
+  serve                                              the ARC system (runner:services keeps it running)
+  tick                                               one round of serve
+  exec N                                             a request's run (serve starts it)
+  step prepare|finish                                the steps of the task type arc (the runner calls them)
+"""
+import argparse
+import json
+import sys
+
+from . import arc
+
+
+def _parser(cmd: str) -> argparse.ArgumentParser:
+    return argparse.ArgumentParser(prog=f"arc {cmd}", description=arc.__doc__,
+                                   formatter_class=argparse.RawDescriptionHelpFormatter)
+
+
+def request(api, argv) -> int:
+    ap = _parser("request")
+    ap.add_argument("--commit", required=True)
+    ap.add_argument("--id", dest="ids", action="append", required=True)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    n = arc.request(api, a.commit, a.ids)
+    print(json.dumps(arc.load(api, n), ensure_ascii=False) if a.json else n)
+    return 0
+
+
+def show(api, argv) -> int:
+    ap = _parser("show")
+    ap.add_argument("n", type=int)
+    req = arc.load(api, ap.parse_args(argv).n)
+    if req is None:
+        raise arc.ArcError("no such request")
+    print(json.dumps(req, indent=1, ensure_ascii=False))
+    return 0
+
+
+def list_(api, argv) -> int:
+    ap = _parser("list")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    reqs = [r for n in reversed(arc.numbers(api)) if (r := arc.load(api, n))]
+    if a.json:
+        print(json.dumps(reqs, ensure_ascii=False))
+        return 0
+    for r in reqs:
+        where = f" slot {r['slot']}" if r["slot"] else ""
+        print(f"{r['id']}  {r['state']}{where}  {r['commit'][:10]}  {len(r['tests'])} tests  "
+              + (arc.summary(r) if r["state"] == "done" else (r.get("waits") or "")))
+    return 0
+
+
+def serve(api, argv) -> int:
+    _parser("serve").parse_args(argv)
+    return arc.serve(api)
+
+
+def tick(api, argv) -> int:
+    _parser("tick").parse_args(argv)
+    arc.tick(api)
+    return 0
+
+
+def exec_(api, argv) -> int:
+    ap = _parser("exec")
+    ap.add_argument("n", type=int)
+    return arc.execute(api, ap.parse_args(argv).n)
+
+
+def step(api, argv) -> int:
+    ap = _parser("step")
+    ap.add_argument("step", choices=["prepare", "finish"])
+    a = ap.parse_args(argv)
+    data = json.loads(sys.stdin.read())
+    if a.step == "prepare":
+        print(json.dumps(arc.prepare(api, data["task"]), ensure_ascii=False))
+    else:
+        arc.finish(api, data["task"])
+    return 0

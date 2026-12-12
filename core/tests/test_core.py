@@ -225,6 +225,29 @@ class ProjectTests(TestCase, Tmp):
         with self.assertRaisesRegex(EchoError, "core 000000000000 is not installed"):
             api.command("local", "where", build=other)
 
+    def test_a_child_runs_for_another_worktree_of_the_clone_only(self):
+        p = self.greeter()
+        p.write("_echo/local/src/where.py", "import os\nfrom pathlib import Path\n\ndef where(api, argv):\n"
+                                           "    print(api.project.root, Path.cwd())\n")
+        p.write("_echo/local/unit.json", json.dumps({"name": "local", "description": "x", "api": 1,
+                                                     "requires": {"greeter": ">=1"},
+                                                     "commands": {"where": "where:where"}}))
+        p.git("add", "-A")
+        p.git("commit", "-qm", "local")
+        other = p.tmp / "other-tree"
+        p.git("worktree", "add", "-q", "--detach", str(other))
+        api = p.api("local")
+        r = api.run("local", "where", root=other, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([Path(x).resolve() for x in r.stdout.split()], [other.resolve()] * 2)
+        (other / "sub").mkdir()
+        foreign = p.tmp / "foreign"
+        foreign.mkdir()
+        p.git("init", "-q", str(foreign))
+        for bad in (other / "sub", foreign, p.tmp / "gone"):
+            with self.assertRaisesRegex(EchoError, "is not a worktree of this clone"):
+                api.command("local", "where", root=bad)
+
     def test_a_machine_may_set_only_declared_keys(self):
         p = self.greeter()
         (p.home / "settings.json").write_text(json.dumps({"greeter": {"lang": "ru"}}), encoding="utf-8")

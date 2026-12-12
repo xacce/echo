@@ -1,3 +1,0 @@
-{
- "arc": {"script": "scripts/arc.py", "args": ["serve"]}
-}

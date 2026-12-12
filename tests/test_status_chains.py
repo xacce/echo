@@ -246,6 +246,14 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(self.card(data)["detail"], f"#{self.w} ждёт: claude: usage limit until {until}")
         self.assertIn(f"  -> held: #{self.w} waits: claude: usage limit until {until}", lines)
 
+    def test_a_limit_belongs_to_its_own_backend(self):
+        until = "2999-01-01T00:00:00+00:00"
+        waiting(self.repo, self.w, f"claude: usage limit until {until}")
+        limit(self.repo, "codex", until)  # another backend, the same reset time: not claude's
+        self.assertNotIn("usage limit", "\n".join(status(self.repo)[0]))
+        limit(self.repo, "claude", until)
+        self.assertIn(f"#{self.w} ждёт: claude: usage limit until {until}", self.card(status(self.repo)[1])["detail"])
+
     def test_a_prepare_wait_is_in_the_hold_too(self):
         waiting(self.repo, self.w, "all slots are taken")
         lines, _ = status(self.repo)
@@ -683,6 +691,38 @@ class ScopeAndHistoryTests(unittest.TestCase):
             self.assertEqual(len(data["runs"]), len(ids), "a slice over the limit lost runs")
         finally:
             conn.close()
+
+    def test_an_active_view_batches_its_reads(self):
+        repo = copy_of(self, self.template)
+        runner(repo)
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        conn = sqlite3.connect(repo / "_echo/tasks/tasks.db", timeout=20)
+        try:
+            with conn:
+                conn.executemany("INSERT INTO tasks (id, type, title, status, created, updated) "
+                                 "VALUES (?, 'work', ?, 'open', ?, ?)",
+                                 [(2000 + i, f"open {i}", now, now) for i in range(300)])
+        finally:
+            conn.close()
+        with tasks_source():
+            from tasks_lib.status import report
+            from tasks_lib.store import Store as TaskStore
+            store = TaskStore(repo, scoped=False)
+            try:
+                count = 0
+
+                def traced(sql: str) -> None:
+                    nonlocal count
+                    count += 1
+
+                store.db.set_trace_callback(traced)
+                reports = report(store, live={"alive": True, "runs": {}, "waiting": {}, "limits": {}})
+                store.db.set_trace_callback(None)
+                units = sum(len(r["items"]) for r in reports)
+                self.assertGreaterEqual(units, 300)  # 300 open tasks: one card each
+                self.assertLess(count, 40, f"{count} statements for 300 open units")
+            finally:
+                store.db.close()
 
     def test_a_broken_read_fails_closed_and_an_absent_legacy_table_does_not(self):
         repo = copy_of(self, self.template)

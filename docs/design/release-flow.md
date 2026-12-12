@@ -87,12 +87,13 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
   `--delete-branch`). gh's local delete of the chain's branch fails while the slot holds it: that failure alone is
   tolerated once the PR is merged, the merge's steps delete the branch; any other failure after the merge is not a
   refused merge but the note `cleanup`, and the merge's steps retry the deletion (5 attempts, then blocked; the merge
-  stands). The repository must allow merge commits (a repository setting), and "require linear history" must be off
-  on dev and on `chain/*` (the owner check's PR is merged into the chain first, in `accept`): the migration says so,
-  and such a refusal, like a permission or a review, goes to a person at once (blocked). A dev branch that requires
-  a merge queue refuses `--delete-branch` before merging (gh cannot do both): blocked at once for a person too. The
-  lock covers matt-flow's tasks only: a person merging into dev after the last fetch is closed by branch protection
-  ("require branches to be up to date"). Refused:
+  stands). The repository must allow merge commits (a repository setting), and before the next owner check
+  "require linear history" must be off and no merge queue required on dev and on `chain/*` (the owner check's PR is
+  merged into the chain first, in `accept`): the migration says so, and such a refusal, like a permission or a
+  review, goes to a person at once (blocked). A merge queue refuses `--delete-branch` before merging (gh cannot do
+  both), on a chain as well as on dev: blocked at once for a person too. The lock covers matt-flow's tasks only: a
+  person merging into dev after the last fetch is closed by branch protection ("require branches to be up to date").
+  Refused:
   closed, or a permission, review or base branch policy: blocked; dev moved with conflicts: back to the agent; else retried later without the agent
   (a script session, `merge_retry_seconds` times the attempts); 5 attempts, then blocked. After, each step once:
   `run tests merged CHAIN --into DEV [--conflicts]`, `echo:merged-dev CHAIN COMMIT` (the PR's merge commit from gh,
@@ -118,11 +119,12 @@ a bounded set of tests; the tests outside that set are picked by how long ago th
     and run after it; the rounds are counted, and blocked, on post-merge-tests.
   - `land` (no model, a script session): dev fetched once more (conflicts: back to merge-dev; moved cleanly: the
     tests run again first, an attempt), push, the merge commit with `--match-head-commit` and `--delete-branch`
-    (gh's local delete of the branch merge-dev's slot holds tolerated as above; a `chain/*` with linear history or a
-    dev with a merge queue refuses the merge for a person), the refusals and retries above (counted on land), then
-    merge-dev's slot freed, `run tests merged`, `echo:merged-dev`, the branch deleted (a failure of that deletion
-    reopens land for it). A land cut short or blocked runs again when moved to open, only what is left. Land is the
-    chain's root: `run tasks release <land id>`.
+    (gh's local delete of the branch merge-dev's slot holds tolerated as above; a dev with linear history or a merge
+    queue refuses the merge for a person, and a chain with either fails earlier, in `accept`), the refusals and
+    retries above (counted on land), then merge-dev's slot freed (a failure keeps it for the retry), `run tests
+    merged`, `echo:merged-dev`, the branch deleted (each ref only while it still points at the head the merge
+    landed; a failure reopens land for it). A land cut short or blocked runs again when moved to open, only what is
+    left. Land is the chain's root: `run tasks release <land id>`.
   - Chains planned before (no field `land`) keep their single merge-dev, which still does it all in its finish
     (`finish-merge` stays for it) and holds `dev` too.
 

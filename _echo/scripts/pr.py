@@ -95,6 +95,20 @@ def mark(branch: str) -> str:
     return f"<!-- echo-pr: branch={branch} -->"
 
 
+def slot_reservation(top: Path) -> dict:
+    """The reservation the PR is opened from, for `echo:post-pr`: a delayed release must not free the next owner's
+    slot. Empty for an ordinary checkout, an older core or an unreadable holder (`after_pr` says so then)."""
+    try:
+        from echo_lib import slots
+        slot = slots.containing(top)
+        if slot is None:
+            return {}
+        ident = slot.identity(slot.read())
+        return {"ECHO_SLOT_EXPECT": ident} if ident else {}
+    except Exception:  # noqa: BLE001 - the PR still opens; post-pr refuses to guess without the id
+        return {}
+
+
 def run_trigger(top: Path, trigger: str, env: dict) -> list[str]:
     from echo_lib import triggers
     from echo_lib.project import Project
@@ -176,7 +190,7 @@ def open_pr(cwd: Path, title: str, body: str, draft: bool, into: str | None = No
         raise PrError(f"PR not created: {(r.stderr or r.stdout).strip()}")
     url = r.stdout.strip()
     print(url)
-    errors = run_trigger(top, "echo:post-pr", {**env, "ECHO_PR_URL": url})
+    errors = run_trigger(top, "echo:post-pr", {**env, "ECHO_PR_URL": url, **slot_reservation(top)})
     if errors:
         raise PrError("PR opened, but echo:post-pr failed:\n\n" + "\n\n".join(errors))
     return 0

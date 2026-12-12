@@ -2,7 +2,9 @@
 `hint`, ... are aliases of `run catalog prompt`, ...
 """
 import argparse
+import contextlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -134,6 +136,34 @@ def _skill(proj, args) -> None:
             print(f"{name}  [{where}]  {skills.description(proj, name)}")
 
 
+def _slots():
+    """echo_lib.slots, or None on a core that predates it."""
+    try:
+        from echo_lib import slots
+        return slots
+    except ImportError:
+        return None
+
+
+@contextlib.contextmanager
+def _write_guard(proj):
+    """A knowledge write holds the guard of the slot its checkout is in, and refuses when the slot no longer holds the
+    reservation the write was queued for (ECHO_SLOT_EXPECT). An interactive write in a free slot is allowed but binds
+    nothing. On a core without echo_lib.slots a slot write is refused: an old release cannot see the guard."""
+    slots = _slots()
+    if slots is None:
+        top = gitinfo.worktree(proj.root)
+        if top.name.isdigit() and top.parent.name.endswith(".slots"):
+            raise EchoError("a write in a slot needs echo_lib.slots: `python echo.py install <project>` first")
+        yield
+        return
+    try:
+        with slots.write_guard(proj.root, os.environ.get(slots.EXPECT_ENV) or None):
+            yield
+    except (slots.Stale, slots.Unverifiable) as e:
+        raise EchoError(str(e)) from None
+
+
 def run(proj, args) -> int:
     if args.cmd == "validate":
         errs = validate(proj, args.files or None)
@@ -169,14 +199,17 @@ def run(proj, args) -> int:
             print(f"echo: git hooks not installed ({', '.join(missing)}): run `python _echo/echo.py trigger install`",
                   file=sys.stderr)
     elif args.cmd == "new":
-        for path in changes.new_file(proj, args.area, args.tag, args.file):
-            print(path)
+        with _write_guard(proj):
+            for path in changes.new_file(proj, args.area, args.tag, args.file):
+                print(path)
     elif args.cmd == "set":
         text = source.text_for(proj.root, args.text, args.local)
-        changes.set_text(proj, args.area, args.tag, text, ref=args.ref, file=args.file)
+        with _write_guard(proj):
+            changes.set_text(proj, args.area, args.tag, text, ref=args.ref, file=args.file)
         print(f"set {args.area}" + (f"/{args.tag}" if args.tag else ""))
     elif args.cmd == "unset":
-        changes.unset_text(proj, args.area, args.tag, ref=args.ref, file=args.file)
+        with _write_guard(proj):
+            changes.unset_text(proj, args.area, args.tag, ref=args.ref, file=args.file)
     elif args.cmd == "skill":
         _skill(proj, args)
     elif args.cmd == "hint":

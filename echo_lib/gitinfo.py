@@ -85,7 +85,8 @@ def worktree(start: Path | None = None) -> Path:
     return Path(top) if top else start
 
 
-def _same(a: Path, b: Path) -> bool:
+def same_path(a: Path, b: Path) -> bool:
+    """Whether two paths name the same directory (git prints long names where a temp dir may be short)."""
     try:
         return os.path.samefile(a, b)
     except OSError:
@@ -100,7 +101,7 @@ def project_root(start: Path | None = None) -> Path:
     ECHO_PROJECT inherited from another process is ignored: it names a directory that is not this one."""
     start = Path(start) if start is not None else Path.cwd()
     given = os.environ.get("ECHO_PROJECT")
-    if given and _same(Path(given), start):
+    if given and same_path(Path(given), start):
         return Path(given).resolve()
     if (start / "_echo" / "echo.py").exists():
         return start.resolve()

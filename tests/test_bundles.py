@@ -211,6 +211,26 @@ class ProjectInstallTests(unittest.TestCase):
         self.assertEqual(len(triggers.load(proj)), 10)
         self.assertEqual(triggers.run(proj, "git:pre-commit", []), [])
 
+    def test_a_selective_upgrade_refuses_an_incompatible_pair(self):
+        """catalog 15 beside compress 12, or compress 13 beside slots 17, would read the parent or release without
+        the guard: the upgrade refuses to leave them apart."""
+        repo = make_git_dir(self)
+        install(SOURCE, repo, ["compress", "slots"])
+        record = bundles.load_record(Project(repo))
+        record["compress"]["version"] = "12"
+        (repo / "_echo/bundles.json").write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaisesRegex(bundles.BundleConflict, "compress 13"):
+            bundles.upgrade(Project(repo), SOURCE / "bundles", ["catalog"])
+        record["compress"]["version"] = version("compress")
+        record["slots"]["version"] = "17"
+        (repo / "_echo/bundles.json").write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaisesRegex(bundles.BundleConflict, "slots 18"):
+            bundles.upgrade(Project(repo), SOURCE / "bundles", ["compress"])
+        record["slots"]["version"] = version("slots")
+        (repo / "_echo/bundles.json").write_text(json.dumps(record), encoding="utf-8")
+        self.assertEqual(bundles.upgrade(Project(repo), SOURCE / "bundles", ["compress", "slots"]),
+                         ["everything is up to date"])
+
 
 if __name__ == "__main__":
     unittest.main()

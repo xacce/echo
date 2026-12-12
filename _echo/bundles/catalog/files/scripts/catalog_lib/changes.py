@@ -16,6 +16,25 @@ from .knowledge import (HEADER_RE, KnowledgeFile, Section, knowledge_files, lega
 from .validate import validate_files
 
 
+def _compress_current(project) -> bool:
+    """Whether the installed compress understands the project handoff (>= 13). An older compress resolves its project
+    from the git toplevel, so firing it from a nested `--root child` would queue the parent's knowledge: say so and
+    refuse the trigger, never queue work for the wrong checkout."""
+    rec = load_record(project)
+    c = rec.get("compress")
+    if not c:
+        return True
+    try:
+        version = tuple(int(x) for x in str(c.get("version", "0")).split("."))
+    except ValueError:
+        version = (0,)
+    if version >= (13,):
+        return True
+    print(f"warning: compress {c.get('version')} is older than this catalog: its knowledge-changed trigger reads the "
+          "parent checkout, so this change is not compressed; upgrade compress first", file=sys.stderr)
+    return False
+
+
 def _rel(project, path: Path) -> str:
     return path.relative_to(project.root).as_posix()
 
@@ -175,6 +194,8 @@ def set_text(project, area: str, tag: str | None, text: str, ref: str | None = N
     _write(project, changed)
     build(project)
     records.apply_ref(project, ref, f"set {area}" + (f" / {tag}" if tag else ""))
+    if not _compress_current(project):
+        return
     from echo_lib import triggers
     for e in triggers.run(project, "echo:knowledge-changed", [area, tag or "", _rel(project, kf.path), ref or ""]):
         print(f"warning: {e}", file=sys.stderr)

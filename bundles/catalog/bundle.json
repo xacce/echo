@@ -32,5 +32,8 @@
    "scripts/catalog.py",
    "bundles-changed"
   ]
- ]
+ ],
+ "requires": {
+  "compress": "13"
+ }
 }

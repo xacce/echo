@@ -38,7 +38,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]  # _echo/ for echo_lib, scripts/ fo
 
 from catalog_lib import changes, search  # noqa: E402
 from catalog_lib.knowledge import parse_md  # noqa: E402
-from echo_lib import gitinfo  # noqa: E402
+from echo_lib import bundles, gitinfo  # noqa: E402
 from echo_lib.errors import EchoError  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
 from tasks_lib.store import TaskError  # noqa: E402  (bundle tasks, through runner)
@@ -68,58 +68,94 @@ def project_of(fields: dict) -> Project:
 
 
 def unverifiable(root: Path, why: Exception | str) -> str:
-    return (f"the slot reservation of {root} cannot be read ({why}). Nothing is read or written there; reserve the "
-            "slot again (`python _echo/echo.py run slots release` if it is stuck, then `reserve`) and requeue the "
+    return (f"the slot reservation of {root} cannot be read ({why}). Nothing is read or written there; recover it "
+            "with `python _echo/echo.py run slots release --slot N --force`, then reserve the slot and requeue the "
             "compression in it")
 
 
+def _version(text: str) -> tuple[int, ...]:
+    try:
+        return tuple(int(x) for x in str(text).split("."))
+    except ValueError:
+        return (0,)
+
+
+def _capable(slot, data: dict) -> bool:
+    """Whether the slot's manager can see the guard: a current holder says so itself; an older holder needs a slots
+    bundle that is new enough (otherwise its release detaches without the guard)."""
+    if isinstance(data.get("guard"), int) and data["guard"] >= 1:
+        return True
+    try:
+        rec = bundles.load_record(Project(slot.main))
+    except (OSError, ValueError, EchoError):
+        return False
+    return _version(rec.get("slots", {}).get("version", "0")) >= (18,)
+
+
+def _check(slot, data: dict | None, want: str | None) -> str | None:
+    """Validate the holder a task binds to (want None: a job being queued) or must still find."""
+    if data is not None and not _capable(slot, data):
+        raise Failed(f"slot {slot.number} is held by a slots bundle older than this compress: its release does not "
+                     "take the reservation guard. Upgrade slots from every branch, then requeue the compression")
+    now = slot.identity(data)
+    if want is None:
+        if data is None:
+            raise Failed(f"slot {slot.number} is free: reserve it (`python _echo/echo.py run slots reserve ...`) "
+                         "before compressing its knowledge")
+        return now
+    if data is None:
+        raise Failed(f"slot {slot.number} is free now: the text this task was queued for is not there any more. "
+                     "Requeue the compression in the checkout that holds it now")
+    if want != now:
+        raise Failed(f"slot {slot.number} holds another reservation now: the text this task was queued for is not "
+                     "there any more. Requeue the compression in the checkout that holds it now")
+    return now
+
+
 @contextlib.contextmanager
-def _guarded(slot):
-    """The slot's guard, with a busy slot said as the task's failure (the runner blocks it with the reason)."""
+def _slot_held(where: Path, want: str | None):
+    """The slot the checkout of `where` belongs to (a project nested in a slot belongs to that slot), its guard held
+    for the read, and the validated identity. None for an ordinary checkout. Raises Failed."""
+    try:
+        slot = slotstate.containing(where)
+    except slotstate.Unverifiable as e:
+        raise Failed(unverifiable(where, e)) from None
+    if slot is None:
+        yield None, None
+        return
     try:
         with slotstate.guard(slot):
-            yield slot
+            data = slot.read()
+            yield slot, _check(slot, data, want)
     except EchoError as e:
         raise Failed(str(e)) from None
 
 
 @contextlib.contextmanager
 def binding(proj: Project, writes: bool):
-    """The fields that tie a task to `proj`, with the slot's guard held across the caller's initial read: the
-    reservation and what is read under it belong to one task. Yields (facts, slot); a result-only task needs no
-    checkout and is never bound. A file job in a free slot, or in a slot whose reservation cannot be read, is
-    refused: it would run against text nobody can name."""
+    """The fields that tie a task to `proj`, with the guard of the slot its checkout is in held across the caller's
+    initial read: the reservation and what is read under it belong to one task. Yields (facts, slot); a result-only
+    task needs no checkout and is never bound. A file job in a free slot, or in a slot whose reservation cannot be
+    read or whose manager is too old, is refused."""
     facts = {"worktree": str(proj.root)}
     if not writes:
         yield facts, None
         return
-    try:
-        slot = slotstate.slot_of(proj.root)
-    except slotstate.Unverifiable as e:
-        raise Failed(unverifiable(proj.root, e)) from None
-    if slot is None:
-        yield facts, None
-        return
-    with _guarded(slot):
-        try:
-            data = slot.read()
-        except slotstate.Unverifiable as e:
-            raise Failed(unverifiable(proj.root, e)) from None
-        if data is None:
-            raise Failed(f"slot {slot.number} is free: reserve it (`python _echo/echo.py run slots reserve ...`) "
-                         "before compressing its knowledge")
-        facts["reservation"] = slot.identity(data)
+    with _slot_held(proj.root, None) as (slot, ident):
+        if slot is not None:
+            facts["reservation"] = ident
         yield facts, slot
 
 
 @contextlib.contextmanager
 def held(fields: dict, writes: bool):
-    """A queued task's project with the slot's guard held and its reservation verified, for every read and write the
-    caller does. Yields (proj, slot); raises Failed with how to requeue when the checkout is gone, the slot is free
-    or re-reserved, or the reservation cannot be read. A result-only task needs no checkout and skips all of it."""
+    """A queued task's project with its slot's guard held and reservation verified for the caller's reads; after the
+    read the writer takes the guard itself (a `set` child). Yields (proj, slot, reservation); a result-only task
+    needs no checkout. Raises Failed with how to requeue when the checkout is gone, the slot is free or re-reserved,
+    or the reservation cannot be read."""
     proj = project_of(fields)
     if not writes:
-        yield proj, None
+        yield proj, None, None
         return
     root = fields.get("worktree")
     if not root:
@@ -131,31 +167,11 @@ def held(fields: dict, writes: bool):
         raise Failed(f"the checkout this task belongs to is gone ({where}). Requeue the compression where the text "
                      "is now")
     want = fields.get("reservation")
-    try:
-        slot = slotstate.slot_of(where)
-    except slotstate.Unverifiable as e:
-        raise Failed(unverifiable(where, e)) from None
-    if slot is None:
-        if want:
+    with _slot_held(where, want) as (slot, ident):
+        if slot is None and want:
             raise Failed(f"{where} was a slot when this task was queued, but it is an ordinary checkout now. Requeue "
                          "the compression in the checkout that holds the text")
-        yield proj, None
-        return
-    with _guarded(slot):
-        try:
-            data = slot.read()
-        except slotstate.Unverifiable as e:
-            raise Failed(unverifiable(where, e)) from None
-        if data is None:
-            raise Failed(f"slot {slot.number} is free now: the text this task was queued for is not there any more. "
-                         "Requeue the compression in the checkout that holds it now")
-        if not want:
-            raise Failed(f"slot {slot.number}: this task carries no reservation (an older compress queued it). "
-                         "Requeue it in the slot that holds the text")
-        if want != slot.identity(data):
-            raise Failed(f"slot {slot.number} holds another reservation now: the text this task was queued for is "
-                         "not there any more. Requeue the compression in the checkout that holds it now")
-        yield proj, slot
+        yield proj, slot, ident
 
 
 def writes_files(task: dict) -> bool:
@@ -164,17 +180,16 @@ def writes_files(task: dict) -> bool:
     return task["type"] == "keys" or "file" in task["fields"] or bool(task["fields"].get("then"))
 
 
-def echo(*args: str, compressed: bool = False, root: Path | None = None, guarded: Path | None = None) -> str:
+def echo(*args: str, compressed: bool = False, root: Path | None = None, expect: str | None = None) -> str:
     """An echo command in the task's project. `--root` names it explicitly: a nested project's follow-up command must
-    not fall back to the git toplevel it lives in. `guarded` says this process holds that slot's guard (a finish's
-    child `set`), so the trigger it fires knows the holder cannot change."""
+    not fall back to the git toplevel it lives in. `expect` is the reservation a write must still find; the writer
+    takes the slot's guard itself, so a writer outliving this process still holds the slot."""
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", **({COMPRESSED: "1"} if compressed else {})}
-    guard_env = getattr(slotstate, "GUARD_ENV", "ECHO_SLOT_GUARD")
-    for k in ("ECHO_TASK_SCOPE", "ECHO_ROOT", "ECHO_PROJECT", guard_env):
+    for k in ("ECHO_TASK_SCOPE", "ECHO_ROOT", "ECHO_PROJECT", slotstate.GUARD_ENV, slotstate.EXPECT_ENV):
         env.pop(k, None)
     where = root or project().root
-    if guarded is not None:
-        env[guard_env] = str(guarded)
+    if expect is not None:
+        env[slotstate.EXPECT_ENV] = str(expect)
     r = subprocess.run([sys.executable, str(HERE.parent / "echo.py"), "--root", str(where), *args], cwd=where,
                        capture_output=True, text=True, encoding="utf-8", env=env)
     if r.returncode != 0:
@@ -274,7 +289,7 @@ def prepare(task: dict) -> dict:
     f = task["fields"]
     writes = writes_files(task)
     # the guard is held only around the reads the task is bound to; the model's work needs no slot
-    with held(f, writes) as (proj, _slot):
+    with held(f, writes) as (proj, _slot, _ident):
         if knowledge_task(task):
             text = file_text(proj, f["file"], f["area"], f["tag"])
             prompt = (PROMPTS / "compress.md").read_text(encoding="utf-8") + SPLIT + text
@@ -299,10 +314,10 @@ def finish(task: dict, run: dict) -> None:
     tid = str(task["id"])
     f = task["fields"]
     try:
-        # one guard around the reservation check, the comparison and every write: release waits, so the text read
-        # and the text written are the same reservation's (a plain result-only task binds nothing)
-        with held(f, writes_files(task)) as (proj, _slot):
-            if task["type"] == "compress":
+        if task["type"] == "compress":
+            # the guard holds for the comparison; each write then takes it itself with the expected reservation, so a
+            # writer that outlives this process still holds the slot and a re-reserved slot refuses the write
+            with held(f, writes_files(task)) as (proj, _slot, ident):
                 m = re.findall(r"<<<TEXT\n(.*?)\nTEXT>>>", log_of(run), re.S)
                 if not m:
                     raise Failed("the model gave no <<<TEXT block (see the run log)")
@@ -316,25 +331,27 @@ def finish(task: dict, run: dict) -> None:
                         name = Path(f["file"]).relative_to("_echo/knowledge").as_posix()
                         then = [["set", f["area"], "{text}", "--file", name, "--ref", f"compress:{tid}"]
                                 + (["--tag", f["tag"]] if f["tag"] else [])]
-                for cmd in then:
-                    echo(*[a.replace("{text}", text) for a in cmd], compressed=True, root=proj.root, guarded=proj.root)
-                tasks("move", tid, "done")
-                return
+            for cmd in then:
+                echo(*[a.replace("{text}", text) for a in cmd], compressed=True, root=proj.root, expect=ident)
+            tasks("move", tid, "done")
+            return
+        with held(f, True) as (proj, _slot, _ident):
             given = Path(run["log"]).with_suffix(".prompt.md").read_text(encoding="utf-8").split("\ntext:\n", 1)[1]
             got = search.parse_keys(log_of(run))
             if not got:
                 raise Failed("the model gave no <<<KEYS block (see the run log)")
             if search.section_text(proj, f["area"], f["tag"]) == given:  # else a newer keys task does it
                 search.save_keys(proj, f["area"], f["tag"], given, got)
-            tasks("section", tid, "result", ", ".join(got))
-            tasks("move", tid, "done")
+        tasks("section", tid, "result", ", ".join(got))
+        tasks("move", tid, "done")
     except Failed as e:
         tasks("move", tid, "blocked", "--reason", str(e)[-500:])
 
 
 def main(argv: list[str]) -> int:
     if (not hasattr(gitinfo, "worktree") or not hasattr(gitinfo, "project_root") or slotstate is None
-            or not hasattr(slotstate, "guard")):  # a bundle newer than the core: say what to do, never a traceback
+            or not hasattr(slotstate, "guard") or not hasattr(slotstate, "containing")
+            or not hasattr(slotstate, "write_guard")):  # a bundle newer than the core: say how to update it
         print("echo's core is older than this bundle: `python echo.py install <project>` first, then "
               "`python _echo/echo.py bundle upgrade`", file=sys.stderr)
         return 1

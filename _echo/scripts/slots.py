@@ -162,17 +162,20 @@ class Repo:
         return self.state / f"{n}.ready"
 
     def holder(self, n: int) -> dict | None:
-        p = self.lock(n)
-        if not p.exists():
-            return None
-        try:  # a holder caught mid-write (an older reserve) reads as nobody: `release` refuses it, fail-closed
-            return json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
+        """The slot's validated reservation, or None when it is free; SlotError when it is unreadable."""
+        try:
+            return self.slot_state(n).read()
+        except slotstate.Unverifiable as e:
+            raise SlotError(str(e)) from None
 
     def slot_state(self, n: int):
         """The shared reservation object of slot `n` (its holder and its interprocess guard)."""
+        if slotstate is None or not hasattr(slotstate, "Slot"):
+            raise SlotError("echo's core is older than this slots bundle: `python echo.py install <project>` first")
         return slotstate.Slot(self.path(n), n, self.main, self.state.parent)
+
+    def preparing(self, n: int) -> Path:
+        return self.state / f"{n}.preparing"
 
     def has_origin(self) -> bool:
         return "origin" in git("remote", cwd=self.main).split()
@@ -195,8 +198,9 @@ class Repo:
         lines = git("worktree", "list", "--porcelain", cwd=self.main).splitlines()
         return {Path(l.split(" ", 1)[1]).resolve() for l in lines if l.startswith("worktree ")}
 
-    def ensure(self, n: int, base: str) -> Path:
-        """The slot's worktree, made and prepared (its `echo:slot-created` scripts passed) if it is not yet."""
+    def ensure(self, n: int, base: str, prepare: bool = True) -> Path:
+        """The slot's worktree, made if it is not, and prepared (its `echo:slot-created` scripts passed) when asked.
+        `prepare=False` lets the caller keep its triggers out of the guard."""
         p = self.path(n)
         if p.resolve() not in self.worktrees():
             if p.exists():
@@ -205,7 +209,7 @@ class Repo:
             self.root.mkdir(parents=True, exist_ok=True)
             git("worktree", "add", "-q", "--detach", str(p), base, cwd=self.main)
         self.write_local(n)
-        if not self.ready(n).exists():
+        if prepare and not self.ready(n).exists():
             self.prepare(n)
         return p
 
@@ -216,18 +220,30 @@ class Repo:
         local.ensure(Project(self.path(n)))
 
     def prepare(self, n: int) -> None:
+        """Run `echo:slot-created`; the `preparing` marker keeps a reserve or a second prepare off the slot while it
+        runs, and the trigger runs outside the guard so a hook may write the slot (the writer takes the guard)."""
         self.ready(n).unlink(missing_ok=True)
-        errors = self.run_trigger(n, "echo:slot-created")
-        if errors:
-            raise Unprepared(f"slot {n} is not prepared, echo:slot-created failed:\n" + "\n".join(errors))
         self.state.mkdir(parents=True, exist_ok=True)
+        marker = self.preparing(n)
+        marker.write_text("", encoding="utf-8")
+        try:
+            errors = self.run_trigger(n, "echo:slot-created")
+            if errors:
+                raise Unprepared(f"slot {n} is not prepared, echo:slot-created failed:\n" + "\n".join(errors))
+        finally:
+            marker.unlink(missing_ok=True)
         self.ready(n).write_text("", encoding="utf-8")
 
-    def run_trigger(self, n: int, trigger: str, task: str = "", branch: str = "") -> list[str]:
+    def run_trigger(self, n: int, trigger: str, task: str = "", branch: str = "",
+                    reservation: str = "") -> list[str]:
         from echo_lib import triggers
         from echo_lib.project import Project
         os.environ.update({"ECHO_SLOT": str(n), "ECHO_SLOT_PATH": str(self.path(n)), "ECHO_MAIN_PATH": str(self.main),
                            "ECHO_TASK": task, "ECHO_BRANCH": branch})
+        for name in (slotstate.GUARD_ENV, slotstate.EXPECT_ENV):
+            os.environ.pop(name, None)  # this trigger is not under the guard: a nested writer takes it itself
+        if reservation:
+            os.environ[slotstate.EXPECT_ENV] = reservation
         return triggers.run(Project(self.path(n)), trigger, [])
 
     def scripts(self) -> list[str]:
@@ -271,16 +287,34 @@ def init(repo: Repo) -> None:
 def prepare(repo: Repo, only: int | None) -> None:
     failed = []
     for n in [only] if only else range(1, repo.count() + 1):
-        if repo.holder(n) is not None:
-            if only:
-                raise SlotError(f"slot {n} is reserved; prepare it when it is free")
-            print(f"slot {n}: reserved, skipped")
-            continue
         if repo.path(n).resolve() not in repo.worktrees():
             print(f"slot {n}: not created, `init` makes it")
             continue
+        slot = repo.slot_state(n)
         try:
-            repo.prepare(n)
+            with slot.locked(wait=0):  # claim the preparation; a hook it runs writes the slot under its own guard
+                h = slot.read()  # SlotError/Unverifiable below
+                if h is not None:
+                    if only:
+                        raise SlotError(f"slot {n} is reserved; prepare it when it is free")
+                    print(f"slot {n}: reserved, skipped")
+                    continue
+                if repo.preparing(n).exists():
+                    print(f"slot {n}: being prepared, skipped")
+                    continue
+                repo.state.mkdir(parents=True, exist_ok=True)
+                repo.preparing(n).write_text("", encoding="utf-8")
+        except slotstate.Unverifiable as e:
+            msg = f"slot {n}: {e}; `run slots release --slot {n} --force` recovers it"
+            if only:
+                raise SlotError(msg) from None
+            print(msg)
+            continue
+        except EchoError:
+            print(f"slot {n}: busy, skipped")
+            continue
+        try:
+            repo.prepare(n)  # the marker is already set; `prepare` runs the triggers outside the guard
             print(f"slot {n}: prepared")
         except Unprepared as e:
             failed.append(str(e))
@@ -312,14 +346,25 @@ def suspended_chains(repo: Repo) -> dict[int, list[int]]:
 
 
 def status(repo: Repo) -> None:
-    named = any(h and TASK_ID_RE.match(h["task"]) for h in (repo.holder(n) for n in range(1, repo.count() + 1)))
+    holders = {}
+    for n in range(1, repo.count() + 1):
+        try:
+            holders[n] = repo.holder(n)
+        except SlotError as e:
+            holders[n] = e
+    named = any(h and not isinstance(h, SlotError) and TASK_ID_RE.match(h["task"]) for h in holders.values())
     suspended = suspended_chains(repo) if named else {}  # no process for slots no task of the task system holds
     tags = repo.tags()
     for n in range(1, repo.count() + 1):
-        h = repo.holder(n)
+        h = holders[n]
         where = repo.path(n) if repo.path(n).exists() else "(not created)"
-        who = f"reserved: {h['task']} on {h['branch']} since {h['time']}" if h else "free"
-        m = TASK_ID_RE.match(h["task"]) if h else None
+        if isinstance(h, SlotError):
+            who = f"reservation unreadable ({h}); `run slots release --slot {n} --force` recovers it"
+        elif h:
+            who = f"reserved: {h['task']} on {h['branch']} since {h['time']}"
+        else:
+            who = "free"
+        m = TASK_ID_RE.match(h["task"]) if h and not isinstance(h, SlotError) else None
         if m and int(m.group(1)) in suspended:
             who += ", held by suspended chain " + " ".join(f"#{r}" for r in suspended[int(m.group(1))])
         if repo.path(n).exists() and not repo.ready(n).exists():
@@ -339,9 +384,38 @@ def chosen_tag(tag: str | None) -> str:
 def none_free(repo: Repo, tag: str, numbers: list[int], why: str) -> SlotError:
     if not numbers:
         return SlotError(f"no slot has the tag {tag} (`run slots tags {tag} SLOTS` gives it some)")
-    taken = ", ".join(f"{n}: {h['task']}" for n in numbers if (h := repo.holder(n)))
+
+    def taken(n: int) -> str | None:
+        try:
+            h = repo.holder(n)
+        except SlotError:
+            return "unreadable"
+        return h["task"] if h else None
+
+    taken_by = ", ".join(f"{n}: {t}" for n in numbers if (t := taken(n)))
     of = "" if tag == WORK_TAG else f" of the tag {tag}"
-    return SlotError(f"all slots{of} are taken, the task cannot start now" + (f" ({taken})" if taken else "") + why)
+    return SlotError(f"all slots{of} are taken, the task cannot start now"
+                     + (f" ({taken_by})" if taken_by else "") + why)
+
+
+def _rollback(repo: Repo, slot, ident: str, branch: str = "", delete_branch: bool = False) -> None:
+    """Undo a reservation only while the holder still holds `ident`: a nested writer may still own it."""
+    try:
+        with slot.locked():
+            try:
+                data = slot.read()
+            except slotstate.Unverifiable:
+                return  # damaged: leave it for `release --force`
+            if slot.identity(data) != ident:
+                return
+            path = repo.path(slot.number)
+            if path.exists():
+                git("switch", "-q", "--detach", cwd=path, check=False)
+                if delete_branch and branch:
+                    git("branch", "-q", "-D", branch, cwd=path, check=False)
+            repo.lock(slot.number).unlink(missing_ok=True)
+    except EchoError:
+        pass  # a writer holds it: its own rollback or a later release settles it
 
 
 def reserve(repo: Repo, task: str, branch: str | None, base_branch: str | None = None,
@@ -368,48 +442,43 @@ def reserve(repo: Repo, task: str, branch: str | None, base_branch: str | None =
     skipped, numbers = [], repo.numbers(tag)
     for n in numbers:
         slot = repo.slot_state(n)
+        info = {"guard": 1, "id": slotstate.new_id(), "task": task, "branch": branch, "base": base,
+                "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         try:
-            with slot.locked():  # a compression in the slot reads its holder under it: the switch waits for it
-                if repo.lock(n).exists():
+            with slot.locked(wait=0):  # a busy candidate is skipped, never waited for while a later one is free
+                if repo.preparing(n).exists():
+                    skipped.append(f"slot {n} is being prepared")
                     continue
-                info = {"id": slotstate.new_id(), "task": task, "branch": branch, "base": base,
-                        "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-                # the holder holds the whole reservation before any slow step, and the guard keeps readers out
-                try:
-                    fd = os.open(repo.lock(n), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                except FileExistsError:
+                if not slot.claim(info):
                     continue
-                try:
-                    os.write(fd, json.dumps(info).encode("utf-8"))
-                finally:
-                    os.close(fd)
-                try:
-                    path = repo.ensure(n, base)
-                    if _dirty(path):
-                        raise Unprepared(f"slot {n} has uncommitted changes")
-                    if remote:
-                        git("switch", "-q", "-C", branch, f"origin/{branch}", cwd=path)
-                    elif local:
-                        git("switch", "-q", branch, cwd=path)
-                    else:
-                        git("switch", "-q", "-c", branch, base, cwd=path)
-                    if base_branch:
-                        git("config", f"branch.{branch}.echo-base", base_branch, cwd=path)
-                except SlotError as e:
-                    repo.lock(n).unlink(missing_ok=True)
-                    if isinstance(e, Unprepared):
-                        skipped.append(str(e))
-                        continue
-                    raise
-                errors = repo.run_trigger(n, "echo:slot-reserved", task, branch)
-                if errors:
-                    git("switch", "-q", "--detach", cwd=path)
-                    if not local:
-                        git("branch", "-q", "-D", branch, cwd=path)
-                    repo.lock(n).unlink(missing_ok=True)
-                    raise SlotError(f"slot {n} not reserved, echo:slot-reserved failed:\n" + "\n".join(errors))
-        except EchoError as e:  # the guard is busy: another reserve, release or compression holds the slot
-            raise SlotError(str(e)) from None
+        except EchoError:
+            skipped.append(f"slot {n} is busy")
+            continue
+        # the triggers run outside the guard: a hook that writes the slot takes the guard itself with this id
+        try:
+            path = repo.ensure(n, base, prepare=False)
+            if not repo.ready(n).exists():
+                repo.prepare(n)
+            if _dirty(path):
+                raise Unprepared(f"slot {n} has uncommitted changes")
+            if remote:
+                git("switch", "-q", "-C", branch, f"origin/{branch}", cwd=path)
+            elif local:
+                git("switch", "-q", branch, cwd=path)
+            else:
+                git("switch", "-q", "-c", branch, base, cwd=path)
+            if base_branch:
+                git("config", f"branch.{branch}.echo-base", base_branch, cwd=path)
+        except SlotError as e:
+            _rollback(repo, slot, info["id"], branch, delete_branch=not local)
+            if isinstance(e, Unprepared):
+                skipped.append(str(e))
+                continue
+            raise
+        errors = repo.run_trigger(n, "echo:slot-reserved", task, branch, reservation=info["id"])
+        if errors:
+            _rollback(repo, slot, info["id"], branch, delete_branch=not local)
+            raise SlotError(f"slot {n} not reserved, echo:slot-reserved failed:\n" + "\n".join(errors))
         print(f"reserved slot {n} for {task}: branch {branch} "
               + (f"continued from origin/{branch}" if remote else "continued" if local else f"from {base}"))
         print(f"work only in: {path}")
@@ -427,74 +496,99 @@ def borrow(repo: Repo, task: str, commit: str, tag: str = WORK_TAG) -> None:
         if path.resolve() not in trees or not repo.ready(n).exists():
             continue
         slot = repo.slot_state(n)
+        info = {"guard": 1, "id": slotstate.new_id(), "task": task, "branch": "", "base": commit,
+                "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         try:
-            with slot.locked():
-                if repo.lock(n).exists():
+            with slot.locked(wait=0):
+                if repo.preparing(n).exists():
+                    continue
+                if not slot.claim(info):  # claim before switching: no two borrows switch the same tree
                     continue
                 if _dirty(path) or subprocess.run(["git", "switch", "-q", "--detach", commit], cwd=path,
                                                   capture_output=True).returncode != 0:
-                    continue
-                info = {"id": slotstate.new_id(), "task": task, "branch": "", "base": commit,
-                        "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-                try:
-                    fd = os.open(repo.lock(n), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                except FileExistsError:
-                    continue
-                try:
-                    os.write(fd, json.dumps(info).encode("utf-8"))
-                finally:
-                    os.close(fd)
-                errors = repo.run_trigger(n, "echo:slot-reserved", task, "")
-                if errors:
                     repo.lock(n).unlink(missing_ok=True)
                     continue
-        except EchoError as e:
-            raise SlotError(str(e)) from None
+        except EchoError:
+            continue
+        errors = repo.run_trigger(n, "echo:slot-reserved", task, "", reservation=info["id"])
+        if errors:
+            _rollback(repo, slot, info["id"])
+            continue
         print(f"reserved slot {n} for {task}: at {commit}")
         print(f"work only in: {path}")
         return
     raise none_free(repo, tag, numbers, " (no free prepared slot)")
 
 
-def release(repo: Repo, n: int, force: bool, delete_branch: bool = False) -> None:
+def release(repo: Repo, n: int, force: bool, delete_branch: bool = False, expected: str | None = None) -> None:
     slot = repo.slot_state(n)
+    path = repo.path(n)
     try:
-        with slot.locked():  # a compression writing the slot finishes before the detach; no half-written free slot
+        with slot.locked():  # a writer holds it: this waits until its own guard is done
             try:
                 h = slot.read()
             except slotstate.Unverifiable as e:
-                raise SlotError(str(e)) from None
-            if h is None:
+                if not force:
+                    raise SlotError(f"{e}; `release --force` discards the damaged reservation") from None
+                h = None  # --force recovers a damaged holder
+            if h is None and not force:
                 raise SlotError(f"slot {n} is not reserved")
-            path = repo.path(n)
+            if expected is not None and h is not None and slot.identity(h) != expected:
+                raise SlotError(f"slot {n} holds another reservation now; not releasing it")
             if path.exists():
                 if _dirty(path):
                     if not force:
                         raise SlotError(f"slot {n} has uncommitted changes; commit them or use --force to discard")
                     git("reset", "-q", "--hard", cwd=path)
-                    git("clean", "-q", "-fd", cwd=path)
+                    git("clean", "-q", "-fdx", cwd=path)
                 git("switch", "-q", "--detach", cwd=path)
-                if delete_branch and (h.get("branch") or ""):
-                    git("branch", "-q", "-D", h["branch"], cwd=path)
-            repo.lock(n).unlink(missing_ok=True)
+            if h is None:  # damaged and forced: no callback to bind; clear it now
+                repo.lock(n).unlink(missing_ok=True)
     except EchoError as e:
         raise SlotError(str(e)) from None
-    print(f"released slot {n}" + ("" if delete_branch or not h.get("branch") else f"; branch {h['branch']} kept"))
-    errors = repo.run_trigger(n, "echo:slot-released", h["task"], h.get("branch") or "") if path.exists() else []
-    if errors:
-        print("warning: echo:slot-released failed (the slot is free):\n" + "\n".join(errors), file=sys.stderr)
+    ident = slot.identity(h) if h is not None else None
+    if ident:
+        # the holder still names the outgoing reservation, so nobody can take the slot while its callback runs; a
+        # nested write is bound to this id (ECHO_SLOT_EXPECT) and cannot land in the next owner's checkout
+        errors = repo.run_trigger(n, "echo:slot-released", h["task"], h.get("branch") or "", reservation=ident)
+        if errors:
+            print("warning: echo:slot-released failed (the slot is free):\n" + "\n".join(errors), file=sys.stderr)
+        try:
+            with slot.locked():
+                try:
+                    data = slot.read()
+                except slotstate.Unverifiable:
+                    data = None
+                if slot.identity(data) == ident:  # a delayed release must not remove a new reservation
+                    if delete_branch and (h.get("branch") or "") and path.exists():
+                        git("branch", "-q", "-D", h["branch"], cwd=path)
+                    repo.lock(n).unlink(missing_ok=True)
+        except EchoError as e:
+            raise SlotError(str(e)) from None
+    print(f"released slot {n}" + ("" if delete_branch or h is None or not h.get("branch")
+                                  else f"; branch {h['branch']} kept"))
 
 
 def after_pr(repo: Repo) -> None:
-    """`echo:post-pr`: a PR opened from a slot frees it and deletes the local branch (it lives on the remote)."""
+    """`echo:post-pr`: a PR opened from a slot frees it and deletes the local branch (it lives on the remote). The
+    expected reservation id comes from `pr open`; without it a delayed hook could free the next owner's slot."""
     if os.environ.get("ECHO_PR_KEEP_SLOT") == "1":
         return
     try:
         n = repo.current()
     except SlotError:
         return
-    if repo.holder(n) is not None:
-        release(repo, n, force=False, delete_branch=True)
+    try:
+        if repo.holder(n) is None:
+            return
+    except SlotError as e:
+        print(f"slots: {e}; not releasing", file=sys.stderr)
+        return
+    expected = os.environ.get(slotstate.EXPECT_ENV) if slotstate is not None else None
+    if not expected:
+        print("slots: echo:post-pr did not name the reservation; release the slot by hand", file=sys.stderr)
+        return
+    release(repo, n, force=False, delete_branch=True, expected=expected)
 
 
 def set_count(repo: Repo, n: int) -> None:

@@ -124,14 +124,17 @@ def _bundles_check_later(proj) -> None:
         pass
 
 
-def _script_env(proj, handoff: bool = True) -> dict:
+def _script_env(proj, handoff: bool = True, encoding: bool = True) -> dict:
     """A started script's environment: its project root as cwd and ECHO_ROOT. `handoff` names the project in
     ECHO_PROJECT for a script that serves a selected project (the catalog, which may be a --root inside another
-    repository); other scripts take their project from the cwd and are left without another's ECHO_PROJECT."""
-    env = {**os.environ, "ECHO_ROOT": str(proj.root), "PYTHONIOENCODING": "utf-8"}
+    repository); other scripts take their project from the cwd and are left without another's ECHO_PROJECT.
+    `encoding` keeps PYTHONIOENCODING for the catalog and the hook; a general run script keeps the caller's own."""
+    env = {**os.environ, "ECHO_ROOT": str(proj.root)}
     env.pop("ECHO_PROJECT", None)
     if handoff:
         env["ECHO_PROJECT"] = str(proj.root)
+    if encoding:
+        env["PYTHONIOENCODING"] = "utf-8"
     return env
 
 
@@ -266,7 +269,8 @@ def _run_script(proj, args) -> int:
         raise EchoError(f"no script _echo/scripts/{args.name}.py")
     # only the catalog serves a selected project; the others take their project from the cwd (a stale ECHO_PROJECT
     # from another process must not decide it)
-    return subprocess.run([sys.executable, str(path), *_rest(args.args)], env=_script_env(proj, args.name == "catalog"),
+    return subprocess.run([sys.executable, str(path), *_rest(args.args)],
+                          env=_script_env(proj, args.name == "catalog", encoding=args.name == "catalog"),
                           cwd=str(proj.root)).returncode
 
 

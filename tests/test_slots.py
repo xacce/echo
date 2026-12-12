@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -361,18 +362,88 @@ class SlotTests(unittest.TestCase):
 
     @tags("disk-mid")
     def test_release_waits_for_the_slots_guard(self):
-        """A compression holding the slot's guard keeps the release out: no detach under a running write."""
+        """A writer holding the slot's guard keeps the release out: no detach under a running write."""
         self.assertEqual(self.slots_cmd("init").returncode, 0)
         self.assertEqual(self.slots_cmd("reserve", "t1").returncode, 0)
         holder = self.repo / ".git" / "echo-slots" / "1.json"
         with slotstate.slot_of(self.slots / "1").locked():
-            r = self.slots_cmd("release", "--slot", "1", ECHO_SLOT_GUARD_WAIT="0.3")
-            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-            self.assertIn("busy", r.stderr)
+            release = subprocess.Popen([sys.executable, "_echo/echo.py", "run", "slots", "release", "--slot", "1"],
+                                       cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                       encoding="utf-8")
+            time.sleep(0.4)
+            self.assertIsNone(release.poll())  # waiting for the guard, not detaching
             self.assertTrue(holder.exists())
+        release.communicate(timeout=30)
+        self.assertEqual(release.returncode, 0)
+        self.assertFalse(holder.exists())
+
+    @tags("disk-mid")
+    def test_reserve_skips_a_busy_slot_and_takes_the_next(self):
+        self.assertEqual(self.slots_cmd("init").returncode, 0)
+        with slotstate.slot_of(self.slots / "1").locked():
+            r = self.slots_cmd("reserve", "t1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("reserved slot 2 for t1", r.stdout)
+
+    @tags("disk-mid")
+    def test_borrow_skips_a_busy_slot(self):
+        self.assertEqual(self.slots_cmd("init").returncode, 0)
+        with slotstate.slot_of(self.slots / "1").locked():
+            r = self.slots_cmd("reserve", "t1", "--detach", "HEAD")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("reserved slot 2 for t1", r.stdout)
+
+    @tags("disk-mid")
+    def test_a_damaged_holder_is_reported_and_force_recovers_it(self):
+        self.assertEqual(self.slots_cmd("init").returncode, 0)
+        self.assertEqual(self.slots_cmd("reserve", "t1").returncode, 0)
+        holder = self.repo / ".git" / "echo-slots" / "1.json"
+        holder.write_text("{}", encoding="utf-8")
+        self.assertIn("reservation unreadable", self.slots_cmd("status").stdout)
         r = self.slots_cmd("release", "--slot", "1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("--force", r.stderr)
+        self.assertTrue(holder.exists())
+        r = self.slots_cmd("release", "--slot", "1", "--force")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(holder.exists())
+
+    @tags("disk-mid")
+    def test_a_delayed_release_does_not_free_the_next_reservation(self):
+        self.assertEqual(self.slots_cmd("init").returncode, 0)
+        self.assertEqual(self.slots_cmd("reserve", "t1").returncode, 0)
+        holder = self.repo / ".git" / "echo-slots" / "1.json"
+        self.assertEqual(self.slots_cmd("release", "--slot", "1").returncode, 0)
+        self.assertEqual(self.slots_cmd("reserve", "t2").returncode, 0)
+        new_id = json.loads(holder.read_text(encoding="utf-8"))["id"]
+        r = self.script("slots", "after-pr", cwd=self.slots / "1", ECHO_SLOT_EXPECT="r-old")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("another reservation", r.stderr)
+        self.assertTrue(holder.exists())
+        r = self.script("slots", "after-pr", cwd=self.slots / "1", ECHO_SLOT_EXPECT=new_id)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(holder.exists())
+
+    @tags("disk-mid")
+    def test_a_reserved_hook_may_write_the_slot(self):
+        """The reservation trigger runs outside the guard; its `set` takes the guard itself, no deadlock."""
+        r = subprocess.run([sys.executable, "_echo/echo.py", "area", "add", "billing", "Billing."], cwd=self.repo,
+                           capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (self.repo / "_echo/scripts/hookset.py").write_text(
+            "import os, subprocess, sys\n"
+            "subprocess.run([sys.executable, '_echo/echo.py', 'set', 'billing', 'Hook text. X.', '--tag', 'code'],\n"
+            "               cwd=os.getcwd(), check=True)\n", encoding="utf-8")
+        r = subprocess.run([sys.executable, "_echo/echo.py", "trigger", "add", "echo:slot-reserved",
+                            "scripts/hookset.py"], cwd=self.repo, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--no-verify", "-m", "hook set")
+        git(self.repo, "push", "-q", "origin", "main")
+        self.assertEqual(self.slots_cmd("init").returncode, 0)
+        r = self.slots_cmd("reserve", "t1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.slots / "1/_echo/knowledge/billing/code.md").exists())
 
     def test_verify(self):
         def verify(body: str, head: str = "task/t1") -> subprocess.CompletedProcess:

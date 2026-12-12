@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -91,11 +92,11 @@ class CompressTests(unittest.TestCase):
         return self.repo / ".git" / "echo-slots" / f"{slot.name}.json"
 
     def reserve(self, slot: Path, task: str, branch: str, when: str, rid: str | None = None) -> None:
-        """What `run slots reserve` leaves: the slot's lock file with a fresh opaque id, the reservation compress
-        binds a task to."""
+        """What a current `run slots reserve` leaves: the slot's lock file with a fresh opaque id and the guard
+        capability, the reservation compress binds a task to."""
         self.holder(slot).parent.mkdir(parents=True, exist_ok=True)
         self.holder(slot).write_text(json.dumps({
-            "id": rid or f"r{task}-{when}", "task": task, "branch": branch, "base": "main", "time": when}),
+            "guard": 1, "id": rid or f"r{task}-{when}", "task": task, "branch": branch, "base": "main", "time": when}),
             encoding="utf-8")
 
     def release(self, slot: Path) -> None:
@@ -293,7 +294,7 @@ class CompressTests(unittest.TestCase):
         self.run_once()
         self.assertEqual(self.task(tid)["status"], "blocked")
         self.assertIn("cannot be read", self.reason(tid))
-        self.assertIn("reserve the slot again", self.reason(tid))
+        self.assertIn("release --slot", self.reason(tid))
         self.assertEqual(self.knowledge(), "")
 
     def test_a_reservation_on_an_ordinary_checkout_is_blocked(self):
@@ -312,49 +313,116 @@ class CompressTests(unittest.TestCase):
         self.assertIn("ordinary checkout", self.reason(tid))
         self.assertEqual(current.read_text(encoding="utf-8"), "billing\n\n## code\nPlain text. Beta.\n")
 
-    def test_a_busy_slot_blocks_the_queue_and_the_hint(self):
-        """The same per-slot guard reserve/release take: a write waits, and a busy one says so instead of racing."""
+    def install_slots(self) -> Path:
+        """The real slots bundle, and a real reservation of slot 1 (guard and id included)."""
+        install(SOURCE, self.repo, ["slots"])
+        self.echo("run", "slots", "reserve", "taskA")
+        return self.tmp / "repo.slots" / "1"
+
+    def echo_root(self, root: Path, *args: str) -> str:
+        """Echo for `root`, started in it: the explicit --root a nested project needs."""
+        env = {**os.environ, "MODEL_SILENT": str(self.silent), "MODEL_JOBS": str(self.jobs)}
+        r = subprocess.run([sys.executable, "_echo/echo.py", "--root", str(root), *args], cwd=root,
+                           capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
+        self.assertEqual(r.returncode, 0, f"{args}: {r.stdout}{r.stderr}")
+        return r.stdout.strip()
+
+    def blocking_trigger(self, slot: Path, paused: Path, go: Path) -> None:
+        """A real project trigger that pauses the writer's own `set` while it holds the slot's guard."""
+        (slot / "_echo/scripts/block.py").write_text(
+            "import os, sys, time\n"
+            "open(sys.argv[1], 'w').write('')\n"
+            "end = time.time() + 60\n"
+            "while not os.path.exists(sys.argv[2]):\n"
+            "    if time.time() > end:\n"
+            "        sys.exit(1)\n"
+            "    time.sleep(0.05)\n", encoding="utf-8")
+        with (slot / "_echo/triggers.txt").open("a", encoding="utf-8") as f:
+            f.write(f"echo:knowledge-changed scripts/block.py {paused.as_posix()} {go.as_posix()}\n")
+
+    def wait_for(self, path: Path) -> None:
+        end = time.time() + 20
+        while not path.exists():
+            self.assertLess(time.time(), end, f"{path} never appeared")
+            time.sleep(0.02)
+
+    def start_finish(self, payload: dict) -> subprocess.Popen:
+        p = subprocess.Popen([sys.executable, "_echo/scripts/compress.py", "finish"], cwd=self.repo,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             encoding="utf-8")
+        p.stdin.write(json.dumps(payload, ensure_ascii=False))
+        p.stdin.close()
+        return p
+
+    def then_task(self, slot: Path) -> str:
+        """A compress task whose write is a `set`: the writer the paused-trigger tests watch."""
+        return self.echo_from(slot, "run", "compress", "add", "Some long text. Rest.", "--then",
+                              json.dumps(["set", "billing", "{text}", "--tag", "code"]))
+
+    def test_a_release_waits_for_the_set_writer(self):
+        """The writer holds the slot's guard itself: a release started while its `set` runs cannot detach."""
+        slot = self.install_slots()
+        tid = self.then_task(slot)
+        paused, go = self.tmp / "paused", self.tmp / "go"
+        self.blocking_trigger(slot, paused, go)
+        log = self.tmp / "run.log"
+        log.write_text("<<<TEXT\nsome long text\nTEXT>>>\n", encoding="utf-8")
+        finish = self.start_finish({"task": self.task(tid), "run": {"log": str(log)}})
+        self.wait_for(paused)
+        release = subprocess.Popen([sys.executable, "_echo/echo.py", "run", "slots", "release", "--slot", "1",
+                                    "--force"], cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, encoding="utf-8")
+        time.sleep(0.4)
+        self.assertIsNone(release.poll())  # the set holds the guard: the release cannot detach the slot
+        self.assertTrue((self.repo / ".git/echo-slots/1.json").exists())
+        self.assertIn("some long text", (slot / "_echo/knowledge/billing/code.md").read_text(encoding="utf-8"))
+        go.write_text("", encoding="utf-8")
+        self.assertEqual(finish.wait(30), 0)
+        self.assertEqual(release.wait(30), 0)
+        self.assertFalse((self.repo / ".git/echo-slots/1.json").exists())
+
+    def test_a_killed_finish_leaves_its_writer_holding_the_slot(self):
+        """The guard is the writer's, not its launcher's: killing the parent does not free the slot under the child."""
+        slot = self.install_slots()
+        tid = self.then_task(slot)
+        paused, go = self.tmp / "paused", self.tmp / "go"
+        self.blocking_trigger(slot, paused, go)
+        log = self.tmp / "run.log"
+        log.write_text("<<<TEXT\nsome long text\nTEXT>>>\n", encoding="utf-8")
+        finish = self.start_finish({"task": self.task(tid), "run": {"log": str(log)}})
+        self.wait_for(paused)
+        finish.kill()
+        finish.communicate()
+        self.assertIn("some long text", (slot / "_echo/knowledge/billing/code.md").read_text(encoding="utf-8"))
+        release = subprocess.Popen([sys.executable, "_echo/echo.py", "run", "slots", "release", "--slot", "1",
+                                    "--force"], cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, encoding="utf-8")
+        time.sleep(0.4)
+        self.assertIsNone(release.poll())  # the orphaned writer still holds it
+        go.write_text("", encoding="utf-8")
+        self.assertEqual(release.wait(30), 0)
+        self.assertFalse((self.repo / ".git/echo-slots/1.json").exists())
+
+    def test_a_hint_waits_for_the_slot_guard(self):
+        """The hint reads and queues under the guard: it waits for another holder instead of losing the follow-up."""
         slot = self.slot("task/a")
         self.reserve(slot, "100", "task/a", "2026-12-12T00:00:01+00:00", rid="rA")
         hid = self.echo_from(slot, "hint", "add", "--area", "billing", "Hint text.")
-        busy = {**os.environ, "ECHO_SLOT_GUARD_WAIT": "0.3"}
         with slotstate.slot_of(slot).locked():
-            r = subprocess.run([sys.executable, "_echo/scripts/compress.py", "changed", "billing", "code",
-                                "_echo/knowledge/billing/code.md"], cwd=slot, capture_output=True, text=True,
-                               encoding="utf-8", env=busy)
-            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-            self.assertIn("busy", r.stdout + r.stderr)
-            r = subprocess.run([sys.executable, "_echo/scripts/compress.py", "hint", hid, "--area", "billing"],
-                               cwd=slot, capture_output=True, text=True, encoding="utf-8", env=busy)
-            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-            self.assertIn("busy", r.stdout + r.stderr)
-        self.assertEqual([t for t in self.tasks() if t["type"] in ("compress", "keys")], [])
-        r = subprocess.run([sys.executable, "_echo/scripts/compress.py", "changed", "billing", "code",
-                            "_echo/knowledge/billing/code.md"], cwd=slot, capture_output=True, text=True,
-                           encoding="utf-8", env=busy)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(len([t for t in self.tasks() if t["type"] == "keys"]), 1)
+            p = subprocess.Popen([sys.executable, "_echo/scripts/compress.py", "hint", hid, "--area", "billing"],
+                                 cwd=slot, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 encoding="utf-8")
+            time.sleep(0.4)
+            self.assertIsNone(p.poll())  # waiting for the guard, not refusing the hint
+        p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0)
+        task = next(t for t in self.tasks() if t["type"] == "compress")
+        self.assertEqual(task["fields"]["reservation"], "rA")
 
-    def test_a_busy_slot_blocks_the_finish_write(self):
-        """`set`: the finish does not write while another process holds the slot."""
+    def test_a_keys_finish_waits_for_the_slot_guard(self):
+        """The keys write is under the guard too: its finish waits for another holder."""
         slot = self.slot("task/a")
         self.reserve(slot, "100", "task/a", "2026-12-12T00:00:01+00:00", rid="rA")
-        self.echo_from(slot, "set", "billing", "First text. Alpha.", "--tag", "code")
-        tid = next(t["id"] for t in self.tasks() if t["type"] == "compress")
-        log = self.tmp / "run.log"
-        log.write_text("<<<TEXT\nfirst text\nTEXT>>>\n", encoding="utf-8")
-        with slotstate.slot_of(slot).locked():
-            self.compress_script("finish", {"task": self.task(tid), "run": {"log": str(log)}},
-                                 env={"ECHO_SLOT_GUARD_WAIT": "0.3"})
-        self.assertEqual(self.task(tid)["status"], "blocked")
-        self.assertIn("busy", self.reason(tid))
-        self.assertIn("First text. Alpha.", (slot / "_echo/knowledge/billing/code.md").read_text(encoding="utf-8"))
-
-    def test_a_busy_slot_blocks_the_keys_finish(self):
-        """`keys`: the same guard before the keys file is written."""
-        slot = self.slot("task/a")
-        self.reserve(slot, "100", "task/a", "2026-12-12T00:00:01+00:00", rid="rA")
-        self.echo_from(slot, "set", "billing", "Keyed text. Alpha.", "--tag", "code")
         env = {**os.environ, "ECHO_COMPRESSED": "1"}
         r = subprocess.run([sys.executable, "_echo/scripts/compress.py", "changed", "billing", "code",
                             "_echo/knowledge/billing/code.md"], cwd=slot, capture_output=True, text=True,
@@ -367,11 +435,71 @@ class CompressTests(unittest.TestCase):
         log.write_text("<<<KEYS\nmoney\nKEYS>>>\n", encoding="utf-8")
         log.with_suffix(".prompt.md").write_text(json.loads(prepared.stdout)["input"] + "\n", encoding="utf-8")
         with slotstate.slot_of(slot).locked():
-            self.compress_script("finish", {"task": self.task(keys["id"]), "run": {"log": str(log)}},
-                                 env={"ECHO_SLOT_GUARD_WAIT": "0.3"})
-        self.assertEqual(self.task(keys["id"])["status"], "blocked")
-        self.assertIn("busy", self.reason(keys["id"]))
-        self.assertFalse((slot / "_echo/search/billing/code.json").exists())
+            p = self.start_finish({"task": self.task(keys["id"]), "run": {"log": str(log)}})
+            time.sleep(0.4)
+            self.assertIsNone(p.poll())
+        p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0)
+        self.assertTrue((slot / "_echo/search/billing/code.json").exists())
+
+    def test_a_child_of_a_slot_binds_to_its_reservation(self):
+        """A project nested in a slot belongs to the slot's reservation: its set is guarded, its task bound."""
+        slot = self.slot("task/a")
+        self.reserve(slot, "100", "task/a", "2026-12-12T00:00:01+00:00", rid="rA")
+        child = slot / "child"
+        shutil.copytree(slot / "_echo", child / "_echo")
+        tid = self.echo_root(child, "set", "billing", "Child text. Alpha.", "--tag", "code")
+        task = next(t for t in self.tasks() if t["type"] == "compress")
+        self.assertEqual(task["fields"]["reservation"], "rA")
+        self.assertEqual(task["fields"]["worktree"], str(child))
+        self.run_once()
+        self.assertIn("child text", (child / "_echo/knowledge/billing/code.md").read_text(encoding="utf-8"))
+        self.assertTrue((child / "_echo/search/billing/code.json").exists())
+        self.assertEqual(self.knowledge(), "")  # the parent checkout is untouched
+
+    def test_a_child_of_a_reused_slot_blocks_the_finish(self):
+        """The nested child's write is bound to the reservation, not to the folder the next owner got."""
+        slot = self.slot("task/a")
+        self.reserve(slot, "100", "task/a", "2026-12-12T00:00:01+00:00", rid="rA")
+        child = slot / "child"
+        shutil.copytree(slot / "_echo", child / "_echo")
+        self.echo_root(child, "set", "billing", "First text. Alpha.", "--tag", "code")
+        tid = next(t["id"] for t in self.tasks() if t["type"] == "compress")
+        log = self.tmp / "run.log"
+        log.write_text("<<<TEXT\nfirst text\nTEXT>>>\n", encoding="utf-8")
+        self.release(slot)
+        git(slot, "switch", "-q", "-c", "task/b")
+        self.reserve(slot, "200", "task/b", "2026-12-12T00:00:02+00:00", rid="rB")
+        self.compress_script("finish", {"task": self.task(tid), "run": {"log": str(log)}})
+        self.assertEqual(self.task(tid)["status"], "blocked")
+        self.assertIn("another reservation", self.reason(tid))
+        self.assertIn("First text. Alpha.", (child / "_echo/knowledge/billing/code.md").read_text(encoding="utf-8"))
+
+    def test_a_child_of_a_free_slot_refuses_a_file_job(self):
+        """A child inside a free slot is still inside the slot: no reservation, no file job."""
+        slot = self.slot("task/a")  # no holder
+        child = slot / "child"
+        shutil.copytree(slot / "_echo", child / "_echo")
+        r = subprocess.run([sys.executable, "_echo/scripts/compress.py", "changed", "billing", "code",
+                            "_echo/knowledge/billing/code.md"], cwd=child, capture_output=True, text=True,
+                           encoding="utf-8", env={**os.environ})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("is free", r.stdout + r.stderr)
+        self.assertEqual([t for t in self.tasks() if t["type"] in ("compress", "keys")], [])
+
+    def test_a_holder_from_an_older_slots_is_refused(self):
+        """A holder without the guard capability and no new slots to protect it: a file job must not run."""
+        slot = self.slot("task/a")
+        self.holder(slot).parent.mkdir(parents=True, exist_ok=True)
+        self.holder(slot).write_text(json.dumps(
+            {"id": "rA", "task": "100", "branch": "task/a", "base": "main", "time": "2026-12-12T00:00:01+00:00"}),
+            encoding="utf-8")
+        r = subprocess.run([sys.executable, "_echo/scripts/compress.py", "changed", "billing", "code",
+                            "_echo/knowledge/billing/code.md"], cwd=slot, capture_output=True, text=True,
+                           encoding="utf-8", env={**os.environ})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("older", r.stdout + r.stderr)
+        self.assertEqual([t for t in self.tasks() if t["type"] in ("compress", "keys")], [])
 
     def test_a_file_job_in_a_free_slot_is_refused(self):
         """A file job queued in a slot nobody reserved would run against text no reservation names."""

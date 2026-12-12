@@ -12,5 +12,8 @@
    "scripts/compress.py",
    "changed"
   ]
- ]
+ ],
+ "requires": {
+  "slots": "18"
+ }
 }

@@ -1,6 +1,6 @@
 {
  "name": "arc",
- "version": "2",
+ "version": "3",
  "description": "ARC (auto revert check): a queue of test runs (tests at a commit) that the ARC system runs on the slots tagged ARC, a result per test; the runner keeps the system running (services.d); a task type `arc` queues a run, waits for it and calls the script it was given with the results.",
  "includes": [
   "tasks",

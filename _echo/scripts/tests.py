@@ -121,6 +121,9 @@ branch up to date) hands none on. Then BRANCH's record is dropped: its runs are 
 new ones, and a branch name used again starts at 0 (the dev and staging branches keep theirs). A BRANCH that is no
 branch (local or origin's) and has nothing kept is refused, as is a B that is no branch.
 
+A run's bad tests: one line each, `RESULT: ID` (failed, too-slow, timeout, missing) at the line's start; no other
+line starts with one of those words and a colon (`note: ...` explains too-slow), so scripts read them by that shape.
+
 Filler (run --fill): after the selected tests the time the budget has left is filled with other tests, never fewer
 than 3 (the window grows for them: with --fill the budget bounds the selected tests, the whole run may take
 longer). Pick: the test with the lowest actuality on the dev branch (ties in random order), then other tests of its
@@ -1392,9 +1395,9 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
     for tid, r in bad.items():
         print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}")
     if any(r["result"] == TOO_SLOW for r in bad.values()):
-        print("too-slow: over the limit of the speed after the test's measured one. One run over it can be noise (the "
-              "speed did not move): run it again. When it stays over, make the test (or the code it runs) faster; "
-              "its speed is measured from its runs, never set by a tag")
+        print("note: too-slow is over the limit of the speed after the test's measured one. One run over it can be "
+              "noise (the speed did not move): run it again. When it stays over, make the test (or the code it "
+              "runs) faster; its speed is measured from its runs, never set by a tag")
     print(f"{len(results) - len(bad)} passed or skipped, {len(bad)} failed or not run")
     costs = group_costs(results, todo, walls)
     print_costs(costs)

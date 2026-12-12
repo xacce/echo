@@ -275,7 +275,7 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `core` | tags `code`, `feature`; check: areas and tags described, echo migrations applied |
 | `catalog` | knowledge by area and tag in place of `CLAUDE.md`: index, `prompt`, hints, stats, catalog skills, skills `echo` / `echo-hints`; agent hooks that print the index (Claude Code, Codex); knowledge `echo-failure.md`, served with every `prompt` (an echo failure is a defect of echo for every consumer: problems, cause in echo, design agreed with the owner, a local patch only unblocks); check: links, layout of `_echo/`, knowledge, no nested CLAUDE.md / AGENTS.md |
 | `pr` | (+core, catalog) tags `pr`, `merge`; tasks run on a branch and end with a PR opened by `run pr open` |
-| `slots` | (+pr) tasks work in reserved worktree slots; a PR frees the slot |
+| `slots` | (+pr) tasks work in reserved worktree slots; a PR frees the slot; slot tags (`run slots tags TAG 1-10,12`): a slot carries any number; Work is the tasks', ARC the ARC system's |
 | `file-limits` | check: a staged source file has at most 800 lines |
 | `unity-limits` | (+file-limits) check: a touched Unity assembly (.asmdef) has at most 10000 lines |
 | `dotnet-limits` | (+file-limits) check: a touched .csproj has at most 10000 lines |
@@ -287,10 +287,12 @@ conflicts; rerun with `--keep` (keep the project's version) or `--take` (take th
 | `agentic-code-analysis` | (+agents) `run analysis`: profiles (prompt + JSONL schema); scripts split code into units, agents report, a script validates and merges |
 | `analysis-gate` | (+agentic-code-analysis, pr) `pr open` refuses while a blocking problem sits on a line the PR changed |
 | `tasks` | (+core, catalog) area `tasks`; `run tasks`: tasks with dependencies, fields, sections, extensible statuses, findings, triggers |
-| `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take |
+| `runner` | (+tasks, agents, studio, problems) `run runner`: one runner per project runs ready tasks with agents, in parallel, for as long as they take; keeps the bundles' services (`scripts/services.d`) running beside it |
 | `studio` | `run studio`: one local page per machine (http://echo.localhost:4747) with every runner that ever started, alive or not; a project's tasks with filters and its task graph; start and stop runners from it. Runners install and update it; autostart at logon, no admin rights |
-| `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, its tests run as a task (red: back to the agent), a PR into the chain's branch and an owner check. The chain starts from the dev branch and ends with a hand-in: its fast and medium tests, the filler, a PR into it |
-| `problems` | (+catalog) area `problems`: `run problems add|list|close|send`: red flags any script records (a session resumed past its cache TTL); Studio shows the open ones in red. `add --echo` marks a failure of echo itself (Studio shows "echo's"); every agent is told to record those; `send` previews one report per problem (project name, echo versions, text, task; own folders and tokens redacted, other paths and the project name go as they are) with its ids for echo's repository (`_echo/config.json` `problems.echo_repo`, default this one), and opens them with gh only with `--yes IDS`, the ids the owner read, from the owner's terminal (an agent needs `ECHO_OWNER=1`, set only when the owner said so); a sent record is never sent twice, a known issue gets a comment. The bundle's `link` tells every agent to record echo's failures |
+| `matt-flow` | (+tasks, slots, mattpocock-skills, catalog, problems) area `tasks.plan`: a spec becomes a chain of tasks (`run mattflow plan`); each is worked in a slot, gets its test wishes, an owner check, its tests run as a task and the work gets one answer (the check's notes and the failures), else a PR into the chain's branch. The chain starts from the dev branch and ends with a hand-in: its fast and medium tests, the filler, a PR into it |
+| `tests-repair` | (+matt-flow, tests) a `tests-repair` task, started by a person, takes the perma red tests no chain works on, one work task per test file with those tests bound to it, and releases that chain |
+| `arc` | (+tasks, slots, tests, runner) ARC, auto revert check: `run arc request --commit C --id ID ...` queues tests to run at a commit; the ARC system (a runner service) runs them on the slots tagged ARC and says per test passed or failed. Task type `arc`: queues its tests, waits, then calls the script its task names (`callback`) with the results. matt-flow uses it: other tests that fail in a tests step run where the work started; passed there: back to the work, failed there too: perma red |
+| `problems` | (+catalog) area `problems`: `run problems add|list|close|send`: red flags any script records (a session resumed past its cache TTL); Studio shows the open ones on its Problems tab. `add --echo` marks a failure of echo itself (Studio shows "echo's"); every agent is told to record those; `send` previews one report per problem (project name, echo versions, text, task; own folders and tokens redacted, other paths and the project name go as they are) with its ids for echo's repository (`_echo/config.json` `problems.echo_repo`, default this one), and opens them with gh only with `--yes IDS`, the ids the owner read, from the owner's terminal (an agent needs `ECHO_OWNER=1`, set only when the owner said so); a sent record is never sent twice, a known issue gets a comment. The bundle's `link` tells every agent to record echo's failures |
 | `mattpocock-skills` | (+catalog) [Matt Pocock's skills](https://github.com/mattpocock/skills) (grilling, spec, tickets, TDD, code review, ...) as catalog skills, not bound |
 
 Bundle source: `bundles/<name>/bundle.json` (`name`, `version`, `description`, `includes`, `tags`, `areas`,
@@ -519,19 +521,21 @@ then to a chain of draft tasks (`python _echo/echo.py run mattflow plan FILE.jso
 unit of work (one result, one check, its reach) and shows it, merges before it splits, lets same-code-path tasks merge,
 puts `after` only between tasks on the same functions, gives each task a tier and makes nothing before the user's yes;
 the plan file needs `unit` and a `tier` (or `agent` and `model`) per task; the unit is written into each work task, where
-its agent and its owner check read it. Released and run by the runner:
+its agent reads it. Released and run by the runner:
 each `work` task in its own slot on `task/<id>` from `chain/<name>`; after hand-in the test wishes, then uncommitted
-changes go back to the agent. Agents never run tests (they build and lint): a `tests` task after each work task runs
+changes go back to the agent. Then an `owner-check` task (cache TTL 5m) reads the work and writes OK or CHANGES with
+notes. Agents never run tests (they build and lint): a `tests` task after each owner check runs
 the work's tests, those its chain owns in the owner catalog and its new ones (every speed, 5 minutes in all; over
 it: back to the agent), then the project's tests but slow and very-slow (measured; 5 minutes; over it the agent picks the tests that matter, `run mattflow pick`, and those run within 3 minutes from
 then on; `mattflow.budget`, `budget_pick`); the work also gets the costliest groups of its tests as a note, section
-`group cost`, never red (the agent reads it when the work comes back, the owner check after green); red goes back to
-the same agent session and the task runs again (99 rounds: blocked), green opens a PR into the chain's branch (5
-refused PRs: blocked); an `owner-check` task (cache TTL 5m) reads the work and may send it back with notes up to 3
-rounds (the tests run again), then merges the PR. Findings of the chain reach the next tasks through a cheap model
+`group cost`, never red. Before the tests the chain's branch is merged into the work's (what other tasks merged into
+the chain since; a conflict the merge rules leave goes back to the agent, the merge under way in its folder), so the
+tests run on what the PR merges; the chain moved during the tests: they run again. Then one answer: CHANGES (up to 3 rounds) or red goes back to the same agent session as one
+section `answer`, the check's notes and below them what the tests found, and the check and the tests run again (99
+rounds of red: blocked); OK and green open a PR into the chain's branch (5 refused PRs: blocked) and merge it. Findings of the chain reach the next tasks through a cheap model
 (the tier junior, or `findings_agent` and `findings_model` together in the `mattflow` settings of `_echo/config.json`).
 
-The chain's hand-in: the `chain-end` task (after every owner check, before `merge-dev`) makes it all work together. Then the
+The chain's hand-in: the `chain-end` task (after every tests task, before `merge-dev`) makes it all work together. Then the
 chain's tests run, fast and medium only, against the dev branch, within 10 minutes (`mattflow.budget_end`). Tests
 that were only too-slow in that parallel run run again alone (with 15 s or more left); passed alone is green, still
 too-slow goes back to the agent (it may be the load), 3 times, then blocked for a person. Over the 10 minutes: back to the

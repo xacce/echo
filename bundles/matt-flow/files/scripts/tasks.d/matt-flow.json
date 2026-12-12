@@ -1,6 +1,8 @@
 {
- "own_model": ["tests", "tests-slow", "tests-refresh"],
+ "own_model": ["tests", "tests-slow", "tests-refresh", "post-merge-tests", "land"],
  "default_tier": {"release": "senior", "sync": "senior"},
+ "exclusive": {"merge-dev": ["dev"], "post-merge-tests": ["dev"], "land": ["dev"], "release": ["dev", "staging"]},
+ "hand_in": ["work", "owner-check", "chain-end", "merge-dev", "release", "sync"],
  "types": {
   "work": "scripts/mattflow.py",
   "tests": "scripts/mattflow.py",
@@ -8,6 +10,8 @@
   "tests-slow": "scripts/mattflow.py",
   "chain-end": "scripts/mattflow.py",
   "merge-dev": "scripts/mattflow.py",
+  "post-merge-tests": "scripts/mattflow.py",
+  "land": "scripts/mattflow.py",
   "release": "scripts/mattflow.py",
   "sync": "scripts/mattflow.py",
   "tests-refresh": "scripts/mattrefresh.py"

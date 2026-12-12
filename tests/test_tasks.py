@@ -87,6 +87,25 @@ class TaskTests(unittest.TestCase):
             subprocess.run([sys.executable, "_echo/echo.py", "trigger", "add", f"echo:{ev}", "scripts/hook_log.py"],
                            cwd=self.repo, check=True, capture_output=True)
 
+    def test_a_trigger_leaves_an_empty_variable_for_what_runs_after_it(self):
+        """An agent's session sets GIT_CONFIG_VALUE_0 to the empty string; the trigger putting the environment back
+        must keep it for what the same process starts after (Windows drops an empty variable from a refilled
+        environment, and git after it dies with `missing config value`)."""
+        self.bind("task-moved")
+        self.out("add", "A")
+        probe = ("import subprocess, sys\n"
+                 "sys.path[:0] = [sys.argv[1], sys.argv[1] + '/..']\n"
+                 "from tasks_lib import hooks\n"
+                 "hooks.fire(__import__('pathlib').Path(sys.argv[2]), 'echo:task-moved', 1)\n"
+                 "r = subprocess.run([sys.executable, '-c', 'import os; print(repr(os.environ.get(\"GIT_CONFIG_VALUE_0\")))'],"
+                 " capture_output=True, text=True)\n"
+                 "print(r.stdout.strip())\n")
+        e = {**os.environ, "HOOK_LOG": str(self.hook_log), "GIT_CONFIG_VALUE_0": ""}
+        e.pop("ECHO_ROOT", None)
+        r = subprocess.run([sys.executable, "-c", probe, str(self.repo / "_echo/scripts"), str(self.repo)],
+                           cwd=self.repo, capture_output=True, text=True, encoding="utf-8", env=e)
+        self.assertEqual(r.stdout.strip(), "''", r.stderr)
+
     def test_graph_ready_and_moves(self):
         self.assertEqual(self.out("add", "Form", "--label", "ui", "--body", "Posts to /login."), "1")
         self.out("add", "API", "--field", "agent=codex", "--field", "model=gpt-5", "--field", 'fallback=["claude:opus"]')
@@ -326,6 +345,36 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.js("show", self.out("add", "Sub", scope=1))["status"], "open")
         self.out("dep", "3", "1")
 
+    def test_a_running_task_spawns_one_in_its_place(self):
+        self.out("add", "API")
+        self.out("add", "Merge", "--dep", "1")
+        self.out("add", "Land", "--dep", "2")
+        self.out("add", "Elsewhere")
+        self.out("release", "3")
+        self.out("chain", "3", "exclusive", "dev")
+        self.assertIn("you work on task 3",
+                      self.run_tasks("spawn", "2", "x", "--tier", "junior", scope=3, check=False).stderr)
+        self.assertIn("--tier", self.run_tasks("spawn", "2", "x", check=False).stderr)  # a task with no model refused
+
+        r = self.js("spawn", "2", "Resolve", "--tier", "senior", "--body", "what is left", scope=2)  # static: allowed
+        self.assertEqual(r, {"id": 5, "status": "open"})
+        new = self.js("show", "5")
+        self.assertEqual((new["deps"], new["fields"]["tier"]), ([2], "senior"))
+        self.assertEqual(self.js("show", "3")["deps"], [5])  # what waited for 2 waits for the new one
+        self.out("field", "5", "k", "v", scope=2)  # the spawner's own
+        self.assertEqual([e["event"] for e in self.js("log", "2")][-1], "spawned")
+
+        self.out("chain", "3", "suspend")
+        self.assertEqual(self.js("spawn", "3", "Tail", "--tier", "junior"), {"id": 6, "status": "open"})
+        self.assertEqual([(c["root"], c["mode"], c["suspended"]) for c in self.js("chains")], [(6, "static", True)])
+        self.assertEqual(self.js("chain", "6", "exclusive")["keys"], ["dev"])
+        self.assertIn("6", [str(t) for t in self.js("show", "1")["suspended"]])
+
+        self.assertEqual(self.js("spawn", "4", "Draft one", "--tier", "junior"), {"id": 7, "status": "draft"})
+        self.out("move", "4", "dropped", "--reason", "no")
+        self.assertIn("finished task spawns nothing", self.run_tasks("spawn", "4", "x", "--tier", "junior",
+                                                                     check=False).stderr)
+
     def test_suspend_and_resume_a_chain(self):
         self.out("add", "API")
         self.out("add", "Login", "--dep", "1")
@@ -421,6 +470,20 @@ class TaskTests(unittest.TestCase):
     def done(self, tid: str) -> None:
         for status in ("work", "done"):
             self.out("move", tid, status)
+
+    def test_a_sync_reads_the_tasks_of_the_chain_it_syncs(self):
+        """Its prompt sends it to `tasks show ID` for each task branch it merges: those tasks are in its scope."""
+        self.sync_type()
+        self.out("add", "API")  # 1
+        self.out("add", "Login", "--dep", "1")  # 2
+        self.out("add", "other")  # 3
+        self.out("release", "2")
+        self.out("release", "3")
+        self.assertEqual(self.js("chain", "2", "sync")["sync"], 4)
+        self.assertEqual([t["id"] for t in self.js("list", scope=4)], [1, 2, 4])
+        self.assertEqual(self.js("show", "1", scope=4)["title"], "API")
+        self.assertIn("no task 3", self.run_tasks("show", "3", scope=4, check=False).stderr)  # another chain
+        self.assertIn("only it and the tasks you made", self.run_tasks("label", "1", "x", scope=4, check=False).stderr)
 
     def test_sync_needs_a_workflow_with_the_type(self):
         self.out("add", "API")

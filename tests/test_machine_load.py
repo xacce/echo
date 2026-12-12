@@ -1,7 +1,10 @@
 import importlib.util
 import io
+import os
 import subprocess
 import sys
+import tempfile
+import time
 import types
 import unittest
 from collections import namedtuple
@@ -357,8 +360,343 @@ class DepsTests(unittest.TestCase):
                 self.assertEqual(tests_script.cmd_deps(), 1)
 
 
+class Clock:
+    """A fake monotonic clock: now() reads it, the test moves it."""
+
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class BudgetTests(unittest.TestCase):
+    """A budget of clean seconds: each wall second spends 1 / multiplier(the load by others over it)."""
+
+    def budget(self, seconds: float, *loads: dict | None,
+               cap: float = machine_load.CAP) -> tuple["machine_load.Budget", Clock]:
+        """loads: what the meter sees on each tick, in turn."""
+        clock, seen = Clock(), list(loads)
+        return machine_load.Budget(seconds, cap, meter=lambda: seen.pop(0), now=clock), clock
+
+    def test_an_idle_machine_spends_it_at_wall_speed(self):
+        b, clock = self.budget(10, {"cpu": 0.0, "own": 0.5, "disk": 0.0})
+        clock.t += 4
+        self.assertEqual(b.tick(), 6.0)
+        self.assertEqual((b.spent, b.wall()), (4.0, 4.0))
+
+    def test_a_loaded_second_spends_less_and_the_load_changes_as_it_goes(self):
+        b, clock = self.budget(10, {"cpu": 0.8, "own": 0.1, "disk": 0.0}, {"cpu": 0.5, "own": 0.1, "disk": 0.0},
+                               {"cpu": 0.75, "own": 0.1, "disk": 0.0}, {"cpu": 0.0, "own": 0.1, "disk": 0.0})
+        for wall in (5, 4, 8):  # x5, x2, x4
+            clock.t += wall
+            b.tick()
+        self.assertAlmostEqual(b.spent, 1 + 2 + 2)
+        self.assertEqual(b.left(), 5.0)
+        clock.t += 5  # idle again
+        self.assertEqual(b.tick(), 0.0)  # spent only now, after 22s wall
+        line = b.verdict()
+        self.assertTrue(line.startswith("budget: 10.0s clean of 10s spent in 22.0s wall; load by others: "), line)
+        self.assertTrue(line.endswith("cpu 55% (peak 80%), x3.18 (peak x5, cap 5)"), line)
+
+    def test_the_run_s_own_work_is_no_load(self):
+        b, clock = self.budget(10, {"cpu": 0.0, "own": 1.0, "disk": 0.0})
+        clock.t += 3
+        self.assertEqual(b.tick(), 7.0)
+
+    def test_load_rising_mid_run_moves_the_end_out(self):
+        idle, busy = {"cpu": 0.0, "own": 0.1, "disk": 0.0}, {"cpu": 0.8, "own": 0.1, "disk": 0.0}
+        b, clock = self.budget(10, idle, busy, busy)
+        clock.t += 6
+        self.assertEqual(b.tick(), 4.0)  # idle: wall speed
+        clock.t += 10  # past the 10s a wall clock would have ended at
+        self.assertEqual(b.tick(), 2.0)  # x5: 10 wall seconds spent 2
+        clock.t += 10
+        self.assertEqual(b.tick(), 0.0)  # spent at 26s wall, not 10
+
+    def test_load_dropping_spends_at_full_rate_again(self):
+        idle, busy = {"cpu": 0.0, "own": 0.1, "disk": 0.0}, {"cpu": 0.8, "own": 0.1, "disk": 0.0}
+        b, clock = self.budget(10, busy, idle, idle)
+        clock.t += 10
+        self.assertEqual(b.tick(), 8.0)  # x5
+        clock.t += 3
+        self.assertEqual(b.tick(), 5.0)  # idle again: a wall second is a clean second
+        clock.t += 5
+        self.assertEqual(b.tick(), 0.0)
+
+    def test_the_cap_bounds_how_slow_it_spends(self):
+        b, clock = self.budget(10, {"cpu": 0.99, "own": 0.0, "disk": 0.0})  # 1 / (1 - u) would be 100
+        clock.t += 10
+        self.assertEqual(b.tick(), 8.0)  # x5, the cap
+        self.assertIn("(peak x5, cap 5)", b.verdict())
+        capped, clock = self.budget(10, {"cpu": 0.99, "own": 0.0, "disk": 0.0}, cap=2.0)  # "load_cap": 2
+        clock.t += 10
+        self.assertEqual(capped.tick(), 5.0)
+
+    def test_disk_is_no_load_of_the_budget(self):
+        """Disk busy time has no per-process split: the run's own copies and git would stretch its own budget."""
+        b, clock = self.budget(10, {"cpu": 0.0, "own": 0.3, "disk": 0.9})
+        clock.t += 4
+        self.assertEqual(b.tick(), 6.0)  # wall speed, as idle
+        self.assertTrue(b.verdict().endswith("load by others: cpu 0% (peak 0%), x1.00 (peak x1, cap 5)"), b.verdict())
+        self.assertEqual(machine_load.multiplier({"cpu": 0.0, "disk": 0.9}), 5.0)  # a test's limit still counts it
+
+    def test_the_filler_s_window_adds_to_the_run_s_verdict(self):
+        run, clock = self.budget(10, {"cpu": 0.8, "own": 0.0, "disk": 0.0})
+        clock.t += 10
+        run.tick()  # x5: 2s clean in 10s wall
+        window, wclock = self.budget(9, {"cpu": 0.0, "own": 0.0, "disk": 0.0})
+        wclock.t += 6
+        window.tick()
+        run.absorb(window)
+        self.assertEqual((run.spent, run.wall()), (8.0, 16.0))
+        self.assertTrue(run.verdict().startswith("budget: 8.0s clean of 10s spent in 16.0s wall; load by others: "
+                                                 "cpu 50% (peak 80%), x3.50 (peak x5, cap 5)"), run.verdict())
+
+    def test_a_window_grown_for_the_filler_is_in_the_verdict(self):
+        idle = {"cpu": 0.0, "own": 0.0, "disk": 0.0}
+        b, clock = self.budget(10, idle, idle)
+        clock.t += 10
+        self.assertEqual(b.tick(), 0.0)
+        b.grow(2.0)  # the filler's minimum needs 2s more than was left
+        clock.t += 2
+        self.assertEqual(b.tick(), 0.0)
+        self.assertTrue(b.verdict().startswith("budget: 12.0s clean of 10s + 2.0s for the filler spent in 12.0s "
+                                               "wall; "), b.verdict())
+
+    def test_without_the_job_the_verdict_says_own_cpu_is_live_processes_only(self):
+        class Fake(machine_load.Meter):
+            def __init__(self):  # no snapshot: the note is all this test reads
+                pass
+
+            def __call__(self):
+                return {"cpu": 0.0, "own": 0.0, "disk": 0.0}
+        clock = Clock()
+        b = machine_load.Budget(10, meter=Fake(), now=clock)
+        clock.t += 1
+        b.tick()
+        self.assertNotIn("own CPU", b.verdict())
+        with mock.patch.object(machine_load, "_job_error", "OSError: [WinError 5] Access is denied"):
+            self.assertTrue(b.verdict().endswith("; own CPU: live processes only (no job: OSError: [WinError 5] "
+                                                 "Access is denied)"), b.verdict())
+
+    def test_a_job_that_cannot_be_made_keeps_its_first_error(self):
+        if os.name != "nt":
+            self.skipTest("the Job object is Windows'")
+        with mock.patch.object(machine_load, "_job", None), mock.patch.object(machine_load, "_job_error", None), \
+                mock.patch.object(machine_load, "_make_job", side_effect=OSError(5, "Access is denied")):
+            self.assertIsNone(machine_load._job_seconds())
+            self.assertIs(machine_load._job, False)
+            self.assertEqual(machine_load._job_error, "OSError: [Errno 5] Access is denied")
+            self.assertIsNone(machine_load._job_seconds())  # not tried again
+
+    def test_without_psutil_clean_seconds_are_wall_seconds(self):
+        b, clock = self.budget(10, None)
+        clock.t += 3
+        self.assertEqual(b.tick(), 7.0)
+        self.assertEqual(b.verdict(), "budget: 3.0s clean of 10s spent in 3.0s wall; no load read (psutil missing): "
+                                      "clean seconds are wall seconds")
+
+    def test_the_run_s_process_tree_is_its_own_cpu(self):
+        cpu = WinCpu(0, 0, 0, 0, 0)
+        a = (0.0, cpu, None, {(1, 1.0): 5.0, (2, 2.0): 1.0, (3, 3.0): 2.0})
+        b = (1.0, WinCpu(3, 0, 1, 0, 0), None, {(1, 1.0): 5.5, (3, 3.0): 2.5, (4, 9.0): 1.0})  # 2 ended, 4 is new
+        self.assertEqual(machine_load.between(a, b), {"cpu": 0.25, "own": 0.5, "disk": 0.0})
+
+    def test_a_failed_sample_is_no_load_and_the_clock_goes_on(self):
+        """The verdict counts the failed samples and names the first error: a bug is not hidden as no load."""
+        def broken():
+            raise AttributeError("'NoneType' object has no attribute 'cpu_times'")  # a bug, not a load
+        clock = Clock()
+        b = machine_load.Budget(10, meter=broken, now=clock)
+        clock.t += 3
+        self.assertEqual(b.tick(), 7.0)
+        clock.t += 1
+        b.tick()
+        self.assertEqual(b.verdict(), "budget: 4.0s clean of 10s spent in 4.0s wall; no load read (its samples "
+                                      "failed): clean seconds are wall seconds; 2 load samples failed, read as no "
+                                      "load (first: AttributeError: 'NoneType' object has no attribute 'cpu_times')")
+
+    def test_a_counter_read_raises_only_os_and_psutil_errors_as_unreadable(self):
+        self.assertNotIn(AttributeError, machine_load.ERRORS)
+        self.assertNotIn(RuntimeError, machine_load.ERRORS)
+
+    def test_posix_a_reaped_child_s_time_moves_into_its_parent_s_and_the_sum_keeps_it(self):
+        a = (0.0, WinCpu(0, 0, 0, 0, 0), None, 8.0)  # parent 6 (its children 0), child 2
+        b = (1.0, WinCpu(3, 0, 1, 0, 0), None, 8.5)  # the child ended after 0.5 more: reaped, the parent's 8.5
+        self.assertEqual(machine_load.between(a, b), {"cpu": 0.625, "own": 0.125, "disk": 0.0})
+        c = (2.0, WinCpu(4, 0, 4, 0, 0), None, 7.0)  # one reaped by init: its time left the tree, no negative work
+        self.assertEqual(machine_load.between(b, c)["own"], 0.0)
+
+    def test_a_process_of_the_tree_that_ends_while_read_is_left_out(self):
+        if machine_load.psutil is None:
+            self.skipTest("no psutil")
+        times = namedtuple("pcputimes", "user system")
+
+        def gone():
+            raise machine_load.psutil.NoSuchProcess(7)  # not an OSError
+        live = types.SimpleNamespace(pid=1, create_time=lambda: 1.0, cpu_times=lambda: times(2.0, 1.0))
+        dead = types.SimpleNamespace(pid=7, create_time=lambda: 7.0, cpu_times=gone)
+        live.children = lambda recursive: [dead]
+        with mock.patch.object(machine_load, "_process", live), \
+                mock.patch.object(machine_load, "_job_seconds", return_value=None):
+            with mock.patch.object(machine_load, "_CHILDREN", False):  # Windows without the job: per process
+                self.assertEqual(machine_load._tree_seconds(), {(1, 1.0): 3.0})
+            reaped = namedtuple("pcputimes", "user system children_user children_system")
+            live.cpu_times = lambda: reaped(2.0, 1.0, 4.0, 0.5)
+            with mock.patch.object(machine_load, "_CHILDREN", True):  # POSIX: with its reaped children, summed
+                self.assertEqual(machine_load._tree_seconds(), 7.5)
+
+    def test_a_real_tree_sample(self):
+        if machine_load.psutil is None:
+            self.skipTest("no psutil")
+        meter = machine_load.Meter()
+        load = meter()
+        self.assertTrue(all(0 <= load[k] <= 1 for k in ("cpu", "own", "disk")), load)
+
+
+SLEEPER = """import json, sys, time
+from pathlib import Path
+ids = Path(sys.argv[2]).read_text().split()
+time.sleep(sum(20.0 if i == "long" else 0.8 for i in ids))
+Path(sys.argv[3]).write_text(json.dumps({i: {"result": "passed", "seconds": 0.8} for i in ids}))
+"""
+IDLE, BUSY = {"cpu": 0.0, "own": 0.1, "disk": 0.0}, {"cpu": 0.8, "own": 0.1, "disk": 0.0}  # x1, x5
+# a copy- and git-heavy adapter: 200 short processes one after another, each burning 20ms of CPU (it writes what it
+# burned to cpu.txt), and 2 MB written after each (up to 400 MB); far longer than the budget
+SPAWNER = """import subprocess, sys
+from pathlib import Path
+here = Path(__file__).parent
+with open(here / "blob.bin", "wb") as blob:
+    for _ in range(200):
+        subprocess.run([sys.executable, str(here / "burn.py"), str(here / "cpu.txt")])
+        blob.write(bytes(2 << 20))
+        blob.flush()
+"""
+BURN = """import sys, time
+t = time.process_time()
+while time.process_time() - t < 0.02:
+    pass
+with open(sys.argv[1], "a") as f:
+    f.write(f"{time.process_time() - t} ")
+"""
+
+
+class BudgetRunTests(unittest.TestCase):
+    """A run with a budget on a fixture adapter: `short` takes 0.8s, `long` 20s (a kill never races its end).
+    Killed only when the clean seconds are spent."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.folder = Path(tmp.name)
+        adapters = cls.folder / tests_script.ADAPTERS.relative_to(tests_script.ROOT)
+        adapters.mkdir(parents=True)
+        (adapters / "sleeper.py").write_text(SLEEPER, encoding="utf-8")
+        (adapters / "spawner.py").write_text(SPAWNER, encoding="utf-8")
+        (adapters / "burn.py").write_text(BURN, encoding="utf-8")
+        cls.adapters = adapters
+        cls.tests = {n: tests_script.Test(f"sleeper:{n}", "sleeper", "a.sleep", frozenset(), FAST)
+                     for n in ("short", "long")}
+        cls.tests["spawn"] = tests_script.Test("spawner:spawn", "spawner", "a.spawn", frozenset(), FAST)
+
+    def call(self, name: str, budget: float, load: dict, then: dict | None = None,
+             after: float = 0.0) -> "tests_script.Run":
+        """load: what the meter sees; then: what it sees from `after` seconds on."""
+        began = time.monotonic()
+        meter = lambda: then if then is not None and time.monotonic() - began >= after else load  # noqa: E731
+        clock = machine_load.Budget(budget, meter=meter)
+        run = tests_script.Run(budget, dict(tests_script.LIMITS), clock=clock, tick=0.02)
+        test = self.tests[name]
+        self.result = run.call(self.folder, "sleeper", [test])[0][test.id]
+        run.finish()
+        return run
+
+    def test_an_idle_machine_kills_it_when_the_wall_clock_spends_the_budget(self):
+        run = self.call("long", 0.3, IDLE)
+        self.assertTrue(run.over.is_set())
+        self.assertEqual(self.result["result"], tests_script.TIMEOUT)
+        self.assertGreaterEqual(run.clock.spent, 0.3)
+        self.assertLess(run.clock.wall(), 1.5)  # at wall speed: x5 would take 1.5s
+        self.assertRegex(run.clock.verdict(), r"^budget: [\d.]+s clean of 0\.3s spent in [\d.]+s wall; load by ")
+
+    def test_under_load_the_same_run_is_not_killed_for_the_load_s_time(self):
+        run = self.call("short", 0.7, BUSY)  # idle would kill it at 0.7s (it sleeps 0.8s); x5 leaves it 3.5s
+        self.assertFalse(run.over.is_set(), run.clock.verdict())
+        self.assertEqual(self.result["result"], "passed")
+        self.assertGreater(run.clock.wall(), run.budget)  # past the budget's seconds on the wall clock
+        self.assertIn("x5.00 (peak x5, cap 5)", run.clock.verdict())
+
+    def test_load_rising_mid_run_keeps_it_alive(self):
+        # idle alone would end it at 0.7s (it sleeps 0.8s, after python's start: over 2s on a busy machine); this
+        # at 3.3s
+        run = self.call("short", 0.7, IDLE, BUSY, 0.05)
+        self.assertFalse(run.over.is_set(), run.clock.verdict())
+        self.assertEqual(self.result["result"], "passed")
+        self.assertGreater(run.clock.wall(), 0.7)
+
+    def test_load_dropping_mid_run_spends_at_full_rate_and_kills_it(self):
+        run = self.call("long", 0.3, BUSY, IDLE, 0.25)  # 0.05s clean under load, then wall speed: ends at ~0.5s
+        self.assertTrue(run.over.is_set(), run.clock.verdict())
+        self.assertEqual(self.result["result"], tests_script.TIMEOUT)
+        self.assertLess(run.clock.wall(), 1.5)  # x5 all along would take 1.5s
+
+    def test_the_run_s_short_processes_and_writes_are_its_own_work_not_load(self):
+        """The real meter: the adapter's processes that start and end between two samples are the run's CPU (Job
+        object, reaped children), its writes are no load; on an idle machine it is killed at the budget."""
+        if machine_load.psutil is None:
+            self.skipTest("no psutil")
+        before = machine_load._tree_seconds()
+        run = tests_script.Run(2.0, dict(tests_script.LIMITS))  # the real clock: Meter, a sample a second
+        test = self.tests["spawn"]
+        result = run.call(self.folder, "spawner", [test])[0][test.id]
+        run.finish()
+        own = machine_load._tree_seconds() - before  # a float: the job's or the reaped children's sum, never per pid
+        burned = sum(float(x) for x in (self.adapters / "cpu.txt").read_text().split())
+        verdict = run.clock.verdict()
+        self.assertTrue(run.over.is_set(), verdict)
+        self.assertEqual(result["result"], tests_script.TIMEOUT)
+        self.assertGreater(burned, 0.2, "the adapter ran its processes")
+        self.assertGreaterEqual(own, 0.8 * burned, f"ended processes are own CPU: {own:.2f}s of {burned:.2f}s")
+        self.assertNotIn("disk", verdict)
+        others = run.clock.seen["cpu"][0] / run.clock.wall()
+        if others < 0.2:  # an idle machine by others (the hand-in may share it): killed at the budget's wall time
+            self.assertLess(run.clock.wall(), 2.0 * 1.5, verdict)
+
+    def test_no_adapter_starts_after_the_budget_is_spent(self):
+        run = self.call("long", 0.3, IDLE)
+        again = run.call(self.folder, "sleeper", [self.tests["short"]])[0][self.tests["short"].id]
+        self.assertEqual(again["result"], tests_script.TIMEOUT)
+
+    def test_the_time_between_the_run_and_the_filler_is_spent_before_it_picks(self):
+        """The report after the selected tests (settle, record) is outside the run's window: the filler gets what is
+        left after it, not more."""
+        clock = Clock()
+        run = tests_script.Run(10, dict(tests_script.LIMITS), clock=machine_load.Budget(10, meter=lambda: IDLE,
+                                                                                         now=clock), tick=60)
+        clock.t += 3
+        run.finish()  # the selected tests: 3s
+        clock.t += 4  # the report after them
+        offered = []
+        runs = types.SimpleNamespace(actuality=types.SimpleNamespace(of=lambda branch: {}), head="h")
+        with mock.patch.object(tests_script, "dev_branch", return_value="main"), \
+                mock.patch.object(tests_script, "pick", lambda *a: offered.append(a[4]) or []), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertIsNone(tests_script.fill([], runs, run, None))
+        self.assertEqual(offered, [3.0])
+        self.assertEqual(run.clock.wall(), 7.0)
+
+
 class MigrationNoteTests(unittest.TestCase):
     """The unreleased migration note names the fix and its bump."""
+
+    def test_the_clean_budget_migration_note(self):
+        (note,) = (Path(__file__).resolve().parent.parent / "migrations").glob("*/task-201.md")
+        text = note.read_text(encoding="utf-8-sig")
+        self.assertTrue(text.startswith("bump: minor\n"), text[:30])
+        self.assertIn("bundle upgrade", text)
+        self.assertIn("clean seconds", text)
 
     def test_the_psutil_migration_note(self):
         note = Path(__file__).resolve().parent.parent / "migrations/unreleased/task-7.md"

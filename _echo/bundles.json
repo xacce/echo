@@ -19,7 +19,7 @@
    "file:scripts/services.d/arc.json": "d6608719560d0b74",
    "file:scripts/tasks.d/arc.json": "0608e605c4e2cb08"
   },
-  "version": "3"
+  "version": "4"
  },
  "catalog": {
   "generated": [
@@ -290,7 +290,7 @@
    "trigger:echo:pre-pr scripts/tests.py check --task": "bound",
    "trigger:git:pre-commit scripts/tests.py lint --staged": "bound"
   },
-  "version": "23"
+  "version": "24"
  },
  "tests-python": {
   "includes": [

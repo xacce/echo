@@ -25,6 +25,7 @@
   "python:tests.test_status_chains.ChainTests.test_a_finish_shows_what_is_busy_not_a_done_run",
   "python:tests.test_status_chains.ChainTests.test_a_finished_chain_is_not_reported",
   "python:tests.test_status_chains.ChainTests.test_a_key_held_by_a_blocked_task_is_named",
+  "python:tests.test_status_chains.ChainTests.test_a_limit_belongs_to_its_own_backend",
   "python:tests.test_status_chains.ChainTests.test_a_lone_task_with_a_chain_field_keeps_its_own_title",
   "python:tests.test_status_chains.ChainTests.test_a_merely_open_dependency_is_still_deps_not_done",
   "python:tests.test_status_chains.ChainTests.test_a_pending_session_keeps_its_wait_beside_a_running_sibling",
@@ -61,6 +62,7 @@
   "python:tests.test_status_chains.ScopeAndHistoryTests.test_a_broken_read_fails_closed_and_an_absent_legacy_table_does_not",
   "python:tests.test_status_chains.ScopeAndHistoryTests.test_a_low_variable_limit_does_not_lose_runs",
   "python:tests.test_status_chains.ScopeAndHistoryTests.test_an_absent_chains_table_reads_tasks_as_standalone",
+  "python:tests.test_status_chains.ScopeAndHistoryTests.test_an_active_view_batches_its_reads",
   "python:tests.test_status_chains.ScopeAndHistoryTests.test_an_empty_report_does_not_walk_the_history",
   "python:tests.test_status_reporters.StatusReporterTests.test_a_release_is_one_card_through_its_life"
  ]

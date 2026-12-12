@@ -2093,7 +2093,7 @@ class MergeDevTests(unittest.TestCase):
         self.finish()
         self.assertTrue(self.merged())
         self.assertEqual(self.moves(), [("move", "8", "open")])
-        self.assertEqual(self.field("merge_attempts"), [1])
+        self.assertEqual((self.field("cleanup_attempts"), self.field("merge_attempts")), ([1], []))
         note = next(c[3] for c in self.calls if c[:3] == ("section", "8", "cleanup"))
         self.assertIn("could not be deleted", note)
         self.assertFalse([c for c in self.calls if c[:3] == ("section", "8", "merge")])
@@ -2453,7 +2453,7 @@ class AfterMergeTests(unittest.TestCase):
         self.assertEqual(self.field(8, "merged"), [True])
         self.assertIn(("move", "10", "open"), self.moves())
         self.assertNotIn(("move", "10", "done"), self.moves())
-        self.assertEqual(self.field(10, "merge_attempts"), [1])
+        self.assertEqual(self.field(10, "cleanup_attempts"), [1])  # a step of its own, not the merge's attempts
         note = next(c[3] for c in self.calls if c[:3] == ("section", "10", "cleanup"))
         self.assertIn("could not be deleted", note)
         self.assertEqual(self.field(10, "fired"), ["m1"])  # what came before it ran once
@@ -2467,6 +2467,16 @@ class AfterMergeTests(unittest.TestCase):
         self.assertIn(("section", "10", "cleanup", "--remove"), self.calls)
         self.assertIn(("move", "10", "done"), self.moves())
         self.assertEqual(self.runs.count(("tests", "merged", "chain/login", "--into", "develop")), 1)  # not again
+
+    @tags("cpu-low")
+    def test_the_fifth_cleanup_failure_blocks_land(self):
+        self.flow.git = self.failing_git("branch", "-D")
+        self.land["fields"]["cleanup_attempts"] = 4
+        self.run_land()
+        (move,) = self.moves()
+        self.assertEqual(move[:3], ("move", "10", "blocked"))
+        self.assertIn("the chain's branch could not be deleted 5 times", move[4])
+        self.assertEqual(self.field(8, "merged"), [True])  # the merge stands
 
 
 def load_refresh():

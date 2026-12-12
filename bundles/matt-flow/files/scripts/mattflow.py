@@ -2036,11 +2036,11 @@ def back_to_merge(merge: dict, name: str, text: str) -> None:
             tasks("move", str(tid), "open")
 
 
-def attempt(task: dict, why: str, what: str = "") -> bool:
-    """One more failed merge attempt; True when that was the MAX_PR-th: the task is blocked (`what` failed, default:
-    the PR's merge)."""
-    attempts = task["fields"].get("merge_attempts", 0) + 1
-    set_field(task, "merge_attempts", attempts)
+def attempt(task: dict, why: str, what: str = "", field: str = "merge_attempts") -> bool:
+    """One more failed attempt of a step kept for later (`field` counts them, one per step); True when that was the
+    MAX_PR-th: the task is blocked (`what` failed, default: the PR's merge)."""
+    attempts = task["fields"].get(field, 0) + 1
+    set_field(task, field, attempts)
     if attempts >= MAX_PR:
         tasks("section", str(task["id"]), "merge", why[-TAIL:])
         tasks("move", str(task["id"]), "blocked", "--reason", f"{what or 'the PR could not be merged'} {attempts} "
@@ -2049,12 +2049,12 @@ def attempt(task: dict, why: str, what: str = "") -> bool:
     return False
 
 
-def later(task: dict, why: str, what: str = "") -> None:
+def later(task: dict, why: str, what: str = "", field: str = "merge_attempts") -> None:
     """Nothing for the agent to do: the finish (a post-merge-tests or land task: the task) runs again after a wait,
-    in a script session (no model)."""
-    if attempt(task, why, what):
+    in a script session (no model). `field` counts the attempts of the step and grows the wait."""
+    if attempt(task, why, what, field):
         return
-    wait = float(config().get("merge_retry_seconds", MERGE_RETRY)) * task["fields"].get("merge_attempts", 1)
+    wait = float(config().get("merge_retry_seconds", MERGE_RETRY)) * task["fields"].get(field, 1)
     set_field(task, "retry", {"why": why[-TAIL:], "wait": min(wait, 600.0)})
     tasks("move", str(task["id"]), "open")
 
@@ -2200,7 +2200,7 @@ def after_merge(task: dict, url: str, merge: dict | None = None) -> bool:
     if trouble:
         why = ("the PR is merged; the chain's branch could not be deleted:\n" + "\n".join(trouble))[-TAIL:]
         tasks("section", tid, "cleanup", why)
-        later(task, why, "the chain's branch could not be deleted")
+        later(task, why, "the chain's branch could not be deleted", "cleanup_attempts")
         return False
     tasks("section", tid, "cleanup", "--remove")  # gh's cleanup note, if it left one: the step passes now
     if merge and str(merge["id"]) != tid:

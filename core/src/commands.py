@@ -6,12 +6,14 @@ from pathlib import Path
 from . import build, sets, units
 from .api import Api
 from .errors import EchoError
+from .stores import write_atomic
 
 STDIN_HOOKS = ("pre-push", "post-rewrite")
 USAGE = """usage: python _echo/client/echo.py <unit> <command> [args]
        python _echo/client/echo.py [--from <tree>] <core command> [args]
 core commands: context, explain <unit:point>, new <unit:point|unit> <name> [--dir D], where <unit:id|unit command>,
-               check, sync, test [unit ...], release [--version X.Y.Z], git-hook <hook> [args]"""
+               check, sync, test [unit ...], release [--version X.Y.Z], git-hook <hook> [args],
+               import <echo 1 _echo/> (echo-install import runs it)"""
 
 
 def dispatch(rt, argv: list[str]) -> int | None:
@@ -246,5 +248,31 @@ def release_cmd(rt, argv) -> int:
     return release.make(rt, argv)
 
 
+def import_cmd(rt, argv) -> int:
+    """`import <echo 1 _echo/>`, run once by `echo-install import`: every core:import contribution takes its unit's
+    data and settings; their `configure` goes into local's unit.json, their notes are printed. Twice is refused."""
+    if len(argv) != 1:
+        raise EchoError("usage: import <the echo 1 _echo/ directory>")
+    v1 = Path(argv[0]).resolve()
+    if not (v1 / "echo.py").is_file():
+        raise EchoError(f"{v1}: not an echo 1 _echo/ (no echo.py)")
+    mark = rt.common_dir / "echo" / "imported"
+    if mark.exists():
+        raise EchoError(f"this clone imported echo 1 already ({mark.read_text(encoding='utf-8').strip()})")
+    local = rt.root / "_echo" / "local" / "unit.json"
+    doc = json.loads(local.read_text(encoding="utf-8"))
+    for cid, result in Api(rt, "core").point("core:import").call({"v1": str(v1), "common": str(rt.common_dir)}):
+        unit = cid.split(":", 1)[0]
+        if (result or {}).get("configure"):
+            doc.setdefault("configure", {}).setdefault(unit, {}).update(result["configure"])
+        for note in (result or {}).get("notes", []):
+            print(f"{unit}: {note}")
+    write_atomic(local, (json.dumps(doc, indent=2) + "\n").encode())
+    mark.parent.mkdir(parents=True, exist_ok=True)
+    mark.write_text(str(v1) + "\n", encoding="utf-8")
+    return 0
+
+
 CORE = {"context": context, "explain": explain, "where": where, "check": check, "new": new, "git-hook": git_hook,
-        "sync": sync_cmd, "test": test_cmd, "release": release_cmd}
+        "sync": sync_cmd, "test": test_cmd, "release": release_cmd,
+        "import": import_cmd}

@@ -188,6 +188,52 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(pin["units"]["notes"]["from"], f"git:{repo}@{sha}")
         self.assertEqual(self.run_client("notes", "add", "x").returncode, 0)
 
+    def importing_notes(self, tag: str, fail: bool = False) -> Path:
+        """notes with an importer: echo 1 kept them in `_echo/notes.txt` and a config key."""
+        d = self.notes(tag)
+        data = json.loads((d / "unit.json").read_text(encoding="utf-8"))
+        data["contrib"] = {"core:import": [{"id": "notes", "run": "imp:take"}]}
+        data["settings"] = {"schema": {"type": "object", "properties": {"loud": {"type": "boolean", "default": False}}}}
+        (d / "unit.json").write_text(json.dumps(data), encoding="utf-8")
+        (d / "src" / "imp.py").write_text(
+            "import json\nfrom pathlib import Path\n\n\ndef take(api, payload):\n"
+            + ("    raise api.EchoError('the old notes do not parse')\n" if fail else "")
+            + "    v1 = Path(payload['v1'])\n"
+            "    for line in (v1 / 'notes.txt').read_text(encoding='utf-8').split():\n"
+            "        api.store('n').append('notes.txt', line)\n"
+            "    cfg = json.loads((v1 / 'config.json').read_text(encoding='utf-8'))\n"
+            "    return {'configure': {'loud': cfg['notes_loud']}, 'notes': ['took the notes']}\n",
+            encoding="utf-8", newline="\n")
+        return d
+
+    def echo1(self) -> None:
+        old = self.root / "_echo"
+        old.mkdir()
+        (old / "echo.py").write_text("# echo 1\n", encoding="utf-8")
+        (old / "notes.txt").write_text("a b\n", encoding="utf-8")
+        (old / "config.json").write_text('{"notes_loud": true}', encoding="utf-8")
+
+    def test_import_takes_an_echo_1_project_once(self):
+        self.publish("1.0.0", self.importing_notes("a"))
+        self.echo1()
+        self.yes.import_v1(self.root, {"release": "1.0.0"}, None)
+        self.assertFalse((self.root / "_echo/echo.py").exists())
+        kept = list((self.root / ".git").glob("echo/v1/*/_echo/echo.py"))
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(self.run_client("notes", "show").stdout.split(), ["a", "b"])
+        local = json.loads((self.root / "_echo/local/unit.json").read_text(encoding="utf-8"))
+        self.assertEqual((local["requires"], local["configure"]), ({"notes": ">=1"}, {"notes": {"loud": True}}))
+        r = self.run_client("import", str(kept[0].parent))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("imported echo 1 already", r.stderr)
+
+    def test_a_failed_import_puts_echo_1_back(self):
+        self.publish("1.0.0", self.importing_notes("a", fail=True))
+        self.echo1()
+        with self.assertRaisesRegex(EchoError, "the old notes do not parse"):
+            self.yes.import_v1(self.root, {"release": "1.0.0"}, None)
+        self.assertEqual(sorted(p.name for p in (self.root / "_echo").iterdir()), ["config.json", "echo.py", "notes.txt"])
+
     def test_attach_on_a_new_machine_installs_what_the_pin_names(self):
         self.publish("1.0.0", self.notes("a"))
         self.yes.init(self.root, {"release": "1.0.0"}, ["notes"])

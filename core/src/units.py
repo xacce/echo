@@ -8,7 +8,7 @@ from .errors import EchoError
 
 RESERVED_DIRS = ("src", "migrate", "changes", "tests")
 RESERVED_NAMES = ("core", "local", "echo", "context", "explain", "new", "where", "test", "check", "sync", "release",
-                  "git-hook")
+                  "git-hook", "import")
 LOCAL_ONLY = ("configure", "disable", "override")
 IGNORED = ("__pycache__", ".pytest_cache")
 

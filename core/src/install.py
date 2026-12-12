@@ -25,6 +25,7 @@ STUB_MARK = "# echo: hook dispatcher"
 OLD_STUB_MARK = "# echo: trigger stub"
 USAGE = """usage: echo-install get <version>
        echo-install init [--release V | --commit SHA [--repo URL]] [--units a,b,...]
+       echo-install import [--release V | --commit SHA [--repo URL]] [--units a,b,...]   (once, an echo 1 project)
        echo-install attach
        echo-install use <version | commit SHA [--repo URL]>
        echo-install remove [--data]
@@ -177,16 +178,19 @@ class Installer:
         return {"client": 1, "set": 1, "core": entries["core"],
                 "units": {n: entries[n] for n in names if n != "core"}}
 
-    def init(self, root: Path, source: dict, wanted: list[str] | None) -> None:
+    def init(self, root: Path, source: dict, wanted: list[str] | None, asked: bool = False) -> None:
+        """asked: the person agreed to it already (import asks once for all of it)."""
         client = root / "_echo" / "client"
         if (client / "echo.pin").exists():
             raise EchoError(f"{root} already has echo: echo-install attach or use")
         offered = self.resolve(source)
         wanted = wanted if wanted is not None else list(offered["units"])
         pin = self.pin_for(offered, wanted)
-        self.ask([f"init echo in {root}:", f"  {client / 'echo.py'}, {client / 'echo.pin'}",
-                  f"  {root / '_echo/local/unit.json'} requiring {', '.join(wanted) or 'nothing'}",
-                  "  git hook dispatcher, agent files (sync)"])
+        plan = [f"init echo in {root}:", f"  {client / 'echo.py'}, {client / 'echo.pin'}",
+                f"  {root / '_echo/local/unit.json'} requiring {', '.join(wanted) or 'nothing'}",
+                "  git hook dispatcher, agent files (sync)"]
+        if not asked:
+            self.ask(plan)
         self._write_client(root, pin)
         local = root / "_echo" / "local" / "unit.json"
         if not local.exists():
@@ -195,6 +199,31 @@ class Installer:
             local.write_text(json.dumps({"name": "local", "description": "This project's own unit.", "api": 1,
                                          "requires": req}, indent=2) + "\n", encoding="utf-8", newline="\n")
         self._attach(root, pin)
+
+    def import_v1(self, root: Path, source: dict, wanted: list[str] | None) -> None:
+        """Once: an echo 1 project to echo 2. Its `_echo/` moves out of the worktree (to the clone's
+        `echo/v1/<time>/`), `init` puts the client and local there, and every unit takes its own data and settings
+        out of the old `_echo/` (core:import). Any failure puts the old `_echo/` back."""
+        old = root / "_echo"
+        if not (old / "echo.py").is_file() or (old / "client").exists():
+            raise EchoError(f"{old}: not an echo 1 _echo/ (no echo.py, or echo 2's client is there already)")
+        moved = common_dir(root) / "echo" / "v1" / time.strftime("%Y%m%d-%H%M%S") / "_echo"
+        self.ask([f"import echo 1 of {root} into echo 2:", f"  {old} moves to {moved} (kept, out of the worktree)",
+                  f"  {old / 'client'}, {old / 'local/unit.json'}, git hook dispatcher, agent files (sync)",
+                  "  every unit takes its data and settings from the old _echo/; you commit the result"])
+        moved.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(old), str(moved))
+        try:
+            self.init(root, source, wanted, asked=True)
+            r = self._client(root, "import", str(moved))
+            sys.stdout.write(r.stdout)
+            if r.returncode != 0:
+                raise EchoError(f"import failed, echo 1 is back in place:\n{r.stdout}{r.stderr}")
+        except BaseException:
+            remove_tree(old)
+            shutil.move(str(moved), str(old))
+            raise
+        print(f"imported; echo 1's _echo/ is kept at {moved}; review and commit the worktree")
 
     def _write_client(self, root: Path, pin: dict) -> None:
         client = root / "_echo" / "client"
@@ -444,7 +473,7 @@ def main(home: Path, argv: list[str], confirm=terminal_confirm) -> int:
         cmd = args.pop(0)
         inst = Installer(home, confirm)
         root = None
-        if cmd in ("init", "attach", "use", "remove"):
+        if cmd in ("init", "import", "attach", "use", "remove"):
             root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
         if cmd == "get" and len(args) == 1:
             inst.get_release(args[0])
@@ -455,6 +484,13 @@ def main(home: Path, argv: list[str], confirm=terminal_confirm) -> int:
             if source is None or args:
                 raise EchoError("init needs --release V or --commit SHA")
             inst.init(root, source, wanted.split(",") if wanted is not None else None)
+        elif cmd == "import":
+            repo, release, commit = _take(args, "--repo"), _take(args, "--release"), _take(args, "--commit")
+            wanted = _take(args, "--units")
+            source = {"release": release} if release else {"commit": commit, "repo": repo} if commit else None
+            if source is None or args:
+                raise EchoError("import needs --release V or --commit SHA")
+            inst.import_v1(root, source, wanted.split(",") if wanted is not None else None)
         elif cmd == "attach" and not args:
             inst.attach(root)
         elif cmd == "use" and args:

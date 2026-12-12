@@ -101,7 +101,7 @@ pass (`testkit.alone`), so a unit that leans on a tag, point or area of a unit i
 | `echo-install init --release R \| --commit SHA [--repo URL] [--units a,b]` | new project: `_echo/client/`, `_echo/local/unit.json` requiring the units (default: all of that echo), then `attach` |
 | `echo-install attach` | this clone: install the pin's artifacts (from a release, or built from a published commit), the env, the hook dispatcher, `sync`; changes no tracked file; repeatable |
 | `echo-install use <release> \| commit SHA [--repo URL]` | the units `local` requires, from the new echo: install, migrate data on copies (`data.md`), swap data + pin, `check`; any failure puts data and pin back. Refused while another run in the clone is on a set this migrates from |
-| `echo-install import` | once: an echo 1 `_echo/` -> client, local, data |
+| `echo-install import [--release R \| --commit SHA] [--units a,b]` | once, an echo 1 project: its `_echo/` moves to `<git-common-dir>/echo/v1/<time>/`, `init` writes the client and local, then the core command `import` runs `core:import`: each unit takes its own data and settings out of the old `_echo/` (its `configure` goes into local); any failure puts the old `_echo/` back; twice is refused |
 | `echo-install remove` | take echo out of the project (stores kept unless `--data`) |
 | `echo-install self <release>` | point `bin/echo-install` at a newer core |
 

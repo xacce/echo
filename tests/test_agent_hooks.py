@@ -278,6 +278,23 @@ class AgentJobTests(unittest.TestCase):
         self.prompt = self.root / "p.md"
         self.prompt.write_text("PROMPT", encoding="utf-8")
 
+    @unittest.skipUnless(os.name == "nt", "the codex app's places are Windows ones")
+    def test_codex_is_the_newest_of_its_copies_the_store_app_s_too(self):
+        local = self.root / "local"
+        old = local / "OpenAI/Codex/bin/abc/codex.exe"
+        new = self.root / "pkg/app/resources/codex.exe"
+        for p, t in ((old, 1_000_000), (new, 2_000_000)):
+            p.parent.mkdir(parents=True)
+            p.write_text("", encoding="utf-8")
+            os.utime(p, (t, t))
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), \
+                mock.patch.object(self.agents.shutil, "which", return_value=None), \
+                mock.patch.object(self.agents, "appx_roots", return_value=[self.root / "pkg"]):
+            self.assertEqual(self.agents.find_exe("codex"), str(new))
+            os.utime(old, (3_000_000, 3_000_000))
+            self.assertEqual(self.agents.find_exe("codex"), str(old))
+        self.assertIsInstance(self.agents.appx_roots("No.Such.Package"), list)
+
     def job(self, **kw) -> dict:
         return {"backend": "claude", "model": "m", "prompt_file": str(self.prompt), "cwd": str(self.root), **kw}
 

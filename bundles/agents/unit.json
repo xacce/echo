@@ -1,0 +1,13 @@
+{
+ "name": "agents",
+ "description": "Runs claude, codex or opencode agents by model and effort, alone or as a parallel batch.",
+ "api": 1,
+ "exports": {"modules": ["run"]},
+ "commands": {"call": "cli:call", "batch": "cli:batch"},
+ "points": {
+  "task-context": {"mode": "provide", "optional": true,
+                   "description": "The project's context put on top of a task prompt for agents whose hooks do not print it (codex, opencode).",
+                   "schema": {"type": "object", "required": ["root"], "properties": {"root": {"type": "string"}}},
+                   "result": {"type": "string"}}
+ }
+}

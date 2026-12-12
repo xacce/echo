@@ -1,21 +1,20 @@
-"""Run coding agents (claude, codex, opencode) non-interactively: one call, or a parallel batch.
+"""Run coding agents (claude, codex, opencode) non-interactively: one call, or a parallel batch (exported).
 
-    python _echo/echo.py run agents call --backend B --model M [--effort E] --prompt-file P [--message TEXT]
-                                         [--cwd DIR] [--timeout SEC] [--log FILE]
-    python _echo/echo.py run agents batch JOBS.json [--parallel N] [--check-clean DIR]
+Commands: `agents call` and `agents batch` (cli.py). Units call `call(api, job)` / `batch(api, jobs, ...)`.
 
 A job is a dict with the call's fields: backend, model, effort, prompt_file, message, cwd, timeout, log; for
 sessions also session (start a new session with this id) or resume (continue that session with the message only);
 `"tools": false` for a plain answer with no tools (claude: none; codex: read-only sandbox; opencode and script: as
 usual, so give them an empty cwd); `reply(job)` reads that answer from the log (opencode: `--format json`, its text
 parts only, without the terminal's banner and tool lines).
-`job`: what the run is for, set as ECHO_AGENT_JOB for the agent's hooks (the catalog's print echo's index into
-its context): `task` for a runner task session (the index), `tool` for a helper call (nothing); default `tool`,
-and always `tool` with `"tools": false`. Claude Code's hook prints the index. opencode has no command hooks, and
-Codex runs a project's hooks only once a person trusted them, so a new `task` on either gets the index on top of
-its prompt (ECHO_AGENT_INDEX=prompt: a hook that does run then skips the start and prints after a compaction); an
-index that cannot be made is said in the job's log. CLAUDE_PROJECT_DIR of the session that started echo is not
-passed on: the agent's hooks find the project from their own.
+`job`: what the run is for, set as ECHO_AGENT_JOB for the agent's hooks: `task` for a runner task session (the
+project's context), `tool` for a helper call (nothing); default `tool`, and always `tool` with `"tools": false`.
+Claude Code's hook prints the context. opencode has no command hooks, and Codex runs a project's hooks only once a
+person trusted them, so a new `task` on either gets the context on top of its prompt, from the provider of
+`agents:task-context` (ECHO_AGENT_INDEX=prompt: a hook that does run then skips the start and prints after a
+compaction); a context that cannot be made is said in the job's log. CLAUDE_PROJECT_DIR of the session that
+started echo is not passed on: the agent's hooks find the project from their own. The agent runs on the set of
+the caller (ECHO_BUILD, ECHO_HOME): a job's `env` cannot change them.
 `batch` prints a JSON list of {"id", "code", "seconds", "log"}; code 124 = timeout, 127 = CLI not found.
 Timeout: none by default, the agent runs to the end; a job's `timeout` (seconds) stops it earlier.
 With --check-clean DIR it fails (exit 1) when the agents changed the git working tree of DIR.
@@ -36,7 +35,6 @@ picks its own and prints it in the log (`session_of`). Chat: claude's and codex'
 opencode (its chat is in its database, where `running_command` looks) and script.
 A CLI not on PATH is also looked for where its desktop app puts it on Windows.
 """
-import argparse
 import glob
 import json
 import os
@@ -59,8 +57,8 @@ SESSION_BACKENDS = BACKENDS
 TIMEOUT_CODE, MISSING_CODE = 124, 127
 JOB_ENV, JOBS = "ECHO_AGENT_JOB", ("task", "tool")
 INDEX_ENV, PROMPT_INDEX = "ECHO_AGENT_INDEX", ("codex", "opencode")  # backends whose task prompt carries the index
-HERE = Path(__file__).resolve().parent
-IGNORED_CHANGES = ("_echo/hits.jsonl", "_echo/hits/")  # echo's own usage stats, written by any agent that loads knowledge
+IGNORED_CHANGES = ("_echo/data/",)  # echo's own data: units write it, an agent's echo commands may
+KEPT_ENV = ("ECHO_BUILD", "ECHO_HOME")  # the set the caller runs on: the agent's echo calls stay on it
 
 
 def job_kind(job: dict) -> str:
@@ -71,33 +69,25 @@ def job_kind(job: dict) -> str:
     return "tool" if job.get("tools") is False else kind
 
 
-def prompt_index(job: dict) -> tuple[str, str]:
-    """For a new `task` on a backend in PROMPT_INDEX: (echo's index, ""), or ("", why it could not be made).
-    ("", "") for any other job, and where echo is not installed next to this script."""
+def prompt_index(api, job: dict) -> tuple[str, str]:
+    """For a new `task` on a backend in PROMPT_INDEX: (the project's context, ""), or ("", why it could not be
+    made). ("", "") for any other job, and when no unit provides `agents:task-context`."""
     if job["backend"] not in PROMPT_INDEX or job.get("resume") or job_kind(job) != "task":
         return "", ""
-    echo = HERE.parent / "echo.py"
-    if not echo.exists():
+    provide = api.point("agents:task-context").provider()
+    if provide is None:
         return "", ""
-    root = job.get("env", {}).get("ECHO_ROOT") or job.get("cwd") or os.getcwd()
-    env = {k: v for k, v in os.environ.items() if k != INDEX_ENV} | {JOB_ENV: "task", "PYTHONIOENCODING": "utf-8"}
     try:
-        r = subprocess.run([sys.executable, str(echo), "--root", str(root), "run", "catalog", "hook", "session"],
-                           input="", capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
-                           timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return "", str(e)
-    if r.returncode != 0 or not r.stdout.strip():
-        return "", (r.stderr or r.stdout).strip()[-500:] or f"exit {r.returncode}, nothing printed"
-    return r.stdout.strip(), ""
+        text = provide({"root": str(job.get("cwd") or api.project.root)})
+    except Exception as e:  # a provider's failure is said in the job's log, the job still runs
+        return "", str(e).strip()[-500:] or type(e).__name__
+    return (text.strip(), "") if text and text.strip() else ("", "the provider gave nothing")
 
 
-def command(job: dict, head: str | None = None) -> tuple[list[str], str | None]:
-    """The CLI argv and its stdin text for a job. `head`: echo's index for the top of the prompt (None: made here
-    by `prompt_index`)."""
+def command(job: dict, head: str = "") -> tuple[list[str], str | None]:
+    """The CLI argv and its stdin text for a job. `head`: the context for the top of the prompt (`prompt_index`)."""
     backend, model, effort = job["backend"], job["model"], job.get("effort")
     message = job.get("message") or ""
-    head = prompt_index(job)[0] if head is None else head
     if job.get("resume"):
         stdin = message + "\n"
     else:
@@ -473,12 +463,12 @@ def kill(p: subprocess.Popen) -> None:
     p.wait()
 
 
-def start(job: dict, out) -> subprocess.Popen | None:
+def start(api, job: dict, out) -> subprocess.Popen | None:
     """Starts the job's agent writing to the open file `out`; None when its CLI is not found (said in `out`).
     `env` in the job adds environment variables."""
-    head, why = prompt_index(job)
+    head, why = prompt_index(api, job)
     if why:
-        out.write(f"[agents] echo's index is not in the prompt: {why}\n")
+        out.write(f"[agents] the project's context is not in the prompt: {why}\n")
         out.flush()
     argv, stdin = command(job, head)
     exe = find_exe(argv[0])
@@ -486,9 +476,11 @@ def start(job: dict, out) -> subprocess.Popen | None:
         out.write(f"{argv[0]}: command not found\n")
         out.flush()
         return None
-    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_PROJECT_DIR", INDEX_ENV)}
+    base = api.env()
+    env = {k: v for k, v in base.items() if k not in ("CLAUDE_PROJECT_DIR", INDEX_ENV)}
     env.update({"ECHO_AGENT_SESSION": job.get("session") or "", "ECHO_AGENT_RESUME": job.get("resume") or "",
-                **job.get("env", {}), JOB_ENV: job_kind(job), **({INDEX_ENV: "prompt"} if head else {})})
+                **job.get("env", {}), JOB_ENV: job_kind(job), **({INDEX_ENV: "prompt"} if head else {}),
+                **{k: base[k] for k in KEPT_ENV if k in base}})
     p = subprocess.Popen([exe, *argv[1:]], cwd=job.get("cwd") or None, stdout=out, stderr=subprocess.STDOUT,
                          stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,
                          text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt")
@@ -501,7 +493,7 @@ def start(job: dict, out) -> subprocess.Popen | None:
     return p
 
 
-def call(job: dict) -> dict:
+def call(api, job: dict) -> dict:
     """Run one job to the end or its timeout. Returns {"id", "code", "seconds", "log"}."""
     timeout = timeout_of(job)
     log = Path(job["log"]) if job.get("log") else Path(os.devnull)
@@ -510,7 +502,7 @@ def call(job: dict) -> dict:
     res = {"id": job.get("id", ""), "log": str(log), "seconds": 0.0}
     began = time.monotonic()
     with open(log, "w", encoding="utf-8", errors="replace") as out:
-        p = start(job, out)
+        p = start(api, job, out)
         if p is None:
             return {**res, "code": MISSING_CODE}
         try:
@@ -547,54 +539,12 @@ def worktree_changes(repo: str) -> set[str]:
     return {l for l in lines if not l[3:].strip('"').startswith(IGNORED_CHANGES)}
 
 
-def batch(jobs: list[dict], parallel: int, check_clean: str | None = None) -> tuple[list[dict], list[str]]:
+def batch(api, jobs: list[dict], parallel: int, check_clean: str | None = None) -> tuple[list[dict], list[str]]:
     """Run jobs in parallel. Returns the results and the working-tree changes the agents left in check_clean."""
     for j in jobs:
         timeout_of(j)
     before = worktree_changes(check_clean) if check_clean else set()
     with ThreadPoolExecutor(max_workers=max(1, parallel)) as pool:
-        results = list(pool.map(call, jobs))
+        results = list(pool.map(lambda j: call(api, j), jobs))
     left = sorted(worktree_changes(check_clean) - before) if check_clean else []
     return results, left
-
-
-def _job_from_args(a) -> dict:
-    return {"backend": a.backend, "model": a.model, "effort": a.effort, "prompt_file": a.prompt_file,
-            "message": a.message, "cwd": a.cwd, "timeout": a.timeout, "log": a.log}
-
-
-def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="agents")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("call", help="run one agent")
-    c.add_argument("--backend", required=True, choices=BACKENDS)
-    c.add_argument("--model", required=True)
-    c.add_argument("--effort")
-    c.add_argument("--prompt-file", required=True)
-    c.add_argument("--message", default="")
-    c.add_argument("--cwd")
-    c.add_argument("--timeout", type=float)
-    c.add_argument("--log")
-    b = sub.add_parser("batch", help="run a JSON list of jobs in parallel")
-    b.add_argument("jobs")
-    b.add_argument("--parallel", type=int, default=4)
-    b.add_argument("--check-clean", metavar="DIR")
-    a = ap.parse_args(argv)
-    try:
-        if a.cmd == "call":
-            r = call(_job_from_args(a))
-            print(json.dumps(r))
-            return r["code"]
-        results, left = batch(json.loads(Path(a.jobs).read_text(encoding="utf-8")), a.parallel, a.check_clean)
-    except ValueError as e:
-        print(f"agents: {e}", file=sys.stderr)
-        return 2
-    print(json.dumps(results, indent=1))
-    if left:
-        print("agents changed the working tree:\n" + "\n".join(left), file=sys.stderr)
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

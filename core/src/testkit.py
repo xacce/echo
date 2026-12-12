@@ -69,7 +69,8 @@ class Project:
                 shutil.copytree(src, build.artifact_dir(store, available[n], entries[n]["hash"]))
         pin_entries = {n: {**entries[n], "from": "release:0.0.0"} for n in wanted}
         set_doc = {"set": 1, "core": pin_entries["core"], "units": {n: e for n, e in pin_entries.items() if n != "core"}}
-        sets.write(set_doc, store)
+        self.set_path = sets.write(set_doc, store)
+        self._runtimes = []
         self.root.mkdir(parents=True)
         _git(self.root, "init", "-q", "-b", "main")
         _git(self.root, "config", "user.email", "test@echo")
@@ -105,8 +106,41 @@ class Project:
     def git(self, *args: str) -> str:
         return _git(self.root, *args)
 
+    def api(self, unit: str = "local"):
+        """An echo.api of `unit` on this project, in the test's own process (for calling a unit's functions)."""
+        from .api import Api
+        from .runtime import Runtime
+        rt = Runtime(self.root, self.set_path, self.home)
+        self._runtimes.append(rt)
+        return Api(rt, unit)
+
     def close(self) -> None:
+        for rt in self._runtimes:
+            rt.close()
         remove_tree(self.tmp)
+
+
+def module(dotted: str):
+    """A module of a unit of the set under test, e.g. `module("agents.run")` -> echo_ext.agents.run: for testing a
+    unit's functions without a project."""
+    import importlib
+    from .runtime import Finder
+    unit, _, rest = dotted.partition(".")
+    doc, builds = under_test()
+    if unit not in doc["units"]:
+        raise RuntimeError(f"no unit {unit} in the set under test")
+    global _finder
+    if _finder is None:
+        dirs = {}
+        for name, entry in doc["units"].items():
+            u = _stub(name, entry, builds)
+            dirs[u.package] = u.path / "py" / Path(*u.package.split("."))
+        _finder = Finder(dirs)
+        sys.meta_path.insert(0, _finder)
+    return importlib.import_module(units_.package(unit) + ("." + rest if rest else ""))
+
+
+_finder = None
 
 
 def _stub(name: str, entry: dict, builds: Path):

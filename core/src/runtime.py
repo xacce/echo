@@ -255,3 +255,6 @@ class Runtime:
             pass
         if self._finder in sys.meta_path:
             sys.meta_path.remove(self._finder)
+        for name in [m for m in sys.modules if m.split(".")[0] == "echo_ext" and
+                     any(m == pkg or m.startswith(pkg + ".") for pkg in self.pkgdirs)]:
+            del sys.modules[name]  # another runtime in this process (a test) loads its own units

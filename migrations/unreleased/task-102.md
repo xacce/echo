@@ -10,6 +10,6 @@ The `runner` bundle delivers `runner_lib/live.py`, the read-only view of the run
 reason the reporter uses.
 
 Nothing to do beyond the upgrade: `python _echo/echo.py bundle upgrade tasks runner` (and `python echo.py install .`
-for echo's own copy). Upgrade `runner` too: a `tasks` 16 project still on runner 18 has no `runner_lib/live.py`, and
-the cards then say that the runner bundle is too old to show its runs until it is upgraded. Without the runner
-bundle at all the cards say that the steps run by hand.
+for echo's own copy). Upgrade `runner` too: a `runner` older than this one has no `runner_lib/live.py`, and the cards
+then say that the runner bundle is too old to show its runs until it is upgraded. Without the runner bundle at all
+the cards say that the steps run by hand.

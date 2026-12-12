@@ -421,15 +421,39 @@ def usage_limit(text: str, pause_minutes: float = 15, now: datetime | None = Non
     return now + timedelta(minutes=pause_minutes)
 
 
+APPX = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+
+
+def appx_roots(family: str) -> list[Path]:
+    """The folders of the installed Store packages whose name starts with `family` (Windows): the WindowsApps folder
+    itself cannot be listed, the user's package registry names them."""
+    import winreg
+    roots = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPX) as packages:
+            for i in range(winreg.QueryInfoKey(packages)[0]):
+                name = winreg.EnumKey(packages, i)
+                if name.startswith(family + "_"):
+                    with winreg.OpenKey(packages, name) as package:
+                        roots.append(Path(winreg.QueryValueEx(package, "PackageRootFolder")[0]))
+    except OSError:
+        return []
+    return roots
+
+
 def find_exe(name: str) -> str | None:
-    """The CLI's path: on PATH, else where the codex or opencode desktop app keeps it on Windows."""
+    """The CLI's path: on PATH, else the newest of where the codex or opencode desktop app keeps it on Windows (the
+    codex app updates its own copy in its Store package; an older copy may stay in LOCALAPPDATA)."""
     exe = shutil.which(name)
     if exe or os.name != "nt":
         return exe
     local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    places = {"codex": local / "OpenAI" / "Codex" / "bin" / "*" / "codex.exe",
-              "opencode": local / "Programs" / "ai.opencode.desktop" / "resources" / "opencode-cli.exe"}
-    found = glob.glob(str(places[name])) if name in places else []
+    found = []
+    if name == "codex":
+        found = glob.glob(str(local / "OpenAI" / "Codex" / "bin" / "*" / "codex.exe"))
+        found += [str(p) for r in appx_roots("OpenAI.Codex") if (p := r / "app" / "resources" / "codex.exe").exists()]
+    elif name == "opencode":
+        found = glob.glob(str(local / "Programs" / "ai.opencode.desktop" / "resources" / "opencode-cli.exe"))
     return max(found, key=os.path.getmtime) if found else None
 
 

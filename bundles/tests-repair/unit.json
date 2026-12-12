@@ -1,0 +1,10 @@
+{
+ "name": "tests-repair",
+ "description": "Perma red tests fixed by a chain: a tests-repair task plans the perma red tests no chain works on as a matt-flow chain, one work task per test file, and releases it.",
+ "api": 1,
+ "requires": {"matt-flow": ">=1", "tests": ">=1", "tasks": ">=1", "catalog": ">=1"},
+ "commands": {"step": "cli:step_", "session": "cli:session_"},
+ "contrib": {
+  "tasks:types": [{"id": "tests-repair", "value": {"type": "tests-repair", "command": "step", "own_model": true}}]
+ }
+}

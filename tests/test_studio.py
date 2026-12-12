@@ -93,7 +93,7 @@ class StudioServerTests(unittest.TestCase):
         install(SOURCE, repo)
         (repo / "README").write_text("x\n", encoding="utf-8")
         git(repo, "add", "README")
-        git(repo, "commit", "-q", "-m", "init")
+        git(repo, "commit", "-q", "--no-verify", "-m", "init")
         root = str(repo)
         request(self.port, "POST", "/api/beat", {"root": root, "name": "repo", "python": sys.executable})
         direct = subprocess.run([sys.executable, "_echo/echo.py", "status", "--json"], cwd=repo,
@@ -305,6 +305,18 @@ class PipelineTabTests(unittest.TestCase):
             "summary": "1 since v1.0.0, 1 not in staging", "hold": "held: dev red (1 failed)", "version_known": True},
         "problems": ["status reporter scripts/x.py: timed out after 10s"],
     }
+    EMPTY = {
+        "in_work": {"summary": "no reporter: a bundle binds `echo:status` (echo README: Status)", "reporters": 0,
+                    "items": [], "holds": [], "hold": "nothing reported"},
+        "not_in_dev": {"dev": "origin/dev", "items": []},
+        "in_dev": {"dev": {"branch": "dev", "ref": "origin/dev", "head": None},
+                   "staging": {"branch": "main", "ref": "origin/main", "head": None},
+                   "same_as_staging": False, "version": None, "next": None, "count": 0, "not_in_staging": 0,
+                   "commits": [], "migrations": [], "items": [], "holds": [],
+                   "staging_report": {"items": [], "holds": []},
+                   "summary": "none", "hold": "nothing holds it", "version_known": False},
+        "problems": [],
+    }
 
     def view(self, expr: str):
         r = subprocess.run(["node", "-e", f"const v = require(process.argv[1]); console.log(JSON.stringify({expr}))",
@@ -346,12 +358,74 @@ class PipelineTabTests(unittest.TestCase):
                      "! status reporter scripts/x.py: timed out after 10s", "data-pipe-refresh"):
             self.assertIn(part, html)
 
+    def test_an_empty_pipeline_renders_four_empty_columns(self):
+        model = self.view(f"v.pipelineModel({json.dumps(self.EMPTY)})")
+        self.assertEqual([(c["key"], c["items"]) for c in model["columns"]],
+                         [("chains", []), ("dev", []), ("staging", []), ("version", [])])
+        chains, dev, staging, version = model["columns"]
+        self.assertEqual((chains["hold"], dev["hold"], staging["hold"], version["hold"]),
+                         ("nothing reported", "none, every branch is in origin/dev", "nothing holds it",
+                          "nothing holds it"))
+        self.assertEqual(model["problems"], [])
+        html = self.view(f"v.pipelinePage(v.pipelineModel({json.dumps(self.EMPTY)}), "
+                         f"{{esc: (x) => String(x)}})")
+        for part in ("<h3>Chains</h3>", "<h3>Dev</h3>", "<h3>Staging</h3>", "<h3>Version</h3>",
+                     "no reporter: a bundle binds", "nothing waiting for dev", "version unknown",
+                     "nothing reported", "nothing holds it", "pipe-empty"):
+            self.assertIn(part, html)
+
+    def test_a_failing_reporters_line_reaches_the_page(self):
+        data = {**self.EMPTY, "problems": ["status reporter scripts/x.py: timed out after 10s"]}
+        html = self.view(f"v.pipelinePage(v.pipelineModel({json.dumps(data)}), {{esc: (x) => String(x)}})")
+        self.assertIn("! status reporter scripts/x.py: timed out after 10s", html)
+
     def test_an_error_or_a_gone_folder_is_said_not_drawn_as_columns(self):
         self.assertEqual(self.view("v.pipelineModel({error: 'no status'})"), {"error": "no status"})
         self.assertEqual(self.view("v.pipelineModel({missing: true})"), {"missing": True})
         self.assertIn("no status", self.view("v.pipelinePage({error: 'no status'}, {esc: (x) => x})"))
         for word in ("chains", "Chains", "pipe-col"):
             self.assertNotIn(word, self.view("v.pipelinePage({error: 'no status'}, {esc: (x) => x})"))
+
+
+class FailingReporterViewTests(unittest.TestCase):
+    """A reporter that fails is one `!` line in the project's `status --json`, and the Pipeline view draws it."""
+
+    VIEW = SOURCE / "bundles/studio/files/scripts/studio_lib/static/pipeline_view.js"
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "repo"
+        root.mkdir()
+        git(root, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(root, "config", k, v)
+        install(SOURCE, root)
+        (root / "_echo/scripts").mkdir(parents=True, exist_ok=True)
+        (root / "_echo/scripts/boom.py").write_text("import sys\nprint('boom', file=sys.stderr)\nsys.exit(1)\n",
+                                                    encoding="utf-8", newline="\n")
+        (root / "_echo/triggers.txt").write_text("echo:status scripts/boom.py\n", encoding="utf-8", newline="\n")
+        (root / "README").write_text("x\n", encoding="utf-8")
+        git(root, "add", "README")
+        git(root, "commit", "-q", "--no-verify", "-m", "init")
+        r = subprocess.run([sys.executable, "_echo/echo.py", "status", "--json"], cwd=root, capture_output=True,
+                           text=True, encoding="utf-8")
+        if r.returncode != 0:
+            raise AssertionError(r.stderr)
+        cls.data = json.loads(r.stdout)
+
+    def test_the_status_json_names_the_failing_reporter(self):
+        self.assertEqual(self.data["problems"], ["status reporter scripts/boom.py: exit code 1: boom"])
+
+    @unittest.skipUnless(shutil.which("node"), "node runs the pipeline tab's pure functions")
+    def test_the_pipeline_view_shows_the_line(self):
+        r = subprocess.run(
+            ["node", "-e", "const v = require(process.argv[1]); console.log(v.pipelinePage("
+             "v.pipelineModel(JSON.parse(process.argv[2])), {esc: (x) => String(x)}))",
+             str(self.VIEW), json.dumps(self.data)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("! status reporter scripts/boom.py: exit code 1: boom", r.stdout)
 
 
 class PipelineMigrationNoteTests(unittest.TestCase):

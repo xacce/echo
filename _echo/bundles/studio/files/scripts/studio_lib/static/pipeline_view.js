@@ -71,7 +71,7 @@ function pipelineItem(it, h) {
   if (it.kind === "branch") return `<div class="pipe-card"><div class="pipe-title mono">${h.esc(it.title)}</div>
     ${it.unit ? `<div>${h.esc(it.unit)}</div>` : ""}${it.date ? `<div class="dim">${h.esc(it.date)}</div>` : ""}</div>`;
   if (it.kind === "commit") return `<div class="pipe-card"><div class="pipe-title">${title}</div>
-    <div class="dim mono">${h.esc(it.id)}${it.date ? ` · ${h.esc(it.date)}` : ""}</div>
+    ${it.date ? `<div class="dim mono">${h.esc(it.date)}</div>` : ""}
     ${it.items.map((x) => `${x.detail ? `<div>${h.esc(x.detail)}</div>` : ""}
       ${x.link ? `<a href="${h.esc(x.link)}" target="_blank" rel="noopener">PR</a>` : ""}`).join("")}</div>`;
   if (it.kind === "migration") return `<div class="pipe-card"><div class="pipe-title mono">${h.esc(it.id)}</div>

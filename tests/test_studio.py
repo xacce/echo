@@ -385,6 +385,7 @@ class PipelineTabTests(unittest.TestCase):
                      "chain/two, not in staging", "hold:", "nothing holds them", "held: dev red (1 failed)",
                      "! status reporter scripts/x.py: timed out after 10s", "data-pipe-refresh"):
             self.assertIn(part, html)
+        self.assertEqual(html.count("f" * 7), 1)  # the commit's short id once: the title, not the date line
         self.assertNotIn("chain/status-core", html)  # in-work cards have no branch line
 
     def test_an_empty_pipeline_renders_three_blocks_with_their_own_words(self):

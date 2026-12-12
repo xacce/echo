@@ -37,3 +37,61 @@ def python_m(module: str) -> list[str]:
     """`python -P -m module`: the current directory never shadows echo's packages (an echo 1 checkout has echo.py)."""
     import sys
     return [sys.executable, "-P", "-m", module]
+
+
+def alive(pid: int) -> bool:
+    import os
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def active_runs(common: Path) -> list[dict]:
+    """The sets running in this clone now (spec/build.md, Running sets); dead entries are dropped."""
+    import json
+    out = []
+    d = common / "echo" / "active"
+    for p in sorted(d.glob("*.json")) if d.is_dir() else []:
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if alive(int(rec.get("pid", 0))):
+            out.append(rec)
+        else:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    return out
+
+
+def remove_tree(path: Path) -> None:
+    """Delete a directory, read-only files too (store artifacts are read-only); a missing one is fine."""
+    import shutil
+    import stat
+    import sys
+
+    def again(func, p, _exc):
+        os.chmod(p, stat.S_IWRITE)
+        func(p)
+
+    if path.exists():
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=again)
+        else:
+            shutil.rmtree(path, onerror=again)

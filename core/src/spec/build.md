@@ -45,7 +45,7 @@ ECHO_HOME/
   store/core/<hash>/
   store/bundles/<unit>/<hash>/
   store/sets/<hash>.json
-  store/env/<set hash>/   Python environment of a set with python.deps (none when no unit has deps)
+  store/env/<deps hash>/  Python packages of a set's python.deps, by the hash of their sorted list (none when no unit has deps)
   state/                  machine stores
   settings.json           {unit: {machine key: value}}
   trust/allowed_signers   keys release manifests are checked against
@@ -96,15 +96,17 @@ client pinned to it. No test sees the real `ECHO_HOME` or the clone's data.
 | command | does |
 |---|---|
 | `echo-install get <release>` | download the release's manifest and assets, verify signature and sha256, put the artifacts and the set into the store |
-| `echo-install init [--release R]` | new project: `_echo/client/`, `_echo/local/unit.json`, the hook dispatcher, `sync` |
+| `echo-install init --release R \| --commit SHA [--repo URL] [--units a,b]` | new project: `_echo/client/`, `_echo/local/unit.json` requiring the units (default: all of that echo), then `attach` |
 | `echo-install attach` | this clone: install the pin's artifacts (from a release, or built from a published commit), the env, the hook dispatcher, `sync`; changes no tracked file; repeatable |
-| `echo-install use <release | commit>` | resolve the new set, install it, migrate data (`data.md`), write the pin |
+| `echo-install use <release> \| commit SHA [--repo URL]` | the units `local` requires, from the new echo: install, migrate data on copies (`data.md`), swap data + pin, `check`; any failure puts data and pin back. Refused while another run in the clone is on a set this migrates from |
 | `echo-install import` | once: an echo 1 `_echo/` -> client, local, data |
 | `echo-install remove` | take echo out of the project (stores kept unless `--data`) |
 | `echo-install self <release>` | point `bin/echo-install` at a newer core |
 
 Every command that changes something shows what it will do and waits for `yes` on the terminal; without a
-terminal it refuses. Bootstrap: `get-echo.py` from the release assets creates `ECHO_HOME` and runs `get`.
+terminal it refuses. The hook dispatcher (one per git hook the core has a point for) runs `<hook>.local` first (a
+hook that was there before echo), then `_echo/client/echo.py git-hook <hook>`; without a client it does nothing.
+Bootstrap: `get-echo.py` from the release assets creates `ECHO_HOME` and runs `get`.
 
 ## Release
 

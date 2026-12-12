@@ -37,6 +37,14 @@ class Finder(importlib.abc.MetaPathFinder):
         return spec
 
 
+def deps_of(members) -> list[str]:
+    return sorted({d for u in members for d in u.data.get("python", {}).get("deps", [])})
+
+
+def deps_key(deps: list[str]) -> str:
+    return build.sha(build.canonical(sorted(deps)))
+
+
 class Runtime:
     def __init__(self, root: Path, set_path: Path, echo_home: Path | None = None):
         self.root = root
@@ -53,7 +61,23 @@ class Runtime:
         self.pkgdirs = {u.package: u.extra["pkgdir"] for u in self.members if u.name != "core"}
         self._finder = Finder(self.pkgdirs)
         sys.meta_path.insert(0, self._finder)
+        self.pyenv = self._pyenv()
+        if self.pyenv:
+            sys.path.append(str(self.pyenv))
         self._settings: dict[str, dict] = {}
+        self._active = self.common_dir / "echo" / "active" / f"{os.getpid()}.json"
+        stores.write_atomic(self._active, json.dumps({"pid": os.getpid(), "worktree": str(root),
+                                                      "set": str(set_path), "hash": self.set_hash}).encode())
+
+    def _pyenv(self) -> Path | None:
+        """The Python environment holding the set's python.deps (spec/build.md); None when no unit has deps."""
+        deps = deps_of(self.members)
+        if not deps:
+            return None
+        d = self.home / "store" / "env" / deps_key(deps)
+        if not d.is_dir():
+            raise EchoError(f"python packages {', '.join(deps)} are not installed: run echo-install attach")
+        return d
 
     # loading ------------------------------------------------------------------------------------------------------
 
@@ -220,8 +244,14 @@ class Runtime:
     def env(self) -> dict:
         env = {**os.environ, "ECHO_BUILD": str(self.set_path), "ECHO_HOME": str(self.home),
                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
+        if self.pyenv:
+            env["PYTHONPATH"] = os.pathsep.join(p for p in (str(self.pyenv), os.environ.get("PYTHONPATH")) if p)
         return env
 
     def close(self) -> None:
+        try:
+            self._active.unlink()
+        except OSError:
+            pass
         if self._finder in sys.meta_path:
             sys.meta_path.remove(self._finder)

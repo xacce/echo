@@ -20,6 +20,7 @@ import unittest
 from pathlib import Path
 
 from . import build, sets, trees
+from .host import remove_tree
 from . import units as units_
 
 CLIENT = Path(__file__).resolve().parent / "client.py"
@@ -105,7 +106,7 @@ class Project:
         return _git(self.root, *args)
 
     def close(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
 
 def _stub(name: str, entry: dict, builds: Path):

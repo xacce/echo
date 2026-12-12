@@ -1,0 +1,473 @@
+"""echo-install: the only writer of ECHO_HOME's bin/, store/, trust/ and of a project's _echo/client/ (spec/build.md).
+
+Every command that changes something shows its plan and needs `yes` typed on a terminal; without one it refuses.
+"""
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+from . import build, runtime, schema, sets, stores, trees, units
+from .errors import EchoError
+from .commands import STDIN_HOOKS
+from .host import active_runs, common_dir, git, remove_tree
+
+RELEASES = "https://github.com/xacce/echo/releases/download"
+REPO = "https://github.com/xacce/echo"
+CLIENT = Path(__file__).resolve().parent / "client.py"
+STUB_MARK = "# echo: hook dispatcher"
+OLD_STUB_MARK = "# echo: trigger stub"
+USAGE = """usage: echo-install get <version>
+       echo-install init [--release V | --commit SHA [--repo URL]] [--units a,b,...]
+       echo-install attach
+       echo-install use <version | commit SHA [--repo URL]>
+       echo-install remove [--data]
+       echo-install self <version>"""
+
+
+def terminal_confirm(lines: list[str]) -> bool:
+    print("\n".join(lines))
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise EchoError("echo-install changes echo only with a person at a terminal: run it yourself")
+    return input("type yes to go on: ").strip() == "yes"
+
+
+class Installer:
+    def __init__(self, home: Path, confirm=terminal_confirm, releases: str | None = None):
+        self.home = home
+        self.store = home / "store"
+        self.confirm = confirm
+        self.releases = releases or os.environ.get("ECHO_RELEASES") or RELEASES
+
+    def ask(self, lines: list[str]) -> None:
+        if not self.confirm(lines):
+            raise EchoError("nothing was done")
+
+    # artifacts ----------------------------------------------------------------------------------------------------
+
+    def _fetch(self, url: str) -> bytes:
+        if "://" not in url:
+            return Path(url).read_bytes()
+        with urllib.request.urlopen(url, timeout=60) as r:
+            return r.read()
+
+    def manifest(self, version: str) -> dict:
+        base = f"{self.releases}/v{version}"
+        raw = self._fetch(f"{base}/manifest.json")
+        sig = self._fetch(f"{base}/manifest.json.sig")
+        self._verify(raw, sig)
+        doc = json.loads(raw)
+        errs = schema.errors(doc, schema.load_spec("manifest"))
+        if errs:
+            raise EchoError(f"release {version}: manifest is not valid:\n  " + "\n  ".join(errs))
+        if doc["release"] != version:
+            raise EchoError(f"release {version}: its manifest says {doc['release']}")
+        return doc
+
+    def _verify(self, data: bytes, sig: bytes) -> None:
+        signers = self.home / "trust" / "allowed_signers"
+        if not signers.is_file():
+            raise EchoError(f"no trusted keys in {signers}: install echo with get-echo.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            s = Path(tmp) / "manifest.json.sig"
+            s.write_bytes(sig)
+            r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "echo-release", "-n",
+                                "echo-release", "-s", str(s)], input=data, capture_output=True)
+        if r.returncode != 0:
+            raise EchoError(f"release manifest signature does not verify: {r.stderr.decode(errors='replace')}")
+
+    def put(self, name: str, h: str, files_dir: Path) -> None:
+        """Move a built or downloaded artifact into the store after checking its contents give its hash."""
+        stub = units.Unit(Path(), {"name": name})
+        dest = build.artifact_dir(self.store, stub, h)
+        if dest.is_dir():
+            return
+        got = build.verify(files_dir)
+        if got != h:
+            raise EchoError(f"{name}: contents hash to {got[:12]}, expected {h[:12]}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(files_dir), str(dest))
+        for p in dest.rglob("*"):
+            if p.is_file():
+                p.chmod(0o444)
+
+    def get_release(self, version: str) -> dict:
+        """Every artifact of a release into the store; returns its set document."""
+        doc = self.manifest(version)
+        base = f"{self.releases}/v{version}"
+        entries = {"core": doc["core"], **doc["units"]}
+        for name, a in entries.items():
+            stub = units.Unit(Path(), {"name": name})
+            if build.artifact_dir(self.store, stub, a["hash"]).is_dir():
+                continue
+            data = self._fetch(f"{base}/{a['asset']}")
+            if build.sha(data) != a["sha256"]:
+                raise EchoError(f"{a['asset']}: sha256 does not match the manifest")
+            with tempfile.TemporaryDirectory(dir=self._tmp_root()) as tmp:
+                z = Path(tmp) / "a.zip"
+                z.write_bytes(data)
+                out = Path(tmp) / "out"
+                with zipfile.ZipFile(z) as zf:
+                    for info in zf.infolist():
+                        target = (out / info.filename).resolve()
+                        if out.resolve() not in target.parents:
+                            raise EchoError(f"{a['asset']}: {info.filename} escapes the artifact")
+                    zf.extractall(out)
+                self.put(name, a["hash"], out)
+        set_doc = {"set": 1, "core": self._entry(doc["core"], f"release:{version}"),
+                   "units": {n: self._entry(a, f"release:{version}") for n, a in doc["units"].items()}}
+        sets.write(set_doc, self.store)
+        return set_doc
+
+    @staticmethod
+    def _entry(a: dict, origin: str) -> dict:
+        return {"from": origin, "api": a["api"], "hash": a["hash"]}
+
+    def _tmp_root(self) -> Path:
+        d = self.home / "tmp"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def get_commit(self, repo: str, commit: str) -> dict:
+        """A published commit of a source repo, built into the store; returns the set of its units."""
+        cache = self.home / "cache" / "git" / build.sha(repo.encode())[:16]
+        if not (cache / "HEAD").is_file():
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            git(cache.parent, "init", "-q", "--bare", str(cache))
+        git(cache, "fetch", "-q", "--depth=1", repo, commit)
+        full = git(cache, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+        with tempfile.TemporaryDirectory(dir=self._tmp_root()) as tmp:
+            tree = Path(tmp) / "tree"
+            tree.mkdir()
+            archive = subprocess.run(["git", "-C", str(cache), "archive", "--format=tar", full], capture_output=True)
+            if archive.returncode != 0:
+                raise EchoError(f"git archive {full}: {archive.stderr.decode(errors='replace')}")
+            with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tf:
+                tf.extractall(tree, filter="data")
+            found = trees.discover(tree)
+            origin = f"git:{repo}@{full}"
+            out = Path(tmp) / "build"
+            trees.build_units(found, found, out, origin)
+            for u in found.values():
+                src = build.artifact_dir(out, u, u.hash)
+                staged = Path(tmp) / f"stage-{u.name}"
+                shutil.copytree(src, staged)
+                self.put(u.name, u.hash, staged)
+            members = [found[n] for n in sets.closure(found, list(found))]
+        sets.check(members)
+        doc = sets.document(members)
+        sets.write(doc, self.store)
+        return doc
+
+    def resolve(self, source: dict) -> dict:
+        if "release" in source:
+            return self.get_release(source["release"])
+        return self.get_commit(source.get("repo") or REPO, source["commit"])
+
+    # projects -----------------------------------------------------------------------------------------------------
+
+    def pin_for(self, offered: dict, wanted: list[str]) -> dict:
+        """The pin: core + the closure of `wanted` among the offered set's units."""
+        entries = {"core": offered["core"], **offered["units"]}
+        available = {}
+        for n, e in entries.items():
+            u = trees.installed(n, e, [self.store])
+            available[n] = u
+        missing = [n for n in wanted if n not in available]
+        if missing:
+            raise EchoError(f"not in that echo: {', '.join(missing)}")
+        names = sets.closure(available, wanted)
+        sets.check([available[n] for n in names])
+        return {"client": 1, "set": 1, "core": entries["core"],
+                "units": {n: entries[n] for n in names if n != "core"}}
+
+    def init(self, root: Path, source: dict, wanted: list[str] | None) -> None:
+        client = root / "_echo" / "client"
+        if (client / "echo.pin").exists():
+            raise EchoError(f"{root} already has echo: echo-install attach or use")
+        offered = self.resolve(source)
+        wanted = wanted if wanted is not None else list(offered["units"])
+        pin = self.pin_for(offered, wanted)
+        self.ask([f"init echo in {root}:", f"  {client / 'echo.py'}, {client / 'echo.pin'}",
+                  f"  {root / '_echo/local/unit.json'} requiring {', '.join(wanted) or 'nothing'}",
+                  "  git hook dispatcher, agent files (sync)"])
+        self._write_client(root, pin)
+        local = root / "_echo" / "local" / "unit.json"
+        if not local.exists():
+            local.parent.mkdir(parents=True, exist_ok=True)
+            req = {n: f">={pin['units'][n]['api']}" for n in wanted}
+            local.write_text(json.dumps({"name": "local", "description": "This project's own unit.", "api": 1,
+                                         "requires": req}, indent=2) + "\n", encoding="utf-8", newline="\n")
+        self._attach(root, pin)
+
+    def _write_client(self, root: Path, pin: dict) -> None:
+        client = root / "_echo" / "client"
+        client.mkdir(parents=True, exist_ok=True)
+        core = trees.installed("core", pin["core"], [self.store])
+        stores.write_atomic(client / "echo.py", (core.path / "py" / "echo" / "client.py").read_bytes())
+        stores.write_atomic(client / "echo.pin", (json.dumps(pin, indent=1, sort_keys=True) + "\n").encode())
+
+    def attach(self, root: Path) -> None:
+        pin = trees.read_pin(root)
+        if pin is None:
+            raise EchoError(f"{root}: no _echo/client/echo.pin: echo-install init")
+        missing = self._missing(pin)
+        self.ask([f"attach {root} to echo:", *(f"  install {m}" for m in missing),
+                  "  git hook dispatcher, agent files (sync)"])
+        for source in {self._source(pin[k] if k == "core" else pin["units"][k]) for k in missing}:
+            self.resolve(json.loads(source))
+        self._attach(root, pin)
+
+    def _missing(self, pin: dict) -> list[str]:
+        out = []
+        for n, e in {"core": pin["core"], **pin["units"]}.items():
+            try:
+                trees.installed(n, e, [self.store])
+            except EchoError:
+                out.append(n)
+        return out
+
+    @staticmethod
+    def _source(entry: dict) -> str:
+        f = entry["from"]
+        if f.startswith("release:"):
+            return json.dumps({"release": f[8:]})
+        repo, _, commit = f[4:].rpartition("@")
+        return json.dumps({"repo": repo, "commit": commit.split("#")[0]})
+
+    def _attach(self, root: Path, pin: dict) -> None:
+        sets.write({"set": 1, "core": pin["core"], "units": pin["units"]}, self.store)
+        self._env(pin)
+        self._hooks(root, pin)
+        r = self._client(root, "sync")
+        if r.returncode != 0:
+            raise EchoError(f"sync failed:\n{r.stderr}")
+
+    def _env(self, pin: dict) -> None:
+        deps = runtime.deps_of([trees.installed(n, e, [self.store]) for n, e in
+                                {"core": pin["core"], **pin["units"]}.items()])
+        if not deps:
+            return
+        env = self.store / "env" / runtime.deps_key(deps)
+        if env.is_dir():
+            return
+        tmp = Path(tempfile.mkdtemp(dir=self._tmp_root()))
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--target", str(tmp), *deps],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            remove_tree(tmp)
+            raise EchoError(f"pip install {' '.join(deps)}:\n{r.stderr}")
+        env.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(tmp, env)
+
+    def _client(self, root: Path, *argv: str, **kw) -> subprocess.CompletedProcess:
+        env = {**os.environ, "ECHO_HOME": str(self.home)}
+        env.pop("ECHO_BUILD", None)
+        return subprocess.run([sys.executable, str(root / "_echo" / "client" / "echo.py"), *argv], cwd=root,
+                              capture_output=True, text=True, encoding="utf-8", env=env, **kw)
+
+    def _hooks(self, root: Path, pin: dict) -> None:
+        """The dispatcher for every git hook the core has a point for; a foreign hook becomes `<hook>.local`."""
+        core = trees.installed("core", pin["core"], [self.store])
+        hooks = Path(git(root, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
+        hooks.mkdir(parents=True, exist_ok=True)
+        for hook in [k[4:] for k in core.points if k.startswith("git-")]:
+            p = hooks / hook
+            if p.is_file():
+                text = p.read_text(encoding="utf-8", errors="replace")
+                if STUB_MARK in text or OLD_STUB_MARK in text:
+                    pass
+                elif (hooks / f"{hook}.local").exists():
+                    raise EchoError(f"{p} is not echo's and {hook}.local is taken: merge them by hand")
+                else:
+                    p.rename(hooks / f"{hook}.local")
+            stdin = 'input=$(cat)\n' if hook in STDIN_HOOKS else ""
+            feed = 'printf "%s\\n" "$input" | ' if hook in STDIN_HOOKS else ""
+            stub = (f"#!/bin/sh\n{STUB_MARK}\n{stdin}"
+                    f'if [ -x "$0.local" ]; then {feed}"$0.local" "$@" || exit $?; fi\n'
+                    'root=$(git rev-parse --show-toplevel) || exit 0\n'
+                    '[ -f "$root/_echo/client/echo.py" ] || exit 0\n'
+                    f'{feed}exec python "$root/_echo/client/echo.py" git-hook {hook} "$@"\n')
+            p.write_bytes(stub.encode())
+            p.chmod(0o755)
+
+    def use(self, root: Path, source: dict) -> None:
+        """Move the project to another echo: install it, migrate data, write the pin (spec/data.md)."""
+        old = trees.read_pin(root)
+        if old is None:
+            raise EchoError(f"{root}: no echo here: echo-install init")
+        offered = self.resolve(source)
+        local = root / "_echo" / "local"
+        if not (local / "unit.json").is_file():
+            raise EchoError(f"{local / 'unit.json'} is missing: it lists the bundles the project uses")
+        new = self.pin_for(offered, sorted(units.read(local).requires))
+        common = common_dir(root)
+        plan = self._migrations(root, common, old, new)
+        was = {"core": old["core"], **old["units"]}
+        others = [r for r in active_runs(common) if r["hash"] != sets.set_hash(new)]
+        if others and plan:
+            raise EchoError("other runs of echo in this clone read data this move migrates: "
+                            + ", ".join(f"{r['worktree']} (pid {r['pid']})" for r in others))
+        self.ask([f"move {root} to {source}:",
+                  *(f"  {n}: {(was.get(n) or {}).get('hash', 'none')[:12]} -> {e['hash'][:12]}"
+                    for n, e in {"core": new["core"], **new["units"]}.items()
+                    if (was.get(n) or {}).get("hash") != e["hash"]),
+                  *(f"  {n}: dropped" for n in was if n not in new["units"] and n != "core"),
+                  *(f"  migrate {s.id}: format {a} -> {b}" for s, a, b in plan)])
+        work = common / "echo" / "use" / time.strftime("%Y%m%d%H%M%S")
+        journal = work / "journal.json"
+        stores.write_atomic(journal, json.dumps({"state": "migrating", "root": str(root), "old": old,
+                                                 "new": new}).encode())
+        try:
+            for s, a, b in plan:
+                before = work / "before" / s.unit / s.name
+                shutil.copytree(s.path, before)
+                tmp = work / "new" / s.unit / s.name
+                shutil.copytree(s.path, tmp)
+                art = trees.installed(s.unit, new["units"][s.unit], [self.store])
+                for n in range(a, b):
+                    self._migrate(art.path / "migrate" / s.name / f"{n}.py", tmp)
+                stores.set_stamp(tmp, b)
+            stores.write_atomic(journal, json.dumps({"state": "swapping", "root": str(root), "old": old,
+                                                     "new": new}).encode())
+            for s, a, b in plan:
+                shutil.rmtree(s.path)
+                shutil.move(str(work / "new" / s.unit / s.name), str(s.path))
+            self._write_client(root, new)
+            self._attach(root, new)
+            r = self._client(root, "check")
+            if r.returncode != 0:
+                raise EchoError(f"check on the new echo failed:\n{r.stderr or r.stdout}")
+        except BaseException:
+            for s, a, b in plan:
+                before = work / "before" / s.unit / s.name
+                if before.is_dir():
+                    remove_tree(s.path)
+                    shutil.copytree(before, s.path)
+            self._write_client(root, old)
+            try:
+                self._attach(root, old)
+            finally:
+                stores.write_atomic(journal, json.dumps({"state": "undone"}).encode())
+            raise
+        stores.write_atomic(journal, json.dumps({"state": "done", "old": old, "new": new}).encode())
+        print(f"echo-install: {root} is on {source}")
+
+    def _migrations(self, root: Path, common: Path, old: dict, new: dict):
+        from .stores import Store, location, stamp
+        out = []
+        for n, e in new["units"].items():
+            u = trees.installed(n, e, [self.store])
+            for name, spec in u.stores.items():
+                path = location(spec["scope"], n, name, root, common, self.home)
+                have = stamp(path)
+                if spec["scope"] == "machine" or have is None or have >= spec["format"]:
+                    continue
+                if spec.get("kind", "data") != "data":
+                    continue
+                missing = [k for k in range(have, spec["format"]) if not (u.path / "migrate" / name / f"{k}.py").is_file()]
+                if missing:
+                    raise EchoError(f"{n}:{name}: no migration from format {missing[0]}")
+                out.append((Store(n, name, spec, path), have, spec["format"]))
+        return out
+
+    @staticmethod
+    def _migrate(script: Path, store: Path) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(f"echo_migration_{abs(hash(script))}", script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.up(store)
+
+    def remove(self, root: Path, data: bool) -> None:
+        targets = [root / "_echo" / "client"] + ([root / "_echo" / "data"] if data else [])
+        self.ask([f"remove echo from {root}:", *(f"  delete {t}" for t in targets), "  git hook dispatcher"])
+        hooks = Path(git(root, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
+        for p in sorted(hooks.iterdir()) if hooks.is_dir() else []:
+            if p.is_file() and not p.name.endswith(".local") and STUB_MARK in p.read_text(encoding="utf-8",
+                                                                                         errors="replace"):
+                p.unlink()
+                if p.with_name(p.name + ".local").exists():
+                    p.with_name(p.name + ".local").rename(p)
+        for t in targets:
+            remove_tree(t)
+
+    def self_update(self, version: str) -> None:
+        doc = self.get_release(version)
+        self.ask([f"point echo-install at core of {version} ({doc['core']['hash'][:12]})"])
+        write_shim(self.home, doc["core"]["hash"])
+
+
+def write_shim(home: Path, core_hash: str) -> None:
+    bin_ = home / "bin"
+    bin_.mkdir(parents=True, exist_ok=True)
+    py = (f'"""echo-install: the installer of core {core_hash[:12]}."""\nimport sys\nfrom pathlib import Path\n'
+          f'HOME = Path(__file__).resolve().parent.parent\nCORE = "{core_hash}"\nsys.dont_write_bytecode = True\n'
+          'sys.path.insert(0, str(HOME / "store" / "core" / CORE / "py"))\n'
+          'from echo import install\nsys.exit(install.main(HOME, sys.argv[1:]))\n')
+    stores.write_atomic(bin_ / "echo-install.py", py.encode())
+    stores.write_atomic(bin_ / "echo-install.cmd", b'@python -P "%~dp0echo-install.py" %*\r\n')
+    sh = bin_ / "echo-install"
+    stores.write_atomic(sh, b'#!/bin/sh\nexec python -P "$(dirname "$0")/echo-install.py" "$@"\n')
+    sh.chmod(0o755)
+
+
+def _take(args: list[str], flag: str) -> str | None:
+    if flag in args:
+        i = args.index(flag)
+        if i + 1 >= len(args):
+            raise EchoError(f"{flag} needs a value")
+        v = args[i + 1]
+        del args[i:i + 2]
+        return v
+    return None
+
+
+def main(home: Path, argv: list[str], confirm=terminal_confirm) -> int:
+    args = list(argv)
+    try:
+        if not args or args[0] in ("-h", "--help"):
+            print(USAGE)
+            return 0
+        cmd = args.pop(0)
+        inst = Installer(home, confirm)
+        root = None
+        if cmd in ("init", "attach", "use", "remove"):
+            root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
+        if cmd == "get" and len(args) == 1:
+            inst.get_release(args[0])
+        elif cmd == "init":
+            repo, release, commit = _take(args, "--repo"), _take(args, "--release"), _take(args, "--commit")
+            wanted = _take(args, "--units")
+            source = {"release": release} if release else {"commit": commit, "repo": repo} if commit else None
+            if source is None or args:
+                raise EchoError("init needs --release V or --commit SHA")
+            inst.init(root, source, wanted.split(",") if wanted is not None else None)
+        elif cmd == "attach" and not args:
+            inst.attach(root)
+        elif cmd == "use" and args:
+            repo = _take(args, "--repo")
+            if args[0] == "commit" and len(args) == 2:
+                inst.use(root, {"commit": args[1], "repo": repo})
+            elif len(args) == 1:
+                inst.use(root, {"release": args[0]})
+            else:
+                raise EchoError(USAGE)
+        elif cmd == "remove":
+            inst.remove(root, "--data" in args)
+        elif cmd == "self" and len(args) == 1:
+            inst.self_update(args[0])
+        else:
+            raise EchoError(USAGE)
+        return 0
+    except EchoError as e:
+        print(f"echo-install: {e}", file=sys.stderr)
+        return 1

@@ -19,7 +19,7 @@ never migrated nor backed up: a format change empties them.
 - Store older than the unit: the unit refuses: "store <unit>:<store> is format N, this echo needs M: run
   `echo-install use`" — only `echo-install use` migrates.
 - Store newer than the unit: refuses: "store <unit>:<store> is format N, newer than this echo (M)".
-- `migrate/<store>/<N>.py` defines `up(store: Path, api) -> None`, taking the store from N to N+1, in place, on the
+- `migrate/<store>/<N>.py` defines `up(store: Path) -> None` (stdlib only), taking the store from N to N+1, in place, on the
   copy `use` hands it.
 
 ## Locks

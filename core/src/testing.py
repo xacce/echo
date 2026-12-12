@@ -67,8 +67,10 @@ def run_tree(root: Path, common_dir: Path, argv: list[str]) -> int:
     failed = []
     with ThreadPoolExecutor(max(1, min(len(selected), os.cpu_count() or 4))) as pool:
         for name, r in pool.map(one, selected):
-            last = next((x for x in reversed(r.stderr.splitlines()) if x.startswith(("OK", "FAILED"))), "")
-            print(f"{name}: {last or f'exit {r.returncode}'}")
+            lines = r.stderr.splitlines()
+            last = next((x for x in reversed(lines) if x.startswith(("OK", "FAILED"))), "")
+            ran = next((x for x in reversed(lines) if x.startswith("Ran ")), "")
+            print(f"{name}: {' '.join(x for x in (ran, last) if x) or f'exit {r.returncode}'}")
             if r.returncode != 0:
                 failed.append(name)
                 print(r.stderr[-6000:])

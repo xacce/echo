@@ -25,7 +25,7 @@ def now() -> str:
 
 @contextmanager
 def db(api):
-    c = sqlite3.connect(api.store("problems").path / "problems.db", timeout=30)
+    c = sqlite3.connect(api.of("problems").store("problems").path / "problems.db", timeout=30)
     try:
         c.row_factory = sqlite3.Row
         c.executescript(SCHEMA)

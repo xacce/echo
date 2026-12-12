@@ -1,22 +1,20 @@
-"""The tasks bundle's `echo:status` report (docs/design/status.md): every unit in work as one card.
+"""`tasks status`: every unit in work as one card (docs/design/status.md).
 
 A unit is a chain in flight (the released root and everything it depends on) or a task outside any chain: both the
 same card. The card says its name and title, done/total, the step now, what runs, what waits and why, and its PR
 link. A chain still going through the merge into dev (merge-dev, post-merge-tests, land) is reported under stage
-`dev`; a finished chain is not reported. A release is a workflow's own card (matt-flow reports it under `staging`);
-tasks alone still gives it one there.
+`dev`; a finished chain is not reported. A type whose `tasks:types` entry says `card` is reported by its own unit
+(matt-flow reports a release under `staging`): its units leave only their holds here.
 
 The task store gives the units, their statuses, deps, suspension, exclusion keys and PR fields; what runs and why a
-step waits come from the runner's tables in the same database through `runner_lib.live` (bundle runner, when it is
-installed). Read only: the reporter's store is opened without a write (see `Store(readonly=True)`), so a status run
+step waits come from the provider of `tasks:live` (the runner, when the set has it). Read only: the reporter's store is opened without a write (see `Store(readonly=True)`), so a status run
 writes nothing; a database from before a table existed reads that table as empty (a table that exists but fails is a
 problem, never an empty view).
 
-A workflow says how its types read through its `tasks.d` (`status_steps`, `status_stages`, `status_cards`,
-`status_work_fields`, `status_merge_fields`); the tasks bundle carries the generic defaults. This view has no names
-of a workflow baked in: a renamed type, a new phase or a card another reporter owns is a tasks.d entry.
+A workflow says how its types read through `tasks:types` (`step`, `stage`, `card`, `role`) and `tasks:workflow`
+(`work_fields`, `merge_fields`); tasks carries the generic defaults. This view has no names of a workflow baked in:
+a renamed type, a new phase or a card another unit reports is a contribution.
 """
-import json
 import sqlite3
 
 from .store import FINISHED, POOL, Store
@@ -44,23 +42,7 @@ def _pr(task: dict) -> str:
     return _text(value)
 
 
-def _bundles(store: Store) -> dict:
-    """The installed bundles (`_echo/bundles.json`); empty when it cannot be read."""
-    try:
-        data = json.loads((store.echo / "bundles.json").read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _missing_view(store: Store, bundles: dict) -> str:
-    """Why the runner gives no view: the bundle absent, installed but too old to deliver `runner_lib/live.py`, or
-    that module failing to load."""
-    if "runner" not in bundles:
-        return "no runner: its step runs by hand"
-    if not (store.echo / "scripts" / "runner_lib" / "live.py").exists():
-        return "the runner bundle is too old to show its runs: `python _echo/echo.py bundle upgrade runner`"
-    return "the runner view could not be read (`runner_lib/live.py`): see `run problems`"
+NO_RUNNER = "no runner: its step runs by hand"
 
 
 def _absent(read, table: str, default):
@@ -74,13 +56,16 @@ def _absent(read, table: str, default):
         raise
 
 
-def _snapshot(db, ids: set[int]):
-    """The runner's live picture (`runner_lib.live.snapshot`) or None when the bundle gives no view."""
-    try:
-        from runner_lib.live import snapshot
-    except ImportError:
+def _snapshot(store: Store, ids: set[int]) -> dict | None:
+    """The live picture of the `tasks:live` provider (the runner): {alive, runs, waiting, limits, view?,
+    runs_unavailable?}, task ids as ints; None when the set has no provider."""
+    provide = store.api.point("tasks:live").provider()
+    if provide is None:
         return None
-    return snapshot(db, ids)
+    live = dict(provide({"ids": sorted(ids)}))
+    for key in ("runs", "waiting"):
+        live[key] = {int(k): v for k, v in (live.get(key) or {}).items()}
+    return live
 
 
 def _first_line(text) -> str:
@@ -322,7 +307,7 @@ def _why(view: _View, task: dict) -> str:
     if not view.live.get("alive"):
         return "the runner is not running"  # stopped: its old runs are not "runs that cannot be read"
     if view.live.get("runs_unavailable"):
-        return "the runner runs, but its runs cannot be read: upgrade the runner bundle"
+        return "the runner runs, but its runs cannot be read: the runner and tasks units of the set do not match"
     key = view.exclusion_wait(task["id"])
     if key:
         return key
@@ -357,25 +342,14 @@ def _now(view: _View, tasks: list[dict], primary: dict | None, waiters: list[tup
     return view.steps.get(primary["type"], primary["type"]), " · ".join(parts)
 
 
-def _owns(store: Store, owner: str, bundles: dict) -> bool:
-    """That bundle is installed and binds its own `echo:status` reporter: an older install without the binding must
-    not swallow a card this view can give. It reads core's install record, `_echo/bundles.json`: an item
-    `trigger:echo:status <script> ...` marked `bound`. A change to that record's format is a change here too."""
-    record = bundles.get(owner)
-    if not isinstance(record, dict):
-        return False
-    return any(k.startswith("trigger:echo:status ") and v == "bound"
-               for k, v in (record.get("items") or {}).items())
-
-
-def _delegated(view: _View, unit: dict, bundles: dict) -> str | None:
-    """The stage a unit is reported under by another bundle, when any of its tasks names that bundle as its card's
-    owner and the bundle binds its reporter; None when this view keeps the unit. Ownership is per unit, not per
-    primary: a release with an open dep is still the workflow's card."""
+def _delegated(view: _View, unit: dict) -> str | None:
+    """The stage a unit is reported under by another unit, when any of its tasks is of a type whose unit reports its
+    card (`card` in `tasks:types`); None when this view keeps the unit. Ownership is per unit, not per primary: a
+    release with an open dep is still the workflow's card."""
     owners = {view.cards.get(t["type"]) for t in unit["tasks"]} - {None}
-    owner = next((o for o in owners if _owns(view.store, o, bundles)), None)
-    if owner is None:
+    if not owners:
         return None
+    owner = min(owners)
     task = next((t for t in unit["tasks"] if view.cards.get(t["type"]) == owner), unit["tasks"][0])
     return view.stages.get(task["type"], "work")
 
@@ -416,20 +390,18 @@ def _stage_holds(live: dict) -> list[str]:
     if not live.get("alive"):
         return ["the runner is not running"]
     if live.get("runs_unavailable"):
-        return ["the runner runs, but its runs cannot be read: upgrade the runner bundle"]
+        return ["the runner runs, but its runs cannot be read: the runner and tasks units of the set do not match"]
     return []
 
 
 def _report(store: Store, live: dict | None) -> list[dict]:
-    bundles = _bundles(store)
     suspended = store.suspended()
     syncs = store.syncs()
     exclusion = store.exclusion()
     units = _units(store)
     if live is None:
         ids = {t["id"] for unit in units for t in unit["tasks"]}
-        live = _snapshot(store.db, ids) or {"alive": False, "runs": {}, "waiting": {}, "limits": {},
-                                            "view": _missing_view(store, bundles)}
+        live = _snapshot(store, ids) or {"alive": False, "runs": {}, "waiting": {}, "limits": {}, "view": NO_RUNNER}
     view = _View(store, live, suspended, syncs, exclusion, [t for unit in units for t in unit["tasks"]])
     stages: dict[str, list[dict]] = {"work": [], "dev": [], "staging": []}
     holds: dict[str, list[str]] = {"work": [], "dev": [], "staging": []}
@@ -438,8 +410,8 @@ def _report(store: Store, live: dict | None) -> list[dict]:
         primary = _primary(view, unit["tasks"], runs)
         chain = _unit_chain(view, unit)
         waiters = _waiters(view, unit)
-        delegated = _delegated(view, unit, bundles)
-        if delegated is not None:  # another bundle reports the card; its holds stay this view's facts
+        delegated = _delegated(view, unit)
+        if delegated is not None:  # another unit reports the card; its holds stay this view's facts
             holds[delegated] += _holds(view, unit, chain, waiters)
             continue
         stage = _stage(view, primary)
@@ -464,9 +436,9 @@ def _report(store: Store, live: dict | None) -> list[dict]:
 
 
 def report(store: Store, live: dict | None = None) -> list[dict]:
-    """The `echo:status` reports: stage `work` (the units in work), `dev` (a chain going through the merge into dev)
-    and `staging` (a release, when no workflow's reporter owns it). `store` is opened as the person sees it (no
-    task-run scope). `live`: the runner's snapshot; read from the store's database when not given.
+    """The status reports: stage `work` (the units in work), `dev` (a chain going through the merge into dev) and
+    `staging` (a release, when no unit reports its card). `store` is opened as the person sees it (no
+    task-run scope). `live`: the runner's snapshot; asked of the `tasks:live` provider when not given.
 
     The store is read in one short transaction: a run ending while the picture is drawn cannot mix a started run with
     a task that has already moved on."""

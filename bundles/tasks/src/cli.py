@@ -1,12 +1,12 @@
-"""Tasks: echo's task system. Run through `python _echo/echo.py run tasks ...`; add --json to any read for JSON.
+"""Tasks: echo's task system. `python _echo/client/echo.py tasks <command> ...`; add --json to any read for JSON.
 
   add TITLE [--tier TIER] [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]
-                                    make a draft, print its id; the model is a tier (junior|middle|senior, defined by
-                                    "tiers" in _echo/config.json) or a direct --field agent=A --field model=M, not a
-                                    mix of the two; a type that brings its own model (`own_model` in tasks.d) needs none;
-                                    a type with a `default_tier` in tasks.d gets it when no model is named
+                                    make a draft, print its id; the model is a tier (junior|middle|senior, the tasks
+                                    setting `tiers`) or a direct --field agent=A --field model=M, not a mix of the
+                                    two; a type that brings its own model (`own_model` in `tasks:types`) needs none;
+                                    a type with a `default_tier` there gets it when no model is named
   spawn ID TITLE [--tier TIER] [--type T] [--label L] [--area A] [--field K=V] [--body TEXT]
-                                    ID makes a task on the fly (its own run, or a type's script): it depends on ID and
+                                    ID makes a task on the fly (its own run, or a type's steps): it depends on ID and
                                     takes ID's place, in a static chain too (see Spawn below); prints its id
   backlog [add] TITLE [--body TEXT] write into the backlog: `add --backlog`, no chain, no dependencies, no model
   backlog close ID --by CHAIN       the item went into chain CHAIN (a task, not dropped): status closed, `closed_by`
@@ -25,13 +25,13 @@
   chain ID [static|dynamic]         the mode of the chain released with ID; sets it (not from a task run)
   chain ID suspend | resume         ID: the chain's root or any task in it; put the whole chain out / continue it
   chain ID sync                     pull dev into the chain: suspend it and open a task of the type `sync` (a workflow
-                                    bundle's, matt-flow) that does it; the chain resumes when it is synced
+                                    unit's, matt-flow) that does it; the chain resumes when it is synced
   chain ID synced                   the sync is over (its workflow says so): resume, unless suspended by hand
   chain ID exclusive [KEY...] [--remove]
                                     the chain's exclusion keys (ID: its root or any task of it; a task not released
                                     yet: the chain it will head); --remove: the keys go (all when none named); no KEY,
                                     no --remove: print them
-  chains [--suspended]              the chains going: root, mode, suspended or not, their tasks
+  chains [--suspended]              the chains going: root, mode, suspended or not, their tasks, their build
   exclusive                         every exclusion key: who holds it now, who waits for it
   show ID [--all]                   the task: fields, sections, findings, time per status
   list [--status S] [--label L] [--type T] [--area A] [--dep-of ID] [--text X] [--ready] [--backlog]
@@ -45,8 +45,9 @@
   finding ID TEXT                   a note found while working, kept on the task
   log ID                            every change of the task
   statuses                          statuses, allowed moves and task types
-  status                            the person's `echo status` picture (JSON, read only): every chain in flight, its
-                                    step and what waits; bound to the trigger, a task run may not ask for it
+  status                            the person's picture (JSON, read only): every chain in flight, its step and what
+                                    waits; a task run may not ask for it
+  help                              this text
   export [FILE] | import FILE       JSONL, one task per line
 
 Priority: the field `priority`, an integer from -10 to 10, default 0 (`field ID priority N`, `--field priority=N` on
@@ -57,10 +58,12 @@ priority is taken more often, a lower one still gets its turn, equal priorities 
 (0 when unset) besides the field. A `priority` field that is no priority (an old or imported value) counts as 0 and
 `list` and `show` say so.
 
-Storage: _echo/tasks/tasks.db in the main checkout (not committed); slots and worktrees find it themselves.
-Statuses and moves: _echo/scripts/tasks.d/*.json, {"statuses": [...], "moves": [[from, to], ...]}, `*` = any;
-also {"types": {"TYPE": "scripts/x.py"}}: a task type's script, for the runner; {"hand_in": ["TYPE"]}: its types
-whose finish knows the hand-in (below).
+Storage: the clone store `tasks` (sqlite, not in git), shared by every worktree and slot.
+Statuses and moves: the point `tasks:workflow`, {"statuses": [...], "moves": [[from, to], ...]}, `*` = any; task
+types: the point `tasks:types`, one entry per type: its `command` (the contributing unit's command that runs its
+steps, for the runner), `hand_in` (its finish knows the hand-in, below), `own_model`, `default_tier`, `exclusive`
+and how the status view reads it. `python _echo/client/echo.py explain tasks:types` says it all.
+Chain build: a chain runs on the set it was released on (`chains` shows it as `build`).
 A section with --opens-at shows only once the task has reached that status.
 ECHO_TASK_SCOPE=ID: the caller works on task ID; it reads that task, what it depends on, the tasks those made in turn,
 for a sync task the chain it syncs, and any backlog item (by id or `list --backlog`), and changes only task ID and the tasks it made.
@@ -93,7 +96,7 @@ chain for a new open task of the type `sync`, outside the chain, field `sync_of`
 chain resumes by itself; one suspended by hand before (or with `suspend` during the sync) stays suspended, synced;
 `resume` during the sync lets it go on after. The sync task dropped: the chain stays suspended (resume it by hand).
 Exclusion (docs/design/exclusion.md): tasks or chains that never run at the same time. A key is a string (no spaces
-or commas). A task holds the keys of its type (tasks.d: {"exclusive": {"TYPE": ["KEY", ...]}}) and of its field
+or commas). A task holds the keys of its type (`exclusive` of its `tasks:types` entry) and of its field
 `exclusive` (a key or a list), from its first start until it is done or dropped (every round, repeat, retry and its
 finish; blocked keeps holding: dropping it releases them). A task depending on it (directly or along any dependency
 path, tasks without the key in between too) with the same key, out of draft by then, takes the key over when it is
@@ -104,39 +107,25 @@ keys. The runner starts, repeats and continues
 no task whose key another holds (a step running finishes); when a key frees, the waiting task with the highest
 priority goes, then the lowest id. `list` and `show` say `waits for KEY held by #N`; `show --json` has `exclusive`
 {keys, holds, handed, waits}.
-Triggers (bind with `python _echo/echo.py trigger add`); scripts get ECHO_TASK_ID:
-  echo:task-created    after `add`
-  echo:task-changed    after edit, label, area, dep, field, section; ECHO_TASK_CHANGE names the command
-  echo:finding-added   after `finding`; ECHO_FINDING_ID
-  echo:task-pre-move   before `move` and each move of `release`, with ECHO_TASK_FROM and ECHO_TASK_TO; a
-                       failure refuses the move
-  echo:task-moved      after it, same variables
-A failure of any trigger but task-pre-move is printed as a warning.
+Points (contribute in unit.json; payloads are JSON):
+  tasks:created      call, after `add` and `spawn`: {"id"}
+  tasks:changed      call, after edit, label, area, dep, field, section: {"id", "change": the command}
+  tasks:finding      call, after `finding`: {"id", "finding": its id}
+  tasks:before-move  veto (every handler runs), before `move` and each move of `release`: {"id", "from", "to"};
+                     a refusal (or a failing handler) refuses the move
+  tasks:moved        call, after it, the same payload
+A failing handler of a call point is printed as a warning. Handlers see every task (the run's scope is lifted).
 """
 import argparse
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent))
-sys.path.insert(0, str(HERE))
-
-from tasks_lib.hooks import fire, move, warn  # noqa: E402
-from tasks_lib.store import (BACKLOG, CLOSED, CLOSED_BY, FINISHED, GONE, POOL, PRIORITY_LIMIT, SCOPE_ENV, START,  # noqa: E402
-                             SYNC, SYNC_OF, Store, TaskError, main_checkout, priority_problem)
-from tasks_lib.tiers import TIERS, check_given  # noqa: E402
-
-
-def checkout() -> Path:
-    if os.environ.get("ECHO_ROOT"):
-        return Path(os.environ["ECHO_ROOT"])
-    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8")
-    if r.returncode != 0:
-        raise TaskError("not inside a git repository")
-    return Path(r.stdout.strip())
+from .events import fire, move, warn
+from .store import (BACKLOG, CLOSED, CLOSED_BY, FINISHED, GONE, POOL, PRIORITY_LIMIT, SCOPE_ENV, START, SYNC, SYNC_OF,
+                    Store, TaskError, priority_problem)
+from .tiers import TIERS, check_given
 
 
 def parse_value(text: str):
@@ -214,42 +203,42 @@ def emit(args, data, text: str) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=1) if args.json else text)
 
 
-def make(store: Store, root: Path, title: str, *, type_="task", labels=(), areas=(), deps=(), fields=None,
+def make(store: Store, title: str, *, type_="task", labels=(), areas=(), deps=(), fields=None,
          body=None, backlog=False) -> int:
     item = backlog or BACKLOG in labels  # an item touches no chain, so it joins none
     joined = None if item else store.joins({*deps, *([store.scope] if store.scope is not None else [])})
     tid = store.add(title, type_, labels, areas, deps, fields, backlog)
     if body is not None:
         store.section(tid, "description", read_text(body))
-    warn(fire(root, "echo:task-created", tid))
+    warn(fire(store, "created", {"id": tid}))
     if joined is not None:
-        move(store, root, tid, POOL, f"joined the dynamic chain {joined}")
+        move(store, tid, POOL, f"joined the dynamic chain {joined}")
     return tid
 
 
-def backlog(args, root: Path, store: Store) -> None:
+def backlog(args, store: Store) -> None:
     a = args.action
     if a == "add":
-        tid = make(store, root, args.title, body=args.body, backlog=True)
+        tid = make(store, args.title, body=args.body, backlog=True)
         emit(args, {"id": tid}, str(tid))
     elif a == "close":
         store.check_close(args.id, args.by)
         store.field(args.id, CLOSED_BY, args.by)  # first: whoever reacts to the move sees where it went
         try:
-            move(store, root, args.id, CLOSED, f"planned in chain #{args.by}")
+            move(store, args.id, CLOSED, f"planned in chain #{args.by}")
         except TaskError:
             store.field(args.id, CLOSED_BY, remove=True)
             raise
         emit(args, {"id": args.id, "closed_by": args.by}, f"#{args.id}: closed into chain #{args.by}")
     elif a == "reopen":
         store.check_reopen(args.id)
-        move(store, root, args.id, START, "reopened")
+        move(store, args.id, START, "reopened")
         emit(args, {"id": args.id}, f"#{args.id}: lies in the backlog again")
     else:
-        adopt(args, root, store)
+        adopt(args, store)
 
 
-def adopt(args, root: Path, store: Store) -> None:
+def adopt(args, store: Store) -> None:
     """Tasks labelled `backlog` before the backlog existed: strip their dependencies and take them out of the pool.
     One that something depends on, or that is being worked, is left as it is and reported."""
     if store.scope is not None:
@@ -266,7 +255,7 @@ def adopt(args, root: Path, store: Store) -> None:
         for d in t["deps"]:
             store.dep(t["id"], d, False)
         if t["status"] == POOL:
-            move(store, root, t["id"], START, "backlog: not runnable")
+            move(store, t["id"], START, "backlog: not runnable")
         if t["deps"] or t["status"] == POOL:
             done.append(t["id"])
     text = [f"adopted: {' '.join('#' + str(t) for t in done) or 'none'}"]
@@ -275,16 +264,16 @@ def adopt(args, root: Path, store: Store) -> None:
     emit(args, {"adopted": done, "kept": kept}, "\n".join(text))
 
 
-def sync_chain(args, root: Path, store: Store) -> None:
+def sync_chain(args, store: Store) -> None:
     """`chain ID sync`: the chain is suspended for a new open task of the type sync, outside the chain."""
     chain = store.check_sync(args.id)
-    tid = make(store, root, f"Sync: chain #{chain} with dev", type_=SYNC,
+    tid = make(store, f"Sync: chain #{chain} with dev", type_=SYNC,
                fields={SYNC_OF: chain, "priority": PRIORITY_LIMIT,
                        **({"tier": store.workflow.default_tier[SYNC]} if SYNC in store.workflow.default_tier else {})},
                body=f"Pull dev into chain #{chain} and the branches of its tasks still in progress, resolve the "
                     "conflicts, run the chain's tests. The chain is suspended meanwhile and resumes when it is synced.")
     held = store.start_sync(chain, tid)  # before the move: the runner must not take the sync while the chain still runs
-    move(store, root, tid, POOL, f"sync of chain #{chain}")
+    move(store, tid, POOL, f"sync of chain #{chain}")
     emit(args, {"root": chain, "sync": tid, "held": held},
          f"chain #{chain}: suspended for sync #{tid}; " +
          ("it stays suspended after it (suspended by hand before)" if held else "it resumes by itself when synced"))
@@ -369,7 +358,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def given_fields(args, root: Path, store: Store, check: bool = True) -> dict:
+def given_fields(args, store: Store, check: bool = True) -> dict:
     """--field, --tier and the type's default tier of `add` and `spawn`; `check`: the model is named and known."""
     fields = {}
     for kv in args.field:
@@ -382,29 +371,29 @@ def given_fields(args, root: Path, store: Store, check: bool = True) -> dict:
     elif args.type in store.workflow.default_tier and not (fields.get("agent") or fields.get("model")):
         fields["tier"] = store.workflow.default_tier[args.type]
     if check:
-        check_given(root, fields, args.type in store.workflow.own_model)
+        check_given(store.api, fields, args.type in store.workflow.own_model)
     return fields
 
 
-def run(args, root: Path, store: Store) -> int:
+def run(args, store: Store) -> int:
     c = args.cmd
     if c == "add":
         # an item is never run: it has no model
-        fields = given_fields(args, root, store, check=not (args.backlog or BACKLOG in args.label))
-        tid = make(store, root, args.title, type_=args.type, labels=args.label, areas=args.area, deps=args.dep,
+        fields = given_fields(args, store, check=not (args.backlog or BACKLOG in args.label))
+        tid = make(store, args.title, type_=args.type, labels=args.label, areas=args.area, deps=args.dep,
                    fields=fields, body=args.body, backlog=args.backlog)
         emit(args, {"id": tid}, str(tid))
     elif c == "spawn":
-        fields = given_fields(args, root, store)
+        fields = given_fields(args, store)
         tid, opens = store.spawn(args.id, args.title, args.type, args.label, args.area, fields)
         if args.body is not None:
             store.section(tid, "description", read_text(args.body))
-        warn(fire(root, "echo:task-created", tid))
+        warn(fire(store, "created", {"id": tid}))
         if opens:
-            move(store, root, tid, POOL, f"spawned by #{args.id}")
+            move(store, tid, POOL, f"spawned by #{args.id}")
         emit(args, {"id": tid, "status": POOL if opens else START}, str(tid))
     elif c == "backlog":
-        backlog(args, root, store)
+        backlog(args, store)
     elif c == "show":
         t = store.get(args.id, args.all, exclusion=True)
         emit(args, t, show(t))
@@ -424,7 +413,7 @@ def run(args, root: Path, store: Store) -> int:
         emit(args, found, "\n".join(line(t) for t in found) or "no tasks")
     elif c == "move":
         handing = store.hands_in(args.id, args.status)
-        old = move(store, root, args.id, args.status, args.reason)
+        old = move(store, args.id, args.status, args.reason)
         if handing:
             emit(args, {"id": args.id, "from": old, "to": old, "handed_in": True},
                  f"#{args.id}: handed in; it stays {old} while the runner runs its finish (its type's checks: tests, "
@@ -437,7 +426,7 @@ def run(args, root: Path, store: Store) -> int:
             task = store.get(tid)
             if BACKLOG not in task["labels"]:
                 try:
-                    check_given(root, task["fields"], task["type"] in store.workflow.own_model)
+                    check_given(store.api, task["fields"], task["type"] in store.workflow.own_model)
                 except TaskError as e:
                     raise TaskError(f"task #{tid} cannot be released: {e}") from None
         if args.suspended and store.get(args.id)["status"] in FINISHED:
@@ -453,7 +442,7 @@ def run(args, root: Path, store: Store) -> int:
         if args.suspended:  # before the moves: the runner must not see them open and the chain not yet held
             store.released(args.id, mode, suspended=True)
         for tid in ids:
-            move(store, root, tid, POOL, f"released with #{args.id}")
+            move(store, tid, POOL, f"released with #{args.id}")
         store.released(args.id, mode)
         text = f"released: {' '.join('#' + str(t) for t in ids)}" if ids else "nothing to release"
         emit(args, ids, text + (f" (chain #{args.id} suspended: `chain {args.id} resume` starts it)"
@@ -493,7 +482,7 @@ def run(args, root: Path, store: Store) -> int:
         elif args.mode == "exclusive":
             exclusive_chain(args, store)
         elif args.mode == "sync":
-            sync_chain(args, root, store)
+            sync_chain(args, store)
         elif args.mode == "synced":
             r, stays = store.synced(args.id)
             emit(args, {"root": r, "suspended": stays},
@@ -522,7 +511,7 @@ def run(args, root: Path, store: Store) -> int:
             for k in table) or "no exclusion keys")
     elif c == "finding":
         fid = store.finding(args.id, args.text)
-        warn(fire(root, "echo:finding-added", args.id, ECHO_FINDING_ID=fid))
+        warn(fire(store, "finding", {"id": args.id, "finding": fid}))
         emit(args, {"id": fid}, str(fid))
     elif c == "log":
         entries = store.log(args.id)
@@ -537,8 +526,8 @@ def run(args, root: Path, store: Store) -> int:
             for s in wf.statuses) + "\ntypes: task (default: one agent session with the task's text)" +
             "".join(f", {t} ({script})" for t, script in sorted(wf.types.items())))
     elif c == "status":
-        from tasks_lib.status import report  # the reporter runs as the person, not as a task run
-        print(json.dumps(report(store), ensure_ascii=False, indent=1 if args.json else None))
+        from .status import report  # the reporter runs as the person, not as a task run
+        print(json.dumps(report(store) if store.exists else [], ensure_ascii=False, indent=1 if args.json else None))
     elif c == "export":
         text = "".join(json.dumps(t, ensure_ascii=False) + "\n" for t in store.export())
         if args.file:
@@ -551,7 +540,7 @@ def run(args, root: Path, store: Store) -> int:
         emit(args, ids, "\n".join(f"#{a} -> #{b}" for a, b in ids.items()) or "nothing to import")
     else:
         change(args, store)
-        warn(fire(root, "echo:task-changed", args.id, ECHO_TASK_CHANGE=c))
+        warn(fire(store, "changed", {"id": args.id, "change": c}))
     return 0
 
 
@@ -574,31 +563,128 @@ def change(args, store: Store) -> None:
         store.section(args.id, args.name, text, args.opens_at, args.append)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(api, argv: list[str]) -> int:
     for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(encoding="utf-8")  # task texts are any language; a Windows console is not
-    argv = list(sys.argv[1:] if argv is None else argv)
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")  # task texts are any language; a Windows console is not
+    argv = list(argv)
     if argv[:1] == ["backlog"] and len(argv) > 1 and argv[1] not in ("add", "close", "reopen", "adopt", "-h", "--help"):
         argv.insert(1, "add")  # `backlog "title"` is `backlog add "title"`
     args = build_parser().parse_args(argv)
+    store = None
     try:
-        root = checkout()
-        main_dir = main_checkout(root)
         if args.cmd == "status":
-            # The person's dashboard: core runs it as the `echo:status` trigger for `echo status`, whole project and
-            # read only. A task run may not ask for it (its scope is what it reads and changes); `show ID` is its view.
-            dashboard = os.environ.get("ECHO_TRIGGER") == "echo:status"
-            if os.environ.get(SCOPE_ENV) and not dashboard:
+            # The person's whole picture, read only. A task run may not ask for it (its scope is what it reads and
+            # changes); `show ID` is its view.
+            if os.environ.get(SCOPE_ENV):
                 raise TaskError("status is the person's whole picture, not a task run's: `show ID` reads one task")
-            if not (main_dir / "_echo/tasks/tasks.db").exists():
-                print("[]")
-                return 0
-            return run(args, root, Store(main_dir, readonly=True, scoped=False))
-        return run(args, root, Store(main_dir))
+            store = Store(api, readonly=True, scoped=False)
+        else:
+            store = Store(api)
+        return run(args, store)
     except TaskError as e:
         print(f"tasks: {e}", file=sys.stderr)
         return 1
+    finally:
+        if store is not None:
+            store.close()
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def help_(api, argv) -> int:
+    print(__doc__)
+    return 0
+
+
+# unit.json commands: one function each (the build finds them by name), all through main
+
+
+def add_(api, argv) -> int:
+    return main(api, ['add', *argv])
+
+
+def spawn_(api, argv) -> int:
+    return main(api, ['spawn', *argv])
+
+
+def backlog_(api, argv) -> int:
+    return main(api, ['backlog', *argv])
+
+
+def show_(api, argv) -> int:
+    return main(api, ['show', *argv])
+
+
+def list_(api, argv) -> int:
+    return main(api, ['list', *argv])
+
+
+def edit_(api, argv) -> int:
+    return main(api, ['edit', *argv])
+
+
+def move_(api, argv) -> int:
+    return main(api, ['move', *argv])
+
+
+def release_(api, argv) -> int:
+    return main(api, ['release', *argv])
+
+
+def tier_missing_(api, argv) -> int:
+    return main(api, ['tier-missing', *argv])
+
+
+def chain_(api, argv) -> int:
+    return main(api, ['chain', *argv])
+
+
+def exclusive_(api, argv) -> int:
+    return main(api, ['exclusive', *argv])
+
+
+def chains_(api, argv) -> int:
+    return main(api, ['chains', *argv])
+
+
+def dep_(api, argv) -> int:
+    return main(api, ['dep', *argv])
+
+
+def label_(api, argv) -> int:
+    return main(api, ['label', *argv])
+
+
+def area_(api, argv) -> int:
+    return main(api, ['area', *argv])
+
+
+def field_(api, argv) -> int:
+    return main(api, ['field', *argv])
+
+
+def section_(api, argv) -> int:
+    return main(api, ['section', *argv])
+
+
+def finding_(api, argv) -> int:
+    return main(api, ['finding', *argv])
+
+
+def log_(api, argv) -> int:
+    return main(api, ['log', *argv])
+
+
+def statuses_(api, argv) -> int:
+    return main(api, ['statuses', *argv])
+
+
+def status_(api, argv) -> int:
+    return main(api, ['status', *argv])
+
+
+def export_(api, argv) -> int:
+    return main(api, ['export', *argv])
+
+
+def import_(api, argv) -> int:
+    return main(api, ['import', *argv])

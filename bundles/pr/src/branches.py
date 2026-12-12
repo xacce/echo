@@ -28,7 +28,7 @@ def role(api, which: str) -> str:
     """The `dev` or `staging` branch. The name goes into git commands and `origin/NAME`: it is checked."""
     if which not in ROLES:
         raise api.EchoError(f"unknown branch role {which!r}")
-    name = api.settings_of("pr")[which]
+    name = api.of("pr").settings[which]
     if not name:
         return main(api)
     if name != name.strip() or name.startswith(("-", "refs/", "origin/")) or "@{" in name or subprocess.run(

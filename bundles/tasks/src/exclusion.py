@@ -1,6 +1,6 @@
 """Exclusion keys: tasks and chains that never run at the same time (docs/design/exclusion.md).
 
-A key is a string. A holder declares keys: a task (its type's keys from tasks.d `"exclusive": {"TYPE": [...]}` plus
+A key is a string. A holder declares keys: a task (its type's keys, `exclusive` of its `tasks:types` entry, plus
 its field `exclusive`) or a chain (`chain ID exclusive KEY...`, `release ID --exclusive KEY`). A task holds its keys
 from its first start until it is done or dropped (rounds, repeats, retries and its finish included; blocked keeps
 holding); a chain from the first start of one of its tasks until its root is done or dropped. Handoff: a task that

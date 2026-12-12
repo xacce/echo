@@ -1,24 +1,23 @@
-"""The task store: one SQLite database per repo, `_echo/tasks/tasks.db` in the main checkout (never committed).
+"""The task store: one SQLite database per clone, the clone store `tasks` (shared by every worktree, never in git).
 
 A task has an id, a type, a title, a status, labels, areas, fields (key -> JSON value), sections (name -> text,
 optionally opening at a status), dependencies, findings and a log of every change. A released task is the root of a
 chain: it and everything it depends on, and what joined a dynamic chain later; a static chain takes no new tasks or
 links until its root is done. A chain can be suspended: the runner starts nothing of it, statuses stay as they are.
-A chain can be synced with dev on request: it is suspended for a task of the type `sync` (from a workflow bundle) and
+A chain can be synced with dev on request: it is suspended for a task of the type `sync` (from a workflow unit) and
 resumes when that task's workflow says it is synced, unless it was suspended by hand before.
 A task the runner runs is handed in, not done, when its agent moves it to done: it stays in `work` with the hand-in
 recorded until the runner's `finish` of its type passed, then the runner moves it to done. An agent of a run that is
 over (stopped, ended) changes nothing any more.
-Statuses and the moves between them come from `_echo/scripts/tasks.d/*.json` (one file per bundle or the project's own).
+Statuses, moves and task types come from the points `tasks:workflow` and `tasks:types` (see Workflow).
 A backlog item is a task labelled `backlog`: it takes no dependencies, is never released, opened or taken by the
 runner, and is closed into a chain (status `closed`, field `closed_by`) or dropped.
-Exclusion keys (tasks_lib/exclusion.py): tasks and chains that never run at the same time; a task hands its keys
+Exclusion keys (exclusion.py): tasks and chains that never run at the same time; a task hands its keys
 over to a task depending on it with the same key.
 """
 import json
 import os
 import sqlite3
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -38,7 +37,7 @@ CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY, task INTEGER NOT NU
     time TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS log (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, time TEXT NOT NULL,
     event TEXT NOT NULL, data TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS chains (root INTEGER PRIMARY KEY, mode TEXT NOT NULL, released TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS chains (root INTEGER PRIMARY KEY, mode TEXT NOT NULL, released TEXT NOT NULL, build TEXT);
 CREATE TABLE IF NOT EXISTS suspended (root INTEGER PRIMARY KEY, time TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS joined (task INTEGER NOT NULL, root INTEGER NOT NULL, PRIMARY KEY (task, root));
 CREATE TABLE IF NOT EXISTS syncs (root INTEGER PRIMARY KEY, task INTEGER NOT NULL, held INTEGER NOT NULL);
@@ -59,7 +58,7 @@ CLOSED_BY = "closed_by"  # the field of a closed backlog item: the id of the cha
 GONE = (CLOSED, *FINISHED)  # a backlog item here is no longer lying there
 PRIORITY_STEP = 1.5  # one point of priority multiplies the chance of its level by this
 PRIORITY_LIMIT = 10  # a priority is an integer within +-this, so the weakest level still has 1/57 of the strongest
-SYNC = "sync"  # the task type that pulls dev into a suspended chain; a workflow bundle gives it its steps
+SYNC = "sync"  # the task type that pulls dev into a suspended chain; a workflow unit gives it its steps
 SYNC_OF = "sync_of"  # the field of a sync task: the root of the chain it syncs
 
 
@@ -96,35 +95,29 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def main_checkout(cwd: Path) -> Path:
-    r = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=cwd, capture_output=True, text=True,
-                       encoding="utf-8")
-    if r.returncode != 0:
-        raise TaskError("not inside a git repository")
-    return Path(r.stdout.splitlines()[0].split(" ", 1)[1])
-
-
 class Workflow:
-    """Statuses, allowed moves and task type scripts, merged from every `tasks.d/*.json`:
-    {"statuses": [...], "moves": [[from, to]], "types": {"TYPE": "scripts/x.py"}, "own_model": ["TYPE"],
-    "default_tier": {"TYPE": "TIER"}, "exclusive": {"TYPE": ["KEY"]}, "hand_in": ["TYPE"]}; `*` as `from` means any
-    status. A type in `own_model` brings its model itself (its `prepare` names the agent and model), so its tasks need
-    no tier. A type in `default_tier` gets that tier when it is made with no model named. A type in `exclusive` holds
-    those exclusion keys (its tasks' own field `exclusive` adds to them). A type in `hand_in` has a `finish` that knows
-    the hand-in: its agent's move to done in a runner run hands the task in, done when the finish passed; any other
-    type is moved to done by its agent, then its finish runs (a finish gated on the status done would pass a hand-in
-    in work).
+    """Statuses, allowed moves and task types, from the points `tasks:workflow` and `tasks:types` of the set.
 
-    A workflow also says how the generic `echo status` view reads its types, in its own tasks.d: `status_steps`
-    {TYPE: plain word}, `status_stages` {TYPE: work|dev|staging}, `status_cards` {TYPE: the bundle that reports its
-    card}, `status_work_fields` and `status_merge_fields` (the fields by which a step names its work and a root its
-    merge task) and `status_roles` {TYPE: pr-into-dev|merge}. The tasks bundle's own `tasks.json` is read first as
-    the defaults; every other file is read after it, so a workflow's entry overrides a default of the same key (its
-    list entries come first: a field it names is tried before the default one)."""
+    `tasks:workflow` values: {"statuses": [...], "moves": [[from, to]], "work_fields": [...], "merge_fields": [...]};
+    `*` as `from` means any status. Every unit's statuses and moves add up; tasks gives the base ones.
+    `tasks:types` values, one per type: {"type", "command", "own_model", "default_tier", "exclusive", "hand_in",
+    "step", "stage", "card", "role"}. `command`: a command of the contributing unit that runs the type's steps
+    (`types` maps the type to `<unit>:<command>`). `own_model`: its steps name the agent and model, its tasks need no
+    tier. `default_tier`: given when a task of it is made with no model named. `exclusive`: the exclusion keys its
+    tasks hold (a task's own field `exclusive` adds to them). `hand_in`: its finish knows the hand-in: its agent's
+    move to done in a runner run hands the task in, done when the finish passed; any other type is moved to done by
+    its agent, then its finish runs (a finish gated on the status done would pass a hand-in in work).
 
-    def __init__(self, files: list[Path]):
+    How the status view reads a type: `step` (the plain word of its step), `stage` (work|dev|staging), `card` (the
+    contributing unit reports this type's card itself), `role` (pr-into-dev|merge); `work_fields` and
+    `merge_fields` (the fields by which a step names its work and a root its merge task). Contributions come in the
+    set's order (tasks first, local last): a later one's fields are tried before an earlier one's. A type given by
+    two contributions is an error of the set."""
+
+    def __init__(self, api):
         self.statuses: list[str] = []
         self.moves: set[tuple[str, str]] = set()
+        self.known: dict[str, str] = {}  # every type a contribution names -> the contribution
         self.types: dict[str, str] = {}
         self.own_model: set[str] = set()
         self.default_tier: dict[str, str] = {}
@@ -136,41 +129,42 @@ class Workflow:
         self.status_work_fields: list[str] = []
         self.status_merge_fields: list[str] = []
         self.status_roles: dict[str, str] = {}
-        # tasks.json is the bundle's own defaults; any workflow file (sorted) is read after it and overrides.
-        for f in sorted(files, key=lambda p: (p.name != "tasks.json", str(p))):
-            try:
-                d = json.loads(f.read_text(encoding="utf-8-sig"))
-                for s in d.get("statuses", []):
-                    if s not in self.statuses:
-                        self.statuses.append(s)
-                self.moves |= {(a, b) for a, b in d.get("moves", [])}
-                self.types.update(d.get("types", {}))
-                self.own_model |= set(d.get("own_model", []))
-                self.default_tier.update(d.get("default_tier", {}))
-                self.hand_in |= set(d.get("hand_in", []))
-                self.status_steps.update(d.get("status_steps", {}))
-                self.status_stages.update(d.get("status_stages", {}))
-                self.status_cards.update(d.get("status_cards", {}))
-                self.status_roles.update(d.get("status_roles", {}))
-                for name in reversed(d.get("status_work_fields", [])):  # a workflow's fields come first
-                    if name in self.status_work_fields:
-                        self.status_work_fields.remove(name)
-                    self.status_work_fields.insert(0, name)
-                for name in reversed(d.get("status_merge_fields", [])):
-                    if name in self.status_merge_fields:
-                        self.status_merge_fields.remove(name)
-                    self.status_merge_fields.insert(0, name)
-                for type_, keys in d.get("exclusive", {}).items():
-                    for k in keys:
-                        if excl.key_problem(k):
-                            raise TaskError(f"exclusive of {type_!r}: {excl.key_problem(k)}")
-                        if k not in self.exclusive.setdefault(type_, []):
-                            self.exclusive[type_].append(k)
-            except (ValueError, TypeError) as e:
-                raise TaskError(f"{f}: {e}")
+        for _cid, d in api.point("tasks:workflow").values():
+            for s in d.get("statuses", []):
+                if s not in self.statuses:
+                    self.statuses.append(s)
+            self.moves |= {(a, b) for a, b in d.get("moves", [])}
+            for key, into in (("work_fields", self.status_work_fields), ("merge_fields", self.status_merge_fields)):
+                for name in reversed(d.get(key, [])):  # a later contribution's fields come first
+                    if name in into:
+                        into.remove(name)
+                    into.insert(0, name)
+        for cid, d in api.point("tasks:types").values():
+            type_, unit = d["type"], cid.split(":", 1)[0]
+            if type_ in self.known:
+                raise TaskError(f"task type {type_!r} is given by {self.known[type_]} and {cid}: one unit owns a type")
+            self.known[type_] = cid
+            if d.get("command"):
+                self.types[type_] = f"{unit}:{d['command']}"
+            if d.get("own_model"):
+                self.own_model.add(type_)
+            if d.get("default_tier"):
+                self.default_tier[type_] = d["default_tier"]
+            if d.get("hand_in"):
+                self.hand_in.add(type_)
+            for k in d.get("exclusive", []):
+                if excl.key_problem(k):
+                    raise TaskError(f"exclusive of {type_!r} ({cid}): {excl.key_problem(k)}")
+                if k not in self.exclusive.setdefault(type_, []):
+                    self.exclusive[type_].append(k)
+            for key, into in (("step", self.status_steps), ("stage", self.status_stages), ("role", self.status_roles)):
+                if d.get(key):
+                    into[type_] = d[key]
+            if d.get("card"):
+                self.status_cards[type_] = unit
         if START not in self.statuses or POOL not in self.statuses:
-            raise TaskError(f"no status {START!r} or {POOL!r}: is the tasks bundle installed "
-                            "(_echo/scripts/tasks.d/tasks.json)?")
+            raise TaskError(f"no status {START!r} or {POOL!r}: `tasks:workflow` lost the tasks unit's own statuses "
+                            "(a local `disable`?)")
 
     def check(self, old: str, new: str) -> None:
         if new not in self.statuses:
@@ -183,30 +177,42 @@ class Workflow:
 
 
 class Store:
-    def __init__(self, main: Path, readonly: bool = False, scoped: bool = True):
-        """`readonly`: open the tasks database without creating or writing anything (a status reporter: no mkdir,
-        no .gitignore, no schema, no WAL, a short busy timeout). `scoped`: a task run sees only its own task
-        (`ECHO_TASK_SCOPE`); a person's view passes False."""
-        self.main = main
-        self.echo = main / "_echo"
+    def __init__(self, api, readonly: bool = False, scoped: bool = True):
+        """The tasks of the clone (store `tasks`), as `api`'s unit sees them: tasks' own or a unit that requires it.
+        `readonly`: open the database without creating or writing anything (a status reporter: no schema, no WAL, a
+        short busy timeout); `exists` says whether there is one. `scoped`: a task run sees only its own task
+        (`ECHO_TASK_SCOPE`); a person's view passes False. `close()` when done."""
+        self.api = api = api.of("tasks")
+        self.workflow = Workflow(api)  # first: a set whose units clash opens no database
         self.readonly = readonly
-        d = self.echo / "tasks"
+        self.path = path = api.store("tasks").path / "tasks.db"
         if readonly:
-            self.db = sqlite3.connect(f"{(d / 'tasks.db').as_uri()}?mode=ro", uri=True, timeout=2)
+            self.db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2) if path.exists() else None
         else:
-            d.mkdir(parents=True, exist_ok=True)
-            ignore = d / ".gitignore"
-            if not ignore.exists():
-                ignore.write_text("*\n", encoding="utf-8")
-            self.db = sqlite3.connect(d / "tasks.db", timeout=30)
+            self.db = sqlite3.connect(path, timeout=30)
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.executescript(SCHEMA)
-        self.db.row_factory = sqlite3.Row
-        self.workflow = Workflow(list((self.echo / "scripts" / "tasks.d").glob("*.json")))
+        if self.db is not None:
+            self.db.row_factory = sqlite3.Row
         scope = os.environ.get(SCOPE_ENV) if scoped else None
         self.scope = int(scope) if scope else None
         run = os.environ.get(RUN_ENV)
         self.run = int(run) if run else None
+
+    @property
+    def exists(self) -> bool:
+        return self.db is not None
+
+    def close(self) -> None:
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+
+    def __enter__(self) -> "Store":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     # --- scope: an agent run on one task changes only that task and the tasks it made; it reads those, what they
     # depend on, what those made in turn, and any backlog item by id or through `list --backlog` ---
@@ -269,8 +275,8 @@ class Store:
         except sqlite3.OperationalError as e:
             if "no such table" in str(e):  # no runner has made its tables here
                 return None
-            raise TaskError(f"the runner's table `runs` is not as the tasks bundle reads it ({e}): the hand-in and the "
-                            "guard against an ended run cannot work; upgrade the tasks and runner bundles together")
+            raise TaskError(f"the runner's table `runs` is not as the tasks unit reads it ({e}): the hand-in and the "
+                            "guard against an ended run cannot work: the tasks and runner units of the set do not match")
 
     def _live(self) -> None:
         """Refuses a change from an agent whose run is over: one that outlived the runner's stop or its kill."""
@@ -379,8 +385,8 @@ class Store:
             raise TaskError("a chain is synced on the user's word, not from a task run")
         root = self.chain_root(tid, "sync")
         if SYNC not in self.workflow.types:
-            raise TaskError(f"no workflow gives the task type {SYNC!r} its steps (bundle matt-flow does): "
-                            "`python _echo/echo.py bundle upgrade`, or install matt-flow")
+            raise TaskError(f"no workflow gives the task type {SYNC!r} its steps (matt-flow does): no unit of the "
+                            "set contributes it to `tasks:types`")
         going = self.syncs().get(root)
         if going is not None:
             raise TaskError(f"chain {root} is being synced by task {going}; it resumes when that is done")
@@ -474,7 +480,7 @@ class Store:
         if dependents:
             raise TaskError(f"task {tid} heads no chain: {', '.join('#' + str(d) for d in dependents)} depend on it. "
                             "Name the task the chain is released with (the one nothing depends on), or give the task "
-                            f"its own keys: `run tasks field {tid} exclusive KEY`")
+                            f"its own keys: `python _echo/client/echo.py tasks field {tid} exclusive KEY`")
         return tid
 
     def exclusive_of(self, root: int) -> dict:
@@ -538,19 +544,29 @@ class Store:
             raise TaskError("chains are listed by the user, not from a task run")
         held, live, syncs = self.suspended(), set(self.live_chains()), self.syncs()
         return [{"root": root, "mode": mode, "suspended": root in held, "sync": syncs.get(root),
-                 "tasks": sorted(self.members(root))}
-                for root, mode in self.db.execute("SELECT root, mode FROM chains ORDER BY root").fetchall()
+                 "tasks": sorted(self.members(root)), "build": build}
+                for root, mode, build in self.db.execute("SELECT root, mode, build FROM chains ORDER BY root").fetchall()
                 if root in live and (root in held or not only_suspended)]
+
+    def chain_build(self, tid: int) -> str | None:
+        """The set the chain `tid` heads or belongs to runs on (its release's `api.set.path`); None outside a chain
+        going. Several chains: the lowest root's (a task shared by chains runs once, on the first chain's set)."""
+        roots = self.chain_roots(tid)
+        if not roots:
+            return None
+        row = self.db.execute("SELECT build FROM chains WHERE root=?", (roots[0],)).fetchone()
+        return row["build"] if row else None
 
     def suspended_tasks(self) -> set[int]:
         """Tasks of a suspended chain: the runner leaves them alone."""
         return set().union(*self.suspended().values())
 
     def released(self, root: int, mode: str, suspended: bool = False) -> None:
-        """`root` was released: it heads a chain from now on; a chain released before keeps its mode. `suspended`:
-        it starts out suspended, in the same transaction."""
+        """`root` was released: it heads a chain from now on; a chain released before keeps its mode and its build.
+        `suspended`: it starts out suspended, in the same transaction. The chain's build is the set it was released
+        on (`api.set.path`): its steps keep it (`ECHO_BUILD`) until the chain is over, whatever the pin becomes."""
         with self.db:
-            self.db.execute("INSERT OR IGNORE INTO chains VALUES (?,?,?)", (root, mode, now()))
+            self.db.execute("INSERT OR IGNORE INTO chains VALUES (?,?,?,?)", (root, mode, now(), str(self.api.set.path)))
             if suspended:
                 self._set_suspended(root, True)
 
@@ -579,8 +595,8 @@ class Store:
         text = f"task {tid} is in chain {root}, released as static: its plan is fixed, it takes no new tasks or links."
         if self.scope is not None:
             return (text + f" Planning is not your job here. Finish task {self.scope}; work outside it goes to "
-                    f"the backlog: `python _echo/echo.py run tasks backlog \"title\" --body \"...\"`.")
-        return text + f" To change the plan anyway: `python _echo/echo.py run tasks chain {root} dynamic`."
+                    f"the backlog: `python _echo/client/echo.py tasks backlog \"title\" --body \"...\"`.")
+        return text + f" To change the plan anyway: `python _echo/client/echo.py tasks chain {root} dynamic`."
 
     def _log(self, tid: int, event: str, **data) -> None:
         t = now()

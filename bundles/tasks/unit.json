@@ -1,0 +1,79 @@
+{
+ "name": "tasks",
+ "description": "Task system: tasks with dependencies, chains, statuses and task types other units extend, findings, a log of every change, the backlog, exclusion keys.",
+ "api": 1,
+ "requires": {"catalog": ">=1"},
+ "exports": {"modules": ["store", "events", "tiers", "exclusion", "status"]},
+ "commands": {
+  "add": "cli:add_", "spawn": "cli:spawn_", "backlog": "cli:backlog_", "show": "cli:show_", "list": "cli:list_",
+  "edit": "cli:edit_", "move": "cli:move_", "release": "cli:release_", "tier-missing": "cli:tier_missing_",
+  "chain": "cli:chain_", "exclusive": "cli:exclusive_", "chains": "cli:chains_", "dep": "cli:dep_",
+  "label": "cli:label_", "area": "cli:area_", "field": "cli:field_", "section": "cli:section_",
+  "finding": "cli:finding_", "log": "cli:log_", "statuses": "cli:statuses_", "status": "cli:status_",
+  "export": "cli:export_", "import": "cli:import_", "help": "cli:help_"
+ },
+ "points": {
+  "workflow": {"mode": "data",
+               "description": "Statuses and the moves between them (`*` as from: any status); every unit's add up, tasks gives the base ones. work_fields / merge_fields: the task fields by which a step names its work and a chain's root its merge task, for the status view (a later contribution's are tried first).",
+               "schema": {"type": "object", "additionalProperties": false,
+                          "properties": {"statuses": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                                         "moves": {"type": "array", "items": {"type": "array", "items": {"type": "string", "minLength": 1}}},
+                                         "work_fields": {"type": "array", "items": {"type": "string"}},
+                                         "merge_fields": {"type": "array", "items": {"type": "string"}}}}},
+  "types": {"mode": "data",
+            "description": "A task type, one entry each; a type belongs to one unit. command: a command of the contributing unit that runs the type's steps: the runner calls `<unit> <command> <step>` (prepare, finish) in a process of its own, the step's JSON payload on stdin, its answer on stdout (a finish outlives the runner's loop, so it is a process, not a handler). own_model: its steps name the agent and model, its tasks need no tier. default_tier: given when a task of it names no model. exclusive: the exclusion keys its tasks hold. hand_in: its finish knows the hand-in (the agent's move to done in a runner run hands the task in). step, stage, card, role: how `tasks status` reads it (its plain word, work|dev|staging, the contributing unit reports its card itself, pr-into-dev|merge).",
+            "schema": {"type": "object", "additionalProperties": false, "required": ["type"],
+                       "properties": {"type": {"type": "string", "minLength": 1}, "command": {"type": "string", "minLength": 1},
+                                      "own_model": {"type": "boolean"}, "default_tier": {"enum": ["junior", "middle", "senior"]},
+                                      "exclusive": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                                      "hand_in": {"type": "boolean"}, "step": {"type": "string"},
+                                      "stage": {"enum": ["work", "dev", "staging"]}, "card": {"type": "boolean"},
+                                      "role": {"enum": ["pr-into-dev", "merge"]}}}},
+  "created": {"mode": "call", "description": "A task was made (`add`, `spawn`, a sync).",
+              "schema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer"}}}},
+  "changed": {"mode": "call", "description": "A task was changed by edit, label, area, dep, field or section (`change` names it).",
+              "schema": {"type": "object", "required": ["id", "change"], "properties": {"id": {"type": "integer"}, "change": {"type": "string"}}}},
+  "finding": {"mode": "call", "description": "A finding was written on a task.",
+              "schema": {"type": "object", "required": ["id", "finding"], "properties": {"id": {"type": "integer"}, "finding": {"type": "integer"}}}},
+  "before-move": {"mode": "veto", "collect": true, "description": "A task is about to move from one status to another; a refusal refuses the move.",
+                  "schema": {"type": "object", "required": ["id", "from", "to"],
+                             "properties": {"id": {"type": "integer"}, "from": {"type": "string"}, "to": {"type": "string"}}}},
+  "moved": {"mode": "call", "description": "A task moved.",
+            "schema": {"type": "object", "required": ["id", "from", "to"],
+                       "properties": {"id": {"type": "integer"}, "from": {"type": "string"}, "to": {"type": "string"}}}},
+  "live": {"mode": "provide", "description": "What runs now, for `tasks status` (the runner gives it): {ids} -> {alive, runs: {id: {agent, model, minutes}}, waiting: {id: reason}, limits, view?, runs_unavailable?}.",
+           "schema": {"type": "object", "required": ["ids"], "properties": {"ids": {"type": "array", "items": {"type": "integer"}}}},
+           "result": {"type": "object", "required": ["alive"], "properties": {"alive": {"type": "boolean"}, "runs": {"type": "object"},
+                      "waiting": {"type": "object"}, "limits": {"type": "object"}, "view": {"type": "string"},
+                      "runs_unavailable": {"type": "boolean"}}}}
+ },
+ "contrib": {
+  "tasks:workflow": [{"id": "base", "value": {
+   "statuses": ["draft", "open", "work", "repeat", "blocked", "done", "dropped", "closed"],
+   "moves": [["draft", "open"], ["open", "draft"], ["open", "work"], ["open", "blocked"],
+             ["work", "open"], ["work", "done"], ["work", "blocked"], ["work", "repeat"],
+             ["repeat", "work"], ["repeat", "blocked"], ["done", "repeat"], ["done", "open"], ["done", "blocked"],
+             ["blocked", "open"], ["blocked", "repeat"], ["draft", "closed"], ["closed", "draft"],
+             ["*", "dropped"], ["dropped", "draft"], ["dropped", "open"]]}}],
+  "tasks:types": [{"id": "task", "value": {"type": "task", "step": "work"}}],
+  "catalog:bindings": [{"id": "tasks", "value": {"skill": "tasks", "area": "tasks", "tag": "*"}}]
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "$defs": {"agent": {"type": "object", "additionalProperties": false, "required": ["agent", "model"],
+                                 "properties": {"agent": {"type": "string", "minLength": 1}, "model": {"type": "string", "minLength": 1},
+                                                "effort": {"type": "string"}}}},
+             "properties": {
+              "tiers": {"type": "object", "additionalProperties": false, "required": ["junior", "middle", "senior"],
+                        "properties": {"junior": {"$ref": "#/$defs/agent"}, "middle": {"$ref": "#/$defs/agent"}, "senior": {"$ref": "#/$defs/agent"}},
+                        "default": {"junior": {"agent": "claude", "model": "haiku"}, "middle": {"agent": "claude", "model": "sonnet"},
+                                    "senior": {"agent": "claude", "model": "opus"}},
+                        "description": "the agent, model (and effort) the runner gives each tier"},
+              "type_agents": {"type": "object", "additionalProperties": {"oneOf": [{"enum": ["junior", "middle", "senior"]}, {"$ref": "#/$defs/agent"}]},
+                              "default": {}, "description": "a task type's own agent and model, or a tier: over the task's tier, below its own agent and model"}
+             }}
+ },
+ "data": {
+  "tasks": {"scope": "clone", "format": 1}
+ }
+}

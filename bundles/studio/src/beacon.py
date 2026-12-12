@@ -21,7 +21,7 @@ LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # Studio i
 
 
 def port(api) -> int:
-    return api.settings["port"]
+    return api.of("studio").settings["port"]
 
 
 def url(api) -> str:
@@ -70,6 +70,7 @@ def serve_argv(api, python: str) -> list[str]:
 
 def start(api, force: bool = False) -> str:
     """Studio runs with a contract not older than this one's (`force`: replaced anyway); says what it did."""
+    api = api.of("studio")  # a runner calls it: Studio's own stores, settings and contract
     mine = api.unit.contract
     with api.store("runners").lock():  # several runners start together: one starts Studio, the others see it
         h = health(api)
@@ -93,6 +94,7 @@ def start(api, force: bool = False) -> str:
 def ensure(api) -> str | None:
     """For runners: Studio runs, not older than this one; None when nothing was done. Never raises.
     The machine setting `enabled: false` leaves Studio alone."""
+    api = api.of("studio")
     if not api.settings["enabled"]:
         return None
     try:
@@ -108,7 +110,7 @@ class Beacon:
     `info()`: the runner's fields (root, name, started, threads, busy, version)."""
 
     def __init__(self, api, info, say=None, every: float = BEAT_SECONDS):
-        self.api, self.info, self.say, self.every = api, info, say or (lambda text: None), every
+        self.api, self.info, self.say, self.every = api.of("studio"), info, say or (lambda text: None), every
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.loop, daemon=True)
         self.last_revive = 0.0

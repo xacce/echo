@@ -12,7 +12,7 @@ The only module of core a unit imports. Everything a unit gets from core is here
 | `api.machine` | `home` (`ECHO_HOME`), nothing writable but `state` stores |
 | `api.set` | the running set: `hash`, `path` (what to pass as `ECHO_BUILD` to keep it) |
 | `api.settings` | this unit's settings: unit defaults < local `configure` < machine keys |
-| `api.settings_of(unit)` | the settings of a unit this one requires (directly or not): part of its contract |
+| `api.of(unit)` | the api of a unit this one requires (directly or not): an exported function of that unit acts as it (`api.of("tasks").store(...)`, `.settings`); any other unit is refused |
 
 ## Points
 

@@ -13,7 +13,7 @@ def command() -> list[str]:
 
 def env(api) -> dict:
     """The environment for gh (and for a push through gh's credentials) as the project's account."""
-    user = api.settings_of("pr")["gh_user"]
+    user = api.of("pr").settings["gh_user"]
     if not user:
         return dict(os.environ)
     r = subprocess.run([*command(), "auth", "token", "-u", user], cwd=api.project.root, capture_output=True,

@@ -1,0 +1,18 @@
+{
+ "name": "problems",
+ "description": "Red flags any unit records (a session resumed past its cache TTL...); Studio shows them. `--echo` marks echo's own failures; the owner may send them to echo's repository.",
+ "api": 1,
+ "requires": {"catalog": ">=1", "agents": ">=1"},
+ "exports": {"modules": ["problems"]},
+ "commands": {"add": "cli:add", "list": "cli:list_", "close": "cli:close", "send": "cli:send"},
+ "contrib": {
+  "agents:context": [{"id": "echo-failure", "run": "cli:context"}]
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {"echo_repo": {"type": "string", "default": "xacce/echo", "description": "OWNER/NAME where echo is developed (a fork, a mirror)"}}}
+ },
+ "data": {
+  "problems": {"scope": "clone", "format": 1}
+ }
+}

@@ -1601,9 +1601,9 @@ def resolve_mechanically(cwd: Path, files: list[str], cfg: dict) -> tuple[list[s
         done.append(f"- {f}: {how}")
     regen = cfg["regenerate"] or {}
     made = [f for f in left if matches(f, regen.get("paths"))]
+    for f in made:  # one side, never conflict markers: the commands that make them again read them (echo's install
+        git("checkout", "--ours", "--", f, cwd=cwd, check=False)  # reads _echo/bundles.json), the agent's run too
     if made and len(made) == len(left):  # made again only from sources that merged: nothing else may be open
-        for f in made:
-            git("checkout", "--ours", "--", f, cwd=cwd, check=False)
         for argv in regen.get("run") or []:
             argv = [sys.executable if a == "python" else a for a in argv]
             r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8")

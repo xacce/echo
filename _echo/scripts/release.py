@@ -11,7 +11,6 @@
 `release.py published VERSION COMMIT` (echo:version-published): with origin, a GitHub release v<VERSION> with the
   version's migrations as notes.
 """
-import os
 import subprocess
 import sys
 import tempfile
@@ -20,11 +19,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import gh_account  # noqa: E402
-from echo_lib import versions  # noqa: E402
+from echo_lib import gitinfo, versions  # noqa: E402
 from echo_lib.errors import EchoError  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
 
-root = Path(os.environ.get("ECHO_ROOT") or Path.cwd())
+if not hasattr(gitinfo, "worktree"):  # the core and this script ship together: say so, never a traceback
+    print("echo's core is older than this script: `python echo.py install <project>` first, then "
+          "`python _echo/echo.py bundle upgrade`", file=sys.stderr)
+    raise SystemExit(1)
+
+root = gitinfo.worktree()  # the checkout this script releases, never a caller's ECHO_ROOT
 
 
 def git(*args: str) -> str:

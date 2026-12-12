@@ -1,7 +1,6 @@
 """echo repo, pre-commit: VERSION and migrations/ are valid, the installed copy in _echo/ matches the source,
 installed bundles are at the source versions, knowledge text added to _echo/knowledge is marked local (a rule for
 agents working on echo goes into bundles/)."""
-import os
 import re
 import subprocess
 import sys
@@ -9,10 +8,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from echo_lib import bundles, source, versions  # noqa: E402
+from echo_lib import bundles, gitinfo, source, versions  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
 
-root = Path(os.environ.get("ECHO_ROOT") or Path.cwd())
+if not hasattr(gitinfo, "worktree"):  # a bundle newer than the core: say what to do, never a traceback
+    print("echo's core is older than this bundle: `python echo.py install <project>` first, then "
+          "`python _echo/echo.py bundle upgrade`")
+    sys.exit(1)
+
+root = gitinfo.worktree()  # the worktree this check runs in, never the runner's ECHO_ROOT of the main checkout
 proj = Project(root)
 problems = versions.source_problems(root)
 

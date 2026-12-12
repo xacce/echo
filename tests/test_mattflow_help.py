@@ -54,6 +54,28 @@ class MattFlowHelpTests(unittest.TestCase):
         self.assertEqual((code, out), (1, ""))
         self.assertEqual(err, f"mattflow: plan file not found: {missing}\n")  # one line, no traceback
 
+    def test_a_bad_plan_file_is_a_one_line_error(self):
+        """Not JSON, valid JSON that is no object, or not UTF-8 at all: main names the file and exits 1; a
+        traceback or a second line would mean the refusal is not handled."""
+        cases = [('{"name": "p",\n  "unit": }', "is not valid JSON", "line 2, column 11"),
+                 ("[]", "is not a JSON object", None), ("null", "is not a JSON object", None),
+                 ('"x"', "is not a JSON object", None),
+                 (b'{"name": "\xef\xf0\xe8"}', "is not UTF-8", "byte")]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            for i, (text, word, detail) in enumerate(cases):
+                path = Path(tmp) / f"bad{i}.json"
+                if isinstance(text, bytes):
+                    path.write_bytes(text)
+                else:
+                    path.write_text(text, encoding="utf-8")
+                code, out, err = self.capture("plan", str(path))
+                self.assertEqual((code, out), (1, ""), path.name)
+                self.assertEqual(len(err.splitlines()), 1, err)  # no traceback, nothing beside the line
+                self.assertIn(word, err)
+                self.assertIn(str(path), err)
+                if detail:
+                    self.assertIn(detail, err)
+
     def test_a_real_plan_file_still_plans(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             plan_file = Path(tmp) / "plan.json"

@@ -7,7 +7,8 @@
 A job is a dict with the call's fields: backend, model, effort, prompt_file, message, cwd, timeout, log; for
 sessions also session (start a new session with this id) or resume (continue that session with the message only);
 `"tools": false` for a plain answer with no tools (claude: none; codex: read-only sandbox; opencode and script: as
-usual, so give them an empty cwd).
+usual, so give them an empty cwd); `reply(job)` reads that answer from the log (opencode: `--format json`, its text
+parts only, without the terminal's banner and tool lines).
 `job`: what the run is for, set as ECHO_AGENT_JOB for the agent's hooks (the catalog's print echo's index into
 its context): `task` for a runner task session (the index), `tool` for a helper call (nothing); default `tool`,
 and always `tool` with `"tools": false`. Claude Code's hook prints the index. opencode has no command hooks, and
@@ -23,7 +24,8 @@ The agent's own output files are the caller's business; this script only runs th
 Backends:
 - claude: `claude -p --model M [--effort E]`, permissions bypassed, prompt + message on stdin.
 - codex: `codex exec [resume ID] -m M [-c model_reasoning_effort=E]`, sandbox and approvals bypassed, prompt +
-  message on stdin.
+  message on stdin. A local model: M = `ollama/NAME` or `lmstudio/NAME` runs `--oss --local-provider P -m NAME`.
+- opencode's local models are its own providers (`ollama/NAME` once opencode's config defines them).
 - opencode: `opencode run --standalone -m M[#E] --auto --session ID -f TASK`, TASK = prompt + message in one file
   (next to the log): on Windows opencode is a .cmd shim that cuts a multi-line argument. `--standalone` is required:
   without it the session keeps running in the background service after the client is killed.
@@ -52,6 +54,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BACKENDS = ("claude", "codex", "opencode", "script")
+LOCAL = ("ollama", "lmstudio")  # codex's local providers: a model `ollama/NAME` runs on the machine
 SESSION_BACKENDS = BACKENDS
 TIMEOUT_CODE, MISSING_CODE = 124, 127
 JOB_ENV, JOBS = "ECHO_AGENT_JOB", ("task", "tool")
@@ -112,7 +115,9 @@ def command(job: dict, head: str | None = None) -> tuple[list[str], str | None]:
         return argv + (["--effort", effort] if effort else []), stdin
     if backend == "codex":
         argv = ["codex", "exec"] + (["resume", job["resume"]] if job.get("resume") else [])
-        argv += ["-m", model, "--skip-git-repo-check"]
+        provider, _, local = model.partition("/")
+        argv += ["--oss", "--local-provider", provider, "-m", local] if provider in LOCAL and local else ["-m", model]
+        argv += ["--skip-git-repo-check"]
         argv += ["--sandbox", "read-only"] if plain else ["--dangerously-bypass-approvals-and-sandbox"]
         return argv + (["-c", f"model_reasoning_effort={effort}"] if effort else []) + ["-"], stdin
     if backend == "opencode":
@@ -127,7 +132,7 @@ def command(job: dict, head: str | None = None) -> tuple[list[str], str | None]:
         m = f"{model}#{effort}" if effort else model
         sid = job.get("resume") or job.get("session")
         argv = ["opencode", "run", "--standalone", "-m", m, "--auto"] + (["--session", sid] if sid else [])
-        argv += ["-f", str(task)]
+        argv += (["--format", "json"] if plain else []) + ["-f", str(task)]
         return argv + ["Execute the task in the attached file."], None
     if backend == "script":
         return [sys.executable, model], stdin
@@ -166,6 +171,29 @@ def opencode_db() -> Path:
     return Path(base) / "opencode" / "opencode.db"
 
 
+def resumable(backend: str, session: str | None, chat: str | None) -> bool:
+    """Whether the backend still holds the session, so a resume goes on with what the agent knew: claude's and codex's
+    transcript (`chat`) is on disk; opencode's session has messages in its database, which `opencode run --session`
+    would otherwise start empty (another machine, a wiped database); script's log is its chat. A database that cannot
+    be read says nothing: the session is taken as held."""
+    if not session:
+        return False
+    if backend == "opencode":
+        db = opencode_db()
+        if not db.exists():
+            return False
+        try:
+            c = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=5)
+            try:
+                return c.execute("SELECT 1 FROM session_message WHERE session_id=? LIMIT 1",
+                                 (session,)).fetchone() is not None
+            finally:
+                c.close()
+        except sqlite3.Error:
+            return True
+    return not chat or Path(chat).exists()
+
+
 def chat_file(job: dict) -> Path | None:
     """The file the agent writes its chat to: claude's or codex's session transcript; the log for the others."""
     sid = session_of(job)
@@ -182,6 +210,94 @@ def chat_file(job: dict) -> Path | None:
         found = list(base.glob(f"*/{sid}.jsonl"))
         return found[0] if found else p
     return Path(job["log"]) if job.get("log") else None
+
+
+SPEND_KEYS = ("input", "output", "reasoning", "cache_read", "cache_write")
+
+
+def spend(backend: str, session: str | None, chat: Path | str | None, since: str, until: str | None = None) -> dict | None:
+    """What the session spent between `since` and `until` (ISO times; until: now): {input, output, reasoning,
+    cache_read, cache_write, messages, cost}; cost is None when the agent reports none (claude's transcript holds
+    no cost). From claude's transcript (each message's usage once: a message is written again per content block),
+    codex's (each turn's `last_token_usage`; its input counts the cached part, which goes to cache_read) or
+    opencode's database. None for script, or when the source is missing."""
+    t0 = datetime.fromisoformat(since)
+    t1 = datetime.fromisoformat(until) if until else datetime.now(timezone.utc)
+    out = dict.fromkeys(SPEND_KEYS, 0) | {"messages": 0, "cost": None}
+    if backend == "opencode" and session:
+        db = opencode_db()
+        if not db.exists():
+            return None
+        try:
+            c = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=5)
+            try:
+                rows = c.execute("SELECT data FROM session_message WHERE session_id=? AND type='assistant' AND "
+                                 "time_created>=? AND time_created<=?",
+                                 (session, int(t0.timestamp() * 1000), int(t1.timestamp() * 1000))).fetchall()
+            finally:
+                c.close()
+        except sqlite3.Error:
+            return None
+        for (data,) in rows:
+            d = json.loads(data)
+            tokens = d.get("tokens") or {}
+            cache = tokens.get("cache") or {}
+            for k, v in (("input", tokens.get("input")), ("output", tokens.get("output")),
+                         ("reasoning", tokens.get("reasoning")), ("cache_read", cache.get("read")),
+                         ("cache_write", cache.get("write"))):
+                out[k] += v or 0
+            if d.get("cost") is not None:
+                out["cost"] = (out["cost"] or 0) + d["cost"]
+            out["messages"] += 1
+        return out
+    if backend not in ("claude", "codex") or not chat or not Path(chat).exists():
+        return None
+    if backend == "codex":
+        return codex_spend(Path(chat), t0, t1, out)
+    seen: dict[str, dict] = {}
+    for line in Path(chat).read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        msg = e.get("message") if isinstance(e, dict) and e.get("type") == "assistant" else None
+        if not isinstance(msg, dict) or not msg.get("usage") or not e.get("timestamp"):
+            continue
+        if t0 <= datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")) <= t1:
+            seen[msg.get("id") or str(len(seen))] = {**msg["usage"], "_cost": e.get("costUSD")}
+    for u in seen.values():
+        out["input"] += u.get("input_tokens") or 0
+        out["output"] += u.get("output_tokens") or 0
+        out["reasoning"] += (u.get("output_tokens_details") or {}).get("thinking_tokens") or 0
+        out["cache_read"] += u.get("cache_read_input_tokens") or 0
+        out["cache_write"] += u.get("cache_creation_input_tokens") or 0
+        if u["_cost"] is not None:
+            out["cost"] = (out["cost"] or 0) + u["_cost"]
+    out["messages"] = len(seen)
+    return out
+
+
+def codex_spend(chat: Path, t0: datetime, t1: datetime, out: dict) -> dict:
+    """The spend of codex's transcript between t0 and t1: a `token_count` event per turn."""
+    for line in chat.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        payload = e.get("payload") if isinstance(e, dict) else None
+        if not isinstance(payload, dict) or payload.get("type") != "token_count" or not e.get("timestamp"):
+            continue
+        u = (payload.get("info") or {}).get("last_token_usage")
+        if not u or not t0 <= datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")) <= t1:
+            continue
+        cached = u.get("cached_input_tokens") or 0
+        out["input"] += (u.get("input_tokens") or 0) - cached
+        out["cache_read"] += cached
+        out["cache_write"] += u.get("cache_write_input_tokens") or 0
+        out["output"] += u.get("output_tokens") or 0
+        out["reasoning"] += u.get("reasoning_output_tokens") or 0
+        out["messages"] += 1
+    return out
 
 
 CALLS = ("function_call", "custom_tool_call", "local_shell_call")  # codex transcript items
@@ -305,15 +421,39 @@ def usage_limit(text: str, pause_minutes: float = 15, now: datetime | None = Non
     return now + timedelta(minutes=pause_minutes)
 
 
+APPX = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+
+
+def appx_roots(family: str) -> list[Path]:
+    """The folders of the installed Store packages whose name starts with `family` (Windows): the WindowsApps folder
+    itself cannot be listed, the user's package registry names them."""
+    import winreg
+    roots = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPX) as packages:
+            for i in range(winreg.QueryInfoKey(packages)[0]):
+                name = winreg.EnumKey(packages, i)
+                if name.startswith(family + "_"):
+                    with winreg.OpenKey(packages, name) as package:
+                        roots.append(Path(winreg.QueryValueEx(package, "PackageRootFolder")[0]))
+    except OSError:
+        return []
+    return roots
+
+
 def find_exe(name: str) -> str | None:
-    """The CLI's path: on PATH, else where the codex or opencode desktop app keeps it on Windows."""
+    """The CLI's path: on PATH, else the newest of where the codex or opencode desktop app keeps it on Windows (the
+    codex app updates its own copy in its Store package; an older copy may stay in LOCALAPPDATA)."""
     exe = shutil.which(name)
     if exe or os.name != "nt":
         return exe
     local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    places = {"codex": local / "OpenAI" / "Codex" / "bin" / "*" / "codex.exe",
-              "opencode": local / "Programs" / "ai.opencode.desktop" / "resources" / "opencode-cli.exe"}
-    found = glob.glob(str(places[name])) if name in places else []
+    found = []
+    if name == "codex":
+        found = glob.glob(str(local / "OpenAI" / "Codex" / "bin" / "*" / "codex.exe"))
+        found += [str(p) for r in appx_roots("OpenAI.Codex") if (p := r / "app" / "resources" / "codex.exe").exists()]
+    elif name == "opencode":
+        found = glob.glob(str(local / "Programs" / "ai.opencode.desktop" / "resources" / "opencode-cli.exe"))
     return max(found, key=os.path.getmtime) if found else None
 
 
@@ -381,6 +521,23 @@ def call(job: dict) -> dict:
             out.write(f"\n[agents] killed after {timeout}s\n")
             code = TIMEOUT_CODE
     return {**res, "code": code, "seconds": round(time.monotonic() - began, 1)}
+
+
+def reply(job: dict) -> str:
+    """The plain answer of a finished `"tools": false` job, read from its log: opencode's text parts (its JSON
+    events), every other backend's whole output. "" when the model said nothing."""
+    text = Path(job["log"]).read_text(encoding="utf-8", errors="replace")
+    if job["backend"] != "opencode":
+        return text.strip()
+    parts = []
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "text":
+            parts.append((event.get("part") or {}).get("text") or "")
+    return "".join(parts).strip()
 
 
 def worktree_changes(repo: str) -> set[str]:

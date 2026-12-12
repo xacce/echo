@@ -12,8 +12,9 @@ the text is compressed; `{text}` is the compressed text. A failed command blocks
 is the task's `result` section.
 Type script of `compress` and `keys` (registered in tasks.d/compress.json): `compress.py prepare|finish`.
 Trigger echo:knowledge-changed (`compress.py changed AREA TAG PATH REF`): a `compress` task for the changed text
-(fields area, tag, file; it reads the text when it starts and sets the result back into the same file), or a `keys`
-task when the change comes from a compress task (ECHO_COMPRESSED in the environment) or the text is gone.
+(fields area, tag, file, worktree; it reads the text from the worktree that changed and sets the result back into
+that worktree's file — the runner starts it in its own checkout, which may be another worktree), or a `keys` task
+when the change comes from a compress task (ECHO_COMPRESSED in the environment) or the text is gone.
 The tasks bring their own model (`own_model` in tasks.d/compress.json): the tier junior.
 Settings: "compress" in _echo/config.json: agent and model together (instead of the tier junior), effort.
 """
@@ -31,6 +32,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]  # _echo/ for echo_lib, scripts/ fo
 
 from catalog_lib import changes, search  # noqa: E402
 from catalog_lib.knowledge import parse_md  # noqa: E402
+from echo_lib import gitinfo  # noqa: E402
 from echo_lib.project import Project  # noqa: E402
 from tasks_lib.store import TaskError  # noqa: E402  (bundle tasks, through runner)
 from tasks_lib.tiers import resolve  # noqa: E402
@@ -45,14 +47,20 @@ class Failed(Exception):
 
 
 def project() -> Project:
-    return Project(Path(os.environ.get("ECHO_ROOT") or HERE.parent.parent))
+    return Project(gitinfo.worktree())  # the worktree this script serves: a slot's knowledge is the slot's
 
 
-def echo(*args: str, compressed: bool = False) -> str:
+def project_of(fields: dict) -> Project:
+    """The checkout a task's text belongs to: the worktree that made it (a slot's, never the runner's own)."""
+    root = fields.get("worktree")
+    return Project(Path(root)) if root else project()
+
+
+def echo(*args: str, compressed: bool = False, root: Path | None = None) -> str:
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", **({COMPRESSED: "1"} if compressed else {})}
     for k in ("ECHO_TASK_SCOPE", "ECHO_ROOT"):
         env.pop(k, None)
-    r = subprocess.run([sys.executable, str(HERE.parent / "echo.py"), *args], cwd=project().root,
+    r = subprocess.run([sys.executable, str(HERE.parent / "echo.py"), *args], cwd=root or project().root,
                        capture_output=True, text=True, encoding="utf-8", env=env)
     if r.returncode != 0:
         raise Failed(f"{' '.join(args[:3])}: {(r.stdout + r.stderr).strip()}")
@@ -83,7 +91,8 @@ def config() -> dict:
 
 def add(text: str, then: list[list[str]], title: str = "") -> str:
     tid = tasks("add", title or f"compress: {' '.join(text.split())[:60]}", "--type", "compress", "--body", text,
-                "--field", f"then={json.dumps(then, ensure_ascii=False)}")
+                "--field", f"then={json.dumps(then, ensure_ascii=False)}",
+                "--field", f"worktree={json.dumps(str(project().root))}")
     tasks("release", tid)
     return tid
 
@@ -104,15 +113,16 @@ def accept_hint(hid: str, area: str, tag: str | None, text: str | None) -> str:
                f"accept hint {hid}: {area}" + (f" / {tag}" if tag else ""))
 
 
-def file_text(rel: str, area: str, tag: str | None) -> str:
-    path = project().root / rel
+def file_text(proj: Project, rel: str, area: str, tag: str | None) -> str:
+    path = proj.root / rel
     return changes._old_text([parse_md(path)], area, tag) if path.exists() else ""
 
 
 def changed(area: str, tag: str, rel: str) -> None:
-    want = {"area": area, "tag": tag or None}
+    # the worktree that changed: the runner starts the task in its own checkout, and the text is this worktree's
+    want = {"area": area, "tag": tag or None, "worktree": str(project().root)}
     kind = "keys"
-    if not os.environ.get(COMPRESSED) and file_text(rel, area, tag or None):
+    if not os.environ.get(COMPRESSED) and file_text(project(), rel, area, tag or None):
         kind, want["file"] = "compress", rel
     waiting = json.loads(tasks("list", "--type", kind, "--status", "draft", "--status", "open", "--json"))
     if any({k: t["fields"].get(k) for k in want} == want for t in waiting):
@@ -129,15 +139,15 @@ def knowledge_task(task: dict) -> bool:
 # --- the runner's type script ---
 
 def prepare(task: dict) -> dict:
+    f = task["fields"]
     if knowledge_task(task):
-        f = task["fields"]
-        text = file_text(f["file"], f["area"], f["tag"])
+        text = file_text(project_of(f), f["file"], f["area"], f["tag"])
         prompt = (PROMPTS / "compress.md").read_text(encoding="utf-8") + SPLIT + text
     elif task["type"] == "compress":
         text = next((s["text"] for s in task["sections"] if s["name"] == "description"), "")
         prompt = (PROMPTS / "compress.md").read_text(encoding="utf-8") + SPLIT + text
     else:
-        proj, f = project(), task["fields"]
+        proj = project_of(f)
         text = search.section_text(proj, f["area"], f["tag"])
         prompt = (PROMPTS / "keys.md").read_text(encoding="utf-8") + SPLIT + search.key_message(proj, f["area"], f["tag"], text)
     cfg = config()
@@ -160,19 +170,21 @@ def finish(task: dict, run: dict) -> None:
             text = m[-1].strip()
             tasks("section", tid, "result", text)
             then = task["fields"].get("then") or []
+            proj = project_of(task["fields"])
             if knowledge_task(task):
                 f = task["fields"]
                 head = (PROMPTS / "compress.md").read_text(encoding="utf-8") + SPLIT
                 given = Path(run["log"]).with_suffix(".prompt.md").read_text(encoding="utf-8")[len(head):]
-                if file_text(f["file"], f["area"], f["tag"]).strip() == given.strip():  # else a newer task does it
+                if file_text(proj, f["file"], f["area"], f["tag"]).strip() == given.strip():  # else a newer task does it
                     name = Path(f["file"]).relative_to("_echo/knowledge").as_posix()
                     then = [["set", f["area"], "{text}", "--file", name, "--ref", f"compress:{tid}"]
                             + (["--tag", f["tag"]] if f["tag"] else [])]
             for cmd in then:
-                echo(*[a.replace("{text}", text) for a in cmd], compressed=True)
+                echo(*[a.replace("{text}", text) for a in cmd], compressed=True, root=proj.root)
             tasks("move", tid, "done")
             return
-        proj, f = project(), task["fields"]
+        f = task["fields"]
+        proj = project_of(f)
         given = Path(run["log"]).with_suffix(".prompt.md").read_text(encoding="utf-8").split("\ntext:\n", 1)[1]
         got = search.parse_keys(log_of(run))
         if not got:
@@ -186,6 +198,10 @@ def finish(task: dict, run: dict) -> None:
 
 
 def main(argv: list[str]) -> int:
+    if not hasattr(gitinfo, "worktree"):  # a bundle newer than the core: say what to do, never a traceback
+        print("echo's core is older than this bundle: `python echo.py install <project>` first, then "
+              "`python _echo/echo.py bundle upgrade`", file=sys.stderr)
+        return 1
     if argv[:1] in (["prepare"], ["finish"]):
         data = json.loads(sys.stdin.read())
         if argv[0] == "prepare":

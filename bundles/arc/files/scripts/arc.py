@@ -9,10 +9,11 @@ test, whether it passed. It knows nothing of who asks or why. Run through `pytho
   tick                                               one round of serve
 
 Requests live in <git-common-dir>/echo-arc/N.json (every worktree sees them): {id, commit, tests, state (queued,
-running, done), made, tries, slot, path, started, ended, results {ID: passed|failed}, error, waits, log}. A run: a
+running, done), made, tries, slot, path, started, ended, results {ID: passed|failed|too-slow|timeout|missing}, error, waits, log}. A run: a
 slot tagged ARC borrowed at the commit (`slots reserve --detach COMMIT --tag ARC`), `tests run --id ...` in it
-with ECHO_SLOT_TAG=ARC (a run's parallel slots are ARC ones too); a test the run names failed, too-slow,
-timeout or missing failed, every other one passed; a run that fails naming none of them is the request's error. The
+with ECHO_SLOT_TAG=ARC (a run's parallel slots are ARC ones too); a test the run names on a `RESULT: ID` line
+(failed, too-slow, timeout, missing) has that result, every other one passed; a run that fails naming none of them is
+the request's error. The
 run beats every 10 s: a running request whose beat is a minute old lost its run (the machine stopped): its slot is
 freed and it is queued again, 3 times at most, then an error. No ARC slot made (`run slots tags ARC SLOTS`,
 then `run slots init`): the requests wait, `waits` says why.
@@ -21,7 +22,7 @@ Task type `arc` (a plain task, no model): fields `tests` (ids), `commit`, `callb
 its arguments) and `data` (anything; the callback gets it as it is). Its prepare queues the request (field `request`)
 and asks the runner to wait while it is not done; then the task runs as a script: the callback gets JSON on stdin,
 {task, request}, in the project's root; its output goes into the task's result; it passes: the task is done, fails:
-blocked. A request's error blocks the task (the callback is not called).
+blocked. A request's error blocks the task (the callback is not called); opened again, the task queues a new request.
 """
 import argparse
 import json
@@ -42,7 +43,7 @@ LOST = 60  # seconds: a running request whose beat is older lost its run
 TRIES = 3  # lost runs before the request is an error
 POLL = 5  # seconds between serve's rounds
 TAIL = 3000
-FAILED = re.compile(r"^(?:failed|too-slow|timeout|missing): (\S+)", re.M)  # tests.py's lines naming a bad test
+BAD = re.compile(r"^(failed|too-slow|timeout|missing): (\S*:\S+)", re.M)  # tests.py's `RESULT: ID` lines
 SCOPE = ("ECHO_TASK_SCOPE", "ECHO_TASK_RUN", "ECHO_ROOT")
 
 
@@ -218,12 +219,11 @@ def execute(n: int) -> None:
         r = run_echo("tests", "run", *(a for t in req["tests"] for a in ("--id", t)), cwd=Path(req["path"]), env=env)
         out = (r.stdout + r.stderr).strip()
         log_file(n).write_text(out, encoding="utf-8")
-        bad = set(FAILED.findall(out))
-        named = bad & set(req["tests"])
-        if r.returncode and not named:
+        bad = {test: result for result, test in BAD.findall(out)}
+        if r.returncode and not set(bad) & set(req["tests"]):
             req.update(error=f"the tests run failed naming none of the tests (exit {r.returncode}): {out[-TAIL:]}")
         else:
-            req["results"] = {t: "failed" if t in bad else "passed" for t in req["tests"]}
+            req["results"] = {t: bad.get(t, "passed") for t in req["tests"]}
     except (ArcError, OSError, ValueError) as e:
         req["error"] = f"the run stopped: {e}"
     finally:
@@ -261,7 +261,9 @@ def queued_for(task: dict) -> dict:
     """The task's request, queued now when it has none."""
     f = task["fields"]
     if f.get("request"):
-        return load(int(f["request"]))
+        req = load(int(f["request"]))
+        if not req.get("error"):
+            return req  # an error blocked the task: a person who opens it again asks anew
     tests, commit, callback = f.get("tests"), f.get("commit"), f.get("callback")
     if not isinstance(tests, list) or not tests or not isinstance(commit, str) or not commit \
             or not isinstance(callback, list) or not callback:
@@ -281,7 +283,7 @@ def prepare(data: dict) -> dict:
 
 def summary(req: dict) -> str:
     res = req.get("results") or {}
-    bad = [t for t, v in res.items() if v == "failed"]
+    bad = [t for t, v in res.items() if v != "passed"]
     return (f"ARC request {req['id']} at {req['commit'][:10]}: {len(res) - len(bad)} passed, {len(bad)} failed"
             + (f" ({', '.join(bad)})" if bad else ""))
 

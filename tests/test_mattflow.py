@@ -18,7 +18,8 @@ from tests.helpers import git
 
 SOURCE = Path(__file__).resolve().parent.parent
 
-# gh stand-in: keeps PRs in a state file; `pr merge` really squashes the branch into its base on origin.
+# gh stand-in: keeps PRs in a state file; `pr merge` really merges the branch into its base on origin (`--squash`:
+# squashes it).
 FAKE_GH = """import json, os, subprocess, sys
 args = sys.argv[1:]
 path = os.environ["FAKE_GH_STATE"]
@@ -53,8 +54,11 @@ elif args[:2] == ["pr", "merge"]:
         if at != args[args.index("--match-head-commit") + 1]:
             sys.exit("GraphQL: Head branch was modified. Review and try the merge again.")
     g("checkout", "-q", "-B", base, "origin/" + base)
-    g("merge", "-q", "--squash", "origin/" + head)
-    g("commit", "-q", "-m", "merge " + head)
+    if "--squash" in args:
+        g("merge", "-q", "--squash", "origin/" + head)
+        g("commit", "-q", "-m", "merge " + head)
+    else:
+        g("merge", "-q", "--no-ff", "-m", "merge " + head, "origin/" + head)
     g("push", "-q", "origin", base)
     state[head]["state"] = "MERGED"
     state[head]["merge"] = subprocess.run(["git", "-C", os.environ["FAKE_GH_CLONE"], "rev-parse", "HEAD"],
@@ -391,6 +395,8 @@ class MattFlowTests(EndToEnd):
         self.assertEqual(creates, [("task/1", "chain/login"), ("task/4", "chain/login"), ("chain/login", self.DEV)])
         merges = [a for a in gh if a[:2] == ["pr", "merge"]]
         self.assertEqual(len(merges), 3)
+        self.assertEqual([m[2:4] for m in merges[:2]], [["https://example.test/pr/task/1", "--merge"],  # works into
+                                                        ["https://example.test/pr/task/4", "--merge"]])  # the chain
         self.assertEqual(merges[-1][2:5], ["https://example.test/pr/chain/login", "--squash",  # the chain into dev
                                            "--match-head-commit"])  # only the commit tested lands
         # merge-dev's result in the squash message
@@ -1866,6 +1872,23 @@ class MergeDevGitTests(unittest.TestCase):
         del self.task["fields"]["changed_on_purpose"]
         self.assertEqual(self.flow.lost_changes(self.task, self.repo),
                          ["a.txt: ends as the dev branch's version, the chain's change to it is gone"])
+
+    def test_dev_s_change_the_chain_holds_already_and_built_on_is_not_lost(self):
+        self.on_dev("a.txt", "one\ndev's two\nthree\n")
+        self.write("a.txt", "one\ndev's two\nthree\nchain's four\n")  # dev's change came in by a squash, no commit
+        git(self.repo, "commit", "-q", "-am", "a work squashed in, dev's change and more")
+        self.assertEqual(self.flow.bring_dev(self.task, self.repo), [])
+        self.assertEqual(self.flow.lost_changes(self.task, self.repo), [])
+
+    def test_dev_s_removal_undone_goes_back(self):
+        self.write("a.txt", "one\ntwo\nthree\nchain's four\n")
+        git(self.repo, "commit", "-q", "-am", "chain's four")
+        self.on_dev("a.txt", "one\nthree\n")
+        self.assertEqual(self.flow.bring_dev(self.task, self.repo), [])  # merged cleanly
+        self.write("a.txt", "one\ntwo\nthree\nchain's four\n")  # then the agent put two back
+        git(self.repo, "commit", "-q", "-am", "two again")
+        self.assertEqual(self.flow.lost_changes(self.task, self.repo),
+                         ["a.txt: ends as the chain's version, the dev branch's change to it is gone"])
 
     def test_a_file_only_the_chain_changed_kept_as_it_was_is_fine(self):
         self.on_dev("dev.txt", "dev\n")

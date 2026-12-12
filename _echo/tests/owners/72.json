@@ -43,6 +43,8 @@
   "python:tests.test_project.WorktreeTests.test_project_root_takes_an_echo_cwd_without_the_handoff",
   "python:tests.test_project.WorktreeTests.test_the_cwd_by_default",
   "python:tests.test_project.WorktreeTests.test_the_toplevel_of_the_start_even_under_another_echo_root",
+  "python:tests.test_slots.SlotTests.test_a_slot_carries_many_tags_and_serves_each",
+  "python:tests.test_slots.SlotTests.test_bad_slot_tags_are_refused_and_not_kept",
   "python:tests.test_slots.SlotTests.test_release_waits_for_the_slots_guard",
   "python:tests.test_slots.SlotTests.test_reserve_gives_each_reservation_a_fresh_opaque_id"
  ]

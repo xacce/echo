@@ -18,6 +18,7 @@ CUSTOM = """
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -33,7 +34,15 @@ def limits(inst):
     f = Path(inst['home']).with_suffix('.poll')
     with f.open('a') as out:
         print('poll', file=out)
-    return data(inst).get('limits')
+    record = data(inst)
+    if 'peer' in record:
+        # Both processes have read their initial snapshot before either can write.
+        deadline = time.monotonic() + 10
+        while not f.with_name(record['peer'] + '.poll').exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('peer did not reach the poll')
+            time.sleep(.025)
+    return record.get('limits')
 
 
 def start(inst, model, call):
@@ -93,8 +102,8 @@ class Calls(TestCase):
         self.settings.write_text(json.dumps({"agents": data}), encoding="utf-8")
         return self.p.api("agents")
 
-    def events(self):
-        r = self.p.run("agents", "journal", "--task", "7", "--last", "1")
+    def events(self, count=1):
+        r = self.p.run("agents", "journal", "--task", "7", "--last", str(count))
         self.assertEqual(r.returncode, 0, r.stderr)
         return [json.loads(line) for line in r.stdout.splitlines()]
 
@@ -164,15 +173,30 @@ class Calls(TestCase):
     def test_settings_errors_name_the_broken_field(self):
         ok = self.instance("one")
         broken = str(self.p.write("missing.py", "def health(inst): return True"))
-        for change, why in [({"tags": ["x"] * 33}, "one.tags"), ({"max_parallel": 0}, "one.max_parallel"),
-                            ({"adapter": broken}, "limits"), ({"handoff_at": 1.1}, "one.handoff_at"),
-                            ({"type": "codex"}, "one.adapter")]:
+        too_many = [f"tag-{i}" for i in range(33)]
+        for change, why in [({"tags": too_many}, r"instances\.one\.tags.*32"),
+                            ({"max_parallel": 0}, r"instances\.one\.max_parallel"),
+                            ({"adapter": broken}, r"instances\.one\.adapter.*limits"),
+                            ({"handoff_at": 1.1}, r"instances\.one\.handoff_at"),
+                            ({"type": "codex"}, r"instances\.one\.adapter")]:
             with self.subTest(change=change), self.assertRaisesRegex((ValueError, EchoError), why):
                 client.call(self.config, api=self.configure({"one": {**ok, **change}}))
-        for model in ({}, {"runs_on": {}}, {"runs_on": {"missing": self.binding}}, {"tags": ["x"] * 33,
-                                                                                     "runs_on": {"demo": self.binding}}):
-            with self.subTest(model=model), self.assertRaisesRegex((ValueError, EchoError), "models.bad"):
+        for kind in ("typo", "demo"):
+            missing = {"type": kind, "home": ok["home"]}
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, rf"instances\.two.*{kind}.*adapter"):
+                client.call(self.config, api=self.configure({"one": ok, "two": missing}))
+        for model, why in [({}, "runs_on"), ({"runs_on": {}}, "runs_on"),
+                           ({"runs_on": {"missing": self.binding}}, r"runs_on\.missing"),
+                           ({"tags": too_many, "runs_on": {"demo": self.binding}}, "tags.*32")]:
+            with self.subTest(model=model), self.assertRaisesRegex((ValueError, EchoError), r"models\.bad.*" + why):
                 client.call(self.config, api=self.configure({"one": ok}, {"bad": model}))
+
+    def test_exactly_32_tags_are_usable_on_both_registries(self):
+        tags = [f"tag-{i}" for i in range(32)]
+        api = self.configure({"one": dict(self.instance("one", .5), tags=tags)},
+                             {"base": dict(self.models["base"], tags=tags)})
+        result = client.call(dict(self.config, agent_tags=tags, model_tag=tags[-1]), api=api)
+        self.assertEqual((result["outcome"], result["instance"], result["model"]), ("done", "one", "base"))
 
     def test_throwing_adapter_releases_capacity_and_redacts_the_journal(self):
         api = self.configure({"one": self.instance("broken", broken=True)})
@@ -185,7 +209,8 @@ class Calls(TestCase):
         cmd = stand_in(self.p, "plain", "import sys, os\nprint(os.environ['ECHO_AGENT_RESUME'], sys.stdin.read())")
         self.configure({"plain": {"type": "script", "command": cmd, "home": str(self.p.home),
                                   "tags": ["local", "work"]}}, {})
-        job = dict(self.config, model_tag=None)
+        job = self.config.copy()
+        del job["model_tag"]
         for turn in range(2):
             path = self.p.write("call.json", json.dumps(job))
             proc = self.p.run("agents", "call", "--config", str(path))
@@ -202,6 +227,33 @@ class Calls(TestCase):
             journal = json.dumps(self.events())
             self.assertNotIn("secret", journal)
             self.assertNotIn("private prompt", journal)
+
+    def test_parallel_clients_keep_both_limit_snapshots_and_journal_entries(self):
+        self.configure({"a": dict(self.instance("a", .3, peer="b"), tags=["a"]),
+                        "b": dict(self.instance("b", .8, peer="a"), tags=["b"])})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = {}
+            for name in ("a", "b"):
+                config = dict(self.config, agent_tags=[name])
+                path = self.p.write(name + "-call.json", json.dumps(config))
+                calls[name] = pool.submit(self.p.run, "agents", "call", "--config", str(path))
+            for name, future in calls.items():
+                proc = future.result()
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                self.assertEqual(json.loads(proc.stdout)["instance"], name)
+        status = self.p.run("agents", "status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        state = json.loads(status.stdout)
+        self.assertEqual({k: (v["limits"]["remaining"], v["active"]) for k, v in state.items()},
+                         {"a": (.3, []), "b": (.8, [])})
+        events = self.events(2)
+        ids = {e["call"] for e in events if e["event"] == "call"}
+        self.assertEqual(len(ids), 2)
+        for key in ids:
+            log = [e for e in events if e["call"] == key]
+            name, = next(e["config"]["agent_tags"] for e in log if e["event"] == "call")
+            self.assertEqual([e["instance"] for e in log if e["event"] == "start"], [name])
+            self.assertEqual([e["result"]["instance"] for e in log if e["event"] == "result"], [name])
 
     def test_two_clients_cannot_take_the_last_place(self):
         cmd = stand_in(self.p, "hold", """from pathlib import Path
@@ -234,7 +286,17 @@ from pathlib import Path
 
 kind, *args = sys.argv[1:]
 home = Path(os.environ[{"codex": "CODEX_HOME", "opencode": "XDG_DATA_HOME", "claude": "CLAUDE_CONFIG_DIR"}[kind]])
-assert home.name == "account-" + kind
+assert home == Path(__file__).parent.parent / ("account-" + kind)
+native = Path(__file__).with_name(kind + ".session")
+
+
+def check_session(initial_flag, resume_flag):
+    if native.exists():
+        assert args[args.index(resume_flag) + 1] == native.read_text()
+    else:
+        native.write_text(args[args.index(initial_flag) + 1])
+
+
 def emit(**event):
     print(json.dumps(event), flush=True)
 
@@ -256,19 +318,25 @@ elif args[0] == "app-server":
                        "primary": {"usedPercent": 12, "resetsAt": int(time.time()) + 3600},
                        "secondary": {"usedPercent": 72, "resetsAt": int(time.time()) + 7200}}}}
         emit(id=request["id"], result=replies[request["method"]])
-elif os.environ.get("STOP"):
-    print("Usage limit reached, try again in 1 hour")
+elif os.environ.get("FAKE_CLI_ERROR"):
+    print(os.environ["FAKE_CLI_ERROR"])
     sys.exit(1)
 elif kind == "claude":
+    check_session("--session-id", "--resume")
     assert "--tools" in args and "stream-json" in args
     emit(type="rate_limit_event", rate_limit_info={"status": "allowed", "utilization": .4,
                                                  "resetsAt": int(time.time()) + 1800})
     emit(type="result", result=sys.stdin.read().strip())
 elif kind == "codex":
     assert "--json" in args and "native" in args
+    if native.exists():
+        assert args[args.index("resume") + 1] == native.read_text()
+    else:
+        native.write_text("server-thread")
     emit(type="thread.started", thread_id="server-thread")
     emit(type="item.completed", item={"type": "agent_message", "text": sys.stdin.read().strip()})
 else:
+    check_session("--session", "--session")
     assert "--standalone" in args and "native#high" in args and "--auto" not in args
     emit(type="text", part={"text": Path(args[args.index("-f") + 1]).read_text()})
 """
@@ -309,7 +377,9 @@ class FakeCLI(TestCase):
                 self.assertEqual(r["outcome"], "done", r)
                 self.assertEqual(r["reply"], "private prompt")
                 self.assertTrue(r["session"])
-                again = client.call(dict(self.job, session=r["session"], message="continue"), api=api)
+                again = client.call({"model_tag": "high", "tools": False, "session": r["session"],
+                                     "message": "continue"}, api=api)
+                self.assertEqual((again["outcome"], again["instance"], again["session"]), ("done", kind, r["session"]))
                 self.assertEqual(again["reply"], "continue")
                 status = self.p.run("agents", "status")
                 self.assertEqual(status.returncode, 0, status.stderr)
@@ -317,10 +387,31 @@ class FakeCLI(TestCase):
                 self.assertEqual((snapshot["remaining"], snapshot["account"]), (remaining, account))
                 self.assertIsNone(snapshot["resets_at"])
 
+    def failure(self, api, kind, error, expected):
+        result = client.call(dict(self.job, env={"FAKE_CLI_ERROR": error}), api=api)
+        self.assertEqual((result["code"], result["instance"]), (1, kind))
+        journal = self.p.run("agents", "journal", "--last", "1")
+        self.assertEqual(journal.returncode, 0, journal.stderr)
+        events = [json.loads(line) for line in journal.stdout.splitlines()]
+        self.assertEqual([e["kind"] for e in events if e["event"] == "classification"], [expected])
+        return result
+
+    def test_network_and_other_errors_do_not_block_the_account(self):
+        for kind in ("claude", "codex", "opencode"):
+            api = self.account(kind)
+            for expected, error in [("network", "connection reset by peer"), ("other", "invalid argument")]:
+                with self.subTest(kind=kind, failure=expected):
+                    result = self.failure(api, kind, error, expected)
+                    self.assertEqual(result["outcome"], "failed")
+                    self.assertNotIn("free_at", result)
+            self.assertEqual(client.call(self.job, api=api)["outcome"], "done")
+
     def test_reactive_limit_blocks_another_call_until_reset(self):
-        api = self.account("opencode")
-        stopped = client.call(dict(self.job, env={"STOP": "yes"}), api=api)
-        self.assertEqual(stopped["outcome"], "limited_wait")
-        self.assertGreater(datetime.fromisoformat(stopped["free_at"]), datetime.now(timezone.utc))
-        wait = client.call(self.job, api=api)
-        self.assertEqual((wait["outcome"], wait["free_at"]), ("no_candidate", stopped["free_at"]))
+        for kind in ("claude", "codex", "opencode"):
+            with self.subTest(kind=kind):
+                api = self.account(kind)
+                stopped = self.failure(api, kind, "Usage limit reached, try again in 1 hour", "limit")
+                self.assertEqual(stopped["outcome"], "limited_wait")
+                self.assertGreater(datetime.fromisoformat(stopped["free_at"]), datetime.now(timezone.utc))
+                wait = client.call(self.job, api=api)
+                self.assertEqual((wait["outcome"], wait["free_at"]), ("no_candidate", stopped["free_at"]))

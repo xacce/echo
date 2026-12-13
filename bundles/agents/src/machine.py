@@ -231,12 +231,16 @@ class Machine:
         with self.store.lock():
             when = selection.now()
             state = self.read()
-            self.prune(state, when)
+            changed = self.prune(state, when)
             pending = state["pending"].get(key)
             if not pending or pending["token"] != request["token"]:
+                if changed:
+                    self.save(state)
                 return {"error": "expired broker request"}
             if "answer" not in pending:
                 pending["answer"] = self._decide(state, request, info, when, broker)
+                changed = True
+            if changed:
                 self.save(state)
             return pending["answer"]
 
@@ -344,7 +348,7 @@ class Machine:
                 if task is not None and (row.get("task") != task or row.get("project") != project):
                     continue
                 key = row.get("call")
-                if row["event"] in ("reservation_expired", "recovered", "unconfirmed_start") and key not in recent:
+                if row["event"] in ("reservation_expired", "recovered", "unconfirmed_start", "poll_failed") and key not in recent:
                     standalone.append((pos, row))
                 if row["event"] == "call":
                     recent[key] = []

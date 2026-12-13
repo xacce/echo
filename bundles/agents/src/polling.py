@@ -2,7 +2,7 @@
 from . import selection
 
 
-def probe(registry, names, previous, intervals=None):
+def probe(registry, names, previous, *, refresh=False):
     health, updates = {}, {}
     for name in names:
         inst, adapter = registry.instances[name], registry.adapters[name]
@@ -15,11 +15,9 @@ def probe(registry, names, previous, intervals=None):
             continue
         old = previous.get(name)
 
-        interval = (intervals or {}).get(name, registry.poll_seconds)
-
-        def due(inst=inst, old=old, interval=interval):
-            return (not selection.matches(old, inst) or old.get("handoff_at") != inst["handoff_at"]
-                    or selection.stale(old, selection.now(), interval, inst))
+        def due(inst=inst, old=old):
+            return (refresh or not selection.matches(old, inst) or old.get("handoff_at") != inst["handoff_at"]
+                    or selection.stale(old, selection.now(), registry.poll_seconds, inst))
 
         inst["_poll_due"] = due
         stage = "health"

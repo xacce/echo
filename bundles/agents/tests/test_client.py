@@ -528,6 +528,24 @@ def start(inst, model, call):
             self.assertNotIn("target", state["reservations"])
             self.assertEqual(state["active"][key]["session"], info["session"])
 
+    def test_native_session_replacement_keeps_the_first_baseline_and_one_hop(self):
+        api = self.configure({"a": self.instance("a", .9), "b": self.instance("b", .5)})
+        first = client.call(self.config, api=api)
+        machine = client.Machine(api)
+        owner = {"project": str(api.project.common_dir), "task": 7, "unit": None}
+        info = dict(owner, session=first["session"], call="next")
+        target = client.Registry(api).instances["b"]
+        target["_handler"] = adapters.session_binding(adapters.load(target), target)
+        with machine.store.lock():
+            old = machine.session(first["session"], owner)
+            for native in ("initial", "confirmed"):
+                machine.save_session(info, target, native, {"head": "later"})
+            current = machine.session(first["session"], owner)
+        self.assertEqual(current["baseline"], old["baseline"])
+        self.assertEqual((current["instance"], current["native"]), ("b", "confirmed"))
+        self.assertEqual([(h["from"], h["to"], h["native"]) for h in current["history"]],
+                         [("a", "b", "agent-session")])
+
     def test_limit_survives_either_exit_order_on_two_parallel_places(self):
         for order in [("limit", "other"), ("other", "limit")]:
             with self.subTest(order=order):
@@ -869,6 +887,25 @@ def start(inst, model, call):
         result = client.call(self.job, api=self.api)
         self.assertEqual((result["instance"], result["outcome"]), ("y", "done"))
         self.assertIn("broker_unavailable", [e["event"] for e in self.machine.journal(None, None, 1)])
+
+    def test_service_reloads_the_registry_and_expires_an_idle_reservation(self):
+        self.settings["reserve_seconds"] = 1
+        path = self.p.home / "settings.json"
+        path.write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+        proc = self.service(self.p)
+        self.until(lambda: self.holder() == proc.pid and len(self.state()["limits"]) == 2)
+        info = {"call": "call", "session": "session", "task": 7, "unit": None,
+                "project": str(self.api.project.common_dir)}
+        job = client.normalize(self.job, self.p.root)
+        reservation = client.reserve(self.api, job, info, "x")["reservation"]
+        self.assertEqual(reservation["instance"], "y")
+        self.settings["instances"]["elsewhere"]["host"] = "local"
+        path.write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+        self.until(lambda: "elsewhere" in self.state()["limits"] and not self.state()["reservations"])
+        self.assertEqual(self.holder(), proc.pid)
+        expired = [e for e in self.machine.journal(info["project"], 7, 5) if e["event"] == "reservation_expired"]
+        self.assertEqual([e["token"] for e in expired], [reservation["token"]])
+
 
 FAKE = r"""
 import json, os, sys, time

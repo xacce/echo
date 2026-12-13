@@ -209,7 +209,7 @@ class Selection:
             priority = registry.models[key].get("priority", 100) if key else 0
             self.candidates[name, key] = Candidate(name, key, inst, problem, provider, priority)
 
-    def poll_providers(self, previous, updates, intervals=None):
+    def poll_providers(self, previous, updates, *, refresh=False):
         """Resolve per-model quota outside the store lock, once per provider."""
         failures = {}
         for candidate in self.candidates.values():
@@ -221,8 +221,8 @@ class Selection:
                 continue
             current = candidate.current(previous)
             inst = candidate.inst
-            interval = (intervals or {}).get(candidate.name, self.registry.poll_seconds)
-            if key not in updates and (not matches(current, inst) or stale(current, now(), interval, inst)):
+            if key not in updates and (refresh or not matches(current, inst)
+                                       or stale(current, now(), self.registry.poll_seconds, inst)):
                 try:
                     value = self.registry.adapters[candidate.name].limits(inst)
                     updates[key] = snapshot(value, now(), inst)

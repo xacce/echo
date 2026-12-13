@@ -1,8 +1,8 @@
 {
  "name": "runner",
  "description": "Runs the released tasks with agents: one runner per clone, long sessions, each step of a task type through its unit's command on the chain's set; keeps the units' services running beside it.",
- "api": 1,
- "requires": {"tasks": ">=1", "agents": ">=1", "studio": ">=1", "problems": ">=1", "slots": ">=1", "catalog": ">=1"},
+ "api": 2,
+ "requires": {"tasks": ">=1", "agents": ">=3", "studio": ">=1", "problems": ">=1", "slots": ">=1", "catalog": ">=1"},
  "commands": {"start": "cli:start", "stop": "cli:stop", "status": "cli:status", "log": "cli:log", "spend": "cli:spend",
               "broker": "services:broker"},
  "points": {

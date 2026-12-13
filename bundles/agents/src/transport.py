@@ -9,6 +9,8 @@ import secrets
 import socket
 import socketserver
 
+from . import process
+
 ENDPOINT = "broker.json"
 LOCAL = "127.0.0.1"
 TIMEOUT = 3
@@ -43,6 +45,8 @@ def exchange(root, request):
             return None
         if address["version"] != 1:
             raise Unavailable("incompatible broker version")
+        if not process.running(address):
+            raise Unavailable("broker stopped")
         secret = address["secret"]
         with socket.create_connection((LOCAL, address["port"]), timeout=TIMEOUT) as sock, sock.makefile("rwb") as stream:
             nonce = secrets.token_hex(32)
@@ -91,5 +95,5 @@ class Server(socketserver.ThreadingTCPServer):
         self.secret = secrets.token_hex(32)
         super().__init__((LOCAL, 0), Handler)
         self.timeout = .5
-        machine.store.write(ENDPOINT, json.dumps({"version": 1, "pid": pid, "port": self.server_address[1],
-                                                  "secret": self.secret}))
+        machine.store.write(ENDPOINT, json.dumps({"version": 1, "pid": pid, "birth": process.birth(pid),
+                                                  "port": self.server_address[1], "secret": self.secret}))

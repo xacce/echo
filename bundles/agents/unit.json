@@ -1,7 +1,7 @@
 {
  "name": "agents",
  "description": "Runs claude, codex or opencode agents by model and effort, or a unit's command as a script agent; the agent's session context, hook and skills.",
- "api": 2,
+ "api": 3,
  "exports": {"modules": ["run", "session", "client", "broker"]},
  "commands": {"call": "cli:call", "batch": "cli:batch", "session": "session:session",
               "journal": "cli:journal", "status": "cli:status", "recover": "cli:recover",

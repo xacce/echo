@@ -27,10 +27,9 @@ def poll(api, machine, registry, name, version, stop):
     current = copy(registry)
     current.instances = {name: inst}
     pairs = [(name, key) for key, model in current.models.items() if inst["type"] in model["runs_on"]]
-    intervals = {name: 0}  # The scheduler already checked the interval.
-    health, updates = polling.probe(current, [name], previous["limits"], intervals)
+    health, updates = polling.probe(current, [name], previous["limits"], refresh=True)
     choice = selection.Selection(current, pairs or [(name, None)], health)
-    choice.poll_providers(previous, updates, intervals)
+    choice.poll_providers(previous, updates, refresh=True)
     with machine.store.lock():
         if stop.is_set() or revision(api) != version:
             return
@@ -54,6 +53,7 @@ def maintain(api, machine, stop):
     """Prune leases independently of slow CLIs. At most one poll per instance at a time."""
     registry = None
     loaded = None
+    initial = True
     workers, attempted = {}, {}
     while not stop.is_set():
         try:
@@ -63,7 +63,8 @@ def maintain(api, machine, stop):
                     machine.save(state)
             version = revision(api)
             if registry is None or loaded != version:
-                if registry is None:
+                if initial:
+                    initial = False
                     config = settings(api, allow_empty=True)
                 else:
                     # api.settings is cached for the lifetime of a command.
@@ -72,6 +73,7 @@ def maintain(api, machine, stop):
                 registry = Registry(api, config=config)
                 loaded = version
                 attempted.clear()
+                workers = {name: worker for name, worker in workers.items() if worker.is_alive()}
             active = {item["instance"] for item in state["active"].values()}
             for name, inst in registry.instances.items():
                 if inst["host"] != "local" or getattr(registry.adapters[name], "modelless", False):

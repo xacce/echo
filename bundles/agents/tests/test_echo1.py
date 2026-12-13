@@ -34,7 +34,7 @@ class Echo1Test(TestCase):
         (p.root / ".claude/skills/echo/SKILL.md").write_bytes(skill)
         p.write(".claude/skills/mine/SKILL.md", "---\nname: mine\n---\n")
         v1 = p.echo1({}, installed={"file:claude-skills/echo/SKILL.md": hashlib.sha256(skill).hexdigest()[:16],
-                                    "hook:SessionStart": "'startup|resume|clear|compact' 'hook session' present",
+                                    "hook:SessionStart 'startup|resume|clear|compact' 'hook session'": "present",
                                     f"link:{line}": "present"})
         r = p.run("import", str(v1))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

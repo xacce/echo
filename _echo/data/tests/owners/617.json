@@ -1,0 +1,21 @@
+{
+ "task": 617,
+ "chain": "chain/agent-rails",
+ "areas": [],
+ "tests": [
+  "echo:agents/alone",
+  "echo:agents/test_client.Calls.test_exactly_32_tags_are_usable_on_both_registries",
+  "echo:agents/test_client.Calls.test_expired_reset_and_clock_rollback_force_a_fresh_poll",
+  "echo:agents/test_client.Calls.test_hard_filters_order_and_resume",
+  "echo:agents/test_client.Calls.test_health_threshold_reservation_and_first_release",
+  "echo:agents/test_client.Calls.test_model_priority_precedes_capacity_and_threshold_includes_equality",
+  "echo:agents/test_client.Calls.test_parallel_clients_keep_both_limit_snapshots_and_journal_entries",
+  "echo:agents/test_client.Calls.test_script_command_has_no_model_or_quota_and_resumes",
+  "echo:agents/test_client.Calls.test_settings_errors_name_the_broken_field",
+  "echo:agents/test_client.Calls.test_throwing_adapter_releases_capacity_and_redacts_the_journal",
+  "echo:agents/test_client.Calls.test_two_clients_cannot_take_the_last_place",
+  "echo:agents/test_client.FakeCLI.test_native_sessions_answers_and_limits",
+  "echo:agents/test_client.FakeCLI.test_network_and_other_errors_do_not_block_the_account",
+  "echo:agents/test_client.FakeCLI.test_reactive_limit_blocks_another_call_until_reset"
+ ]
+}

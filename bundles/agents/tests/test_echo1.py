@@ -47,3 +47,23 @@ class Echo1Test(TestCase):
         self.assertTrue((p.root / ".claude/skills/mine/SKILL.md").is_file())
         self.assertEqual(p.run("sync").returncode, 0)
         self.assertIn("SessionStart", (p.root / ".codex/hooks.json").read_text(encoding="utf-8"))
+
+    def test_echo_1_agent_files_leave_every_worktree(self):
+        """Echo 1 copied its skills into each worktree (its slots): sync there refused them as not echo's."""
+        p = self.project(units=["agents"], local={"requires": {"agents": ">=1"}})
+        skill = b"---\nname: echo\n---\n"
+        p.write(".claude/skills/kept/SKILL.md", "---\nname: kept\n---\n")
+        p.git("add", "-f", ".claude/skills/kept/SKILL.md")
+        p.git("commit", "-q", "-m", "a tracked copy")
+        other = p.root.parent / f"{p.root.name}.slots" / "1"
+        p.git("worktree", "add", "-q", "--detach", str(other), "HEAD")
+        (other / ".claude/skills/echo").mkdir(parents=True)
+        (other / ".claude/skills/echo/SKILL.md").write_bytes(skill)
+        kept = (other / ".claude/skills/kept/SKILL.md").read_bytes()
+        v1 = p.echo1({}, installed={"file:claude-skills/echo/SKILL.md": hashlib.sha256(skill).hexdigest()[:16],
+                                    "file:claude-skills/kept/SKILL.md": hashlib.sha256(kept).hexdigest()[:16]})
+        r = p.run("import", str(v1))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((other / ".claude/skills/echo").exists())
+        self.assertIn(f"{other}: .claude/skills/echo: echo 1's copy out", r.stdout)
+        self.assertTrue((other / ".claude/skills/kept/SKILL.md").is_file())  # tracked there: follows its commit

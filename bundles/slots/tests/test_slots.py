@@ -348,6 +348,27 @@ class SlotsTest(TestCase):
         self.assertEqual(out(self.slots / "1", "branch", "--list", "task/t1"), "")
         self.assertIn("reserved slot 1 for t2", self.slots_cmd(p, "reserve", "t2").stdout)  # main still works
 
+    def test_a_rewrite_with_the_same_blob_leaves_the_slot_clean(self):
+        """Under core.autocrlf a tracked file checked out with CRLF and rewritten with LF (sync's way) is no change."""
+        p = self.proj(slots={"count": 1})
+        p.write("same.md", "one\ntwo\n")
+        p.write("changed.md", "one\n")
+        p.git("add", "same.md", "changed.md")
+        p.git("commit", "-q", "-m", "agent files")
+        p.git("push", "-q", "origin", "main")
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1").returncode, 0)
+        slot1 = self.slots / "1"
+        out(slot1, "config", "core.autocrlf", "true")
+        for name in ("same.md", "changed.md"):
+            (slot1 / name).unlink()
+            out(slot1, "checkout", "--", name)  # CRLF now
+        (slot1 / "same.md").write_bytes(b"one\ntwo\n")
+        (slot1 / "changed.md").write_bytes(b"other\n")
+        self.assertIn(" M same.md", out(slot1, "status", "--porcelain"))
+        module("slots.slots").Slots(p.api("slots")).settle(1)
+        self.assertEqual(out(slot1, "status", "--porcelain"), "M changed.md")  # a real change stays one
+        self.assertEqual(out(slot1, "diff", "--cached", "--name-only"), "")  # nothing staged
+
     def test_each_reservation_gets_a_fresh_opaque_id(self):
         p = self.proj()
         self.assertEqual(self.slots_cmd(p, "reserve", "t1").returncode, 0)

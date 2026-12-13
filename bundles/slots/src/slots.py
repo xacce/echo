@@ -139,6 +139,20 @@ class Slots:
                            encoding="utf-8", env=self.api.env())
         if r.returncode != 0:
             raise SlotError(f"slot {n} at {at}: sync failed: {(r.stderr or r.stdout).strip()}")
+        self.settle(n)
+
+    def settle(self, n: int) -> None:
+        """sync rewrites the tracked agent files of the checkout with the text they hold, but with LF: under
+        core.autocrlf git, which checked them out with CRLF, calls them modified though their blob is the index's.
+        Those entries are refreshed (`add` of the same blob stages nothing), so the slot handed out is clean; a file
+        whose blob differs stays a change."""
+        p = self.path(n)
+        for line in self.git("status", "--porcelain", "--untracked-files=no", cwd=p).splitlines():
+            if line[:2] != " M":
+                continue
+            rel = line[3:].strip('"')
+            if self.git("hash-object", "--", rel, cwd=p) == self.git("rev-parse", f":{rel}", cwd=p, check=False):
+                self.git("add", "--", rel, cwd=p)
 
     def payload(self, n: int | None, path: Path, **more) -> dict:
         return {"slot": n, "path": str(path), "main": str(self.main), **more}

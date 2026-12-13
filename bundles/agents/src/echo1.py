@@ -3,7 +3,8 @@ and no unit of this set gives) go into the local unit's `skills/`; what echo 1 w
 so `sync` (run after the import) writes echo 2's in their place: its lines in CLAUDE.md / AGENTS.md (a file left empty
 goes), its hooks in `.claude/settings.json`, `.claude/settings.local.json` and `.codex/hooks.json` (a hook file stays,
 `{}` at least: `.codex/` says the project uses Codex), and its skills' copies in `.claude/skills/<name>/` unchanged
-since it installed them."""
+since it installed them. Echo 1 wrote them into every worktree of the clone (its slots too): each is cleaned; in a
+worktree other than the project's, a file git tracks there is left (it follows that worktree's commit)."""
 import json
 from pathlib import Path
 
@@ -31,16 +32,38 @@ def take(api, payload: dict) -> dict:
         dst.write_bytes(p.read_bytes())
         carried.add(name)
     notes = [f"{len(carried)} project skills into _echo/local/skills/"] if carried else []
-    notes += _links_out(api, root, inst.get("links", [])) + _hooks_out(api, root, inst.get("hooks", []))
-    notes += _skills_out(api, root, files)
+    for wt in _worktrees(api, root):
+        mine = _mine(api, wt, wt == root)
+        found = (_links_out(api, wt, inst.get("links", []), mine) + _hooks_out(api, wt, inst.get("hooks", []), mine)
+                 + _skills_out(api, wt, files, mine))
+        notes += found if wt == root else [f"{wt}: {n}" for n in found]
     return {"took": [f"claude-skills/{n}" for n in sorted(carried)], "notes": notes}
 
 
-def _links_out(api, root: Path, links: list[str]) -> list[str]:
+def _worktrees(api, root: Path) -> list[Path]:
+    """The clone's worktrees, the project's first."""
+    out = [root]
+    for line in api.git("worktree", "list", "--porcelain", cwd=root).splitlines():
+        if line.startswith("worktree "):
+            p = Path(line.split(" ", 1)[1])
+            if p.is_dir() and p.resolve() != root.resolve():
+                out.append(p)
+    return out
+
+
+def _mine(api, wt: Path, project: bool):
+    """Whether the import may change the file `rel` of worktree `wt`: any in the project's (its result is committed),
+    only an untracked one in another (a tracked one follows that worktree's commit, a change would make it dirty)."""
+    def ok(rel: str) -> bool:
+        return project or not api.git("ls-files", "--", rel, cwd=wt, check=False)
+    return ok
+
+
+def _links_out(api, root: Path, links: list[str], mine) -> list[str]:
     out = []
     for name in AGENT_FILES:
         p = root / name
-        if not links or not p.is_file():
+        if not links or not p.is_file() or not mine(name):
             continue
         lines = p.read_text(encoding="utf-8-sig").splitlines()
         kept = [x for x in lines if x.strip() not in links]
@@ -55,7 +78,7 @@ def _links_out(api, root: Path, links: list[str]) -> list[str]:
     return out
 
 
-def _hooks_out(api, root: Path, hooks: list[str]) -> list[str]:
+def _hooks_out(api, root: Path, hooks: list[str], mine) -> list[str]:
     """Each recorded hook `EVENT 'matcher' 'args'`: the groups of EVENT with that matcher whose commands are all echo
     1's launcher."""
     wanted = {}
@@ -66,7 +89,7 @@ def _hooks_out(api, root: Path, hooks: list[str]) -> list[str]:
     out = []
     for name in V1_HOOK_FILES:
         p = root / name
-        if not wanted or not p.is_file():
+        if not wanted or not p.is_file() or not mine(name):
             continue
         try:
             doc = json.loads(p.read_text(encoding="utf-8-sig") or "{}")
@@ -104,14 +127,14 @@ def _echo1_group(group, matchers: set[str]) -> bool:
             and all(isinstance(h, dict) and V1_LAUNCHER in str(h.get("command", "")) for h in hooks))
 
 
-def _skills_out(api, root: Path, files: dict) -> list[str]:
+def _skills_out(api, root: Path, files: dict, mine) -> list[str]:
     """echo 1 copied its bundles' `claude-skills/<name>/` to `.claude/skills/<name>/`: the copies still as installed go."""
     gone = set()
     for rel, h in files.items():
         if not rel.startswith("claude-skills/"):
             continue
         p = root / ".claude" / "skills" / rel[len("claude-skills/"):]
-        if p.is_file() and api.echo1_file_hash(p) == h:
+        if p.is_file() and mine(p.relative_to(root).as_posix()) and api.echo1_file_hash(p) == h:
             p.unlink()
             gone.add(rel.split("/")[1])
             d = p.parent

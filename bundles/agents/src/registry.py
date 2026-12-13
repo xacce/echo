@@ -27,9 +27,16 @@ def machine_settings(api):
     return doc.get("agents", {})
 
 
-def revision(api):
-    schema = json.loads(api.unit.resource("unit.json").read_text(encoding="utf-8"))["settings"]["schema"]
-    data = json.dumps([machine_settings(api), schema], sort_keys=True).encode()
+def schema_of(api):
+    return json.loads(api.unit.resource("unit.json").read_text(encoding="utf-8"))["settings"]["schema"]
+
+
+def revision(api, config=None):
+    schema = schema_of(api)
+    if config is None:
+        config = {key: prop["default"] for key, prop in schema["properties"].items()}
+        config.update(machine_settings(api))
+    data = json.dumps([config, schema], sort_keys=True).encode()
     return hashlib.sha256(data).hexdigest()
 
 
@@ -37,10 +44,8 @@ def settings(api, *, allow_empty=False, reload=False):
     # Reject checkout overrides even in a long-lived command. Only a fresh core
     # runtime can validate changed settings against the schema (api.settings caches).
     path = api.machine / "settings.json"
-    machine = machine_settings(api)
-    schema = json.loads(api.unit.resource("unit.json").read_text(encoding="utf-8"))["settings"]["schema"]
     result = api.settings
-    if any(result[key] != machine.get(key, prop["default"]) for key, prop in schema["properties"].items()):
+    if revision(api, result) != revision(api):
         if not reload:
             raise ValueError(f"agents: configure only in {path}")
         fresh = api.run("agents", "registry", capture_output=True, timeout=10)
@@ -54,8 +59,8 @@ def settings(api, *, allow_empty=False, reload=False):
 
 class Registry:
     def __init__(self, api, *, allow_empty=False):
-        self.version = revision(api)
         config = settings(api, allow_empty=allow_empty, reload=True)
+        self.version = revision(api, config)
         self.poll_seconds = config["poll_seconds"]
         self.active_poll_seconds = min(self.poll_seconds, config["active_poll_seconds"])
         self.reserve_seconds = config["reserve_seconds"]

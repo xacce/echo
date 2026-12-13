@@ -263,12 +263,7 @@ class Machine:
             registry = None  # Lost the broker before commit. Fence the old request and prepare locally.
         problems = {}
         if self.poller and registry.version == request["version"]:
-            for row in request["facts"]:
-                name = row["name"]
-                if name in problems or row["problem"] or not row["model"] or name not in registry.instances:
-                    continue
-                if registry.instances[name]["host"] == "local":
-                    problems[name] = self.poller.ensure(registry, name, registry.poll_seconds)
+            problems = self.poller.for_call(registry, request["facts"], state, when)
         with self.store.lock():
             when = selection.now()
             state = self.read()
@@ -407,8 +402,8 @@ class Machine:
     def finish(self, state, key, info, request):
         kind, observed, success = request["kind"], request["observed"], request["success"]
         when = selection.now()
-        self.prune(state, when)
         active = state["active"].pop(key)
+        self.prune(state, when)
         name = active["instance"]
         candidate = self.admitted(active)
         inst = candidate.inst

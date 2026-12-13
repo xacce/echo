@@ -270,9 +270,6 @@ class Selection:
                 continue
             candidate.activate(state, schedule_trial(record, inst, when, self.registry.retry_seconds))
 
-    def choose(self, state, info, when):
-        return choose(self.candidates.values(), state, info, when)
-
 
 def owns(reservation, info):
     if any(reservation.get(k) != info.get(k) for k in ("project", "task", "unit")):

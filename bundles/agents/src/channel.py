@@ -17,11 +17,13 @@ class Channel:
     def __init__(self, api, info):
         self.api = api
         self.info = info
+        self.lock = threading.Lock()
+        self.root = api.machine / "state" / "agents" / "calls"
         self.local = None
         self.address = None
         self.failure = None
         try:
-            self.address = transport.discover(api.machine / "state" / "agents" / "calls")
+            self.address = transport.discover(self.root)
         except transport.Unavailable as exc:
             self.fallback(exc)
         if not self.address and not self.local:
@@ -37,20 +39,32 @@ class Channel:
 
     def send(self, op, *, prepared=None, **fields):
         request = {"op": op, "info": self.info, **fields}
-        if not self.local:
-            try:
-                answer = transport.exchange(self.address, request)
-            except transport.Unavailable as exc:
-                self.fallback(exc)
-        if self.local:
-            local = prepared if prepared and prepared.previous is not None else None
-            answer = self.local.dispatch(request, prepared=local)
-            if self.failure:
-                with self.local.store.lock():
-                    self.local.event("broker_unavailable", **self.info, reason=self.failure)
-                    self.failure = None
+        # A renewal must not switch transports under another message.
+        with self.lock:
+            answer = self.exchange(request, prepared)
         if "error" in answer:
             raise Rejected(answer["error"])
+        return answer
+
+    def exchange(self, request, prepared):
+        if not self.local:
+            try:
+                return transport.exchange(self.address, request)
+            except transport.Unavailable as exc:
+                try:
+                    replacement = transport.discover(self.root)
+                    if replacement and replacement != self.address:
+                        self.address = replacement
+                        return transport.exchange(replacement, request)
+                except transport.Unavailable as retry:
+                    exc = retry
+                self.fallback(exc)
+        local = prepared if prepared and prepared.previous is not None else None
+        answer = self.local.dispatch(request, prepared=local)
+        if self.failure:
+            with self.local.store.lock():
+                self.local.event("broker_unavailable", **self.info, reason=self.failure)
+                self.failure = None
         return answer
 
     def event(self, event, **fields):

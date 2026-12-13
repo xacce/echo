@@ -24,6 +24,25 @@ class Poller:
                 self.current = Registry(self.api, allow_empty=True)
             return self.current
 
+    def for_call(self, registry, facts, state, when):
+        """Only stale or unverified identities need a second CLI interaction at admission."""
+        active = {item["instance"] for item in state["active"].values()}
+        problems = {}
+        for row in facts:
+            name, model = row["name"], row["model"]
+            inst = registry.instances.get(name)
+            if not inst or name in problems or row["problem"] or not model or inst["host"] != "local":
+                continue
+            interval = registry.active_poll_seconds if name in active else registry.poll_seconds
+            candidate = selection.Candidate(name, model, inst, "", row["provider"])
+            record = candidate.current(state)
+            identity = row["identity"]
+            if (not selection.matches(record, inst) or record.get("handoff_at") != inst["handoff_at"]
+                    or ("_account" in identity and record["account"] != identity["_account"])
+                    or selection.stale(record, when, interval, inst)):
+                problems[name] = self.ensure(registry, name, interval)
+        return problems
+
     def ensure(self, registry, name, interval):
         key = registry.version, name
         with self.lock:
@@ -70,7 +89,7 @@ class Poller:
 
     def maintain(self):
         """Expiry and scheduling remain independent of slow adapter calls."""
-        workers, attempted = {}, {}
+        workers, completed = {}, {}
         loaded = None
         while not self.stop.is_set():
             try:
@@ -81,20 +100,25 @@ class Poller:
                 registry = self.registry()
                 if loaded != registry.version:
                     loaded = registry.version
-                    attempted.clear()
-                    workers = {n: w for n, w in workers.items() if w.is_alive()}
+                    completed.clear()
+                    workers = {n: pair for n, pair in workers.items() if pair[1].is_alive()}
                 active = {item["instance"] for item in state["active"].values()}
                 for name, inst in registry.instances.items():
                     if inst["host"] != "local" or getattr(registry.adapters[name], "modelless", False):
                         continue
                     interval = registry.active_poll_seconds if name in active else registry.poll_seconds
-                    if name in workers and workers[name].is_alive():
+                    if name in workers:
+                        version, worker = workers[name]
+                        if worker.is_alive():
+                            continue
+                        del workers[name]
+                        if version == loaded:
+                            completed[name] = time.monotonic()
+                    if name in completed and time.monotonic() - completed[name] < interval:
                         continue
-                    if name in attempted and time.monotonic() - attempted[name] < interval:
-                        continue
-                    attempted[name] = time.monotonic()
-                    workers[name] = threading.Thread(target=self.ensure, args=(registry, name, interval), daemon=True)
-                    workers[name].start()
+                    worker = threading.Thread(target=self.ensure, args=(registry, name, interval), daemon=True)
+                    workers[name] = loaded, worker
+                    worker.start()
             except (Exception, SystemExit) as exc:
                 print(f"broker maintenance failed ({type(exc).__name__})", file=sys.stderr, flush=True)
                 self.stop.wait(5)

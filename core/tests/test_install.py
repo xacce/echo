@@ -95,6 +95,7 @@ class InstallTests(unittest.TestCase):
     def test_init_from_a_signed_release_gives_a_working_project(self):
         self.publish("1.0.0", self.notes("a"))
         self.yes.init(self.root, {"release": "1.0.0"}, ["notes"])
+        self.assertEqual(stores.stamp(self.root / "_echo/data/notes/n"), 1)  # in the commit with the pin
         self.assertEqual(self.run_client("notes", "add", "hi").returncode, 0)
         r = self.run_client("notes", "show")
         self.assertEqual(r.stdout.strip(), "hi", r.stderr)
@@ -232,10 +233,14 @@ class InstallTests(unittest.TestCase):
     def test_import_takes_an_echo_1_project_once(self):
         self.publish("1.0.0", self.importing_notes("a"))
         self.echo1()
+        (self.root / ".git/echo-slots").mkdir()
+        (self.root / ".git/echo-slots/1.ready").write_text("", encoding="utf-8")
         self.yes.import_v1(self.root, {"release": "1.0.0"}, None)
         self.assertFalse((self.root / "_echo/echo.py").exists())
         kept = list((self.root / ".git").glob("echo/v1/*/_echo/echo.py"))
         self.assertEqual(len(kept), 1)
+        self.assertFalse((self.root / ".git/echo-slots").exists())
+        self.assertTrue((kept[0].parent.parent / "git/echo-slots/1.ready").is_file())
         self.assertEqual(self.run_client("notes", "show").stdout.split(), ["a", "b"])
         local = json.loads((self.root / "_echo/local/unit.json").read_text(encoding="utf-8"))
         self.assertEqual((local["requires"], local["configure"]), ({"notes": ">=1"}, {"notes": {"loud": True}}))

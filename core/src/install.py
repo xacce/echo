@@ -209,8 +209,9 @@ class Installer:
         """Once: an echo 1 project to echo 2. Its `_echo/` moves out of the worktree (to the clone's
         `echo/v1/<time>/`), `init` puts the client and local there, and every unit takes its own data and settings
         out of the old `_echo/` (core:import). A `_echo/local/` already there (the project's own unit, committed with
-        it) stays: it says what the project requires and gets the imported settings. Any failure puts the old
-        `_echo/` back."""
+        it) stays: it says what the project requires and gets the imported settings. Echo 1's state of the clone
+        (`<git-common-dir>/echo-*`) follows to `echo/v1/<time>/git/` once the units took theirs. Any failure puts the
+        old `_echo/` back."""
         old = root / "_echo"
         if not (old / "echo.py").is_file() or (old / "client").exists():
             raise EchoError(f"{old}: not an echo 1 _echo/ (no echo.py, or echo 2's client is there already)")
@@ -240,6 +241,12 @@ class Installer:
             shutil.move(str(moved), str(old))
             remove_tree(moved.parent)
             raise
+        for p in sorted(common_dir(root).glob("echo-*")):  # echo 1's own state of the clone goes with its _echo/
+            try:
+                (moved.parent / "git").mkdir(exist_ok=True)
+                shutil.move(str(p), str(moved.parent / "git" / p.name))
+            except OSError as e:
+                print(f"echo 1's {p} stays (move it to {moved.parent / 'git'} by hand): {e}", file=sys.stderr)
         try:  # the data is in echo 2 now; what attach lacks, `echo-install attach` finishes (it is repeatable)
             self._attach(root, pin)
         except EchoError as e:
@@ -247,12 +254,24 @@ class Installer:
                             "fix it, then: echo-install attach")
         print(f"imported; echo 1's _echo/ is kept at {moved}; review and commit the worktree")
 
-    def _write_client(self, root: Path, pin: dict) -> None:
+    def _write_client(self, root: Path, pin: dict) -> list[Path]:
+        """The client and its pin, and every `git` store of the set that is not there yet, stamped: the worktree's
+        data is whole in the commit that moves the pin, never born untracked by a later read. Returns those stores."""
         client = root / "_echo" / "client"
         client.mkdir(parents=True, exist_ok=True)
         core = trees.installed("core", pin["core"], [self.store])
         stores.write_atomic(client / "echo.py", (core.path / "py" / "echo" / "client.py").read_bytes())
         stores.write_atomic(client / "echo.pin", (json.dumps(pin, indent=1, sort_keys=True) + "\n").encode())
+        born = []
+        for n, e in pin["units"].items():
+            for name, spec in trees.installed(n, e, [self.store]).stores.items():
+                if spec["scope"] != "git":
+                    continue
+                path = stores.location("git", n, name, root, common_dir(root), self.home)
+                if stores.stamp(path) is None:
+                    stores.set_stamp(path, spec["format"])
+                    born.append(path)
+        return born
 
     def attach(self, root: Path) -> None:
         pin = trees.read_pin(root)
@@ -365,6 +384,7 @@ class Installer:
         journal = work / "journal.json"
         stores.write_atomic(journal, json.dumps({"state": "migrating", "root": str(root), "old": old,
                                                  "new": new}).encode())
+        born: list[Path] = []
         try:
             for s, a, b in plan:
                 before = work / "before" / s.unit / s.name
@@ -380,12 +400,14 @@ class Installer:
             for s, a, b in plan:
                 shutil.rmtree(s.path)
                 shutil.move(str(work / "new" / s.unit / s.name), str(s.path))
-            self._write_client(root, new)
+            born = self._write_client(root, new)
             self._attach(root, new)
             r = self._client(root, "check")
             if r.returncode != 0:
                 raise EchoError(f"check on the new echo failed:\n{r.stderr or r.stdout}")
         except BaseException:
+            for p in born:
+                remove_tree(p)
             for s, a, b in plan:
                 before = work / "before" / s.unit / s.name
                 if before.is_dir():

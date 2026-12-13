@@ -45,13 +45,10 @@ class Registry:
             at = f"agents.instances.{name}"
             inst = {"priority": 100, "host": "local", "handoff_at": 0.1, "max_parallel": 1,
                     "tags": [], **entry, "name": name}
-            tags(inst["tags"], at + ".tags")
-            if not 0 <= inst["handoff_at"] <= 1:
-                raise ValueError(f"{at}.handoff_at: expected 0 to 1")
             home = Path(inst["home"]).expanduser()
             if not home.is_absolute():
                 raise ValueError(f"{at}.home: expected an absolute path or ~/...")
-            inst["home"] = str(home)
+            inst["home"] = str(home.resolve())
             try:
                 self.adapters[name] = adapters.load(inst)
             except (Exception, SystemExit) as e:
@@ -60,9 +57,6 @@ class Registry:
             kinds.add(inst["type"])
         for name, model in self.models.items():
             at = f"agents.models.{name}"
-            tags(model.get("tags", []), at + ".tags")
-            if not model["runs_on"]:
-                raise ValueError(f"{at}.runs_on: expected at least one type")
             for kind in model["runs_on"]:
                 if kind not in kinds:
                     raise ValueError(f"{at}.runs_on.{kind}: unknown agent type")

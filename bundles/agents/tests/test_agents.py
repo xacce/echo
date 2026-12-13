@@ -295,7 +295,7 @@ class AgentJobTests(Tmp):
             p.parent.mkdir(parents=True)
             p.write_text("", encoding="utf-8")
             os.utime(p, (t, t))
-        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), \
+        with mock.patch.object(os, "environ", {**os.environ, "LOCALAPPDATA": str(local)}), \
                 mock.patch.object(agents.shutil, "which", return_value=None), \
                 mock.patch.object(agents, "appx_roots", return_value=[self.d / "pkg"]):
             self.assertEqual(agents.find_exe("codex"), str(new))

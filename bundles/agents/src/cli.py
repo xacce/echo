@@ -1,6 +1,7 @@
 """agents call / agents batch."""
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from . import run
@@ -9,6 +10,9 @@ from . import run
 def _parser(cmd: str) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog=f"agents {cmd}")
     if cmd == "call":
+        ap.usage = ("agents call --config FILE\n"
+                    "       agents call --backend BACKEND --model MODEL --prompt-file FILE [options]")
+        ap.epilog = "Use --config FILE for machine selection. Use - to read the JSON call from stdin."
         ap.add_argument("--backend", required=True, choices=run.BACKENDS)
         ap.add_argument("--model", required=True, help="the model; script: a unit command, `<unit> <command> [arg ...]`")
         ap.add_argument("--effort")
@@ -25,7 +29,19 @@ def _parser(cmd: str) -> argparse.ArgumentParser:
 
 
 def call(api, argv) -> int:
-    """Run one agent; prints {"id", "code", "seconds", "log"}; exit code = the agent's."""
+    """Run a machine-selected call or a legacy job and print its JSON result."""
+    if any(v == "--config" or v.startswith("--config=") for v in argv):
+        from . import client
+        parser = argparse.ArgumentParser(prog="agents call")
+        parser.add_argument("--config", required=True, help="machine-selected call, JSON file or - for stdin")
+        a = parser.parse_args(argv)
+        try:
+            text = sys.stdin.read() if a.config == "-" else Path(a.config).read_text(encoding="utf-8-sig")
+            result = client.invoke(json.loads(text), api, "@cli")
+        except (ValueError, OSError) as e:
+            raise api.EchoError(str(e))
+        print(json.dumps(result))
+        return result["code"]
     a = _parser("call").parse_args(argv)
     job = {"backend": a.backend, "model": a.model, "effort": a.effort, "prompt_file": a.prompt_file,
            "message": a.message, "cwd": a.cwd, "timeout": a.timeout, "log": a.log}
@@ -35,6 +51,55 @@ def call(api, argv) -> int:
         raise api.EchoError(str(e))
     print(json.dumps(r))
     return r["code"]
+
+
+def journal(api, argv):
+    """Last N machine calls, or the calls of this project's task."""
+    from .machine import Machine
+    parser = argparse.ArgumentParser(prog="agents journal")
+    parser.add_argument("--last", type=int, default=10)
+    parser.add_argument("--task", type=int)
+    args = parser.parse_args(argv)
+    if args.last < 1:
+        parser.error("--last must be positive")
+    for event in Machine(api).journal(str(api.project.common_dir), args.task, args.last):
+        print(json.dumps(event))
+
+
+def status(api, argv):
+    """Machine limits, occupancy and reservations, without polling."""
+    from .machine import Machine
+    from .registry import Registry
+    from .selection import effective, now
+    argparse.ArgumentParser(prog="agents status").parse_args(argv)
+    machine = Machine(api)
+    try:
+        registry = Registry(api)
+    except (ValueError, OSError) as e:
+        raise api.EchoError(str(e))
+    with machine.store.lock():
+        state = machine.read()
+        machine.prune(state, now())
+        machine.save(state)
+    print(json.dumps({name: {"limits": effective(state["limits"].get(name), inst, now()) or None,
+                             "provider_limits": {p: effective(record, inst, now()) or None
+                                                 for p, record in state.get("providers", {}).get(name, {}).items()},
+                             "max_parallel": inst["max_parallel"],
+                             "active": [r for r in state["active"].values() if r["instance"] == name],
+                             "reservation": state["reservations"].get(name)}
+                      for name, inst in registry.instances.items()}, indent=1))
+
+
+def recover(api, argv):
+    """Release an unconfirmed start after the owner has checked for surviving processes."""
+    from .machine import Machine, Rejected
+    parser = argparse.ArgumentParser(prog="agents recover")
+    parser.add_argument("call")
+    args = parser.parse_args(argv)
+    try:
+        Machine(api).recover(args.call, api.owner_confirm)
+    except (Rejected, api.Busy) as exc:
+        raise api.EchoError(str(exc)) from exc
 
 
 def batch(api, argv) -> int:

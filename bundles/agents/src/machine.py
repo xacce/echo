@@ -134,39 +134,6 @@ class Machine:
                                         launching=False)
             self.save(state)
 
-    @staticmethod
-    def merge_polls(state, choice, previous, updates, when):
-        seen = set()
-        for candidate in choice.candidates.values():
-            name, inst = candidate.name, candidate.inst
-            key = name, candidate.provider
-            if candidate.problem or not candidate.model:
-                continue
-            current = candidate.read(state)
-            if (candidate.provider and current and current.get("binding") == selection.binding(inst)
-                    and (current.get("account") or {}).get("id") and not inst["_account"].get("id")):
-                candidate.problem = "previous provider connection could not be verified"
-                continue
-            if key in seen:
-                continue
-            seen.add(key)
-            if current != candidate.read(previous):
-                if not selection.matches(current, inst):
-                    raise Rejected("account changed while polling")
-                continue
-            record = updates.get(name)
-            if candidate.provider and not selection.matches(current, inst):
-                record = selection.snapshot(choice.registry.adapters[name].limits(inst), when, inst)
-            if record:
-                candidate.write(state, selection.merge(current, record, inst, when, poll=True))
-            record = candidate.read(state)
-            if not selection.matches(record, inst):
-                raise Rejected("account changed before launch")
-            if record.get("exhausted") and not record.get("resets_at") and not record.get("retry_at"):
-                # Older records predate the one-at-a-time recovery probe.
-                start = selection.timestamp(record["checked_at"])
-                record["retry_at"] = selection.retry_time(start, choice.registry.retry_seconds)
-
     @contextmanager
     def admission(self, choice, previous, updates, info, job):
         with ExitStack() as locks:
@@ -175,7 +142,7 @@ class Machine:
                 when = selection.now()
                 state = self.read()
                 self.prune(state, when)
-                self.merge_polls(state, choice, previous, updates, when)
+                choice.merge_polls(state, previous, updates, when)
                 options, rows, free = choice.choose(state, info, when)
                 chosen = options[0] if options else None
                 key = None
@@ -230,7 +197,7 @@ class Machine:
                         and current.get("account") == active["limit_account"] == update["account"]):
                     record = selection.after_exit(current, update, inst, when, kind, success,
                                                   active.get("trial"), choice.registry.retry_seconds)
-                    candidate.write(state, record)
+                    candidate.write_exit(state, record)
                 else:
                     self.event("stale_exit", **info, instance=name, reason="account changed")
             free = None

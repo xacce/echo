@@ -21,8 +21,11 @@ def health(inst):
     if not status:
         return False
     account = json.loads(status)
+    if not isinstance(account, dict) or account.get("loggedIn") is not True or account.get("authMethod") == "none":
+        inst["_health_error"] = "claude auth status did not confirm login"
+        return False
     inst["_account"] = account.get("email")
-    return account.get("loggedIn", True) and account.get("authMethod") != "none"
+    return True
 
 
 def limits(inst):

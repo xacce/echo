@@ -1,4 +1,5 @@
 """One selection policy for local calls and the future broker. All times are UTC."""
+import json
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -113,18 +114,27 @@ def merge(previous, update, inst, when, *, poll):
     return update
 
 
+def schedule_trial(record, inst, when, seconds):
+    """An empty background poll cannot refresh a quota reported only on the CLI stream."""
+    live = effective(record, inst, when)
+    if live.get("exhausted") or (live.get("windows") and low(live["remaining"], inst["handoff_at"])):
+        if not live.get("resets_at") and not live.get("retry_at"):
+            return dict(record, retry_at=retry_time(when, seconds))
+    return record
+
+
 def after_exit(current, update, inst, when, kind, success, trial, retry_seconds):
     """Only the admitted trial may clear its block without a positive quota poll."""
-    if trial and current.get("retry_at") == trial and not current.get("resets_at"):
+    live = effective(current, inst, when)
+    if trial and live.get("retry_at") == trial and not live.get("resets_at"):
         if success:
-            return update
+            return schedule_trial(update, inst, when, retry_seconds)
         if kind != "limit":
             return dict(current, retry_at=retry_time(when, retry_seconds))
     if kind == "limit":
         update["exhausted"] = True
-        if not update["resets_at"]:
-            update["retry_at"] = retry_time(when, retry_seconds)
-    return merge(current, update, inst, when, poll=False)
+    record = merge(current, update, inst, when, poll=False)
+    return schedule_trial(record, inst, when, retry_seconds)
 
 
 @dataclass
@@ -135,18 +145,40 @@ class Candidate:
     problem: str
     provider: str | None = None
 
-    def bucket(self, state):
+    def current(self, state):
+        """The last confirmed login is the snapshot shown by status."""
         if self.provider is None:
-            return state["limits"], self.name
-        return state.setdefault("providers", {}).setdefault(self.name, {}), self.provider
+            return state["limits"].get(self.name)
+        return state.get("providers", {}).get(self.name, {}).get(self.provider)
+
+    def account_key(self, binding, account):
+        return json.dumps([self.name, self.provider, binding, account], sort_keys=True)
 
     def read(self, state):
-        records, key = self.bucket(state)
-        return records.get(key)
+        current = self.current(state)
+        if matches(current, self.inst):
+            return current
+        key = self.account_key(binding(self.inst), self.inst.get("_account"))
+        return state.get("accounts", {}).get(key)
 
-    def write(self, state, value):
-        records, key = self.bucket(state)
-        records[key] = value
+    def activate(self, state, record):
+        """Move the displaced account aside. A return or late exit can still find its quota."""
+        current = self.current(state)
+        if current and current.get("binding") and not matches(current, self.inst):
+            accounts = state.setdefault("accounts", {})
+            accounts[self.account_key(current["binding"], current.get("account"))] = current
+            accounts.pop(self.account_key(record["binding"], record["account"]), None)
+        if self.provider is None:
+            state["limits"][self.name] = record
+        else:
+            state.setdefault("providers", {}).setdefault(self.name, {})[self.provider] = record
+
+    def write_exit(self, state, record):
+        if matches(self.current(state), self.inst):
+            self.activate(state, record)
+        else:
+            key = self.account_key(record["binding"], record["account"])
+            state["accounts"][key] = record
 
 
 class Selection:
@@ -170,6 +202,54 @@ class Selection:
                 problem = "session account changed or unavailable"
             self.candidates[name, key] = Candidate(name, key, inst, problem, provider)
 
+    def poll_providers(self, previous, updates):
+        """Resolve per-model quota outside the store lock, once per provider."""
+        failures = {}
+        for candidate in self.candidates.values():
+            if not candidate.provider or candidate.problem:
+                continue
+            key = candidate.name, candidate.provider
+            if key in failures:
+                candidate.problem = failures[key]
+                continue
+            current = candidate.current(previous)
+            inst = candidate.inst
+            if key not in updates and (not matches(current, inst)
+                                       or stale(current, now(), self.registry.poll_seconds, inst)):
+                try:
+                    value = self.registry.adapters[candidate.name].limits(inst)
+                    updates[key] = snapshot(value, now(), inst)
+                except (Exception, SystemExit) as exc:
+                    failures[key] = candidate.problem = f"limits failed ({type(exc).__name__})"
+
+    def merge_polls(self, state, previous, updates, when):
+        """Validate snapshots against the locked state. Never run adapter code here."""
+        for candidate in self.candidates.values():
+            if candidate.problem or not candidate.model:
+                continue
+            inst = candidate.inst
+            current = candidate.current(state)
+            if (candidate.provider and current and current.get("binding") == binding(inst)
+                    and (current.get("account") or {}).get("id") and not inst["_account"].get("id")):
+                candidate.problem = "previous provider connection could not be verified"
+                continue
+            record = candidate.read(state)
+            if current != candidate.current(previous):
+                if not matches(current, inst):
+                    candidate.problem = "account changed while polling"
+                continue
+            key = (candidate.name, candidate.provider) if candidate.provider else candidate.name
+            update = updates.get(key)
+            if record:
+                # Arm old snapshots before a null poll advances checked_at.
+                record = schedule_trial(record, inst, timestamp(record["checked_at"]), self.registry.retry_seconds)
+            if update and candidate.read(previous) == candidate.read(state):
+                record = merge(record, update, inst, when, poll=True)
+            if not matches(record, inst):
+                candidate.problem = "account changed before launch"
+                continue
+            candidate.activate(state, schedule_trial(record, inst, when, self.registry.retry_seconds))
+
     def choose(self, state, info, when):
         ranked, rows, times = [], [], []
         for pair, candidate in self.candidates.items():
@@ -182,14 +262,16 @@ class Selection:
             reasons, waits = [], []
             if problem:
                 reasons.append("health")
-            retry = limits.get("retry_at")
+            blocked = limits.get("exhausted") or low(left, inst["handoff_at"])
+            retry = limits.get("retry_at") if blocked else None
             trial = bool(retry and not reset and timestamp(retry) <= when)
-            if not trial and (limits.get("exhausted") or low(left, inst["handoff_at"]) or reset):
+            if not trial and (blocked or reset):
                 reasons.append("limit")
                 if reset or retry:
                     waits.append(timestamp(reset or retry))
             if (len(active) >= inst["max_parallel"] or any(a["session"] == info["session"] for a in active)
-                    or (trial and any(a.get("trial") and a.get("provider") == candidate.provider for a in active))):
+                    or (trial and any(a.get("trial") and a.get("provider") == candidate.provider
+                                      and a.get("account") == inst.get("_account") for a in active))):
                 reasons.append("busy")
             if reservation and (info["task"] is None or any(reservation.get(k) != info[k] for k in ("project", "task"))):
                 reasons.append("reserved")

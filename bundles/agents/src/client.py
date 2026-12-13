@@ -238,6 +238,7 @@ def invoke(config, api, caller):
         health, updates = probe(registry, names, previous["limits"])
         result["stage"] = "admission"
         choice = selection.Selection(registry, pairs, health, session)
+        choice.poll_providers(previous, updates)
         with machine.admission(choice, previous, updates, info, job) as (chosen, free, key):
             if not chosen:
                 result.update(outcome="no_candidate", free_at=free)

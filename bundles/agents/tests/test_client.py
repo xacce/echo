@@ -6,8 +6,10 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event
 from unittest import mock
 
 from echo.api import EchoError
@@ -637,7 +639,7 @@ def emit(**event):
 
 if args[0] == "auth":
     if kind == "claude":
-        emit(loggedIn=True, email="a@example.org")
+        print(os.environ.get("FAKE_AUTH") or json.dumps({"loggedIn": True, "email": "a@example.org"}))
     else:
         assert "--standalone" in args
         accounts = [{"id": "test", "connections": [{"type": "credential", "label": "work", "id": "a"}]}]
@@ -755,13 +757,86 @@ class FakeCLI(TestCase):
             return result["reply"]
         return adapters.BUILTINS[result["instance"]].reply({}, result["log"])
 
-    def account(self, kind, target="native"):
+    def account(self, kind, target="native", max_parallel=1):
         self.job["tools"] = kind != "claude"
-        inst = {"type": kind, "home": str(self.p.tmp / ("account-" + kind))}
+        inst = {"type": kind, "home": str(self.p.tmp / ("account-" + kind)), "max_parallel": max_parallel}
         model = {"tags": ["high"], "runs_on": {kind: {"model": target, "effort": "high"}}}
         config = {"agents": {"instances": {kind: inst}, "models": {"m": model}}}
         (self.p.home / "settings.json").write_text(json.dumps(config), encoding="utf-8")
         return self.p.api("agents")
+
+    @contextmanager
+    def during_start(self, api, kind, job):
+        """Hold the first client just after admission while another checks the same machine."""
+        entered, release = Event(), Event()
+        adapter = adapters.BUILTINS[kind]
+        start = adapter.start
+
+        def pause(*args):
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("second client never finished")
+            return start(*args)
+
+        with mock.patch.object(adapter, "start", pause), ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(client.call, job, api=api)
+            try:
+                self.assertTrue(entered.wait(10))
+                yield first
+            finally:
+                release.set()
+
+    def test_claude_requires_explicit_login_but_email_is_optional(self):
+        api = self.account("claude")
+        for auth in ({}, {"loggedIn": False}, {"loggedIn": "true"}, {"loggedIn": True, "authMethod": "none"}):
+            result = client.call(dict(self.job, env={"FAKE_AUTH": json.dumps(auth)}), api=api)
+            self.assertEqual((result["outcome"], result["hops"]), ("no_candidate", []))
+            events = client.Machine(api).journal(None, None, 1)
+            row, = next(e["candidates"] for e in events if e["event"] == "selection")
+            self.assertEqual(row["reasons"], ["health"])
+            self.assertIn("login", row["detail"])
+        job = dict(self.job, env={"FAKE_AUTH": json.dumps({"loggedIn": True})})
+        self.assertEqual(client.call(job, api=api)["outcome"], "done")
+        self.assertIsNone(client.Machine(api).read()["limits"]["claude"]["account"])
+
+    def test_successful_low_window_without_reset_allows_one_trial_and_rearms(self):
+        api = self.account("claude", max_parallel=2)
+        low = {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "utilization": .95}}
+        event = json.dumps(low) + '\n{"type":"result","result":"ok"}'
+        job = dict(self.job, env={"FAKE_CLI_EVENT": event})
+        now = selection.now()
+        interval = timedelta(seconds=900)
+        with mock.patch.object(selection, "now", return_value=now):
+            self.assertEqual(client.call(job, api=api)["outcome"], "done")
+        with mock.patch.object(selection, "now", return_value=now + timedelta(minutes=6)):
+            wait = client.call(job, api=api)
+            self.assertEqual((wait["outcome"], wait["free_at"]), ("no_candidate", (now + interval).isoformat()))
+        with mock.patch.object(selection, "now", return_value=now + interval):
+            with self.during_start(api, "claude", job) as trial:
+                self.assertEqual(client.call(job, api=api)["outcome"], "no_candidate")
+            self.assertEqual(trial.result()["outcome"], "done")
+            wait = client.call(job, api=api)
+            self.assertEqual((wait["outcome"], wait["free_at"]), ("no_candidate", (now + 2 * interval).isoformat()))
+        with mock.patch.object(selection, "now", return_value=now + 2 * interval):
+            self.assertEqual(client.call(self.job, api=api)["outcome"], "done")
+
+    def test_returning_to_a_blocked_account_keeps_its_reset_and_isolates_a_late_exit(self):
+        connections = [{"id": "test", "connections": [{"id": "b"}]}]
+        for kind, other in [("claude", {"FAKE_AUTH": json.dumps({"loggedIn": True, "email": "b@example.org"})}),
+                            ("opencode", {"FAKE_CONNECTIONS": json.dumps(connections)})]:
+            with self.subTest(kind=kind):
+                api = self.account(kind, max_parallel=2)
+                hit = self.failure(api, kind, "Usage limit reached, try again in 1 hour", "limit")
+                job = dict(self.job, env={**other, "FAKE_CLI_ERROR": "Usage limit reached, try again in 2 hours"})
+                with self.during_start(api, kind, job) as late:
+                    wait = client.call(self.job, api=api)
+                    self.assertEqual((wait["outcome"], wait["free_at"]), ("no_candidate", hit["free_at"]))
+                second = late.result()
+                self.assertEqual(second["outcome"], "limited_wait")
+                self.assertGreater(selection.timestamp(second["free_at"]), selection.timestamp(hit["free_at"]))
+                self.assertEqual(client.call(self.job, api=api)["free_at"], hit["free_at"])
+                self.assertEqual(client.call(job, api=api)["free_at"], second["free_at"])
 
     def test_native_sessions_answers_and_limits(self):
         for kind, account, remaining in [("claude", "a@example.org", .6), ("codex", "b@example.org", .28),

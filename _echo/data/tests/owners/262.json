@@ -1,0 +1,16 @@
+{
+ "task": 262,
+ "chain": "chain/tests-owner",
+ "areas": [],
+ "tests": [
+  "python:tests.test_mattflow.TestsStepTests.test_an_older_tests_bundle_gets_fast_without_edited",
+  "python:tests.test_mattflow.TestsStepTests.test_fast_over_the_budget_is_not_the_task_s_the_agent_picks_within_180s",
+  "python:tests.test_mattflow.TestsStepTests.test_own_tests_over_the_budget_go_back_to_the_agent_and_fast_waits",
+  "python:tests.test_mattflow.TestsStepTests.test_own_tests_then_fast_then_the_pr",
+  "python:tests.test_tests.TestsBundleTests.test_a_chain_s_second_task_runs_the_first_task_s_tests_too",
+  "python:tests.test_tests.TestsBundleTests.test_a_task_editing_a_big_old_test_file_runs_only_its_new_tests",
+  "python:tests.test_tests_owners.OwnersCatalogTests.test_task_is_the_chain_s_tests_and_its_new_ones_never_a_file_it_only_edited",
+  "python:tests.test_tests_owners.OwnersCatalogTests.test_the_chain_s_hand_in_takes_every_task_s_tests_and_another_chain_none",
+  "python:tests.test_tests_owners.OwnersCatalogTests.test_without_base_json_task_is_the_old_file_rule_and_says_so"
+ ]
+}

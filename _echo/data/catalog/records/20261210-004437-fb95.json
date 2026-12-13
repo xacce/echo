@@ -1,0 +1,20 @@
+{
+ "id": "20261210-004437-fb95",
+ "kind": "hint",
+ "areas": [],
+ "tags": [
+  "release"
+ ],
+ "text": "Since #63 `run release` is a thin wrapper: on the staging branch (branches.staging, main) it pulls and runs core `python _echo/echo.py version make`; echo's echo:new-version subscriber (release.py new-version) moves the migrations, commits, moves the tag, pushes and publishes a GitHub release (gh must be logged in as pr.gh_user). The release tag text should say staging and the GitHub release.",
+ "name": null,
+ "sha": "ed998261782fd38eb41bddb1244219adba4497e9",
+ "uncommitted": [],
+ "created": "2026-12-10T00:44:37.593335+00:00",
+ "status": "rejected",
+ "resolution": {
+  "decision": "rejected",
+  "comment": "Superseded by hint 20261210-005834-c22a: it described the old #63 contract (subscriber moves the tag and pushes).",
+  "sha": "2f1cdf46c1659c1fef0bb57e573a8ab878dfa0e8",
+  "time": "2026-12-10T01:08:45+00:00"
+ }
+}

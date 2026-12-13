@@ -1,0 +1,2 @@
+{"time": "2026-12-10T06:52:58+00:00", "sha": "19d9d53d5e3df19c468b459d9958be2eb5840d1d", "areas": ["tasks"], "tags": ["code", "merge"], "served": [["*", "code"], ["*", "merge"], ["tasks", null]], "missing": []}
+{"time": "2026-12-10T07:00:50+00:00", "sha": "19d9d53d5e3df19c468b459d9958be2eb5840d1d", "areas": [], "tags": ["migration"], "served": [["*", null], ["*", "migration"]], "missing": []}

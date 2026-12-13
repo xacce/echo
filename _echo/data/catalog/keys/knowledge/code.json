@@ -1,0 +1,24 @@
+{
+ "hash": "340ccb9043266b88021f25116b685aec71735d7d99b66da6d1c9b5b0b4eb9367",
+ "keys": [
+  "area",
+  "areas",
+  "tag",
+  "tags",
+  "knowledge",
+  "knowledge change",
+  "catalog",
+  "catalog_lib",
+  "limits",
+  "description limit",
+  "nested areas",
+  "parent area",
+  "dictionary",
+  "changes.py",
+  "limits.py",
+  "add area",
+  "add tag",
+  "dictionary-changed",
+  "bundle validate"
+ ]
+}

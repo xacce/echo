@@ -1,15 +1,151 @@
 {
- "name": "local",
- "description": "The echo repo's own unit: a changed unit carries a changes/ note, the units' tests run through `echo test`, a version is what the notes ask for.",
- "api": 1,
- "requires": {"agents": ">=1", "arc": ">=1", "base": ">=1", "catalog": ">=1", "matt-flow": ">=1",
-              "mattpocock-skills": ">=1", "pr": ">=1", "problems": ">=1", "runner": ">=1", "slots": ">=1",
-              "studio": ">=1", "tasks": ">=1", "tests": ">=1", "tests-repair": ">=1", "versions": ">=1"},
- "commands": {"adapter": "repo:adapter"},
- "contrib": {
-  "pr:before": [{"id": "noted", "run": "repo:before"}],
-  "tests:adapters": [{"id": "echo", "value": {"name": "echo", "command": "adapter"}}],
-  "versions:notes": [{"id": "notes", "run": "repo:notes"}],
-  "versions:new-version": [{"id": "releasable", "run": "repo:new_version"}]
- }
+  "name": "local",
+  "description": "The echo repo's own unit: a changed unit carries a changes/ note, the units' tests run through `echo test`, a version is what the notes ask for.",
+  "api": 1,
+  "requires": {
+    "agents": ">=1",
+    "arc": ">=1",
+    "base": ">=1",
+    "catalog": ">=1",
+    "matt-flow": ">=1",
+    "mattpocock-skills": ">=1",
+    "pr": ">=1",
+    "problems": ">=1",
+    "runner": ">=1",
+    "slots": ">=1",
+    "studio": ">=1",
+    "tasks": ">=1",
+    "tests": ">=1",
+    "tests-repair": ">=1",
+    "versions": ">=1"
+  },
+  "commands": {
+    "adapter": "repo:adapter"
+  },
+  "contrib": {
+    "pr:before": [
+      {
+        "id": "noted",
+        "run": "repo:before"
+      }
+    ],
+    "tests:adapters": [
+      {
+        "id": "echo",
+        "value": {
+          "name": "echo",
+          "command": "adapter"
+        }
+      }
+    ],
+    "versions:notes": [
+      {
+        "id": "notes",
+        "run": "repo:notes"
+      }
+    ],
+    "versions:new-version": [
+      {
+        "id": "releasable",
+        "run": "repo:new_version"
+      }
+    ],
+    "catalog:bindings": [
+      {
+        "id": "binding-code-review-any-merge",
+        "value": {
+          "skill": "code-review",
+          "area": "*",
+          "tag": "merge"
+        }
+      },
+      {
+        "id": "binding-domain-modeling-any-design",
+        "value": {
+          "skill": "domain-modeling",
+          "area": "*",
+          "tag": "design"
+        }
+      },
+      {
+        "id": "binding-grilling-any-design",
+        "value": {
+          "skill": "grilling",
+          "area": "*",
+          "tag": "design"
+        }
+      },
+      {
+        "id": "binding-tdd-any-code",
+        "value": {
+          "skill": "tdd",
+          "area": "*",
+          "tag": "code"
+        }
+      },
+      {
+        "id": "binding-to-spec-any-design",
+        "value": {
+          "skill": "to-spec",
+          "area": "*",
+          "tag": "design"
+        }
+      }
+    ]
+  },
+  "configure": {
+    "pr": {
+      "dev": "dev",
+      "staging": "main",
+      "gh_user": "xacce"
+    },
+    "slots": {
+      "count": 12,
+      "tags": {
+        "ARC": "all",
+        "Work": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ]
+      }
+    },
+    "tasks": {
+      "tiers": {
+        "junior": {
+          "agent": "opencode",
+          "model": "opencode-go/deepseek-v4.1-flash"
+        },
+        "middle": {
+          "agent": "opencode",
+          "model": "opencode-go/deepseek-v4.1-flash"
+        },
+        "senior": {
+          "agent": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "high"
+        }
+      },
+      "type_agents": {
+        "owner-check": {
+          "agent": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "medium"
+        }
+      }
+    },
+    "versions": {
+      "scheme": "semver"
+    },
+    "matt-flow": {
+      "merge": {}
+    }
+  }
 }

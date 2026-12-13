@@ -1,0 +1,15 @@
+{
+ "id": "20261210-070225-6ecc",
+ "kind": "hint",
+ "areas": [],
+ "tags": [
+  "merge"
+ ],
+ "text": "Merging main into a chain after a release: git's directory-rename detection moves the chain's migrations/unreleased/*.md into main's migrations/<version>/ (and _echo/migrations/<version>/) silently. After the merge, check migrations/unreleased still holds the chain's files and restore them from HEAD; drop the ones main released.",
+ "name": null,
+ "sha": "3ca2f2db426b4ed6ad4e2ab02a6bbab78b36bbbe",
+ "uncommitted": [],
+ "created": "2026-12-10T07:02:25.616941+00:00",
+ "status": "open",
+ "resolution": null
+}

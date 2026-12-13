@@ -1,0 +1,18 @@
+{
+ "hash": "01c7e8d204588417a3382625d3670ed8171f13ac732aaf64b63ece12eeac9c53",
+ "keys": [
+  "install",
+  "migrations",
+  "migrate",
+  "upgrade",
+  "update",
+  "stale copy",
+  "pre-commit",
+  "vendor",
+  "version",
+  "bundles",
+  "release",
+  "migration",
+  "echo_lib"
+ ]
+}

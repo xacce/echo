@@ -1,0 +1,86 @@
+{
+ "client": 1,
+ "core": {
+  "api": 1,
+  "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+  "hash": "792a573cbff5728a1c90d43ff5e77f52e37848b2c49425b7975029d323929429"
+ },
+ "set": 1,
+ "units": {
+  "agents": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "a0a14e48858ccc19c3931e9ee8439fc6bd73011d384d3a69230b5283d2ab1046"
+  },
+  "arc": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "b39712663ba4ddca1b3a7a580379dab3f2bb9d77c837153d7c3575541e201ab4"
+  },
+  "base": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "c1f3c35b77feb17bac27c6ac6e8979b72e8c836c554d15bc537a395e6ddf64da"
+  },
+  "catalog": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "da2bea22bce8f59ec85b365d0b11d531391c1e0fce554329404711d03c129911"
+  },
+  "matt-flow": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "9fa74ba528748f14b38c96749a901374fcd6f275f159e72d7ea6c9a367e207b1"
+  },
+  "mattpocock-skills": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "2bb39d8316190a40a338dbcc9e904cad451daa43af95101fce3e3e37bd56b8fb"
+  },
+  "pr": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "533a953ba769289c937f247661d90a6469052703690e0220a749531430649afc"
+  },
+  "problems": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "82e6da8f8732067e22962fb4245f890eb0625bb4011839383a33424936376ab7"
+  },
+  "runner": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "b2c0620af9d550f3da156c0c74d3d1a6fd300140f4a0901d16d5cd42ad2dab89"
+  },
+  "slots": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "2b7c0aa107641f58f047482dd89b6f43a799d3fd28609537352cf4e970e0a223"
+  },
+  "studio": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "4c021a1634e03f12ecccbd5a364898bc6b1c05082f7ed2b11712661742047573"
+  },
+  "tasks": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "c448f39fdca0ab5cd6c51bb9e5acaf4f1b13f90effc8ab209a2d1f8f2052d4c6"
+  },
+  "tests": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "d48b12990bd3f67a1361a7f87f349bcf1fc76bb5daef1a40782556d00facab6d"
+  },
+  "tests-repair": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "b6098c06314cbf989dfb3924e9c15f60ada4dc2f11b6df6b94e4ef2a199e7f6d"
+  },
+  "versions": {
+   "api": 1,
+   "from": "git:https://github.com/xacce/echo@974eac887a7f6105b0e356ea66b36ab7d8a896e7",
+   "hash": "19c97d950000590cd022c0a4c96d40ce30a5833855647d599a5bc5d756f09a1b"
+  }
+ }
+}

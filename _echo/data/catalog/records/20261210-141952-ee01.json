@@ -1,0 +1,36 @@
+{
+ "id": "20261210-141952-ee01",
+ "kind": "hint",
+ "areas": [
+  "triggers"
+ ],
+ "tags": [
+  "code"
+ ],
+ "text": "ECHO_ROOT is the root echo was invoked with, not the checkout a script judges. Readers of the worktree use echo_lib.gitinfo.worktree() (the git toplevel of the cwd, i.e. the hook's repo; echo.py and a trigger run a script in the project root): the checks, catalog.py, compress.py, analysis.py, release.py. Kept on ECHO_ROOT, each for what is shared by every worktree: the runner's own checkout (scripts/runner.py), the task db (scripts/tasks.py), the problems db (scripts/problems.py), mattflow's root (slots and tasks of the whole project). The agents bundle's prompt index still reads it: backlog 96.",
+ "name": null,
+ "sha": "b63b93ce1e3fc6c47ac1723037bc153396160071",
+ "uncommitted": [
+  "bundles/agentic-code-analysis/bundle.json",
+  "bundles/agentic-code-analysis/files/scripts/analysis.py",
+  "bundles/analysis-gate/files/checks/analysis_gate.py",
+  "bundles/catalog/bundle.json",
+  "bundles/catalog/files/checks/catalog_check.py",
+  "bundles/catalog/files/knowledge/checks.md",
+  "bundles/compress/bundle.json",
+  "bundles/compress/files/scripts/compress.py",
+  "bundles/core/files/checks/core_validation.py",
+  "echo.py",
+  "echo_lib/gitinfo.py",
+  "migrations/unreleased/task-72.md",
+  "tests/test_agent_hooks.py",
+  "tests/test_analysis.py",
+  "tests/test_bundles.py",
+  "tests/test_catalog_bundle.py",
+  "tests/test_cli.py",
+  "tests/test_echo_source.py"
+ ],
+ "created": "2026-12-10T14:19:52.484681+00:00",
+ "status": "open",
+ "resolution": null
+}

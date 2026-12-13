@@ -1,8 +1,11 @@
 """Slots: prepared worktrees of the clone that tasks reserve, one task at a time.
 
-A slot is `<repo>/../<repo-name>.slots/<n>`, a worktree of the clone with the project's own `_echo/client` (so echo
-in a slot runs on the set the slot's checkout pins) and its agent files (`sync` runs in it). Their count and tags
-are settings of slots. Who holds a slot is the clone store `slots`: `<n>.json`, with a fresh opaque `id` per
+A slot is `<repo>/../<repo-name>.slots/<n>`, a worktree of the clone. A free slot stays at whatever commit its
+last holder left it (any echo, or none). `reserve` moves it first and syncs after: it switches the slot to the
+task's branch, then the `_echo/client` of that checkout writes its agent files (`sync`), so the agent in a slot
+runs on the set its branch pins. A branch without `_echo/client` is refused as such, never reported as a lack of
+slots. `borrow` (a run at a commit, no agent: ARC runs on its own build) only switches. Their count and tags are
+settings of slots. Who holds a slot is the clone store `slots`: `<n>.json`, with a fresh opaque `id` per
 reserve or borrow (state.py); the slot's guard serializes reserve, borrow and release against the writers of the
 slot; a busy guard is an error, never a wait forever.
 
@@ -115,8 +118,8 @@ class Slots:
     def dirty(self, n: int) -> bool:
         return bool(self.git("status", "--porcelain", cwd=self.path(n)))
 
-    def ensure(self, n: int, base: str, prepare: bool = True) -> Path:
-        """The slot's worktree, made if it is not, with its agent files, and prepared when asked."""
+    def make(self, n: int, base: str) -> Path:
+        """The slot's worktree, made at `base` (detached) if it is not; an existing one is left where it stands."""
         p = self.path(n)
         if not self.made(n):
             if p.exists():
@@ -124,20 +127,18 @@ class Slots:
             self.ready(n).unlink(missing_ok=True)
             self.root.mkdir(parents=True, exist_ok=True)
             self.git("worktree", "add", "-q", "--detach", str(p), base)
-        self.sync(n)
-        if prepare and not self.ready(n).exists():
-            self.prepare(n)
         return p
 
-    def sync(self, n: int) -> None:
-        """The slot's agent files, by its own client on this set."""
+    def sync(self, n: int, at: str) -> None:
+        """The slot's agent files, by the client of the checkout it was just moved to (`at`: its branch or commit).
+        A failure is the checkout's, the same in every slot: a SlotError, never Unprepared (no other slot helps)."""
         client = self.path(n) / "_echo" / "client" / "echo.py"
         if not client.is_file():
-            raise Unprepared(f"slot {n} has no _echo/client/echo.py: its base has no echo")
+            raise SlotError(f"{at} has no _echo/client/echo.py: echo cannot run in a slot at it")
         r = subprocess.run([sys.executable, str(client), "sync"], cwd=self.path(n), capture_output=True, text=True,
                            encoding="utf-8", env=self.api.env())
         if r.returncode != 0:
-            raise Unprepared(f"slot {n}: sync failed: {(r.stderr or r.stdout).strip()}")
+            raise SlotError(f"slot {n} at {at}: sync failed: {(r.stderr or r.stdout).strip()}")
 
     def payload(self, n: int | None, path: Path, **more) -> dict:
         return {"slot": n, "path": str(path), "main": str(self.main), **more}
@@ -197,7 +198,10 @@ def init(s: Slots) -> None:
     failed = []
     for n in range(1, s.count + 1):
         try:
-            print(f"slot {n}: {s.ensure(n, base)}")
+            path = s.make(n, base)
+            if not s.ready(n).exists():
+                s.prepare(n)
+            print(f"slot {n}: {path}")
         except Unprepared as e:
             failed.append(str(e))
     if failed:
@@ -321,24 +325,23 @@ def reserve(s: Slots, task: str, branch: str | None, base_branch: str | None = N
     if remote:
         s.git("fetch", "-q", "origin", branch)
     local = not remote and bool(s.git("branch", "--list", branch))
-    skipped, numbers = [], s.tag_slots.get(tag, [])
+    held, unfit, numbers = [], [], s.tag_slots.get(tag, [])  # held: may free up, worth waiting; unfit: will not
     for n in numbers:
         slot = s.slot(n)
         info = {"id": state.new_id(), "task": task, "branch": branch, "base": base, "time": now()}
         try:
             with slot.locked(wait=0):  # a busy candidate is skipped, never waited for while a later one is free
                 if s.preparing(n).exists():
-                    skipped.append(f"slot {n} is being prepared")
+                    held.append(f"slot {n} is being prepared")
                     continue
                 if not slot.claim(info):
+                    held.append("")  # reserved: none_free names its holder
                     continue
         except echo_api.Busy:
-            skipped.append(f"slot {n} is busy")
+            held.append(f"slot {n} is busy")
             continue
         try:  # outside the guard: a handler that writes the slot takes the guard itself with this id
-            path = s.ensure(n, base, prepare=False)
-            if not s.ready(n).exists():
-                s.prepare(n)
+            path = s.make(n, base)
             if s.dirty(n):
                 raise Unprepared(f"slot {n} has uncommitted changes")
             if remote:
@@ -349,10 +352,13 @@ def reserve(s: Slots, task: str, branch: str | None, base_branch: str | None = N
                 s.git("switch", "-q", "-c", branch, base, cwd=path)
             if base_branch:
                 s.git("config", prmod.BASE_KEY.format(branch), base_branch, cwd=path)
+            s.sync(n, branch)  # the agent files of the checkout the task gets, by its own client
+            if not s.ready(n).exists():
+                s.prepare(n)
         except echo_api.EchoError as e:
             _rollback(s, slot, info["id"], branch, delete_branch=not local)
             if isinstance(e, Unprepared):
-                skipped.append(str(e))
+                unfit.append(str(e))
                 continue
             raise
         errors = s.veto("reserved", s.payload(n, path, task=task, branch=branch, reservation=info["id"]))
@@ -363,7 +369,11 @@ def reserve(s: Slots, task: str, branch: str | None, base_branch: str | None = N
               + (f"continued from origin/{branch}" if remote else "continued" if local else f"from {base}"))
         print(f"work only in: {path}")
         return path
-    raise none_free(s, tag, numbers, "; " + "; ".join(skipped) if skipped else "")
+    why = [x for x in held + unfit if x]
+    if numbers and not held:
+        of = "" if tag == WORK_TAG else f" of the tag {tag}"
+        raise SlotError(f"no slot{of} can take the task, none is taken (waiting will not help): " + "; ".join(why))
+    raise none_free(s, tag, numbers, "; " + "; ".join(why) if why else "")
 
 
 def borrow(s: Slots, task: str, commit: str, tag: str = WORK_TAG) -> Path:

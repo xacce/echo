@@ -305,6 +305,8 @@ class SlotsTest(TestCase):
         p = self.proj()
         r = self.slots_cmd(p, "reserve", "t1", SLOT_FAIL="created")
         self.assertEqual(r.returncode, 1)
+        self.assertIn("no slot can take the task, none is taken (waiting will not help)", r.stderr)
+        self.assertNotIn("are taken", r.stderr)  # matt-flow would wait on it forever
         self.assertIn("slot 1 is not prepared, slots:created refused", r.stderr)
         self.assertIn("slot 2 is not prepared", r.stderr)
         self.assertTrue((self.slots / "1").is_dir())  # never deleted
@@ -315,6 +317,36 @@ class SlotsTest(TestCase):
         self.assertIn("reserved slot 1 for t1", self.slots_cmd(p, "reserve", "t1").stdout)  # prepared on the way
         self.assertIn("slot 2: free  ", self.slots_cmd(p, "status").stdout)
         self.assertIn("slot 1: reserved, skipped\nslot 2: prepared", self.slots_cmd(p, "prepare").stdout)
+
+    def park_without_echo(self, p, n: int) -> str:
+        """Slot n made and left free at a commit with no _echo/client (as echo 1's commits are) -> that commit."""
+        self.assertEqual(self.slots_cmd(p, "init").returncode, 0)
+        slot = self.slots / str(n)
+        out(slot, "rm", "-r", "-q", "_echo/client")
+        out(slot, "commit", "-q", "--no-verify", "-m", "no echo")  # a fixture commit: the slot's guard is not tested
+        return out(slot, "rev-parse", "HEAD")
+
+    def test_a_slot_left_without_echo_takes_the_next_task(self):
+        """A free slot stands where its last holder left it; reserve moves it to the task's branch before the sync."""
+        p = self.proj(slots={"count": 1})
+        self.park_without_echo(p, 1)
+        r = self.slots_cmd(p, "reserve", "t1")
+        self.assertIn("reserved slot 1 for t1: branch task/t1 from origin/main", r.stdout, r.stderr)
+        slot1 = self.slots / "1"
+        self.assertTrue((slot1 / "_echo" / "client" / "echo.py").is_file())
+        self.assertTrue((slot1 / ".claude" / "settings.local.json").is_file())  # synced on the task's checkout
+
+    def test_a_branch_without_echo_is_refused_as_such(self):
+        p = self.proj(slots={"count": 1})
+        commit = self.park_without_echo(p, 1)
+        out(self.slots / "1", "push", "-q", "origin", f"{commit}:refs/heads/old")
+        r = self.slots_cmd(p, "reserve", "t1", "--base", "old")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("task/t1 has no _echo/client/echo.py: echo cannot run in a slot at it", r.stderr)
+        self.assertNotIn("are taken", r.stderr)  # a broken branch is no lack of slots: nobody waits for it
+        self.assertIn("slot 1: free", self.slots_cmd(p, "status").stdout)
+        self.assertEqual(out(self.slots / "1", "branch", "--list", "task/t1"), "")
+        self.assertIn("reserved slot 1 for t2", self.slots_cmd(p, "reserve", "t2").stdout)  # main still works
 
     def test_each_reservation_gets_a_fresh_opaque_id(self):
         p = self.proj()

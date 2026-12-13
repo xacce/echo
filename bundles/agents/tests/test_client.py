@@ -927,6 +927,12 @@ class FakeCLI(TestCase):
         for connections in [[{"id": "new"}], [{"id": "a"}, {"id": "new"}], [{}]]:
             self.assertEqual(follow(connections)["outcome"], "no_candidate")
         hit = self.failure(api, "opencode", "Usage limit reached, try again in 1 hour", "limit")
+        machine = client.Machine(api)
+        previous = machine.read()["providers"]["opencode"]["test"]
+        missing = json.dumps([{"id": "test", "connections": [{}]}])
+        request = dict(self.job, env={"FAKE_CONNECTIONS": missing})
+        self.assertEqual(client.call(request, api=api)["outcome"], "no_candidate")
+        self.assertEqual(machine.read()["providers"]["opencode"]["test"], previous)
         wait = follow([{"id": "a"}])
         self.assertEqual((wait["outcome"], wait["free_at"]), ("no_candidate", hit["free_at"]))
 

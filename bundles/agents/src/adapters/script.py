@@ -3,6 +3,7 @@ import json
 import uuid
 from pathlib import Path
 
+from .. import process
 from . import common
 from .common import export, launch
 
@@ -25,7 +26,8 @@ def limits(inst):
 def start(inst, model, call, session=None):
     api = inst["_api"]
     unit, command, *args = inst["command"].split()
-    argv = api.command(unit, command, args, build=call.get("build"), root=inst["_root"])
+    root = inst.get("_root") or process.worktree(api, call["cwd"])
+    argv = api.command(unit, command, args, build=call.get("build"), root=root)
     env = common.environment(inst, {})
     return launch(inst, call, env, argv, common.prompt(inst, call, session), session or str(uuid.uuid4()), session)
 

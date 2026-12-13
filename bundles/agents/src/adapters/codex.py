@@ -4,8 +4,8 @@ import os
 import subprocess
 import threading
 import time
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 
 from .. import process
 from . import common, tools
@@ -13,6 +13,7 @@ from .common import events, export, launch, limits_for, probe
 
 PATTERN = "sessions/*/*/*/rollout-*-{}.jsonl"
 supports_no_tools = False
+
 
 def env(inst):
     return common.environment(inst, {"CODEX_HOME": inst["home"]}, prefixes=("CODEX_", "OPENAI_"))
@@ -25,8 +26,6 @@ def health(inst):
     inst["_account"] = None
     try:
         inst["_limits"] = read_limits(inst)
-    except Unsupported:
-        inst["_limits"] = None
     except (OSError, EOFError, ValueError):
         inst["_health_error"] = "codex app-server check failed"
         return False
@@ -62,7 +61,10 @@ def read_limits(inst):
     exe = tools.find_exe("codex")
     if not exe:
         raise FileNotFoundError("codex")
-    account, data = account_limits(exe, inst)
+    try:
+        account, data = account_limits(exe, inst)
+    except Unsupported:
+        return None
     rates = data.get("rateLimits") or (data.get("rateLimitsByLimitId") or {}).get("codex") or {}
     windows = []
     for key in ("primary", "secondary"):

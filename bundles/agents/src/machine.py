@@ -140,10 +140,16 @@ class Machine:
         for candidate in choice.candidates.values():
             name, inst = candidate.name, candidate.inst
             key = name, candidate.provider
-            if candidate.problem or not candidate.model or key in seen:
+            if candidate.problem or not candidate.model:
+                continue
+            current = candidate.read(state)
+            if (candidate.provider and current and current.get("binding") == selection.binding(inst)
+                    and (current.get("account") or {}).get("id") and not inst["_account"].get("id")):
+                candidate.problem = "previous provider connection could not be verified"
+                continue
+            if key in seen:
                 continue
             seen.add(key)
-            current = candidate.read(state)
             if current != candidate.read(previous):
                 if not selection.matches(current, inst):
                     raise Rejected("account changed while polling")
@@ -236,7 +242,6 @@ class Machine:
             state["active"][key] = active
             self.save(state)
             return free
-
 
     def journal(self, project, task, count):
         path = self.store.path / "journal.jsonl"

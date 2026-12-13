@@ -74,6 +74,7 @@ merge base with `since` instead, and no change is fine: a PR's check. The echo r
 
 | call | what |
 |---|---|
+| `api.echo1_file_hash(path)` | echo 1's hash of a file it installed (the values of `installed["files"]`) |
 | `api.echo1_config(v1)` | echo 1's `config.json` as a dict ({} when there is none) |
 | `api.echo1_tables(src, db, drop=())` | every row of the echo 1 sqlite `src` into `db` (the unit's own schema, empty tables), by column, ids kept, its WAL included; a table or column `db` lacks is refused unless the table is in `drop`; `{table: rows}`, `-table` for dropped ones that held rows |
 

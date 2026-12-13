@@ -255,6 +255,11 @@ class Api:
         """The gh command line: `gh`, or the Python script ECHO_GH names standing in for it in tests."""
         return gh_command()
 
+    def echo1_file_hash(self, path: Path | str) -> str:
+        """echo 1's hash of a file it installed (the values of `installed["files"]`)."""
+        from . import echo1
+        return echo1.file_hash(Path(path))
+
     def echo1_config(self, v1: Path | str) -> dict:
         """An importer's view of echo 1's `config.json` ({} when there is none)."""
         from . import echo1

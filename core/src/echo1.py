@@ -20,9 +20,10 @@ TRIGGERS = "triggers.txt"
 
 def installed(v1: Path) -> dict:
     """What echo 1's bundles put into the project (`bundles.json`): files (path under `_echo/` -> the hash of what
-    was installed), areas, tags, skill bindings (`name area tag`) and trigger lines."""
+    was installed), areas, tags, skill bindings (`name area tag`), trigger lines, and what they wrote outside `_echo/`:
+    the agents' hooks (`EVENT 'matcher' 'args'`) and the lines in CLAUDE.md / AGENTS.md (links)."""
     p = v1 / "bundles.json"
-    out = {"files": {}, "areas": [], "tags": [], "skills": [], "triggers": []}
+    out = {"files": {}, "areas": [], "tags": [], "skills": [], "triggers": [], "hooks": [], "links": []}
     if not p.is_file():
         return out
     try:
@@ -35,6 +36,10 @@ def installed(v1: Path) -> dict:
         kind, _, what = key.partition(":")
         if kind == "file":
             out["files"][what] = value
+        elif kind == "hook":
+            out["hooks"].append(f"{what} {value}".removesuffix(" present"))
+        elif kind == "link":
+            out["links"].append(what)
         elif kind in kinds:
             out[kinds[kind]].append(" ".join(what.split()) if kind in ("skill", "trigger") else what)
     return out

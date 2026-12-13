@@ -1,5 +1,6 @@
 """agents' core:import: the project's own agent skills into the local unit; a bundle's are not carried."""
 import hashlib
+import json
 
 from echo.testkit import TestCase
 
@@ -17,3 +18,32 @@ class Echo1Test(TestCase):
         self.assertEqual(sorted(x.name for x in skills.iterdir()), ["mine"])
         self.assertEqual((skills / "mine" / "ref.md").read_text(encoding="utf-8"), "more\n")
         self.assertNotIn("not carried", r.stdout)
+
+    def test_what_echo_1_wrote_into_the_agent_files_leaves_them(self):
+        p = self.project(units=["agents"], local={"requires": {"agents": ">=1"}})
+        line = "The echo index is printed; else run `python _echo/echo.py index`."
+        launcher = "python -c \"g=...'_echo'/'echo.py';s.run([sys.executable,str(f[0]),'hook','session'])\""
+        mine = {"matcher": "startup", "hooks": [{"type": "command", "command": "my-hook"}]}
+        v1hook = {"matcher": "startup|resume|clear|compact", "hooks": [{"type": "command", "command": launcher}]}
+        skill = b"---\nname: echo\n---\n"
+        p.write("CLAUDE.md", f"# Mine\n\n{line}\n")
+        p.write("AGENTS.md", f"{line}\n")
+        p.write(".claude/settings.json", json.dumps({"hooks": {"SessionStart": [mine, v1hook]}, "model": "x"}))
+        p.write(".codex/hooks.json", json.dumps({"hooks": {"SessionStart": [v1hook]}}))
+        (p.root / ".claude/skills/echo").mkdir(parents=True)
+        (p.root / ".claude/skills/echo/SKILL.md").write_bytes(skill)
+        p.write(".claude/skills/mine/SKILL.md", "---\nname: mine\n---\n")
+        v1 = p.echo1({}, installed={"file:claude-skills/echo/SKILL.md": hashlib.sha256(skill).hexdigest()[:16],
+                                    "hook:SessionStart": "'startup|resume|clear|compact' 'hook session' present",
+                                    f"link:{line}": "present"})
+        r = p.run("import", str(v1))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((p.root / "CLAUDE.md").read_text(encoding="utf-8"), "# Mine\n")
+        self.assertFalse((p.root / "AGENTS.md").exists())
+        self.assertEqual(json.loads((p.root / ".claude/settings.json").read_text(encoding="utf-8")),
+                         {"hooks": {"SessionStart": [mine]}, "model": "x"})
+        self.assertEqual(json.loads((p.root / ".codex/hooks.json").read_text(encoding="utf-8")), {})
+        self.assertFalse((p.root / ".claude/skills/echo").exists())
+        self.assertTrue((p.root / ".claude/skills/mine/SKILL.md").is_file())
+        self.assertEqual(p.run("sync").returncode, 0)
+        self.assertIn("SessionStart", (p.root / ".codex/hooks.json").read_text(encoding="utf-8"))

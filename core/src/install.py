@@ -178,8 +178,10 @@ class Installer:
         return {"client": 1, "set": 1, "core": entries["core"],
                 "units": {n: entries[n] for n in names if n != "core"}}
 
-    def init(self, root: Path, source: dict, wanted: list[str] | None, asked: bool = False) -> None:
-        """asked: the person agreed to it already (import asks once for all of it)."""
+    def init(self, root: Path, source: dict, wanted: list[str] | None, asked: bool = False,
+             attach: bool = True) -> None:
+        """asked: the person agreed to it already (import asks once for all of it); attach: False when import attaches
+        after the units took echo 1's data (its agent files among them, before sync writes echo 2's)."""
         client = root / "_echo" / "client"
         if (client / "echo.pin").exists():
             raise EchoError(f"{root} already has echo: echo-install attach or use")
@@ -200,7 +202,8 @@ class Installer:
             req = {n: f">={pin['units'][n]['api']}" for n in wanted}
             local.write_text(json.dumps({"name": "local", "description": "This project's own unit.", "api": 1,
                                          "requires": req}, indent=2) + "\n", encoding="utf-8", newline="\n")
-        self._attach(root, pin)
+        if attach:
+            self._attach(root, pin)
 
     def import_v1(self, root: Path, source: dict, wanted: list[str] | None) -> None:
         """Once: an echo 1 project to echo 2. Its `_echo/` moves out of the worktree (to the clone's
@@ -222,7 +225,10 @@ class Installer:
             old.mkdir()
             shutil.move(str(moved / "local"), str(old / "local"))
         try:
-            self.init(root, source, wanted, asked=True)
+            self.init(root, source, wanted, asked=True, attach=False)
+            pin = trees.read_pin(root)
+            sets.write({"set": 1, "core": pin["core"], "units": pin["units"]}, self.store)
+            self._env(pin)
             r = self._client(root, "import", str(moved))
             sys.stdout.write(r.stdout)
             if r.returncode != 0:
@@ -232,7 +238,13 @@ class Installer:
                 shutil.move(str(old / "local"), str(moved / "local"))
             remove_tree(old)
             shutil.move(str(moved), str(old))
+            remove_tree(moved.parent)
             raise
+        try:  # the data is in echo 2 now; what attach lacks, `echo-install attach` finishes (it is repeatable)
+            self._attach(root, pin)
+        except EchoError as e:
+            raise EchoError(f"imported (echo 1's _echo/ is kept at {moved}), but attach failed: {e}\n"
+                            "fix it, then: echo-install attach")
         print(f"imported; echo 1's _echo/ is kept at {moved}; review and commit the worktree")
 
     def _write_client(self, root: Path, pin: dict) -> None:

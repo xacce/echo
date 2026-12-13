@@ -1,0 +1,90 @@
+"""Client end of the broker protocol. Only local execution opens the calls store."""
+import os
+import threading
+import uuid
+from contextlib import contextmanager
+
+from . import process, selection, transport
+from .machine import LEASE_SECONDS, Machine, Rejected
+
+
+def filters(job):
+    return {"agent_tags": job.get("agent_tags", []), "model_tag": job.get("model_tag"),
+            "tools": job.get("tools", True)}
+
+
+class Channel:
+    def __init__(self, api, info):
+        self.api = api
+        self.info = info
+        self.local = None
+        self.address = None
+        self.failure = None
+        try:
+            self.address = transport.discover(api.machine / "state" / "agents" / "calls")
+        except transport.Unavailable as exc:
+            self.fallback(exc)
+        if not self.address and not self.local:
+            self.fallback()
+
+    def fallback(self, error=None):
+        self.local = Machine(self.api)
+        if error:
+            self.failure = str(error)
+
+    def snapshot(self):
+        return self.local.snapshot() if self.local else None
+
+    def send(self, op, *, prepared=None, **fields):
+        request = {"op": op, "info": self.info, **fields}
+        if not self.local:
+            try:
+                answer = transport.exchange(self.address, request)
+            except transport.Unavailable as exc:
+                self.fallback(exc)
+        if self.local:
+            local = prepared if prepared and prepared.previous is not None else None
+            answer = self.local.dispatch(request, prepared=local)
+            if self.failure:
+                with self.local.store.lock():
+                    self.local.event("broker_unavailable", **self.info, reason=self.failure)
+                    self.failure = None
+        if "error" in answer:
+            raise Rejected(answer["error"])
+        return answer
+
+    def event(self, event, **fields):
+        self.send("event", event=event, fields=fields)
+
+    def decide(self, op, prepared, job, *, source=None, key=None, reservation=None, session=None):
+        pid = os.getpid()
+        answer = self.send(op, prepared=prepared, id=uuid.uuid4().hex,
+                           until=selection.retry_time(selection.now(), 60),
+                           client={"pid": pid, "birth": process.birth(pid)}, key=key,
+                           version=prepared.choice.registry.version, facts=prepared.facts(),
+                           filters=filters(job), source=source, reservation=reservation,
+                           resume=session["call"] if session else None,
+                           log=job.get("log"), prompt_file=job.get("prompt_file"))
+        grant = answer.get("reservation")
+        if grant and selection.timestamp(grant["expires_at"]) <= selection.now():
+            raise Rejected("reservation expired before delivery")
+        return answer
+
+    def renew(self, key, stop):
+        while not stop.wait(LEASE_SECONDS / 3):
+            try:
+                self.send("renew", key=key)
+            except (OSError, Rejected, self.api.EchoError):
+                return  # The registered child still protects its place until it exits.
+
+    @contextmanager
+    def lease(self, key):
+        stop = threading.Event()
+        worker = threading.Thread(target=self.renew, args=(key, stop), daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join()
+            self.send("close", key=key)

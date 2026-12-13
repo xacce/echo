@@ -1,12 +1,19 @@
 """Machine-wide admission and journal. Hold the store lock only for file transactions."""
 import json
 import os
+import re
 import uuid
 from collections import deque
-from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from . import process, selection, transport
+from . import process, selection
+from .registry import revision
+
+LEASE_SECONDS = 90
+
+
+def same_call(item, info):
+    return all(item.get(k) == info.get(k) for k in ("project", "task", "unit", "session", "call"))
 
 
 class Rejected(ValueError):
@@ -35,8 +42,14 @@ def baseline(api, cwd):
 
 class Machine:
     def __init__(self, api):
-        self.store = api.store("calls")
-        self.busy = api.Busy
+        self.api = api
+        self.poller = None
+        try:
+            self.store = api.store("calls")
+        except api.EchoError as exc:
+            if "is format 1," in str(exc):
+                raise api.EchoError("stop all runners and clients, then run agents upgrade --stopped") from exc
+            raise
 
     def check_log(self, log):
         root = self.store.path.resolve()
@@ -63,6 +76,8 @@ class Machine:
     def session(self, sid, owner, *, required=True):
         if not sid:
             return None
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", sid):
+            raise Rejected("invalid session")
         path = self.store.path / "sessions" / (sid + ".json")
         if not path.exists():
             if required:
@@ -88,38 +103,29 @@ class Machine:
 
     def prune(self, state, when):
         changed = False
-        for key in list(state["pending"]):
-            try:
-                with self.store.lock(key=key, wait=0):
-                    del state["pending"][key]
-                    changed = True
-            except self.busy:
-                pass
+        for key, receipt in list(state["pending"].items()):
+            if selection.timestamp(receipt["until"]) <= when:
+                del state["pending"][key]
+                changed = True
         for name, item in list(state["reservations"].items()):
             if selection.timestamp(item["expires_at"]) <= when:
                 del state["reservations"][name]
                 changed = True
                 self.event("reservation_expired", **{**item, "instance": name})
         for key, item in list(state["active"].items()):
-            try:
-                with self.store.lock(key=key, wait=0):
-                    # The client may die while its child still owns the working copy.
-                    if item.get("launching"):
-                        # The adapter had permission to spawn but never registered a PID.
-                        # Reusing the place would risk two writers. Surface the ambiguity.
-                        if not item.get("unconfirmed"):
-                            item["unconfirmed"] = True
-                            changed = True
-                            self.event("unconfirmed_start", **item)
-                        continue
-                    if process.running(item):
-                        continue
-                    del state["active"][key]
+            if (selection.timestamp(item["lease_until"]) > when and process.running(item.get("client") or {})):
+                continue
+            if item.get("launching"):
+                if not item.get("unconfirmed"):
+                    item["unconfirmed"] = True
                     changed = True
-                    self.event("abandoned", **item)
-            except self.busy:
-                pass
-
+                    self.event("unconfirmed_start", **item)
+                continue
+            if process.running(item):
+                continue
+            del state["active"][key]
+            changed = True
+            self.event("abandoned", **item)
         return changed
 
     def recover(self, call, confirm):
@@ -136,7 +142,7 @@ class Machine:
         if not confirm([f"Release {item['instance']} for call {call}?", f"Log: {item['log']}",
                         "Continue only after verifying that the agent and its children have stopped."]):
             raise Rejected("owner declined recovery")
-        with self.store.lock(), self.store.lock(key=key, wait=0):
+        with self.store.lock():
             state = self.read()
             if state["active"].get(key) != item:
                 raise Rejected("call changed during recovery")
@@ -144,80 +150,74 @@ class Machine:
             self.event("recovered", **item)
             self.save(state)
 
-    def launching(self, key):
-        with self.store.lock():
-            state = self.read()
-            state["pending"].pop(key, None)
-            state["active"][key]["launching"] = True
-            self.save(state)
+    def snapshot(self):
+        with self.store.lock(shared=True):
+            return self.read()
 
-    def started(self, key, proc):
+    def dispatch(self, request, *, broker=None, prepared=None):
+        """The only write interface used by clients, over TCP or in process."""
+        op, info = request["op"], request["info"]
+        if op in ("admit", "reserve", "handoff"):
+            return self.decide(request, broker=broker, prepared=prepared)
+        if op == "release":
+            return {"released": self.release(info, request["token"])}
         with self.store.lock():
+            if op == "event":
+                if request["event"] == "call":
+                    self.check_log(request["fields"]["config"]["log"])
+                self.event(request["event"], **info, **request["fields"])
+                return {}
+            if op == "session":
+                owner = {k: info[k] for k in ("project", "task", "unit")}
+                return {"session": self.session(info["session"], owner)}
             state = self.read()
-            state["active"][key].update(pid=proc.pid, birth=process.birth(proc.pid), pgid=process.group(proc),
-                                        launching=False)
-            self.save(state)
-
-    @contextmanager
-    def _request(self, choice, previous, updates, info, job, reserve=False, reservation=None):
-        """The client owns this lock through process exit. Pool the keys across calls.
-        The nonce fences late requests after timeout or reuse of the same key."""
-        with ExitStack() as locks:
-            with self.store.lock():
-                when = selection.now()
-                state = self.read()
-                self.prune(state, when)
-                choice.merge_polls(state, previous, updates, when)
-                index = 0
-                while f"client-{index}" in state["active"] or f"client-{index}" in state["pending"]:
-                    index += 1
-                key = f"client-{index}"
-                locks.enter_context(self.store.lock(key=key, wait=0))
-                token = uuid.uuid4().hex
-                state["pending"][key] = {"token": token}
+            key = request["key"]
+            item = state["active"].get(key)
+            if not item and op == "close":
+                return {}
+            if not item or not same_call(item, info):
+                raise Rejected("unknown or expired agent lease")
+            if op == "close":
+                if process.running(item):
+                    item.pop("client", None)
+                else:
+                    del state["active"][key]
+            elif op == "renew":
+                item["lease_until"] = selection.retry_time(selection.now(), LEASE_SECONDS)
+            elif op == "launching":
+                if item.get("pid"):
+                    raise Rejected("agent already started")
+                item["launching"] = True
+            elif op == "started":
+                item.update(pid=request["pid"], birth=request["birth"], pgid=request["pgid"], launching=False)
+            elif op in ("start", "exit"):
+                # Repeated delivery of a lifecycle message must not rewrite a newer session.
+                if op in item.get("recorded", []):
+                    return {}
+                sid = request["native"]
+                fields = ({"log": item["log"], "account": item["account"]} if op == "start"
+                          else {"code": request["code"]})
+                if sid:
+                    inst = self.admitted(item).inst
+                    self.save_session(info, inst, sid, request["baseline"])
+                self.event(op, **info, instance=item["instance"], native=sid, **fields)
+                item.setdefault("recorded", []).append(op)
+            elif op == "finish":
+                if "classification" not in item:
+                    item["classification"] = self.finish(state, key, info, request)
                 self.save(state)
-            try:
-                request = {"op": "reserve" if reserve else "admit", "key": key, "token": token, "info": info,
-                           "candidates": [c.wire() for c in choice.candidates.values()],
-                           "seconds": choice.registry.reserve_seconds, "reservation": reservation,
-                           "log": job.get("log"), "prompt_file": job.get("prompt_file")}
-                try:
-                    answer = transport.exchange(self.store.path, request)
-                except transport.Unavailable as exc:
-                    with self.store.lock():
-                        self.event("broker_unavailable", **info, reason=str(exc))
-                    answer = None
-                if answer is None:
-                    answer = self.decide(request)
-                if "error" in answer:
-                    raise Rejected(answer["error"])
-                yield answer, key
-            finally:
-                with self.store.lock():
-                    state = self.read()
-                    state["pending"].pop(key, None)
-                    if key in state["active"] and not process.running(state["active"][key]):
-                        del state["active"][key]
-                    self.save(state)
-                    locks.close()
-
-    @contextmanager
-    def admission(self, choice, previous, updates, info, job, *, reservation=None):
-        with self._request(choice, previous, updates, info, job, reservation=reservation) as (answer, key):
-            chosen = answer["chosen"]
-            yield (tuple(chosen) if chosen else None), answer["free_at"], key if chosen else None
-
-    def reserve(self, choice, previous, updates, info):
-        """Reserve the best filtered successor without starting it or moving the session."""
-        with self._request(choice, previous, updates, info, {}, reserve=True) as (answer, _):
-            return answer
+                return item["classification"]
+            else:
+                raise Rejected("unknown broker operation")
+            self.save(state)
+            return {}
 
     def release(self, info, token):
         with self.store.lock():
             state = self.read()
             self.prune(state, selection.now())
             for name, item in state["reservations"].items():
-                if item.get("token") == token and selection.owns(item, info):
+                if token and item.get("token") == token and selection.owns(item, info):
                     del state["reservations"][name]
                     self.event("reservation_released", **info, instance=name)
                     self.save(state)
@@ -225,38 +225,130 @@ class Machine:
             self.save(state)
             return False
 
-    def decide(self, request, *, broker=None):
-        """Commit decision and receipt together. A lost reply can be recovered locally."""
-        key, info = request["key"], request["info"]
+    def receipt(self, state, request, when):
+        """Only replay a positive answer while it still grants exactly the same right."""
+        key = request["id"]
+        if selection.timestamp(request["until"]) <= when:
+            return {"error": "expired broker request"}
+        saved = state["pending"].get(key)
+        if not saved:
+            return None
+        if saved["info"] != request["info"] or saved["op"] != request["op"]:
+            return {"error": "broker request id reused"}
+        answer = saved["answer"]
+        grant = answer.get("reservation")
+        if grant and (selection.timestamp(grant["expires_at"]) <= when
+                      or state["reservations"].get(grant["instance"]) != grant):
+            return {"error": "reservation expired or superseded"}
+        if answer.get("key") and answer["key"] not in state["active"]:
+            return {"error": "agent lease already closed"}
+        return answer
+
+    def decide(self, request, *, broker=None, prepared=None):
+        """Probe outside the transaction. Recheck both the receipt and registry under lock."""
+        with self.store.lock():
+            state = self.read()
+            when = selection.now()
+            cached = self.receipt(state, request, when)
+            if cached is not None:
+                if self.prune(state, when):
+                    self.save(state)
+                    cached = self.receipt(state, request, when)
+                return cached
+        if prepared:
+            registry = prepared.choice.registry
+        elif self.poller:
+            registry = self.poller.registry()
+        else:
+            registry = None  # Lost the broker before commit. Fence the old request and prepare locally.
+        problems = {}
+        if self.poller and registry.version == request["version"]:
+            for row in request["facts"]:
+                name = row["name"]
+                if name in problems or row["problem"] or not row["model"] or name not in registry.instances:
+                    continue
+                if registry.instances[name]["host"] == "local":
+                    problems[name] = self.poller.ensure(registry, name, registry.poll_seconds)
         with self.store.lock():
             when = selection.now()
             state = self.read()
             changed = self.prune(state, when)
-            pending = state["pending"].get(key)
-            if not pending or pending["token"] != request["token"]:
-                if changed:
-                    self.save(state)
-                return {"error": "expired broker request"}
-            if "answer" not in pending:
-                pending["answer"] = self._decide(state, request, info, when, broker)
+            answer = self.receipt(state, request, when)
+            if answer is None:
+                if not registry or registry.version != request["version"] or registry.version != revision(self.api):
+                    answer = {"retry": True}
+                else:
+                    if prepared:
+                        prepared.merge(state, when)
+                        request["facts"] = prepared.facts()
+                    answer = self._decide(state, request, registry, problems, when, broker)
+                state["pending"][request["id"]] = {"until": request["until"], "answer": answer,
+                                                  "info": request["info"], "op": request["op"]}
                 changed = True
             if changed:
                 self.save(state)
-            return pending["answer"]
+            return answer
 
-    def _decide(self, state, request, info, when, broker):
-        reserve = request["op"] == "reserve"
-        candidates = [selection.Candidate(**row) for row in request["candidates"]]
-        for c in candidates:
-            if c.model and not c.problem and not selection.matches(c.current(state), c.inst):
-                c.problem = "account changed before launch"
-        if request["reservation"]:
-            def reserved(c):
-                item = state["reservations"].get(c.name, {})
-                return (item.get("token") == request["reservation"] and c.model == item["model"]
-                        and c.inst.get("_account") == item["account"] and selection.binding(c.inst) == item["binding"])
-            candidates = [c for c in candidates if reserved(c)]
-        options, rows, free = selection.choose(candidates, state, info, when)
+    def candidates(self, state, request, registry, problems):
+        info = request["info"]
+        session = None
+        if request.get("resume"):
+            session = self.session(info["session"], {k: info[k] for k in ("project", "task", "unit")})
+            if session["call"] != request["resume"]:
+                raise Rejected("session changed during admission")
+        allowed = set(registry.candidates(request["filters"], session))
+        for row in request["facts"]:
+            name, model = row["name"], row["model"]
+            if (name, model) not in allowed or name == request.get("source"):
+                continue
+            inst = dict(registry.instances[name])
+            inst.update({k: v for k, v in row["identity"].items() if k in ("_account", "_handler")})
+            failure = problems.get(name, {})
+            problem = row["problem"] or failure.get(model) or failure.get(None, "")
+            if inst["host"] != "local":
+                problem = "remote host unavailable"
+            priority = registry.models[model].get("priority", 100) if model else 0
+            inst["_model"] = registry.models[model]["runs_on"][inst["type"]] if model else None
+            c = selection.Candidate(name, model, inst, problem, row["provider"], priority)
+            if model and not problem:
+                record = c.current(state)
+                if not selection.matches(record, inst):
+                    c.problem = "account changed before launch"
+                else:
+                    inst.setdefault("_account", record.get("account"))
+                    if session and inst["_account"] != session.get("account"):
+                        c.problem = "session account changed or unavailable"
+            yield c
+
+    def handoff_due(self, state, request, registry, when):
+        item = state["active"].get(request["key"])
+        if (not item or not same_call(item, request["info"]) or item["instance"] != request["source"]
+                or item["filters"] != request["filters"]):
+            raise Rejected("handoff requires the active call and its original filters")
+        source = self.admitted(item)
+        if not source.model:
+            return False
+        if item.get("classification", {}).get("kind") == "limit":
+            return True
+        current = registry.instances.get(source.name)
+        if not current or selection.binding(current) != selection.binding(source.inst):
+            return False
+        source.inst["handoff_at"] = current["handoff_at"]
+        limits = selection.effective(source.read(state), source.inst, when)
+        return bool(limits.get("exhausted") or limits.get("resets_at")
+                    or selection.low(limits.get("remaining"), current["handoff_at"]))
+
+    def _decide(self, state, request, registry, problems, when, broker):
+        info, key = request["info"], request["id"]
+        reserve = request["op"] != "admit"
+        if request["op"] == "handoff" and not self.handoff_due(state, request, registry, when):
+            self.event("handoff_skipped", **info, reason="source has quota")
+            return {"chosen": None, "free_at": None}
+        candidates = list(self.candidates(state, request, registry, problems))
+        token = request.get("reservation")
+        options, rows, free = selection.choose(candidates, state, info, when, token)
+        if token:
+            options = [pair for pair in options if state["reservations"].get(pair[0], {}).get("token") == token]
         chosen = options[0] if options else None
         log, prompt = request["log"], request["prompt_file"]
         reason = None
@@ -268,7 +360,7 @@ class Machine:
                 for row in rows:
                     if not row["reasons"]:
                         row["reasons"].append("log")
-        if request["reservation"] and not chosen:
+        if token and not chosen:
             reason = "reservation expired or target unavailable"
         if chosen and not reserve and any(a["session"] == info["session"] for a in state["active"].values()):
             reason = "session is still active on another instance"
@@ -287,51 +379,60 @@ class Machine:
         item = {**info, "instance": name, "model": model, "account": row["account"],
                 "host": candidate.inst["host"], "provider": candidate.provider}
         if reserve:
-            item.update(token=request["token"], binding=selection.binding(candidate.inst),
-                        expires_at=selection.retry_time(when, request["seconds"]))
+            item.update(token=uuid.uuid4().hex, binding=selection.binding(candidate.inst),
+                        handler=candidate.inst.get("_handler"), model_binding=candidate.inst["_model"],
+                        expires_at=selection.retry_time(when, registry.reserve_seconds))
             state["reservations"][name] = item
             self.event("reserved", **item)
             answer["reservation"] = item
         else:
-            if state["reservations"].pop(name, None):
+            if token:
+                del state["reservations"][name]
                 self.event("reservation_consumed", **info, instance=name)
             limits = candidate.read(state) or {}
-            state["active"][request["key"]] = {**item, "limit_account": limits.get("account"),
-                                               "trial": limits.get("retry_at") if row["trial"] else None,
-                                               "log": log, "prompt_file": prompt}
+            state["active"][key] = {**item, "limit_account": limits.get("account"),
+                                    "trial": limits.get("retry_at") if row["trial"] else None,
+                                    "log": log, "prompt_file": prompt, "client": request["client"],
+                                    "lease_until": selection.retry_time(when, LEASE_SECONDS),
+                                    "filters": request["filters"], "retry_seconds": registry.retry_seconds,
+                                    "policy": [c.policy() for c in candidates]}
+            answer.update(key=key, account=row["account"])
         return answer
 
-    def finish(self, key, info, choice, kind, observed, *, success=False):
-        """Merge the exit and compute the wait from the same snapshot, excluding our own slot."""
-        with self.store.lock():
-            state = self.read()
-            when = selection.now()
-            self.prune(state, when)
-            active = state["active"].pop(key)
-            name = active["instance"]
-            candidate = choice.candidates[name, active["model"]]
-            inst = candidate.inst
-            current = candidate.read(state)
-            if (observed and observed.get("remaining") is not None) or active.get("trial"):
-                update = selection.snapshot(observed, when, inst)
-                if update["account"] is None:
-                    update["account"] = active["limit_account"]
-                if (selection.matches(current, inst)
-                        and current.get("account") == active["limit_account"] == update["account"]):
-                    record = selection.after_exit(current, update, inst, when, kind, success,
-                                                  active.get("trial"), choice.registry.retry_seconds)
-                    candidate.write_exit(state, record)
-                else:
-                    self.event("stale_exit", **info, instance=name, reason="account changed")
-            free = None
-            if kind == "limit":
-                options, _, free = choice.choose(state, info, when)
-                if options:
-                    free = when.isoformat()
-            self.event("classification", **info, kind=kind, resets_at=(observed or {}).get("resets_at"), free_at=free)
-            state["active"][key] = active
-            self.save(state)
-            return free
+    @staticmethod
+    def admitted(item):
+        row = next(r for r in item["policy"] if r["name"] == item["instance"] and r["model"] == item["model"])
+        return selection.Candidate(**row)
+
+    def finish(self, state, key, info, request):
+        kind, observed, success = request["kind"], request["observed"], request["success"]
+        when = selection.now()
+        self.prune(state, when)
+        active = state["active"].pop(key)
+        name = active["instance"]
+        candidate = self.admitted(active)
+        inst = candidate.inst
+        current = candidate.read(state)
+        if (observed and observed.get("remaining") is not None) or active.get("trial"):
+            update = selection.snapshot(observed, when, inst)
+            if update["account"] is None:
+                update["account"] = active["limit_account"]
+            if (selection.matches(current, inst)
+                    and current.get("account") == active["limit_account"] == update["account"]):
+                record = selection.after_exit(current, update, inst, when, kind, success,
+                                              active.get("trial"), active["retry_seconds"])
+                candidate.write_exit(state, record)
+            else:
+                self.event("stale_exit", **info, instance=name, reason="account changed")
+        free = None
+        if kind == "limit":
+            options, _, free = selection.choose((selection.Candidate(**r) for r in active["policy"]),
+                                                state, info, when)
+            if options:
+                free = when.isoformat()
+        self.event("classification", **info, kind=kind, resets_at=(observed or {}).get("resets_at"), free_at=free)
+        state["active"][key] = active
+        return {"free_at": free, "kind": kind}
 
     def journal(self, project, task, count):
         path = self.store.path / "journal.jsonl"

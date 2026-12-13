@@ -1,103 +1,112 @@
 """One service per runner, one quota poller and decision socket per machine."""
-import json
 import os
 import sys
 import threading
 import time
-from copy import copy
+from concurrent.futures import Future
 
 from . import polling, process, selection, transport
 from .machine import Machine
-from .registry import Registry, settings
+from .registry import Registry, revision
 
 
-def refresh(api, machine, registry, name, version, stop):
-    try:
-        poll(api, machine, registry, name, version, stop)
-    except (Exception, SystemExit) as exc:
-        with machine.store.lock():
-            machine.event("poll_failed", instance=name, reason=type(exc).__name__)
+class Poller:
+    """One in-flight probe per instance, shared by scheduled polls and all admissions."""
+    def __init__(self, api, machine, stop):
+        self.api, self.machine, self.stop = api, machine, stop
+        self.lock = threading.Lock()
+        self.current = None
+        self.flights = {}
 
+    def registry(self):
+        with self.lock:
+            if self.current is None or self.current.version != revision(self.api):
+                self.current = Registry(self.api, allow_empty=True)
+            return self.current
 
-def poll(api, machine, registry, name, version, stop):
-    """Use a fresh adapter context each round. No credentials or CLI handles in the store."""
-    with machine.store.lock(shared=True):
-        previous = machine.read()
-    inst = dict(registry.instances[name], _api=api, _call={"tools": True})
-    current = copy(registry)
-    current.instances = {name: inst}
-    pairs = [(name, key) for key, model in current.models.items() if inst["type"] in model["runs_on"]]
-    health, updates = polling.probe(current, [name], previous["limits"], refresh=True)
-    choice = selection.Selection(current, pairs or [(name, None)], health)
-    choice.poll_providers(previous, updates, refresh=True)
-    with machine.store.lock():
-        if stop.is_set() or revision(api) != version:
-            return
-        state = machine.read()
-        choice.merge_polls(state, previous, updates, selection.now())
-        if state != previous and updates:
-            machine.save(state)
-        for candidate in choice.candidates.values():
-            if candidate.problem:
-                machine.event("poll_failed", instance=name, model=candidate.model, reason=candidate.problem)
-
-
-def revision(api):
-    try:
-        return (api.machine / "settings.json").stat().st_mtime_ns
-    except FileNotFoundError:
-        return None
-
-
-def maintain(api, machine, stop):
-    """Prune leases independently of slow CLIs. At most one poll per instance at a time."""
-    registry = None
-    loaded = None
-    initial = True
-    workers, attempted = {}, {}
-    while not stop.is_set():
+    def ensure(self, registry, name, interval):
+        key = registry.version, name
+        with self.lock:
+            flight = self.flights.get(key)
+            if flight is None:
+                flight = self.flights[key] = Future()
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            return flight.result()
         try:
-            with machine.store.lock():
-                state = machine.read()
-                if machine.prune(state, selection.now()):
-                    machine.save(state)
-            version = revision(api)
-            if registry is None or loaded != version:
-                if initial:
-                    initial = False
-                    config = settings(api, allow_empty=True)
-                else:
-                    # api.settings is cached for the lifetime of a command.
-                    result = api.run("agents", "registry", capture_output=True, timeout=10, check=True)
-                    config = json.loads(result.stdout)
-                registry = Registry(api, config=config)
-                loaded = version
-                attempted.clear()
-                workers = {name: worker for name, worker in workers.items() if worker.is_alive()}
-            active = {item["instance"] for item in state["active"].values()}
-            for name, inst in registry.instances.items():
-                if inst["host"] != "local" or getattr(registry.adapters[name], "modelless", False):
-                    continue
-                interval = registry.active_poll_seconds if name in active else registry.poll_seconds
-                if name in workers and workers[name].is_alive():
-                    continue
-                if name in attempted and time.monotonic() - attempted[name] < interval:
-                    continue
-                attempted[name] = time.monotonic()
-                workers[name] = threading.Thread(target=refresh, daemon=True,
-                                                 args=(api, machine, registry, name, version, stop))
-                workers[name].start()
-        except (Exception, SystemExit) as exc:
-            print(f"broker maintenance failed ({type(exc).__name__})", file=sys.stderr, flush=True)
-            stop.wait(5)
-            continue
-        stop.wait(.5)
+            try:
+                problems = self.poll(registry, name, interval)
+            except (Exception, SystemExit) as exc:
+                problems = {None: f"limits failed ({type(exc).__name__})"}
+            flight.set_result(problems)
+            if problems:
+                with self.machine.store.lock():
+                    for model, detail in problems.items():
+                        self.machine.event("poll_failed", instance=name, model=model, reason=detail)
+            return problems
+        finally:
+            with self.lock:
+                del self.flights[key]
+
+    def poll(self, registry, name, interval):
+        current = registry.context(name)
+        current.poll_seconds = interval
+        inst = current.instances[name]
+        inst.update(_api=self.api, _call={"tools": True})
+        pairs = [(name, key) for key, model in current.models.items() if inst["type"] in model["runs_on"]]
+        with self.machine.store.lock(shared=True):
+            previous = self.machine.read()
+        prepared = polling.prepare(current, pairs or [(name, None)], previous)
+        with self.machine.store.lock():
+            if self.stop.is_set() or revision(self.api) != registry.version:
+                return {None: "registry changed during probe"}
+            state = self.machine.read()
+            prepared.merge(state, selection.now())
+            if prepared.updates:
+                self.machine.save(state)
+        return {c.model: c.problem for c in prepared.choice.candidates.values() if c.problem}
+
+    def maintain(self):
+        """Expiry and scheduling remain independent of slow adapter calls."""
+        workers, attempted = {}, {}
+        loaded = None
+        while not self.stop.is_set():
+            try:
+                with self.machine.store.lock():
+                    state = self.machine.read()
+                    if self.machine.prune(state, selection.now()):
+                        self.machine.save(state)
+                registry = self.registry()
+                if loaded != registry.version:
+                    loaded = registry.version
+                    attempted.clear()
+                    workers = {n: w for n, w in workers.items() if w.is_alive()}
+                active = {item["instance"] for item in state["active"].values()}
+                for name, inst in registry.instances.items():
+                    if inst["host"] != "local" or getattr(registry.adapters[name], "modelless", False):
+                        continue
+                    interval = registry.active_poll_seconds if name in active else registry.poll_seconds
+                    if name in workers and workers[name].is_alive():
+                        continue
+                    if name in attempted and time.monotonic() - attempted[name] < interval:
+                        continue
+                    attempted[name] = time.monotonic()
+                    workers[name] = threading.Thread(target=self.ensure, args=(registry, name, interval), daemon=True)
+                    workers[name].start()
+            except (Exception, SystemExit) as exc:
+                print(f"broker maintenance failed ({type(exc).__name__})", file=sys.stderr, flush=True)
+                self.stop.wait(5)
+                continue
+            self.stop.wait(.5)
 
 
 def leader(api, machine, parent):
     with transport.Server(machine, os.getpid()) as server:
         stop = threading.Event()
-        worker = threading.Thread(target=maintain, args=(api, machine, stop), daemon=True)
+        machine.poller = Poller(api, machine, stop)
+        worker = threading.Thread(target=machine.poller.maintain, daemon=True)
         worker.start()
         try:
             while process.running(parent):

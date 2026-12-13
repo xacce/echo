@@ -29,10 +29,10 @@ import time
 import uuid
 from pathlib import Path
 
-from . import adapters, process, selection
+from . import adapters, process, polling
 from .adapters.common import Failure
 from .machine import Machine, Rejected, baseline, same_file
-from .polling import probe
+from .channel import Channel
 from .registry import Registry, tags
 
 
@@ -78,7 +78,7 @@ def normalize(config, root):
     return job
 
 
-def execute(machine, key, info, choice, job, session, result):
+def execute(channel, key, choice, job, session, result):
     registry = choice.registry
     inst = choice.candidates[result["instance"], result["model"]].inst
     adapter = registry.adapters[result["instance"]]
@@ -87,11 +87,7 @@ def execute(machine, key, info, choice, job, session, result):
     result["stage"] = "baseline"
     base = session["baseline"] if session else baseline(inst["_api"], Path(job["cwd"]))
 
-    def event(name, **fields):
-        with machine.store.lock():
-            machine.event(name, **info, **fields)
-
-    inst.update(_baseline=dict(base), _event=event)
+    inst.update(_baseline=dict(base), _event=channel.event)
     result["stage"] = "resume" if session else "start"
     Path(log).parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + job["timeout"] if job.get("timeout") else None
@@ -100,10 +96,10 @@ def execute(machine, key, info, choice, job, session, result):
     def started(proc):
         nonlocal child
         child = proc
-        machine.started(key, proc)
+        channel.send("started", key=key, pid=proc.pid, birth=process.birth(proc.pid), pgid=process.group(proc))
 
     inst["_started"] = started
-    machine.launching(key)
+    channel.send("launching", key=key)
     try:
         if session:
             proc, sid = adapter.resume(inst, model, session["native"], job.get("message") or "")
@@ -111,11 +107,7 @@ def execute(machine, key, info, choice, job, session, result):
             proc, sid = adapter.start(inst, model, job)
         if child is None:
             started(proc)
-        with machine.store.lock():
-            active = machine.read()["active"][key]
-            machine.event("start", **info, instance=inst["name"], native=sid, log=log, account=active["account"])
-            if sid and not session:
-                machine.save_session(info, inst, sid, base)
+        channel.send("start", key=key, native=sid, baseline=base)
         result["hops"].append(inst["name"])
         result["stage"] = "wait"
         try:
@@ -133,11 +125,9 @@ def execute(machine, key, info, choice, job, session, result):
     sid = sid or (session and session["native"])
     if not sid and hasattr(adapter, "session_id"):
         sid = adapter.session_id(inst, log)
-    with machine.store.lock():
-        machine.event("exit", **info, instance=inst["name"], code=code, native=sid)
-        if sid:
-            machine.save_session(info, inst, sid, base)
-            result["session"] = info["session"]
+    channel.send("exit", key=key, code=code, native=sid, baseline=base)
+    if sid:
+        result["session"] = channel.info["session"]
 
     result["stage"] = "classify"
     classification = adapter.classify(inst, log, code)
@@ -153,7 +143,7 @@ def execute(machine, key, info, choice, job, session, result):
     success = code == 0 and kind == "other" and not classification.get("failed")
     if classification.get("failed"):
         result["reason"] = "CLI reported failure or an incomplete result"
-    free = machine.finish(key, info, choice, kind, observed, success=success)
+    free = channel.send("finish", key=key, kind=kind, observed=observed, success=success)["free_at"]
     if kind == "limit":
         result.update(outcome="limited_wait", free_at=free)
     elif success:
@@ -183,51 +173,60 @@ def prepare(api, registry, job, previous, session=None, *, exclude=()):
         if session and handler != session.get("handler"):
             raise Rejected("session handler changed or cannot be verified")
         inst.update(_api=api, _call=job, _spawn=process.spawn, _handler=handler)
-    health, updates = probe(registry, names, previous["limits"])
-    choice = selection.Selection(registry, pairs, health, session)
-    choice.poll_providers(previous, updates)
-    return choice, updates
+    return polling.prepare(registry, pairs, previous, session)
+
+
+def decide(channel, job, *, source=None, key=None, session=None, reservation=None):
+    """Retry preparation only after an explicit refusal to commit stale policy."""
+    op = "handoff" if key else "reserve" if source else "admit"
+    for _ in range(3):
+        registry = Registry(channel.api)
+        prepared = prepare(channel.api, registry, job, channel.snapshot(), session,
+                           exclude={source} if op == "reserve" else ())
+        answer = channel.decide(op, prepared, job, source=source, key=key, session=session, reservation=reservation)
+        if not answer.get("retry"):
+            return prepared.choice, answer
+        channel.event("prepare_retry", reason="registry or broker changed")
+    raise Rejected("registry changed repeatedly during admission")
 
 
 def reserve(api, job, info, source):
-    """Client-side handoff primitive. Use the same normalized job and call identity as admission."""
-    machine = Machine(api)
-    with machine.store.lock():
-        previous = machine.read()
-    choice, updates = prepare(api, Registry(api), job, previous, exclude={source})
-    return machine.reserve(choice, previous, updates, info)
+    """Explicit reservation, e.g. for an already interrupted session."""
+    return decide(Channel(api, info), job, source=source)[1]
+
+
+def handoff(channel, job, key, source):
+    """Check the live source and reserve a successor atomically before asking for a note."""
+    return decide(channel, job, source=source, key=key)[1]
 
 
 def invoke(config, api, caller):
     api = api.of("agents")
     job = normalize(config, api.project.root)
-    machine = Machine(api)
     owner = {"project": str(api.project.common_dir), "task": job.get("task"),
              "unit": caller if job.get("task") is None else None}
     info = {**owner, "call": uuid.uuid4().hex, "session": job.get("session") or uuid.uuid4().hex}
-    job["log"] = job.get("log") or str(machine.store.path / "logs" / (info["call"] + ".log"))
-    machine.check_log(job["log"])
+    channel = Channel(api, info)
+    job["log"] = job.get("log") or str(api.store("logs").path / (info["call"] + ".log"))
     result = {"code": 1, "instance": None, "type": None, "model": None, "session": job.get("session"),
               "log": job["log"], "outcome": "failed", "hops": [], "stage": "registry"}
-    with machine.store.lock():
-        machine.event("call", **info, config={k: v for k, v in job.items() if k not in ("message", "env")})
+    channel.event("call", config={k: v for k, v in job.items() if k not in ("message", "env")})
     try:
-        registry = Registry(api)
         result["stage"] = "session"
-        with machine.store.lock():
-            session = machine.session(job.get("session"), owner)
-            previous = machine.read()
-        choice, updates = prepare(api, registry, job, previous, session)
-        result["stage"] = "admission"
-        with machine.admission(choice, previous, updates, info, job) as (chosen, free, key):
-            if not chosen:
-                result.update(outcome="no_candidate", free_at=free)
-                del result["stage"]
-            else:
-                name, model = chosen
-                result.update(instance=name, type=registry.instances[name]["type"], model=model)
+        session = channel.send("session")["session"] if job.get("session") else None
+        choice, answer = decide(channel, job, session=session)
+        if not answer["chosen"]:
+            result.update(outcome="no_candidate", free_at=answer["free_at"])
+            del result["stage"]
+        else:
+            chosen = tuple(answer["chosen"])
+            name, model = chosen
+            inst = choice.candidates[chosen].inst
+            inst.setdefault("_account", answer["account"])
+            result.update(instance=name, type=inst["type"], model=model)
+            with channel.lease(answer["key"]):
                 try:
-                    execute(machine, key, info, choice, job, session, result)
+                    execute(channel, answer["key"], choice, job, session, result)
                 except (Exception, SystemExit) as e:
                     result.update(code=result["code"] or 1, error=type(e).__name__)
                     failure = choice.candidates[chosen].inst.get("_failure")
@@ -247,8 +246,7 @@ def invoke(config, api, caller):
             result["reason"] = str(exc)
         raise
     finally:
-        with machine.store.lock():
-            machine.event("result", **info, result={k: v for k, v in result.items() if k != "reply"})
+        channel.event("result", result={k: v for k, v in result.items() if k != "reply"})
 
 
 def project_call(config):

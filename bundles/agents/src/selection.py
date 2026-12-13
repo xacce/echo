@@ -146,10 +146,23 @@ class Candidate:
     provider: str | None = None
     model_priority: int = 0
 
-    def wire(self):
-        """Only selection facts. Never send the adapter, environment or call text."""
-        keys = ("type", "home", "host", "adapter", "_account", "priority", "handoff_at", "max_parallel")
+    def facts(self):
+        """Only client observations travel over the socket. Policy comes from the registry."""
+        return {"name": self.name, "model": self.model, "provider": self.provider, "problem": self.problem,
+                "identity": {k: self.inst[k] for k in ("_account", "_handler") if k in self.inst}}
+
+    def policy(self):
+        """Freeze enough of the decision to account for a late exit after settings change."""
+        keys = ("type", "home", "host", "adapter", "_account", "_handler", "priority", "handoff_at", "max_parallel")
         return {**vars(self), "inst": {k: self.inst[k] for k in keys if k in self.inst}}
+
+    def claims(self, item, info, token):
+        return (bool(token) and item.get("token") == token and owns(item, info)
+                and item["instance"] == self.name and item["model"] == self.model
+                and item["account"] == self.inst.get("_account") and item["provider"] == self.provider
+                and item["host"] == self.inst["host"] and item["binding"] == binding(self.inst)
+                and item["model_binding"] == self.inst.get("_model")
+                and item["handler"] == self.inst.get("_handler"))
 
     def current(self, state):
         """The last confirmed login is the snapshot shown by status."""
@@ -204,12 +217,12 @@ class Selection:
                     inst = dict(inst, _account=account)
                     if session and not account.get("id"):
                         problem = "cannot verify the session's provider connection"
-            if session and not problem and session.get("account") != inst.get("_account"):
+            if session and not problem and "_account" in inst and session.get("account") != inst["_account"]:
                 problem = "session account changed or unavailable"
             priority = registry.models[key].get("priority", 100) if key else 0
             self.candidates[name, key] = Candidate(name, key, inst, problem, provider, priority)
 
-    def poll_providers(self, previous, updates, *, refresh=False):
+    def poll_providers(self, previous, updates):
         """Resolve per-model quota outside the store lock, once per provider."""
         failures = {}
         for candidate in self.candidates.values():
@@ -221,7 +234,7 @@ class Selection:
                 continue
             current = candidate.current(previous)
             inst = candidate.inst
-            if key not in updates and (refresh or not matches(current, inst)
+            if key not in updates and (not matches(current, inst)
                                        or stale(current, now(), self.registry.poll_seconds, inst)):
                 try:
                     value = self.registry.adapters[candidate.name].limits(inst)
@@ -269,7 +282,7 @@ def owns(reservation, info):
     return info["task"] is not None
 
 
-def choose(candidates, state, info, when):
+def choose(candidates, state, info, when, token=None):
     ranked, rows, times = [], [], []
     for candidate in candidates:
         name, key = candidate.name, candidate.model
@@ -292,7 +305,7 @@ def choose(candidates, state, info, when):
                 or (trial and any(a.get("trial") and a.get("provider") == candidate.provider
                                   and a.get("account") == inst.get("_account") for a in active))):
             reasons.append("busy")
-        if reservation and not owns(reservation, info):
+        if reservation and not candidate.claims(reservation, info, token):
             reasons.append("reserved")
             waits.append(timestamp(reservation["expires_at"]))
         priority = candidate.model_priority

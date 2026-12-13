@@ -1,8 +1,10 @@
 """Account and quota checks shared by the client and the machine service."""
+from dataclasses import dataclass
+
 from . import selection
 
 
-def probe(registry, names, previous, *, refresh=False):
+def probe(registry, names, previous, *, quotas):
     health, updates = {}, {}
     for name in names:
         inst, adapter = registry.instances[name], registry.adapters[name]
@@ -16,8 +18,8 @@ def probe(registry, names, previous, *, refresh=False):
         old = previous.get(name)
 
         def due(inst=inst, old=old):
-            return (refresh or not selection.matches(old, inst) or old.get("handoff_at") != inst["handoff_at"]
-                    or selection.stale(old, selection.now(), registry.poll_seconds, inst))
+            return quotas and (not selection.matches(old, inst) or old.get("handoff_at") != inst["handoff_at"]
+                               or selection.stale(old, selection.now(), registry.poll_seconds, inst))
 
         inst["_poll_due"] = due
         stage = "health"
@@ -39,3 +41,27 @@ def probe(registry, names, previous, *, refresh=False):
         except (Exception, SystemExit) as e:
             health[name] = f"{stage} failed ({type(e).__name__})"
     return health, updates
+
+
+@dataclass
+class Prepared:
+    choice: selection.Selection
+    previous: dict
+    updates: dict
+
+    def facts(self):
+        return [c.facts() for c in self.choice.candidates.values()]
+
+    def merge(self, state, when):
+        self.choice.merge_polls(state, self.previous, self.updates, when)
+
+
+def prepare(registry, pairs, previous, session=None):
+    """A connected client checks identity only. The store owner supplies the quota snapshot."""
+    names = dict.fromkeys(name for name, _ in pairs)
+    quotas = previous is not None
+    health, updates = probe(registry, names, previous["limits"] if quotas else {}, quotas=quotas)
+    choice = selection.Selection(registry, pairs, health, session)
+    if quotas:
+        choice.poll_providers(previous, updates)
+    return Prepared(choice, previous, updates)

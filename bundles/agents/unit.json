@@ -5,8 +5,9 @@
  "exports": {"modules": ["run", "session", "client", "broker"]},
  "commands": {"call": "cli:call", "batch": "cli:batch", "session": "session:session",
               "journal": "cli:journal", "status": "cli:status", "recover": "cli:recover",
-              "registry": "cli:registry"},
- "data": {"calls": {"scope": "machine", "kind": "data", "format": 1}},
+              "registry": "cli:registry", "upgrade": "cli:upgrade"},
+ "data": {"calls": {"scope": "machine", "kind": "data", "format": 2},
+          "logs": {"scope": "clone", "kind": "data", "format": 1}},
  "settings": {
   "machine": ["instances", "models", "poll_seconds", "active_poll_seconds", "reserve_seconds", "retry_seconds"],
   "schema": {

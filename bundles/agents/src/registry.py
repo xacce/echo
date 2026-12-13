@@ -1,5 +1,7 @@
 """Machine registries and the hard filters for a call."""
+import hashlib
 import json
+from copy import copy
 from pathlib import Path
 
 from . import adapters
@@ -12,31 +14,48 @@ def tags(values, at):
     return values
 
 
-def settings(api, *, allow_empty=False):
-    # The core merges local.configure with machine settings. Never execute an adapter supplied
-    # by a checkout, or let different projects assign the same machine name to different homes.
+def machine_settings(api):
     path = api.machine / "settings.json"
     try:
-        doc = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
     except ValueError as e:
         raise ValueError(f"{path}: {e}") from e
     if not isinstance(doc, dict) or not isinstance(doc.get("agents", {}), dict):
         raise ValueError(f"{path}: expected an object with an agents object")
-    machine = doc.get("agents", {})
+    return doc.get("agents", {})
+
+
+def revision(api):
+    schema = json.loads(api.unit.resource("unit.json").read_text(encoding="utf-8"))["settings"]["schema"]
+    data = json.dumps([machine_settings(api), schema], sort_keys=True).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def settings(api, *, allow_empty=False, reload=False):
+    # Reject checkout overrides even in a long-lived command. Only a fresh core
+    # runtime can validate changed settings against the schema (api.settings caches).
+    path = api.machine / "settings.json"
+    machine = machine_settings(api)
     schema = json.loads(api.unit.resource("unit.json").read_text(encoding="utf-8"))["settings"]["schema"]
     result = api.settings
-    for key, prop in schema["properties"].items():
-        if result[key] != machine.get(key, prop["default"]):
-            raise ValueError(f"agents.{key}: configure only in {path}")
+    if any(result[key] != machine.get(key, prop["default"]) for key, prop in schema["properties"].items()):
+        if not reload:
+            raise ValueError(f"agents: configure only in {path}")
+        fresh = api.run("agents", "registry", capture_output=True, timeout=10)
+        if fresh.returncode:
+            raise ValueError(f"invalid agents registry in {path}")
+        result = json.loads(fresh.stdout)
     if not allow_empty and not result["instances"]:
         raise ValueError(f"{path}: missing agents.instances, for example {json.dumps(adapters.EXAMPLE)}")
     return result
 
 
 class Registry:
-    def __init__(self, api, *, config=None):
-        if config is None:
-            config = settings(api)
+    def __init__(self, api, *, allow_empty=False):
+        self.version = revision(api)
+        config = settings(api, allow_empty=allow_empty, reload=True)
         self.poll_seconds = config["poll_seconds"]
         self.active_poll_seconds = min(self.poll_seconds, config["active_poll_seconds"])
         self.reserve_seconds = config["reserve_seconds"]
@@ -64,6 +83,12 @@ class Registry:
             for kind in model["runs_on"]:
                 if kind not in kinds:
                     raise ValueError(f"{at}.runs_on.{kind}: unknown agent type")
+
+    def context(self, name):
+        """The poller must never reuse credentials or a probe result from a previous round."""
+        current = copy(self)
+        current.instances = {name: dict(self.instances[name])}
+        return current
 
     def candidates(self, config, session=None):
         required = set(config.get("agent_tags", []))

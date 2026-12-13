@@ -1,4 +1,4 @@
-"""Broker protocol v1. One authenticated JSON request and reply per TCP connection.
+"""Broker protocol v2. One authenticated JSON request and reply per TCP connection.
 
 The rendezvous file is private to the machine user. Authenticate both ends before
 sending call metadata, even if a stale port has been reused by another process.
@@ -10,6 +10,7 @@ import socket
 import socketserver
 
 from . import process
+from .machine import Rejected
 
 ENDPOINT = "broker.json"
 LOCAL = "127.0.0.1"
@@ -34,27 +35,38 @@ def send(stream, **fields):
 
 
 def proof(secret, role, nonce):
-    return hmac.digest(bytes.fromhex(secret), f"echo/1/{role}/{nonce}".encode(), "sha256").hex()
+    return hmac.digest(bytes.fromhex(secret), f"echo/2/{role}/{nonce}".encode(), "sha256").hex()
 
 
-def exchange(root, request):
+def discover(root):
     try:
-        try:
-            address = json.loads((root / ENDPOINT).read_bytes())
-        except FileNotFoundError:
-            return None
-        if address["version"] != 1:
+        return json.loads((root / ENDPOINT).read_bytes())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise Unavailable(type(exc).__name__) from exc
+
+
+def exchange(address, request):
+    try:
+        if not isinstance(address, dict):
+            address = discover(address)
+            if address is None:
+                return None
+        if address["version"] != 2:
             raise Unavailable("incompatible broker version")
         if not process.running(address):
             raise Unavailable("broker stopped")
         secret = address["secret"]
         with socket.create_connection((LOCAL, address["port"]), timeout=TIMEOUT) as sock, sock.makefile("rwb") as stream:
             nonce = secrets.token_hex(32)
-            send(stream, version=1, nonce=nonce)
+            send(stream, version=2, nonce=nonce)
             hello = read(stream)
             if not hmac.compare_digest(hello["proof"], proof(secret, "server", nonce)):
                 raise Unavailable("broker authentication failed")
             send(stream, proof=proof(secret, "client", hello["nonce"]), request=request)
+            if request["op"] in ("admit", "reserve", "handoff"):
+                sock.settimeout(35)  # Account probes may need a full CLI timeout.
             return read(stream)["answer"]
     except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
         raise Unavailable(type(exc).__name__) from exc
@@ -66,7 +78,7 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         try:
             hello = read(self.rfile)
-            if hello["version"] != 1:
+            if hello["version"] != 2:
                 return
             nonce = secrets.token_hex(32)
             secret = self.server.secret
@@ -77,10 +89,11 @@ class Handler(socketserver.StreamRequestHandler):
             request = message["request"]
             if request["op"] == "ping":
                 answer = {"pid": self.server.pid}
-            elif request["op"] in ("admit", "reserve"):
-                answer = self.server.machine.decide(request, broker=self.server.pid)
             else:
-                answer = {"error": "unknown broker operation"}
+                try:
+                    answer = self.server.machine.dispatch(request, broker=self.server.pid)
+                except Rejected as exc:
+                    answer = {"error": str(exc)}
             send(self.wfile, answer=answer)
         except (OSError, ValueError, KeyError, TypeError):
             # A disconnect is safe even after committing. The client owns the receipt.
@@ -95,5 +108,5 @@ class Server(socketserver.ThreadingTCPServer):
         self.secret = secrets.token_hex(32)
         super().__init__((LOCAL, 0), Handler)
         self.timeout = .5
-        machine.store.write(ENDPOINT, json.dumps({"version": 1, "pid": pid, "birth": process.birth(pid),
+        machine.store.write(ENDPOINT, json.dumps({"version": 2, "pid": pid, "birth": process.birth(pid),
                                                   "port": self.server_address[1], "secret": self.secret}))

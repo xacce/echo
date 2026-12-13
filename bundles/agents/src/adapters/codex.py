@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 from functools import partial
 
 from .. import run
@@ -38,6 +39,21 @@ def limits(inst):
     exe = run.find_exe("codex")
     if not exe:
         return None
+    try:
+        account, data = account_limits(exe, inst)
+    except (OSError, EOFError, ValueError):
+        # A CLI without the app-server protocol can still run an authenticated exec.
+        return None
+    rates = data.get("rateLimits") or (data.get("rateLimitsByLimitId") or {}).get("codex") or {}
+    windows = []
+    for key in ("primary", "secondary"):
+        window = rates.get(key) or {}
+        if window.get("usedPercent") is not None:
+            windows.append(((100 - window["usedPercent"]) / 100, window.get("resetsAt")))
+    return limits_for(inst, "codex account/rateLimits/read", account.get("email"), windows)
+
+
+def account_limits(exe, inst):
     with subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, env={**os.environ, **env(inst)}, encoding="utf-8",
                           start_new_session=os.name != "nt") as proc:
@@ -55,17 +71,19 @@ def limits(inst):
                 proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 run.kill(proc)
-    rates = data.get("rateLimits") or (data.get("rateLimitsByLimitId") or {}).get("codex") or {}
-    windows = []
-    for key in ("primary", "secondary"):
-        window = rates.get(key) or {}
-        if window.get("usedPercent") is not None:
-            windows.append(((100 - window["usedPercent"]) / 100, window.get("resetsAt")))
-    return limits_for(inst, "codex account/rateLimits/read", account.get("email"), windows)
+    return account, data
 
 
 def start(inst, model, call):
-    return launch(inst, model, call, env(inst), ("--json",))
+    proc, _ = launch(inst, model, call, env(inst), ("--json",))
+    # A slow launch or early failure may have no thread yet. Recheck on exit in that case.
+    deadline = time.monotonic() + min(5, call.get("timeout") or 5)
+    while proc.poll() is None and time.monotonic() < deadline:
+        sid = session_id(inst, call["log"])
+        if sid:
+            return proc, sid
+        time.sleep(0.05)
+    return proc, session_id(inst, call["log"])
 
 
 def resume(inst, model, session, message):
@@ -83,7 +101,7 @@ def resume_command(job, head, api):
 
 def session_id(inst, log):
     # exec creates the thread itself and reports its id in the first event.
-    return next((e["thread_id"] for e in events(log) if e.get("type") == "thread.started"), None)
+    return next((e.get("thread_id") for e in events(log) if e.get("type") == "thread.started"), None)
 
 
 def reply(inst, log):

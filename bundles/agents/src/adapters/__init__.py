@@ -12,6 +12,7 @@ from pathlib import Path
 from . import claude, codex, opencode, script
 
 BUILTINS = {"claude": claude, "codex": codex, "opencode": opencode, "script": script}
+EXAMPLE = {"agents": {"instances": {"work": {"type": "claude", "home": "~/.claude", "tags": ["local"]}}}}
 REQUIRED = {"health": 1, "limits": 1, "start": 3, "resume": 4, "classify": 3,
             "export": 2, "safe_point": 2, "spend": 4, "reply": 2}
 

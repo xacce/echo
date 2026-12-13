@@ -7,12 +7,12 @@ from pathlib import Path
 from . import run
 
 
-def _parser(cmd: str, configured=False) -> argparse.ArgumentParser:
+def _parser(cmd: str) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog=f"agents {cmd}")
     if cmd == "call":
-        ap.add_argument("--config", required=configured, help="machine-selected call, JSON file or - for stdin")
-        if configured:
-            return ap
+        ap.usage = ("agents call --config FILE\n"
+                    "       agents call --backend BACKEND --model MODEL --prompt-file FILE [options]")
+        ap.epilog = "Use --config FILE for machine selection. Use - to read the JSON call from stdin."
         ap.add_argument("--backend", required=True, choices=run.BACKENDS)
         ap.add_argument("--model", required=True, help="the model; script: a unit command, `<unit> <command> [arg ...]`")
         ap.add_argument("--effort")
@@ -29,10 +29,12 @@ def _parser(cmd: str, configured=False) -> argparse.ArgumentParser:
 
 
 def call(api, argv) -> int:
-    """Run one agent; prints {"id", "code", "seconds", "log"}; exit code = the agent's."""
+    """Run a machine-selected call or a legacy job and print its JSON result."""
     if any(v == "--config" or v.startswith("--config=") for v in argv):
         from . import client
-        a = _parser("call", configured=True).parse_args(argv)
+        parser = argparse.ArgumentParser(prog="agents call")
+        parser.add_argument("--config", required=True, help="machine-selected call, JSON file or - for stdin")
+        a = parser.parse_args(argv)
         try:
             text = sys.stdin.read() if a.config == "-" else Path(a.config).read_text(encoding="utf-8-sig")
             result = client.call(json.loads(text), api=api)

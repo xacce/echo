@@ -83,17 +83,27 @@ class Machine:
                         state = self.read()
                         state["active"].pop(key, None)
                         self.save(state)
+                        # Do not advertise a free place while its key is still locked.
+                        locks.close()
 
     def journal(self, project, task, count):
         path = self.store.path / "journal.jsonl"
+        # Snapshot the append-only file's boundary. A large journal must not block admission.
         with self.store.lock(shared=True):
             if not path.exists():
                 return []
-            with path.open(encoding="utf-8") as stream:
-                records = [json.loads(line) for line in stream]
-        ids = {}
-        for row in records:
-            if "call" in row and (task is None or (row.get("task") == task and row.get("project") == project)):
-                ids[row["call"]] = None
-        recent = set(list(ids)[-count:])
-        return [r for r in records if r.get("call") in recent]
+            size = path.stat().st_size
+        recent = {}
+        with path.open("rb") as stream:
+            while stream.tell() < size:
+                pos = stream.tell()
+                row = json.loads(stream.readline())
+                if task is not None and (row.get("task") != task or row.get("project") != project):
+                    continue
+                if row["event"] == "call":
+                    recent[row["call"]] = []
+                    if len(recent) > count:
+                        del recent[next(iter(recent))]
+                if row.get("call") in recent:
+                    recent[row["call"]].append((pos, row))
+        return [row for _, row in sorted(item for group in recent.values() for item in group)]

@@ -1,10 +1,24 @@
-"""One local invocation. Units use call(config, api=api), or call(config) from a project."""
+"""One local invocation. Units use call(config, api=api), or call(config) from a project.
+
+In ECHO_HOME/settings.json, set agents.instances to a map of names to entries such as
+{"type": "claude", "home": "~/.claude", "tags": ["work"]}. Optional agents.models replaces
+the default map in unit.json. Instance home is the CLI configuration directory for Claude
+and Codex, the XDG data root for OpenCode. A script uses command="<unit> <command> [args]".
+
+agents call --config FILE takes e.g. {"agent_tags":["work"], "model_tag":"high",
+"prompt_file":"job.md", "tools":false}. Omit model_tag for a modelless adapter.
+The result names the registry model. Pass session back with the same project and task
+and a new message to continue. With no available instance, free_at is the earliest
+known release in UTC, or null. Unknown quota ranks after known quota at equal model
+priority. The CLI exit code is the result's code.
+"""
 import json
 import math
 import os
 import re
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -34,7 +48,8 @@ def normalize(config, root):
     if type(job["tools"]) is not bool:
         raise ValueError("tools: expected true or false")
     job["job"] = run.job_kind(job)
-    if not isinstance(job["env"], dict) or not all(isinstance(v, str) for v in job["env"].values()):
+    if not isinstance(job["env"], dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                                   for k, v in job["env"].items()):
         raise ValueError("env: expected an object of strings")
     timeout = job.get("timeout")
     if timeout is not None and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0):
@@ -75,10 +90,20 @@ def probe(registry, names, previous):
     return health, updates
 
 
+def stop(process):
+    # A user adapter may return a Popen in the client's own process group.
+    if os.name != "nt" and process.poll() is None and os.getpgid(process.pid) != process.pid:
+        process.kill()
+        process.wait()
+    else:
+        run.kill(process)
+
+
 def execute(machine, inst, adapter, model, job, native, info, result):
     log = job["log"]
     Path(log).parent.mkdir(parents=True, exist_ok=True)
     inst["_call"] = job
+    deadline = time.monotonic() + job["timeout"] if job.get("timeout") else None
     if native:
         process, sid = adapter.resume(inst, model, native, job.get("message") or "")
     else:
@@ -88,13 +113,13 @@ def execute(machine, inst, adapter, model, job, native, info, result):
             machine.event("start", **info, instance=inst["name"], native=sid, log=log)
         result["hops"].append(inst["name"])
         try:
-            code = process.wait(timeout=job.get("timeout"))
+            code = process.wait(timeout=max(0, deadline - time.monotonic()) if deadline else None)
         except subprocess.TimeoutExpired:
-            run.kill(process)
+            stop(process)
             code = run.TIMEOUT_CODE
     finally:
         if process.poll() is None:
-            run.kill(process)
+            stop(process)
     result["code"] = code
     sid = sid or native
     if not sid and hasattr(adapter, "session_id"):
@@ -121,7 +146,10 @@ def execute(machine, inst, adapter, model, job, native, info, result):
             state = machine.read()
             current = state["limits"].get(inst["name"], {})
             record = selection.snapshot(observed, selection.now())
-            if not current.get("resets_at") or (record["resets_at"] or "") > current["resets_at"]:
+            if record["account"] is None:
+                record["account"] = current.get("account")
+            if (not current.get("resets_at") or selection.timestamp(current["resets_at"]) <= selection.now()
+                    or (record["resets_at"] or "") > current["resets_at"]):
                 state["limits"][inst["name"]] = record
                 machine.save(state)
             if kind == "limit":
@@ -129,10 +157,12 @@ def execute(machine, inst, adapter, model, job, native, info, result):
         machine.event("classification", **info, kind=kind, resets_at=result.get("free_at"))
     if kind == "limit":
         result["outcome"] = "limited_wait"
-    elif code == 0:
+    elif code == 0 and kind == "other":
         if not job["tools"]:
             result["reply"] = adapter.reply(inst, log)
         result["outcome"] = "done"
+    if result["outcome"] != "done" and code == 0:
+        result["code"] = 1
 
 
 def call(config, *, api=None):

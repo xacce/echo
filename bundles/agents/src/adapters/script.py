@@ -1,4 +1,6 @@
 """A unit command on the caller's set, with the prompt on stdin."""
+import json
+
 from .. import run
 from .common import export, launch
 
@@ -6,7 +8,12 @@ modelless = True
 
 
 def health(inst):
-    return inst["command"].split()[0] in {u.name for u in inst["_api"].units()}
+    name, command, *_ = inst["command"].split()
+    for unit in inst["_api"].units():
+        if unit.name == name:
+            doc = json.loads(unit.resource("unit.json").read_text(encoding="utf-8-sig"))
+            return command in doc.get("commands", {})
+    return False
 
 
 def limits(inst):

@@ -24,8 +24,10 @@ def stale(limit, when, interval):
 
 
 def snapshot(value, when):
-    record = {"remaining": None, "resets_at": None, "source": None, **(value or {}),
-              "checked_at": when.isoformat()}
+    if value is not None and not isinstance(value, dict):
+        raise ValueError("limits must be an object or null")
+    record = {key: (value or {}).get(key) for key in ("remaining", "resets_at", "source", "account")}
+    record["checked_at"] = when.isoformat()
     left = record["remaining"]
     if left is not None and (type(left) not in (int, float) or not 0 <= left <= 1):
         raise ValueError("limits.remaining must be 0..1 or null")
@@ -43,7 +45,7 @@ def choose(registry, pairs, health, state, owner, session, when):
     ranked, candidates, times = [], [], []
     for name, key in pairs:
         inst = registry.instances[name]
-        limits = state["limits"].get(name, {})
+        limits = state["limits"].get(name, {}) if key is not None else {}
         remaining, reset = limits.get("remaining"), limits.get("resets_at")
         active = [a for a in state["active"].values() if a["instance"] == name]
         reservation = state["reservations"].get(name)
@@ -52,7 +54,7 @@ def choose(registry, pairs, health, state, owner, session, when):
             reasons.append("health")
         if (remaining is not None and remaining < inst["handoff_at"]) or (reset and timestamp(reset) > when):
             reasons.append("limit")
-            if reset:
+            if reset and timestamp(reset) > when:
                 waits.append(timestamp(reset))
         if len(active) >= inst["max_parallel"] or (session and any(a["session"] == session for a in active)):
             reasons.append("busy")

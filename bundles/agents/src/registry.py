@@ -29,9 +29,7 @@ def settings(api):
         if result[key] != machine.get(key, prop["default"]):
             raise ValueError(f"agents.{key}: configure only in {path}")
     if not result["instances"]:
-        example = {"agents": {"instances": {"work": {"type": next(iter(adapters.BUILTINS)),
-                                                     "home": "~/agent-home", "tags": ["local"]}}}}
-        raise ValueError(f"{path}: missing agents.instances, for example {json.dumps(example)}")
+        raise ValueError(f"{path}: missing agents.instances, for example {json.dumps(adapters.EXAMPLE)}")
     return result
 
 

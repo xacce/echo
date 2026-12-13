@@ -32,6 +32,7 @@ from pathlib import Path
 from . import adapters, process, selection
 from .adapters.common import Failure
 from .machine import Machine, Rejected, baseline, same_file
+from .polling import probe
 from .registry import Registry, tags
 
 
@@ -75,45 +76,6 @@ def normalize(config, root):
     if same_file(job.get("log"), job.get("prompt_file")):
         raise ValueError("log and prompt_file must be different files")
     return job
-
-
-def probe(registry, names, previous):
-    health, updates = {}, {}
-    for name in names:
-        inst, adapter = registry.instances[name], registry.adapters[name]
-        health[name] = ""
-        if inst["host"] != "local":
-            health[name] = "remote host unavailable"
-            continue
-        if not inst["_call"]["tools"] and not getattr(adapter, "supports_no_tools", True):
-            health[name] = f"{inst['type']} cannot disable all tools"
-            continue
-        old = previous.get(name)
-
-        def due(inst=inst, old=old):
-            return (not selection.matches(old, inst) or old.get("handoff_at") != inst["handoff_at"]
-                    or selection.stale(old, selection.now(), registry.poll_seconds, inst))
-
-        inst["_poll_due"] = due
-        stage = "health"
-        try:
-            if not adapter.health(inst):
-                health[name] = inst.get("_health_error", "CLI or account unavailable")
-                continue
-            if getattr(adapter, "modelless", False) or hasattr(adapter, "model_account"):
-                continue
-            stage = "limits"
-            if due():
-                updates[name] = selection.snapshot(adapter.limits(inst), selection.now(), inst)
-            record = updates.get(name, old)
-            if record:
-                inst.setdefault("_account", record["account"])
-                if (old and old.get("binding") == selection.binding(inst) and old.get("account") is not None
-                        and record["account"] is None):
-                    health[name] = "previous account could not be verified"
-        except (Exception, SystemExit) as e:
-            health[name] = f"{stage} failed ({type(e).__name__})"
-    return health, updates
 
 
 def execute(machine, key, info, choice, job, session, result):
@@ -210,6 +172,32 @@ def call(config, *, api=None):
     return invoke(config, api, api.unit.name)
 
 
+def prepare(api, registry, job, previous, session=None, *, exclude=()):
+    pairs = [pair for pair in registry.candidates(job, session) if pair[0] not in exclude]
+    names = dict.fromkeys(name for name, _ in pairs)
+    for name in names:
+        inst = registry.instances[name]
+        if session and any(inst[k] != session[k] for k in ("type", "home")):
+            raise Rejected("session instance changed type or home")
+        handler = adapters.session_binding(registry.adapters[name], inst)
+        if session and handler != session.get("handler"):
+            raise Rejected("session handler changed or cannot be verified")
+        inst.update(_api=api, _call=job, _spawn=process.spawn, _handler=handler)
+    health, updates = probe(registry, names, previous["limits"])
+    choice = selection.Selection(registry, pairs, health, session)
+    choice.poll_providers(previous, updates)
+    return choice, updates
+
+
+def reserve(api, job, info, source):
+    """Client-side handoff primitive. Use the same normalized job and call identity as admission."""
+    machine = Machine(api)
+    with machine.store.lock():
+        previous = machine.read()
+    choice, updates = prepare(api, Registry(api), job, previous, exclude={source})
+    return machine.reserve(choice, previous, updates, info)
+
+
 def invoke(config, api, caller):
     api = api.of("agents")
     job = normalize(config, api.project.root)
@@ -229,20 +217,8 @@ def invoke(config, api, caller):
         with machine.store.lock():
             session = machine.session(job.get("session"), owner)
             previous = machine.read()
-        pairs = list(registry.candidates(job, session))
-        names = dict.fromkeys(name for name, _ in pairs)
-        for name in names:
-            inst = registry.instances[name]
-            if session and any(inst[k] != session[k] for k in ("type", "home")):
-                raise Rejected("session instance changed type or home")
-            handler = adapters.session_binding(registry.adapters[name], inst)
-            if session and handler != session.get("handler"):
-                raise Rejected("session handler changed or cannot be verified")
-            inst.update(_api=api, _call=job, _spawn=process.spawn, _handler=handler)
-        health, updates = probe(registry, names, previous["limits"])
+        choice, updates = prepare(api, registry, job, previous, session)
         result["stage"] = "admission"
-        choice = selection.Selection(registry, pairs, health, session)
-        choice.poll_providers(previous, updates)
         with machine.admission(choice, previous, updates, info, job) as (chosen, free, key):
             if not chosen:
                 result.update(outcome="no_candidate", free_at=free)

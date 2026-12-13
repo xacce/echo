@@ -12,7 +12,7 @@ def tags(values, at):
     return values
 
 
-def settings(api):
+def settings(api, *, allow_empty=False):
     # The core merges local.configure with machine settings. Never execute an adapter supplied
     # by a checkout, or let different projects assign the same machine name to different homes.
     path = api.machine / "settings.json"
@@ -28,15 +28,18 @@ def settings(api):
     for key, prop in schema["properties"].items():
         if result[key] != machine.get(key, prop["default"]):
             raise ValueError(f"agents.{key}: configure only in {path}")
-    if not result["instances"]:
+    if not allow_empty and not result["instances"]:
         raise ValueError(f"{path}: missing agents.instances, for example {json.dumps(adapters.EXAMPLE)}")
     return result
 
 
 class Registry:
-    def __init__(self, api):
-        config = settings(api)
+    def __init__(self, api, *, config=None):
+        if config is None:
+            config = settings(api)
         self.poll_seconds = config["poll_seconds"]
+        self.active_poll_seconds = min(self.poll_seconds, config["active_poll_seconds"])
+        self.reserve_seconds = config["reserve_seconds"]
         self.retry_seconds = config["retry_seconds"]
         self.instances = {}
         self.adapters = {}

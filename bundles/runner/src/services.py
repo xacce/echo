@@ -11,6 +11,12 @@ from pathlib import Path
 RESTART_SECONDS = 60
 
 
+def broker(api, argv):
+    """The runner depends on agents, so the runner contributes its service."""
+    from echo_ext.agents.broker import serve
+    return serve(api.of("agents"))
+
+
 @dataclass
 class Service:
     name: str

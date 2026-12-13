@@ -806,6 +806,8 @@ class ExclusionProcessTests(RunnerProject, TestCase):
 class ServicesTests(RunnerProject, TestCase):
     """runner:services: the runner starts a unit's long process, starts it again a minute after it ended, stops it."""
 
+    tags = ("cpu-low", "disk-low")
+
     def test_started_restarted_after_a_minute_and_stopped(self):
         self.services = {"long": {"command": "svc", "args": ["wait"]}, "short": {"command": "svc", "args": ["go"]}}
         self.write_local()
@@ -814,8 +816,10 @@ class ServicesTests(RunnerProject, TestCase):
         logs.mkdir()
         events = []
         s = services.Services(self.p.api("runner"), logs, lambda kind, **f: events.append((kind, f.get("name"))))
+        self.addCleanup(s.stop)
         s.check()
-        self.assertEqual(sorted(events), [("service-started", "local:long"), ("service-started", "local:short")])
+        self.assertEqual(sorted(events), [("service-started", name)
+                                          for name in ("local:long", "local:short", "runner:broker")])
         s.items["local:short"].proc.wait(RUN_SECONDS)
         events.clear()
         s.check()

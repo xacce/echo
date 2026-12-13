@@ -66,6 +66,16 @@ def journal(api, argv):
         print(json.dumps(event))
 
 
+def registry(api, argv):
+    """Read the machine settings with schema validation and defaults in a fresh runtime."""
+    from .registry import settings
+    argparse.ArgumentParser(prog="agents registry").parse_args(argv)
+    try:
+        print(json.dumps(settings(api, allow_empty=True)))
+    except (ValueError, OSError) as exc:
+        raise api.EchoError(str(exc)) from exc
+
+
 def status(api, argv):
     """Machine limits, occupancy and reservations, without polling."""
     from .machine import Machine

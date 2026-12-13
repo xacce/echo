@@ -4,10 +4,10 @@
  "api": 2,
  "exports": {"modules": ["run", "session", "client"]},
  "commands": {"call": "cli:call", "batch": "cli:batch", "session": "session:session",
-              "journal": "cli:journal", "status": "cli:status"},
+              "journal": "cli:journal", "status": "cli:status", "recover": "cli:recover"},
  "data": {"calls": {"scope": "machine", "kind": "data", "format": 1}},
  "settings": {
-  "machine": ["instances", "models", "poll_seconds"],
+  "machine": ["instances", "models", "poll_seconds", "retry_seconds"],
   "schema": {
    "type": "object", "additionalProperties": false,
    "$defs": {
@@ -36,6 +36,7 @@
     }
    },
    "properties": {
+    "retry_seconds": {"type": "integer", "minimum": 1, "default": 900},
     "poll_seconds": {"type": "integer", "minimum": 1, "default": 300},
     "instances": {"type": "object", "default": {}, "propertyNames": {"$ref": "#/$defs/word"},
                   "additionalProperties": {"$ref": "#/$defs/instance"}},

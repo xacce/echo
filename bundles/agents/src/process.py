@@ -2,14 +2,44 @@
 import os
 import signal
 import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 
 
+TIMEOUT_CODE = 124
+JOBS = ("task", "tool")
+
+
+def job_kind(job: dict) -> str:
+    """`task` (a runner task session) or `tool` (a helper call)."""
+    kind = job.get("job") or "tool"
+    if kind not in JOBS:
+        raise ValueError(f"job {kind!r}: expected one of {', '.join(JOBS)}")
+    return "tool" if job.get("tools") is False else kind
+
+
+def worktree(api, cwd, *, strict=True):
+    top = api.git("rev-parse", "--show-toplevel", cwd=Path(cwd), check=False)
+    if top or not strict:
+        return top or None
+    # In a repository a failed lookup (including an unsafe or damaged worktree)
+    # must not silently redirect the command to the caller's checkout.
+    for folder in (Path(cwd), *Path(cwd).parents):
+        if (folder / ".git").exists() or ((folder / "HEAD").is_file() and (folder / "objects").is_dir()):
+            return api.git("rev-parse", "--show-toplevel", cwd=Path(cwd))
+    return None
+
+
 def spawn(argv, cwd, out, env, stdin, started=None):
+    if started and os.name == "nt":
+        argv = [sys.executable, "-I", str(Path(__file__).with_name("windows_job.py")), *argv]
     proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
                             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,
                             encoding="utf-8", errors="replace", start_new_session=os.name != "nt")
+    if os.name != "nt":
+        proc.echo_group = proc.pid
     if started:
         try:
             started(proc)
@@ -76,11 +106,58 @@ def birth(pid):
     return "unknown"
 
 
+def group(proc):
+    if os.name == "nt":
+        return None
+    if hasattr(proc, "echo_group"):
+        return proc.echo_group
+    try:
+        if os.getpgid(proc.pid) == proc.pid:
+            return proc.pid
+    except ProcessLookupError:
+        pass
+    return None
+
+
+def group_alive(pgid):
+    if not pgid:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # A group can contain only zombies after the wrapper exits.
+    try:
+        rows = subprocess.check_output(["ps", "-A", "-o", "pgid=,stat="], text=True)
+        return any(int(g) == pgid and not status.startswith("Z") for g, status in
+                   (row.split() for row in rows.splitlines()))
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return True
+
+
+def wait(proc, deadline):
+    pgid = group(proc)
+    code = proc.wait(timeout=max(0, deadline - time.monotonic()) if deadline else None)
+    while group_alive(pgid):
+        if deadline and time.monotonic() >= deadline:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            return TIMEOUT_CODE
+        time.sleep(.05)
+    return code
+
+
 def running(record):
     if not record.get("pid"):
         return False
     current = birth(record["pid"])
-    return current is not None and (current == "unknown" or record["birth"] in (current, "unknown"))
+    if current is None:
+        return group_alive(record.get("pgid"))
+    return current == "unknown" or record["birth"] in (current, "unknown")
 
 
 def _stop_descendants(pid):

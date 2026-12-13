@@ -37,6 +37,7 @@ class Registry:
     def __init__(self, api):
         config = settings(api)
         self.poll_seconds = config["poll_seconds"]
+        self.retry_seconds = config["retry_seconds"]
         self.instances = {}
         self.adapters = {}
         self.models = config["models"]

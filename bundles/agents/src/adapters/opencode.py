@@ -11,6 +11,9 @@ from . import common
 from .common import events, export, launch, probe
 
 
+supports_no_tools = False
+
+
 def env(inst):
     return common.environment(inst, {"XDG_DATA_HOME": inst["home"],
                                      "OPENCODE_DB": str(Path(inst["home"]) / "opencode/opencode.db")},
@@ -27,24 +30,23 @@ def health(inst):
     for provider in data:
         for connection in provider.get("connections", []):
             if connection.get("active", True):
-                account = {"provider": provider.get("id"), "label": connection.get("label")}
-                if connection.get("id"):
-                    account["id"] = connection["id"]
-                active.append(account)
-    active.sort(key=lambda account: json.dumps(account, sort_keys=True))
-    inst["_account"] = active
+                active.append({"provider": provider["id"], "id": connection.get("id")})
+    inst["_connections"] = active
     return bool(active)
 
 
 def model_account(inst, model):
     provider, sep, _ = model["model"].partition("/")
-    available = [a for a in inst["_account"] if not sep or a["provider"] == provider]
-    return available or None
+    available = [a for a in inst["_connections"] if not sep or a["provider"] == provider]
+    if not available:
+        return None, "model provider unavailable"
+    if len(available) != 1:
+        return None, "ambiguous provider connections"
+    # Without a stable connection id a fresh call is possible, but resume cannot prove identity.
+    return available[0], ""
 
 
 def limits(inst):
-    if "_account" not in inst:
-        health(inst)
     return {"remaining": None, "resets_at": None, "source": "opencode auth list", "account": inst.get("_account")}
 
 
@@ -52,7 +54,9 @@ def start(inst, model, call, session=None):
     sid = session or "ses_echo" + uuid.uuid4().hex
     target = model["model"] + ("#" + model["effort"] if model.get("effort") else "")
     argv = ["opencode", "run", "--standalone", "-m", target, "--session", sid]
-    argv += ["--auto"] if call["tools"] else ["--format", "json"]
+    if not call["tools"]:
+        raise ValueError("opencode run cannot disable all tools")
+    argv += ["--auto", "--format", "json"]
     # A .cmd shim cannot carry a multiline prompt. Never derive the filename from the log.
     text = common.prompt(inst, call, session, include_context=True)
     fd, path = tempfile.mkstemp(dir=Path(call["log"]).parent, prefix="echo-", suffix=".task.md")
@@ -69,6 +73,8 @@ def resume(inst, model, session, message):
 
 def classify(inst, log, code):
     def error_of(event):
+        if event.get("type") == "step_finish" and (event.get("part") or {}).get("reason") == "stop" and not code:
+            return ""
         if event.get("type") in ("error", "session.error"):
             return event.get("error") or event.get("message") or "request failed"
 
@@ -95,4 +101,32 @@ def safe_point(inst, session):
 
 
 def spend(inst, session, since, until):
-    return None
+    return read_spend(Path(env(inst)["OPENCODE_DB"]), session, since, until)
+
+
+def read_spend(db, session, since, until):
+    t0, t1, out = common.spend_window(since, until)
+    if not db.exists():
+        return None
+    try:
+        c = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = c.execute("SELECT data FROM session_message WHERE session_id=? AND type='assistant' AND "
+                             "time_created>=? AND time_created<=?",
+                             (session, int(t0.timestamp() * 1000), int(t1.timestamp() * 1000))).fetchall()
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return None
+    for (data,) in rows:
+        d = json.loads(data)
+        tokens = d.get("tokens") or {}
+        cache = tokens.get("cache") or {}
+        for k, v in (("input", tokens.get("input")), ("output", tokens.get("output")),
+                     ("reasoning", tokens.get("reasoning")), ("cache_read", cache.get("read")),
+                     ("cache_write", cache.get("write"))):
+            out[k] += v or 0
+        if d.get("cost") is not None:
+            out["cost"] = (out["cost"] or 0) + d["cost"]
+        out["messages"] += 1
+    return out

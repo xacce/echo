@@ -11,6 +11,13 @@ The result names the registry model. Pass session back with the same project and
 and a new message to continue. With no available instance, free_at is the earliest
 known release in UTC, or null. Unknown quota ranks after known quota at equal model
 priority. The CLI exit code is the result's code.
+
+Claude supports tools=false. Codex exec and OpenCode run cannot guarantee this mode,
+so these pairs are rejected. OpenCode uses one active connection of the model's provider.
+Without a connection id it can start a session, but cannot verify it for resume.
+After a limit with no reset time one call may try again after retry_seconds (default 900).
+Use agents status to check occupancy. If a client disappeared before registering a PID,
+verify that its tree is gone before running agents recover CALL_ID as owner.
 """
 import json
 import math
@@ -22,7 +29,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import process, run, selection
+from . import process, selection
 from .machine import Machine, Rejected, baseline, same_file
 from .registry import Registry, tags
 
@@ -47,7 +54,7 @@ def normalize(config, root):
         raise ValueError("task: expected an integer")
     if type(job["tools"]) is not bool:
         raise ValueError("tools: expected true or false")
-    job["job"] = run.job_kind(job)
+    job["job"] = process.job_kind(job)
     if not isinstance(job["env"], dict) or not all(isinstance(k, str) and isinstance(v, str)
                                                    for k, v in job["env"].items()):
         raise ValueError("env: expected an object of strings")
@@ -77,19 +84,26 @@ def probe(registry, names, previous):
         if inst["host"] != "local":
             health[name] = "remote host unavailable"
             continue
+        if not inst["_call"]["tools"] and not getattr(adapter, "supports_no_tools", True):
+            health[name] = f"{inst['type']} cannot disable all tools"
+            continue
         old = previous.get(name)
 
         def due(inst=inst, old=old):
             return (not selection.matches(old, inst) or old.get("handoff_at") != inst["handoff_at"]
-                    or selection.stale(old, selection.now(), registry.poll_seconds))
+                    or selection.stale(old, selection.now(), registry.poll_seconds, inst))
 
         inst["_poll_due"] = due
         stage = "health"
         try:
             if not adapter.health(inst):
-                health[name] = "CLI or account unavailable"
+                health[name] = inst.get("_health_error", "CLI or account unavailable")
                 continue
-            if getattr(adapter, "modelless", False):
+            if getattr(adapter, "modelless", False) or hasattr(adapter, "model_account"):
+                continue
+            if (old and old.get("binding") == selection.binding(inst) and old.get("account") is not None
+                    and "_account" in inst and inst["_account"] is None):
+                health[name] = "previous account could not be verified"
                 continue
             stage = "limits"
             if due():
@@ -102,13 +116,19 @@ def probe(registry, names, previous):
     return health, updates
 
 
-def execute(machine, key, info, registry, pairs, health, job, session, result):
-    inst = registry.instances[result["instance"]]
+def execute(machine, key, info, choice, job, session, result):
+    registry = choice.registry
+    inst = choice.candidates[result["instance"], result["model"]].inst
     adapter = registry.adapters[result["instance"]]
     model = registry.models[result["model"]]["runs_on"][inst["type"]] if result["model"] else None
     log = job["log"]
     result["stage"] = "baseline"
     base = session["baseline"] if session else baseline(inst["_api"], Path(job["cwd"]))
+    if inst["type"] == "script":
+        top = process.worktree(inst["_api"], job["cwd"]) if session else base["root"]
+        inst["_root"] = top or str(inst["_api"].project.root)
+        with machine.store.lock():
+            machine.event("worktree", **info, root=inst["_root"], in_git=bool(top))
     result["stage"] = "resume" if session else "start"
     Path(log).parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + job["timeout"] if job.get("timeout") else None
@@ -136,10 +156,10 @@ def execute(machine, key, info, registry, pairs, health, job, session, result):
         result["hops"].append(inst["name"])
         result["stage"] = "wait"
         try:
-            code = proc.wait(timeout=max(0, deadline - time.monotonic()) if deadline else None)
+            code = process.wait(proc, deadline)
         except subprocess.TimeoutExpired:
             process.stop(proc)
-            code = run.TIMEOUT_CODE
+            code = process.TIMEOUT_CODE
     finally:
         if child is not None and child.poll() is None:
             process.stop(child)
@@ -167,10 +187,13 @@ def execute(machine, key, info, registry, pairs, health, job, session, result):
     if kind == "limit":
         observed = {**(observed or {}), "remaining": 0, "source": "exit",
                     "resets_at": (observed or {}).get("resets_at") or classification.get("resets_at")}
-    free = machine.finish(key, info, registry, pairs, health, kind, observed)
+    success = code == 0 and kind == "other" and not classification.get("failed")
+    if classification.get("failed"):
+        result["reason"] = "CLI reported failure or an incomplete result"
+    free = machine.finish(key, info, choice, kind, observed, success=success)
     if kind == "limit":
         result.update(outcome="limited_wait", free_at=free)
-    elif code == 0 and kind == "other" and not classification.get("failed"):
+    elif success:
         if not job["tools"]:
             result["stage"] = "reply"
             result["reply"] = adapter.reply(inst, log)
@@ -194,6 +217,7 @@ def invoke(config, api, caller):
              "unit": caller if job.get("task") is None else None}
     info = {**owner, "call": uuid.uuid4().hex, "session": job.get("session") or uuid.uuid4().hex}
     job["log"] = job.get("log") or str(machine.store.path / "logs" / (info["call"] + ".log"))
+    machine.check_log(job["log"])
     result = {"code": 1, "instance": None, "type": None, "model": None, "session": job.get("session"),
               "log": job["log"], "outcome": "failed", "hops": [], "stage": "registry"}
     with machine.store.lock():
@@ -203,21 +227,18 @@ def invoke(config, api, caller):
         result["stage"] = "session"
         with machine.store.lock():
             session = machine.session(job.get("session"), owner)
-            previous = machine.read()["limits"]
+            previous = machine.read()
         pairs = list(registry.candidates(job, session))
         names = dict.fromkeys(name for name, _ in pairs)
         for name in names:
             inst = registry.instances[name]
             if session and any(inst[k] != session[k] for k in ("type", "home")):
                 raise Rejected("session instance changed type or home")
-            inst.update(_api=api, _call=job)
-        health, updates = probe(registry, names, previous)
-        if session and names and session.get("account") is not None:
-            inst = registry.instances[session["instance"]]
-            if not health[inst["name"]] and session["account"] != inst.get("_account"):
-                raise Rejected("session account changed")
+            inst.update(_api=api, _call=job, _spawn=process.spawn)
+        health, updates = probe(registry, names, previous["limits"])
         result["stage"] = "admission"
-        with machine.admission(registry, pairs, health, previous, updates, info, job) as (chosen, free, key):
+        choice = selection.Selection(registry, pairs, health, session)
+        with machine.admission(choice, previous, updates, info, job) as (chosen, free, key):
             if not chosen:
                 result.update(outcome="no_candidate", free_at=free)
                 del result["stage"]
@@ -225,7 +246,7 @@ def invoke(config, api, caller):
                 name, model = chosen
                 result.update(instance=name, type=registry.instances[name]["type"], model=model)
                 try:
-                    execute(machine, key, info, registry, pairs, health, job, session, result)
+                    execute(machine, key, info, choice, job, session, result)
                 except (Exception, SystemExit) as e:
                     result.update(code=result["code"] or 1, error=type(e).__name__)
         return result

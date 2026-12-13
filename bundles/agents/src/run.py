@@ -51,30 +51,24 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 from echo import api as echo_api
 
-from .process import spawn
+from .adapters import claude, codex, opencode, tools
+from .adapters.common import SPEND_KEYS
+from .adapters.tools import APPX, LIMIT_RE, MONTHS, NETWORK_RE, appx_roots, network_error, usage_limit
+from .process import JOBS, TIMEOUT_CODE, job_kind, spawn, worktree
 from .session import INDEX_ENV, JOB_ENV, context
 
 BACKENDS = ("claude", "codex", "opencode", "script")
 LOCAL = ("ollama", "lmstudio")  # codex's local providers: a model `ollama/NAME` runs on the machine
 SESSION_BACKENDS = BACKENDS
-TIMEOUT_CODE, MISSING_CODE = 124, 127
-JOBS = ("task", "tool")
+MISSING_CODE = 127
 PROMPT_INDEX = ("codex", "opencode")  # backends whose task prompt carries the index
 IGNORED_CHANGES = ("_echo/data/",)  # echo's own data: units write it, an agent's echo commands may
 KEPT_ENV = ("ECHO_BUILD", "ECHO_HOME")  # the set the caller runs on: the agent's echo calls stay on it
-
-
-def job_kind(job: dict) -> str:
-    """`task` (a runner task session) or `tool` (a helper call)."""
-    kind = job.get("job") or "tool"
-    if kind not in JOBS:
-        raise ValueError(f"job {kind!r}: expected one of {', '.join(JOBS)}")
-    return "tool" if job.get("tools") is False else kind
 
 
 def prompt_index(api, job: dict) -> tuple[str, str]:
@@ -142,7 +136,7 @@ def script_argv(api, job: dict) -> list[str]:
     if len(words) < 2:
         raise ValueError(f"script model {job['model']!r}: expected `<unit> <command> [arg ...]`")
     unit, cmd, args = words[0], words[1], words[2:]
-    top = api.git("rev-parse", "--show-toplevel", cwd=Path(job["cwd"]), check=False) if job.get("cwd") else ""
+    top = worktree(api, job["cwd"], strict=False) if job.get("cwd") else ""
     if top:
         try:
             return api.command(unit, cmd, args, build=job.get("build"), root=top)
@@ -224,92 +218,21 @@ def chat_file(job: dict) -> Path | None:
     return Path(job["log"]) if job.get("log") else None
 
 
-SPEND_KEYS = ("input", "output", "reasoning", "cache_read", "cache_write")
-
-
 def spend(backend: str, session: str | None, chat: Path | str | None, since: str, until: str | None = None) -> dict | None:
     """What the session spent between `since` and `until` (ISO times; until: now): {input, output, reasoning,
     cache_read, cache_write, messages, cost}; cost is None when the agent reports none (claude's transcript holds
     no cost). From claude's transcript (each message's usage once: a message is written again per content block),
     codex's (each turn's `last_token_usage`; its input counts the cached part, which goes to cache_read) or
     opencode's database. None for script, or when the source is missing."""
-    t0 = datetime.fromisoformat(since)
-    t1 = datetime.fromisoformat(until) if until else datetime.now(timezone.utc)
-    out = dict.fromkeys(SPEND_KEYS, 0) | {"messages": 0, "cost": None}
     if backend == "opencode" and session:
-        db = opencode_db()
-        if not db.exists():
-            return None
-        try:
-            c = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=5)
-            try:
-                rows = c.execute("SELECT data FROM session_message WHERE session_id=? AND type='assistant' AND "
-                                 "time_created>=? AND time_created<=?",
-                                 (session, int(t0.timestamp() * 1000), int(t1.timestamp() * 1000))).fetchall()
-            finally:
-                c.close()
-        except sqlite3.Error:
-            return None
-        for (data,) in rows:
-            d = json.loads(data)
-            tokens = d.get("tokens") or {}
-            cache = tokens.get("cache") or {}
-            for k, v in (("input", tokens.get("input")), ("output", tokens.get("output")),
-                         ("reasoning", tokens.get("reasoning")), ("cache_read", cache.get("read")),
-                         ("cache_write", cache.get("write"))):
-                out[k] += v or 0
-            if d.get("cost") is not None:
-                out["cost"] = (out["cost"] or 0) + d["cost"]
-            out["messages"] += 1
-        return out
+        return opencode.read_spend(opencode_db(), session, since, until)
     if backend not in ("claude", "codex") or not chat or not Path(chat).exists():
         return None
-    if backend == "codex":
-        return codex_spend(Path(chat), t0, t1, out)
-    seen: dict[str, dict] = {}
-    for line in Path(chat).read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        msg = e.get("message") if isinstance(e, dict) and e.get("type") == "assistant" else None
-        if not isinstance(msg, dict) or not msg.get("usage") or not e.get("timestamp"):
-            continue
-        if t0 <= datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")) <= t1:
-            seen[msg.get("id") or str(len(seen))] = {**msg["usage"], "_cost": e.get("costUSD")}
-    for u in seen.values():
-        out["input"] += u.get("input_tokens") or 0
-        out["output"] += u.get("output_tokens") or 0
-        out["reasoning"] += (u.get("output_tokens_details") or {}).get("thinking_tokens") or 0
-        out["cache_read"] += u.get("cache_read_input_tokens") or 0
-        out["cache_write"] += u.get("cache_creation_input_tokens") or 0
-        if u["_cost"] is not None:
-            out["cost"] = (out["cost"] or 0) + u["_cost"]
-    out["messages"] = len(seen)
-    return out
+    reader = claude.read_spend if backend == "claude" else codex.read_spend
+    return reader(Path(chat), since, until)
 
 
-def codex_spend(chat: Path, t0: datetime, t1: datetime, out: dict) -> dict:
-    """The spend of codex's transcript between t0 and t1: a `token_count` event per turn."""
-    for line in chat.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        payload = e.get("payload") if isinstance(e, dict) else None
-        if not isinstance(payload, dict) or payload.get("type") != "token_count" or not e.get("timestamp"):
-            continue
-        u = (payload.get("info") or {}).get("last_token_usage")
-        if not u or not t0 <= datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")) <= t1:
-            continue
-        cached = u.get("cached_input_tokens") or 0
-        out["input"] += (u.get("input_tokens") or 0) - cached
-        out["cache_read"] += cached
-        out["cache_write"] += u.get("cache_write_input_tokens") or 0
-        out["output"] += u.get("output_tokens") or 0
-        out["reasoning"] += u.get("reasoning_output_tokens") or 0
-        out["messages"] += 1
-    return out
+codex_spend = codex.codex_spend
 
 
 CALLS = ("function_call", "custom_tool_call", "local_shell_call")  # codex transcript items
@@ -367,106 +290,8 @@ def _opencode_running(session: str) -> str | None:
     return datetime.fromtimestamp(min(times) / 1000, timezone.utc).isoformat(timespec="seconds")
 
 
-LIMIT_RE = re.compile(r"hit your (?:\w+[ -])?limit|usage limit|limit reached|rate.?limit|too many requests|\b429\b"
-                      r"|quota|insufficient.balance|out of (?:credits|tokens)", re.I)
-MONTHS = {m: i + 1 for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
-                                          "nov", "dec"))}
-
-
-NETWORK_RE = re.compile(r"ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|socket hang up|fetch failed"
-                        r"|connection (?:reset|refused|closed|error)|network error|timed? ?out|overloaded"
-                        r"|\b(?:500|502|503|504|529)\b", re.I)
-
-
-def network_error(text: str) -> bool:
-    """The agent's output ends with a network error (connection reset, timeout, the provider's 5xx): the run broke,
-    not the task."""
-    return NETWORK_RE.search(text[-2000:]) is not None
-
-
-def usage_limit(text: str, pause_minutes: float = 15, now: datetime | None = None) -> datetime | None:
-    """When an agent's output ends with its account's usage limit: the time the limit resets (UTC), read from the
-    message, else `pause_minutes` from now. None when the output says nothing about a limit. Messages: claude
-    `You've hit your session limit · resets 2:40pm (Europe/Moscow)`, `... resets Dec 12, 2pm (...)`,
-    `Claude AI usage limit reached|<epoch>`; codex `... try again in 1 hour 5 minutes` / `try again at 3:05 PM`;
-    opencode: its provider's rate limit or quota error."""
-    tail = text[-4000:]
-    hit = None
-    for hit in LIMIT_RE.finditer(tail):
-        pass
-    if hit is None:
-        return None
-    after = tail[hit.start():]
-    now = now or datetime.now(timezone.utc)
-    m = re.search(r"\|(\d{10})\b", after)
-    if m:
-        return datetime.fromtimestamp(int(m.group(1)), timezone.utc)
-    m = re.search(r"in ((?:\d+\s*(?:days?|d|hours?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,and]*)+)", after, re.I)
-    if m:
-        secs = {"d": 86400, "h": 3600, "m": 60, "s": 1}
-        n = sum(int(v) * secs[u[0].lower()] for v, u in re.findall(r"(\d+)\s*([a-z]+)", m.group(1), re.I))
-        return now + timedelta(seconds=n)
-    m = re.search(r"(?:resets?|again) (?:at |on )?(?:([a-z]{3})[a-z]* (\d{1,2}),? (?:at )?)?(\d{1,2})(?::(\d{2}))?"
-                  r"\s*([ap]\.?m\.?)?(?:\s*\(([^)]+)\))?", after, re.I)
-    if m:
-        mon, day, hour, minute, ampm, zone = m.groups()
-        hour, minute = int(hour), int(minute or 0)
-        if ampm:
-            hour = hour % 12 + (12 if ampm[0].lower() == "p" else 0)
-        tz = None
-        if zone:
-            try:
-                from zoneinfo import ZoneInfo
-                tz = ZoneInfo(zone.strip())
-            except Exception:
-                tz = None  # no tz database here (Windows without tzdata): the machine's own zone
-        local = now.astimezone(tz) if tz else now.astimezone()
-        if hour < 24 and minute < 60:
-            at = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if mon and mon.lower() in MONTHS:
-                at = at.replace(month=MONTHS[mon.lower()], day=int(day))
-                if at <= local:
-                    at = at.replace(year=at.year + 1)
-            elif at <= local:
-                at += timedelta(days=1)
-            return at.astimezone(timezone.utc)
-    return now + timedelta(minutes=pause_minutes)
-
-
-APPX = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
-
-
-def appx_roots(family: str) -> list[Path]:
-    """The folders of the installed Store packages whose name starts with `family` (Windows): the WindowsApps folder
-    itself cannot be listed, the user's package registry names them."""
-    import winreg
-    roots = []
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPX) as packages:
-            for i in range(winreg.QueryInfoKey(packages)[0]):
-                name = winreg.EnumKey(packages, i)
-                if name.startswith(family + "_"):
-                    with winreg.OpenKey(packages, name) as package:
-                        roots.append(Path(winreg.QueryValueEx(package, "PackageRootFolder")[0]))
-    except OSError:
-        return []
-    return roots
-
-
 def find_exe(name: str) -> str | None:
-    """The CLI's path: on PATH, else the newest of where the codex or opencode desktop app keeps it on Windows (the
-    codex app updates its own copy in its Store package; an older copy may stay in LOCALAPPDATA)."""
-    exe = shutil.which(name)
-    if exe or os.name != "nt":
-        return exe
-    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    found = []
-    if name == "codex":
-        found = glob.glob(str(local / "OpenAI" / "Codex" / "bin" / "*" / "codex.exe"))
-        found += [str(p) for r in appx_roots("OpenAI.Codex") if (p := r / "app" / "resources" / "codex.exe").exists()]
-    elif name == "opencode":
-        found = glob.glob(str(local / "Programs" / "ai.opencode.desktop" / "resources" / "opencode-cli.exe"))
-    return max(found, key=os.path.getmtime) if found else None
+    return tools.find_exe(name, appx_roots)
 
 
 def _kill_tree(p: subprocess.Popen) -> None:

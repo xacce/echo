@@ -82,10 +82,24 @@ def status(api, argv):
         machine.prune(state, now())
         machine.save(state)
     print(json.dumps({name: {"limits": effective(state["limits"].get(name), inst, now()) or None,
+                             "provider_limits": {p: effective(record, inst, now()) or None
+                                                 for p, record in state.get("providers", {}).get(name, {}).items()},
                              "max_parallel": inst["max_parallel"],
                              "active": [r for r in state["active"].values() if r["instance"] == name],
                              "reservation": state["reservations"].get(name)}
                       for name, inst in registry.instances.items()}, indent=1))
+
+
+def recover(api, argv):
+    """Release an unconfirmed start after the owner has checked for surviving processes."""
+    from .machine import Machine, Rejected
+    parser = argparse.ArgumentParser(prog="agents recover")
+    parser.add_argument("call")
+    args = parser.parse_args(argv)
+    try:
+        Machine(api).recover(args.call, api.owner_confirm)
+    except (Rejected, api.Busy) as exc:
+        raise api.EchoError(str(exc)) from exc
 
 
 def batch(api, argv) -> int:

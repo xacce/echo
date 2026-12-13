@@ -25,7 +25,7 @@ def same_file(a, b):
 
 
 def baseline(api, cwd):
-    root = api.git("rev-parse", "--show-toplevel", cwd=cwd, check=False)
+    root = process.worktree(api, cwd)
     if not root:
         return {"root": None, "head": None, "status": None}
     head = api.git("rev-parse", "--verify", "HEAD", cwd=cwd, check=False)
@@ -37,6 +37,14 @@ class Machine:
     def __init__(self, api):
         self.store = api.store("calls")
         self.busy = api.Busy
+
+    def check_log(self, log):
+        root = self.store.path.resolve()
+        path = Path(log).resolve()
+        if path.is_relative_to(root) and not path.is_relative_to(root / "logs"):
+            raise Rejected("log must be outside the machine store or under its logs directory")
+        if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+            raise Rejected("log must be a regular file without hard links")
 
     def event(self, event, **fields):
         """Under the store lock."""
@@ -91,6 +99,28 @@ class Machine:
             except self.busy:
                 pass
 
+    def recover(self, call, confirm):
+        """Only the owner can disambiguate a lost launch with no registered process."""
+        with self.store.lock():
+            state = self.read()
+            self.prune(state, selection.now())
+            self.save(state)
+            found = next(((k, a) for k, a in state["active"].items()
+                          if a["call"] == call and a.get("unconfirmed")), None)
+        if not found:
+            raise Rejected("no unconfirmed launch for this call")
+        key, item = found
+        if not confirm([f"Release {item['instance']} for call {call}?", f"Log: {item['log']}",
+                        "Continue only after verifying that the agent and its children have stopped."]):
+            raise Rejected("owner declined recovery")
+        with self.store.lock(), self.store.lock(key=key, wait=0):
+            state = self.read()
+            if state["active"].get(key) != item:
+                raise Rejected("call changed during recovery")
+            del state["active"][key]
+            self.event("recovered", **item)
+            self.save(state)
+
     def launching(self, key):
         with self.store.lock():
             state = self.read()
@@ -100,33 +130,47 @@ class Machine:
     def started(self, key, proc):
         with self.store.lock():
             state = self.read()
-            state["active"][key].update(pid=proc.pid, birth=process.birth(proc.pid), launching=False)
+            state["active"][key].update(pid=proc.pid, birth=process.birth(proc.pid), pgid=process.group(proc),
+                                        launching=False)
             self.save(state)
 
     @staticmethod
-    def merge_polls(state, registry, previous, updates, when):
-        for name, record in updates.items():
-            inst = registry.instances[name]
-            current = state["limits"].get(name)
-            if current == previous.get(name):
-                state["limits"][name] = selection.merge(current, record, inst, when, poll=True)
-            elif not selection.matches(current, inst):
-                raise Rejected("account changed while polling")
+    def merge_polls(state, choice, previous, updates, when):
+        seen = set()
+        for candidate in choice.candidates.values():
+            name, inst = candidate.name, candidate.inst
+            key = name, candidate.provider
+            if candidate.problem or not candidate.model or key in seen:
+                continue
+            seen.add(key)
+            current = candidate.read(state)
+            if current != candidate.read(previous):
+                if not selection.matches(current, inst):
+                    raise Rejected("account changed while polling")
+                continue
+            record = updates.get(name)
+            if candidate.provider and not selection.matches(current, inst):
+                record = selection.snapshot(choice.registry.adapters[name].limits(inst), when, inst)
+            if record:
+                candidate.write(state, selection.merge(current, record, inst, when, poll=True))
+            record = candidate.read(state)
+            if not selection.matches(record, inst):
+                raise Rejected("account changed before launch")
+            if record.get("exhausted") and not record.get("resets_at") and not record.get("retry_at"):
+                # Older records predate the one-at-a-time recovery probe.
+                start = selection.timestamp(record["checked_at"])
+                record["retry_at"] = selection.retry_time(start, choice.registry.retry_seconds)
 
     @contextmanager
-    def admission(self, registry, pairs, health, previous, updates, info, job):
+    def admission(self, choice, previous, updates, info, job):
         with ExitStack() as locks:
             with self.store.lock():
+                self.check_log(job["log"])
                 when = selection.now()
                 state = self.read()
                 self.prune(state, when)
-                self.merge_polls(state, registry, previous, updates, when)
-                for name, _ in pairs:
-                    record = state["limits"].get(name)
-                    if record != previous.get(name) and name not in updates and not health[name]:
-                        if not selection.matches(record, registry.instances[name]):
-                            raise Rejected("account changed before launch")
-                options, rows, free = selection.choose(registry, pairs, health, state, info, info["session"], when)
+                self.merge_polls(state, choice, previous, updates, when)
+                options, rows, free = choice.choose(state, info, when)
                 chosen = options[0] if options else None
                 key = None
                 if chosen:
@@ -141,9 +185,12 @@ class Machine:
                         index += 1
                     key = f"{prefix}-{index}"
                     locks.enter_context(self.store.lock(key=key, wait=0))
-                    account = next(r["account"] for r in rows if (r["instance"], r["model"]) == chosen)
-                    state["active"][key] = {**info, "instance": name, "model": model, "account": account,
-                                            "limit_account": state["limits"].get(name, {}).get("account"),
+                    candidate = choice.candidates[chosen]
+                    limits = candidate.read(state) or {}
+                    row = next(r for r in rows if (r["instance"], r["model"]) == chosen)
+                    state["active"][key] = {**info, "instance": name, "model": model, "account": row["account"],
+                                            "provider": candidate.provider, "limit_account": limits.get("account"),
+                                            "trial": limits.get("retry_at") if row["trial"] else None,
                                             "log": job["log"], "prompt_file": job.get("prompt_file")}
                 self.event("selection", **info, candidates=rows, chosen=chosen, free_at=None if chosen else free)
                 self.save(state)
@@ -153,11 +200,12 @@ class Machine:
                 if key:
                     with self.store.lock():
                         state = self.read()
-                        state["active"].pop(key, None)
+                        if not process.running(state["active"][key]):
+                            del state["active"][key]
                         self.save(state)
                         locks.close()
 
-    def finish(self, key, info, registry, pairs, health, kind, observed):
+    def finish(self, key, info, choice, kind, observed, *, success=False):
         """Merge the exit and compute the wait from the same snapshot, excluding our own slot."""
         with self.store.lock():
             state = self.read()
@@ -165,27 +213,30 @@ class Machine:
             self.prune(state, when)
             active = state["active"].pop(key)
             name = active["instance"]
-            inst = registry.instances[name]
-            current = state["limits"].get(name)
-            if observed and observed.get("remaining") is not None:
+            candidate = choice.candidates[name, active["model"]]
+            inst = candidate.inst
+            current = candidate.read(state)
+            if (observed and observed.get("remaining") is not None) or active.get("trial"):
                 update = selection.snapshot(observed, when, inst)
                 if update["account"] is None:
                     update["account"] = active["limit_account"]
-                update["exhausted"] = kind == "limit"
                 if (selection.matches(current, inst)
                         and current.get("account") == active["limit_account"] == update["account"]):
-                    state["limits"][name] = selection.merge(current, update, inst, when, poll=False)
+                    record = selection.after_exit(current, update, inst, when, kind, success,
+                                                  active.get("trial"), choice.registry.retry_seconds)
+                    candidate.write(state, record)
                 else:
                     self.event("stale_exit", **info, instance=name, reason="account changed")
             free = None
             if kind == "limit":
-                options, _, free = selection.choose(registry, pairs, health, state, info, info["session"], when)
+                options, _, free = choice.choose(state, info, when)
                 if options:
                     free = when.isoformat()
             self.event("classification", **info, kind=kind, resets_at=(observed or {}).get("resets_at"), free_at=free)
             state["active"][key] = active
             self.save(state)
             return free
+
 
     def journal(self, project, task, count):
         path = self.store.path / "journal.jsonl"
@@ -194,7 +245,7 @@ class Machine:
                 return []
             size = path.stat().st_size
         recent = {}
-        reservations = deque(maxlen=count)
+        standalone = deque(maxlen=count)
         with path.open("rb") as stream:
             while stream.tell() < size:
                 pos = stream.tell()
@@ -202,8 +253,8 @@ class Machine:
                 if task is not None and (row.get("task") != task or row.get("project") != project):
                     continue
                 key = row.get("call")
-                if row["event"] == "reservation_expired" and key not in recent:
-                    reservations.append((pos, row))
+                if row["event"] in ("reservation_expired", "recovered", "unconfirmed_start") and key not in recent:
+                    standalone.append((pos, row))
                 if row["event"] == "call":
                     recent[key] = []
                     if len(recent) > count:
@@ -211,4 +262,4 @@ class Machine:
                 if key in recent:
                     recent[key].append((pos, row))
         records = [item for group in recent.values() for item in group]
-        return [row for _, row in sorted([*records, *reservations])]
+        return [row for _, row in sorted([*records, *standalone])]

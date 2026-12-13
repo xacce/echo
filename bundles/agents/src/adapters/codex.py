@@ -4,15 +4,15 @@ import os
 import subprocess
 import threading
 import time
-from functools import partial
+from pathlib import Path
+from datetime import datetime
 
-from .. import process, run
-from . import common
+from .. import process
+from . import common, tools
 from .common import events, export, launch, limits_for, probe
 
 PATTERN = "sessions/*/*/*/rollout-*-{}.jsonl"
-spend = partial(common.spend, PATTERN)
-
+supports_no_tools = False
 
 def env(inst):
     return common.environment(inst, {"CODEX_HOME": inst["home"]}, prefixes=("CODEX_", "OPENAI_"))
@@ -22,8 +22,19 @@ def health(inst):
     if probe(inst, env(inst), "login", "status") is None:
         return False
     # Read identity on every check, request quota on this connection only when needed.
-    inst["_limits"] = read_limits(inst)
+    inst["_account"] = None
+    try:
+        inst["_limits"] = read_limits(inst)
+    except Unsupported:
+        inst["_limits"] = None
+    except (OSError, EOFError, ValueError):
+        inst["_health_error"] = "codex app-server check failed"
+        return False
     return True
+
+
+class Unsupported(Exception):
+    """The server explicitly reports method not found."""
 
 
 def request(proc, method, seq=None, **params):
@@ -35,7 +46,11 @@ def request(proc, method, seq=None, **params):
         for line in proc.stdout:
             response = json.loads(line)
             if response.get("id") == seq:
-                return response.get("result") or {}
+                if (response.get("error") or {}).get("code") == -32601:
+                    raise Unsupported(method)
+                if not isinstance(response.get("result"), dict):
+                    raise ValueError("invalid app-server response")
+                return response["result"]
         raise EOFError("codex app-server closed the connection")
 
 
@@ -44,14 +59,10 @@ def limits(inst):
 
 
 def read_limits(inst):
-    exe = run.find_exe("codex")
+    exe = tools.find_exe("codex")
     if not exe:
-        return None
-    try:
-        account, data = account_limits(exe, inst)
-    except (OSError, EOFError, ValueError):
-        # A CLI without the app-server protocol can still run an authenticated exec.
-        return None
+        raise FileNotFoundError("codex")
+    account, data = account_limits(exe, inst)
     rates = data.get("rateLimits") or (data.get("rateLimitsByLimitId") or {}).get("codex") or {}
     windows = []
     for key in ("primary", "secondary"):
@@ -71,9 +82,19 @@ def account_limits(exe, inst):
             request(proc, "initialize", 0, clientInfo={"name": "echo", "title": "echo", "version": "1"})
             request(proc, "initialized")
             account = request(proc, "account/read", 1, refreshToken=False).get("account") or {}
+            if not account.get("email") and account.get("type") != "apiKey":
+                raise ValueError("missing account")
             inst["_account"] = account.get("email")
             due = inst.get("_poll_due")
-            data = request(proc, "account/rateLimits/read", 2) if due is None or due() else {}
+            data = {}
+            if inst["_account"] and (due is None or due()):
+                try:
+                    data = request(proc, "account/rateLimits/read", 2)
+                except Unsupported:
+                    pass
+                else:
+                    if not (data.get("rateLimits") or data.get("rateLimitsByLimitId")):
+                        raise ValueError("missing quota response")
         finally:
             timer.cancel()
             proc.stdin.close()
@@ -92,10 +113,9 @@ def start(inst, model, call, session=None):
     else:
         argv += ["-m", model["model"]]
     argv += ["--skip-git-repo-check", "--json"]
-    if call["tools"]:
-        argv += ["--dangerously-bypass-approvals-and-sandbox"]
-    else:
-        argv += ["-c", 'sandbox_mode="read-only"'] if session else ["--sandbox", "read-only"]
+    if not call["tools"]:
+        raise ValueError("codex exec cannot disable all tools")
+    argv += ["--dangerously-bypass-approvals-and-sandbox"]
     if model.get("effort"):
         argv += ["-c", "model_reasoning_effort=" + model["effort"]]
     text = common.prompt(inst, call, session, include_context=True)
@@ -117,10 +137,15 @@ def resume(inst, model, session, message):
 
 
 def classify(inst, log, code):
+    thread = None
+
     def error_of(event):
+        nonlocal thread
+        if event.get("type") == "thread.started":
+            thread = event.get("thread_id")
         if event.get("type") in ("error", "turn.failed"):
             return event.get("error") or event.get("message") or "request failed"
-        if event.get("type") == "turn.completed" and not code:
+        if event.get("type") == "turn.completed" and isinstance(thread, str) and thread and not code:
             return ""
 
     return common.final_error(log, code, error_of)
@@ -151,3 +176,35 @@ def reply(inst, log):
         if event.get("type") == "item.completed" and item.get("type") == "agent_message":
             answer = item.get("text", "")
     return answer
+
+
+def spend(inst, session, since, until):
+    chat = common.transcript(PATTERN, inst, session)
+    return read_spend(chat, since, until) if chat else None
+
+
+def read_spend(chat, since, until):
+    return codex_spend(chat, *common.spend_window(since, until))
+
+
+def codex_spend(chat: Path, t0: datetime, t1: datetime, out: dict) -> dict:
+    """The spend of codex's transcript between t0 and t1: a `token_count` event per turn."""
+    for line in chat.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        payload = e.get("payload") if isinstance(e, dict) else None
+        if not isinstance(payload, dict) or payload.get("type") != "token_count" or not e.get("timestamp"):
+            continue
+        u = (payload.get("info") or {}).get("last_token_usage")
+        if not u or not t0 <= datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")) <= t1:
+            continue
+        cached = u.get("cached_input_tokens") or 0
+        out["input"] += (u.get("input_tokens") or 0) - cached
+        out["cache_read"] += cached
+        out["cache_write"] += u.get("cache_write_input_tokens") or 0
+        out["output"] += u.get("output_tokens") or 0
+        out["reasoning"] += u.get("reasoning_output_tokens") or 0
+        out["messages"] += 1
+    return out

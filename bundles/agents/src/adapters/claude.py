@@ -2,13 +2,12 @@
 import json
 import uuid
 from datetime import datetime, timezone
-from functools import partial
+from pathlib import Path
 
 from . import common
 from .common import events, export, launch, limits_for, probe
 
 PATTERN = "projects/*/{}.jsonl"
-spend = partial(common.spend, PATTERN)
 
 
 def env(inst):
@@ -53,7 +52,7 @@ def classify(inst, log, code):
                 rejected.append(info.get("resetsAt"))
         if event.get("type") == "result" and (event.get("is_error") or event.get("subtype", "").startswith("error")):
             return event.get("result") or event.get("errors") or "request failed"
-        if event.get("type") == "result" and not code:
+        if event.get("type") == "result" and isinstance(event.get("result"), str) and not code:
             return ""
         if event.get("type") == "error":
             return event.get("error") or event.get("message") or "request failed"
@@ -96,3 +95,33 @@ def tool_events(record):
 
 def safe_point(inst, session):
     return common.safe_point(PATTERN, inst, session, tool_events)
+
+
+def spend(inst, session, since, until):
+    chat = common.transcript(PATTERN, inst, session)
+    return read_spend(chat, since, until) if chat else None
+
+
+def read_spend(chat, since, until):
+    t0, t1, out = common.spend_window(since, until)
+    seen: dict[str, dict] = {}
+    for line in Path(chat).read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        msg = e.get("message") if isinstance(e, dict) and e.get("type") == "assistant" else None
+        if not isinstance(msg, dict) or not msg.get("usage") or not e.get("timestamp"):
+            continue
+        if t0 <= datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")) <= t1:
+            seen[msg.get("id") or str(len(seen))] = {**msg["usage"], "_cost": e.get("costUSD")}
+    for u in seen.values():
+        out["input"] += u.get("input_tokens") or 0
+        out["output"] += u.get("output_tokens") or 0
+        out["reasoning"] += (u.get("output_tokens_details") or {}).get("thinking_tokens") or 0
+        out["cache_read"] += u.get("cache_read_input_tokens") or 0
+        out["cache_write"] += u.get("cache_creation_input_tokens") or 0
+        if u["_cost"] is not None:
+            out["cost"] = (out["cost"] or 0) + u["_cost"]
+    out["messages"] = len(seen)
+    return out

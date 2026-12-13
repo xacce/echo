@@ -5,7 +5,8 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .. import process, run
+from .. import process, selection
+from . import tools
 from ..session import INDEX_ENV, JOB_ENV, context
 
 
@@ -34,7 +35,7 @@ def environment(inst, overrides, *, protected=(), prefixes=(), provider_keys=Fal
 
 
 def probe(inst, env, *args):
-    exe = run.find_exe(inst["type"])
+    exe = tools.find_exe(inst["type"])
     if not exe:
         return None
     result = subprocess.run([exe, *args], env=env, cwd=inst.get("_call", {}).get("cwd"),
@@ -63,7 +64,7 @@ def prompt(inst, call, session, include_context=False):
 
 
 def launch(inst, call, env, argv, stdin, native, resume):
-    exe = run.find_exe(argv[0])
+    exe = tools.find_exe(argv[0])
     if not exe:
         raise FileNotFoundError(argv[0])
     child = {**env, "ECHO_AGENT_SESSION": native or "", "ECHO_AGENT_RESUME": resume or ""}
@@ -88,17 +89,13 @@ def events(log):
 
 
 def limits_for(inst, source, account, windows):
-    now = datetime.now(timezone.utc).timestamp()
-    active = [(max(0, left), reset) for left, reset in windows if reset is None or reset > now]
-    remaining = min((left for left, _ in active), default=None)
-    blocked = [reset for left, reset in active if reset and (left == 0 or left < inst["handoff_at"])]
-    reset = datetime.fromtimestamp(max(blocked), timezone.utc).isoformat() if blocked else None
-    return {"remaining": remaining, "resets_at": reset, "source": source, "account": account, "windows": active}
+    return {"source": source, "account": account, **selection.windows_for(inst, windows, selection.now())}
 
 
 def final_error(log, code, error_of):
     """Only a terminal error event or a failed process's last diagnostic is evidence."""
-    error = None
+    error = diagnostic = None
+    malformed = False
     with open(log, encoding="utf-8", errors="replace") as stream:
         for line in stream:
             if not line.strip():
@@ -106,22 +103,27 @@ def final_error(log, code, error_of):
             try:
                 event = json.loads(line)
             except ValueError:
-                if code:
-                    error = line.strip()
+                if line.lstrip().startswith("{"):
+                    malformed = True
+                diagnostic = line.strip()
                 continue
             if isinstance(event, dict):
                 detail = error_of(event)
                 if detail is not None:
                     error = detail
-    if error is None or error == "":
+    if error == "" and not malformed:
         return {"kind": "other"}
+    if not error:
+        if not code or not diagnostic:
+            return {"kind": "other", "failed": True, "reason": "missing or incomplete CLI result"}
+        error = diagnostic
     if isinstance(error, (dict, list)):
         error = json.dumps(error)
     now = datetime.now(timezone.utc)
-    reset = run.usage_limit(str(error), pause_minutes=0, now=now)
+    reset = tools.usage_limit(str(error), pause_minutes=0, now=now)
     if reset:
         return {"kind": "limit", "resets_at": reset.isoformat() if reset > now else None}
-    return {"kind": "network" if run.network_error(str(error)) else "other", "failed": True}
+    return {"kind": "network" if tools.network_error(str(error)) else "other", "failed": True}
 
 
 def transcript(pattern, inst, session):
@@ -154,8 +156,13 @@ def safe_point(pattern, inst, session, tool_events):
     return seen and not pending
 
 
-def spend(pattern, inst, session, since, until):
-    return run.spend(inst["type"], session, transcript(pattern, inst, session), since, until)
+SPEND_KEYS = ("input", "output", "reasoning", "cache_read", "cache_write")
+
+
+def spend_window(since, until):
+    t0 = datetime.fromisoformat(since)
+    t1 = datetime.fromisoformat(until) if until else datetime.now(timezone.utc)
+    return t0, t1, dict.fromkeys(SPEND_KEYS, 0) | {"messages": 0, "cost": None}
 
 
 def export(inst, session):

@@ -518,6 +518,25 @@ class TasksTest(TestCase):
         self.addCleanup(st.close)
         self.assertEqual(st.chain_build(1), build)
 
+    def test_a_chain_moves_to_this_set_on_the_users_word(self):
+        t = self.tasks()
+        t.out("add", "API")
+        t.out("add", "Login", "--dep", "1")
+        t.out("add", "Docs")
+        t.out("release", "2")
+        st = store_.Store(t.api)
+        self.addCleanup(st.close)
+        with st.db:
+            st.db.execute("UPDATE chains SET build='old-set' WHERE root=2")  # released on a set gone bad
+        self.assertEqual(st.chain_build(1), "old-set")
+        build = str(t.api.set.path)
+        self.assertIn("not from a task run", t.err("chain", "1", "build", scope=1))
+        self.assertEqual(t.js("chain", "1", "build"), {"root": 2, "old": "old-set", "build": build})
+        self.assertEqual(st.chain_build(1), build)
+        self.assertEqual(t.js("chains")[0]["build"], build)
+        self.assertEqual(t.js("log", "2")[-1]["event"], "chain_build")
+        self.assertIn("in no chain going", t.err("chain", "3", "build"))
+
     def test_suspend_names_one_chain(self):
         t = self.tasks()
         t.out("add", "API")

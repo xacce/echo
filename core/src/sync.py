@@ -80,8 +80,10 @@ def run(rt, api) -> int:
                 cur = _current_fragment(path, body, key)
                 if cur is not None and _sha(cur) != sha:
                     problems.append(f"{path} ({key}): changed since echo wrote it")
-    for path in wanted_files:
-        if path not in registry and (root / path).exists():
+    for path, text in wanted_files.items():
+        p = root / path
+        same = p.is_file() and p.read_text(encoding="utf-8", errors="replace") == text  # a checkout of what echo writes
+        if path not in registry and p.exists() and not same:
             problems.append(f"{path}: exists and is not echo's")
     for path, want in wanted_frags.items():
         known = registry.get(path, {}).get("fragments", {})

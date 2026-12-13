@@ -561,6 +561,20 @@ class Store:
         row = self.db.execute("SELECT build FROM chains WHERE root=?", (roots[0],)).fetchone()
         return row["build"] if row else None
 
+    def rebuild(self, tid: int) -> tuple[int, str | None, str]:
+        """The chain `tid` heads or belongs to runs on the set this command runs on from now on (its steps and its
+        agents' next starts): the user's word for a chain released on a set that cannot carry it (a bug of echo's
+        fixed since). Never by itself, never from a task run. Returns the root, the old build and the new one."""
+        if self.scope is not None:
+            raise TaskError("a chain is moved to another set on the user's word, not from a task run")
+        root = self.chain_root(tid, "move to this set")
+        new = str(self.api.set.path)
+        with self.db:
+            old = self.db.execute("SELECT build FROM chains WHERE root=?", (root,)).fetchone()["build"]
+            self.db.execute("UPDATE chains SET build=? WHERE root=?", (new, root))
+            self._log(root, "chain_build", old=old, new=new)
+        return root, old, new
+
     def suspended_tasks(self) -> set[int]:
         """Tasks of a suspended chain: the runner leaves them alone."""
         return set().union(*self.suspended().values())

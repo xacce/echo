@@ -27,6 +27,8 @@
   chain ID sync                     pull dev into the chain: suspend it and open a task of the type `sync` (a workflow
                                     unit's, matt-flow) that does it; the chain resumes when it is synced
   chain ID synced                   the sync is over (its workflow says so): resume, unless suspended by hand
+  chain ID build                    the chain runs on the set this command runs on from now on (the user's word: its
+                                    set has a bug of echo's fixed since); not from a task run
   chain ID exclusive [KEY...] [--remove]
                                     the chain's exclusion keys (ID: its root or any task of it; a task not released
                                     yet: the chain it will head); --remove: the keys go (all when none named); no KEY,
@@ -63,7 +65,8 @@ Statuses and moves: the point `tasks:workflow`, {"statuses": [...], "moves": [[f
 types: the point `tasks:types`, one entry per type: its `command` (the contributing unit's command that runs its
 steps, for the runner), `hand_in` (its finish knows the hand-in, below), `own_model`, `default_tier`, `exclusive`
 and how the status view reads it. `python _echo/client/echo.py explain tasks:types` says it all.
-Chain build: a chain runs on the set it was released on (`chains` shows it as `build`).
+Chain build: a chain runs on the set it was released on (`chains` shows it as `build`); `chain ID build` moves it to
+the set the command runs on, on the user's word.
 A section with --opens-at shows only once the task has reached that status.
 ECHO_TASK_SCOPE=ID: the caller works on task ID; it reads that task, what it depends on, the tasks those made in turn,
 for a sync task the chain it syncs, and any backlog item (by id or `list --backlog`), and changes only task ID and the tasks it made.
@@ -483,6 +486,10 @@ def run(args, store: Store) -> int:
             exclusive_chain(args, store)
         elif args.mode == "sync":
             sync_chain(args, store)
+        elif args.mode == "build":
+            r, old, new = store.rebuild(args.id)
+            emit(args, {"root": r, "old": old, "build": new},
+                 f"chain #{r}: runs on {new}" + ("" if old == new else f" (was {old})"))
         elif args.mode == "synced":
             r, stays = store.synced(args.id)
             emit(args, {"root": r, "suspended": stays},

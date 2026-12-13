@@ -363,6 +363,20 @@ class SyncTests(TestCase):
         r = p.run("sync")
         self.assertIn("changed since echo wrote it", r.stderr)
 
+    def test_sync_takes_a_file_that_holds_its_text_already(self):
+        """A fresh worktree of a commit that tracks what sync writes: the file is echo's; another text is not."""
+        p = self.project(units=[], local={"contrib": {"core:sync": [{"id": "agent", "run": "agent:files"}]}})
+        p.write("_echo/local/src/agent.py",
+                "def files(api, payload):\n    return {'files': [{'path': 'a.md', 'text': 'a\\n'},"
+                " {'path': 'b.md', 'text': 'b\\n'}]}\n")
+        (p.root / "a.md").write_bytes(b"a\r\n")  # checked out with CRLF
+        p.write("b.md", "someone's\n")
+        r = p.run("sync")
+        self.assertIn("b.md: exists and is not echo's", r.stderr)
+        self.assertNotIn("a.md", r.stderr)
+        p.write("b.md", "b\n")
+        self.assertEqual(p.run("sync").returncode, 0)
+
     def test_sync_takes_no_foreign_json_key_and_excludes_only_untracked_files(self):
         p = self.project(units=[], local={"contrib": {"core:sync": [{"id": "agent", "run": "agent:files"}]}},
                          files={"AGENTS.md": "team text\n"})

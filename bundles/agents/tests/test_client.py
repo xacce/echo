@@ -42,6 +42,8 @@ def limits(inst):
     with f.open('a') as out:
         print('poll', file=out)
     record = data(inst)
+    if 'limits_error' in record:
+        raise RuntimeError(record['limits_error'])
     if 'peer' in record:
         # Both processes have read their initial snapshot before either can write.
         deadline = time.monotonic() + 10
@@ -842,16 +844,30 @@ def start(inst, model, call):
                 self.assertEqual(active["instance"], "x")
                 target = client.reserve(self.api, client.normalize(self.job, self.p.root), info, "x")["reservation"]
                 self.assertEqual(target["instance"], "y")
+                self.assertIsNone(second.poll())
                 self.assertEqual(self.holder(), first.pid)
+                with self.assertRaises(self.api.Busy), self.machine.store.lock(key="broker", wait=0):
+                    self.fail("the serving broker must hold the machine lock")
+                owner = {k: info[k] for k in ("project", "task", "unit")}
+                self.until(lambda: (self.machine.store.path / "sessions" / (info["session"] + ".json")).exists())
+                with self.machine.store.lock(shared=True):
+                    before = self.machine.session(info["session"], owner)
                 self.stop(first)
                 self.until(lambda: self.holder() == second.pid)
                 self.assertFalse(call.done())
                 self.assertEqual(int((self.p.root / "running").read_text()), os.getpid())
                 self.assertEqual(self.state()["reservations"]["y"], target)
+                with self.machine.store.lock(shared=True):
+                    self.assertEqual(self.machine.session(info["session"], owner), before)
                 other = self.other.run("agents", "call", "--config", "-", input=json.dumps(self.job),
                                        env={"ECHO_HOME": str(self.p.home)})
                 blocked = json.loads(other.stdout)
                 self.assertEqual((blocked["outcome"], blocked["free_at"]), ("no_candidate", target["expires_at"]))
+                decision, = [e for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
+                self.assertEqual(decision["task"], info["task"])
+                self.assertNotEqual(decision["project"], info["project"])
+                self.assertEqual(next(c["reasons"] for c in decision["candidates"] if c["instance"] == "y"),
+                                 ["reserved"])
                 self.assertTrue(self.machine.release(info, target["token"]))
             finally:
                 self.gate.touch()
@@ -883,6 +899,11 @@ def start(inst, model, call):
             finally:
                 self.gate.touch()
             self.assertEqual(call.result()["outcome"], "done")
+        self.assertEqual(client.call(self.job, api=self.api)["instance"], "y")
+        decision, = [e for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
+        self.assertEqual(decision["broker"], proc.pid)
+        x, = [c for c in decision["candidates"] if c["instance"] == "x"]
+        self.assertEqual((x["remaining"], x["reasons"]), (.04, ["limit"]))
         self.stop(proc)
         result = client.call(self.job, api=self.api)
         self.assertEqual((result["instance"], result["outcome"]), ("y", "done"))
@@ -890,6 +911,7 @@ def start(inst, model, call):
 
     def test_service_reloads_the_registry_and_expires_an_idle_reservation(self):
         self.settings["reserve_seconds"] = 1
+        self.settings["instances"]["y"]["tags"].append("only-y")
         path = self.p.home / "settings.json"
         path.write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
         proc = self.service(self.p)
@@ -905,6 +927,34 @@ def start(inst, model, call):
         self.assertEqual(self.holder(), proc.pid)
         expired = [e for e in self.machine.journal(info["project"], 7, 5) if e["event"] == "reservation_expired"]
         self.assertEqual([e["token"] for e in expired], [reservation["token"]])
+        self.gate.touch()
+        next_job = dict(self.job, task=8, agent_tags=["only-y"])
+        result = client.call(next_job, api=self.p.api("agents"))
+        self.assertEqual((result["instance"], result["outcome"]), ("y", "done"))
+
+    def test_limits_exception_is_isolated_and_the_same_broker_polls_again(self):
+        self.settings["poll_seconds"] = 1
+        (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+        self.p.write("x.json", json.dumps({"limits_error": "private adapter detail"}))
+        self.gate.touch()
+        proc = self.service(self.p)
+
+        def failures():
+            return [e for e in self.machine.journal(None, None, 10)
+                    if e["event"] == "poll_failed" and e["instance"] == "x"]
+
+        self.until(lambda: failures() and "y" in self.state()["limits"])
+        self.assertIn("RuntimeError", failures()[0]["reason"])
+        self.assertNotIn("x", self.state()["limits"])
+        first = client.call(self.job, api=self.api)
+        self.assertEqual((first["outcome"], first["instance"]), ("done", "y"))
+        self.p.write("x.json", json.dumps({"limits": {"remaining": .95}}))
+        self.until(lambda: self.state()["limits"].get("x", {}).get("remaining") == .95)
+        second = client.call(self.job, api=self.api)
+        self.assertEqual((second["outcome"], second["instance"]), ("done", "x"))
+        events = self.machine.journal(None, None, 10)
+        self.assertEqual([e["broker"] for e in events if e["event"] == "selection"], [proc.pid, proc.pid])
+        self.assertNotIn("private adapter detail", json.dumps(events))
 
 
 FAKE = r"""

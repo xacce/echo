@@ -10,6 +10,10 @@ from .common import export, launch
 modelless = True
 
 
+def session_binding(inst):
+    return inst["command"].split()
+
+
 def health(inst):
     name, command, *_ = inst["command"].split()
     for unit in inst["_api"].units():
@@ -26,14 +30,21 @@ def limits(inst):
 def start(inst, model, call, session=None):
     api = inst["_api"]
     unit, command, *args = inst["command"].split()
-    root = inst.get("_root") or process.worktree(api, call["cwd"])
-    argv = api.command(unit, command, args, build=call.get("build"), root=root)
+    top = process.worktree(api, call["cwd"]) if session else inst["_baseline"]["root"]
+    root = top or str(api.project.root)
+    inst["_event"]("worktree", root=root, in_git=bool(top))
+    try:
+        argv = api.command(unit, command, args, build=call.get("build"), root=root)
+    except api.EchoError:
+        directory = api.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=Path(root), check=False)
+        same = directory and Path(directory).resolve() == Path(api.project.common_dir).resolve()
+        inst["_failure"] = common.Failure.COMMAND if same else common.Failure.WORKTREE
+        raise
     env = common.environment(inst, {})
     return launch(inst, call, env, argv, common.prompt(inst, call, session), session or str(uuid.uuid4()), session)
 
 
-def resume(inst, model, session, message):
-    return start(inst, model, dict(inst["_call"], message=message), session)
+resume = common.resume_with(start)
 
 
 def classify(inst, log, code):

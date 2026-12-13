@@ -3,11 +3,23 @@ import json
 import os
 import subprocess
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 
 from .. import process, selection
 from . import tools
 from ..session import INDEX_ENV, JOB_ENV, context
+
+
+class Failure(Enum):
+    WORKTREE = "unit command requires a worktree of the calling clone"
+    COMMAND = "could not prepare unit command on the requested build"
+
+
+def resume_with(start):
+    def resume(inst, model, session, message):
+        return start(inst, model, dict(inst["_call"], message=message), session)
+    return resume
 
 
 def environment(inst, overrides, *, protected=(), prefixes=(), provider_keys=False):
@@ -23,7 +35,7 @@ def environment(inst, overrides, *, protected=(), prefixes=(), provider_keys=Fal
 
     def keep(key):
         name = key.upper()
-        if name in protected or name.startswith(prefixes) or name in (INDEX_ENV, "CLAUDE_PROJECT_DIR"):
+        if name in protected or name.startswith(prefixes) or name in (INDEX_ENV, "CLAUDE_PROJECT_DIR", "ECHO_OWNER"):
             return False
         return not (provider_keys and name.endswith(("_API_KEY", "_ACCESS_KEY", "_AUTH_TOKEN", "_API_TOKEN")))
 

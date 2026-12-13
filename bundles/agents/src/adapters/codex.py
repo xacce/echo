@@ -134,8 +134,7 @@ def start(inst, model, call, session=None):
     return proc, session_id(inst, call["log"])
 
 
-def resume(inst, model, session, message):
-    return start(inst, model, dict(inst["_call"], message=message), session)
+resume = common.resume_with(start)
 
 
 def classify(inst, log, code):

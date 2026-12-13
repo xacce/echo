@@ -205,6 +205,19 @@ class Calls(TestCase):
         with self.assertRaisesRegex(EchoError, r"models\.bad\.runs_on"):
             _ = self.configure({"one": inst}, {"bad": {"runs_on": {}}}).settings
 
+    def test_project_call_keeps_owner_authorization_in_the_parent(self):
+        parent = {"ECHO_OWNER": "1", "ECHO_HOME": str(self.p.home), "PYTHONIOENCODING": "ascii"}
+        original = dict(parent)
+        with mock.patch.object(Path, "cwd", return_value=self.p.root), mock.patch.object(os, "environ", parent), \
+                mock.patch.object(subprocess, "run", return_value=mock.Mock(stdout='{"outcome":"done"}')) as run:
+            self.assertEqual(client.call(self.config)["outcome"], "done")
+        run.assert_called_once()
+        child = run.call_args.kwargs["env"]
+        self.assertNotIn("ECHO_OWNER", child)
+        self.assertEqual(child["ECHO_HOME"], original["ECHO_HOME"])
+        self.assertEqual(child["PYTHONIOENCODING"], "utf-8")
+        self.assertEqual(parent, original)
+
     def test_owner_and_first_worktree_snapshot_survive_resume(self):
         agents = self.configure({"one": self.instance("one")})
         local = self.p.api("local")
@@ -335,6 +348,7 @@ class Calls(TestCase):
             r = client.call(self.config, api=api)
             self.assertEqual((r["outcome"], r["error"]), ("failed", "RuntimeError"))
             self.assertEqual(r["stage"], "start")
+            self.assertEqual(r["reason"], "agent start failed")
         self.assertNotIn("secret", json.dumps(self.events()))
 
     def test_script_command_has_no_model_or_quota_and_resumes(self):
@@ -360,6 +374,68 @@ class Calls(TestCase):
             self.assertNotIn("secret", journal)
             self.assertNotIn("private prompt", journal)
 
+    def test_replacing_script_command_does_not_send_a_session_to_the_new_handler(self):
+        old = stand_in(self.p, "old", "print('old')")
+        new = stand_in(self.p, "new", "from pathlib import Path\nPath('misdirected').touch()")
+        instance = {"type": "script", "command": old, "home": str(self.p.home)}
+        job = {"prompt_file": self.prompt, "task": 7, "tools": False}
+        first = client.call(job, api=self.configure({"one": instance}, {}))
+        self.assertEqual(first["reply"], "old")
+        api = self.configure({"one": dict(instance, command=new)}, {})
+        with self.assertRaisesRegex(ValueError, "session handler"):
+            client.call(dict(job, session=first["session"], message="secret message"), api=api)
+        self.assertFalse((self.p.root / "misdirected").exists())
+        self.assertNotIn("secret message", json.dumps(self.events()))
+        self.assertIn("handler", self.events()[-1]["result"]["reason"])
+
+    def test_external_adapter_path_and_optional_binding_must_both_match(self):
+        code = CUSTOM + """
+def session_binding(inst):
+    return inst["command"]
+
+
+def resume(inst, model, session, message):
+    Path(inst["home"]).with_suffix(".received").touch()
+    return start(inst, model, inst["_call"])
+"""
+        first_path = self.p.write("first.py", code)
+        second_path = self.p.write("second.py", code)
+        instance = dict(self.instance("identity"), adapter=str(first_path), command="first")
+        first = client.call(self.config, api=self.configure({"one": instance}))
+        self.assertEqual(first["outcome"], "done")
+        follow = dict(self.config, session=first["session"])
+        marker = self.p.root / "identity.received"
+        for change in ({"adapter": str(second_path)}, {"command": "second"}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "session handler"):
+                client.call(follow, api=self.configure({"one": {**instance, **change}}))
+            self.assertFalse(marker.exists())
+        alias = self.p.root / "_echo" / ".." / first_path.name
+        same = self.configure({"one": dict(instance, adapter=str(alias))})
+        self.assertEqual(client.call(follow, api=same)["outcome"], "done")
+        self.assertTrue(marker.exists())
+
+    def test_modelless_adapter_receives_original_baseline_and_can_journal_metadata(self):
+        code = CUSTOM + """
+modelless = True
+
+
+def start(inst, model, call):
+    inst["_event"]("agent_baseline", head=inst["_baseline"]["head"])
+    with open(call["log"], "w") as stream:
+        return subprocess.Popen([sys.executable, "-c", "print('ok')"], stdout=stream), "agent-session"
+"""
+        path = self.p.write("plain.py", code)
+        api = self.configure({"one": dict(self.instance("custom"), adapter=str(path))}, {})
+        head = self.p.git("rev-parse", "HEAD")
+        job = {"prompt_file": self.prompt, "task": 7, "tools": False}
+        first = client.call(job, api=api)
+        self.assertEqual(first["outcome"], "done")
+        self.p.git("commit", "--allow-empty", "-qm", "later")
+        again = client.call(dict(job, session=first["session"]), api=api)
+        self.assertEqual(again["outcome"], "done")
+        events = [e for e in self.events(2) if e["event"] == "agent_baseline"]
+        self.assertEqual([(e["session"], e["head"]) for e in events], [(first["session"], head)] * 2)
+
     def test_script_selects_the_caller_only_outside_git_and_refuses_a_foreign_clone(self):
         command = stand_in(self.p, "where", "print('ran')")
         api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home)}}, {})
@@ -372,6 +448,8 @@ class Calls(TestCase):
         self.assertEqual((result["outcome"], result["error"], result["hops"]), ("failed", "EchoError", []))
         event = next(e for e in self.events() if e["event"] == "worktree")
         self.assertEqual((Path(event["root"]), event["in_git"]), (other.root, True))
+        self.assertIn("worktree of the calling clone", result["reason"])
+        self.assertEqual(self.events()[-1]["result"]["reason"], result["reason"])
 
     def test_parallel_clients_keep_both_limit_snapshots_and_journal_entries(self):
         self.configure({"a": dict(self.instance("a", .3, peer="b"), tags=["a"]),
@@ -509,6 +587,12 @@ Path('ended').touch()
             self.assertEqual(client.call(config, api=api)["outcome"], "no_candidate")
             with self.assertRaisesRegex(ValueError, "log"):
                 client.call(dict(config, agent_tags=["second"]), api=api)
+            events = client.Machine(api).journal(None, None, 1)
+            refusal, = [e for e in events if e["event"] == "selection"]
+            self.assertIsNone(refusal["chosen"])
+            self.assertEqual(refusal["reason"], events[-1]["result"]["reason"])
+            candidate, = refusal["candidates"]
+            self.assertEqual((candidate["instance"], candidate["reasons"]), ("two", ["log"]))
         finally:
             self.p.write("release", "")
             proc.wait(timeout=5)

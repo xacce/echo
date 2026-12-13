@@ -29,7 +29,8 @@ import time
 import uuid
 from pathlib import Path
 
-from . import process, selection
+from . import adapters, process, selection
+from .adapters.common import Failure
 from .machine import Machine, Rejected, baseline, same_file
 from .registry import Registry, tags
 
@@ -101,16 +102,15 @@ def probe(registry, names, previous):
                 continue
             if getattr(adapter, "modelless", False) or hasattr(adapter, "model_account"):
                 continue
-            if (old and old.get("binding") == selection.binding(inst) and old.get("account") is not None
-                    and "_account" in inst and inst["_account"] is None):
-                health[name] = "previous account could not be verified"
-                continue
             stage = "limits"
             if due():
                 updates[name] = selection.snapshot(adapter.limits(inst), selection.now(), inst)
             record = updates.get(name, old)
             if record:
                 inst.setdefault("_account", record["account"])
+                if (old and old.get("binding") == selection.binding(inst) and old.get("account") is not None
+                        and record["account"] is None):
+                    health[name] = "previous account could not be verified"
         except (Exception, SystemExit) as e:
             health[name] = f"{stage} failed ({type(e).__name__})"
     return health, updates
@@ -124,11 +124,12 @@ def execute(machine, key, info, choice, job, session, result):
     log = job["log"]
     result["stage"] = "baseline"
     base = session["baseline"] if session else baseline(inst["_api"], Path(job["cwd"]))
-    if inst["type"] == "script":
-        top = process.worktree(inst["_api"], job["cwd"]) if session else base["root"]
-        inst["_root"] = top or str(inst["_api"].project.root)
+
+    def event(name, **fields):
         with machine.store.lock():
-            machine.event("worktree", **info, root=inst["_root"], in_git=bool(top))
+            machine.event(name, **info, **fields)
+
+    inst.update(_baseline=dict(base), _event=event)
     result["stage"] = "resume" if session else "start"
     Path(log).parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + job["timeout"] if job.get("timeout") else None
@@ -234,7 +235,10 @@ def invoke(config, api, caller):
             inst = registry.instances[name]
             if session and any(inst[k] != session[k] for k in ("type", "home")):
                 raise Rejected("session instance changed type or home")
-            inst.update(_api=api, _call=job, _spawn=process.spawn)
+            handler = adapters.session_binding(registry.adapters[name], inst)
+            if session and handler != session.get("handler"):
+                raise Rejected("session handler changed or cannot be verified")
+            inst.update(_api=api, _call=job, _spawn=process.spawn, _handler=handler)
         health, updates = probe(registry, names, previous["limits"])
         result["stage"] = "admission"
         choice = selection.Selection(registry, pairs, health, session)
@@ -250,6 +254,15 @@ def invoke(config, api, caller):
                     execute(machine, key, info, choice, job, session, result)
                 except (Exception, SystemExit) as e:
                     result.update(code=result["code"] or 1, error=type(e).__name__)
+                    failure = choice.candidates[chosen].inst.get("_failure")
+                    if isinstance(failure, Failure):
+                        result["reason"] = failure.value
+                    elif isinstance(e, FileNotFoundError):
+                        result["reason"] = "required file or executable unavailable"
+                    elif isinstance(e, PermissionError):
+                        result["reason"] = "permission denied"
+                    else:
+                        result["reason"] = f"agent {result['stage']} failed"
         return result
     except (Exception, SystemExit) as exc:
         # Only known client rejections are safe to quote. Adapter messages can contain input.
@@ -268,9 +281,10 @@ def project_call(config):
     for folder in (root, *root.parents):
         client = folder / "_echo/client/echo.py"
         if client.is_file():
+            env = {k: v for k, v in os.environ.items() if k.upper() != "ECHO_OWNER"}
+            env["PYTHONIOENCODING"] = "utf-8"
             proc = subprocess.run([sys.executable, str(client), "agents", "call", "--config", "-"],
-                                  input=json.dumps(config), capture_output=True, encoding="utf-8",
-                                  env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                                  input=json.dumps(config), capture_output=True, encoding="utf-8", env=env)
             if not proc.stdout:
                 raise ValueError(proc.stderr.strip() or "agents call returned no result")
             return json.loads(proc.stdout)

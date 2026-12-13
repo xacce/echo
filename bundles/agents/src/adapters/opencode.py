@@ -67,8 +67,7 @@ def start(inst, model, call, session=None):
     return launch(inst, call, env(inst), argv, None, sid, session)
 
 
-def resume(inst, model, session, message):
-    return start(inst, model, dict(inst["_call"], message=message), session)
+resume = common.resume_with(start)
 
 
 def classify(inst, log, code):

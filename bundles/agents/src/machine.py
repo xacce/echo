@@ -73,7 +73,7 @@ class Machine:
 
     def save_session(self, info, inst, sid, base):
         record = {**info, "instance": inst["name"], "type": inst["type"], "home": inst["home"],
-                  "native": sid, "baseline": base, "account": inst.get("_account")}
+                  "native": sid, "baseline": base, "account": inst.get("_account"), "handler": inst["_handler"]}
         self.store.write(f"sessions/{info['session']}.json", json.dumps(record))
 
     def prune(self, state, when):
@@ -151,7 +151,12 @@ class Machine:
                     for active in state["active"].values():
                         if (same_file(job["log"], active.get("log")) or same_file(job["log"], active.get("prompt_file"))
                                 or same_file(job.get("prompt_file"), active.get("log"))):
-                            raise Rejected("log conflicts with an active call")
+                            reason = "log conflicts with an active call"
+                            for row in rows:
+                                if not row["reasons"]:
+                                    row["reasons"].append("log")
+                            self.event("selection", **info, candidates=rows, chosen=None, free_at=None, reason=reason)
+                            raise Rejected(reason)
                     prefix = hashlib.sha256(name.encode()).hexdigest()
                     index = 0
                     while f"{prefix}-{index}" in state["active"]:

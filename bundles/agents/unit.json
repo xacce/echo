@@ -1,9 +1,58 @@
 {
  "name": "agents",
  "description": "Runs claude, codex or opencode agents by model and effort, or a unit's command as a script agent; the agent's session context, hook and skills.",
- "api": 1,
- "exports": {"modules": ["run", "session"]},
- "commands": {"call": "cli:call", "batch": "cli:batch", "session": "session:session"},
+ "api": 2,
+ "exports": {"modules": ["run", "session", "client"]},
+ "commands": {"call": "cli:call", "batch": "cli:batch", "session": "session:session",
+              "journal": "cli:journal", "status": "cli:status"},
+ "data": {"calls": {"scope": "machine", "kind": "data", "format": 1}},
+ "settings": {
+  "machine": ["instances", "models", "poll_seconds"],
+  "schema": {
+   "type": "object", "additionalProperties": false,
+   "$defs": {
+    "word": {"type": "string", "pattern": "\\S"},
+    "tags": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/word"}},
+    "instance": {
+     "type": "object", "additionalProperties": false, "required": ["type", "home"],
+     "properties": {
+      "type": {"$ref": "#/$defs/word"}, "home": {"$ref": "#/$defs/word"},
+      "tags": {"$ref": "#/$defs/tags"}, "priority": {"type": "integer"},
+      "host": {"$ref": "#/$defs/word"}, "adapter": {"$ref": "#/$defs/word"},
+      "handoff_at": {"type": "number", "minimum": 0, "maximum": 1},
+      "max_parallel": {"type": "integer", "minimum": 1},
+      "command": {"$ref": "#/$defs/word", "description": "A unit command for a script instance"}
+     }
+    },
+    "model": {
+     "type": "object", "additionalProperties": false, "required": ["runs_on"],
+     "properties": {
+      "tags": {"$ref": "#/$defs/tags"}, "priority": {"type": "integer"},
+      "runs_on": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/word"},
+                  "additionalProperties": {"type": "object", "required": ["model"], "additionalProperties": false,
+                                           "properties": {"model": {"$ref": "#/$defs/word"},
+                                                          "effort": {"$ref": "#/$defs/word"}}}}
+     }
+    }
+   },
+   "properties": {
+    "poll_seconds": {"type": "integer", "minimum": 1, "default": 300},
+    "instances": {"type": "object", "default": {}, "propertyNames": {"$ref": "#/$defs/word"},
+                  "additionalProperties": {"$ref": "#/$defs/instance"}},
+    "models": {"type": "object", "propertyNames": {"$ref": "#/$defs/word"},
+               "additionalProperties": {"$ref": "#/$defs/model"},
+               "default": {
+                "opus": {"tags": ["high"], "priority": 10,
+                         "runs_on": {"claude": {"model": "claude-opus-5-5", "effort": "high"},
+                                     "opencode": {"model": "anthropic/claude-opus-5-5"}}},
+                "astra": {"tags": ["high", "review"], "priority": 20,
+                          "runs_on": {"codex": {"model": "gpt-6.3-astra", "effort": "medium"}}},
+                "sonnet": {"tags": ["medium"], "priority": 10, "runs_on": {"claude": {"model": "claude-sonnet-5-5"}}},
+                "flash": {"tags": ["low"], "priority": 10, "runs_on": {"opencode": {"model": "opencode-go/deepseek-v4.1-flash"}}}
+               }}
+   }
+  }
+ },
  "points": {
   "context": {"mode": "call",
               "description": "What the agent gets when its session starts (and on top of a codex or opencode task's prompt): each contribution's text, in order.",

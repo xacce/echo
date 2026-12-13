@@ -1,14 +1,18 @@
 """agents call / agents batch."""
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from . import run
 
 
-def _parser(cmd: str) -> argparse.ArgumentParser:
+def _parser(cmd: str, configured=False) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog=f"agents {cmd}")
     if cmd == "call":
+        ap.add_argument("--config", required=configured, help="machine-selected call, JSON file or - for stdin")
+        if configured:
+            return ap
         ap.add_argument("--backend", required=True, choices=run.BACKENDS)
         ap.add_argument("--model", required=True, help="the model; script: a unit command, `<unit> <command> [arg ...]`")
         ap.add_argument("--effort")
@@ -26,6 +30,16 @@ def _parser(cmd: str) -> argparse.ArgumentParser:
 
 def call(api, argv) -> int:
     """Run one agent; prints {"id", "code", "seconds", "log"}; exit code = the agent's."""
+    if any(v == "--config" or v.startswith("--config=") for v in argv):
+        from . import client
+        a = _parser("call", configured=True).parse_args(argv)
+        try:
+            text = sys.stdin.read() if a.config == "-" else Path(a.config).read_text(encoding="utf-8-sig")
+            result = client.call(json.loads(text), api=api)
+        except (ValueError, OSError) as e:
+            raise api.EchoError(str(e))
+        print(json.dumps(result))
+        return result["code"]
     a = _parser("call").parse_args(argv)
     job = {"backend": a.backend, "model": a.model, "effort": a.effort, "prompt_file": a.prompt_file,
            "message": a.message, "cwd": a.cwd, "timeout": a.timeout, "log": a.log}
@@ -35,6 +49,40 @@ def call(api, argv) -> int:
         raise api.EchoError(str(e))
     print(json.dumps(r))
     return r["code"]
+
+
+def journal(api, argv):
+    """Last N machine calls, or the calls of this project's task."""
+    from .machine import Machine
+    parser = argparse.ArgumentParser(prog="agents journal")
+    parser.add_argument("--last", type=int, default=10)
+    parser.add_argument("--task", type=int)
+    args = parser.parse_args(argv)
+    if args.last < 1:
+        parser.error("--last must be positive")
+    for event in Machine(api).journal(str(api.project.common_dir), args.task, args.last):
+        print(json.dumps(event))
+
+
+def status(api, argv):
+    """Machine limits, occupancy and reservations, without polling."""
+    from .machine import Machine
+    from .registry import Registry
+    from .selection import now
+    argparse.ArgumentParser(prog="agents status").parse_args(argv)
+    machine = Machine(api)
+    try:
+        registry = Registry(api)
+    except (ValueError, OSError) as e:
+        raise api.EchoError(str(e))
+    with machine.store.lock():
+        state = machine.read()
+        machine.prune(state, now())
+        machine.save(state)
+    print(json.dumps({name: {"limits": state["limits"].get(name), "max_parallel": inst["max_parallel"],
+                             "active": [r for r in state["active"].values() if r["instance"] == name],
+                             "reservation": state["reservations"].get(name)}
+                      for name, inst in registry.instances.items()}, indent=1))
 
 
 def batch(api, argv) -> int:

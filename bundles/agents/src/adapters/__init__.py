@@ -2,6 +2,8 @@
 
 start and resume return (Popen, native session id). The adapter writes both streams to call["log"].
 On resume the original call options are available as inst["_call"]. inst["_api"] is the agents API.
+Adapters doing work after spawning should call inst["_started"](proc) immediately after Popen.
+The client registers the returned process otherwise. Run children in their own process group when possible.
 health returns bool, limits returns None or {remaining, resets_at, source, account?}, classify returns
 {kind: limit|network|other, resets_at?}. Times are ISO in UTC. Optional hooks: import_, migrate, notify.
 """

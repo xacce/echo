@@ -6,20 +6,24 @@ import threading
 import time
 from functools import partial
 
-from .. import run
+from .. import process, run
 from . import common
-from .common import classify, events, export, launch, limits_for, probe
+from .common import events, export, launch, limits_for, probe
 
-safe_point = partial(common.safe_point, "sessions/*/*/*/rollout-*-{}.jsonl")
-spend = partial(common.spend, "sessions/*/*/*/rollout-*-{}.jsonl")
+PATTERN = "sessions/*/*/*/rollout-*-{}.jsonl"
+spend = partial(common.spend, PATTERN)
 
 
 def env(inst):
-    return {"CODEX_HOME": inst["home"]}
+    return common.environment(inst, {"CODEX_HOME": inst["home"]}, prefixes=("CODEX_", "OPENAI_"))
 
 
 def health(inst):
-    return probe("codex", env(inst), "login", "status") is not None
+    if probe(inst, env(inst), "login", "status") is None:
+        return False
+    # Read identity on every check, request quota on this connection only when needed.
+    inst["_limits"] = read_limits(inst)
+    return True
 
 
 def request(proc, method, seq=None, **params):
@@ -36,6 +40,10 @@ def request(proc, method, seq=None, **params):
 
 
 def limits(inst):
+    return inst["_limits"] if "_limits" in inst else read_limits(inst)
+
+
+def read_limits(inst):
     exe = run.find_exe("codex")
     if not exe:
         return None
@@ -55,27 +63,45 @@ def limits(inst):
 
 def account_limits(exe, inst):
     with subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, env={**os.environ, **env(inst)}, encoding="utf-8",
+                          stderr=subprocess.DEVNULL, env=env(inst), cwd=inst.get("_call", {}).get("cwd"), encoding="utf-8",
                           start_new_session=os.name != "nt") as proc:
-        timer = threading.Timer(15, run.kill, (proc,))
+        timer = threading.Timer(15, process.stop, (proc,))
         timer.start()
         try:
             request(proc, "initialize", 0, clientInfo={"name": "echo", "title": "echo", "version": "1"})
             request(proc, "initialized")
             account = request(proc, "account/read", 1, refreshToken=False).get("account") or {}
-            data = request(proc, "account/rateLimits/read", 2)
+            inst["_account"] = account.get("email")
+            due = inst.get("_poll_due")
+            data = request(proc, "account/rateLimits/read", 2) if due is None or due() else {}
         finally:
             timer.cancel()
             proc.stdin.close()
             try:
                 proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                run.kill(proc)
+                process.stop(proc)
     return account, data
 
 
-def start(inst, model, call):
-    proc, _ = launch(inst, model, call, env(inst), ("--json",))
+def start(inst, model, call, session=None):
+    argv = ["codex", "exec"] + (["resume", session] if session else [])
+    provider, _, local = model["model"].partition("/")
+    if provider in ("ollama", "lmstudio") and local:
+        argv += ["--oss", "--local-provider", provider, "-m", local]
+    else:
+        argv += ["-m", model["model"]]
+    argv += ["--skip-git-repo-check", "--json"]
+    if call["tools"]:
+        argv += ["--dangerously-bypass-approvals-and-sandbox"]
+    else:
+        argv += ["-c", 'sandbox_mode="read-only"'] if session else ["--sandbox", "read-only"]
+    if model.get("effort"):
+        argv += ["-c", "model_reasoning_effort=" + model["effort"]]
+    text = common.prompt(inst, call, session, include_context=True)
+    proc, _ = launch(inst, call, env(inst), argv + ["-"], text, session, session)
+    if session:
+        return proc, session
     # A slow launch or early failure may have no thread yet. Recheck on exit in that case.
     deadline = time.monotonic() + min(5, call.get("timeout") or 5)
     while proc.poll() is None and time.monotonic() < deadline:
@@ -87,16 +113,30 @@ def start(inst, model, call):
 
 
 def resume(inst, model, session, message):
-    return launch(inst, model, dict(inst["_call"], message=message), env(inst), ("--json",), session, resume_command)
+    return start(inst, model, dict(inst["_call"], message=message), session)
 
 
-def resume_command(job, head, api):
-    argv, stdin = run.command(job, head, api)
-    if not job["tools"]:
-        # exec resume only accepts the sandbox through a configuration override.
-        index = argv.index("--sandbox")
-        argv[index:index + 2] = ["-c", 'sandbox_mode="read-only"']
-    return argv, stdin
+def classify(inst, log, code):
+    def error_of(event):
+        if event.get("type") in ("error", "turn.failed"):
+            return event.get("error") or event.get("message") or "request failed"
+        if event.get("type") == "turn.completed" and not code:
+            return ""
+
+    return common.final_error(log, code, error_of)
+
+
+def tool_events(record):
+    if record.get("type") == "response_item":
+        item = record["payload"]
+        kind = item.get("type")
+        for name in ("function_call", "custom_tool_call", "local_shell_call"):
+            if kind in (name, name + "_output"):
+                yield kind == name, item.get("call_id")
+
+
+def safe_point(inst, session):
+    return common.safe_point(PATTERN, inst, session, tool_events)
 
 
 def session_id(inst, log):

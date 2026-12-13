@@ -37,7 +37,7 @@ def call(api, argv) -> int:
         a = parser.parse_args(argv)
         try:
             text = sys.stdin.read() if a.config == "-" else Path(a.config).read_text(encoding="utf-8-sig")
-            result = client.call(json.loads(text), api=api)
+            result = client.invoke(json.loads(text), api, "@cli")
         except (ValueError, OSError) as e:
             raise api.EchoError(str(e))
         print(json.dumps(result))
@@ -70,7 +70,7 @@ def status(api, argv):
     """Machine limits, occupancy and reservations, without polling."""
     from .machine import Machine
     from .registry import Registry
-    from .selection import now
+    from .selection import effective, now
     argparse.ArgumentParser(prog="agents status").parse_args(argv)
     machine = Machine(api)
     try:
@@ -81,7 +81,8 @@ def status(api, argv):
         state = machine.read()
         machine.prune(state, now())
         machine.save(state)
-    print(json.dumps({name: {"limits": state["limits"].get(name), "max_parallel": inst["max_parallel"],
+    print(json.dumps({name: {"limits": effective(state["limits"].get(name), inst, now()) or None,
+                             "max_parallel": inst["max_parallel"],
                              "active": [r for r in state["active"].values() if r["instance"] == name],
                              "reservation": state["reservations"].get(name)}
                       for name, inst in registry.instances.items()}, indent=1))

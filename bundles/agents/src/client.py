@@ -22,8 +22,8 @@ import time
 import uuid
 from pathlib import Path
 
-from . import run, selection
-from .machine import Machine
+from . import process, run, selection
+from .machine import Machine, Rejected, baseline, same_file
 from .registry import Registry, tags
 
 
@@ -64,7 +64,7 @@ def normalize(config, root):
         raise ValueError(f"cwd: no directory {job['cwd']}")
     if not job.get("session") and (not job.get("prompt_file") or not Path(job["prompt_file"]).is_file()):
         raise ValueError("prompt_file: a new session needs a readable prompt file")
-    if job.get("log") and job["log"] == job.get("prompt_file"):
+    if same_file(job.get("log"), job.get("prompt_file")):
         raise ValueError("log and prompt_file must be different files")
     return job
 
@@ -77,60 +77,86 @@ def probe(registry, names, previous):
         if inst["host"] != "local":
             health[name] = "remote host unavailable"
             continue
+        old = previous.get(name)
+
+        def due(inst=inst, old=old):
+            return (not selection.matches(old, inst) or old.get("handoff_at") != inst["handoff_at"]
+                    or selection.stale(old, selection.now(), registry.poll_seconds))
+
+        inst["_poll_due"] = due
+        stage = "health"
         try:
             if not adapter.health(inst):
                 health[name] = "CLI or account unavailable"
                 continue
             if getattr(adapter, "modelless", False):
                 continue
-            if selection.stale(previous.get(name), selection.now(), registry.poll_seconds):
-                updates[name] = selection.snapshot(adapter.limits(inst), selection.now())
+            stage = "limits"
+            if due():
+                updates[name] = selection.snapshot(adapter.limits(inst), selection.now(), inst)
+            record = updates.get(name, old)
+            if record:
+                inst.setdefault("_account", record["account"])
         except (Exception, SystemExit) as e:
-            health[name] = f"probe failed ({type(e).__name__})"
+            health[name] = f"{stage} failed ({type(e).__name__})"
     return health, updates
 
 
-def stop(process):
-    # A user adapter may return a Popen in the client's own process group.
-    if os.name != "nt" and process.poll() is None and os.getpgid(process.pid) != process.pid:
-        process.kill()
-        process.wait()
-    else:
-        run.kill(process)
-
-
-def execute(machine, inst, adapter, model, job, native, info, result):
+def execute(machine, key, info, registry, pairs, health, job, session, result):
+    inst = registry.instances[result["instance"]]
+    adapter = registry.adapters[result["instance"]]
+    model = registry.models[result["model"]]["runs_on"][inst["type"]] if result["model"] else None
     log = job["log"]
+    result["stage"] = "baseline"
+    base = session["baseline"] if session else baseline(inst["_api"], Path(job["cwd"]))
+    result["stage"] = "resume" if session else "start"
     Path(log).parent.mkdir(parents=True, exist_ok=True)
-    inst["_call"] = job
     deadline = time.monotonic() + job["timeout"] if job.get("timeout") else None
-    if native:
-        process, sid = adapter.resume(inst, model, native, job.get("message") or "")
-    else:
-        process, sid = adapter.start(inst, model, job)
+    child = None
+
+    def started(proc):
+        nonlocal child
+        child = proc
+        machine.started(key, proc)
+
+    inst["_started"] = started
+    machine.launching(key)
     try:
+        if session:
+            proc, sid = adapter.resume(inst, model, session["native"], job.get("message") or "")
+        else:
+            proc, sid = adapter.start(inst, model, job)
+        if child is None:
+            started(proc)
         with machine.store.lock():
-            machine.event("start", **info, instance=inst["name"], native=sid, log=log)
+            active = machine.read()["active"][key]
+            machine.event("start", **info, instance=inst["name"], native=sid, log=log, account=active["account"])
+            if sid and not session:
+                machine.save_session(info, inst, sid, base)
         result["hops"].append(inst["name"])
+        result["stage"] = "wait"
         try:
-            code = process.wait(timeout=max(0, deadline - time.monotonic()) if deadline else None)
+            code = proc.wait(timeout=max(0, deadline - time.monotonic()) if deadline else None)
         except subprocess.TimeoutExpired:
-            stop(process)
+            process.stop(proc)
             code = run.TIMEOUT_CODE
     finally:
-        if process.poll() is None:
-            stop(process)
+        if child is not None and child.poll() is None:
+            process.stop(child)
+        if inst.get("_attachment"):
+            inst["_attachment"].unlink(missing_ok=True)
     result["code"] = code
-    sid = sid or native
+    result["stage"] = "session"
+    sid = sid or (session and session["native"])
     if not sid and hasattr(adapter, "session_id"):
         sid = adapter.session_id(inst, log)
     with machine.store.lock():
         machine.event("exit", **info, instance=inst["name"], code=code, native=sid)
         if sid:
-            machine.store.write(f"sessions/{info['session']}.json", json.dumps({
-                **info, "instance": inst["name"], "type": inst["type"], "home": inst["home"], "native": sid}))
+            machine.save_session(info, inst, sid, base)
             result["session"] = info["session"]
 
+    result["stage"] = "classify"
     classification = adapter.classify(inst, log, code)
     if isinstance(classification, str):
         classification = {"kind": classification}
@@ -141,70 +167,77 @@ def execute(machine, inst, adapter, model, job, native, info, result):
     if kind == "limit":
         observed = {**(observed or {}), "remaining": 0, "source": "exit",
                     "resets_at": (observed or {}).get("resets_at") or classification.get("resets_at")}
-    with machine.store.lock():
-        if observed and observed.get("remaining") is not None:
-            state = machine.read()
-            current = state["limits"].get(inst["name"], {})
-            record = selection.snapshot(observed, selection.now())
-            if record["account"] is None:
-                record["account"] = current.get("account")
-            if (not current.get("resets_at") or selection.timestamp(current["resets_at"]) <= selection.now()
-                    or (record["resets_at"] or "") > current["resets_at"]):
-                state["limits"][inst["name"]] = record
-                machine.save(state)
-            if kind == "limit":
-                result["free_at"] = state["limits"][inst["name"]]["resets_at"]
-        machine.event("classification", **info, kind=kind, resets_at=result.get("free_at"))
+    free = machine.finish(key, info, registry, pairs, health, kind, observed)
     if kind == "limit":
-        result["outcome"] = "limited_wait"
-    elif code == 0 and kind == "other":
+        result.update(outcome="limited_wait", free_at=free)
+    elif code == 0 and kind == "other" and not classification.get("failed"):
         if not job["tools"]:
+            result["stage"] = "reply"
             result["reply"] = adapter.reply(inst, log)
         result["outcome"] = "done"
     if result["outcome"] != "done" and code == 0:
         result["code"] = 1
+    del result["stage"]
 
 
 def call(config, *, api=None):
     if api is None:
         return project_call(config)
+    return invoke(config, api, api.unit.name)
+
+
+def invoke(config, api, caller):
     api = api.of("agents")
     job = normalize(config, api.project.root)
-    registry = Registry(api)
     machine = Machine(api)
-    owner = {"project": str(api.project.common_dir), "task": job.get("task")}
+    owner = {"project": str(api.project.common_dir), "task": job.get("task"),
+             "unit": caller if job.get("task") is None else None}
     info = {**owner, "call": uuid.uuid4().hex, "session": job.get("session") or uuid.uuid4().hex}
     job["log"] = job.get("log") or str(machine.store.path / "logs" / (info["call"] + ".log"))
+    result = {"code": 1, "instance": None, "type": None, "model": None, "session": job.get("session"),
+              "log": job["log"], "outcome": "failed", "hops": [], "stage": "registry"}
     with machine.store.lock():
         machine.event("call", **info, config={k: v for k, v in job.items() if k not in ("message", "env")})
-        session = machine.session(job.get("session"), owner)
-        previous = machine.read()["limits"]
-    pairs = list(registry.candidates(job, session))
-    names = dict.fromkeys(name for name, _ in pairs)
-    for name in names:
-        inst = registry.instances[name]
-        if session and any(inst[k] != session[k] for k in ("type", "home")):
-            raise ValueError("session instance changed type or home")
-        inst["_api"] = api
-    health, updates = probe(registry, names, previous)
-    result = {"code": 1, "instance": None, "type": None, "model": None, "session": job.get("session"),
-              "log": job["log"], "outcome": "failed", "hops": []}
-    with machine.admission(registry, pairs, health, previous, updates, info) as (chosen, free):
-        if not chosen:
-            result.update(outcome="no_candidate", free_at=free)
-        else:
-            name, key = chosen
+    try:
+        registry = Registry(api)
+        result["stage"] = "session"
+        with machine.store.lock():
+            session = machine.session(job.get("session"), owner)
+            previous = machine.read()["limits"]
+        pairs = list(registry.candidates(job, session))
+        names = dict.fromkeys(name for name, _ in pairs)
+        for name in names:
             inst = registry.instances[name]
-            model = registry.models[key]["runs_on"][inst["type"]] if key else None
-            result.update(instance=name, type=inst["type"], model=key)
-            try:
-                execute(machine, inst, registry.adapters[name], model, job,
-                        session["native"] if session else None, info, result)
-            except (Exception, SystemExit) as e:
-                result.update(code=result["code"] or 1, error=type(e).__name__)
+            if session and any(inst[k] != session[k] for k in ("type", "home")):
+                raise Rejected("session instance changed type or home")
+            inst.update(_api=api, _call=job)
+        health, updates = probe(registry, names, previous)
+        if session and names and session.get("account") is not None:
+            inst = registry.instances[session["instance"]]
+            if not health[inst["name"]] and session["account"] != inst.get("_account"):
+                raise Rejected("session account changed")
+        result["stage"] = "admission"
+        with machine.admission(registry, pairs, health, previous, updates, info, job) as (chosen, free, key):
+            if not chosen:
+                result.update(outcome="no_candidate", free_at=free)
+                del result["stage"]
+            else:
+                name, model = chosen
+                result.update(instance=name, type=registry.instances[name]["type"], model=model)
+                try:
+                    execute(machine, key, info, registry, pairs, health, job, session, result)
+                except (Exception, SystemExit) as e:
+                    result.update(code=result["code"] or 1, error=type(e).__name__)
+        return result
+    except (Exception, SystemExit) as exc:
+        # Only known client rejections are safe to quote. Adapter messages can contain input.
+        result["error"] = type(exc).__name__
+        if isinstance(exc, Rejected):
+            result["reason"] = str(exc)
+        raise
+    finally:
         with machine.store.lock():
             machine.event("result", **info, result={k: v for k, v in result.items() if k != "reply"})
-    return result
 
 
 def project_call(config):

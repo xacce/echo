@@ -48,7 +48,6 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -57,6 +56,7 @@ from pathlib import Path
 
 from echo import api as echo_api
 
+from .process import spawn
 from .session import INDEX_ENV, JOB_ENV, context
 
 BACKENDS = ("claude", "codex", "opencode", "script")
@@ -503,20 +503,7 @@ def start(api, job: dict, out) -> subprocess.Popen | None:
     env.update({"ECHO_AGENT_SESSION": job.get("session") or "", "ECHO_AGENT_RESUME": job.get("resume") or "",
                 **job.get("env", {}), JOB_ENV: job_kind(job), **({INDEX_ENV: "prompt"} if head else {}),
                 **{k: base[k] for k in KEPT_ENV if k in base}})
-    p = subprocess.Popen([exe, *argv[1:]], cwd=job.get("cwd") or None, stdout=out, stderr=subprocess.STDOUT,
-                         stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,
-                         text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt")
-    if stdin is not None:  # written aside: an agent that reads it late, or never, does not hold its caller
-        threading.Thread(target=_feed, args=(p, stdin), daemon=True).start()
-    return p
-
-
-def _feed(p: subprocess.Popen, text: str) -> None:
-    try:
-        p.stdin.write(text)
-        p.stdin.close()
-    except (OSError, ValueError):
-        pass
+    return spawn([exe, *argv[1:]], job.get("cwd") or None, out, env, stdin)
 
 
 def call(api, job: dict) -> dict:

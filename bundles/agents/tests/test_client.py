@@ -1,6 +1,8 @@
 """Machine selection and local calls through the exported client and command. No model access."""
 import json
 import os
+import sqlite3
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +15,8 @@ from echo.testkit import STAND_COMMANDS, TestCase, module, stand_in
 
 client = module("agents.client")
 run = module("agents.run")
+selection = module("agents.selection")
+adapters = module("agents.adapters")
 
 CUSTOM = """
 import json
@@ -59,7 +63,7 @@ def resume(inst, model, session, message):
 
 
 def classify(inst, log, code):
-    return 'other'
+    return data(inst).get('classification', 'other')
 
 
 def reply(inst, log):
@@ -191,6 +195,113 @@ class Calls(TestCase):
             with self.subTest(model=model), self.assertRaisesRegex((ValueError, EchoError), r"models\.bad.*" + why):
                 client.call(self.config, api=self.configure({"one": ok}, {"bad": model}))
 
+    def test_settings_alone_enforce_registry_bounds_before_loading_adapters(self):
+        inst = self.instance("one")
+        for field, change in [("tags", {"tags": ["x"] * 33}), ("handoff_at", {"handoff_at": 2})]:
+            with self.subTest(field=field), self.assertRaisesRegex(EchoError, r"instances\.one\." + field):
+                _ = self.configure({"one": {**inst, **change}}).settings
+        with self.assertRaisesRegex(EchoError, r"models\.bad\.runs_on"):
+            _ = self.configure({"one": inst}, {"bad": {"runs_on": {}}}).settings
+
+    def test_owner_and_first_worktree_snapshot_survive_resume(self):
+        agents = self.configure({"one": self.instance("one")})
+        local = self.p.api("local")
+        config = dict(self.config, task=None)
+        original = self.p.git("rev-parse", "HEAD")
+        self.p.write("user-file", "already here")
+        r = client.call(config, api=local)
+        follow = dict(config, session=r["session"])
+        with self.assertRaisesRegex(ValueError, "unit"):
+            client.call(follow, api=agents)
+        refused = self.p.run("agents", "call", "--config", "-", input=json.dumps(follow))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("unit", refused.stderr)
+        self.p.git("add", "user-file")
+        self.p.git("commit", "-qm", "later change")
+        self.p.write("later", "new")
+        self.assertEqual(client.call(follow, api=local)["outcome"], "done")
+        store = agents.store("calls")
+        saved = json.loads((store.path / "sessions" / (r["session"] + ".json")).read_text(encoding="utf-8"))
+        self.assertEqual(saved["unit"], "local")
+        self.assertEqual(saved["baseline"]["head"], original)
+        self.assertIn("user-file", saved["baseline"]["status"])
+        self.assertNotIn("later", saved["baseline"]["status"])
+        outside = client.call(dict(config, cwd=str(self.p.tmp)), api=local)
+        record = store.path / "sessions" / (outside["session"] + ".json")
+        self.assertEqual(json.loads(record.read_text())["baseline"], {"head": None, "status": None, "root": None})
+
+    def test_session_rejections_end_the_journal_and_home_changes_drop_the_old_quota(self):
+        api = self.configure({"one": self.instance("first", .6)})
+        first = client.call(self.config, api=api)
+        machine = client.Machine(api)
+        with machine.store.lock():
+            state = machine.read()
+            state["limits"]["one"].update(remaining=0, exhausted=True)
+            machine.save(state)
+        api = self.configure({"one": self.instance("second", .8)})
+        for sid in ("0" * 32, first["session"]):
+            with self.assertRaises(ValueError):
+                client.call(dict(self.config, session=sid), api=api)
+            last = self.events()[-1]
+            self.assertEqual(last["event"], "result")
+            self.assertEqual(last["result"]["stage"], "session")
+            self.assertIn("session", last["result"]["reason"])
+        self.assertEqual(client.call(self.config, api=api)["outcome"], "done")
+
+    def test_project_task_journal_includes_only_its_expired_reservations(self):
+        api = self.configure({"one": self.instance("one")})
+        other = self.project(units=["agents"])
+        machine = client.Machine(api)
+        with machine.store.lock():
+            state = machine.read()
+            for name, project in [("here", api.project.common_dir), ("other", other.api("agents").project.common_dir)]:
+                state["reservations"][name] = {"project": str(project), "task": 7,
+                                              "expires_at": "2000-01-01T00:00:00Z"}
+            machine.save(state)
+        self.assertEqual(client.call(self.config, api=api)["outcome"], "done")
+        self.assertEqual([e["instance"] for e in self.events(10) if e["event"] == "reservation_expired"], ["here"])
+        proc = other.run("agents", "journal", "--task", "7", env={"ECHO_HOME": str(self.p.home)})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([json.loads(line)["instance"] for line in proc.stdout.splitlines()], ["other"])
+
+    def test_limited_wait_uses_the_earliest_eligible_reset_but_resume_is_pinned(self):
+        now = datetime.now(timezone.utc)
+        soon = (now + timedelta(minutes=1)).isoformat()
+        later = (now + timedelta(hours=1)).isoformat()
+        hit = {"kind": "limit", "resets_at": later}
+        api = self.configure({"a": self.instance("a", .9, classification=hit),
+                              "b": self.instance("b", limits={"resets_at": soon}),
+                              "c": dict(self.instance("c", 1), tags=["elsewhere"])})
+        first = client.call(self.config, api=api)
+        self.assertEqual((first["outcome"], first["free_at"]), ("limited_wait", soon))
+        self.assertEqual(client.call(self.config, api=api)["free_at"], soon)
+        follow = client.call(dict(self.config, session=first["session"]), api=api)
+        self.assertEqual((follow["outcome"], follow["free_at"]), ("no_candidate", later))
+
+    def test_exhaustion_without_reset_is_distinct_from_threshold_and_freshness(self):
+        api = self.configure({"one": dict(self.instance("one", .5, classification="limit"), handoff_at=0)})
+        first = client.call(self.config, api=api)
+        self.assertEqual((first["outcome"], first["free_at"]), ("limited_wait", None))
+        self.assertEqual(client.call(self.config, api=api)["outcome"], "no_candidate")
+
+    def test_threshold_change_reinterprets_windows_and_future_reset_does_not_skip_poll(self):
+        inst = dict(self.instance("one"), handoff_at=.5)
+        now = selection.now()
+        reset = now + timedelta(hours=6)
+        snapshot = selection.snapshot({"remaining": .3, "windows": [[.3, reset.timestamp()]],
+                                       "resets_at": reset.isoformat()}, now, inst)
+        self.assertTrue(selection.stale(snapshot, now + timedelta(hours=2), 300))
+        self.assertEqual(selection.effective(snapshot, inst, now)["resets_at"], reset.isoformat())
+        self.assertIsNone(selection.effective(snapshot, dict(inst, handoff_at=.1), now)["resets_at"])
+
+    def test_log_cannot_alias_input(self):
+        alias = self.p.root / "alias"
+        os.link(self.prompt, alias)
+        api = self.configure({"one": self.instance("one")})
+        with self.assertRaisesRegex(ValueError, "log"):
+            client.call(dict(self.config, log=str(alias)), api=api)
+        self.assertEqual(Path(self.prompt).read_text(), "private prompt")
+
     def test_exactly_32_tags_are_usable_on_both_registries(self):
         tags = [f"tag-{i}" for i in range(32)]
         api = self.configure({"one": dict(self.instance("one", .5), tags=tags)},
@@ -203,6 +314,7 @@ class Calls(TestCase):
         for _ in range(2):
             r = client.call(self.config, api=api)
             self.assertEqual((r["outcome"], r["error"]), ("failed", "RuntimeError"))
+            self.assertEqual(r["stage"], "start")
         self.assertNotIn("secret", json.dumps(self.events()))
 
     def test_script_command_has_no_model_or_quota_and_resumes(self):
@@ -255,6 +367,106 @@ class Calls(TestCase):
             self.assertEqual([e["instance"] for e in log if e["event"] == "start"], [name])
             self.assertEqual([e["result"]["instance"] for e in log if e["event"] == "result"], [name])
 
+    def test_limit_survives_either_exit_order_on_two_parallel_places(self):
+        for order in [("limit", "other"), ("other", "limit")]:
+            with self.subTest(order=order):
+                api = self.configure({"one": dict(self.instance(order[0], .8), max_parallel=2, handoff_at=0)})
+                machine = client.Machine(api)
+                registry = client.Registry(api)
+                pairs = [("one", "base")]
+                health = {"one": ""}
+                with machine.store.lock():
+                    previous = machine.read()["limits"]
+                updates = {"one": selection.snapshot({"remaining": .8}, selection.now(), registry.instances["one"])}
+                first = {"project": str(api.project.common_dir), "task": 7, "call": "a", "session": "a"}
+                second = dict(first, task=8, call="b", session="b")
+                with machine.admission(registry, pairs, health, previous, updates, first, {"log": "a"}) as a, \
+                        machine.admission(registry, pairs, health, previous, updates, second, {"log": "b"}) as b:
+                    for admission, info, kind in zip((a, b), (first, second), order):
+                        observed = {"remaining": 0 if kind == "limit" else .7}
+                        machine.finish(admission[2], info, registry, pairs, health, kind, observed)
+                self.assertEqual(client.call(self.config, api=api)["outcome"], "no_candidate")
+
+    def test_late_exit_cannot_charge_the_replacement_account(self):
+        api = self.configure({"one": self.instance("home")})
+        machine = client.Machine(api)
+        registry = client.Registry(api)
+        inst = registry.instances["one"]
+        inst["_account"] = "previous"
+        pairs = [("one", "base")]
+        health = {"one": ""}
+        info = {"project": str(api.project.common_dir), "task": 7, "call": "a", "session": "a"}
+        updates = {"one": selection.snapshot({"remaining": .8}, selection.now(), inst)}
+        with machine.admission(registry, pairs, health, {}, updates, info, {"log": "a"}) as admission:
+            replacement = selection.snapshot({"remaining": .6}, selection.now(), dict(inst, _account="new"))
+            with machine.store.lock():
+                state = machine.read()
+                state["limits"]["one"] = replacement
+                machine.save(state)
+            machine.finish(admission[2], info, registry, pairs, health, "limit", {"remaining": 0})
+        with machine.store.lock():
+            self.assertEqual(machine.read()["limits"]["one"], replacement)
+
+    def test_timeout_stops_a_custom_agents_child_in_a_shared_process_group(self):
+        worker = self.p.write("worker.py", """import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+Path("child.pid").write_text(str(child.pid))
+time.sleep(20)
+""")
+        code = CUSTOM + """
+def start(inst, model, call):
+    child = subprocess.Popen([sys.executable, "worker.py"], cwd=call["cwd"])
+    return child, "worker"
+"""
+        adapter = self.p.write("tree.py", code)
+        api = self.configure({"one": dict(self.instance("one"), adapter=str(adapter))})
+        result = client.call(dict(self.config, timeout=2), api=api)
+        self.assertEqual(result["code"], 124)
+        pid = int(worker.with_name("child.pid").read_text())
+        deadline = time.monotonic() + 3
+        while client.process.birth(pid) is not None and time.monotonic() < deadline:
+            time.sleep(.025)
+        self.assertIsNone(client.process.birth(pid))
+
+    def test_lost_client_does_not_release_a_live_cli_or_its_log(self):
+        cmd = stand_in(self.p, "hold", """from pathlib import Path
+import time
+Path('running').touch()
+while not Path('release').exists():
+    time.sleep(.025)
+Path('ended').touch()
+""")
+        one = {"type": "script", "command": cmd, "home": str(self.p.home), "tags": ["first"]}
+        api = self.configure({"one": one, "two": dict(one, tags=["second"])}, {})
+        config = {"prompt_file": self.prompt, "log": str(self.p.root / "shared.log"), "agent_tags": ["first"],
+                  "timeout": 12}
+        path = self.p.write("call.json", json.dumps(config))
+        proc = subprocess.Popen(api.command("agents", "call", ["--config", str(path)]), cwd=self.p.root,
+                                env=api.env(), stdout=subprocess.DEVNULL)
+        try:
+            end = time.monotonic() + 8
+            while not (self.p.root / "running").exists() and proc.poll() is None and time.monotonic() < end:
+                time.sleep(.025)
+            self.assertTrue((self.p.root / "running").exists())
+            proc.kill()
+            proc.wait(timeout=5)
+            self.assertEqual(client.call(config, api=api)["outcome"], "no_candidate")
+            with self.assertRaisesRegex(ValueError, "log"):
+                client.call(dict(config, agent_tags=["second"]), api=api)
+        finally:
+            self.p.write("release", "")
+            proc.wait(timeout=5)
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            status = self.p.run("agents", "status")
+            self.assertEqual(status.returncode, 0, status.stderr)
+            if not json.loads(status.stdout)["one"]["active"]:
+                break
+            time.sleep(.05)
+        self.assertTrue((self.p.root / "ended").exists())
+        self.assertFalse(json.loads(status.stdout)["one"]["active"])
+
     def test_two_clients_cannot_take_the_last_place(self):
         cmd = stand_in(self.p, "hold", """from pathlib import Path
 import time
@@ -287,6 +499,9 @@ from pathlib import Path
 kind, *args = sys.argv[1:]
 home = Path(os.environ[{"codex": "CODEX_HOME", "opencode": "XDG_DATA_HOME", "claude": "CLAUDE_CONFIG_DIR"}[kind]])
 assert home == Path(__file__).parent.parent / ("account-" + kind)
+if os.environ.get("CHECK_ACCOUNT"):
+    for key in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+        assert key not in os.environ
 native = Path(__file__).with_name(kind + ".session")
 
 
@@ -321,6 +536,8 @@ elif args[0] == "app-server":
 elif os.environ.get("FAKE_CLI_ERROR"):
     print(os.environ["FAKE_CLI_ERROR"])
     sys.exit(1)
+elif os.environ.get("FAKE_CLI_EVENT"):
+    print(os.environ["FAKE_CLI_EVENT"])
 elif kind == "claude":
     check_session("--session-id", "--resume")
     assert "--tools" in args and "stream-json" in args
@@ -337,9 +554,50 @@ elif kind == "codex":
     emit(type="item.completed", item={"type": "agent_message", "text": sys.stdin.read().strip()})
 else:
     check_session("--session", "--session")
-    assert "--standalone" in args and "native#high" in args and "--auto" not in args
+    assert "--standalone" in args and args[args.index("-m") + 1] in ("native#high", "test/native#high")
+    assert "--auto" not in args
     emit(type="text", part={"text": Path(args[args.index("-f") + 1]).read_text()})
 """
+
+
+class SafePoints(TestCase):
+    tags = ("cpu-low", "disk-low")
+
+    def test_interleaved_tools_and_incomplete_transcript(self):
+        project = self.project(units=["agents"])
+        inst = {"home": str(project.root)}
+        for adapter, name in [(adapters.claude, "projects/test/sid.jsonl"),
+                              (adapters.codex, "sessions/2026/01/01/rollout-test-sid.jsonl")]:
+            with self.subTest(adapter=adapter.__name__):
+                def event(key, opened, text=""):
+                    if adapter is adapters.claude:
+                        part = {"type": "tool_use", "id": key} if opened else {
+                            "type": "tool_result", "tool_use_id": key, "content": text}
+                        return json.dumps({"type": "assistant" if opened else "user", "message": {"content": [part]}})
+                    return json.dumps({"type": "response_item", "payload": {
+                        "type": "function_call" if opened else "function_call_output", "call_id": key, "output": text}})
+
+                rows = [event("first", True), event("second", True), event("second", False, "x" * 300000)]
+                project.write(name, "\n".join(rows))
+                self.assertFalse(adapter.safe_point(inst, "sid"))
+                rows.append(event("first", False))
+                project.write(name, "\n".join(rows))
+                self.assertTrue(adapter.safe_point(inst, "sid"))
+                project.write(name, "\n".join(rows + ['{"type":']))
+                self.assertFalse(adapter.safe_point(inst, "sid"))
+
+    def test_absent_opencode_session_is_not_safe(self):
+        project = self.project(units=["agents"])
+        inst = {"home": str(project.root)}
+        db = project.root / "opencode/opencode.db"
+        db.parent.mkdir()
+        conn = sqlite3.connect(db)
+        self.addCleanup(conn.close)
+        conn.execute("CREATE TABLE session_part(session_id, type, data)")
+        conn.execute("INSERT INTO session_part VALUES('known', 'text', '{}')")
+        conn.commit()
+        self.assertFalse(adapters.opencode.safe_point(inst, "unknown"))
+        self.assertTrue(adapters.opencode.safe_point(inst, "known"))
 
 
 class FakeCLI(TestCase):
@@ -361,9 +619,9 @@ class FakeCLI(TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def account(self, kind):
+    def account(self, kind, target="native"):
         inst = {"type": kind, "home": str(self.p.tmp / ("account-" + kind))}
-        model = {"tags": ["high"], "runs_on": {kind: {"model": "native", "effort": "high"}}}
+        model = {"tags": ["high"], "runs_on": {kind: {"model": target, "effort": "high"}}}
         config = {"agents": {"instances": {kind: inst}, "models": {"m": model}}}
         (self.p.home / "settings.json").write_text(json.dumps(config), encoding="utf-8")
         return self.p.api("agents")
@@ -395,6 +653,47 @@ class FakeCLI(TestCase):
         events = [json.loads(line) for line in journal.stdout.splitlines()]
         self.assertEqual([e["kind"] for e in events if e["event"] == "classification"], [expected])
         return result
+
+    def test_auth_overrides_from_both_parent_and_call_are_removed(self):
+        api = self.account("claude")
+        env = {"CHECK_ACCOUNT": "1", "CLAUDE_CONFIG_DIR": "wrong", "CLAUDE_CODE_OAUTH_TOKEN": "from-call"}
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "from-parent", "CLAUDE_CONFIG_DIR": "wrong"}):
+            result = client.call(dict(self.job, env=env), api=api)
+        self.assertEqual(result["outcome"], "done")
+
+    def test_opencode_checks_the_specific_provider_and_preserves_input(self):
+        wrong = self.account("opencode", "missing/native")
+        self.assertEqual(client.call(self.job, api=wrong)["outcome"], "no_candidate")
+        api = self.account("opencode", "test/native")
+        path = self.p.write("job.task.md", "original")
+        log = self.p.root / "job.log"
+        result = client.call(dict(self.job, prompt_file=str(path), log=str(log), message="extra"), api=api)
+        self.assertEqual(result["outcome"], "done")
+        self.assertIn("extra", result["reply"])
+        self.assertEqual(path.read_text(), "original")
+        self.assertEqual(list(self.p.root.glob("echo-*.task.md")), [])
+        journal = self.p.run("agents", "journal", "--last", "1")
+        start = next(e for e in map(json.loads, journal.stdout.splitlines()) if e["event"] == "start")
+        self.assertEqual(start["account"], [{"provider": "test", "label": "work"}])
+
+    def test_terminal_errors_override_answer_and_tool_text(self):
+        for kind in ("claude", "codex", "opencode"):
+            api = self.account(kind)
+            history = '{"type":"text","part":{"text":"check quota"}}\n{"type":"tool","text":"429"}'
+            self.failure(api, kind, history + "\nconnection reset by peer", "network")
+            failure = json.dumps({"type": "error", "message": "invalid argument"})
+            result = client.call(dict(self.job, env={"FAKE_CLI_EVENT": failure}), api=api)
+            self.assertEqual(result["outcome"], "failed")
+            self.assertNotEqual(result["code"], 0)
+
+    def test_claude_rejection_carries_its_own_reset_even_on_zero_exit(self):
+        reset = int(time.time()) + 3600
+        event = json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": reset}})
+        result = client.call(dict(self.job, env={"FAKE_CLI_EVENT": event}), api=self.account("claude"))
+        expected = datetime.fromtimestamp(reset, timezone.utc).isoformat()
+        self.assertEqual((result["outcome"], result["free_at"]), ("limited_wait", expected))
+        classification = adapters.claude.classify({}, result["log"], 0)
+        self.assertEqual(classification, {"kind": "limit", "resets_at": expected})
 
     def test_network_and_other_errors_do_not_block_the_account(self):
         for kind in ("claude", "codex", "opencode"):

@@ -1,6 +1,7 @@
 """Machine selection and local calls through the exported client and command. No model access."""
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +22,8 @@ selection = module("agents.selection")
 adapters = module("agents.adapters")
 transport = module("agents.transport")
 broker = module("agents.broker")
+registry = module("agents.registry")
+channel_module = module("agents.channel")
 
 CUSTOM = """
 import json
@@ -531,6 +534,93 @@ def start(inst, model, call):
         with channel.lease(answer["key"]):
             yield tuple(answer["chosen"]), channel, answer["key"]
 
+    def test_dead_socket_with_live_pid_cannot_discard_offline_preparation(self):
+        api = self.configure({"one": self.instance("one", .8)})
+        pid = os.getpid()
+        with socket.socket() as closed:
+            closed.bind((transport.LOCAL, 0))  # Bound, never listening.
+            for version in (2, 99):
+                address = {"pid": pid, "birth": client.process.birth(pid), "version": version,
+                           "secret": "00" * 32, "port": closed.getsockname()[1]}
+                # The discovery interval elapses while local health runs.
+                decide = client.Channel.decide
+
+                def after_interval(channel, *args, **kwargs):
+                    channel.discover_after = 0
+                    return decide(channel, *args, **kwargs)
+
+                with self.subTest(version=version), mock.patch.object(transport, "discover", return_value=address), \
+                        mock.patch.object(client.Channel, "decide", after_interval):
+                    result = client.call(self.config, api=api)
+                    self.assertEqual((result["instance"], result["outcome"]), ("one", "done"))
+                    events = client.Machine(api).journal(None, None, 1)
+                    self.assertNotIn("prepare_retry", [e["event"] for e in events])
+                    self.assertIn("broker_unavailable", [e["event"] for e in events])
+
+    def test_resume_on_source_invalidates_old_reservation_and_its_receipt(self):
+        api = self.configure({"x": self.instance("x", .9, classification="network"), "y": self.instance("y", .6)})
+        first = client.call(self.config, api=api)
+        sid = first["session"]
+        info = {"call": "takeover", "session": sid, "project": str(api.project.common_dir), "task": 7, "unit": None}
+        job = dict(client.normalize(self.config, self.p.root), log=str(self.p.root / "agent.log"))
+        channel = client.Channel(api, info)
+        machine = channel.local
+        with mock.patch.object(machine, "dispatch", wraps=machine.dispatch) as dispatch:
+            grant = client.decide(channel, job, source="x")[1]["reservation"]
+            request = dispatch.call_args.args[0]
+        self.assertEqual(grant["source_call"], machine.session(sid, {})["call"])
+        self.assertEqual(grant["instance"], "y")
+        self.p.write("x.json", json.dumps({"limits": {"remaining": .9}}))
+        resumed = client.call(dict(self.config, session=sid), api=api)
+        self.assertEqual((resumed["instance"], resumed["outcome"]), ("x", "done"))
+        current = machine.session(sid, {})
+        self.assertNotEqual(current["call"], grant["source_call"])
+        self.assertFalse(current["interrupted"])
+        self.assertFalse(machine.snapshot()["reservations"])
+        self.assertIn("superseded", machine.dispatch(request)["error"])
+        with self.assertRaisesRegex(ValueError, "reservation"):
+            client.decide(channel, job, reservation=grant["token"])
+        self.assertEqual(machine.session(sid, {}), current)
+
+    def test_interrupted_publication_replays_one_grant_and_one_start_and_exit(self):
+        api = self.configure({"y": self.instance("y", .6)})
+        info = {"call": "next", "session": "sid", "project": str(api.project.common_dir), "task": 7, "unit": None}
+        job = dict(client.normalize(self.config, self.p.root), log=str(self.p.root / "agent.log"))
+        channel = client.Channel(api, info)
+        machine = channel.local
+        interrupted(machine, info, "x", job)
+        channel.event("call", config={"log": job["log"]})
+        with mock.patch.object(machine, "dispatch", wraps=machine.dispatch) as dispatch, \
+                mock.patch.object(machine, "publish", side_effect=OSError("lost writer")), \
+                self.assertRaisesRegex(OSError, "lost writer"):
+            client.decide(channel, job, source="x")
+        committed = machine.snapshot()["reservations"]["y"]
+        successor = client.Machine(api)
+        replay = successor.dispatch(dispatch.call_args.args[0])
+        self.assertEqual(replay["reservation"], committed)
+        _, admitted = client.decide(channel, job, reservation=committed["token"])
+        with channel.lease(admitted["key"]):
+            for op in ("start", "exit"):
+                request = {"op": op, "info": info, "key": admitted["key"], "native": "new-session",
+                           "baseline": {}, "code": 0}
+                write = machine.store.write
+
+                def die_before_ack(path, data):
+                    if path == "state.json" and "outbox" not in json.loads(data):
+                        raise OSError("lost after append")
+                    return write(path, data)
+
+                with mock.patch.object(machine.store, "write", side_effect=die_before_ack), \
+                        self.assertRaisesRegex(OSError, "lost after append"):
+                    machine.dispatch(request)
+                successor.dispatch(request)
+        raw = [json.loads(line) for line in (machine.store.path / "journal.jsonl").read_bytes().splitlines()]
+        self.assertEqual([r["token"] for r in raw if r["event"] == "reserved"], [committed["token"]])
+        self.assertEqual([r["event"] for r in raw if r["event"] in ("start", "exit")], ["start", "exit"])
+        self.assertEqual(len({r["event_id"] for r in raw}), len(raw))
+        self.assertEqual(machine.session("sid", {})["native"], "new-session")
+        self.assertNotIn("outbox", machine.snapshot())
+
     def test_repeated_delivery_of_call_and_result_preserves_intervening_events(self):
         api = self.configure({"one": self.instance("one", .8)})
         machine = client.Machine(api)
@@ -572,6 +662,28 @@ def start(inst, model, call):
                 client.reserve(api, changed, info, source)
         grant = client.reserve(api, dict(job, agent_tags=["work", "local", "work"]), info, "x")["reservation"]
         self.assertEqual((grant["instance"], grant["filters"]), ("y", selection.filters(job)))
+
+    def test_live_handoff_survives_the_source_exit_in_its_original_call(self):
+        api = self.configure({"x": self.instance("x", .9), "y": self.instance("y", .6)})
+        info = {"call": "a", "task": 7, "unit": None, "session": "a", "project": str(api.project.common_dir)}
+        job = dict(client.normalize(self.config, self.p.root), log=str(self.p.root / "agent.log"))
+        channel = client.Channel(api, info)
+        _, admitted = client.decide(channel, job)
+        with channel.lease(admitted["key"]):
+            key = admitted["key"]
+            channel.send("start", key=key, native="early", baseline={"head": "original"})
+            machine = channel.local
+            with machine.store.lock():
+                state = machine.load()
+                state["limits"]["x"]["remaining"] = .01
+                machine.save(state)
+            grant = client.handoff(channel, job, key, "x")["reservation"]
+            channel.send("exit", key=key, code=0, native="final", baseline={})
+            channel.send("finish", key=key, kind="other", observed=None, success=True)
+        self.assertEqual(machine.session("a", {})["native"], "final")
+        _, admitted = client.decide(channel, job, reservation=grant["token"])
+        with channel.lease(admitted["key"]):
+            self.assertEqual(admitted["chosen"], ["y", "base"])
 
     def test_handoff_claim_keeps_filters_even_when_the_same_model_has_both_tags(self):
         instances = {"x": self.instance("x", .9), "y": self.instance("y", .6)}
@@ -651,7 +763,8 @@ def start(inst, model, call):
                         raise transport.Unavailable("reply lost")
                     return reply
 
-                with mock.patch.object(transport, "discover", side_effect=[{"version": 2}, None, None]), \
+                addresses = iter([{"version": 2}])
+                with mock.patch.object(transport, "discover", side_effect=lambda root: next(addresses, None)), \
                         mock.patch.object(transport, "exchange", side_effect=delayed), \
                         self.assertRaisesRegex(ValueError, "expired"):
                     client.reserve(api, job, info, "x")
@@ -716,6 +829,15 @@ def start(inst, model, call):
         store.write(".format", '{"format":1}')
         store.write("state.json", '{"active":{"old":{}}}')
         store.write("sessions/example.json", '{"native":"old-session"}')
+        sid = "1" * 32
+        inst = client.Registry(api).instances["one"]
+        base = {"root": str(self.p.root), "head": self.p.git("rev-parse", "HEAD"), "status": "original"}
+        session = {"project": str(api.project.common_dir), "unit": None, "task": 7, "call": "old", "session": sid,
+                   "instance": "one", "type": inst["type"], "home": inst["home"], "native": "agent-session",
+                   "account": None, "handler": adapters.session_binding(adapters.load(inst), inst), "baseline": base}
+        store.write(f"sessions/{sid}.json", json.dumps(session))
+        with self.assertRaisesRegex(EchoError, "recover.*old set.*expire.*stop.*upgrade.*--stopped"):
+            client.Machine(self.p.api("agents"))
         refused = self.p.run("agents", "upgrade", "--stopped")
         self.assertNotEqual(refused.returncode, 0)
         self.assertEqual(json.loads((store.path / ".format").read_bytes())["format"], 1)
@@ -723,6 +845,10 @@ def start(inst, model, call):
         upgraded = self.p.run("agents", "upgrade", "--stopped")
         self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
         self.assertEqual(client.Machine(api).session("example", {})["native"], "old-session")
+        self.p.git("commit", "--allow-empty", "-qm", "later")
+        resumed = client.call(dict(self.config, session=sid), api=api)
+        self.assertEqual((resumed["outcome"], resumed["session"]), ("done", sid))
+        self.assertEqual(client.Machine(api).session(sid, {})["baseline"], base)
         legacy = type(store)("agents", "calls", {"format": 1}, store.path)
         with self.assertRaisesRegex(EchoError, "newer"):
             legacy.open()
@@ -1163,9 +1289,10 @@ def start(inst, model, call):
         info = {"call": "a", "task": 7, "unit": None, "session": "a", "project": str(self.api.project.common_dir)}
         channel = client.Channel(self.api, info)
         registry = client.Registry(self.api)
-        with mock.patch.object(registry.adapters["x"], "limits", side_effect=RuntimeError):
-            stale = client.prepare(self.api, registry, job, channel.snapshot())
+        self.p.write("x.json", json.dumps({"limits_error": "offline failure"}))
+        stale = client.prepare(self.api, registry, job, channel.snapshot())
         self.assertIn("limits failed", stale.choice.candidates["x", "m"].problem)
+        self.p.write("x.json", json.dumps({"limits": {"remaining": .9}}))
         first = self.service(self.p)
         self.until(lambda: self.holder() == first.pid and len(self.state()["limits"]) == 2
                    and time.monotonic() >= channel.discover_after)
@@ -1208,7 +1335,6 @@ def model_account(inst, model):
         self.assertIsNone(rows["x"]["quota_problem"])
 
     def test_registry_documentation_is_not_policy_and_contract_mismatch_is_explicit(self):
-        registry = module("agents.registry")
         schema = registry.schema_of(self.api)
         schema["properties"]["poll_seconds"]["description"] = "Another set documents this field differently"
         proc = self.service(self.p)
@@ -1220,16 +1346,41 @@ def model_account(inst, model):
             _, admitted = client.decide(channel, job)
             with channel.lease(admitted["key"]):
                 self.assertEqual(admitted["chosen"], ["x", "m"])
-        with mock.patch.object(module("agents.channel"), "CONTRACT", 99), \
+        with mock.patch.object(channel_module, "CONTRACT", 99), \
                 self.assertRaisesRegex(ValueError, "client 99, broker 2"):
             client.decide(channel, job)
         prepared = client.prepare(self.api, client.Registry(self.api), job, channel.snapshot())
-        prepared.choice.registry.version = "different-defaults"
+        prepared.registry.version = "different-defaults"
         with self.assertRaisesRegex(ValueError, "incompatible agents defaults"):
             channel.decide("admit", prepared, job)
         self.assertIsNone(channel.local)
 
-    def test_hung_limits_process_is_stopped_and_healthy_candidate_can_start(self):
+    def test_absent_provider_uses_normal_inventory_interval_without_failed_probe_loop(self):
+        adapter = self.p.write("partial.py", CUSTOM + """
+def model_account(inst, model):
+    if model["model"] == "missing":
+        return None, "model provider unavailable"
+    return {"provider": "connected", "id": "a"}, ""
+""")
+        self.settings["instances"] = {"x": dict(self.settings["instances"]["x"], adapter=str(adapter))}
+        self.settings["models"]["other"] = {"tags": ["high"], "runs_on": {"demo": {"model": "missing"}}}
+        (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+        leader = broker.Poller(self.api, self.machine, Event())
+        current = leader.registry()
+        self.assertEqual(leader.schedule(current, "x", 300).result(timeout=10), {})
+        state = self.state()
+        self.assertEqual(state["providers"]["x"]["connected"]["remaining"], .9)
+        self.assertEqual((self.p.root / "x.poll").read_text().splitlines(), ["poll"])
+        self.assertFalse(leader.failures)
+        with mock.patch.object(leader, "schedule") as schedule:
+            when = selection.now()
+            for seconds in (6, 60, 200):
+                leader.schedule_due(current, state, when + timedelta(seconds=seconds))
+            schedule.assert_not_called()
+            leader.schedule_due(current, state, when + timedelta(seconds=301))
+            schedule.assert_called_once_with(current, "x", 300)
+
+    def hang_first_probe(self):
         adapter = self.p.write("hung.py", CUSTOM + """
 def limits(inst):
     import os
@@ -1239,6 +1390,58 @@ def limits(inst):
 """)
         self.settings["instances"]["x"]["adapter"] = str(adapter)
         (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+
+    def test_dead_leader_loses_its_hung_probe_but_the_client_keeps_its_agent(self):
+        self.hang_first_probe()
+        self.settings["instances"]["y"]["tags"].append("only-y")
+        (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+        first = self.service(self.p)
+        marker = self.p.root / "x.pid"
+        self.until(lambda: marker.exists() and marker.read_text() and "y" in self.state()["limits"])
+        pid = int(marker.read_text())
+        self.assertIsNotNone(client.process.birth(pid))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            call = pool.submit(client.call, dict(self.job, agent_tags=["only-y"]), api=self.api)
+            try:
+                self.until(lambda: (self.p.root / "running").exists()
+                           and any(client.process.running(a) for a in self.state()["active"].values()))
+                self.stop(first)
+                self.until(lambda: client.process.birth(pid) is None)
+                self.assertFalse(call.done())
+                agent, = self.state()["active"].values()
+                self.assertEqual(agent["instance"], "y")
+                self.assertTrue(client.process.running(agent))
+            finally:
+                self.gate.touch()
+            self.assertEqual(call.result()["outcome"], "done")
+
+    def test_offline_hung_probe_is_stopped_and_other_probe_has_the_call_context(self):
+        self.hang_first_probe()
+        original = Path(self.settings["instances"]["y"]["adapter"]).read_text()
+        adapter = self.p.write("context.py", original + """
+def limits(inst):
+    job = inst["_call"]
+    assert job["env"]["PROBE_INPUT"] == "private context" and job["task"] == 7
+    return {"remaining": .76}
+""")
+        self.settings["instances"]["y"]["adapter"] = str(adapter)
+        (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+        self.gate.touch()
+        with mock.patch.object(client.polling, "PROBE_TIMEOUT", 4):
+            answer = client.call(dict(self.job, env={"PROBE_INPUT": "private context"}), api=self.api)
+        self.assertEqual((answer["instance"], answer["outcome"]), ("y", "done"))
+        self.assertEqual(self.state()["limits"]["y"]["remaining"], .76)
+        pid = int((self.p.root / "x.pid").read_text())
+        self.assertIsNone(client.process.birth(pid))
+        journal = self.machine.journal(None, None, 1)
+        self.assertNotIn("private context", json.dumps(journal))
+        decision, = [e for e in journal if e["event"] == "selection"]
+        self.assertIsNone(decision["broker"])
+        x, = [r for r in decision["candidates"] if r["instance"] == "x"]
+        self.assertIn("TimeoutError", x["detail"])
+
+    def test_hung_limits_process_is_stopped_and_healthy_candidate_can_start(self):
+        self.hang_first_probe()
         self.gate.touch()
         poller = self.machine.poller = broker.Poller(self.api, self.machine, Event())
 

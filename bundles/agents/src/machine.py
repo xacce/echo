@@ -119,9 +119,11 @@ class Machine:
         data = b"".join((json.dumps(row) + "\n").encode() for row in batch.get("events", []))
         if data:
             with (self.store.path / "journal.jsonl").open("a+b") as stream:
+                if stream.seek(0, os.SEEK_END) < batch["offset"]:
+                    raise self.api.EchoError("agents journal truncated during publication")
                 stream.seek(batch["offset"])
                 prefix = stream.read(len(data) + 1)
-                if not data.startswith(prefix) or stream.tell() < batch["offset"]:
+                if not data.startswith(prefix):
                     raise self.api.EchoError("agents journal changed during publication")
                 stream.write(data[len(prefix):])
         del state["outbox"]

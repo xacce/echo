@@ -37,15 +37,16 @@ class Channel:
     def reconnect(self):
         if not self.local or time.monotonic() < self.discover_after:
             return
-        self.discover_after = time.monotonic() + DISCOVERY_INTERVAL
         try:
             address = transport.discover(self.root)
-            if not address or not address.get("pid"):
+            if not isinstance(address, dict) or not address.get("pid"):
                 return
             pong = transport.exchange(address, {"op": "ping"})
         except transport.Unavailable:
             return
-        if pong.get("pid") == address["pid"]:
+        finally:
+            self.discover_after = time.monotonic() + DISCOVERY_INTERVAL
+        if isinstance(pong, dict) and pong.get("pid") == address["pid"]:
             self.address, self.local = address, None
 
     def snapshot(self):

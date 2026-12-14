@@ -2346,6 +2346,12 @@ def import_(inst, history):
         self.assertNotEqual(first["token"], second["token"])
         self.assertLess(selection.timestamp(second["at"]), selection.timestamp(first["at"]))
         self.assertEqual([e["token"] for e in self.events if e["event"] == "reservation_expired"], [first["token"]])
+        self.assertEqual([e["event"] for e in self.events if e["event"] in
+                          ("reserved", "recipient_checked", "transferred", "reservation_expired", "reservation_consumed")],
+                         ["reserved", "recipient_checked", "transferred", "reservation_expired",
+                          "reserved", "recipient_checked", "transferred", "reservation_consumed"])
+        first_import, second_import = [r for r in self.rows if r[1] == "import"]
+        self.assertEqual(first_import, second_import)
         self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
         self.assertEqual(sum(r[1] == "resume" for r in self.rows), 1)
         self.assertIn("private progress", self.rows[-1][-1])
@@ -2808,6 +2814,31 @@ def limits(inst):
 """)
         self.settings["instances"]["x"]["adapter"] = str(adapter)
         (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+
+    def test_probe_deadline_covers_descendants_after_the_adapter_returns(self):
+        self.p.write("descendant.py", """
+import time
+from pathlib import Path
+end = time.monotonic() + 15
+while not Path("release").exists() and time.monotonic() < end:
+    time.sleep(.05)
+Path("escaped").touch()
+""")
+        wrapper = self.p.write("probe.py", """
+import subprocess, sys
+from pathlib import Path
+worker = subprocess.Popen([sys.executable, "descendant.py"])
+Path("descendant.pid").write_text(str(worker.pid))
+print("{}")
+""")
+        try:
+            with self.assertRaises(TimeoutError):
+                client.process.guarded_json(self.api, [sys.executable, str(wrapper)], {}, 2, None)
+            pid = int((self.p.root / "descendant.pid").read_text())
+            self.until(lambda: client.process.birth(pid) is None)
+            self.assertFalse((self.p.root / "escaped").exists())
+        finally:
+            self.gate.touch()
 
     def test_dead_leader_loses_its_hung_probe_but_the_client_keeps_its_agent(self):
         self.hang_first_probe()

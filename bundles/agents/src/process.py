@@ -34,9 +34,13 @@ def worktree(api, cwd, *, strict=True):
     return None
 
 
+def windows_supervisor():
+    return [sys.executable, "-I", "-S", str(Path(__file__).with_name("windows_job.py"))]
+
+
 def spawn(argv, cwd, out, env, stdin, started=None, *, contained=False):
     if started and not contained and os.name == "nt":
-        argv = [sys.executable, "-I", str(Path(__file__).with_name("windows_job.py")), *argv]
+        argv = [*windows_supervisor(), *argv]
     proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
                             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,
                             encoding="utf-8", errors="replace", start_new_session=not contained and os.name != "nt")
@@ -62,31 +66,11 @@ def _feed(proc, text):
         pass
 
 
-def _windows_birth(pid):
-    import ctypes
-    from ctypes import wintypes
-
-    k = ctypes.WinDLL("kernel32", use_last_error=True)
-    k.OpenProcess.restype = wintypes.HANDLE
-    handle = k.OpenProcess(0x1000 | 0x100000, False, pid)  # QUERY_LIMITED_INFORMATION | SYNCHRONIZE
-    if not handle:
-        return None if ctypes.get_last_error() == 87 else "unknown"
-    h = wintypes.HANDLE(handle)
-    try:
-        if k.WaitForSingleObject(h, 0) == 0:
-            return None
-        times = [ctypes.c_uint64() for _ in range(4)]
-        if k.GetProcessTimes(h, *(ctypes.byref(t) for t in times)):
-            return str(times[0].value)
-        return "unknown"
-    finally:
-        k.CloseHandle(h)
-
-
 def birth(pid):
     """None only for a confirmed exit. Never release a place on an access error."""
     if os.name == "nt":
-        return _windows_birth(pid)
+        from .windows_job import birth as windows_birth
+        return windows_birth(pid)
     try:
         if Path("/proc/self/stat").is_file():
             fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
@@ -204,10 +188,9 @@ def guarded_json(api, argv, payload, timeout, deadline):
     if deadline is not None:
         end = min(end, deadline)
     with tempfile.TemporaryFile() as output:
-        seconds = end - time.monotonic()
-        if seconds <= 0:
+        if time.monotonic() >= end:
             raise TimeoutError("agent operation expired")
-        proc = spawn(guarded(argv, seconds), api.project.root, output, api.env(), json.dumps(payload))
+        proc = spawn(guarded(argv, end), api.project.root, output, api.env(), json.dumps(payload))
         code = proc.wait()
         if code == TIMEOUT_CODE or time.monotonic() >= end:
             raise TimeoutError("agent operation timed out")
@@ -217,35 +200,34 @@ def guarded_json(api, argv, payload, timeout, deadline):
         return json.load(output)
 
 
-def guarded(argv, seconds):
-    """Run a probe under a watchdog outside the process that requested the measurement."""
+def guarded(argv, deadline):
+    """The supervisor must survive a blocked adapter or an abrupt exit of its caller."""
     pid = os.getpid()
-    return [sys.executable, "-I", str(Path(__file__)), str(pid), birth(pid) or "unknown", str(seconds), *argv]
-
-
-def watch(parent, seconds, argv):
-    # Do not import adapter code here. The guard must survive a blocked Python
-    # interpreter as well as an abrupt exit of the runner or offline client.
-    deadline = time.monotonic() + seconds
+    limits = [str(pid), birth(pid) or "unknown", str(deadline)]
     if os.name == "nt":
-        argv = [sys.executable, "-I", str(Path(__file__).with_name("windows_job.py")), *argv]
+        # The job owner already outlives every worker in the tree. Have that
+        # same process enforce the budget instead of starting a second guard.
+        return [*windows_supervisor(), "--watch", *limits, *argv]
+    return [sys.executable, "-I", "-S", str(Path(__file__)), *limits, *argv]
+
+
+def watch(parent, deadline, argv):
+    if not running(parent) or time.monotonic() >= deadline:
+        return TIMEOUT_CODE
     with subprocess.Popen(argv, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
-                          start_new_session=os.name != "nt") as child:
+                          start_new_session=True) as child:
         while running(parent) and time.monotonic() < deadline:
             try:
-                code = child.wait(timeout=.2)
+                code = child.wait(timeout=min(.2, max(0, deadline - time.monotonic())))
             except subprocess.TimeoutExpired:
                 continue
-            if os.name == "nt" or not group_alive(child.pid):
+            if not group_alive(child.pid):
                 return code
             time.sleep(.1)
-        if os.name == "nt":
-            child.kill()  # Closing the supervisor's last job handle kills the tree.
-        else:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         return TIMEOUT_CODE
 
 

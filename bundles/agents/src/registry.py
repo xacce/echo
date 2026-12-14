@@ -1,10 +1,12 @@
 """Machine registries and the hard filters for a call."""
 import hashlib
 import json
-from copy import copy
 from pathlib import Path
 
 from . import adapters
+
+# Independent of transport framing and of documentation in each set's schema.
+CONTRACT = 2
 
 
 def tags(values, at):
@@ -31,13 +33,16 @@ def schema_of(api):
     return json.loads(api.unit.resource("unit.json").read_text(encoding="utf-8"))["settings"]["schema"]
 
 
+def digest(config):
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
 def revision(api, config=None):
-    schema = schema_of(api)
     if config is None:
+        schema = schema_of(api)
         config = {key: prop["default"] for key, prop in schema["properties"].items()}
         config.update(machine_settings(api))
-    data = json.dumps([config, schema], sort_keys=True).encode()
-    return hashlib.sha256(data).hexdigest()
+    return digest(config)
 
 
 def settings(api, *, allow_empty=False, reload=False):
@@ -59,6 +64,7 @@ def settings(api, *, allow_empty=False, reload=False):
 
 class Registry:
     def __init__(self, api, *, allow_empty=False):
+        self.settings_id = digest(machine_settings(api))
         config = settings(api, allow_empty=allow_empty, reload=True)
         self.version = revision(api, config)
         self.poll_seconds = config["poll_seconds"]
@@ -89,11 +95,14 @@ class Registry:
                 if kind not in kinds:
                     raise ValueError(f"{at}.runs_on.{kind}: unknown agent type")
 
-    def context(self, name):
-        """The poller must never reuse credentials or a probe result from a previous round."""
-        current = copy(self)
-        current.instances = {name: dict(self.instances[name])}
-        return current
+    def quota_models(self, name):
+        kind = self.instances[name]["type"]
+        return [key for key, model in self.models.items() if kind in model["runs_on"]]
+
+    def quota_problem(self, name):
+        if hasattr(self.adapters[name], "model_account") and not self.quota_models(name):
+            return "provider quota unavailable without a compatible model"
+        return None
 
     def candidates(self, config, session=None):
         required = set(config.get("agent_tags", []))

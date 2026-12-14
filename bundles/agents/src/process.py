@@ -32,8 +32,8 @@ def worktree(api, cwd, *, strict=True):
     return None
 
 
-def spawn(argv, cwd, out, env, stdin, started=None):
-    if started and os.name == "nt":
+def spawn(argv, cwd, out, env, stdin, started=None, *, supervise=False):
+    if (started or supervise) and os.name == "nt":
         argv = [sys.executable, "-I", str(Path(__file__).with_name("windows_job.py")), *argv]
     proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
                             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,

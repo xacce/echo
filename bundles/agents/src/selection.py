@@ -54,6 +54,11 @@ def retry_time(when, seconds):
     return (when + timedelta(seconds=seconds)).isoformat()
 
 
+def due(record, inst, when, interval):
+    return (not matches(record, inst) or record.get("handoff_at") != inst["handoff_at"]
+            or stale(record, when, interval, inst))
+
+
 def snapshot(value, when, inst):
     if value is not None and not isinstance(value, dict):
         raise ValueError("limits must be an object or null")
@@ -156,13 +161,15 @@ class Candidate:
         keys = ("type", "home", "host", "adapter", "_account", "_handler", "priority", "handoff_at", "max_parallel")
         return {**vars(self), "inst": {k: self.inst[k] for k in keys if k in self.inst}}
 
-    def claims(self, item, info, token):
+    def reservation(self, filters):
+        return {"instance": self.name, "model": self.model, "provider": self.provider,
+                "account": self.inst.get("_account"), "host": self.inst["host"],
+                "binding": binding(self.inst), "model_binding": self.inst.get("_model"),
+                "handler": self.inst.get("_handler"), "filters": filters}
+
+    def claims(self, item, info, token, filters):
         return (bool(token) and item.get("token") == token and owns(item, info)
-                and item["instance"] == self.name and item["model"] == self.model
-                and item["account"] == self.inst.get("_account") and item["provider"] == self.provider
-                and item["host"] == self.inst["host"] and item["binding"] == binding(self.inst)
-                and item["model_binding"] == self.inst.get("_model")
-                and item["handler"] == self.inst.get("_handler"))
+                and all(k in item and item[k] == v for k, v in self.reservation(filters).items()))
 
     def current(self, state):
         """The last confirmed login is the snapshot shown by status."""
@@ -234,8 +241,7 @@ class Selection:
                 continue
             current = candidate.current(previous)
             inst = candidate.inst
-            if key not in updates and (not matches(current, inst)
-                                       or stale(current, now(), self.registry.poll_seconds, inst)):
+            if key not in updates and due(current, inst, now(), self.registry.poll_seconds):
                 try:
                     value = self.registry.adapters[candidate.name].limits(inst)
                     updates[key] = snapshot(value, now(), inst)
@@ -271,6 +277,11 @@ class Selection:
             candidate.activate(state, schedule_trial(record, inst, when, self.registry.retry_seconds))
 
 
+def filters(job):
+    return {"agent_tags": sorted(set(job.get("agent_tags", []))), "model_tag": job.get("model_tag"),
+            "tools": job.get("tools", True)}
+
+
 def owns(reservation, info):
     if any(reservation.get(k) != info.get(k) for k in ("project", "task", "unit")):
         return False
@@ -279,7 +290,7 @@ def owns(reservation, info):
     return info["task"] is not None
 
 
-def choose(candidates, state, info, when, token=None):
+def choose(candidates, state, info, when, token=None, filters=None):
     ranked, rows, times = [], [], []
     for candidate in candidates:
         name, key = candidate.name, candidate.model
@@ -302,7 +313,7 @@ def choose(candidates, state, info, when, token=None):
                 or (trial and any(a.get("trial") and a.get("provider") == candidate.provider
                                   and a.get("account") == inst.get("_account") for a in active))):
             reasons.append("busy")
-        if reservation and not candidate.claims(reservation, info, token):
+        if reservation and not candidate.claims(reservation, info, token, filters):
             reasons.append("reserved")
             waits.append(timestamp(reservation["expires_at"]))
         priority = candidate.model_priority

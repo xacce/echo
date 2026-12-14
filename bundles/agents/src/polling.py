@@ -1,7 +1,16 @@
 """Account and quota checks shared by the client and the machine service."""
+import json
+import subprocess
+import sys
+import tempfile
+import time
 from dataclasses import dataclass
 
-from . import selection
+from . import process, selection
+from .registry import Registry
+
+# Leave room for the broker to commit and reply before the transport deadline.
+PROBE_TIMEOUT = 28
 
 
 def probe(registry, names, previous, *, quotas):
@@ -18,8 +27,7 @@ def probe(registry, names, previous, *, quotas):
         old = previous.get(name)
 
         def due(inst=inst, old=old):
-            return quotas and (not selection.matches(old, inst) or old.get("handoff_at") != inst["handoff_at"]
-                               or selection.stale(old, selection.now(), registry.poll_seconds, inst))
+            return quotas and selection.due(old, inst, selection.now(), registry.poll_seconds)
 
         inst["_poll_due"] = due
         stage = "health"
@@ -64,4 +72,42 @@ def prepare(registry, pairs, previous, session=None):
     choice = selection.Selection(registry, pairs, health, session)
     if quotas:
         choice.poll_providers(previous, updates)
+    return Prepared(choice, previous, updates)
+
+
+def worker(api, argv):
+    """Measure one instance for the broker. Only the parent can publish a snapshot."""
+    name, version, interval = argv
+    registry = Registry(api)
+    if version != registry.version:
+        raise api.EchoError("registry changed before probe")
+    registry.poll_seconds = int(interval)
+    registry.instances[name].update(_api=api, _call={"tools": True})
+    pairs = [(name, key) for key in registry.quota_models(name)]
+    prepared = prepare(registry, pairs or [(name, None)], json.load(sys.stdin))
+    print(json.dumps({"facts": prepared.facts(), "updates": list(prepared.updates.items())}, allow_nan=False))
+
+
+def isolated(api, registry, name, interval, previous):
+    """Bound even non-cooperative adapters, including their child processes."""
+    argv = api.command("agents", "probe", [name, registry.version, interval])
+    snapshot = {k: {name: previous[k][name]} if name in previous.get(k, {}) else {}
+                for k in ("limits", "providers")}
+    with tempfile.TemporaryFile() as output:
+        proc = process.spawn(argv, api.project.root, output, api.env(), json.dumps(snapshot), supervise=True)
+        try:
+            code = process.wait(proc, time.monotonic() + PROBE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            process.stop(proc)
+            raise TimeoutError("quota probe timed out") from None
+        if code:
+            raise RuntimeError("quota probe failed")
+        output.seek(0)
+        response = json.load(output)
+    choice = selection.Selection(registry, [], {})
+    for row in response["facts"]:
+        inst = dict(registry.instances[name], **row["identity"])
+        choice.candidates[name, row["model"]] = selection.Candidate(
+            name, row["model"], inst, row["problem"], row["provider"])
+    updates = {tuple(k) if isinstance(k, list) else k: v for k, v in response["updates"]}
     return Prepared(choice, previous, updates)

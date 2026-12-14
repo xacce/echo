@@ -1,16 +1,15 @@
 """Client end of the broker protocol. Only local execution opens the calls store."""
 import os
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 
 from . import process, selection, transport
 from .machine import LEASE_SECONDS, Machine, Rejected
+from .registry import CONTRACT
 
-
-def filters(job):
-    return {"agent_tags": job.get("agent_tags", []), "model_tag": job.get("model_tag"),
-            "tools": job.get("tools", True)}
+DISCOVERY_INTERVAL = 1
 
 
 class Channel:
@@ -31,16 +30,31 @@ class Channel:
 
     def fallback(self, error=None):
         self.local = Machine(self.api)
+        self.discover_after = time.monotonic() + DISCOVERY_INTERVAL
         if error:
             self.failure = str(error)
 
+    def reconnect(self):
+        if not self.local or time.monotonic() < self.discover_after:
+            return
+        self.discover_after = time.monotonic() + DISCOVERY_INTERVAL
+        try:
+            address = transport.discover(self.root)
+        except transport.Unavailable:
+            return
+        if address and (address != self.address or process.running(address)):
+            self.address, self.local = address, None
+
     def snapshot(self):
-        return self.local.snapshot() if self.local else None
+        with self.lock:
+            self.reconnect()
+            return self.local.snapshot() if self.local else None
 
     def send(self, op, *, prepared=None, **fields):
         request = {"op": op, "info": self.info, **fields}
         # A renewal must not switch transports under another message.
         with self.lock:
+            self.reconnect()
             answer = self.exchange(request, prepared)
         if "error" in answer:
             raise Rejected(answer["error"])
@@ -68,15 +82,16 @@ class Channel:
         return answer
 
     def event(self, event, **fields):
-        self.send("event", event=event, fields=fields)
+        self.send("event", event=event, id=uuid.uuid4().hex, fields=fields)
 
     def decide(self, op, prepared, job, *, source=None, key=None, reservation=None, session=None):
         pid = os.getpid()
         answer = self.send(op, prepared=prepared, id=uuid.uuid4().hex,
                            until=selection.retry_time(selection.now(), 60),
                            client={"pid": pid, "birth": process.birth(pid)}, key=key,
+                           contract=CONTRACT, settings=prepared.choice.registry.settings_id,
                            version=prepared.choice.registry.version, facts=prepared.facts(),
-                           filters=filters(job), source=source, reservation=reservation,
+                           filters=selection.filters(job), source=source, reservation=reservation,
                            resume=session["call"] if session else None,
                            log=job.get("log"), prompt_file=job.get("prompt_file"))
         grant = answer.get("reservation")

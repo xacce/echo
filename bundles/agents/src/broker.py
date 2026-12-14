@@ -3,11 +3,17 @@ import os
 import sys
 import threading
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 
 from . import polling, process, selection, transport
 from .machine import Machine
 from .registry import Registry, revision
+
+
+def intervals(registry, state):
+    active = {item["instance"] for item in state["active"].values()}
+    return {name: registry.active_poll_seconds if name in active else registry.poll_seconds
+            for name in registry.instances}
 
 
 class Poller:
@@ -17,67 +23,70 @@ class Poller:
         self.lock = threading.Lock()
         self.current = None
         self.flights = {}
+        self.failures = {}
+        self.providers = {}
 
     def registry(self):
         with self.lock:
             if self.current is None or self.current.version != revision(self.api):
                 self.current = Registry(self.api, allow_empty=True)
+                self.failures.clear()
+                self.providers.clear()
             return self.current
 
     def for_call(self, registry, facts, state, when):
         """Only stale or unverified identities need a second CLI interaction at admission."""
-        active = {item["instance"] for item in state["active"].values()}
-        problems = {}
+        periods = intervals(registry, state)
+        pending = {}
         for row in facts:
             name, model = row["name"], row["model"]
             inst = registry.instances.get(name)
-            if not inst or name in problems or row["problem"] or not model or inst["host"] != "local":
+            if not inst or name in pending or row["problem"] or not model or inst["host"] != "local":
                 continue
-            interval = registry.active_poll_seconds if name in active else registry.poll_seconds
-            candidate = selection.Candidate(name, model, inst, "", row["provider"])
-            record = candidate.current(state)
+            record = selection.Candidate(name, model, inst, "", row["provider"]).current(state)
             identity = row["identity"]
-            if (not selection.matches(record, inst) or record.get("handoff_at") != inst["handoff_at"]
-                    or ("_account" in identity and record["account"] != identity["_account"])
-                    or selection.stale(record, when, interval, inst)):
-                problems[name] = self.ensure(registry, name, interval)
-        return problems
+            if (selection.due(record, inst, when, periods[name])
+                    or ("_account" in identity and record["account"] != identity["_account"])):
+                pending[name] = self.schedule(registry, name, periods[name])
+        done, _ = wait(pending.values(), timeout=polling.PROBE_TIMEOUT + 2)
+        return {name: flight.result() if flight in done else {None: "quota probe timed out"}
+                for name, flight in pending.items()}
 
-    def ensure(self, registry, name, interval):
+    def schedule(self, registry, name, interval):
         key = registry.version, name
         with self.lock:
-            flight = self.flights.get(key)
-            if flight is None:
-                flight = self.flights[key] = Future()
-                leader = True
-            else:
-                leader = False
-        if not leader:
-            return flight.result()
+            if key in self.flights:
+                return self.flights[key]
+            flight = Future()
+            failed = self.failures.get(key)
+            if failed and time.monotonic() < failed[0]:
+                flight.set_result(failed[1])
+                return flight
+            self.flights[key] = flight
+            threading.Thread(target=self.measure, args=(registry, name, interval, flight), daemon=True).start()
+            return flight
+
+    def measure(self, registry, name, interval, flight):
+        key = registry.version, name
         try:
-            try:
-                problems = self.poll(registry, name, interval)
-            except (Exception, SystemExit) as exc:
-                problems = {None: f"limits failed ({type(exc).__name__})"}
-            flight.set_result(problems)
+            problems = self.poll(registry, name, interval)
+        except (Exception, SystemExit) as exc:
+            problems = {None: f"limits failed ({type(exc).__name__})"}
+        with self.lock:
             if problems:
-                with self.machine.store.lock():
-                    for model, detail in problems.items():
-                        self.machine.event("poll_failed", instance=name, model=model, reason=detail)
-            return problems
-        finally:
-            with self.lock:
-                del self.flights[key]
+                self.failures[key] = time.monotonic() + min(5, interval), problems
+            else:
+                self.failures.pop(key, None)
+            del self.flights[key]
+            flight.set_result(problems)
+        if problems:
+            with self.machine.store.lock():
+                for model, detail in problems.items():
+                    self.machine.event("poll_failed", instance=name, model=model, reason=detail)
 
     def poll(self, registry, name, interval):
-        current = registry.context(name)
-        current.poll_seconds = interval
-        inst = current.instances[name]
-        inst.update(_api=self.api, _call={"tools": True})
-        pairs = [(name, key) for key, model in current.models.items() if inst["type"] in model["runs_on"]]
-        with self.machine.store.lock(shared=True):
-            previous = self.machine.read()
-        prepared = polling.prepare(current, pairs or [(name, None)], previous)
+        previous = self.machine.snapshot()
+        prepared = polling.isolated(self.api, registry, name, interval, previous)
         with self.machine.store.lock():
             if self.stop.is_set() or revision(self.api) != registry.version:
                 return {None: "registry changed during probe"}
@@ -85,40 +94,38 @@ class Poller:
             prepared.merge(state, selection.now())
             if prepared.updates:
                 self.machine.save(state)
-        return {c.model: c.problem for c in prepared.choice.candidates.values() if c.problem}
+        candidates = prepared.choice.candidates.values()
+        with self.lock:
+            self.providers[registry.version, name] = {c.provider for c in candidates if not c.problem}
+        return {c.model: c.problem for c in candidates if c.problem}
+
+    def schedule_due(self, registry, state, when):
+        """Use actual observations across elections, even if a probe reused a fresh record."""
+        for name, interval in intervals(registry, state).items():
+            inst = registry.instances[name]
+            adapter = registry.adapters[name]
+            if (inst["host"] != "local" or getattr(adapter, "modelless", False)
+                    or registry.quota_problem(name)):
+                continue
+            if hasattr(adapter, "model_account"):
+                with self.lock:
+                    providers = self.providers.get((registry.version, name))
+            else:
+                providers = {None}
+            if not providers or any(selection.due(selection.Candidate(name, None, inst, "", provider).current(state),
+                                                  inst, when, interval) for provider in providers):
+                self.schedule(registry, name, interval)
 
     def maintain(self):
         """Expiry and scheduling remain independent of slow adapter calls."""
-        workers, completed = {}, {}
-        loaded = None
         while not self.stop.is_set():
             try:
                 with self.machine.store.lock():
                     state = self.machine.read()
-                    if self.machine.prune(state, selection.now()):
+                    when = selection.now()
+                    if self.machine.prune(state, when):
                         self.machine.save(state)
-                registry = self.registry()
-                if loaded != registry.version:
-                    loaded = registry.version
-                    completed.clear()
-                    workers = {n: pair for n, pair in workers.items() if pair[1].is_alive()}
-                active = {item["instance"] for item in state["active"].values()}
-                for name, inst in registry.instances.items():
-                    if inst["host"] != "local" or getattr(registry.adapters[name], "modelless", False):
-                        continue
-                    interval = registry.active_poll_seconds if name in active else registry.poll_seconds
-                    if name in workers:
-                        version, worker = workers[name]
-                        if worker.is_alive():
-                            continue
-                        del workers[name]
-                        if version == loaded:
-                            completed[name] = time.monotonic()
-                    if name in completed and time.monotonic() - completed[name] < interval:
-                        continue
-                    worker = threading.Thread(target=self.ensure, args=(registry, name, interval), daemon=True)
-                    workers[name] = loaded, worker
-                    worker.start()
+                self.schedule_due(self.registry(), state, when)
             except (Exception, SystemExit) as exc:
                 print(f"broker maintenance failed ({type(exc).__name__})", file=sys.stderr, flush=True)
                 self.stop.wait(5)

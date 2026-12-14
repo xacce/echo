@@ -7,9 +7,18 @@ from collections import deque
 from pathlib import Path
 
 from . import process, selection
-from .registry import revision
+from .registry import CONTRACT, revision
 
 LEASE_SECONDS = 90
+
+
+def owner_of(info):
+    return {k: info.get(k) for k in ("project", "task", "unit")}
+
+
+def recoverable(item):
+    return (item.get("unconfirmed") and item.get("launching") and not item.get("pid")
+            and not process.running(item.get("client") or {}) and not process.running(item))
 
 
 def same_call(item, info):
@@ -88,14 +97,15 @@ class Machine:
             raise Rejected("session belongs to a different project, task or unit")
         return record
 
-    def save_session(self, info, inst, sid, base):
-        owner = {k: info[k] for k in ("project", "task", "unit")}
+    def save_session(self, info, inst, sid, base, *, filters=None, interrupted=False):
+        owner = owner_of(info)
         previous = self.session(info["session"], owner, required=False)
         history = previous.get("history", []) if previous else []
         if previous and previous["instance"] != inst["name"]:
             history.append({"from": previous["instance"], "to": inst["name"], "at": selection.now().isoformat(),
                             "native": previous["native"], "call": info["call"]})
-        record = {**info, "history": history, "host": inst["host"], "instance": inst["name"],
+        record = {**info, "filters": filters, "interrupted": interrupted,
+                  "history": history, "host": inst["host"], "instance": inst["name"],
                   "type": inst["type"], "home": inst["home"], "native": sid,
                   "baseline": previous["baseline"] if previous else base,
                   "account": inst.get("_account"), "handler": inst["_handler"]}
@@ -135,7 +145,7 @@ class Machine:
             self.prune(state, selection.now())
             self.save(state)
             found = next(((k, a) for k, a in state["active"].items()
-                          if a["call"] == call and a.get("unconfirmed")), None)
+                          if a["call"] == call and recoverable(a)), None)
         if not found:
             raise Rejected("no unconfirmed launch for this call")
         key, item = found
@@ -144,7 +154,7 @@ class Machine:
             raise Rejected("owner declined recovery")
         with self.store.lock():
             state = self.read()
-            if state["active"].get(key) != item:
+            if state["active"].get(key) != item or not recoverable(item):
                 raise Rejected("call changed during recovery")
             del state["active"][key]
             self.event("recovered", **item)
@@ -165,10 +175,10 @@ class Machine:
             if op == "event":
                 if request["event"] == "call":
                     self.check_log(request["fields"]["config"]["log"])
-                self.event(request["event"], **info, **request["fields"])
+                self.event(request["event"], **info, event_id=request["id"], **request["fields"])
                 return {}
             if op == "session":
-                owner = {k: info[k] for k in ("project", "task", "unit")}
+                owner = owner_of(info)
                 return {"session": self.session(info["session"], owner)}
             state = self.read()
             key = request["key"]
@@ -183,12 +193,14 @@ class Machine:
                 else:
                     del state["active"][key]
             elif op == "renew":
+                item.pop("unconfirmed", None)
                 item["lease_until"] = selection.retry_time(selection.now(), LEASE_SECONDS)
             elif op == "launching":
                 if item.get("pid"):
                     raise Rejected("agent already started")
                 item["launching"] = True
             elif op == "started":
+                item.pop("unconfirmed", None)
                 item.update(pid=request["pid"], birth=request["birth"], pgid=request["pgid"], launching=False)
             elif op in ("start", "exit"):
                 # Repeated delivery of a lifecycle message must not rewrite a newer session.
@@ -199,12 +211,18 @@ class Machine:
                           else {"code": request["code"]})
                 if sid:
                     inst = self.admitted(item).inst
-                    self.save_session(info, inst, sid, request["baseline"])
+                    self.save_session(info, inst, sid, request["baseline"], filters=item["filters"],
+                                      interrupted=True)
+                    item["native"] = sid
                 self.event(op, **info, instance=item["instance"], native=sid, **fields)
                 item.setdefault("recorded", []).append(op)
             elif op == "finish":
                 if "classification" not in item:
                     item["classification"] = self.finish(state, key, info, request)
+                    if item.get("native") and request["success"]:
+                        session = self.session(info["session"], owner_of(info))
+                        session["interrupted"] = False
+                        self.store.write(f"sessions/{info['session']}.json", json.dumps(session))
                 self.save(state)
                 return item["classification"]
             else:
@@ -246,6 +264,9 @@ class Machine:
 
     def decide(self, request, *, broker=None, prepared=None):
         """Probe outside the transaction. Recheck both the receipt and registry under lock."""
+        contract = request.get("contract", 1)
+        if contract != CONTRACT:
+            raise Rejected(f"incompatible agents contracts (client {contract}, broker {CONTRACT})")
         with self.store.lock():
             state = self.read()
             when = selection.now()
@@ -270,7 +291,12 @@ class Machine:
             changed = self.prune(state, when)
             answer = self.receipt(state, request, when)
             if answer is None:
-                if not registry or registry.version != request["version"] or registry.version != revision(self.api):
+                if not registry or registry.version != revision(self.api):
+                    answer = {"retry": True}
+                elif registry.version != request["version"]:
+                    if registry.settings_id == request["settings"]:
+                        raise Rejected(f"incompatible agents defaults under contract {CONTRACT} "
+                                       f"(client {request['version'][:12]}, broker {registry.version[:12]})")
                     answer = {"retry": True}
                 else:
                     if prepared:
@@ -288,10 +314,17 @@ class Machine:
         info = request["info"]
         session = None
         if request.get("resume"):
-            session = self.session(info["session"], {k: info[k] for k in ("project", "task", "unit")})
+            session = self.session(info["session"], owner_of(info))
             if session["call"] != request["resume"]:
                 raise Rejected("session changed during admission")
-        allowed = set(registry.candidates(request["filters"], session))
+        filters = request["filters"]
+        if request.get("reservation"):
+            grant = next((r for r in state["reservations"].values()
+                          if r.get("token") == request["reservation"]), None)
+            if not grant or grant.get("filters") != filters:
+                return
+            filters = grant["filters"]
+        allowed = set(registry.candidates(filters, session))
         for row in request["facts"]:
             name, model = row["name"], row["model"]
             if (name, model) not in allowed or name == request.get("source"):
@@ -336,12 +369,20 @@ class Machine:
     def _decide(self, state, request, registry, problems, when, broker):
         info, key = request["info"], request["id"]
         reserve = request["op"] != "admit"
+        request["filters"] = selection.filters(request["filters"])
+        if request["op"] == "reserve":
+            if any(a["session"] == info["session"] for a in state["active"].values()):
+                raise Rejected("a live session must request handoff through its lease")
+            session = self.session(info["session"], owner_of(info))
+            if (not session.get("interrupted") or session["instance"] != request["source"]
+                    or session.get("filters") != request["filters"]):
+                raise Rejected("reservation requires an interrupted session and its original filters")
         if request["op"] == "handoff" and not self.handoff_due(state, request, registry, when):
             self.event("handoff_skipped", **info, reason="source has quota")
             return {"chosen": None, "free_at": None}
         candidates = list(self.candidates(state, request, registry, problems))
         token = request.get("reservation")
-        options, rows, free = selection.choose(candidates, state, info, when, token)
+        options, rows, free = selection.choose(candidates, state, info, when, token, request["filters"])
         if token:
             options = [pair for pair in options if state["reservations"].get(pair[0], {}).get("token") == token]
         chosen = options[0] if options else None
@@ -374,8 +415,7 @@ class Machine:
         item = {**info, "instance": name, "model": model, "account": row["account"],
                 "host": candidate.inst["host"], "provider": candidate.provider}
         if reserve:
-            item.update(token=uuid.uuid4().hex, binding=selection.binding(candidate.inst),
-                        handler=candidate.inst.get("_handler"), model_binding=candidate.inst["_model"],
+            item.update(candidate.reservation(request["filters"]), token=uuid.uuid4().hex,
                         expires_at=selection.retry_time(when, registry.reserve_seconds))
             state["reservations"][name] = item
             self.event("reserved", **item)
@@ -397,7 +437,8 @@ class Machine:
     @staticmethod
     def admitted(item):
         row = next(r for r in item["policy"] if r["name"] == item["instance"] and r["model"] == item["model"])
-        return selection.Candidate(**row)
+        # The frozen policy stores the instance name once, at the candidate level.
+        return selection.Candidate(**{**row, "inst": dict(row["inst"], name=row["name"])})
 
     def finish(self, state, key, info, request):
         kind, observed, success = request["kind"], request["observed"], request["success"]
@@ -436,6 +477,7 @@ class Machine:
                 return []
             size = path.stat().st_size
         recent = {}
+        seen = set()
         standalone = deque(maxlen=count)
         with path.open("rb") as stream:
             while stream.tell() < size:
@@ -443,6 +485,10 @@ class Machine:
                 row = json.loads(stream.readline())
                 if task is not None and (row.get("task") != task or row.get("project") != project):
                     continue
+                if event_id := row.get("event_id"):
+                    if event_id in seen:
+                        continue
+                    seen.add(event_id)
                 key = row.get("call")
                 if row["event"] in ("reservation_expired", "recovered", "unconfirmed_start", "poll_failed") and key not in recent:
                     standalone.append((pos, row))

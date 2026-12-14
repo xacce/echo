@@ -89,6 +89,14 @@ def spend(inst, session, since, until):
 """
 
 
+def interrupted(machine, info, source, job):
+    """A previous client left its session behind after the source disappeared."""
+    inst = {"name": source, "home": str(machine.store.path), "type": "demo", "host": "local", "_handler": None}
+    with machine.store.lock():
+        machine.save_session(dict(info, call="previous"), inst, "agent-session", {"head": "original"},
+                             filters=selection.filters(job), interrupted=True)
+
+
 class Calls(TestCase):
     tags = ("cpu-low", "disk-low")
 
@@ -530,6 +538,7 @@ def start(inst, model, call):
         job = client.normalize(self.config, self.p.root)
         job["log"] = str(self.p.root / "agent.log")
         info = {"call": "call", "session": "session", "task": 7, "unit": None, "project": str(api.project.common_dir)}
+        interrupted(machine, info, "source", job)
         first = client.reserve(api, job, info, "source")["reservation"]
         self.assertEqual(first["instance"], "target")
         self.assertFalse(machine.release(dict(info, project="elsewhere"), first["token"]))
@@ -556,6 +565,8 @@ def start(inst, model, call):
         job = client.normalize(self.config, self.p.root)
         info = {"call": "a", "task": 7, "unit": None, "session": "a", "project": str(api.project.common_dir)}
         rival = client.Channel(api, dict(info, task=8, call="b", session="b"))
+        for owner in (info, rival.info):
+            interrupted(machine, owner, "x", job)
         for lost in (True, False):
             with self.subTest(lost=lost), mock.patch.object(selection, "now", return_value=datetime.now(timezone.utc)) as clock:
                 # The actual lease is shorter than the request's retry window.
@@ -573,7 +584,7 @@ def start(inst, model, call):
                         raise transport.Unavailable("reply lost")
                     return reply
 
-                with mock.patch.object(transport, "discover", return_value={"version": 2}), \
+                with mock.patch.object(transport, "discover", side_effect=[{"version": 2}, None, None]), \
                         mock.patch.object(transport, "exchange", side_effect=delayed), \
                         self.assertRaisesRegex(ValueError, "expired"):
                     client.reserve(api, job, info, "x")
@@ -588,6 +599,7 @@ def start(inst, model, call):
         job["log"] = str(self.p.root / "agent.log")
         info = {"call": "a", "session": "a", "project": str(api.project.common_dir), "task": 7, "unit": None}
         channel = client.Channel(api, info)
+        interrupted(client.Machine(api), info, "x", job)
         grant = client.reserve(api, job, info, "x")["reservation"]
         token = grant["token"]
         for tag in ("high", "low"):
@@ -959,11 +971,17 @@ def start(inst, model, call):
             call = pool.submit(client.call, self.job, api=self.api)
             try:
                 self.until(lambda: (self.p.root / "running").exists() and len(self.state()["active"]) == 1)
-                active, = self.state()["active"].values()
+                (key, active), = self.state()["active"].items()
                 info = {k: active[k] for k in ("project", "task", "unit", "call", "session")}
                 self.assertEqual(active["instance"], "x")
-                target = client.reserve(self.api, client.normalize(self.job, self.p.root), info, "x")["reservation"]
+                job = client.normalize(self.job, self.p.root)
+                with self.assertRaisesRegex(ValueError, "live session"):
+                    client.reserve(self.api, job, info, "x")
+                self.p.write("x.json", json.dumps({"limits": {"remaining": .01}}))
+                self.until(lambda: self.state()["limits"]["x"]["remaining"] == .01)
+                target = client.handoff(client.Channel(self.api, info), job, key, "x")["reservation"]
                 self.assertEqual(target["instance"], "y")
+                self.p.write("x.json", json.dumps({"limits": {"remaining": .9}}))
                 self.assertIsNone(second.poll())
                 self.assertEqual(self.holder(), first.pid)
                 with self.assertRaises(self.api.Busy), self.machine.store.lock(key="broker", wait=0):
@@ -977,6 +995,7 @@ def start(inst, model, call):
                 self.assertFalse(call.done())
                 self.assertEqual(int((self.p.root / "running").read_text()), os.getpid())
                 self.assertEqual(self.state()["reservations"]["y"], target)
+                self.until(lambda: self.state()["limits"]["x"]["remaining"] == .9)
                 with self.machine.store.lock(shared=True):
                     self.assertEqual(self.machine.session(info["session"], owner), before)
                 other = self.other.run("agents", "call", "--config", "-", input=json.dumps(self.job),
@@ -1039,6 +1058,7 @@ def start(inst, model, call):
         info = {"call": "call", "session": "session", "task": 7, "unit": None,
                 "project": str(self.api.project.common_dir)}
         job = client.normalize(self.job, self.p.root)
+        interrupted(self.machine, info, "x", job)
         reservation = client.reserve(self.api, job, info, "x")["reservation"]
         self.assertEqual(reservation["instance"], "y")
         self.settings["instances"]["elsewhere"]["host"] = "local"

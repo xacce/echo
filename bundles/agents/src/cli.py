@@ -110,6 +110,7 @@ def status(api, argv):
         machine.prune(state, now())
         machine.save(state)
     print(json.dumps({name: {"limits": effective(state["limits"].get(name), inst, now()) or None,
+                             "quota_problem": registry.quota_problem(name),
                              "provider_limits": {p: effective(record, inst, now()) or None
                                                  for p, record in state.get("providers", {}).get(name, {}).items()},
                              "max_parallel": inst["max_parallel"],

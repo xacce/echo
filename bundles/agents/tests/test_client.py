@@ -3070,12 +3070,26 @@ def model_account(inst, model):
         adapter = self.p.write("hung.py", CUSTOM + """
 def limits(inst):
     import os
-    Path(inst["home"]).with_suffix(".pid").write_text(str(os.getpid()))
-    while True:
-        time.sleep(1)
+    from echo_ext.agents import process
+    pid = os.getpid()
+    with inst["_api"].store("logs").lock(key="hung-probe", wait=0) as store:
+        store.write("hung-probe.json", json.dumps({"pid": pid, "birth": process.birth(pid)}))
+        while True:
+            time.sleep(1)
 """)
+        self.probe_store = self.api.store("logs")
+        self.probe_marker = self.probe_store.path / "hung-probe.json"
         self.settings["instances"]["x"]["adapter"] = str(adapter)
         (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+
+    def assert_probe_stopped(self, probe):
+        # A later CLI can already have reused the PID. Check the original
+        # process and independently require the OS to have released its lock.
+        self.assertGreater(probe["pid"], 0)
+        self.assertIsNotNone(probe["birth"])
+        self.assertFalse(client.process.running(probe), probe)
+        with self.probe_store.lock(key="hung-probe", wait=0):
+            self.assertEqual(json.loads(self.probe_marker.read_bytes()), probe)
 
     def test_probe_deadline_covers_descendants_after_the_adapter_returns(self):
         self.p.write("descendant.py", """
@@ -3107,17 +3121,19 @@ print("{}")
         self.settings["instances"]["y"]["tags"].append("only-y")
         (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
         first = self.service(self.p)
-        marker = self.p.root / "x.pid"
-        self.until(lambda: marker.exists() and marker.read_text() and "y" in self.state()["limits"])
-        pid = int(marker.read_text())
-        self.assertIsNotNone(client.process.birth(pid))
+        self.until(lambda: self.probe_marker.exists() and "y" in self.state()["limits"])
+        probe = json.loads(self.probe_marker.read_bytes())
+        self.assertTrue(client.process.running(probe), probe)
+        with self.assertRaises(self.api.Busy), self.probe_store.lock(key="hung-probe", wait=0):
+            self.fail("the live probe must hold its lock")
         with ThreadPoolExecutor(max_workers=1) as pool:
             call = pool.submit(client.call, dict(self.job, agent_tags=["only-y"]), api=self.api)
             try:
                 self.until(lambda: (self.p.root / "running").exists()
                            and any(client.process.running(a) for a in self.state()["active"].values()))
                 self.stop(first)
-                self.until(lambda: client.process.birth(pid) is None)
+                self.until(lambda: not client.process.running(probe))
+                self.assert_probe_stopped(probe)
                 self.assertFalse(call.done())
                 agent, = self.state()["active"].values()
                 self.assertEqual(agent["instance"], "y")
@@ -3142,8 +3158,7 @@ def limits(inst):
             answer = client.call(dict(self.job, env={"PROBE_INPUT": "private context"}), api=self.api)
         self.assertEqual((answer["instance"], answer["outcome"]), ("y", "done"))
         self.assertEqual(self.state()["limits"]["y"]["remaining"], .76)
-        pid = int((self.p.root / "x.pid").read_text())
-        self.assertIsNone(client.process.birth(pid))
+        self.assert_probe_stopped(json.loads(self.probe_marker.read_bytes()))
         journal = self.machine.journal(None, None, 1)
         self.assertNotIn("private context", json.dumps(journal))
         decision, = [e for e in journal if e["event"] == "selection"]
@@ -3155,17 +3170,25 @@ def limits(inst):
         self.hang_first_probe()
         self.gate.touch()
         poller = self.machine.poller = broker.Poller(self.api, self.machine, Event())
+        probes = []
 
         def exchange(address, request):
-            return self.machine.dispatch(request, broker=123)
+            reply = self.machine.dispatch(request, broker=123)
+            if request["op"] == "admit":
+                self.assertEqual(reply["chosen"], ["y", "m"])
+                probe = json.loads(self.probe_marker.read_bytes())
+                self.assert_probe_stopped(probe)
+                probes.append(probe)
+                self.assertFalse(poller.flights)
+            return reply
 
         with mock.patch.object(transport, "discover", return_value={"version": 2}), \
                 mock.patch.object(transport, "exchange", side_effect=exchange), \
                 mock.patch.object(client.polling, "PROBE_TIMEOUT", 4):
             answer = client.call(self.job, api=self.api)
         self.assertEqual((answer["instance"], answer["outcome"]), ("y", "done"))
-        pid = int((self.p.root / "x.pid").read_text())
-        self.assertIsNone(client.process.birth(pid))
+        probe, = probes
+        self.assert_probe_stopped(probe)
         self.assertFalse(poller.flights)
         selection_event, = [e for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
         self.assertEqual(selection_event["broker"], 123)

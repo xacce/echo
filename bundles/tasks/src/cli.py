@@ -1,11 +1,9 @@
 """Tasks: echo's task system. `python _echo/client/echo.py tasks <command> ...`; add --json to any read for JSON.
 
-  add TITLE [--tier TIER] [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]
-                                    make a draft, print its id; the model is a tier (junior|middle|senior, the tasks
-                                    setting `tiers`) or a direct --field agent=A --field model=M, not a mix of the
-                                    two; a type that brings its own model (`own_model` in `tasks:types`) needs none;
-                                    a type with a `default_tier` there gets it when no model is named
-  spawn ID TITLE [--tier TIER] [--type T] [--label L] [--area A] [--field K=V] [--body TEXT]
+  add TITLE [--agent-tag TAG ...] [--model-tag TAG] [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]
+                                    make a draft, print its id. Tags default from the task type.
+                                    Omit the model for a tagged command without a model.
+  spawn ID TITLE [--agent-tag TAG ...] [--model-tag TAG] [--type T] [--label L] [--area A] [--field K=V] [--body TEXT]
                                     ID makes a task on the fly (its own run, or a type's steps): it depends on ID and
                                     takes ID's place, in a static chain too (see Spawn below); prints its id
   backlog [add] TITLE [--body TEXT] write into the backlog: `add --backlog`, no chain, no dependencies, no model
@@ -15,13 +13,12 @@
   backlog adopt                     tasks labelled `backlog` before the backlog existed become items (see below)
   release ID [--dynamic] [--suspended] [--priority N] [--exclusive KEY]...
                                     the task and every draft it depends on: draft -> open (the runner's pool);
-                                    refused while one of them has no model (see `add`), nothing is moved then;
+                                    refused while one of them has no selection tags (see `add`), nothing is moved then;
                                     --suspended: the chain starts out suspended, nothing runs before `chain ID resume`;
                                     --priority N: the priority of every unfinished task of the chain, all or none; it
                                     replaces a priority set on a task before; 0 removes the field;
                                     --exclusive KEY: the chain holds KEY (see Exclusion below)
-  tier-missing TIER                 give TIER to every draft, open, repeat or blocked task that has no model (made
-                                    before tiers existed); backlog items and types with their own model are left alone
+
   chain ID [static|dynamic]         the mode of the chain released with ID; sets it (not from a task run)
   chain ID suspend | resume         ID: the chain's root or any task in it; put the whole chain out / continue it
   chain ID sync                     pull dev into the chain: suspend it and open a task of the type `sync` (a workflow
@@ -63,7 +60,7 @@ priority is taken more often, a lower one still gets its turn, equal priorities 
 Storage: the clone store `tasks` (sqlite, not in git), shared by every worktree and slot.
 Statuses and moves: the point `tasks:workflow`, {"statuses": [...], "moves": [[from, to], ...]}, `*` = any; task
 types: the point `tasks:types`, one entry per type: its `command` (the contributing unit's command that runs its
-steps, for the runner), `hand_in` (its finish knows the hand-in, below), `own_model`, `default_tier`, `exclusive`
+steps, for the runner), `hand_in` (its finish knows the hand-in, below), `agent_tags`, `model_tag`, `mechanical_tag`, `exclusive`
 and how the status view reads it. `python _echo/client/echo.py explain tasks:types` says it all.
 Chain build: a chain runs on the set it was released on (`chains` shows it as `build`); `chain ID build` moves it to
 the set the command runs on, on the user's word.
@@ -127,8 +124,7 @@ from pathlib import Path
 
 from .events import fire, move, warn
 from .store import (BACKLOG, CLOSED, CLOSED_BY, FINISHED, GONE, POOL, PRIORITY_LIMIT, SCOPE_ENV, START, SYNC, SYNC_OF,
-                    Store, TaskError, priority_problem)
-from .tiers import TIERS, check_given
+                    Store, TaskError, priority_problem, selection)
 
 
 def parse_value(text: str):
@@ -271,8 +267,7 @@ def sync_chain(args, store: Store) -> None:
     """`chain ID sync`: the chain is suspended for a new open task of the type sync, outside the chain."""
     chain = store.check_sync(args.id)
     tid = make(store, f"Sync: chain #{chain} with dev", type_=SYNC,
-               fields={SYNC_OF: chain, "priority": PRIORITY_LIMIT,
-                       **({"tier": store.workflow.default_tier[SYNC]} if SYNC in store.workflow.default_tier else {})},
+               fields={SYNC_OF: chain, "priority": PRIORITY_LIMIT},
                body=f"Pull dev into chain #{chain} and the branches of its tasks still in progress, resolve the "
                     "conflicts, run the chain's tests. The chain is suspended meanwhile and resumes when it is synced.")
     held = store.start_sync(chain, tid)  # before the move: the runner must not take the sync while the chain still runs
@@ -302,17 +297,21 @@ def build_parser() -> argparse.ArgumentParser:
             s.add_argument(i, type=int)
         return s
 
-    s = cmd("add"); s.add_argument("title"); s.add_argument("--type", default="task")
-    s.add_argument("--tier", choices=TIERS, help="the model tier the runner gives the task (or a direct agent and model)")
-    for flag in ("--label", "--area", "--field"):
-        s.add_argument(flag, action="append", default=[])
-    s.add_argument("--dep", action="append", type=int, default=[]); s.add_argument("--body")
+    def creation(name, *ids):
+        s = cmd(name, *ids)
+        s.add_argument("title")
+        s.add_argument("--type", default="task")
+        s.add_argument("--agent-tag", dest="agent_tags", action="append")
+        s.add_argument("--model-tag")
+        for flag in ("--label", "--area", "--field"):
+            s.add_argument(flag, action="append", default=[])
+        s.add_argument("--body")
+        return s
+
+    s = creation("add")
+    s.add_argument("--dep", action="append", type=int, default=[])
     s.add_argument("--backlog", action="store_true", help="a backlog item: no chain, no dependencies")
-    s = cmd("spawn", "id"); s.add_argument("title"); s.add_argument("--type", default="task")
-    s.add_argument("--tier", choices=TIERS)
-    for flag in ("--label", "--area", "--field"):
-        s.add_argument(flag, action="append", default=[])
-    s.add_argument("--body")
+    creation("spawn", "id")
     b = sub.add_parser("backlog", description="Work found outside a task and ideas wait here until someone sorts "
                                                "them out. `backlog TITLE` is `backlog add TITLE`.")
     bs = b.add_subparsers(dest="action", required=True)
@@ -340,7 +339,6 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--suspended", action="store_true", help="the chain starts out suspended")
     s.add_argument("--priority", type=int, help="set this priority on every unfinished task of the chain")
     s.add_argument("--exclusive", action="append", default=[], metavar="KEY", help="the chain holds this key")
-    s = cmd("tier-missing"); s.add_argument("tier", choices=TIERS)
     s = cmd("chain", "id"); s.add_argument("mode", nargs="?"); s.add_argument("keys", nargs="*")
     s.add_argument("--remove", action="store_true", help="exclusive: the keys go")
     cmd("exclusive")
@@ -362,19 +360,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def given_fields(args, store: Store, check: bool = True) -> dict:
-    """--field, --tier and the type's default tier of `add` and `spawn`; `check`: the model is named and known."""
     fields = {}
     for kv in args.field:
         k, sep, v = kv.partition("=")
         if not sep:
             raise TaskError(f"--field {kv!r}: expected KEY=VALUE")
         fields[k] = parse_value(v)
-    if args.tier:
-        fields["tier"] = args.tier
-    elif args.type in store.workflow.default_tier and not (fields.get("agent") or fields.get("model")):
-        fields["tier"] = store.workflow.default_tier[args.type]
+    for key in ("agent_tags", "model_tag"):
+        if getattr(args, key) is not None:
+            fields[key] = getattr(args, key)
     if check:
-        check_given(store.api, fields, args.type in store.workflow.own_model)
+        fields.update(selection({**store.workflow.defaults.get(args.type, {}), **fields}))
     return fields
 
 
@@ -429,7 +425,7 @@ def run(args, store: Store) -> int:
             task = store.get(tid)
             if BACKLOG not in task["labels"]:
                 try:
-                    check_given(store.api, task["fields"], task["type"] in store.workflow.own_model)
+                    selection(task["fields"])
                 except TaskError as e:
                     raise TaskError(f"task #{tid} cannot be released: {e}") from None
         if args.suspended and store.get(args.id)["status"] in FINISHED:
@@ -450,25 +446,6 @@ def run(args, store: Store) -> int:
         text = f"released: {' '.join('#' + str(t) for t in ids)}" if ids else "nothing to release"
         emit(args, ids, text + (f" (chain #{args.id} suspended: `chain {args.id} resume` starts it)"
                                 if args.suspended else ""))
-    elif c == "tier-missing":
-        done = []
-        for task in store.find(statuses=["draft", "open", "repeat", "blocked"]):
-            f = task["fields"]
-            if (BACKLOG in task["labels"] or task["type"] in store.workflow.own_model
-                    or f.get("tier") or f.get("agent") or f.get("model")):
-                continue
-            store.field(task["id"], "tier", args.tier)
-            done.append(task["id"])
-        bare = [task["id"] for task in store.find(statuses=["draft", "open", "repeat", "blocked"])
-                if BACKLOG not in task["labels"] and any(
-                    (":" not in x) if isinstance(x, str) else not (isinstance(x, dict) and x.get("model"))
-                    for x in task["fields"].get("fallback") or [])]
-        text = (f"tier {args.tier} given to: {' '.join('#' + str(t) for t in done)}" if done
-                else "every task has a model already")
-        if bare:  # an old `fallback` names an agent alone: such a task waits with a problem until it is fixed
-            text += ("\nfallback entries without a model (name each 'agent:model'): "
-                     + " ".join(f"#{t}" for t in bare))
-        emit(args, done, text)
     elif c == "chain":
         if args.mode in ("suspend", "resume"):
             root, changed = store.suspend(args.id, args.mode == "suspend")
@@ -562,8 +539,6 @@ def change(args, store: Store) -> None:
     elif c == "field":
         if args.value is None and not args.remove:
             raise TaskError("give a VALUE or --remove")
-        if args.key == "tier" and not args.remove and args.value not in TIERS:
-            raise TaskError(f"unknown tier {args.value!r}: one of {', '.join(TIERS)}")
         store.field(args.id, args.key, None if args.remove else parse_value(args.value), args.remove)
     elif c == "section":
         text = None if args.remove else read_text(args.text)
@@ -635,10 +610,6 @@ def move_(api, argv) -> int:
 
 def release_(api, argv) -> int:
     return main(api, ['release', *argv])
-
-
-def tier_missing_(api, argv) -> int:
-    return main(api, ['tier-missing', *argv])
 
 
 def chain_(api, argv) -> int:

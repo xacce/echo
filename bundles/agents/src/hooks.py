@@ -15,7 +15,7 @@ def context(inst):
             ("_call", "_account", "_baseline", "_handler", "_output_chars", "_history_dir", "_stage_dir")}
 
 
-def inspect(adapter, inst, sid, log, code):
+def inspect(adapter, inst, sid, log, code, since=None, until=None):
     """Use the same CLI evidence at a poll and after a fast exit."""
     result = {}
     if hasattr(adapter, "session_id"):
@@ -27,6 +27,11 @@ def inspect(adapter, inst, sid, log, code):
         result["observed"] = adapter.observed_limits(inst, log)
     if code is not None:
         result["outcome"] = adapter.classify(inst, log, code)
+        if sid and since and result.get("native", sid) == sid:
+            try:
+                result["spend"] = adapter.spend(inst, sid, since, until)
+            except (Exception, SystemExit) as exc:
+                result["spend"] = {"error": type(exc).__name__}
     return result
 
 
@@ -40,7 +45,18 @@ def worker(api, argv):
     if method == "launch":
         return launch_worker(inst, *args)
     if method in ("inspect", "report"):
-        result = inspect(adapters.load(inst), inst, *args)
+        adapter = adapters.load(inst)
+        result = inspect(adapter, inst, *args)
+        if method == "report" and args[2] == 0 and inst["_call"]["job"] == "tool":
+            outcome = result["outcome"]
+            if outcome == "other" or (isinstance(outcome, dict) and outcome.get("kind") == "other"
+                                      and not outcome.get("failed")):
+                # Read the answer in this same bounded process, without losing
+                # classification if the adapter cannot supply a reply.
+                try:
+                    result["reply"] = adapter.reply(inst, args[1])
+                except (Exception, SystemExit) as exc:
+                    result["reply_error"] = type(exc).__name__
         print(json.dumps({"value": result}))
         return
     skipped = 0

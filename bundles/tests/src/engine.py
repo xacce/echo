@@ -241,7 +241,7 @@ FINISHED = ("passed", "failed", TOO_SLOW)  # a run that finished a test: its act
 DECAY, DECAY_CONFLICTS = 0.1, 0.2  # what a merge into the dev branch takes from each test that did not run
 FILL_MIN, FILL_GROUP = 3, 0.5  # the filler: at least this many tests; a pick's group mates, this share of the time left
 FILLER = "filler at "  # the first line of the filler's section
-FASTER_TIER = "middle"  # the draft task's model tier (unit tasks)
+FASTER_MODEL_TAG = "medium"  # the draft task's model tag (unit tasks)
 
 
 class TestsError(echo_api.EchoError):
@@ -1324,7 +1324,7 @@ def faster_task(t: Test, before: Speed, after: Speed, commit: str) -> str:
             same = [x for x in tasks("list") if x["title"] == title and x["status"] not in ("done", "dropped")]
             if same:
                 return f"task #{same[0]['id']} is already there"
-            made = tasks("add", title, "--tier", FASTER_TIER, "--label", "tests", "--body",
+            made = tasks("add", title, "--model-tag", FASTER_MODEL_TAG, "--label", "tests", "--body",
                          faster_body(t, before, after, commit))
             return f"draft task #{made['id']}: {title}"
     except (echo_api.EchoError, ValueError, KeyError) as e:
@@ -1344,7 +1344,7 @@ def report_moved(moved: list[tuple], runs: Runs, changed: list[str]) -> None:
                 if changed else "; " + faster_task(t, before, after, runs.head))
         if made.startswith("; no task made"):  # the move is recorded: no later run sees it again
             made += (f"; the move is recorded, so add the task yourself: `python _echo/client/echo.py tasks add "
-                     f"\"{FASTER.format(t.id)}\" --tier {FASTER_TIER} --label tests`")
+                     f"\"{FASTER.format(t.id)}\" --model-tag {FASTER_MODEL_TAG} --label tests`")
         print(f"slower: {t.id} moved from {before.name} to {after.text()}{made}")
 
 

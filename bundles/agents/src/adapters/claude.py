@@ -13,7 +13,10 @@ PATTERN = "projects/*/{}.jsonl"
 
 
 def env(inst):
-    return common.environment(inst, {"CLAUDE_CONFIG_DIR": inst["home"]},
+    overrides = {"CLAUDE_CONFIG_DIR": inst["home"]}
+    if ttl := inst.get("_call", {}).get("ttl"):
+        overrides["CLAUDE_CODE_PROMPT_CACHE_TTL"] = ttl
+    return common.environment(inst, overrides,
                               prefixes=("ANTHROPIC_", "CLAUDE_CODE_", "CLAUDE_CONFIG_"),
                               protected=("CLAUDECODE",))
 

@@ -142,8 +142,8 @@ class Project:
         remove_tree(self.tmp)
 
 
-# A stand-in agent (the agents backend `script`, whose model is a unit command): `stand_in` puts the script
-# `_echo/local/stand/<name>.py` into the project and answers the model `local stand <name>`; the local unit's command
+# A stand-in agent (a unit command): `stand_in` puts the script
+# `_echo/local/stand/<name>.py` into the project and answers the command `local stand <name>`; the local unit's command
 # `stand` (STAND_COMMANDS in its commands, STAND_PY as its src/stand.py) runs that script in its process, its
 # __file__ the script's path, a SystemExit its exit code. The script is read from the worktree the agent runs for:
 # commit it when agents run in other worktrees (slots).
@@ -169,10 +169,46 @@ def run(api, argv):
 
 
 def stand_in(p: Project, name: str, code: str) -> str:
-    """The stand-in agent `name` running `code` in project `p` (not committed): its script model."""
+    """The stand-in agent `name` running `code` in project `p` (not committed): its command."""
     p.write("_echo/local/src/stand.py", STAND_PY)
     p.write(f"_echo/local/stand/{name}.py", code)
     return f"local stand {name}"
+
+
+STAND_ADAPTER = """from echo_ext.agents.adapters import common, script
+from echo_ext.agents.adapters.script import export, limits, reply, safe_point, spend
+
+
+def health(inst):
+    return True
+
+
+def start(inst, model, call, session=None):
+    inst["command"] = model["model"]
+    return script.start(inst, model, call, session)
+
+
+resume = common.resume_with(start)
+
+
+def classify(inst, log, code):
+    return common.final_error(log, code, lambda event: None) if code else "other"
+"""
+
+
+def stand_registry(p: Project, models: dict, scripts=()):
+    """Private machine with a custom adapter for stand-in models and real unit command instances."""
+    path = p.home / "stand.py"
+    path.write_text(STAND_ADAPTER, encoding="utf-8")
+    instances = {unit: {"home": str(p.home), "type": "script", "tags": [unit],
+                        "command": unit + " session", "max_parallel": 16} for unit in scripts}
+    if models:
+        instances["stand"] = {"home": str(p.home), "type": "stand", "adapter": str(path),
+                              "tags": ["local", "work"], "max_parallel": 16}
+    registry = {"instances": instances,
+                "models": {tag: {"tags": [tag], "runs_on": {"stand": {"model": cmd}}} for tag, cmd in models.items()}}
+    settings = {"studio": {"enabled": False}, "agents": registry}
+    (p.home / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
 
 
 def alone(name: str) -> int:
@@ -189,7 +225,7 @@ def alone(name: str) -> int:
 
 
 def module(dotted: str):
-    """A module of a unit of the set under test, e.g. `module("agents.run")` -> echo_ext.agents.run: for testing a
+    """A module of a unit of the set under test, e.g. `module("agents.client")` -> echo_ext.agents.client: for testing a
     unit's functions without a project."""
     import importlib
     from .runtime import Finder

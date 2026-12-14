@@ -1,6 +1,6 @@
 ---
 name: plan-tasks
-description: Turn an agreed spec into a chain of draft tasks (a unit of work, a tier per task, test wishes) for the runner.
+description: Turn an agreed spec into a chain of draft tasks (a unit of work, selection tags, test wishes) for the runner.
 ---
 
 # Plan tasks
@@ -50,32 +50,26 @@ Every task is exactly one unit. **Merge before you split.**
   is a defect.
 - A wide mechanical change (a rename across the codebase) goes expand, migrate in batches, contract.
 
-## 4. Pick the tier of each task
+## 4. Pick the tags of each task
 
-Every task needs a tier: the model the runner gives it (tasks' setting `tiers`: junior, middle, senior,
-each an agent and a model). The tier is required; without it the plan is refused.
+Use the project's model tags. The supplied names are:
 
-- **junior**: mechanical and well specified: a rename, a config change, a test that copies a neighbour, a doc.
-- **middle**: along existing patterns: a field, a command, a check built like the ones next to it.
-- **senior**: new design, a change many places depend on, a bug nobody has found the cause of, a risky migration.
+- **low** for mechanical, well specified work such as a rename or a small config change.
+- **medium** for a field, command or check built along existing patterns.
+- **high** for design, widely shared code, an unexplained bug or a risky migration.
 
-When unsure between two tiers, take the higher one and say so in the table: a task that fails costs a round
-(the owner check, its tests, one answer back), and a round of a cheap model costs more than the difference. The
-owner check of a task is never below middle, whatever the task's tier: it is the one who catches weak work, so a
-junior's work is not checked by a junior. A task that needs a particular agent and model may name both directly
-(`agent` and `model`) instead of a tier, never one of them alone and never together with a tier; the pair applies
-to the work only, its owner check is tier middle (whoever wants another reviewer sets the check's fields by hand
-after the plan).
+Use `agent_tags` only to restrict which instances can run the work. Every listed tag must match.
+The work type may supply defaults. The owner check uses its own type defaults, including `review` for its model.
+When unsure, choose the higher model tag and explain why in the table.
 
 ## 5. Write each task
 
 - **title**: short, in the project's own terms.
-- **tier**: junior, middle or senior.
+- **model_tag** and optional **agent_tags** as chosen above.
 - **body**: what works when it is done, from the user's side, and how we know it works. Constraints and the
   decisions from the spec that matter here.
 - **test_wishes**: which behaviours the tests should pin down, the edge cases first. The agent gets them after it
   hands the work in, and then writes the tests.
-- Optional **effort** and **fallback** when the task needs them.
 - Optional **priority** (an integer from -10 to 10, 0 by default; the runner takes a higher one more often, not strictly first), on
   a task, or on the plan for every task without its own; the chain-end, merge-dev, post-merge-tests and land tasks get the highest of them all.
   Only when the user asks for it. Priority does not follow dependencies: a task waits for its dependencies at their
@@ -83,25 +77,24 @@ after the plan).
 
 ## 6. Show the user
 
-A table, one row per task: title, tier, after, its result, how it is checked, files it touches (real paths from the
-code you read). A row that is not one unit gets merged or split before you show it. Ask whether the tiers fit,
+A table, one row per task: title, tags, after, its result, how it is checked, files it touches (real paths from the
+code you read). A row that is not one unit gets merged or split before you show it. Ask whether the tags fit,
 whether the `after` edges are real, and what to merge or split. Iterate until the user says yes. Nothing is made
 before that.
 
 ## 7. Make the tasks
 
 Only after the user's yes. Write the plan to a temporary file and run it. `unit` is the text you showed in step 2
-and the user agreed with; every task has a `tier`:
+and the user agreed with; each work item here specifies a `model_tag`.
 
     {"name": "login", "title": "Login", "unit": "One result: ... One check: ... Reach: ...", "tasks": [
-      {"key": "api", "title": "Login API", "tier": "middle", "body": "...", "test_wishes": "..."},
-      {"key": "form", "title": "Login form", "tier": "junior", "body": "...", "test_wishes": "...", "after": ["api"]}
+      {"key": "api", "title": "Login API", "model_tag": "medium", "body": "...", "test_wishes": "..."},
+      {"key": "form", "title": "Login form", "model_tag": "low", "body": "...", "test_wishes": "...", "after": ["api"]}
     ]}
 
     python _echo/client/echo.py matt-flow plan plan.json
 
-A plan without `unit`, a task without a tier (or a direct agent and model), and a config without the three tiers are
-refused with the reason. The unit is written into every work task. It prints JSON: `chain` (the branch name, not an id), `tasks` (the ids per key), `end`
+The plan needs `unit` and valid selection tags after type defaults apply. The unit is written into every work task. It prints JSON: `chain` (the branch name, not an id), `tasks` (the ids per key), `end`
 (the chain-end task, the hand-in), `merge` (the merge-dev task), `post_merge` (its tests), `land` (the chain's last
 task, the chain's id) and `release` (the command, with the `land` id). The tasks are drafts: nothing runs yet. Run the release command only when the user
 says to start.

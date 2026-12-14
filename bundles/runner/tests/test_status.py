@@ -19,7 +19,7 @@ WORKFLOW = {"work": {"step": "work"}, "owner-check": {"step": "owner check"}, "t
             "tests-slow": {"step": "tests"}, "chain-end": {"step": "hand-in", "role": "pr-into-dev"},
             "merge-dev": {"step": "merge", "stage": "dev", "role": "merge"},
             "post-merge-tests": {"step": "tests", "stage": "dev"}, "land": {"step": "merge", "stage": "dev"},
-            "sync": {"step": "sync", "default_tier": "middle"}, "gate": {"role": "pr-into-dev"}}
+            "sync": {"step": "sync", "model_tag": "medium"}, "gate": {"role": "pr-into-dev"}}
 
 
 def stamp(minutes: float = 0) -> str:
@@ -55,7 +55,7 @@ class StatusTests(RunnerProject, TestCase):
     def make_task(self, title, type_, chain=None, deps=(), **fields) -> int:
         extra = {"chain": f"chain/{chain}"} if chain else {}
         return self.store.add(title, type_, labels=[f"chain:{chain}"] if chain else [], deps=deps,
-                              fields={"tier": "middle", **extra, **fields})
+                              fields={"model_tag": "medium", **extra, **fields})
 
     def release(self, tid):
         for t in self.store.release_order(tid):
@@ -78,12 +78,14 @@ class StatusTests(RunnerProject, TestCase):
         self.sql("INSERT INTO runs (task, backend, model, started, state) VALUES (?,?,?,?,'running')",
                  (task, backend, model, stamp(minutes)))
 
-    def waiting(self, task: int, why: str) -> None:
+    def waiting(self, task: int, why: str, **details) -> None:
         self.sql("INSERT INTO runner_events (time, task, event, data) VALUES (?,?, 'waiting', ?)",
-                 (stamp(), task, json.dumps({"why": why})))
+                 (stamp(), task, json.dumps({"why": why, **details})))
 
-    def limit(self, backend: str, until: str) -> None:
-        self.sql("INSERT OR REPLACE INTO limits (backend, until) VALUES (?,?)", (backend, until))
+    def limit(self, tid: int, until: str) -> None:
+        self.sql("UPDATE tasks SET status='work' WHERE id=?", (tid,))
+        self.sql("INSERT INTO runs (task, started, ended, state, note) VALUES (?,?,?,'limited_wait',?)",
+                 (tid, stamp(), stamp(), json.dumps({"free_at": until})))
 
     def stages(self, env=None) -> dict[str, dict]:
         return {s["stage"]: s for s in json.loads(self.echo("tasks", "status", env=env).stdout)}
@@ -139,23 +141,23 @@ class StatusTests(RunnerProject, TestCase):
 
     def test_a_usage_limit_is_the_reason_and_the_hold(self):
         until = "2999-01-01T00:00:00+00:00"
-        self.limit("claude", until)
-        self.waiting(self.w, f"claude: usage limit until {until}")
-        self.assertEqual(self.card()["detail"], f"#{self.w} ждёт: claude: usage limit until {until}")
-        self.assertIn(f"#{self.w} waits: claude: usage limit until {until}", self.holds())
+        self.limit(self.w, until)
+        self.waiting(self.w, f"limited_wait until {until}", state="limited_wait", free_at=until)
+        self.assertEqual(self.card()["detail"], f"#{self.w} ждёт: limited_wait until {until}")
+        self.assertIn(f"#{self.w} waits: limited_wait until {until}", self.holds())
 
-    def test_a_limit_belongs_to_its_own_backend(self):
+    def test_a_limit_belongs_to_its_own_task(self):
         until = "2999-01-01T00:00:00+00:00"
-        self.waiting(self.w, f"claude: usage limit until {until}")
-        self.limit("codex", until)  # another backend, the same reset time: not claude's
-        self.assertNotIn("usage limit", self.card()["detail"])
-        self.limit("claude", until)
-        self.assertIn(f"#{self.w} ждёт: claude: usage limit until {until}", self.card()["detail"])
+        self.waiting(self.w, f"limited_wait until {until}", state="limited_wait", free_at=until)
+        self.limit(self.t, until)  # another task with the same reset time
+        self.assertNotIn("limited_wait", self.card()["detail"])
+        self.limit(self.w, until)
+        self.assertIn(f"#{self.w} ждёт: limited_wait until {until}", self.card()["detail"])
 
     def test_an_extended_limit_keeps_the_wait(self):
-        self.waiting(self.w, "claude: usage limit until 2030-01-01T00:00:00+00:00")
-        self.limit("claude", "2999-01-01T00:00:00+00:00")  # extended since the event: still limited
-        self.assertIn("usage limit", self.card()["detail"])
+        self.waiting(self.w, "waiting for quota", state="limited_wait", free_at="2030-01-01T00:00:00+00:00")
+        self.limit(self.w, "2999-01-01T00:00:00+00:00")  # extended since the event: still limited
+        self.assertIn("waiting for quota", self.card()["detail"])
 
     def two_branches(self) -> tuple[int, int, int]:
         a = self.make_task("Branch a", "work", "beta")
@@ -319,8 +321,8 @@ class StatusTests(RunnerProject, TestCase):
         self.release(old)
         self.waiting(old, "all slots are taken")  # the previous runner's event
         self.runner()
-        self.waiting(self.w, "claude: usage limit until 2000-01-01T00:00:00+00:00")  # reset since
-        self.limit("claude", "2000-01-01T00:00:00+00:00")
+        self.waiting(self.w, "waiting for quota", state="limited_wait", free_at="2000-01-01T00:00:00+00:00")  # reset since
+        self.limit(self.w, "2000-01-01T00:00:00+00:00")
         started = self.make_task("Started", "work")
         self.release(started)
         self.add_run(started)  # it runs: its old wait is not a wait
@@ -330,7 +332,7 @@ class StatusTests(RunnerProject, TestCase):
         self.waiting(dropped, "the dropped one's old wait")
         self.store.move(dropped, "dropped")
         text = json.dumps(self.stages(), ensure_ascii=False)
-        for stale in ("all slots are taken", "usage limit", "the dropped one's old wait"):
+        for stale in ("all slots are taken", "waiting for quota", "the dropped one's old wait"):
             self.assertNotIn(stale, text)
         self.assertIn(f"#{started} идёт", self.card(started)["detail"])
 

@@ -100,10 +100,10 @@ class Reading(Catalog):
 
         def batch(jobs, parallel):
             for j in jobs:
-                Path(j["log"]).write_text("<<<KEYS\nrollout\nKEYS>>>\n", encoding="utf-8")
-            return [{"id": j["id"], "code": 0} for j in jobs]
+                self.assertEqual((j["agent_tags"], j["model_tag"], j["tools"]), (["local"], "text", False))
+            return [{"id": j["id"], "code": 0, "reply": "<<<KEYS\nrollout\nKEYS>>>\n"} for j in jobs]
 
-        r = search.make_keys(api, cat, False, "claude", "haiku", 2, batch=batch)
+        r = search.make_keys(api, cat, False, ["local"], "text", 2, batch=batch)
         self.assertEqual((r["made"], r["failed"], r["stale"]), (2, 0, 0))
         self.assertIn("SERVER CODE", self.ok(p, "search", "rollout"))
 

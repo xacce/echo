@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from echo.host import remove_tree
-from echo.testkit import STAND_COMMANDS, STAND_PY, TestCase, module
+from echo.testkit import stand_registry, STAND_COMMANDS, STAND_PY, TestCase, module
 
 analysis = module("analysis.analysis")
 
@@ -174,11 +174,12 @@ class GateTest(TestCase):
         self.addCleanup(remove_tree, tmp)
         self.gh = tmp / "fake_gh.py"
         self.gh.write_text(FAKE_GH, encoding="utf-8")
-        cfg = {"models": [{"backend": "script", "model": "local stand agent"}],
+        cfg = {"models": [{"model_tag": "audit"}],
                "analyses": [{"profile": "defensive-checks", "paths": ["src"], "block": ["A"]}], **settings}
         p = self.project(units=["analysis"], local={"configure": {"analysis": cfg}, "commands": STAND_COMMANDS},
                          files={"src/a.cs": CODE, "_echo/local/src/stand.py": STAND_PY,
                                 "_echo/local/stand/agent.py": FAKE_AGENT})
+        stand_registry(p, {"audit": "local stand agent"})
         origin = p.tmp / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
         p.git("remote", "add", "origin", str(origin))

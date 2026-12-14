@@ -3,6 +3,7 @@ import subprocess
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum, auto
 from pathlib import Path
 
@@ -76,14 +77,19 @@ class Supervisor:
         adapter = self.adapter
         if code is None and not any(hasattr(adapter, fn) for fn in ("session_id", "opened", "observed_limits")):
             return {}
+        args = (self.sid, log, code)
+        if code is not None:
+            args += (self.began, datetime.now(timezone.utc).isoformat())
         if self.isolated:
             method = "inspect" if code is None else "report"
-            return hooks.run(self.inst, method, self.sid, log, code, deadline=self.call.deadline)["value"]
-        return hooks.inspect(adapter, self.inst, self.sid, log, code)
+            return hooks.run(self.inst, method, *args, deadline=self.call.deadline)["value"]
+        return hooks.inspect(adapter, self.inst, *args)
 
     def reply(self):
         if self.isolated:
-            return hooks.run(self.inst, "reply", self.job["log"], deadline=self.call.deadline)["value"]
+            if "reply_error" in self.report:
+                raise RuntimeError(self.report["reply_error"])
+            return self.report["reply"]
         return self.adapter.reply(self.inst, self.job["log"])
 
     def due(self, evidence):
@@ -286,6 +292,7 @@ class Supervisor:
                         self.channel.send("confirm", key=self.key, native=self.sid, baseline=self.call.transfer.base,
                                           archive=self.call.transfer.archive)
                     self.accept()
+                    self.call.announce()
                 if due and self.confirmed and not self.call.grant and proc.poll() is None:
                     self.call.reserve(self.name, self.key)
             if self.call.grant and self.request_note(proc):
@@ -302,6 +309,7 @@ class Supervisor:
         self.inst["_call"] = job
         self.result.update(log=job["log"], stage="resume" if self.sid else "start")
         Path(job["log"]).parent.mkdir(parents=True, exist_ok=True)
+        self.began = datetime.now(timezone.utc).isoformat()
         self.channel.send("launching", key=self.key)
         try:
             resuming_note = self.note.phase == Phase.STOPPED
@@ -326,6 +334,7 @@ class Supervisor:
                 self.result["session"] = self.channel.info["session"]
             if not self.result["hops"] or self.result["hops"][-1] != self.name:
                 self.result["hops"].append(self.name)
+            self.call.announce()
             self.result["stage"] = "wait"
             try:
                 code = self.wait(proc)
@@ -344,7 +353,7 @@ class Supervisor:
         self.result["stage"] = "classify"
         evidence = {}
         try:
-            evidence = self.inspect(code)
+            evidence = self.report = self.inspect(code)
             outcome = evidence["outcome"]
             if isinstance(outcome, str):
                 outcome = {"kind": outcome}
@@ -373,6 +382,8 @@ class Supervisor:
         if self.note.phase in (Phase.NOTIFIED, Phase.RESUMING, Phase.TIMED_OUT):
             self.finish_note(success)
             success = success and self.note.phase == Phase.IDLE
+        if self.confirmed and self.sid:
+            self.call.account(evidence.get("spend"))
         transfer = self.call.transfer
         self.channel.send("exit", key=self.key, code=code, native=self.sid, baseline=transfer.base,
                           provisional=not self.confirmed, interrupted=kind in ("network", "limit"),
@@ -397,7 +408,7 @@ class Supervisor:
         self.last_stream = None
 
     def run(self):
-        retries = self.registry.network_retries
+        retries = self.job.get("network_retries", self.registry.network_retries)
         imported = self.incoming and bool(self.sid)
         while True:
             if self.call.expired():
@@ -423,7 +434,7 @@ class Supervisor:
             if self.note.phase in (Phase.WRITTEN, Phase.LOST):
                 return "handoff"
             if success:
-                if not self.job["tools"]:
+                if self.job["job"] == "tool":
                     self.result["stage"] = "reply"
                     self.result["reply"] = self.reply()
                 self.result.update(outcome="done", code=0)
@@ -440,6 +451,7 @@ class Supervisor:
                     job = dict(job, message="The connection was interrupted. Inspect the session and working copy, "
                                "then continue the accepted request without repeating completed steps.")
                 self.restart(job, "network")
+                self.result["network_retries"] = self.result.get("network_retries", 0) + 1
                 continue
             if kind == "other" and self.retry_resume and not self.acknowledged:
                 self.retry_resume = False

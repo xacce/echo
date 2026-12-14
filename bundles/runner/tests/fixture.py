@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from echo.testkit import STAND_COMMANDS, stand_in
+from echo.testkit import STAND_COMMANDS, stand_in, stand_registry
 
 CLIENT = "_echo/client/echo.py"
 
@@ -172,10 +172,10 @@ class RunnerProject:
         """The project, its agent and its unit; `extra`: source directories of more units built with it."""
         self.p = self.project(units=["runner"], local={"requires": {"tasks": ">=1", "runner": ">=1"}},
                               files={"_echo/local/src/types.py": STEP_PY}, extra=list(extra))
-        (self.p.home / "settings.json").write_text(json.dumps({"studio": {"enabled": False}}), encoding="utf-8")
         self.tmp = self.p.tmp
         self.agent = stand_in(self.p, "agent", FAKE_AGENT)
         self.fail_agent = stand_in(self.p, "fail", FAKE_AGENT)
+        stand_registry(self.p, {"medium": self.agent, "low": self.agent, "fail": self.fail_agent})
         self.agent_log = self.tmp / "agent.jsonl"
         self.finish_log, self.gate = self.tmp / "finish.jsonl", self.tmp / "gate"
         for name in self.scripts:
@@ -185,18 +185,15 @@ class RunnerProject:
 
     # --- the project's unit ---
 
-    def configure(self, tiers=None, type_agents=None, **cfg):
+    def configure(self, **cfg):
         self.settings = {"poll_seconds": 0.2, "stuck_minutes": 10, **cfg}
-        self.tiers = tiers or {t: {"agent": "script", "model": self.agent} for t in ("junior", "middle", "senior")}
-        self.type_agents = type_agents or {}
         self.write_local()
 
     def write_local(self):
-        tasks = {"tiers": self.tiers, **({"type_agents": self.type_agents} if self.type_agents else {})}
         local = {"name": "local", "description": "the test project.", "api": 1,
                  "requires": {"tasks": ">=1", "runner": ">=1"},
                  "commands": {"step": "types:step", "svc": "types:svc", **STAND_COMMANDS},
-                 "configure": {"tasks": tasks, "runner": self.settings},
+                 "configure": {"runner": self.settings},
                  "contrib": {"tasks:types": [{"id": t, "value": {"type": t, "command": "step", **v}}
                                              for t, v in self.types.items()],
                              "runner:services": [{"id": k, "value": v} for k, v in self.services.items()],
@@ -233,12 +230,8 @@ class RunnerProject:
         return json.loads(self.tasks("show", str(tid), "--json"))
 
     def add(self, title, *args) -> str:
-        """A task has a model; most tests here are not about which. A lone `model=` is the script agent's model."""
-        fields = [a for a in args if a.startswith(("agent=", "model="))]
-        if any(f.startswith("model=") for f in fields) and not any(f.startswith("agent=") for f in fields):
-            args = (*args, "--field", "agent=script")
-        elif not fields and not {"backlog", "--backlog", "--tier"} & set(args):
-            args = (*args, "--tier", "middle")
+        if not {"backlog", "--backlog", "--model-tag", "--agent-tag"} & set(args):
+            args = (*args, "--model-tag", "medium")
         return self.tasks("add", title, *args)
 
     def run_once(self) -> str:

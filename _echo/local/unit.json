@@ -117,30 +117,6 @@
         ]
       }
     },
-    "tasks": {
-      "tiers": {
-        "junior": {
-          "agent": "opencode",
-          "model": "opencode-go/deepseek-v4.1-flash"
-        },
-        "middle": {
-          "agent": "opencode",
-          "model": "opencode-go/deepseek-v4.1-flash"
-        },
-        "senior": {
-          "agent": "claude",
-          "model": "claude-opus-5-5",
-          "effort": "high"
-        }
-      },
-      "type_agents": {
-        "owner-check": {
-          "agent": "claude",
-          "model": "claude-opus-5-5",
-          "effort": "medium"
-        }
-      }
-    },
     "versions": {
       "scheme": "semver"
     },

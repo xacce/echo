@@ -210,19 +210,41 @@ class RunnerTests(RunnerProject, TestCase):
     def test_resume_keeps_tags_added_by_the_initial_prepare(self):
         r = self.runner()
         # A step supplying environment values runs again after restart.
-        with mock.patch.object(r, "step", return_value=(0, '{"agent_tags":["local"],"env":{}}')):
-            self.pending_call(r, 1, "limited_wait", "2000-01-01T00:00:00Z")
-        restarted = self.runner()
+        with mock.patch.object(r, "step", return_value=(0, '{"agent_tags":["local"],"env":{"KEY":"old"}}')):
+            for tid, outcome in enumerate(("limited_wait", "no_candidate"), 1):
+                self.pending_call(r, tid, outcome, "2000-01-01T00:00:00Z")
+        restarted = self.runner(threads=2)
         restarted.recover()
-        with mock.patch.object(restarted, "step", return_value=(0, "{}")) as step, \
+        with mock.patch.object(restarted, "step", return_value=(0, '{"env":{"KEY":"fresh"}}')) as step, \
                 mock.patch.object(loop.client, "start") as start:
             start.return_value.pid = 123
             restarted.take()
-        self.assertTrue(step.call_args.args[2]["resume"])
-        job = start.call_args.args[1]
-        self.assertEqual(job["session"], "a" * 32)
-        self.assertEqual(job["agent_tags"], ["work", "local"])
-        self.assertEqual(job["model_tag"], "high")
+        self.assertEqual({c.args[0]["id"]: c.args[2]["resume"] for c in step.call_args_list}, {1: True, 2: False})
+        jobs = {c.args[1]["task"]: c.args[1] for c in start.call_args_list}
+        self.assertEqual(jobs[1]["session"], "a" * 32)
+        self.assertIsNone(jobs[2]["session"])
+        for job in jobs.values():
+            self.assertEqual(job["agent_tags"], ["work", "local"])
+            self.assertEqual(job["model_tag"], "high")
+            self.assertEqual(job["env"]["KEY"], "fresh")
+
+    def test_deadline_crossed_during_take_retries_exactly_once_on_the_next_pass(self):
+        r = self.runner(threads=2)
+        for tid, outcome in enumerate(("no_candidate", "limited_wait"), 1):
+            active = self.pending_call(r, tid, outcome, "1970-01-01T00:00:10Z")
+            r.finished(active, 1)
+            with mock.patch.object(loop, "time") as clock, mock.patch.object(loop.client, "start") as start:
+                start.return_value.pid = 123
+                times = iter([9.99])
+                clock.time.side_effect = lambda: next(times, 10.01)
+                r.take()
+                start.assert_not_called()
+                self.assertEqual([task for task, _ in r.pending], [tid])
+                r.pending.append(r.pending[0])  # a duplicate must not launch another session
+                r.take()
+                start.assert_called_once()
+                self.assertEqual(start.call_args.args[1]["task"], tid)
+                self.assertEqual(r.pending, [])
 
     def test_only_the_declared_mechanical_tag_can_replace_a_model_step(self):
         requested = {"model_tag": "high", "agent_tags": ["account"]}
@@ -688,6 +710,8 @@ class RunnerTests(RunnerProject, TestCase):
 class HandInTests(RunnerProject, TestCase):
     """Done only after the finish of a hand-in; a stop never loses one; survivors of a run are killed."""
 
+    tags = ("cpu-low", "disk-low")
+
     def test_a_hand_in_stays_in_work_until_its_finish_passes(self):
         self.slow_type(hand_in=True)
         self.add("A", "--type", "slow")
@@ -866,9 +890,17 @@ class HandInTests(RunnerProject, TestCase):
         reader = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
                                    "--session", self.calls()[0]["session"]])
         self.addCleanup(lambda: reader.poll() is None and (reader.kill(), reader.wait()))
+        # The guard and the broker observe the same parent independently.
+        # Neither may still hold this checkout when testkit removes it.
+        (guard,), = self.sql("SELECT pid FROM runs WHERE task=1")
+        services = [json.loads(data) for data, in self.sql(
+            "SELECT data FROM runner_events WHERE event='service-started'")]
+        broker, = [s["pid"] for s in services if s["name"] == "runner:broker"]
         p.kill()
         p.wait()
         self.wait(lambda: not self.alive(child), "supervisor cleanup", seconds=10)
+        self.wait(lambda: loop.client.process.birth(guard) is None, "client guard exit", seconds=10)
+        self.wait(lambda: loop.client.process.birth(broker) is None, "broker exit", seconds=10)
         self.assertIsNone(reader.poll())
 
 

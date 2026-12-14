@@ -8,6 +8,7 @@ from pathlib import Path
 def take(api, payload: dict) -> dict:
     v1, files = Path(payload["v1"]), payload["installed"]["files"]
     p, took, settings = v1 / "analysis.json", [], {}
+    notes = []
     if p.is_file():
         try:
             settings = json.loads(p.read_text(encoding="utf-8-sig"))
@@ -15,9 +16,16 @@ def take(api, payload: dict) -> dict:
             raise api.EchoError(f"{p}: {e}")
         if not isinstance(settings, dict):
             raise api.EchoError(f"{p}: not an object")
-        settings.pop("models", None)
-        for analysis in settings.get("analyses", []):
-            analysis.pop("models", None)
+
+        def drop_models(entry, path):
+            if "models" in entry:
+                del entry["models"]
+                notes.append(f"analysis.json {path} dropped. Replace it in configure.analysis with "
+                             'a models list such as [{"model_tag":"medium","agent_tags":["local"]}].')
+
+        drop_models(settings, "models")
+        for i, analysis in enumerate(settings.get("analyses", [])):
+            drop_models(analysis, f"analyses[{i}].models (profile {analysis.get('profile')!r})")
         took.append("analysis.json")
     dst = api.project.root / "_echo" / "local" / "analysis-profiles"
     n = 0
@@ -31,5 +39,6 @@ def take(api, payload: dict) -> dict:
         (dst / f.name).write_bytes(f.read_bytes())
         took.append(rel)
         n += 1
-    return {"configure": {"analysis": settings} if settings else {}, "took": took,
-            "notes": [f"{n} profile files into _echo/local/analysis-profiles/"] if n else []}
+    if n:
+        notes.append(f"{n} profile files into _echo/local/analysis-profiles/")
+    return {"configure": {"analysis": settings} if settings else {}, "took": took, "notes": notes}

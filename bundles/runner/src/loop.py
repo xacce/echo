@@ -240,12 +240,14 @@ class Runner:
                 problems.close(self.api, [p["id"]])
 
         last = self.runs.last_run(tid)
-        previous = json.loads(last["request"] or "{}") if last else {}
+        previous = self.runs.request(last)
         changed = "task_filters" in previous and not same_filters(previous["task_filters"], requested)
         prior = previous.get("filters", {})
-        going_on = bool(resume and last and last["session"] and not changed and prior and
-                        prior.get("model_tag") == requested.get("model_tag") and
-                        set(requested["agent_tags"]).issubset(prior["agent_tags"]))
+        # A refusal before admission has no session, but still retries the same request.
+        retry = bool(resume and prior and not changed and
+                     prior.get("model_tag") == requested.get("model_tag") and
+                     set(requested["agent_tags"]).issubset(prior["agent_tags"]))
+        going_on = bool(retry and last["session"])
         if changed:
             self.event("selection-changed", tid, previous=previous["task_filters"], current=requested)
             self.prepared.pop(tid, None)
@@ -270,8 +272,8 @@ class Runner:
             self.block(tid, str(chosen["block"])[-500:])
             return True
         try:
-            # A resume may omit tags the initial prepare added. Keep those restrictions too.
-            base = prior if going_on else requested
+            # Rebuilding an environment must not discard tags added on the first attempt.
+            base = prior if retry else requested
             filters = prepared_filters(base, chosen, self.store.workflow.mechanical_tags.get(task["type"]))
             if chosen.get("mechanical") is True:
                 going_on = False
@@ -398,20 +400,27 @@ class Runner:
         free = self.cfg["threads"] - len(self.active) - len(self.finishing)  # a `finish` runs tests: it takes a place
         running = self.busy_tasks()
         held = self.store.suspended_tasks()  # a suspended chain starts no task and no next step
-        busy = running | held | {t for t in self.waiting if self.resting(t)}
+        # Use the same snapshot when requeuing. A deadline may pass inside this loop.
+        resting = {t for t in self.waiting if self.resting(t)}
+        busy = running | held | resting
         ex = self.store.exclusion()  # read again after every start: the started task holds its keys from then on
-        later = []
-        while free > 0 and self.pending:
-            tid, msg = self.pending.pop(0)
+        pending, self.pending = self.pending, []
+        later, seen = [], set()
+        for tid, msg in pending:
+            if tid in seen:
+                continue
+            seen.add(tid)
+            if free <= 0:
+                self.pending.append((tid, msg))
+                continue
             stopped = tid in held or tid in self.store.suspended_tasks()  # asked again: a suspend may have come meanwhile
             if self.store.get(tid)["status"] != "work":
                 self.deadlines.pop(tid, None)
                 self.prepared.pop(tid, None)
                 self.waiting.pop(tid, None)
                 continue
-            if tid in busy or stopped:
-                if stopped or self.resting(tid) or tid in running:
-                    later.append((tid, msg))
+            if stopped or tid in resting or tid in running:
+                later.append((tid, msg))
                 continue
             if self.excludes(ex, tid, busy):
                 later.append((tid, msg))
@@ -555,7 +564,7 @@ class Runner:
         cols = self.client_columns(tid, result)
         if task["status"] == "work" and not task["handed_in"] and outcome != "done":
             if outcome in CLIENT_WAITS:
-                request = json.loads(run["request"] or "{}")
+                request = self.runs.request(run)
                 message = MESSAGES["limited"] if outcome == "limited_wait" else request.get("message", "")
                 until = result.get("free_at")
                 self.runs.end_wait(rid, outcome, code, until, message, **cols)
@@ -586,7 +595,7 @@ class Runner:
     def restore_wait(self, run: dict, prepared: dict | None = None) -> None:
         tid = run["task"]
         wait = self.runs.wait_info(run)
-        request = json.loads(run["request"] or "{}")
+        request = self.runs.request(run)
         if prepared is None and "prepared" in request and run["log"]:
             prompt = Path(run["log"]).with_suffix(".prompt.md")
             if prompt.is_file():

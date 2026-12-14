@@ -112,6 +112,11 @@ class Runs:
         with self.db:
             return bool(self.db.execute("UPDATE runner SET stop=1 WHERE id=1 AND pid IS NOT NULL").rowcount)
 
+    @staticmethod
+    def request(run: dict | None) -> dict:
+        """Legacy runs and tasks with no previous run have no client request."""
+        return json.loads(run["request"]) if run and run.get("request") else {}
+
     def end_wait(self, rid: int, state: str, code: int, free_at: str | None, message: str, **cols) -> None:
         """Commit the client session, refusal and retry data together."""
         if state not in CLIENT_WAITS:

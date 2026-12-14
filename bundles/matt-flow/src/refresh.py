@@ -78,7 +78,7 @@ def merged_dev(api, payload: dict) -> None:
                                                   for t in listed) \
             and not paused(listed, lambda t: t["title"] == FASTER_TITLE):
         worst = sorted(quick, key=lambda t: -t["median"])[:5]
-        flow.tasks("add", FASTER_TITLE, "--model-tag", flow.FILLER_MODEL_TAG, "--label", "tests", "--body",
+        flow.tasks("add", FASTER_TITLE, "--model-tag", flow.TEST_MAINTENANCE_MODEL_TAG, "--label", "tests", "--body",
                    f"After {chain} was merged into {dev} (commit {commit}): the {len(quick)} fast and medium tests "
                    f"take {total:.0f}s by their measured times (load-adjusted medians, one after another, divided by "
                    f"`release_parallel` = {parallel:g}), over {FASTER_SHARE:.0%} of the release budget ({budget:g}s, "

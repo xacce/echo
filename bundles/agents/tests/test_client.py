@@ -161,23 +161,37 @@ class Calls(TestCase):
         tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
         api = self.configure({"available": self.instance("one", 1),
                               "limited": self.instance("two", limits={"remaining": 0, "resets_at": tomorrow})})
-        refusal = Event()
+        started, sibling_finished = Event(), Event()
         deadlines = []
-        decide = client.decide
+        call = client.call
 
-        def overlap(*args, **kwargs):
-            choice, answer = decide(*args, **kwargs)
-            if answer["chosen"]:
-                # Keep the first real admission occupied until the sibling has been refused.
-                self.assertTrue(refusal.wait(10))
-            else:
-                deadlines.append(answer["free_at"])
-                refusal.set()
-            return choice, answer
+        def hold_lease(progress):
+            # The first fake CLI is registered and its quotas are committed before
+            # the sibling reads them. Keep the lease until that call returns.
+            started.set()
+            if not sibling_finished.wait(10):
+                raise TimeoutError("the sibling never finished admission")
 
-        with mock.patch.object(client, "decide", overlap):
-            results, _ = client.batch(api, [dict(self.config, id=i) for i in range(2)], parallel=2)
+        def overlap(job, *, api):
+            if job["message"] == "first":
+                return client.invoke(job, api, api.unit.name, progress=hold_lease)
+            try:
+                self.assertTrue(started.wait(10), "the first CLI never started")
+                result = call(job, api=api)
+                if result["outcome"] == "no_candidate":
+                    deadlines.append(result["free_at"])
+                return result
+            finally:
+                sibling_finished.set()
+
+        jobs = [dict(self.config, id=i, message=name) for i, name in enumerate(("first", "second"))]
+        with mock.patch.object(client, "call", overlap):
+            results, _ = client.batch(api, jobs, parallel=2)
         self.assertEqual(deadlines, [tomorrow])
+        blocked, = [e for e in client.Machine(api).journal(None, None, 3)
+                    if e["event"] == "selection" and not e["chosen"]]
+        self.assertEqual({row["instance"]: row["reasons"] for row in blocked["candidates"]},
+                         {"available": ["busy"], "limited": ["limit"]})
         self.assertEqual([(r["id"], r["outcome"], r["hops"]) for r in results],
                          [(0, "done", ["available"]), (1, "done", ["available"])])
 
@@ -1237,7 +1251,9 @@ def start(inst, model, call):
         api = project.api("runner")
         proc = subprocess.Popen(api.command("runner", "broker"), cwd=project.root,
                                 env={**api.env(), "ECHO_HOME": str(self.p.home)})
-        self.addCleanup(self.stop, proc)
+        # Test crashes kill just the leader. At teardown also reap any probes
+        # still using either temporary checkout before testkit removes them.
+        self.addCleanup(client.process.stop, proc)
         return proc
 
     def stop(self, proc):
@@ -1262,6 +1278,11 @@ def start(inst, model, call):
         except transport.Unavailable:
             return None
 
+    def quota(self, name, remaining):
+        # The live broker may poll at any point. Publish a complete snapshot.
+        from echo.stores import write_atomic
+        write_atomic(self.p.root / (name + ".json"), json.dumps({"limits": {"remaining": remaining}}).encode())
+
     def test_takeover_keeps_the_child_quota_reservation_and_session(self):
         first = self.service(self.p)
         self.until(lambda: self.holder() == first.pid and len(self.state()["limits"]) == 2)
@@ -1277,11 +1298,11 @@ def start(inst, model, call):
                 job = client.normalize(self.job, self.p.root)
                 with self.assertRaisesRegex(ValueError, "live session"):
                     client.reserve(self.api, job, info, "x")
-                self.p.write("x.json", json.dumps({"limits": {"remaining": .01}}))
+                self.quota("x", .01)
                 self.until(lambda: self.state()["limits"]["x"]["remaining"] == .01)
                 target = client.handoff(client.Channel(self.api, info), job, key, "x")["reservation"]
                 self.assertEqual(target["instance"], "y")
-                self.p.write("x.json", json.dumps({"limits": {"remaining": .9}}))
+                self.quota("x", .9)
                 self.assertIsNone(second.poll())
                 self.assertEqual(self.holder(), first.pid)
                 with self.assertRaises(self.api.Busy), self.machine.store.lock(key="broker", wait=0):

@@ -212,7 +212,7 @@ FAST = ("--not", "slow", "--not", "very-slow")  # after a work's own tests: the 
 NOTHING = 3  # `versions next|make` exit code: nothing to release
 END_NOT = ("slow", "very-slow")  # chain-end runs the chain's fast and medium tests; slow ones run at release
 FILLER = "filler at "  # tests.py: the first line of the filler's section, `filler at COMMIT: ...`
-FILLER_MODEL_TAG = "medium"  # a draft task to fix a test the filler found
+TEST_MAINTENANCE_MODEL_TAG = "medium"  # drafts from filler failures and refresh speed reports
 FILLER_TITLES = {"failed": "fix test {}: it fails", "order-dependent": "fix test {}: it leaks state",
                  "flaky": "fix test {}: it is flaky", "too-slow": "make test {} faster"}  # the last as tests.py's
 OVER = 3  # `tests run` exit code: over the budget
@@ -1325,7 +1325,7 @@ def filler_task(end: dict, commit: str, line: str) -> str:
                 f"a speed. Run it: `{CLIENT} {tests_unit()} run --id {test}`.")
         # `tests`: as tests.py's "make test ID faster" drafts; `tasks list --label tests` lists every test to fix
         labels = (*(("--label", f"chain:{chain.split('/', 1)[1]}") if chain else ()), "--label", "tests")
-        made = tasks("add", title, "--model-tag", FILLER_MODEL_TAG, *labels, "--body", body)
+        made = tasks("add", title, "--model-tag", TEST_MAINTENANCE_MODEL_TAG, *labels, "--body", body)
     except FlowError as e:  # the filler never blocks the hand-in
         return f"{line}: no task made: {e}"
     return f"{line}: draft task #{made['id']}"

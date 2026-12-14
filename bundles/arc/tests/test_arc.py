@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from unittest import mock
 
-from echo.testkit import TestCase, module
+from echo.testkit import stand_registry, TestCase, module
 
 arc_ = module("arc.arc")
 
@@ -47,10 +47,8 @@ class ArcTests(TestCase):
                                      "contrib": {"tests:adapters": [{"id": "fake",
                                                                      "value": {"name": "fake", "command": "fake"}}]},
                                      "configure": {"slots": {"count": 2, "tags": {"ARC": [2]}},
-                                                   "tasks": {"tiers": {t: {"agent": "script", "model": "none"}
-                                                                       for t in ("junior", "middle", "senior")}},
                                                    "runner": {"poll_seconds": 0.2}}})
-        (self.p.home / "settings.json").write_text(json.dumps({"studio": {"enabled": False}}), encoding="utf-8")
+        stand_registry(self.p, {}, ["arc"])
         self.head = self.p.git("rev-parse", "HEAD")
         self.where = self.p.tmp / "where.txt"
         self.api = self.p.api("arc")
@@ -198,7 +196,7 @@ class ArcTests(TestCase):
         self.assertEqual(self.step("prepare", tid), {"wait": "ARC request 1 queued: no slot has the tag ARC"})
         self.done_request(1, {"fake:t1": "passed", "fake:t2": "passed"})
         got = self.step("prepare", tid)
-        self.assertEqual((got["agent"], got["model"]), ("script", "arc show 1"))  # arc's command, no model
+        self.assertEqual(got["env"]["ECHO_ARC_REQUEST"], "1")  # arc's command, no model
         self.assertIn("2 passed, 0 failed", got["input"])
         self.assertEqual(len(arc_.numbers(self.api)), 1)
 

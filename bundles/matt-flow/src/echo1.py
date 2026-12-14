@@ -3,7 +3,7 @@ path under `_echo/` is echo 1's installed copy of itself: echo 2 keeps no genera
 paths are dropped, and the whole regenerate with them when none is left (its commands rebuilt that copy)."""
 from pathlib import Path
 
-KEYS = ("findings_agent", "findings_model", "budget", "budget_pick", "budget_end", "budget_release", "budget_refresh",
+KEYS = ("budget", "budget_pick", "budget_end", "budget_release", "budget_refresh",
         "release_parallel", "draft_pause_hours", "merge_retry_seconds", "merge")
 
 
@@ -11,6 +11,10 @@ def take(api, payload: dict) -> dict:
     cfg = api.echo1_config(Path(payload["v1"])).get("mattflow")
     if cfg is None:
         return {}
+    if isinstance(cfg, dict):
+        cfg = {k: v for k, v in cfg.items() if k not in ("findings_agent", "findings_model")}
+        if isinstance(cfg.get("merge"), dict):
+            cfg["merge"] = {k: v for k, v in cfg["merge"].items() if k not in ("tiers", "default")}
     if not isinstance(cfg, dict) or set(cfg) - set(KEYS):
         raise api.EchoError(f"config.json: mattflow has {sorted(set(cfg) - set(KEYS)) if isinstance(cfg, dict) else cfg!r}"
                             f": not one of {', '.join(KEYS)}")

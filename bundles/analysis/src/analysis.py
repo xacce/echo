@@ -31,7 +31,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from echo_ext.agents import run as agents
+from echo_ext.agents import client as agents
 
 PROFILES = "analysis:profiles"
 
@@ -390,12 +390,17 @@ def run_one(api, cfg: dict, a: dict, out: Path, base: str | None = None) -> dict
     jobs, own = [], {}
     for u in units:
         for mdl in a.get("models") or cfg["models"]:
-            jid = f"{u['name']}@{_slug(mdl['model'])}"
+            base = f"{u['name']}@{_slug(mdl['model_tag'])}"
+            jid = base
+            index = 1
+            while jid in own:
+                index += 1
+                jid = f"{base}-{index}"
             own[jid] = set(u["files"])
             msg = (f"Execute the task below.\nSCOPE: {' '.join(a['paths'])}\nOWN:\n"
                    + "\n".join(f"- {f}" for f in u["files"])
                    + f"\nOUT: {(d / (jid + '.jsonl')).as_posix()}\nNOTES: {a.get('notes', '')}")
-            jobs.append({"id": jid, "backend": mdl["backend"], "model": mdl["model"], "effort": mdl.get("effort"),
+            jobs.append({"id": jid, **mdl,
                          "prompt_file": str(prompt), "message": msg, "cwd": str(root),
                          "timeout": cfg["timeout"], "log": str(d / f"{jid}.log")})
     results, left = agents.batch(api, jobs, cfg["parallel"], str(root))

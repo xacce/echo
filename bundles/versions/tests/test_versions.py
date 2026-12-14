@@ -185,7 +185,7 @@ class StatusTests(TestCase):
 
     def test_a_task_is_a_card_through_the_tasks_report(self):
         p = self.pipeline()
-        for args in (("add", "Do the work", "--tier", "middle"), ("move", "1", "open")):  # a draft is no card
+        for args in (("add", "Do the work", "--model-tag", "medium"), ("move", "1", "open")):  # a draft is no card
             r = p.run("tasks", *args)
             self.assertEqual(r.returncode, 0, r.stderr)
         lines, data = self.status(p)

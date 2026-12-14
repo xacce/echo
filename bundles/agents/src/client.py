@@ -27,6 +27,8 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import adapters, process, polling
@@ -34,19 +36,22 @@ from .adapters.common import Failure
 from .machine import Machine, Rejected, baseline, same_file
 from .channel import Channel
 from .registry import Registry, tags
+from .process import TIMEOUT_CODE, stop
+
+IGNORED_CHANGES = ("_echo/data/",)
 
 
 def normalize(config, root):
     if not isinstance(config, dict):
         raise ValueError("call: expected a JSON object")
     allowed = {"agent_tags", "model_tag", "prompt_file", "message", "cwd", "log", "tools",
-               "job", "env", "timeout", "session", "task", "build"}
+               "job", "env", "timeout", "session", "task", "build", "ttl"}
     unknown = config.keys() - allowed
     if unknown:
         raise ValueError(f"call: unknown fields {', '.join(sorted(unknown))}")
     job = {"tools": True, "message": "", "env": {}, "agent_tags": [], **config}
     tags(job["agent_tags"], "agent_tags")
-    for key in ("model_tag", "session", "message"):
+    for key in ("model_tag", "session", "message", "ttl"):
         value = job.get(key)
         if value is not None and (not isinstance(value, str) or (key != "message" and not value.strip())):
             raise ValueError(f"{key}: expected a string")
@@ -78,7 +83,7 @@ def normalize(config, root):
     return job
 
 
-def execute(channel, key, choice, job, session, result):
+def execute(channel, key, choice, job, session, result, progress=None):
     registry = choice.registry
     inst = choice.candidates[result["instance"], result["model"]].inst
     adapter = registry.adapters[result["instance"]]
@@ -92,6 +97,7 @@ def execute(channel, key, choice, job, session, result):
     Path(log).parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + job["timeout"] if job.get("timeout") else None
     child = None
+    began = datetime.now(timezone.utc).isoformat()
 
     def started(proc):
         nonlocal child
@@ -109,6 +115,9 @@ def execute(channel, key, choice, job, session, result):
             started(proc)
         channel.send("start", key=key, native=sid, baseline=base)
         result["hops"].append(inst["name"])
+        if progress:
+            progress({"instance": inst["name"], "model": result["model"],
+                      "session": channel.info["session"] if sid else None, "log": log})
         result["stage"] = "wait"
         try:
             code = process.wait(proc, deadline)
@@ -144,10 +153,17 @@ def execute(channel, key, choice, job, session, result):
     if classification.get("failed"):
         result["reason"] = "CLI reported failure or an incomplete result"
     free = channel.send("finish", key=key, kind=kind, observed=observed, success=success)["free_at"]
+    if progress and sid:
+        try:
+            result["spend"] = adapter.spend(inst, sid, began, datetime.now(timezone.utc).isoformat())
+        except Exception as exc:
+            result["spend"] = {"error": type(exc).__name__}
+    if kind == "network":
+        result["reason"] = "network"
     if kind == "limit":
         result.update(outcome="limited_wait", free_at=free)
     elif success:
-        if not job["tools"]:
+        if not job["tools"] or (progress and job["job"] == "tool"):
             result["stage"] = "reply"
             result["reply"] = adapter.reply(inst, log)
         result["outcome"] = "done"
@@ -202,7 +218,7 @@ def handoff(channel, job, key, source):
     return decide(channel, job, source=source, key=key)[1]
 
 
-def invoke(config, api, caller):
+def invoke(config, api, caller, *, progress=None):
     api = api.of("agents")
     job = normalize(config, api.project.root)
     owner = {"project": str(api.project.common_dir), "task": job.get("task"),
@@ -228,7 +244,7 @@ def invoke(config, api, caller):
             result.update(instance=name, type=inst["type"], model=model)
             with channel.lease(answer["key"]):
                 try:
-                    execute(channel, answer["key"], choice, job, session, result)
+                    execute(channel, answer["key"], choice, job, session, result, progress)
                 except (Exception, SystemExit) as e:
                     result.update(code=result["code"] or 1, error=type(e).__name__)
                     failure = choice.candidates[chosen].inst.get("_failure")
@@ -265,3 +281,86 @@ def project_call(config):
                 raise ValueError(proc.stderr.strip() or "agents call returned no result")
             return json.loads(proc.stdout)
     raise ValueError("agents call needs a project or a unit API")
+
+
+def worktree_changes(repo: str) -> set[str]:
+    r = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=repo, capture_output=True,
+                       text=True, encoding="utf-8")
+    lines = {l for l in r.stdout.splitlines() if l.strip()}
+    return {l for l in lines if not l[3:].strip('"').startswith(IGNORED_CHANGES)}
+
+
+def batch(api, jobs: list[dict], parallel: int, check_clean: str | None = None) -> tuple[list[dict], list[str]]:
+    """Run jobs in parallel. Returns the results and the working-tree changes the agents left in check_clean."""
+    if not isinstance(jobs, list) or not all(isinstance(j, dict) for j in jobs):
+        raise ValueError("agents batch expects a list of calls")
+    configs = [normalize({k: v for k, v in job.items() if k != "id"}, api.project.root) for job in jobs]
+    if configs:
+        validate(api)
+    before = worktree_changes(check_clean) if check_clean else set()
+
+    def one(index):
+        result = call(configs[index], api=api)
+        return {**result, "id": jobs[index].get("id")}
+
+    # A batch can occupy its own last eligible instance. Allow refused calls to
+    # run after their peers release it. Narrow each round down to a serial pass,
+    # never retry a started session or wait for an external quota here.
+    width = max(1, parallel)
+    pending = list(range(len(jobs)))
+    results = [None] * len(jobs)
+    while pending:
+        with ThreadPoolExecutor(max_workers=width) as pool:
+            for i, result in zip(pending, pool.map(one, pending)):
+                results[i] = result
+        if width == 1 or not any(results[i]["hops"] for i in pending):
+            break
+        pending = [i for i in pending if results[i]["outcome"] == "no_candidate" and not results[i]["free_at"]]
+        width //= 2
+    return results, sorted(worktree_changes(check_clean) - before) if check_clean else []
+
+
+def validate(api):
+    """Fail before detaching the runner, with the registry location and example."""
+    try:
+        Registry(api.of("agents"))
+    except (ValueError, OSError) as exc:
+        raise api.EchoError(str(exc)) from exc
+
+
+def start(api, job, out):
+    """Run the same CLI asynchronously. The job carries the chain build for its children."""
+    argv = api.command("agents", "call", ["--config", "-", "--stream"])
+    return process.spawn(process.guarded(argv, float("inf")), api.project.root, out, api.env(), json.dumps(job))
+
+
+def cancel(proc):
+    """Stop the client including adapters which create new process groups."""
+    if os.name == "nt":
+        process.stop(proc)
+    elif proc.poll() is None:
+        proc.terminate()  # ask the guard to reap detached descendants too
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.stop_descendants(proc.pid)
+            proc.wait()
+
+
+def activity(api, task, session):
+    """Resolve the current native transcript and pending tool call without exposing native ids."""
+    if not session:
+        return None, None
+    try:
+        owner = {"project": str(api.project.common_dir), "task": task, "unit": None}
+        record = Machine(api.of("agents")).session(session, owner)
+        adapter = adapters.BUILTINS.get(record["type"])
+        if hasattr(adapter, "activity"):
+            return None, adapter.activity(record, record["native"])
+        if hasattr(adapter, "tool_events"):
+            chat = adapters.common.transcript(adapter.PATTERN, record, record["native"])
+            if chat:
+                return str(chat), adapters.common.pending_since(chat, adapter.tool_events)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, Rejected):
+        pass
+    return None, None

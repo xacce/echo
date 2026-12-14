@@ -10,18 +10,15 @@ output as JSON. The task store is the clone's, shared by the main checkout and e
 
 ## Make tasks
 
-    tasks add "Title" --tier middle --type task --label backend --area server --body "What and why; how we know it is done."
+    tasks add "Title" --model-tag medium --type task --label backend --area server --body "What and why; how we know it is done."
 
 It prints the new id. A new task is a `draft`: nothing runs it yet. One task = one piece of work an agent can
 finish in one session and check by itself. Say in the body what is done when it is done.
 
-- **Tier**: `--tier junior|middle|senior` is required: the model the runner gives the task (the tasks setting
-  `tiers`, set by the project's local unit, says which agent and model each tier is). Junior for mechanical work, middle for
-  work along existing patterns, senior for open design or risky changes. Instead of a tier a task may name an agent
-  and model directly (`--field agent=codex --field model=gpt-5`), both, never one alone and never with a tier.
-  `add` and `release` refuse a task with neither (a release moves none of its tasks then); a backlog item needs none.
-  Tasks made before tiers existed: `tasks tier-missing middle` gives a tier to each draft or open one without
-  a model. A task type that brings its own model (`own_model` in its `tasks:types` entry) needs none.
+- **Agent selection**. Use `--model-tag low` for mechanical work, `medium` for familiar patterns and `high` for
+  design or risky changes. Repeat `--agent-tag TAG` to require every listed tag on the instance.
+  A type can supply either field through `tasks:types` or the project's `tasks.type_tags` setting.
+  Explicit fields override their defaults. A unit command uses instance tags alone. Backlog items need neither field.
 - **Order**: `--dep ID` (or `tasks dep ID ON`): the task starts only after ID is done. Tasks without a path
   between them run in parallel, so add only the dependencies that are real.
 - **Chains**: no epics; a bigger piece of work is tasks with dependencies, and its last task depends on the
@@ -63,7 +60,7 @@ finish in one session and check by itself. Say in the body what is done when it 
   #N`, `tasks exclusive` lists held keys and their waiters.
 - **Type**: a plain word (`task` by default). Workflow units give some types their own steps (`tasks:types`); use the type
   they tell you to.
-- **Fields**: `--field agent=codex --field fallback='["claude:sonnet"]' --field model=gpt-5` or `tasks field ID KEY VALUE`.
+- **Fields**: `--field model_tag=high --field agent_tags='["local"]'` or `tasks field ID KEY VALUE`.
   The value is JSON if it parses, else a string. Free form: any key a workflow needs.
 - **Sections**: `tasks section ID NAME TEXT` (`--append` adds to it). `--opens-at STATUS` keeps a section out
   of view until the task reaches that status.

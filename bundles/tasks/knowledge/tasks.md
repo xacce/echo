@@ -3,7 +3,7 @@ tasks
 tasks: `python _echo/client/echo.py tasks ...`; read the `tasks` skill before the first command
 new task: draft; it runs only after `tasks release ID`, and that only when the user says so
 done under the runner: your `move ID done` hands in; task stays work till its finish passes, then done; end your session after it
-model: every agent task needs `--tier junior|middle|senior` (or `--field agent=A --field model=M`)
+selection: use `--model-tag low|medium|high` and optional repeated `--agent-tag TAG` unless the task type supplies the tags
 work found outside your task (bug, risk, idea): `tasks backlog "title" [--body TEXT]`; never a new task, never a fix on the side
 note for the others on your chain: `tasks finding ID "text"`
 cancel: `tasks move ID dropped --reason "..."`; pause a chain: `tasks chain ID suspend` / `resume`

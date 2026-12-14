@@ -1,0 +1,32 @@
+bump: major
+Finish active chains with the old set and stop the runner before switching. Old native session IDs
+cannot resume as echo session IDs. Upgrade tasks, agents, the runner and their consumers together.
+
+Before starting the new runner, merge the relevant instances into `ECHO_HOME/settings.json`
+(default `~/.echo/settings.json`). Keep the existing settings for other units. Example for a machine
+with all three CLIs and the matt-flow, tests-repair and arc bundles:
+
+    {"agents": {"instances": {
+      "work": {"type": "claude", "home": "~/.claude", "tags": ["local", "work"]},
+      "reviewer": {"type": "codex", "home": "~/.codex", "tags": ["local", "review"]},
+      "fast": {"type": "opencode", "home": "~/.local/share", "tags": ["local", "work"]},
+      "flow": {"type": "script", "home": "~/.echo", "tags": ["matt-flow"], "command": "matt-flow session"},
+      "repair": {"type": "script", "home": "~/.echo", "tags": ["tests-repair"], "command": "tests-repair session"},
+      "arc": {"type": "script", "home": "~/.echo", "tags": ["arc"], "command": "arc session"}
+    }}}
+
+Omit `agents.models` for the supplied high, medium, low, review and text tags. A custom map replaces
+the entire model registry. Put effort in each model's `runs_on` binding. Use a tool-free adapter for
+`text`. Inspect the effective settings with `python _echo/client/echo.py agents registry` and check
+that every required selection has a compatible instance, including each installed unit command.
+
+Remove `tasks.tiers` and `tasks.type_agents` from the project configuration. A type can supply defaults
+in `tasks:types` or in `tasks.type_tags`, for example `{"owner-check":{"model_tag":"review"}}`.
+Replace `own_model` on command types with the matching `agent_tags` and omit the model tag.
+Use `tasks field ID KEY --remove` for old tier, agent, model, effort and fallback fields on pending tasks.
+Set their tags explicitly, e.g. `tasks field ID model_tag high`. Type defaults apply to new tasks.
+
+Update plans and analysis model entries to use `{"model_tag":"medium","agent_tags":["local"]}`.
+Each instance must carry every requested tag. Update merge rules to `model_tags` entries with
+`glob` and `model_tag`, and use `findings_model_tag` and `findings_agent_tags` for findings.
+Replace direct backend calls with `agents call --config FILE` or `agents.client.call(config, api=api)`.

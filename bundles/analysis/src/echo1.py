@@ -1,4 +1,4 @@
-"""core:import of analysis: echo 1's `analysis.json` (analyses, models, max_lines, parallel, retries, timeout) into
+"""core:import of analysis: echo 1's `analysis.json` (analyses, max_lines, parallel, retries, timeout) into
 its settings, and the project's own profiles (`analysis/profiles/<name>.md|json`) into the local unit's
 `analysis-profiles/`."""
 import json
@@ -15,6 +15,9 @@ def take(api, payload: dict) -> dict:
             raise api.EchoError(f"{p}: {e}")
         if not isinstance(settings, dict):
             raise api.EchoError(f"{p}: not an object")
+        settings.pop("models", None)
+        for analysis in settings.get("analyses", []):
+            analysis.pop("models", None)
         took.append("analysis.json")
     dst = api.project.root / "_echo" / "local" / "analysis-profiles"
     n = 0

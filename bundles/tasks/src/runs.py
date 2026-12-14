@@ -1,11 +1,11 @@
 """Runs (exported): the runner's ledger in the tasks database (tables in store.SCHEMA): the one runner of the clone
 (its row: pid, heartbeat, a stop asked), its runs (a session of an agent on a task, then the task type's finish), its
-events and the agents' usage limits. Tasks owns the tables, so the hand-in, the guard against an ended run and the
+events. Tasks owns the tables, so the hand-in, the guard against an ended run and the
 exclusion read them as its own; the runner writes them through `Runs`, any reader reads them through it too (a
 read-only store reads, never writes).
 
-A run: task, backend, model, session, chat, log, cwd, pid, build (the set it ran on), started, ended, code, state
-(running, ended, failed, stuck, limited, interrupted, cancelled, unfinished), note, finish (running, ok, failed),
+A run: task, backend (the instance name), model (the registry key), session (the echo ID), chat, log, cwd, pid, build (the set it ran on), started, ended, code, state
+(running, ended, failed, stuck, limited_wait, no_candidate, interrupted, cancelled, unfinished), note, finish (running, ok, failed),
 finish_started, spend (JSON, what its agent spent)."""
 import json
 import os
@@ -104,16 +104,13 @@ class Runs:
         with self.db:
             return bool(self.db.execute("UPDATE runner SET stop=1 WHERE id=1 AND pid IS NOT NULL").rowcount)
 
-    # --- agents' usage limits ---
-
-    def set_limit(self, backend: str, until: str, note: str = "") -> None:
-        with self.db:
-            self.db.execute("INSERT OR REPLACE INTO limits (backend, until, note) VALUES (?,?,?)", (backend, until, note))
-
-    def limits(self) -> dict[str, str]:
-        """Backends out of their usage limit: backend -> when it resets (ISO, UTC); past ones are not here."""
-        return {r["backend"]: r["until"] for r in self.db.execute("SELECT * FROM limits ORDER BY backend")
-                if ago(r["until"]) < 0}
+    def waits(self) -> dict[str, str]:
+        """Known future deadlines of tasks still waiting for a client retry."""
+        rows = self.db.execute(
+            "SELECT task, note FROM runs r JOIN tasks t ON t.id=r.task WHERE t.status='work' "
+            "AND r.state IN ('no_candidate','limited_wait') "
+            "AND r.id=(SELECT MAX(id) FROM runs WHERE task=r.task)")
+        return {str(tid): until for tid, note in rows if (until := json.loads(note)["free_at"]) and ago(until) < 0}
 
     # --- runs ---
 
@@ -171,20 +168,21 @@ class Runs:
     def recent(self, task: int, n: int) -> list[str]:
         """States of the task's last n ended runs, newest first."""
         return [r[0] for r in self.db.execute(
-            "SELECT state FROM runs WHERE task=? AND ended IS NOT NULL ORDER BY id DESC LIMIT ?", (task, n))]
+            "SELECT state FROM runs WHERE task=? AND ended IS NOT NULL "
+            "AND state NOT IN ('no_candidate','limited_wait') ORDER BY id DESC LIMIT ?", (task, n))]
 
     def count(self, task: int, state: str) -> int:
         return self.db.execute("SELECT COUNT(*) FROM runs WHERE task=? AND state=?", (task, state)).fetchone()[0]
 
     def prune(self, days: float) -> list[str]:
-        """Deletes events, ended runs older than `days` and past limits; returns the log files of the deleted runs."""
+        """Deletes events, ended runs older than `days` and their client results; returns the log files of the deleted runs."""
         cut = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
         with self.db:
             self.db.execute("DELETE FROM runner_events WHERE time < ?", (cut,))
-            self.db.execute("DELETE FROM limits WHERE until <= ?", (now(),))
-            logs = [r[0] for r in self.db.execute("SELECT log FROM runs WHERE ended IS NOT NULL AND ended < ?", (cut,))
-                    if r[0]]
-            self.db.execute("DELETE FROM runs WHERE ended IS NOT NULL AND ended < ?", (cut,))
+            old = ("ended IS NOT NULL AND ended < ? AND id NOT IN "
+                   "(SELECT MAX(r.id) FROM runs r JOIN tasks t ON t.id=r.task WHERE t.status='work' GROUP BY r.task)")
+            logs = [r[0] for r in self.db.execute(f"SELECT log FROM runs WHERE {old}", (cut,)) if r[0]]
+            self.db.execute(f"DELETE FROM runs WHERE {old}", (cut,))
         return logs
 
     def _slices(self, tasks: list[int] | None) -> list[list[int] | None]:

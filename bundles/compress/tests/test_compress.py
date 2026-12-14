@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from echo import api as echo_api
-from echo.testkit import STAND_COMMANDS, TestCase, module, stand_in
+from echo.testkit import stand_registry, STAND_COMMANDS, TestCase, module, stand_in
 
 state = module("slots.state")
 
@@ -49,16 +49,12 @@ class CompressTests(TestCase):
             "_echo/local/areas/billing.json": json.dumps({"description": "Billing."}),
             "_echo/local/tags/rules.json": json.dumps({"description": "Rules."})},
             local={"requires": {"compress": ">=1", "runner": ">=1"}, "commands": {"pause": "tools:pause", **STAND_COMMANDS},
-                   "configure": {"tasks": {"tiers": {t: {"agent": "script", "model": "MODEL"}
-                                                     for t in ("junior", "middle", "senior")}},
-                                 "runner": {"poll_seconds": 0.2}}})
+                   "configure": {"runner": {"poll_seconds": 0.2}}})
         self.tmp = self.p.tmp
         model = stand_in(self.p, "model", FAKE_MODEL)
-        local = self.p.root / "_echo/local/unit.json"
-        local.write_text(local.read_text(encoding="utf-8").replace('"MODEL"', json.dumps(model)), encoding="utf-8")
         self.p.git("add", "-A")
         self.p.git("commit", "-q", "-m", "the model")
-        (self.p.home / "settings.json").write_text(json.dumps({"studio": {"enabled": False}}), encoding="utf-8")
+        stand_registry(self.p, {"low": model})
         self.jobs = self.tmp / "jobs"
         self.slot_dir = self.tmp / "project.slots" / "1"
 
@@ -106,7 +102,7 @@ class CompressTests(TestCase):
     def finish(self, tid, answer: str, given: str | None = None) -> None:
         """The run's log holds `answer`, its prompt `given` (default: what prepare gives now); then its finish."""
         log = self.tmp / f"run-{tid}.log"
-        log.write_text(answer, encoding="utf-8")
+        log.with_suffix(".reply").write_text(answer, encoding="utf-8")
         log.with_suffix(".prompt.md").write_text(self.prepare(tid) if given is None else given, encoding="utf-8")
         self.echo("compress", "step", "finish", input=json.dumps({"task": self.task(tid), "run": {"log": str(log)}}))
 
@@ -137,7 +133,7 @@ class CompressTests(TestCase):
         hid = self.echo("catalog", "hint", "add", "--area", "billing", "Короче, суммы в INT CENTS. Не float, пожалуйста.")
         tid = self.echo("compress", "hint", hid, "--area", "billing", "--tag", "rules")
         self.assertEqual(self.text(), "")  # nothing is set until the runner did it
-        self.assertEqual(self.task(tid)["fields"]["tier"], "junior")  # the type's default tier
+        self.assertEqual(self.task(tid)["fields"]["model_tag"], "low")  # the type's default model tag
         self.run_once()
         self.assertIn("amounts = int cents; !float\n", self.text())
         jobs = self.jobs.read_text(encoding="utf-8").split()
@@ -167,7 +163,7 @@ class CompressTests(TestCase):
         self.echo("catalog", "set", "billing", "Amounts are int cents. Never float.", "--tag", "rules")
         [t] = self.tasks()
         self.assertEqual(t["fields"], {"area": "billing", "tag": "rules", "worktree": str(self.p.root),
-                                       "file": KNOWLEDGE, "tier": "junior"})
+                                       "file": KNOWLEDGE, "agent_tags": [], "model_tag": "low"})
         self.compressed(t["id"], "amounts are int cents")
         self.assertEqual(self.task(t["id"])["status"], "done")
         self.assertIn("amounts are int cents\n", self.text())

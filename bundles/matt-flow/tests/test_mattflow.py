@@ -17,8 +17,6 @@ from echo.testkit import STAND_COMMANDS, TestCase, module, stand_in
 SOURCE = Path(__file__).resolve().parents[1]  # the unit's sources
 CLIENT = "_echo/client/echo.py"
 TESTS = {"unit": "tests", "perma": "_echo/tests/perma_red.json"}  # what tests_info() answers with a test adapter
-TIERS = {"junior": {"agent": "codex", "model": "mini"}, "middle": {"agent": "claude", "model": "sonnet"},
-         "senior": {"agent": "claude", "model": "opus"}}
 
 
 def git(repo, *args) -> str:
@@ -175,7 +173,8 @@ class EndToEnd(TestCase):
     def setUp(self):
         self.p = self.project(units=["matt-flow", "runner"], files={"_echo/local/src/hooks.py": ON_MERGED})
         self.agent, self.pick = stand_in(self.p, "agent", FAKE_AGENT), stand_in(self.p, "pick", PICK)  # committed below
-        (self.p.home / "settings.json").write_text(json.dumps({"studio": {"enabled": False}}), encoding="utf-8")
+        testkit.stand_registry(self.p, {**dict.fromkeys(("low", "medium", "high", "review"), self.agent),
+                                        "text": self.pick}, ["matt-flow"])
         self.tmp = self.p.tmp
         self.repo = self.p.root
         (self.tmp / "gh.py").write_text(FAKE_GH, encoding="utf-8")
@@ -207,14 +206,11 @@ class EndToEnd(TestCase):
     def local(self, slots: int = 3, dev: str | None = None) -> dict:
         """The project's own unit: what it requires, how it configures them, its handler of merged-dev."""
         dev = dev or self.DEV
-        agent, pick = self.agent, self.pick
         return {"requires": {"matt-flow": ">=1", "runner": ">=1"}, "commands": STAND_COMMANDS,
                 "configure": {
                     "slots": {"count": slots},
                     "pr": {"gh_user": "owner", **({"dev": dev, "staging": "no-such-staging"} if dev != "main" else {})},
-                    "tasks": {"tiers": {t: {"agent": "script", "model": agent} for t in ("junior", "middle", "senior")}},
-                    "runner": {"poll_seconds": 0.2},
-                    "matt-flow": {"findings_agent": "script", "findings_model": pick}},
+                    "runner": {"poll_seconds": 0.2}},
                 "contrib": {"matt-flow:merged-dev": [{"id": "log", "run": "hooks:on_merged"}]}}
 
     def reconfigure(self, message: str, **kw) -> None:
@@ -319,7 +315,7 @@ class EndToEnd(TestCase):
         """A chain of one task: work 1, check 2, tests 3, end 4, merge 5, post-merge-tests 6, land 7; a sync is 8."""
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "login", "unit": "u", "tasks": [{"key": "api", "title": "Login API",
-                                                                         "tier": "middle", "body": "x"}]}),
+                                                                         "model_tag": "medium", "body": "x"}]}),
                         encoding="utf-8")
         self.run_echo("matt-flow", "plan", str(plan))
         self.run_echo("tasks", "release", "5")
@@ -331,8 +327,8 @@ class MattFlowTests(EndToEnd):
     def test_chain_from_plan_to_dev(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "login", "title": "Login", "unit": "one endpoint or form", "tasks": [
-            {"key": "form", "title": "Login form", "tier": "junior", "body": "A form that posts.", "after": ["api"]},
-            {"key": "api", "title": "Login API", "tier": "middle", "body": "POST /login.",
+            {"key": "form", "title": "Login form", "model_tag": "low", "body": "A form that posts.", "after": ["api"]},
+            {"key": "api", "title": "Login API", "model_tag": "medium", "body": "POST /login.",
              "test_wishes": "An empty password."},
         ]}), encoding="utf-8")
         made = json.loads(self.run_echo("matt-flow", "plan", str(plan)))
@@ -346,16 +342,16 @@ class MattFlowTests(EndToEnd):
         self.assertEqual([got[t]["deps"] for t in (2, 3, 4, 7, 8, 9, 10)],  # work, its check, then its tests
                          [[1], [2], [3], [3, 6], [7], [8], [9]])
         self.assertEqual([got[t]["fields"]["check"] for t in (1, 3, 4, 6)], [2, 2, 5, 5])
-        self.assertEqual((got[8]["type"], got[8]["fields"]["tier"]), ("merge-dev", "senior"))
+        self.assertEqual((got[8]["type"], got[8]["fields"]["model_tag"]), ("merge-dev", "high"))
         self.assertEqual([got[t]["type"] for t in (9, 10)], ["post-merge-tests", "land"])
-        self.assertEqual([{k: got[t]["fields"].get(k) for k in ("merge", "tier", "agent", "model")} for t in (9, 10)],
-                         [{"merge": 8, "tier": None, "agent": None, "model": None}] * 2)  # no model: own_model
+        self.assertEqual([{k: got[t]["fields"].get(k) for k in ("merge", "model_tag", "agent_tags")} for t in (9, 10)],
+                         [{"merge": 8, "model_tag": None, "agent_tags": ["matt-flow"]}] * 2)  # modelless command
         self.assertEqual({k: got[8]["fields"][k] for k in ("post_merge", "land")}, {"post_merge": 9, "land": 10})
         self.assertEqual(got[2]["fields"]["ttl"], "5m")
-        self.assertEqual([got[t]["fields"]["tier"] for t in (1, 2, 4, 5, 7)],
-                         ["middle", "middle", "junior", "middle", "middle"])  # a check: its work's tier, not below middle
-        self.assertEqual([k for k in ("tier", "agent", "model") if k in got[3]["fields"]],
-                         [])  # the tests task brings its own model: no faked fields
+        self.assertEqual([got[t]["fields"]["model_tag"] for t in (1, 2, 4, 5, 7)],
+                         ["medium", "review", "low", "review", "medium"])
+        self.assertEqual(got[3]["fields"]["agent_tags"], ["matt-flow"])
+        self.assertNotIn("model_tag", got[3]["fields"])
         for t in (1, 4, 7):  # the unit goes into each work task and the chain's end
             self.assertEqual([x["text"] for x in got[t]["sections"] if x["name"] == "unit"],
                              ["one endpoint or form"])
@@ -448,7 +444,7 @@ class MattFlowSyncTests(EndToEnd):
     def test_sync_pulls_dev_into_the_chain_and_its_tasks_in_progress(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "login", "unit": "u", "tasks": [{"key": "api", "title": "Login API",
-                                                                         "tier": "middle", "body": "x"}]}),
+                                                                         "model_tag": "medium", "body": "x"}]}),
                         encoding="utf-8")
         self.run_echo("matt-flow", "plan", str(plan))  # work 1, tests 2, check 3, end 4, merge 5, post 6, land 7
         self.run_echo("tasks", "release", "5")
@@ -466,7 +462,7 @@ class MattFlowSyncTests(EndToEnd):
         self.runner_running(1, False)
         prep = self.step("prepare", 8)  # the script: the chain's branch merges, task/1 conflicts in shared.txt
         cwd = Path(prep["cwd"])
-        self.assertEqual(prep["agent"], "script")
+        self.assertEqual(prep["agent_tags"], ["matt-flow"])
         self.assertEqual(self.task(8)["fields"]["resolved_by"], 9)
         spawned = self.task(9)
         self.assertEqual((spawned["type"], spawned["status"], spawned["fields"]["spawned_by"]), ("sync", "open", 8))
@@ -513,7 +509,7 @@ class MattFlowSyncTests(EndToEnd):
             git(self.clone, "push", "-q", "origin", "origin/main:refs/heads/develop")
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "login", "unit": "u", "tasks": [
-            {"key": "a", "title": "A", "tier": "middle", "body": "x"}, {"key": "b", "title": "B", "tier": "middle", "body": "x"}]}),
+            {"key": "a", "title": "A", "model_tag": "medium", "body": "x"}, {"key": "b", "title": "B", "model_tag": "medium", "body": "x"}]}),
                         encoding="utf-8")
         self.run_echo("matt-flow", "plan", str(plan))  # work 1 and 4, end 7, merge 8, post 9, land 10
         self.run_echo("tasks", "release", "8")
@@ -533,7 +529,7 @@ class MattFlowSyncTests(EndToEnd):
         prep = self.step("prepare", 11)
         cwd = Path(prep["cwd"])
         self.assertEqual(cwd.resolve(), (self.tmp / "project.sync" / "11").resolve())  # all slots taken: a worktree beside the project
-        self.assertEqual(prep["agent"], "script")  # the chain's branch merged clean, the rest skipped: no agent
+        self.assertEqual(prep["agent_tags"], ["matt-flow"])  # the chain's branch merged clean, the rest skipped: no agent
         self.assertEqual(self.task(11)["fields"]["dev"], "origin/develop")
         self.script_turn(11)
 
@@ -583,7 +579,7 @@ class MattFlowSyncEdgeTests(EndToEnd):
         git(self.repo, "switch", "-q", "main")
         self.run_echo("tasks", "chain", "1", "sync")
         prep = self.step("prepare", 8)  # both merge clean: the script's
-        self.assertEqual((prep["agent"], self.task(8)["fields"]["dev"]), ("script", self.DEV))
+        self.assertEqual((prep["agent_tags"], self.task(8)["fields"]["dev"]), (["matt-flow"], self.DEV))
         self.script_turn(8)
         self.assertEqual((self.task(8)["status"], self.task(1)["suspended"]), ("done", []))
         files = subprocess.run(["git", "-C", str(self.repo), "ls-tree", "--name-only", "chain/login"],
@@ -595,10 +591,9 @@ _SHARED = {}
 
 
 def shared_api():
-    """matt-flow's api on one project the module's unit tests share (its tiers configured): what a fresh flow binds."""
+    """matt-flow's api on one project the module's unit tests share: what a fresh flow binds."""
     if "api" not in _SHARED:
-        p = testkit.Project(["matt-flow"], local={"requires": {"matt-flow": ">=1"},
-                                                    "configure": {"tasks": {"tiers": TIERS}}})
+        p = testkit.Project(["matt-flow"], local={"requires": {"matt-flow": ">=1"}})
         unittest.addModuleCleanup(p.close)
         _SHARED["api"] = p.api("matt-flow")
     return _SHARED["api"]
@@ -1029,7 +1024,7 @@ class ArcStepTests(TestCase):
         self.shown[7]["status"] = "repeat"
         self.assertEqual(self.flow.prepare_tests({"task": self.shown[8]}), {"wait": "the work #7 is repeat"})
         self.shown[7]["status"] = "done"
-        self.assertEqual(self.flow.prepare_tests({"task": self.shown[8]})["agent"], "script")
+        self.assertEqual(self.flow.prepare_tests({"task": self.shown[8]})["input"], "tests")
 
 
 class MattFlowLocalChainTests(TestCase):
@@ -1037,7 +1032,7 @@ class MattFlowLocalChainTests(TestCase):
 
     def test_chain_branch_starts_from_the_dev_branch(self):
         p = self.project(units=["matt-flow"], local={"requires": {"matt-flow": ">=1"}, "configure": {
-            "pr": {"dev": "develop", "staging": "no-such-staging"}, "tasks": {"tiers": TIERS}}})
+            "pr": {"dev": "develop", "staging": "no-such-staging"}}})
         repo = p.root
         git(repo, "switch", "-q", "-c", "develop")
         (repo / "dev-only.txt").write_text("x\n", encoding="utf-8")
@@ -1055,7 +1050,7 @@ class MattFlowConflictedMergeTests(EndToEnd):
 
     def test_a_conflicted_merge_is_resolved_by_the_spawned_task_and_the_merge_slot_is_freed(self):
         plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": "t", "unit": "u", "tasks": [{"key": "a", "title": "Merged", "tier": "middle",
+        plan.write_text(json.dumps({"name": "t", "unit": "u", "tasks": [{"key": "a", "title": "Merged", "model_tag": "medium",
                                                                     "body": "x"}]}), encoding="utf-8")
         made = json.loads(self.run_echo("matt-flow", "plan", str(plan)))
         self.assertEqual((made["merge"], made["post_merge"], made["land"]), (5, 6, 7))
@@ -1280,7 +1275,7 @@ class ChainEndTests(TestCase):
         self.assertEqual([a[1] for a in adds], ["fix test py:a.T.test_x: it fails",
                                                 "fix test py:a.T.test_y: it leaks state"])  # test_z's is there
         for a in adds:
-            self.assertEqual(a[a.index("--tier") + 1], "middle")
+            self.assertEqual(a[a.index("--model-tag") + 1], "medium")
             self.assertEqual([a[i + 1] for i, w in enumerate(a) if w == "--label"], ["chain:login", "tests"])
             self.assertIn("at commit abc123", a[a.index("--body") + 1])
             self.assertNotIn("--dep", a)  # nothing waits for it
@@ -1423,7 +1418,7 @@ class MergeDevGitTests(TestCase):
         git(self.repo, "commit", "-q", "-am", "dev bumps")
         git(self.repo, "switch", "-q", "chain/x")
         session = self.by_script({"version": ["*.json"]})
-        self.assertEqual(session["agent"], "script")
+        self.assertEqual(session["agent_tags"], ["matt-flow"])
         self.assertFalse(self.flow.merging(self.repo))  # committed
         self.assertEqual((self.repo / self.hits).read_text(encoding="utf-8"),
                          "{\"a\": 0}\n{\"chain\": 1}\n{\"dev\": 1}\n")
@@ -1435,10 +1430,10 @@ class MergeDevGitTests(TestCase):
 
     def test_a_clean_merge_needs_no_agent(self):
         self.on_dev("dev.txt", "dev\n")
-        self.assertEqual(self.by_script()["agent"], "script")
+        self.assertEqual(self.by_script()["agent_tags"], ["matt-flow"])
         self.assertEqual(self.task["fields"]["mechanical"], "no conflicts")
 
-    def test_what_is_left_goes_to_a_spawned_agent_at_the_tier_of_its_files(self):
+    def test_what_is_left_goes_to_a_spawned_agent_at_the_model_tag_of_its_files(self):
         self.base(self.hits, "")
         self.both(self.hits, "{\"chain\": 1}\n", "{\"dev\": 1}\n")
         self.task["fields"].update({"post_merge": 9, "land": 10})
@@ -1446,12 +1441,12 @@ class MergeDevGitTests(TestCase):
         self.write("a.txt", "one\nchain's two\nthree\n")
         git(self.repo, "commit", "-q", "-am", "chain's two")
         self.on_dev("a.txt", "one\ndev's two\nthree\n")
-        session = self.by_script({"tiers": [{"glob": "a.*", "tier": "junior"}]})
-        self.assertEqual(session["agent"], "script")  # this one is done: the spawned one merges
+        session = self.by_script({"model_tags": [{"glob": "a.*", "model_tag": "low"}]})
+        self.assertEqual(session["agent_tags"], ["matt-flow"])  # this one is done: the spawned one merges
         (spawn,) = [c for c in self.calls if c[0] == "spawn"]
         self.assertEqual(spawn[:2], ("spawn", "8"))
         self.assertEqual(spawn[spawn.index("--type") + 1], "merge-dev")
-        self.assertEqual(spawn[spawn.index("--tier") + 1], "junior")
+        self.assertEqual(spawn[spawn.index("--model-tag") + 1], "low")
         self.assertIn("spawned_by=8", spawn)
         self.assertIn("post_merge=9", spawn)
         self.assertIn("--label", spawn)
@@ -1483,12 +1478,12 @@ class MergeDevGitTests(TestCase):
         self.write("a.txt", "one\nchain's two\nthree\n")
         git(self.repo, "commit", "-q", "-am", "chain's two")
         self.on_dev("a.txt", "one\ndev's two\nthree\n")
-        self.by_script({"default": "junior", "escalate_hunks": 0})
-        cfg = {**self.flow.MERGE_DEFAULTS, "default": "junior", "escalate_hunks": 1}
-        self.assertEqual(self.flow.merge_tier(self.repo, ["a.txt"], cfg), "junior")
+        self.by_script({"default": "low", "escalate_hunks": 0})
+        cfg = {**self.flow.MERGE_DEFAULTS, "default": "low", "escalate_hunks": 1}
+        self.assertEqual(self.flow.merge_model_tag(self.repo, ["a.txt"], cfg), "low")
         (self.repo / "a.txt").write_text("<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n" * 2, encoding="utf-8")
-        self.assertEqual(self.flow.merge_tier(self.repo, ["a.txt"], cfg), "middle")
-        self.assertEqual(self.flow.merge_tier(self.repo, ["a.txt"], self.flow.MERGE_DEFAULTS), "senior")
+        self.assertEqual(self.flow.merge_model_tag(self.repo, ["a.txt"], cfg), "medium")
+        self.assertEqual(self.flow.merge_model_tag(self.repo, ["a.txt"], self.flow.MERGE_DEFAULTS), "high")
 
     def test_a_spawned_merge_is_the_agent_s(self):
         self.task["fields"]["spawned_by"] = 7
@@ -1498,7 +1493,7 @@ class MergeDevGitTests(TestCase):
         self.task["fields"]["mechanical"] = "no conflicts"
         self.by_script()
         (spawn,) = [c for c in self.calls if c[0] == "spawn"]
-        self.assertEqual(spawn[spawn.index("--tier") + 1], "senior")
+        self.assertEqual(spawn[spawn.index("--model-tag") + 1], "high")
         self.assertFalse([a for a in spawn if a.startswith("mechanical=")])  # the session's fields stay here
         (plan,) = [c for c in self.calls if c[:3] == ("section", "20", "merge plan")]
         self.assertTrue(plan[3].startswith(self.flow.CAME_BACK))
@@ -1931,18 +1926,18 @@ class MergeDevTests(FlowFixture, TestCase):
     def test_a_retry_is_a_script_session(self):
         self.task["fields"]["retry"] = {"why": "status check", "wait": 120}
         out = self.prepare()
-        self.assertEqual((out["agent"], out["model"], out["input"]), ("script", "matt-flow session", "merge-dev"))
+        self.assertEqual((out["agent_tags"], out["input"]), (["matt-flow"], "merge-dev"))
         self.assertEqual(self.brought, 0)
 
     def test_a_pr_merged_already_needs_no_agent(self):
         self.states = ["MERGED"]
-        self.assertEqual(self.prepare()["agent"], "script")
+        self.assertEqual(self.prepare()["agent_tags"], ["matt-flow"])
 
     def test_a_merged_task_keeps_the_stored_wait_for_its_cleanup_retry(self):
         # the cleanup set a wait; a prepare that resets it to 0 would burn every attempt at once
         self.task["fields"].update(merged=True, retry={"why": "the chain's branch could not be deleted", "wait": 60})
         out = self.prepare()
-        self.assertEqual((out["agent"], out["input"]), ("script", "merge-dev"))
+        self.assertEqual((out["agent_tags"], out["input"]), (["matt-flow"], "merge-dev"))
         self.assertEqual(self.field("retry")[-1], {"why": "the chain's branch could not be deleted", "wait": 60})
 
     def test_an_already_merged_pr_keeps_the_stored_wait(self):
@@ -2071,8 +2066,7 @@ class AfterMergeTests(FlowFixture, TestCase):
 
     def test_both_are_script_sessions_land_in_the_root(self):
         post = self.flow.prepare_after({"task": self.post})
-        self.assertEqual((post["agent"], post["model"], post["cwd"], post["input"]),
-                         ("script", "matt-flow session", self.slot, "post-merge-tests"))
+        self.assertEqual((post["cwd"], post["input"]), (self.slot, "post-merge-tests"))
         land = self.flow.prepare_after({"task": self.land})
         self.assertEqual((land["cwd"], land["input"]), ("main", "land"))
 
@@ -2492,13 +2486,13 @@ class TestsRefreshTests(TestCase):
 
     # --- what a merge into dev drafts ---
 
-    def test_stale_tests_make_a_draft_refresh_task_without_a_tier(self):
+    def test_stale_tests_make_a_draft_refresh_task_without_a_model_tag(self):
         self.rows = [self.row("a", 0.5), self.row("b", 0.6), self.row("c", 0.0, "slow")]
         self.merged()
         (add,) = self.adds()
         self.assertEqual(add[1], "tests refresh: 2 test(s) at or below 0.5 on develop")
         self.assertEqual(add[add.index("--type") + 1], "tests-refresh")
-        self.assertNotIn("--tier", add)  # it brings its own model: none
+        self.assertNotIn("--model-tag", add)  # it brings its own model: none
         self.assertIn("commit m1", add[add.index("--body") + 1])
         self.assertEqual(self.runs[0][0], ("tests", "list", "--json"))  # actuality on dev: the list's default
         self.assertEqual([c for c in self.calls if c[0] == "list"], [("list",)])  # the tasks are read once
@@ -2570,7 +2564,7 @@ class TestsRefreshTests(TestCase):
         self.merged()
         (add,) = self.adds()
         self.assertEqual(add[1], "make the tests faster")
-        self.assertEqual(add[add.index("--tier") + 1], "middle")
+        self.assertEqual(add[add.index("--model-tag") + 1], "medium")
         self.assertNotIn("--type", add)
         body = add[add.index("--body") + 1]
         self.assertIn("1261s", body)
@@ -2624,7 +2618,7 @@ class TestsRefreshTests(TestCase):
         unit = json.loads((SOURCE / "unit.json").read_text(encoding="utf-8"))
         self.assertIn({"id": "refresh", "run": "refresh:merged_dev"}, unit["contrib"]["matt-flow:merged-dev"])
         (kind,) = [c["value"] for c in unit["contrib"]["tasks:types"] if c["id"] == "tests-refresh"]
-        self.assertTrue(kind["own_model"])  # no tier needed: it runs without a model
+        self.assertEqual(kind["agent_tags"], ["matt-flow"])  # no model_tag needed: it runs without a model
         self.assertEqual(kind["command"], "step")
         self.assertEqual(module("matt-flow.cli").SESSIONS["tests-refresh"].__name__, "run_refresh")
 
@@ -2635,8 +2629,8 @@ class TestsRefreshTests(TestCase):
         self.flow.slot_for = lambda name, branch, base: got.append((name, branch, base)) or Path("slot12")
         out = self.refresh.prepare_refresh({"task": {"id": 12}})
         self.assertEqual(got, [("refresh12", "refresh/12", "develop")])
-        self.assertEqual((out["agent"], out["cwd"], out["input"]), ("script", str(Path("slot12")), "tests-refresh"))
-        self.assertEqual(out["model"], "matt-flow session")  # a script session: no model, the unit's command
+        self.assertEqual((out["cwd"], out["input"]), (str(Path("slot12")), "tests-refresh"))
+        self.assertNotIn("model_tag", out)
         self.assertIn(("field", "12", "slot", json.dumps(str(Path("slot12")))), self.calls)
 
     def test_prepare_waits_when_all_slots_are_taken(self):
@@ -2671,7 +2665,7 @@ class TestsRefreshTests(TestCase):
         self.refresh.run_refresh(12)
         (add,) = self.adds()
         self.assertEqual(add[1], "fix test py:a.T.test_x: it fails")
-        self.assertEqual(add[add.index("--tier") + 1], "middle")
+        self.assertEqual(add[add.index("--model-tag") + 1], "medium")
         self.assertEqual([add[i + 1] for i, w in enumerate(add) if w == "--label"], ["tests"])  # no chain label
         body = add[add.index("--body") + 1]
         self.assertIn("The filler of the tests refresh (task #12)", body)
@@ -2762,20 +2756,16 @@ class TestsRefreshTests(TestCase):
 
 
 class PlanModelTests(TestCase):
-    """A plan names its unit and a model for every task; a project without the tiers cannot plan."""
+    """Planning validates every task before making drafts, independently of machine availability."""
 
     def setUp(self):
         self.p = self.project(units=["matt-flow"])
-        self.config({t: {"agent": "claude", "model": "m-" + t} for t in ("junior", "middle", "senior")})
-
-    def config(self, tiers):
-        self.p.local({"requires": {"matt-flow": ">=1"}, **({"configure": {"tasks": {"tiers": tiers}}} if tiers else {})})
 
     def echo(self, *args) -> subprocess.CompletedProcess:
         return self.p.run(*args)
 
     def plan(self, **over) -> subprocess.CompletedProcess:
-        body = {"name": "p", "unit": "one result", "tasks": [{"key": "a", "title": "A", "tier": "junior", "body": "x"}]}
+        body = {"name": "p", "unit": "one result", "tasks": [{"key": "a", "title": "A", "model_tag": "low", "body": "x"}]}
         body.update(over)
         self.p.write("plan.json", json.dumps(body))
         return self.echo("matt-flow", "plan", "plan.json")
@@ -2793,52 +2783,32 @@ class PlanModelTests(TestCase):
         self.refused(self.plan(unit=""), "unit")
         self.refused(self.plan(unit=None), "unit")
 
-    def test_a_task_without_a_tier_is_refused(self):
-        self.refused(self.plan(tasks=[{"key": "a", "title": "A"}]), "needs a", "tier")
-
-    def test_an_agent_without_a_model_is_no_model(self):
-        self.refused(self.plan(tasks=[{"key": "a", "title": "A", "agent": "codex"}]), "tier")
-
-    def test_an_unknown_tier_is_refused(self):
-        self.refused(self.plan(tasks=[{"key": "a", "title": "A", "tier": "genius"}]), "genius")
-
-    def test_a_config_missing_a_tier_names_it(self):
-        self.config({"junior": {"agent": "claude", "model": "haiku"}, "middle": {"agent": "claude"}})
-        self.refused(self.plan(), "middle")
-
-    def test_a_direct_agent_and_model_is_enough(self):
-        r = self.plan(tasks=[{"key": "a", "title": "A", "agent": "codex", "model": "gpt-5"}])
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        work = self.tasks()[0]
-        self.assertEqual(work["fields"]["agent"], "codex")
-        self.assertNotIn("tier", work["fields"])
+    def test_missing_and_malformed_tags_are_refused_before_any_draft(self):
+        for bad in ({}, {"agent_tags": ["local"]}, {"agent_tags": "x"}, {"model_tag": ""}, {"agent_tags": [" "]},
+                    {"model_tag": 1}, {"agent_tags": [None]}):
+            self.refused(self.plan(tasks=[{"key": "a", "title": "A", "model_tag": "custom"},
+                                          {"key": "b", "title": "B", **bad}]), "task 'b'")
 
     def test_a_task_s_given_tests_are_its_field(self):
-        r = self.plan(tasks=[{"key": "a", "title": "A", "tier": "junior", "tests": ["fake:b1", "fake:b2"]}])
+        r = self.plan(tasks=[{"key": "a", "title": "A", "model_tag": "low", "tests": ["fake:b1", "fake:b2"]}])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         work = next(t for t in self.tasks() if t["type"] == "work")
         self.assertEqual(work["fields"]["repair_tests"], ["fake:b1", "fake:b2"])
 
-    def test_a_tier_with_an_agent_or_a_model_is_refused(self):
-        for extra in ({"agent": "codex"}, {"model": "gpt-5"}, {"agent": "codex", "model": "gpt-5"}):
-            self.refused(self.plan(tasks=[{"key": "a", "title": "A", "tier": "junior", **extra}]), "tier")
+    def test_old_fields_are_refused_even_with_a_model_tag(self):
+        for key in ("tier", "agent", "model", "effort", "fallback"):
+            self.refused(self.plan(tasks=[{"key": "a", "title": "A", "model_tag": "low", key: "x"}]), "removed")
 
-    def test_a_direct_pair_is_for_the_work_only_its_check_is_middle(self):
-        r = self.plan(tasks=[{"key": "a", "title": "A", "agent": "codex", "model": "gpt-5"}])
+    def test_custom_model_and_agent_tags_apply_to_work_only(self):
+        r = self.plan(tasks=[{"key": "a", "title": "A", "model_tag": "bespoke", "agent_tags": ["a", "b"]}])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        work = next(t for t in self.tasks() if t["type"] == "work")
-        check = next(t for t in self.tasks() if t["type"] == "owner-check")
-        self.assertEqual((work["fields"]["agent"], work["fields"]["model"]), ("codex", "gpt-5"))
-        self.assertEqual([check["fields"].get(k) for k in ("tier", "agent", "model")], ["middle", None, None])
-
-    def test_the_owner_check_is_never_below_middle(self):
-        r = self.plan(tasks=[{"key": "a", "title": "A", "tier": "junior"}, {"key": "b", "title": "B", "tier": "senior"}])
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        by_type = {}
-        for t in self.tasks():
-            by_type.setdefault(t["type"], []).append(t["fields"].get("tier"))
-        self.assertEqual(by_type["work"], ["junior", "senior"])
-        self.assertEqual(by_type["owner-check"], ["middle", "senior"])
+        drafts = self.tasks()
+        self.assertEqual(next(t["title"] for t in drafts if t["type"] == "chain-end"), "Finish: p")
+        tasks = {t["type"]: t["fields"] for t in drafts}
+        self.assertEqual(tasks["work"]["agent_tags"], ["a", "b"])
+        self.assertEqual(tasks["work"]["model_tag"], "bespoke")
+        self.assertEqual(tasks["owner-check"]["model_tag"], "review")
+        self.assertEqual(tasks["owner-check"]["agent_tags"], [])
 
     def test_the_unit_is_in_each_work_task(self):
         r = self.plan(unit="one result, one check")
@@ -2851,13 +2821,9 @@ class PlanModelTests(TestCase):
         return json.loads(self.echo("tasks", "show", str(tid), "--json").stdout)
 
 
-class OwnerCheckTierTests(TestCase):
+class OwnerCheckTests(TestCase):
     def setUp(self):
         self.flow = load_flow()
-
-    def test_the_check_is_the_works_tier_but_at_least_middle(self):
-        self.assertEqual([self.flow.check_tier(t) for t in ("junior", "middle", "senior")],
-                         ["middle", "middle", "senior"])
 
     def test_the_owner_check_reviews_every_side_and_not_the_unit(self):
         work = {"id": 1, "title": "W", "fields": {"chain": "chain/x", "slot": "s"},
@@ -2883,22 +2849,15 @@ class WorkInputTests(TestCase):
 
 
 class FindingsModelTests(TestCase):
-    """The model that filters the findings: the tier junior, or both of the two settings, never a hidden default."""
-
-    def setUp(self):
-        self.flow = load_flow()  # the tiers: TIERS
-
-    def test_without_settings_the_tier_junior_filters(self):
-        self.assertEqual(self.flow.findings_model({}), {"backend": "codex", "model": "mini"})
-
-    def test_both_settings_override_the_tier(self):
-        got = self.flow.findings_model({"findings_agent": "script", "findings_model": "local stand pick"})
-        self.assertEqual(got, {"backend": "script", "model": "local stand pick"})
-
-    def test_one_setting_alone_is_refused(self):
-        for cfg in ({"findings_agent": "claude"}, {"findings_model": "haiku"}):
-            with self.assertRaisesRegex(self.flow.FlowError, "alone"):
-                self.flow.findings_model(cfg)
+    def test_findings_use_the_client_reply_without_tools(self):
+        flow = load_flow()
+        flow.settings = lambda: {"findings_agent_tags": ["private"], "findings_model_tag": "text"}
+        flow.tasks = mock.Mock()
+        with mock.patch.object(module("agents.client"), "call", return_value={"outcome": "done", "reply": "ok"}) as call:
+            text = flow.select_findings({"id": 1, "title": "next", "sections": []}, ["note"])
+        self.assertEqual(text, "ok")
+        config = call.call_args.args[0]
+        self.assertEqual((config["agent_tags"], config["model_tag"], config["tools"]), (["private"], "text", False))
 
 
 class ReleaseTests(TestCase):
@@ -2919,7 +2878,7 @@ class ReleaseTests(TestCase):
         self.root = Path(tmp.name).resolve() / "repo"
         self.slot = str(self.root.parent / "repo.slots" / "1")
         self.task = {"id": 5, "type": "release", "status": "done", "deps": [], "sections": [],
-                     "fields": {"slot": self.slot, "tier": "senior"}}
+                     "fields": {"slot": self.slot, "model_tag": "high"}}
         self.others, self.version_code, self.conflicts, self.pushed = [], 0, [], [True]
         self.branch, self.listed, self.head, self.settings = "release/5", ["[1, 2, 3]"], "h1", {}
         self.unmeasured = "[]"  # `tests list --unmeasured`: the tests this clone never ran
@@ -3177,7 +3136,7 @@ class ReleaseTests(TestCase):
         self.assertIn(("move", "5", "open"), self.calls)
         self.task["fields"]["retry"] = {"why": "by hand", "wait": 0}
         out = self.flow.prepare_release({"task": self.task})
-        self.assertEqual((out["agent"], out["cwd"]), ("script", self.slot))
+        self.assertEqual((out["agent_tags"], out["cwd"]), (["matt-flow"], self.slot))
         self.task["fields"]["released"] = True
         with self.assertRaises(self.flow.FlowError):
             self.flow.finish_release_again("5")
@@ -3397,8 +3356,7 @@ class MattFlowPlanTests(TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.p = testkit.Project(["matt-flow"], local={"requires": {"matt-flow": ">=1"},
-                                                      "configure": {"tasks": {"tiers": TIERS}}})
+        cls.p = testkit.Project(["matt-flow"], local={"requires": {"matt-flow": ">=1"}})
         cls.addClassCleanup(cls.p.close)
         cls.repo = cls.p.root
 
@@ -3446,7 +3404,7 @@ class MattFlowPlanTests(TestCase):
 
     def test_plan_makes_tasks_with_the_priority(self):
         plan = {"name": "p", "unit": "u", "priority": 2,
-                "tasks": [{"key": "a", "title": "A", "tier": "middle", "body": "x", "priority": 5}]}
+                "tasks": [{"key": "a", "title": "A", "model_tag": "medium", "body": "x", "priority": 5}]}
         (self.repo / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
         made = json.loads(self.run_echo("matt-flow", "plan", "plan.json").stdout)
         prio = {t["id"]: t["priority"] for t in json.loads(self.run_echo("tasks", "list", "--json").stdout)}
@@ -3455,7 +3413,7 @@ class MattFlowPlanTests(TestCase):
 
     def priorities(self, plan: dict) -> dict:
         """title -> the priority field the plan gives it (None: no field), without making any task."""
-        plan = {"unit": "u", **plan, "tasks": [{"tier": "middle", **t} for t in plan["tasks"]]}
+        plan = {"unit": "u", **plan, "tasks": [{"model_tag": "medium", **t} for t in plan["tasks"]]}
         code, err, calls = self.plan_calls(plan)
         self.assertEqual(code, 0, err)
         out = {}
@@ -3494,7 +3452,7 @@ class MattFlowPlanTests(TestCase):
     def test_plan_priority_is_checked_before_any_task_is_made(self):
         for bad in ("high", 11, True):
             code, err, calls = self.plan_calls({"name": "q", "unit": "u", "tasks": [
-                {"key": "a", "title": "A", "tier": "middle", "priority": bad}]})
+                {"key": "a", "title": "A", "model_tag": "medium", "priority": bad}]})
             self.assertEqual(code, 1)
             self.assertIn("priority must be an integer from -10 to 10", err)
             self.assertEqual(calls, [])  # refused before any task is made
@@ -3517,7 +3475,7 @@ class MattFlowKeysTests(TestCase):
 
         p = self.project(units=["matt-flow", "runner"], local={
             "requires": {"matt-flow": ">=1", "runner": ">=1"},
-            "configure": {"tasks": {"tiers": {t: {"agent": "script", "model": "local stand agent"} for t in TIERS}}}})
+        })
         api = p.api("runner")
         self.store = module("tasks.store").Store(api, scoped=False)
         self.addCleanup(self.store.close)
@@ -3525,8 +3483,6 @@ class MattFlowKeysTests(TestCase):
         self.runner.taken = []
 
     def add(self, title, type_, deps=(), **fields) -> int:
-        if type_ not in self.store.workflow.own_model:
-            fields = {"tier": "senior", **fields}
         return self.store.add(title, type_, deps=deps, fields=fields)
 
     def chain(self, name) -> tuple[int, int, int, int]:
@@ -3647,7 +3603,7 @@ class StatusReportTests(TestCase):
     def setUp(self):
         self.p = p = self.project(units=["matt-flow"], local={
             "requires": {"matt-flow": ">=1"},
-            "configure": {"pr": {"dev": "dev", "staging": "main"}, "tasks": {"tiers": TIERS}}})
+            "configure": {"pr": {"dev": "dev", "staging": "main"}}})
         p.git("remote", "add", "origin", "https://github.com/acme/demo.git")
         self.commit("echo", 1, {"README": "x\n"})
         p.git("checkout", "-q", "-b", "dev")
@@ -3674,7 +3630,7 @@ class StatusReportTests(TestCase):
         return module("versions.status").render(data), data
 
     def test_the_chain_and_the_link_hang_on_the_merge_line(self):
-        tid = int(self.echo("tasks", "add", "Do the work", "--tier", "middle").strip())
+        tid = int(self.echo("tasks", "add", "Do the work", "--model-tag", "medium").strip())
         self.echo("tasks", "field", str(tid), "chain", "chain/login")
         rel = int(self.echo("tasks", "add", "Release", "--type", "release").strip())
         lines, data = self.status()
@@ -3703,7 +3659,7 @@ class StatusReportTests(TestCase):
                       lines)
 
     def test_a_release_is_one_card_through_its_life(self):
-        self.echo("tasks", "add", "A filler", "--tier", "middle")
+        self.echo("tasks", "add", "A filler", "--model-tag", "medium")
         rel = int(self.echo("tasks", "add", "Release", "--type", "release").strip())  # id 2: not the commit's #1
         self.echo("tasks", "release", str(rel))
 

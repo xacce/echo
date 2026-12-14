@@ -85,9 +85,9 @@ class TestsRepairTests(TestCase):
         self.repair.run(12)
         (plan,) = self.plans
         self.assertEqual((plan["name"], plan["unit"]), ("repair-12", self.repair.UNIT))
-        self.assertEqual([(t["title"], t["tier"], t["tests"]) for t in plan["tasks"]],
-                         [("Fix the perma red tests of tests/a.py", "middle", ["py:a.T.x", "py:a.T.z"]),
-                          ("Fix the perma red tests of tests/b.py", "middle", ["py:b.T.y"])])
+        self.assertEqual([(t["title"], t["model_tag"], t["tests"]) for t in plan["tasks"]],
+                         [("Fix the perma red tests of tests/a.py", "medium", ["py:a.T.x", "py:a.T.z"]),
+                          ("Fix the perma red tests of tests/b.py", "medium", ["py:b.T.y"])])
         self.assertIn("- py:a.T.x (perma red since abc1234567): failed in a filler", plan["tasks"][0]["body"])
         self.assertIn(("release", "40"), self.calls)
         self.assertIn(("merge", "-q", "--ff-only", "origin/develop"), self.gits)
@@ -96,11 +96,11 @@ class TestsRepairTests(TestCase):
                                                   "released (#40)."), self.calls)
         self.assertEqual(self.calls[-1], ("move", "12", "done"))
 
-    def test_the_work_tier_is_the_task_s_field(self):
+    def test_the_work_model_tag_is_the_task_s_field(self):
         self.rows(("py:a.T.x", "tests/a.py"))
-        self.task["fields"]["work_tier"] = "senior"
+        self.task["fields"]["work_model_tag"] = "high"
         self.repair.run(12)
-        self.assertEqual(self.plans[0]["tasks"][0]["tier"], "senior")
+        self.assertEqual(self.plans[0]["tasks"][0]["model_tag"], "high")
 
     def test_nothing_to_take_no_chain_and_done(self):
         self.repair.run(12)
@@ -118,7 +118,7 @@ class TestsRepairTests(TestCase):
         self.flow.slot_for = lambda name, branch, base: Path("slot12") if (name, branch, base) == \
             ("repair12", "repair/12", "develop") else None
         out = self.repair.prepare({"task": self.task})
-        self.assertEqual(out, {"agent": "script", "model": "tests-repair session", "cwd": "slot12",
+        self.assertEqual(out, {"cwd": "slot12",
                                "input": "tests-repair"})  # the agent: the unit's own command
         self.assertIn(("field", "12", "slot", json.dumps("slot12")), self.calls)
 

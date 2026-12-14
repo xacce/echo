@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import uuid
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import common
@@ -129,3 +130,19 @@ def read_spend(db, session, since, until):
             out["cost"] = (out["cost"] or 0) + d["cost"]
         out["messages"] += 1
     return out
+
+
+def activity(inst, session) -> str | None:
+    db = Path(env(inst)["OPENCODE_DB"])
+    if not db.exists():
+        return None
+    try:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=.2)) as c:
+            rows = c.execute("SELECT time_created, data FROM session_part WHERE session_id=? AND type='tool' "
+                             "ORDER BY time_created DESC LIMIT 50", (session,)).fetchall()
+    except sqlite3.Error:
+        return None
+    times = [t for t, data in rows if json.loads(data).get("state", {}).get("status") in ("pending", "running")]
+    if not times:
+        return None
+    return datetime.fromtimestamp(min(times) / 1000, timezone.utc).isoformat(timespec="seconds")

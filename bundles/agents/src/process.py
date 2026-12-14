@@ -160,7 +160,7 @@ def running(record):
     return current == "unknown" or record["birth"] in (current, "unknown")
 
 
-def _stop_descendants(pid):
+def stop_descendants(pid):
     # A custom adapter may share our process group. Freeze the parent before finding its
     # children, recursively, so it cannot keep spawning while the tree is being stopped.
     try:
@@ -172,7 +172,7 @@ def _stop_descendants(pid):
         for row in rows.splitlines():
             child, parent = map(int, row.split())
             if parent == pid:
-                _stop_descendants(child)
+                stop_descendants(child)
     finally:
         try:
             os.kill(pid, signal.SIGKILL)
@@ -190,19 +190,48 @@ def stop(proc):
             if os.getpgid(proc.pid) == proc.pid:
                 os.killpg(proc.pid, signal.SIGKILL)
             else:
-                _stop_descendants(proc.pid)
+                stop_descendants(proc.pid)
         except ProcessLookupError:
             pass
     proc.wait()
 
 
 def guarded(argv, seconds):
-    """Run a probe under a watchdog outside the process that requested the measurement."""
+    """Run a probe or client under a watchdog tied to its parent."""
     pid = os.getpid()
     return [sys.executable, "-I", str(Path(__file__)), str(pid), birth(pid) or "unknown", str(seconds), *argv]
 
 
 def watch(parent, seconds, argv):
+    if os.name == "nt" or seconds != float("inf"):
+        return supervise(parent, seconds, argv)
+
+    # A CLI may detach from both its process group and its immediate parent.
+    # On Linux adopt such children here, in the private runner supervisor.
+    if sys.platform == "linux":
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+            raise OSError(ctypes.get_errno(), "cannot supervise detached agent processes")
+    cancelled = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: cancelled.set())
+    try:
+        return supervise(parent, seconds, argv, cancelled)
+    finally:
+        if sys.platform == "linux":
+            # Kill and reap each newly adopted generation. Never match unrelated
+            # commands by their arguments or native session name.
+            while True:
+                try:
+                    pid, _ = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if not pid:
+                    for child in Path("/proc/thread-self/children").read_text().split():
+                        stop_descendants(int(child))
+
+
+def supervise(parent, seconds, argv, cancelled=None):
     # Do not import adapter code here. The guard must survive a blocked Python
     # interpreter as well as an abrupt exit of the runner or offline client.
     deadline = time.monotonic() + seconds
@@ -210,7 +239,7 @@ def watch(parent, seconds, argv):
         argv = [sys.executable, "-I", str(Path(__file__).with_name("windows_job.py")), *argv]
     with subprocess.Popen(argv, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
                           start_new_session=os.name != "nt") as child:
-        while running(parent) and time.monotonic() < deadline:
+        while not (cancelled and cancelled.is_set()) and running(parent) and time.monotonic() < deadline:
             try:
                 code = child.wait(timeout=.2)
             except subprocess.TimeoutExpired:
@@ -222,6 +251,8 @@ def watch(parent, seconds, argv):
             child.kill()  # Closing the supervisor's last job handle kills the tree.
         else:
             try:
+                if child.poll() is None:
+                    stop_descendants(child.pid)
                 os.killpg(child.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass

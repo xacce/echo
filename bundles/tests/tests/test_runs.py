@@ -222,7 +222,7 @@ class RunTests(TestsProject, TestCase):
         self.assertIn("slower: fake:t1 moved from fast to medium (2.00s, median of 3); draft task #1: make test "
                       "fake:t1 faster", r.stdout)
         task = json.loads(self.echo("tasks", "show", "1", "--json").stdout)
-        self.assertEqual((task["status"], task["fields"]["tier"]), ("draft", "middle"))
+        self.assertEqual((task["status"], task["fields"]["model_tag"]), ("draft", "medium"))
         description = next(x["text"] for x in task["sections"] if x["name"] == "description")
         self.assertIn(f"moved from fast to medium at commit {head}", description)
         self.assertIn("fake:t1  medium (2.00s, median of 3)", self.run_tests("list").stdout)

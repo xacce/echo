@@ -14,7 +14,7 @@ A backlog item is a task labelled `backlog`: it takes no dependencies, is never 
 runner, and is closed into a chain (status `closed`, field `closed_by`) or dropped.
 Exclusion keys (exclusion.py): tasks and chains that never run at the same time; a task hands its keys
 over to a task depending on it with the same key.
-Runs (runs.py): the runner's ledger (the one runner, its runs, events, usage limits) is in this database too: one
+Runs (runs.py): the runner's ledger (the one runner, its runs, events and retry deadlines) is in this database too: one
 owner, so the hand-in, the guard against an ended run and the exclusion read it as tasks' own.
 """
 import json
@@ -52,7 +52,6 @@ CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, 
     state TEXT NOT NULL, note TEXT, finish TEXT, finish_started TEXT, spend TEXT, build TEXT);
 CREATE TABLE IF NOT EXISTS runner_events (id INTEGER PRIMARY KEY, time TEXT NOT NULL, task INTEGER, run INTEGER,
     event TEXT NOT NULL, data TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS limits (backend TEXT PRIMARY KEY, until TEXT NOT NULL, note TEXT);
 """
 START = "draft"  # a new task; outside the runner's pool
 POOL = "open"  # a task the runner may take once its dependencies are done
@@ -91,7 +90,32 @@ def priority_weight(priority: int) -> float:
     return PRIORITY_STEP ** priority
 
 
+REMOVED = {"tier", "agent", "model", "effort", "fallback"}
+FILTERS = ("agent_tags", "model_tag")
+
+
+def selection(fields: dict, *, required=True) -> dict:
+    """Only tagged instances can be requested without a model (a unit command)."""
+    for key in sorted(fields.keys() & REMOVED):
+        check_field(key, fields[key])
+    result = {k: fields[k] for k in FILTERS if k in fields}
+    for key, value in result.items():
+        check_field(key, value)
+    if required and not result.get("model_tag") and not result.get("agent_tags"):
+        raise TaskError("give --model-tag TAG (or --agent-tag TAG for a modelless command)")
+    if required:
+        result.setdefault("agent_tags", [])
+    return result
+
+
 def check_field(key: str, value) -> None:
+    if key in REMOVED:
+        raise TaskError(f"{key} was removed, use agent_tags and model_tag")
+    if key == "agent_tags" and (not isinstance(value, list) or len(value) > 32
+                                or any(not isinstance(v, str) or not v.strip() for v in value)):
+        raise TaskError("agent_tags must be a list of up to 32 non-empty strings")
+    if key == "model_tag" and (not isinstance(value, str) or not value.strip()):
+        raise TaskError("model_tag must be a non-empty string")
     problem = priority_problem(value) if key == "priority" else excl.keys_problem(value) if key == "exclusive" else None
     if problem:
         raise TaskError(problem)
@@ -110,10 +134,9 @@ class Workflow:
 
     `tasks:workflow` values: {"statuses": [...], "moves": [[from, to]], "work_fields": [...], "merge_fields": [...]};
     `*` as `from` means any status. Every unit's statuses and moves add up; tasks gives the base ones.
-    `tasks:types` values, one per type: {"type", "command", "own_model", "default_tier", "exclusive", "hand_in",
+    `tasks:types` values, one per type: {"type", "command", "agent_tags", "model_tag", "exclusive", "hand_in",
     "step", "stage", "card", "role"}. `command`: a command of the contributing unit that runs the type's steps
-    (`types` maps the type to `<unit>:<command>`). `own_model`: its steps name the agent and model, its tasks need no
-    tier. `default_tier`: given when a task of it is made with no model named. `exclusive`: the exclusion keys its
+    (`types` maps the type to `<unit>:<command>`). Selection defaults are copied onto new tasks. `exclusive`: the exclusion keys its
     tasks hold (a task's own field `exclusive` adds to them). `hand_in`: its finish knows the hand-in: its agent's
     move to done in a runner run hands the task in, done when the finish passed; any other type is moved to done by
     its agent, then its finish runs (a finish gated on the status done would pass a hand-in in work).
@@ -129,8 +152,7 @@ class Workflow:
         self.moves: set[tuple[str, str]] = set()
         self.known: dict[str, str] = {}  # every type a contribution names -> the contribution
         self.types: dict[str, str] = {}
-        self.own_model: set[str] = set()
-        self.default_tier: dict[str, str] = {}
+        self.defaults: dict[str, dict] = {}
         self.hand_in: set[str] = set()
         self.exclusive: dict[str, list[str]] = {}
         self.status_steps: dict[str, str] = {}
@@ -156,10 +178,7 @@ class Workflow:
             self.known[type_] = cid
             if d.get("command"):
                 self.types[type_] = f"{unit}:{d['command']}"
-            if d.get("own_model"):
-                self.own_model.add(type_)
-            if d.get("default_tier"):
-                self.default_tier[type_] = d["default_tier"]
+            self.defaults[type_] = selection(d, required=False)
             if d.get("hand_in"):
                 self.hand_in.add(type_)
             for k in d.get("exclusive", []):
@@ -175,6 +194,9 @@ class Workflow:
         if START not in self.statuses or POOL not in self.statuses:
             raise TaskError(f"no status {START!r} or {POOL!r}: `tasks:workflow` lost the tasks unit's own statuses "
                             "(a local `disable`?)")
+
+        for type_, tags in api.of("tasks").settings["type_tags"].items():
+            self.defaults.setdefault(type_, {}).update(tags)
 
     def check(self, old: str, new: str) -> None:
         if new not in self.statuses:
@@ -627,6 +649,8 @@ class Store:
     def add(self, title: str, type_: str = "task", labels=(), areas=(), deps=(), fields=None,
             backlog: bool = False) -> int:
         labels = list(labels)
+        if not backlog and BACKLOG not in labels:
+            fields = {**self.workflow.defaults.get(type_, {}), **(fields or {})}
         for k, v in (fields or {}).items():
             check_field(k, v)
         self._live()
@@ -666,7 +690,8 @@ class Store:
             raise TaskError(f"task {tid} is {task['status']}: a finished task spawns nothing")
         if self.is_backlog(tid):
             raise TaskError(f"task {tid} is a backlog item: it spawns nothing")
-        for k, v in (fields or {}).items():
+        fields = {**self.workflow.defaults.get(type_, {}), **(fields or {})}
+        for k, v in fields.items():
             check_field(k, v)
         live = [r for r in self.live_chains() if tid in self.members(r)]
         t = now()
@@ -1096,6 +1121,7 @@ class Store:
         ids: dict[int, int] = {}
         with self.db:
             for r in records:
+                selection(r.get("fields", {}), required=False)
                 ids[r["id"]] = self.db.execute(
                     "INSERT INTO tasks (type, title, status, created, updated) VALUES (?,?,?,?,?)",
                     (r.get("type", "task"), r["title"], r.get("status", START), r.get("created", now()),

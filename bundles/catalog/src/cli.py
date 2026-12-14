@@ -170,11 +170,11 @@ def stats(api, argv) -> int:
 def keys(api, argv) -> int:
     def b(ap):
         ap.add_argument("--all", action="store_true", help="every section, not only the changed ones")
-        ap.add_argument("--backend", default="claude")
-        ap.add_argument("--model", default="haiku")
+        ap.add_argument("--agent-tag", dest="agent_tags", action="append", default=[])
+        ap.add_argument("--model-tag", default="text")
         ap.add_argument("--parallel", type=int, default=8)
     a = _parse("keys", argv, b)
-    r = search_mod.make_keys(api, Catalog(api), a.all, a.backend, a.model, a.parallel)
+    r = search_mod.make_keys(api, Catalog(api), a.all, a.agent_tags, a.model_tag, a.parallel)
     print(json.dumps(r))
     return 1 if r["failed"] else 0
 

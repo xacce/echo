@@ -5,13 +5,13 @@ After each merge into the dev branch (merged-dev): tests the filler can pick (me
 or below REFRESH_AT on dev and no refresh task in draft, open, work or repeat (a blocked one is a failed run, not a
 person's work: it holds nothing back) -> a draft `tests-refresh`; the fast and medium tests whose measured times
 (load-adjusted medians) add up, divided by `release_parallel` (1), over FASTER_SHARE of `budget_release` and no such
-task that is not gone -> a draft "make the tests faster" (tier middle). A draft a person dropped is not made again
+task that is not gone -> a draft "make the tests faster" (model tag medium). A draft a person dropped is not made again
 for `draft_pause_hours` (24). Drafts only: a person releases them.
 
 tests-refresh (the runner calls `matt-flow step prepare`; the session is `matt-flow session`, a script agent): prepare reserves a slot on its own branch refresh/<id> at the dev branch's head. The session runs
 `tests run --task --fill` there (nothing of the branch is its own, so only the filler runs: the lowest actuality on
 dev, never very-slow, shuffled, within `budget_refresh`, 600 s); each test it lists to fix becomes a draft task
-(commit, tier middle, no chain label); the runs go to dev's actuality without decay (`tests merged refresh/ID --into
+(commit, model tag medium, no chain label); the runs go to dev's actuality without decay (`tests merged refresh/ID --into
 DEV --no-decay`: no code was merged); then the slot and the branch go and the task is done. A filler that did not run,
 or a merge of the runs that failed: blocked, the slot and branch kept (the filler is not run again then).
 matt-flow's settings: budget_refresh, budget_release, release_parallel, draft_pause_hours.
@@ -78,7 +78,7 @@ def merged_dev(api, payload: dict) -> None:
                                                   for t in listed) \
             and not paused(listed, lambda t: t["title"] == FASTER_TITLE):
         worst = sorted(quick, key=lambda t: -t["median"])[:5]
-        flow.tasks("add", FASTER_TITLE, "--tier", flow.FILLER_TIER, "--label", "tests", "--body",
+        flow.tasks("add", FASTER_TITLE, "--model-tag", flow.FILLER_MODEL_TAG, "--label", "tests", "--body",
                    f"After {chain} was merged into {dev} (commit {commit}): the {len(quick)} fast and medium tests "
                    f"take {total:.0f}s by their measured times (load-adjusted medians, one after another, divided by "
                    f"`release_parallel` = {parallel:g}), over {FASTER_SHARE:.0%} of the release budget ({budget:g}s, "
@@ -101,7 +101,7 @@ def prepare_refresh(data: dict) -> dict:
     if isinstance(cwd, str):
         return {"wait": cwd}
     flow.tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
-    return {"agent": "script", "model": flow.SESSION, "cwd": str(cwd), "input": REFRESH}
+    return {"cwd": str(cwd), "input": REFRESH}
 
 
 def run_refresh(tid: int) -> None:

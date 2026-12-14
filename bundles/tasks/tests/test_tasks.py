@@ -1,4 +1,4 @@
-"""tasks: the graph, chains, the backlog, tiers, sync, priority, exclusion keys, its points; the store is the clone's.
+"""tasks: the graph, chains, the backlog, tag defaults, sync, priority, exclusion keys, its points; the store is the clone's.
 
 Most tests call the commands in this process (`cli.main` on an api of the test project): a project's command
 through the client costs a process each, and these tests make hundreds of calls. A few go through the client."""
@@ -34,7 +34,7 @@ def before(api, payload):
 
 
 def has_model(args) -> bool:
-    return bool({"--tier", "--backlog", "backlog"} & set(args)) or any(a.startswith(("agent=", "model=")) for a in args)
+    return bool({"--model-tag", "--agent-tag", "--backlog", "backlog"} & set(args)) or any(a.startswith(("agent_tags=", "model_tag=")) for a in args)
 
 
 class Tasks:
@@ -45,7 +45,7 @@ class Tasks:
 
     def run(self, *args, scope=None, check=True, model=True):
         if args[:1] == ("add",) and model and not has_model(args):
-            args = (*args, "--tier", "middle")  # most tests are not about the model
+            args = (*args, "--model-tag", "medium")  # most tests are not about the model
         env = {k: v for k, v in os.environ.items() if k not in (SCOPE, RUN)}
         if scope is not None:
             env[SCOPE] = str(scope)
@@ -89,7 +89,7 @@ class TasksTest(TestCase):
     def test_graph_ready_and_moves(self):
         t = self.tasks()
         self.assertEqual(t.out("add", "Form", "--label", "ui", "--body", "Posts to /login."), "1")
-        t.out("add", "API", "--field", "agent=codex", "--field", "model=gpt-5", "--field", 'fallback=["claude:opus"]')
+        t.out("add", "API", "--agent-tag", "local", "--agent-tag", "work", "--model-tag", "custom")
         t.out("add", "Login", "--type", "feature", "--dep", "1", "--dep", "2")
         t.out("dep", "1", "2")
         self.assertEqual([x["id"] for x in t.js("list", "--ready")], [])  # drafts
@@ -97,7 +97,7 @@ class TasksTest(TestCase):
         self.assertEqual(t.js("show", "3")["status"], "draft")
         self.assertEqual([x["id"] for x in t.js("list", "--ready")], [2])
         s = t.js("show", "2")
-        self.assertEqual(s["fields"], {"agent": "codex", "model": "gpt-5", "fallback": ["claude:opus"]})
+        self.assertEqual(s["fields"], {"agent_tags": ["local", "work"], "model_tag": "custom"})
         self.assertEqual(s["dependents"], [1, 3])
         self.assertEqual(t.js("show", "1")["sections"][0]["text"], "Posts to /login.")
         self.assertIn("cannot move from 'open' to 'done'", t.err("move", "2", "done"))
@@ -108,106 +108,61 @@ class TasksTest(TestCase):
         self.assertEqual([e["event"] for e in t.js("log", "2")], ["created", "moved", "moved", "moved"])
         self.assertEqual(set(t.js("show", "2")["times"]), {"draft", "open", "work", "done"})
 
-    def test_a_task_needs_a_tier_or_an_agent_and_model(self):
+    def test_a_task_needs_tags_and_backlog_does_not(self):
         t = self.tasks()
-        self.assertIn("--tier junior|middle|senior", t.err("add", "No model", model=False))
-        self.assertEqual(t.js("list"), [])  # nothing was made
-        self.assertEqual(t.out("add", "Tiered", "--tier", "senior", model=False), "1")
-        self.assertEqual(t.js("show", "1")["fields"], {"tier": "senior"})
-        self.assertEqual(t.out("add", "Direct", "--field", "agent=codex", "--field", "model=gpt-5", model=False), "2")
-        self.assertEqual(t.out("backlog", "An idea"), "3")  # an item is never run: no model
-        self.assertEqual(t.out("add", "Idea", "--backlog", model=False), "4")
-
-    def test_the_agent_and_the_model_come_from_one_place(self):
-        t = self.tasks()
-        for args, why in ((("--field", "agent=codex"), "only an agent"), (("--field", "model=gpt-5"), "only a model"),
-                          (("--tier", "senior", "--field", "agent=codex"), "only an agent"),
-                          (("--tier", "senior", "--field", "model=gpt-5"), "only a model"),
-                          (("--tier", "senior", "--field", "agent=codex", "--field", "model=gpt-5"), "together")):
-            self.assertIn(why, t.err("add", "Mixed", *args, model=False))
+        self.assertIn("--model-tag", t.err("add", "No model", model=False))
         self.assertEqual(t.js("list"), [])
-
-    def test_a_fallback_names_its_own_model(self):
-        t = self.tasks()
-        for fb in ('["claude"]', '[{"agent": "claude"}]'):
-            self.assertIn("agent:model", t.err("add", "F", "--field", "fallback=" + fb))
-        self.assertEqual(t.out("add", "F", "--field", 'fallback=["claude:sonnet", {"agent": "codex", "model": "x"}]'),
-                         "1")
+        self.assertEqual(t.out("add", "Tagged", "--model-tag", "high"), "1")
+        self.assertEqual(t.js("show", "1")["fields"], {"agent_tags": [], "model_tag": "high"})
+        self.assertEqual(t.out("add", "Command", "--agent-tag", "unit"), "2")
+        self.assertEqual(t.out("backlog", "An idea"), "3")
+        self.assertEqual(t.out("add", "Idea", "--backlog", model=False), "4")
 
     def test_release_refuses_a_task_without_a_model_and_moves_none(self):
         t = self.tasks()
         t.out("add", "Fine")
-        t.out("add", "Lost its tier", "--dep", "1")
-        t.out("field", "2", "tier", "--remove")  # made before tiers, or the tier was taken away
+        t.out("add", "Lost its tag", "--dep", "1")
+        t.out("field", "2", "model_tag", "--remove")
         self.assertIn("task #2 cannot be released", t.err("release", "2"))
         self.assertEqual([t.js("show", str(i))["status"] for i in (1, 2)], ["draft", "draft"])  # none moved
-        t.out("field", "2", "tier", "junior")
+        t.out("field", "2", "model_tag", "low")
         self.assertEqual(t.js("release", "2"), [1, 2])
 
-    def test_a_field_tier_is_one_of_three(self):
+    def test_old_fields_and_commands_are_refused(self):
         t = self.tasks()
         t.out("add", "A")
-        self.assertIn("unknown tier", t.err("field", "1", "tier", "banana"))
-        t.out("field", "1", "tier", "senior")
-        self.assertEqual(t.run("add", "X", "--tier", "genius", check=False, model=False).returncode, 2)  # argparse
+        for key in ("tier", "agent", "model", "fallback", "effort"):
+            self.assertIn("removed", t.err("add", "B", "--field", key + "=old"))
+            self.assertIn("removed", t.err("field", "1", key, "old"))
+        self.assertNotEqual(t.run("add", "B", "--tier", "middle", check=False).returncode, 0)
+        self.assertNotEqual(t.run("tier-missing", "middle", check=False).returncode, 0)
 
-    def test_the_tiers_are_a_setting_the_project_gives(self):
-        tiers = {"junior": {"agent": "codex", "model": "mini"}, "middle": {"agent": "claude", "model": "sonnet"},
-                 "senior": {"agent": "claude", "model": "opus", "effort": "high"}}
-        p = self.project(units=["tasks"], local={"requires": {"tasks": ">=1"}, "configure": {"tasks": {"tiers": tiers}}})
-        tiers_ = module("tasks.tiers")
-        self.assertEqual(tiers_.resolve(p.api("tasks"), "junior"), {"agent": "codex", "model": "mini"})
-        self.assertEqual(tiers_.resolve(p.api("tasks"), "senior")["effort"], "high")
-        for bad, why in (({"junior": tiers["junior"]}, "middle"),
-                         ({**tiers, "junior": {"agent": "claude"}}, "model")):
-            p = self.project(units=["tasks"], local={"requires": {"tasks": ">=1"}, "configure": {"tasks": {"tiers": bad}}})
-            r = p.run("tasks", "add", "X", "--tier", "junior")
-            self.assertNotEqual(r.returncode, 0, r.stdout)
-            self.assertIn(why, r.stderr)
+    def test_tags_are_validated_for_creation_and_changes(self):
+        t = self.tasks()
+        t.out("add", "A")
+        for key, value in (("agent_tags", "work"), ("agent_tags", '[""]'), ("model_tag", "[]"),
+                           ("model_tag", "  "), ("agent_tags", json.dumps(["local"] * 33))):
+            self.assertIn(key, t.err("add", "B", "--field", f"{key}={value}"))
+            self.assertIn(key, t.err("field", "1", key, value))
 
-    def test_a_type_with_its_own_model_needs_no_tier(self):
-        t = self.tasks(local=types({"type": "tests", "own_model": True}))
-        self.assertEqual(t.out("add", "Tests", "--type", "tests", model=False), "1")
-        self.assertEqual(t.js("release", "1"), [1])
-        self.assertIn("a task needs a model", t.err("add", "Plain", model=False))
-
-    def test_a_type_s_default_tier_is_given_when_no_model_is_named(self):
-        t = self.tasks(local=types({"type": "release", "default_tier": "senior"}))
+    def test_type_defaults_project_defaults_and_explicit_tags(self):
+        local = types({"type": "release", "agent_tags": ["local"], "model_tag": "high"},
+                      {"type": "tests", "agent_tags": ["run-tests"]})
+        local["configure"] = {"tasks": {"type_tags": {"release": {"model_tag": "review"}}}}
+        t = self.tasks(local=local)
         t.out("add", "Release", "--type", "release", model=False)
-        t.out("add", "Cheap release", "--type", "release", "--tier", "middle", model=False)
-        t.out("add", "Direct", "--type", "release", "--field", "agent=codex", "--field", "model=gpt-5", model=False)
-        self.assertEqual([t.js("show", str(i))["fields"] for i in (1, 2, 3)],
-                         [{"tier": "senior"}, {"tier": "middle"}, {"agent": "codex", "model": "gpt-5"}])
-        self.assertIn("a task needs a model", t.err("add", "Plain", model=False))
+        t.out("add", "Cheap release", "--type", "release", "--model-tag", "medium")
+        t.out("add", "Tests", "--type", "tests", model=False)
+        t.out("spawn", "1", "Other", "--type", "release", "--agent-tag", "other")
+        self.assertEqual([t.js("show", str(i))["fields"] for i in range(1, 5)],
+                         [{"agent_tags": ["local"], "model_tag": "review"},
+                          {"agent_tags": ["local"], "model_tag": "medium"},
+                          {"agent_tags": ["run-tests"]},
+                          {"agent_tags": ["other"], "model_tag": "review"}])
 
     def test_a_type_belongs_to_one_unit(self):
         t = self.tasks(local=types({"type": "task"}))
         self.assertIn("one unit owns a type", t.err("list"))
-
-    def test_tier_missing_gives_a_tier_to_old_tasks_only(self):
-        t = self.tasks(local=types({"type": "tests", "own_model": True}))
-        t.out("add", "Old", "--tier", "senior")
-        t.out("field", "1", "tier", "--remove")  # as if made before tiers
-        t.out("add", "Own pair", "--field", "agent=codex", "--field", "model=gpt-5")
-        t.out("add", "New", "--tier", "junior")
-        t.out("add", "Own model type", "--type", "tests", model=False)
-        t.out("backlog", "An idea")
-        self.assertEqual(t.js("tier-missing", "middle"), [1])
-        self.assertEqual([t.js("show", str(i))["fields"].get("tier") for i in (1, 2, 3, 4, 5)],
-                         ["middle", None, "junior", None, None])
-        self.assertEqual(t.js("tier-missing", "middle"), [])  # nothing left to give
-
-    def test_tier_missing_lists_the_tasks_with_a_bare_fallback_agent(self):
-        t = self.tasks()
-        t.out("add", "Old", "--tier", "junior")
-        t.out("field", "1", "fallback", json.dumps(["codex"]))  # as made before a fallback named its model
-        t.out("add", "Fine", "--tier", "junior", "--field", "fallback=" + json.dumps(["codex:gpt-5"]))
-        t.out("add", "Dict", "--tier", "junior")
-        t.out("field", "3", "fallback", json.dumps([{"agent": "codex"}]))
-        text = t.out("tier-missing", "middle")
-        self.assertIn("every task has a model already", text)
-        self.assertIn("without a model", text)
-        self.assertTrue(text.endswith("#1 #3"), text)  # the ones to fix by hand, at once
 
     def test_sections_open_at_a_status(self):
         t = self.tasks()
@@ -314,23 +269,23 @@ class TasksTest(TestCase):
         t.out("add", "Elsewhere")
         t.out("release", "3")
         t.out("chain", "3", "exclusive", "dev")
-        self.assertIn("you work on task 3", t.err("spawn", "2", "x", "--tier", "junior", scope=3))
-        self.assertIn("--tier", t.err("spawn", "2", "x"))  # a task with no model refused
-        r = t.js("spawn", "2", "Resolve", "--tier", "senior", "--body", "what is left", scope=2)  # static: allowed
+        self.assertIn("you work on task 3", t.err("spawn", "2", "x", "--model-tag", "low", scope=3))
+        self.assertIn("--model-tag", t.err("spawn", "2", "x"))  # a task with no model refused
+        r = t.js("spawn", "2", "Resolve", "--model-tag", "high", "--body", "what is left", scope=2)  # static: allowed
         self.assertEqual(r, {"id": 5, "status": "open"})
         new = t.js("show", "5")
-        self.assertEqual((new["deps"], new["fields"]["tier"]), ([2], "senior"))
+        self.assertEqual((new["deps"], new["fields"]["model_tag"]), ([2], "high"))
         self.assertEqual(t.js("show", "3")["deps"], [5])  # what waited for 2 waits for the new one
         t.out("field", "5", "k", "v", scope=2)  # the spawner's own
         self.assertEqual([e["event"] for e in t.js("log", "2")][-1], "spawned")
         t.out("chain", "3", "suspend")
-        self.assertEqual(t.js("spawn", "3", "Tail", "--tier", "junior"), {"id": 6, "status": "open"})
+        self.assertEqual(t.js("spawn", "3", "Tail", "--model-tag", "low"), {"id": 6, "status": "open"})
         self.assertEqual([(c["root"], c["mode"], c["suspended"]) for c in t.js("chains")], [(6, "static", True)])
         self.assertEqual(t.js("chain", "6", "exclusive")["keys"], ["dev"])
         self.assertIn("6", [str(x) for x in t.js("show", "1")["suspended"]])
-        self.assertEqual(t.js("spawn", "4", "Draft one", "--tier", "junior"), {"id": 7, "status": "draft"})
+        self.assertEqual(t.js("spawn", "4", "Draft one", "--model-tag", "low"), {"id": 7, "status": "draft"})
         t.out("move", "4", "dropped", "--reason", "no")
-        self.assertIn("finished task spawns nothing", t.err("spawn", "4", "x", "--tier", "junior"))
+        self.assertIn("finished task spawns nothing", t.err("spawn", "4", "x", "--model-tag", "low"))
 
     def test_suspend_and_resume_a_chain(self):
         t = self.tasks()
@@ -421,7 +376,7 @@ class TasksTest(TestCase):
 
     def synced(self) -> Tasks:
         """A workflow that gives the type sync its steps (matt-flow does)."""
-        return self.tasks(local=types({"type": "sync", "command": "sync", "own_model": True}))
+        return self.tasks(local=types({"type": "sync", "command": "sync", "agent_tags": ["sync"]}))
 
     def test_a_sync_reads_the_tasks_of_the_chain_it_syncs(self):
         """Its prompt sends it to `tasks show ID` for each task branch it merges: those tasks are in its scope."""
@@ -845,8 +800,8 @@ class TasksTest(TestCase):
         t = self.tasks()
         st = store_.Store(t.api)
         self.addCleanup(st.close)
-        x = st.add("X", "task", fields={"tier": "middle"})
-        st.add("Root", "task", deps=[x], fields={"tier": "middle"})
+        x = st.add("X", "task", fields={"model_tag": "medium"})
+        st.add("Root", "task", deps=[x], fields={"model_tag": "medium"})
         with self.assertRaisesRegex(store_.TaskError, "heads no chain"):
             st.exclusive(x, ["db"])
         with self.assertRaisesRegex(store_.TaskError, "heads no chain"):
@@ -894,12 +849,12 @@ class TasksTest(TestCase):
 class ThroughTheClientTest(TestCase):
     def test_the_command_path_worktrees_and_any_language(self):
         p = self.project(units=["tasks"])
-        r = p.run("tasks", "add", "Задача ë 🤖", "--tier", "middle", env={"PYTHONIOENCODING": ""})
+        r = p.run("tasks", "add", "Задача ë 🤖", "--model-tag", "medium", env={"PYTHONIOENCODING": ""})
         self.assertEqual(r.stdout.strip(), "1", r.stderr)
         self.assertIn("#1 [draft] Задача ë 🤖", p.run("tasks", "show", "1", env={"PYTHONIOENCODING": ""}).stdout)
         wt = p.tmp / "wt"
         p.git("worktree", "add", "-q", "--detach", str(wt))
-        self.assertEqual(p.run("tasks", "add", "B", "--tier", "middle", cwd=wt).stdout.strip(), "2")
+        self.assertEqual(p.run("tasks", "add", "B", "--model-tag", "medium", cwd=wt).stdout.strip(), "2")
         self.assertEqual([x["title"] for x in json.loads(p.run("tasks", "list", "--json").stdout)],
                          ["Задача ë 🤖", "B"])
         self.assertEqual(p.git("status", "--porcelain"), "")  # the store is the clone's, out of git

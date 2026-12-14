@@ -3,7 +3,7 @@
 `agents:context` (call): what every unit puts in front of an agent (catalog: the index). `agents session` prints
 it: the SessionStart hook of Claude Code and Codex runs it, through a launcher that finds the project's client from
 CLAUDE_PROJECT_DIR or the cwd and never fails. A codex or opencode task gets the same text on top of its prompt
-(`run.prompt_index`).
+(`adapters.common.prompt`).
 
 `core:sync`: one fixed line in CLAUDE.md and AGENTS.md (for an agent with no hook), the hook in
 `.claude/settings.local.json` (and `.codex/hooks.json` where the project has `.codex/`), and the files of the

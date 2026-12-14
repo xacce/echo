@@ -1,5 +1,5 @@
 """core:import of tasks: echo 1's task database (`tasks/tasks.db`: tasks, chains, runs, the runner's events) into the
-clone's store, ids kept, and the model tiers and type agents of config.json. echo 1's runner must be stopped and no
+clone's store, ids kept, without importing model settings. echo 1's runner must be stopped and no
 run unfinished: a live one would go on writing the old database. The runner's row is not carried (echo 2's runner
 takes its place anew); a chain started under echo 1 has no build (it runs on the project's pin)."""
 import sqlite3
@@ -8,13 +8,11 @@ from pathlib import Path
 from .runs import DEAD_AFTER, ago
 from .store import GONE, Store
 
-UNUSED = ("segments", "segment_tasks")  # echo 1 tables no code read
+UNUSED = ("segments", "segment_tasks", "limits")  # echo 1 tables no code read
 
 
 def take(api, payload: dict) -> dict:
     v1 = Path(payload["v1"])
-    cfg = api.echo1_config(v1)
-    configure = {k: cfg[k] for k in ("tiers", "type_agents") if k in cfg}
     src = v1 / "tasks" / "tasks.db"
     if src.is_file():
         _quiet(api, src)
@@ -37,9 +35,7 @@ def take(api, payload: dict) -> dict:
                     "GROUP BY type ORDER BY type", GONE):
                 if t not in wf.known:
                     notes.append(f"type {t}: {n} tasks ({live} not finished), no unit gives it here")
-    return {"configure": {"tasks": configure} if configure else {},
-            "took": ["tasks/tasks.db", "tasks/.gitignore", "tasks/tasks.db-wal", "tasks/tasks.db-shm", "config.json:tiers",
-                     "config.json:type_agents"], "notes": notes}
+    return {"configure": {}, "took": ["tasks/tasks.db", "tasks/.gitignore", "tasks/tasks.db-wal", "tasks/tasks.db-shm"], "notes": notes}
 
 
 def _quiet(api, src: Path) -> None:

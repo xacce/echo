@@ -1,5 +1,4 @@
-"""tasks' core:import: echo 1's task database into the clone's store with ids kept, its tiers and type agents into
-the settings; a live echo 1 runner or an unfinished run refuses."""
+"""tasks' core:import: echo 1's task database into the clone's store with ids kept. a live echo 1 runner or an unfinished run refuses."""
 import json
 import sqlite3
 
@@ -45,8 +44,8 @@ class Echo1Test(TestCase):
         self.assertIn("1 rows of echo 1's unused table segments not carried", r.stdout)
         self.assertIn("type old-type: 1 tasks (1 not finished), no unit gives it here", r.stdout)
         self.assertNotIn("not carried: tasks", r.stdout)
-        self.assertNotIn("not carried: config.json", r.stdout)
-        self.assertEqual(p.local_doc()["configure"]["tasks"], {"tiers": TIERS, "type_agents": {"task": "senior"}})
+        self.assertIn("not carried: config.json", r.stdout)
+        self.assertNotIn("tasks", p.local_doc().get("configure", {}))
         c = sqlite3.connect(p.root / ".git" / "echo" / "data" / "tasks" / "tasks" / "tasks.db")
         self.assertEqual(c.execute("SELECT id, status FROM tasks ORDER BY id").fetchall(),
                          [(7, "done"), (9, "draft"), (12, "open")])

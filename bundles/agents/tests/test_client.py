@@ -128,6 +128,23 @@ class Calls(TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return [json.loads(line) for line in r.stdout.splitlines()]
 
+    def test_machine_can_use_default_model_tags_and_empty_models_explain_the_fix(self):
+        instance = {"type": "claude", "home": str(self.p.home)}
+        self.settings.write_text(json.dumps({"agents": {"instances": {"a": instance}}}), encoding="utf-8")
+        defaults = registry.Registry(self.p.api("agents")).models
+        self.assertTrue({"high", "medium", "low"} <= {tag for model in defaults.values() for tag in model["tags"]})
+        api = self.configure({"work": self.instance("work")}, {})
+        with self.assertRaisesRegex(ValueError, "empty agents.models.*example.*runs_on"):
+            registry.Registry(api)
+
+    def test_batch_can_share_one_instance_and_keeps_job_order(self):
+        api = self.configure({"only": self.instance("a", 1)})
+        jobs = [dict(self.config, id=str(i)) for i in range(3)]
+        jobs.append(dict(self.config, id="absent", model_tag="absent"))
+        results, _ = client.batch(api, jobs, parallel=3)
+        self.assertEqual([(r["id"], r["outcome"]) for r in results],
+                         [("0", "done"), ("1", "done"), ("2", "done"), ("absent", "no_candidate")])
+
     def test_hard_filters_order_and_resume(self):
         instances = {"partial": dict(self.instance("a", 1), tags=["local"]),
                      "unknown": dict(self.instance("b"), priority=1),

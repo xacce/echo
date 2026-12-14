@@ -10,25 +10,22 @@ import os
 import random
 import subprocess
 import sys
-import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from echo_ext.agents import run as agents
+from echo_ext.agents import client
 from echo_ext.problems import problems
 from echo_ext.studio.beacon import Beacon
 from echo_ext.tasks.events import move
 from echo_ext.tasks.runs import Runs, ago
-from echo_ext.tasks.store import POOL, RUN_ENV, SCOPE_ENV, Store, TaskError, now, priority_of, priority_weight
-from echo_ext.tasks.tiers import fallbacks, for_type, pair, resolve, type_agents
+from echo_ext.tasks.store import (POOL, RUN_ENV, SCOPE_ENV, Store, TaskError, now, priority_of, priority_weight,
+                                  selection)
 
-from . import procs
 from .services import Services
 
 WAITS = "(the task waits"  # in the problem of a task that has no model: closed when it has one
-TTL_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"  # claude's prompt cache: 5m or 1h
 CLIENT = "python _echo/client/echo.py"
 MESSAGES = {
     "restarted": "Your previous run stopped unfinished (the runner restarted). Look at what was done and continue "
@@ -46,9 +43,11 @@ class Active:
     rid: int
     task: int
     proc: subprocess.Popen
-    out: object
     job: dict
-    agents_left: list = field(default_factory=list)  # fallbacks not yet tried
+    output: Path
+    message: str
+    prepared: dict
+    announced: bool = False
     handed: float | None = None  # when the runner saw the agent hand the task in
 
 
@@ -62,31 +61,6 @@ class Finishing:
     out: object
     log: Path
     began: float = field(default_factory=time.time)
-
-
-def agent_chain(api, task: dict, chosen: dict) -> list[dict]:
-    """Preferred agent then fallbacks: [{"backend", "model", "effort"}]. The first agent and model: what `prepare`
-    names, else the task's fields `agent` and `model`, else the agent its type has (tasks' `type_agents`), else the
-    model of the task's `tier` (tasks' `tiers`); an agent without a model, a model without an agent, or none of them
-    is an error: a pair is never mixed from two places. The effort: `prepare`'s, else the task's field `effort`, else
-    the type's or the tier's. Task field `fallback` (each "agent:model" or {"agent", "model", "effort"}) as before."""
-    f = task["fields"]
-    base: dict = {}
-    try:
-        given = pair(chosen) or pair(f)
-        if given is None:
-            base = for_type(api, str(task.get("type") or "")) or {}
-            if not base and not f.get("tier"):
-                raise TaskError(f"it has no tier and no agent and model: `{CLIENT} tasks field {task['id']} tier "
-                                f"middle`")
-            base = base or resolve(api, str(f["tier"]))
-            given = base["agent"], base["model"]
-        rest = fallbacks(f)
-    except TaskError as e:
-        raise TaskError(f"task #{task['id']}: {e}") from None
-    out = [{"backend": given[0], "model": given[1],
-            "effort": chosen.get("effort") or f.get("effort") or base.get("effort")}]
-    return out + [{"backend": fb["agent"], "model": fb["model"], "effort": fb["effort"]} for fb in rest]
 
 
 def ttl_of(task: dict, chosen: dict, cfg: dict) -> str:
@@ -137,16 +111,20 @@ def pick_ready(ready: list[dict], rng: random.Random) -> dict:
     return next(t for t in ready if priority_of(t["fields"]) == level)
 
 
-def record_spend(runs: Runs, rid: int) -> None:
-    """What the run's agent spent (agents' `spend`: tokens, cost) into the run's `spend`, as JSON; nothing when the
-    backend tells nothing. Never fails the run: a source that cannot be read leaves its error."""
-    r = runs.run(rid)
+def read_client(path: Path) -> dict:
+    """The last complete line is either the running session or the final client result."""
     try:
-        spent = agents.spend(r["backend"] or "", r["session"], r["chat"], r["started"])
-    except Exception as e:  # noqa: BLE001 - a transcript or a database of another version: the run stands
-        spent = {"error": f"{type(e).__name__}: {e}"[:300]}
-    if spent is not None:
-        runs.update_run(rid, spend=json.dumps(spent))
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return {}
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+            if isinstance(row, dict) and "instance" in row:
+                return row
+        except ValueError:
+            continue
+    return {}
 
 
 class Runner:
@@ -163,7 +141,8 @@ class Runner:
         self.waiting: dict[int, tuple[str, float]] = {}  # task -> (why its prepare asked to wait, when)
         self.retries: dict[int, int] = {}  # task -> network errors in a row
         self.excluded: dict[int, str] = {}  # task -> why it waits for an exclusion key (said once in the log)
-        self.kills: dict[str, threading.Thread] = {}  # session -> the lookup killing its processes (procs)
+        self.prepared: dict[int, dict] = {}  # never persist the environment a step supplied
+        self.deadlines: dict[int, float] = {}  # broker free_at, or the next check if unknown
         self.last_prune = 0.0
         self.started = None
         self.services = Services(api, self.logs, self.event)
@@ -227,57 +206,51 @@ class Runner:
 
     def launch(self, tid: int, message: str = "", resume: bool = False) -> bool:
         """Prepares and starts the task's agent; False when `prepare` asked to wait (nothing changed)."""
+        self.deadlines.pop(tid, None)  # admission delay elapsed, prepare can set its own wait again
         task = self.store.get(tid)
         deps = [self.store.get(d) for d in task["deps"]]
         last = self.runs.last_run(tid)
-        limits = self.runs.limits()
-        # Its session goes on only where the backend still holds it and is not limited; else a fresh session, and
-        # prepare hears so (it gives the whole input, not only what a resume needs).
-        going_on = bool(resume and last and last["session"] and last["backend"] in agents.SESSION_BACKENDS
-                        and last["backend"] not in limits
-                        and agents.resumable(last["backend"], last["session"], last["chat"]))
-        code, out = self.step(task, "prepare", {"task": task, "deps": deps, "message": message,
-                                                "resume": going_on, "attempt": self.runs.count(tid, "ended") + 1})
-        if code != 0:
-            self.step_failed(task, "prepare", out)
-            self.block(tid, f"prepare failed: {out[-500:]}")
-            return True
-        chosen = json.loads(out) if out else {}
+        going_on = bool(resume and last and last["session"] and
+                        bool(last["model"]) == bool(task["fields"].get("model_tag")))
+        # Admission can fail after a step booked a slot or spawned work. Retry the call,
+        # not those side effects. An explicit task edit can still correct its tags.
+        chosen = self.prepared.get(tid)
+        if chosen is None:
+            code, out = self.step(task, "prepare", {"task": task, "deps": deps, "message": message,
+                                                    "resume": going_on, "attempt": self.runs.count(tid, "ended") + 1})
+            if code != 0:
+                self.step_failed(task, "prepare", out)
+                self.block(tid, f"prepare failed: {out[-500:]}")
+                return True
+            chosen = json.loads(out) if out else {}
         if chosen.get("wait"):
             return self.wait(tid, chosen["wait"])
         if chosen.get("block"):  # the step found the task cannot go on: the task's matter, not echo's failure
             self.block(tid, str(chosen["block"])[-500:])
             return True
         try:
-            chain = agent_chain(self.api, task, chosen)
+            request = selection(chosen, required=False)
+            filters = selection(request or task["fields"])
+            if going_on and bool(filters.get("model_tag")) != bool(last["model"]):
+                going_on = False
         except TaskError as e:  # nothing wrong with the task's work: it waits, open, until someone fixes the model
-            text = f"{e} {WAITS}; `{CLIENT} tasks show {tid}`)"
+            text = f"task #{tid}: {e} {WAITS}; `{CLIENT} tasks show {tid}`)"
             if not any(p["task"] == tid and p["text"] == text for p in problems.items(self.api)):
                 problems.add(self.api, text, source="runner", task=tid)  # once, also across restarts
             return self.wait(tid, str(e))
         for p in problems.items(self.api):  # the task has its model now: its waiting problem is over
             if p["task"] == tid and p["source"] == "runner" and WAITS in p["text"]:
                 problems.close(self.api, [p["id"]])
-        if going_on:
-            self.waiting.pop(tid, None)
-            self.check_ttl(task, chosen, last)
-            chain[0] = {"backend": last["backend"], "model": last["model"], "effort": chain[0]["effort"]}
-            self.start(task, chain, chosen, message, resume_session=last["session"],
-                       cwd=chosen.get("cwd") or last["cwd"])
-            return True
-        # A fresh session: the last one is on a limited backend, or its backend holds it no more.
-        free = [a for a in chain if a["backend"] not in limits]
-        if not free:
-            b = last["backend"] if resume and last and last["backend"] in limits else chain[0]["backend"]
-            return self.wait(tid, f"{b}: usage limit until {limits[b]}")
+        self.prepared.pop(tid, None)
         self.waiting.pop(tid, None)
-        prefix = (message + "\n\n---\n\n") if message else ""
-        self.start(task, free, chosen, "", prompt=prefix + (chosen.get("input") or default_input(task)))
+        if going_on and last["state"] != "no_candidate":
+            self.check_ttl(task, chosen, last)
+        self.start(task, filters, chosen, message, last if going_on else None)
         return True
 
     def check_ttl(self, task: dict, chosen: dict, last: dict) -> None:
         """A session resumed after its prompt cache expired pays its whole context again: a red flag."""
-        if last["backend"] == "script":
+        if not last["model"]:
             return
         ttl = ttl_of(task, chosen, self.cfg)
         files = [Path(p) for p in (last["chat"], last["log"]) if p and Path(p).exists()]
@@ -296,60 +269,53 @@ class Runner:
         self.waiting[tid] = (why, time.time())
         return False
 
-    def start(self, task: dict, chain: list[dict], chosen: dict, message: str, prompt: str = "",
-              resume_session: str | None = None, cwd: str | None = None) -> None:
+    def start(self, task: dict, filters: dict, chosen: dict, message: str, last: dict | None) -> None:
         tid = task["id"]
-        a, rest = chain[0], chain[1:]
         build = self.store.chain_build(tid)
         try:
-            self.api.env(build)  # the chain's set is still there: an agent never runs on another one silently
+            self.api.env(build)
         except self.api.EchoError as e:
             self.block(tid, f"the chain's set cannot run: {e}")
             return
-        cwd = cwd or chosen.get("cwd") or str(self.root)
-        session = None if resume_session else agents.new_session(a["backend"])
-        rid = self.runs.add_run(tid, backend=a["backend"], model=a["model"], cwd=cwd,
-                                build=build or str(self.api.set.path))
-        self.store.mark_started(tid, rid)  # its exclusion keys are held from now on, across restarts
+        cwd = chosen.get("cwd") or (last and last["cwd"]) or str(self.root)
+        session = last["session"] if last else None
+        rid = self.runs.add_run(tid, cwd=cwd, session=session, build=build or str(self.api.set.path),
+                                backend=last["backend"] if last else None, model=last["model"] if last else None)
+        self.store.mark_started(tid, rid)
         log = self.logs / f"{rid}.log"
-        prompt_file = self.logs / f"{rid}.prompt.md"
-        prompt_file.write_text(prompt or message, encoding="utf-8")
-        job = {"backend": a["backend"], "model": a["model"], "effort": a["effort"], "prompt_file": str(prompt_file),
-               "message": message if resume_session else "", "cwd": cwd, "log": str(log), "session": session,
-               "resume": resume_session, "job": chosen.get("job") or "task", "build": build,
+        prompt_file = log.with_suffix(".prompt.md")
+        output = log.with_suffix(".client.jsonl")
+        prefix = (message + "\n\n---\n\n") if message else ""
+        prompt = message if last else prefix + (chosen.get("input") or default_input(task))
+        prompt_file.write_text(prompt, encoding="utf-8")
+        job = {**filters, "task": tid, "prompt_file": str(prompt_file), "message": message if last else "",
+               "cwd": cwd, "log": str(log), "session": session, "job": chosen.get("job") or "task",
+               "tools": chosen.get("tools", True), "build": build, "ttl": ttl_of(task, chosen, self.cfg),
                "env": {**chosen.get("env", {}), SCOPE_ENV: str(tid), RUN_ENV: str(rid)}}
-        if a["backend"] == "claude":
-            job["env"].setdefault(TTL_ENV, ttl_of(task, chosen, self.cfg))
-        if resume_session and resume_session in self.kills:  # its lookup would find the resumed agent and kill it
-            self.kills.pop(resume_session).join()
-        out = open(log, "w", encoding="utf-8", errors="replace")
-        proc = agents.start(self.api, job, out)
-        chat = agents.chat_file(job)
-        sid = resume_session or session
-        self.runs.update_run(rid, session=sid, chat=str(chat) if chat else None, log=str(log),
-                             pid=proc.pid if proc else None)
-        if sid:
-            self.store.field(tid, "session", sid)
-        if proc is None:
-            out.close()
-            self.runs.end_run(rid, "failed", agents.MISSING_CODE, f"{a['backend']}: not found")
-            self.event("agent-missing", tid, rid, backend=a["backend"])
-            self.next_agent(task, rest, chosen, prompt, message)
-            return
-        self.active[rid] = Active(rid, tid, proc, out, job, rest)
-        self.event("started", tid, rid, backend=a["backend"], model=a["model"], session=sid,
-                   resume="yes" if resume_session else "")
+        self.runs.update_run(rid, log=str(log), chat=str(log))
+        with output.open("w", encoding="utf-8") as out:
+            try:
+                proc = client.start(self.api, job, out)
+            except (OSError, self.api.EchoError) as e:
+                self.runs.end_run(rid, "failed", 1, str(e))
+                self.block(tid, f"cannot start agent client: {e}")
+                return
+        self.runs.update_run(rid, pid=proc.pid)
+        self.active[rid] = Active(rid, tid, proc, job, output, message, chosen)
+        self.event("started", tid, rid, **filters, session=session)
 
-    def next_agent(self, task: dict, rest: list[dict], chosen: dict, prompt: str, message: str) -> None:
-        if not rest:
-            self.block(task["id"], "no agent could run the task (see the runner log)")
-            return
-        self.event("fallback", task["id"], backend=rest[0]["backend"])
-        full = prompt or ((message + "\n\n---\n\n") if message else "") + (chosen.get("input") or default_input(task))
-        self.start(task, rest, chosen, "", prompt=full)
+    def defer(self, tid: int, state: str, until: str | None, message: str) -> None:
+        if until:
+            self.deadlines[tid] = datetime.fromisoformat(until.replace("Z", "+00:00")).timestamp()
+        else:
+            self.deadlines[tid] = time.time() + self.cfg["wait_seconds"]
+        self.wait(tid, state + (f" until {until}" if until else " (release time unknown)"))
+        self.pending.append((tid, message))
 
     def resting(self, tid: int) -> bool:
         """The task's prepare asked to wait a moment ago: do not ask again yet."""
+        if tid in self.deadlines:
+            return time.time() < self.deadlines[tid]
         w = self.waiting.get(tid)
         return w is not None and time.time() - w[1] < self.cfg["wait_seconds"]
 
@@ -388,6 +354,11 @@ class Runner:
         while free > 0 and self.pending:
             tid, msg = self.pending.pop(0)
             stopped = tid in held or tid in self.store.suspended_tasks()  # asked again: a suspend may have come meanwhile
+            if self.store.get(tid)["status"] != "work":
+                self.deadlines.pop(tid, None)
+                self.prepared.pop(tid, None)
+                self.waiting.pop(tid, None)
+                continue
             if tid in busy or stopped:
                 if stopped or self.resting(tid) or tid in running:
                     later.append((tid, msg))
@@ -441,37 +412,35 @@ class Runner:
 
     # --- watching ---
 
-    def learn_session(self, a: Active) -> None:
-        """codex picks its session id itself and prints it in the log: kept on the run and the task once seen."""
-        if a.job.get("session") or a.job.get("resume"):
+    def learn_session(self, tid: int, rid: int, result: dict) -> None:
+        if not result.get("instance"):
             return
-        sid = agents.session_of(a.job)
-        if sid:
-            a.job["session"] = sid
-            chat = agents.chat_file(a.job)
-            self.runs.update_run(a.rid, session=sid, chat=str(chat) if chat else None)
-            self.store.field(a.task, "session", sid)
+        sid = result.get("session")
+        self.runs.update_run(rid, backend=result["instance"], model=result["model"], session=sid, log=result["log"])
+        if sid and self.store.get(tid)["fields"].get("session") != sid:
+            self.store.field(tid, "session", sid)
 
     def stuck(self, a: Active) -> str | None:
         run = self.runs.run(a.rid)
-        if run["chat"] and run["chat"] == a.job["log"]:
-            fresh = agents.chat_file(a.job)  # a transcript can appear after the start
-            if fresh and str(fresh) != run["chat"] and fresh.exists():
-                self.runs.update_run(a.rid, chat=str(fresh))
-                run = self.runs.run(a.rid)
-        chat = Path(run["chat"] or a.job["log"])
-        since_cmd = agents.running_command(chat, a.job["backend"], run["session"])
+        transcript, since_cmd = client.activity(self.api, a.task, run["session"])
+        if transcript and transcript != run["chat"]:
+            self.runs.update_run(a.rid, chat=transcript)
+        chat = Path(transcript or a.job["log"])
         if since_cmd:
             hours = ago(since_cmd) / 3600
             return f"one command has run for {hours:.1f} h" if hours > self.cfg["command_hours"] else None
-        activity = min(ago(run["started"]), *(time.time() - p.stat().st_mtime for p in {chat, Path(a.job["log"])}
-                                              if p.exists()))
+        activity = min([ago(run["started"])] + [time.time() - p.stat().st_mtime
+                                                 for p in {chat, Path(a.job["log"])} if p.exists()])
         minutes = activity / 60
         return f"no activity for {minutes:.0f} min" if minutes > self.cfg["stuck_minutes"] else None
 
     def watch(self) -> None:
         for rid, a in list(self.active.items()):
-            self.learn_session(a)
+            if not a.announced:
+                row = read_client(a.output)
+                if row.get("instance"):
+                    self.learn_session(a.task, a.rid, row)
+                    a.announced = True
             code = a.proc.poll()
             if code is not None:
                 self.finished(a, code)
@@ -503,83 +472,61 @@ class Runner:
         return True
 
     def kill_agent(self, a: Active) -> None:
-        """The agent's process tree, and any process of its session that left the tree (opencode's on Windows)."""
-        agents.kill(a.proc)
-        self.kill_session(self.runs.run(a.rid)["session"])
-
-    def kill_session(self, session: str | None) -> None:
-        """Kills the session's processes in a thread, kept until a resume of the session joins it (`start`)."""
-        self.kills = {s: t for s, t in self.kills.items() if t.is_alive()}
-        t = procs.kill_session_later(session)
-        if t:
-            self.kills[session] = t
+        client.cancel(a.proc)
+        self.learn_session(a.task, a.rid, read_client(a.output))
 
     def stop(self, a: Active, state: str, note: str) -> None:
         self.kill_agent(a)
-        a.out.close()
         del self.active[a.rid]
         self.runs.end_run(a.rid, state, a.proc.returncode, note)
         self.event(state, a.task, a.rid, note=note)
 
     def finished(self, a: Active, code: int) -> None:
-        a.out.close()
         del self.active[a.rid]
         task = self.store.get(a.task)
         if task["status"] == "dropped":
             self.runs.end_run(a.rid, "cancelled", code)
             return
         handed = self.handed(a)  # first: logged also when the agent ended before a poll saw its hand-in
-        failed = code != 0 and task["status"] == "work" and not handed  # handed in: its exit is no failure
-        if failed and (self.limited(a, task, code) or self.retried(a, code)):
+        result = read_client(a.output)
+        self.learn_session(a.task, a.rid, result)
+        code = result.get("code", code)
+        outcome = result.get("outcome", "failed")
+        if result.get("spend") is not None:
+            self.runs.update_run(a.rid, spend=json.dumps(result["spend"]))
+        if task["status"] == "work" and not handed and outcome != "done":
+            if outcome in ("no_candidate", "limited_wait"):
+                until = result.get("free_at")
+                message = MESSAGES["limited"] if outcome == "limited_wait" else a.message
+                self.prepared[a.task] = a.prepared
+                # Steps supplying environment values must reconstruct them after a restart.
+                note = {"free_at": until, "message": message}
+                if "env" not in a.prepared:
+                    note["prepared"] = a.prepared
+                self.runs.end_run(a.rid, outcome, code, json.dumps(note))
+                self.event(outcome, a.task, a.rid, free_at=until)
+                self.defer(a.task, outcome, until, message)
+                return
+            reason = result.get("reason") or result.get("error")
+            if reason == "network" and self.retries.get(a.task, 0) < self.cfg["network_retries"]:
+                self.retries[a.task] = self.retries.get(a.task, 0) + 1
+                self.runs.end_run(a.rid, "interrupted", code, reason)
+                self.event("retry", a.task, a.rid, attempt=self.retries[a.task])
+                self.pending.append((a.task, MESSAGES["network"]))
+                return
+            reason = reason or f"agent client failed (see {a.output})"
+            self.runs.end_run(a.rid, "failed", code, reason)
+            self.event("agent-failed", a.task, a.rid, code=code, reason=reason)
+            self.block(a.task, reason)
             return
-        if failed:
-            self.runs.end_run(a.rid, "failed", code)
-            self.event("agent-failed", a.task, a.rid, code=code)
-            prompt = Path(a.job["prompt_file"]).read_text(encoding="utf-8")
-            self.next_agent(task, a.agents_left, {}, prompt if not a.job.get("resume") else "", a.job["message"])
-            return
+        if "reply" in result:
+            Path(a.job["log"]).with_suffix(".reply").write_text(result["reply"], encoding="utf-8")
         self.retries.pop(a.task, None)
         # one write: between the session's end and its finish the task (done, say) must not look idle, its exclusion
         # keys free for a moment to `show` and the others reading the store
         mark = {"finish": "running", "finish_started": now()} if self.step_of(task) else {}
         self.runs.update_run(a.rid, ended=now(), state="ended", code=code, note="", **mark)
-        record_spend(self.runs, a.rid)
         self.start_finish(task, a.rid, code)
-
-    def limited(self, a: Active, task: dict, code: int) -> bool:
-        """The agent stopped on its account's usage limit: not the task's fault. The backend rests until the limit
-        resets; the task goes on with a fallback that is not limited, else waits for the reset."""
-        log = Path(a.job["log"])
-        until = agents.usage_limit(log.read_text(encoding="utf-8", errors="replace") if log.exists() else "",
-                                   self.cfg["limit_minutes"])
-        if until is None:
-            return False
-        until = until.isoformat(timespec="seconds")
-        self.runs.end_run(a.rid, "limited", code, f"usage limit until {until}")
-        self.runs.set_limit(a.job["backend"], until)
-        self.event("limited", a.task, a.rid, backend=a.job["backend"], until=until)
-        limits = self.runs.limits()
-        rest = [b for b in a.agents_left if b["backend"] not in limits]
-        if rest:
-            prompt = Path(a.job["prompt_file"]).read_text(encoding="utf-8")
-            self.next_agent(task, rest, {}, prompt if not a.job.get("resume") else "", a.job["message"])
-        else:
-            self.pending.append((a.task, MESSAGES["limited"]))
-        return True
-
-    def retried(self, a: Active, code: int) -> bool:
-        """The agent stopped on a network error: not the task's fault. The same agent goes on with it (its session,
-        when it got as far as one), up to `network_retries` times until a run ends well, then the fallbacks."""
-        log = Path(a.job["log"])
-        n = self.retries.get(a.task, 0)
-        text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
-        if n >= self.cfg["network_retries"] or not agents.network_error(text):
-            return False
-        self.retries[a.task] = n + 1
-        self.runs.end_run(a.rid, "interrupted", code, "network error")
-        self.event("retry", a.task, a.rid, backend=a.job["backend"], attempt=n + 1)
-        self.pending.append((a.task, MESSAGES["network"]))
-        return True
 
     # --- finish: in the background, the loop goes on ---
 
@@ -611,7 +558,7 @@ class Runner:
             if rc is None:
                 if time.time() - f.began < self.cfg["finish_minutes"] * 60:
                     continue
-                agents.kill(f.proc)
+                client.stop(f.proc)
                 rc, why = f.proc.returncode or 1, f"the finish ran over {self.cfg['finish_minutes']} min and was stopped"
             self.end_finish(f, rc, why)
 
@@ -670,12 +617,11 @@ class Runner:
     # --- the loop ---
 
     def recover(self) -> None:
-        """Runs left open by a runner that is gone: their agents are killed (one that survived the stop is found by
-        its session), their tasks continue in the same sessions; a `finish` it did not see to the end runs again (a
-        type's finish must bear a second run), and so does the finish of a handed-in task that never got one."""
+        """The client supervisor stops with its parent. Recover recorded sessions and unfinished steps."""
         for r in self.runs.open_runs():
             self.runs.end_run(r["id"], "interrupted", None, "the runner stopped")  # first: its agent changes nothing now
-            self.kill_session(r["session"])
+            if r["log"]:
+                self.learn_session(r["task"], r["id"], read_client(Path(r["log"]).with_suffix(".client.jsonl")))
         finishing = self.runs.finishing()
         for r in finishing:
             self.event("recover-finish", r["task"], r["id"])
@@ -694,9 +640,14 @@ class Runner:
                     self.start_finish(t, run["id"], run["code"])
                 continue
             last = self.runs.last_run(t["id"])
-            if last and last["state"] in ("interrupted", "limited", "unfinished"):
-                self.pending.append((t["id"], MESSAGES[{"interrupted": "restarted", "limited": "limited",
-                                                        "unfinished": "unfinished"}[last["state"]]]))
+            if last and last["state"] in ("no_candidate", "limited_wait"):
+                note = json.loads(last["note"])
+                if "prepared" in note:
+                    self.prepared[t["id"]] = note["prepared"]
+                self.defer(t["id"], last["state"], note["free_at"], note["message"])
+            elif last and last["state"] in ("interrupted", "unfinished", "stuck"):
+                key = "unfinished" if last["state"] == "unfinished" else "restarted"
+                self.pending.append((t["id"], MESSAGES[key]))
                 self.event("recover", t["id"], last["id"])
 
     def prune(self) -> None:
@@ -704,7 +655,7 @@ class Runner:
             return
         self.last_prune = time.time()
         for log in self.runs.prune(self.cfg["log_days"]):
-            for p in (Path(log), Path(log).with_suffix(".prompt.md")):
+            for p in (Path(log).with_suffix(ext) for ext in (".log", ".prompt.md", ".client.jsonl", ".reply")):
                 p.unlink(missing_ok=True)
 
     def studio_info(self) -> dict:
@@ -713,7 +664,6 @@ class Runner:
                 "busy": len(self.active) + len(self.finishing), "version": self.api.set.hash[:12]}
 
     def run(self, once: bool = False) -> int:
-        type_agents(self.api)  # the settings giving every task its agent, read once per run: broken, nothing starts
         why = self.runs.acquire(self.cfg["threads"])
         if why:
             print(why, file=sys.stderr)
@@ -773,6 +723,6 @@ def status(store: Store) -> dict:
     return {"alive": runs.alive(), "pid": r["pid"] if r else None, "host": r["host"] if r else None,
             "started": r["started"] if r else None, "heartbeat": r["heartbeat"] if r else None,
             "threads": r["threads"] if r else None, "runs": out, "finishing": finishing,
-            "limits": runs.limits(), "suspended": {str(root): sorted(held) for root, held in store.suspended().items()},
+            "limits": runs.waits(), "suspended": {str(root): sorted(held) for root, held in store.suspended().items()},
             "exclusive": store.exclusion().table(),
             "syncs": {str(root): task for root, task in store.syncs().items()}}

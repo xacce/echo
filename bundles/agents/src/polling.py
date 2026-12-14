@@ -84,12 +84,15 @@ def prepare(registry, pairs, previous, session=None):
 
 def bounded(api, registry, pairs, previous, session, deadline):
     """Run custom health, account and any due quota check in a single guarded process."""
-    local = [pair for pair in pairs if "adapter" not in registry.instances[pair[0]]]
-    prepared = prepare(registry, local, previous, session)
+    direct = []
     groups = {}
     for name, model in pairs:
-        if "adapter" in registry.instances[name]:
+        inst = registry.instances[name]
+        if inst["host"] == "local" and "adapter" in inst:
             groups.setdefault(name, []).append(model)
+        else:
+            direct.append((name, model))
+    prepared = prepare(registry, direct, previous, session)
     if not groups:
         return prepared
     with ThreadPoolExecutor(max_workers=len(groups)) as pool:

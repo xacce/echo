@@ -401,6 +401,8 @@ def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=F
             binding_error = "session instance changed type, home or host"
             pairs = []
             break
+        if inst["host"] != "local":
+            continue  # Keep the rejection in the decision without invoking the remote handler.
         if deadline is not None and "adapter" in inst:
             inst.update(_api=api, _call=job, _spawn=process.spawn, _deadline=deadline)
             continue  # The bounded probe must verify the handler before health.

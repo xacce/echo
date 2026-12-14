@@ -2536,7 +2536,6 @@ class Broker(TestCase):
 
     def setUp(self):
         self.p = self.project(units=["runner"])
-        self.other = self.project(units=["runner"])
         self.api = self.p.api("agents")
         self.machine = client.Machine(self.api)
         self.job = {"task": 7, "model_tag": "high", "prompt_file": str(self.p.write("prompt", "private text")),
@@ -2551,6 +2550,15 @@ while not Path('release').exists():
 print('done')
 """)
         adapter = self.p.write("adapter.py", CUSTOM + f"""
+initial_limits = limits
+def limits(inst):
+    initial = initial_limits(inst)
+    try:
+        return json.loads(Path(inst["home"]).with_suffix(".quota").read_bytes())
+    except FileNotFoundError:
+        return initial
+
+
 def safe_point(inst, session):
     return False  # The worker is waiting for its tool.
 
@@ -2599,10 +2607,26 @@ def start(inst, model, call):
             return None
 
     def quota(self, name, remaining, **fields):
-        # The live broker may poll at any point. Publish a complete snapshot.
+        # Only limits sees the change. Never replace the adapter configuration
+        # while health or classification is reading it in a different process.
         from echo.stores import write_atomic
         limits = {"remaining": remaining, **fields}
-        write_atomic(self.p.root / (name + ".json"), json.dumps({"limits": limits}).encode())
+        write_atomic(self.p.root / (name + ".quota"), json.dumps(limits).encode())
+
+    def running_source(self, call):
+        # A CLI can signal readiness before its adapter returns the native ID.
+        # Change the quota only after the broker has committed that same start.
+        def registered():
+            return (self.p.root / "running").exists() and any(
+                item.get("native") for item in self.state()["active"].values())
+
+        self.until(lambda: call.done() or registered())
+        if call.done():
+            self.fail(f"client exited before the quota change: {call.result()}")
+        source, = self.state()["active"].values()
+        self.assertEqual((source["instance"], source["native"]), ("x", "agent-session"))
+        self.assertTrue(client.process.running(source))
+        return source
 
     def test_new_leader_completes_the_reserved_handoff_during_a_live_note(self):
         # The worker acknowledges receipt and only completes the note after
@@ -2639,19 +2663,21 @@ def start(inst, model, call):
         Path(inst["home"]).with_suffix(".received").write_text(call["message"], encoding="utf-8")
     return launch(inst, model, call)
 """)
+        other = self.project(units=["runner"])
         first = self.service(self.p)
         self.until(lambda: self.holder() == first.pid and len(self.state()["limits"]) == 2)
-        second = self.service(self.other)
+        second = self.service(other)
         with ThreadPoolExecutor(max_workers=1) as pool:
             call = pool.submit(client.call, self.job, api=self.api)
             try:
-                self.until(lambda: (self.p.root / "running").exists())
+                registered = self.running_source(call)
                 self.quota("x", .01)
                 self.until(lambda: (self.p.root / "x.notified").exists() or call.done())
                 if call.done():
                     self.fail(f"client exited before delivery: {call.result()}")
                 source, = self.state()["active"].values()
                 self.assertEqual(source["instance"], "x")
+                self.assertEqual(source["session"], registered["session"])
                 self.assertEqual(Path(source["note"]).read_text(), "finish")
                 target = self.state()["reservations"]["y"]
                 self.stop(first)
@@ -2672,9 +2698,10 @@ def start(inst, model, call):
         self.assertFalse(self.state()["reservations"])
 
     def test_takeover_keeps_the_child_quota_reservation_and_session(self):
+        peer = self.project(units=["runner"])
         first = self.service(self.p)
         self.until(lambda: self.holder() == first.pid and len(self.state()["limits"]) == 2)
-        second = self.service(self.other)
+        second = self.service(peer)
         original = self.p.git("rev-parse", "HEAD")
         with ThreadPoolExecutor(max_workers=1) as pool:
             call = pool.submit(client.call, self.job, api=self.api)
@@ -2719,8 +2746,8 @@ def start(inst, model, call):
                 self.until(lambda: self.state()["limits"]["x"]["remaining"] == .9)
                 with self.machine.store.lock(shared=True):
                     self.assertEqual(self.machine.session(info["session"], owner), before)
-                other = self.other.run("agents", "call", "--config", "-", input=json.dumps(self.job),
-                                       env={"ECHO_HOME": str(self.p.home)})
+                other = peer.run("agents", "call", "--config", "-", input=json.dumps(self.job),
+                                 env={"ECHO_HOME": str(self.p.home)})
                 blocked = json.loads(other.stdout)
                 self.assertEqual((blocked["outcome"], blocked["free_at"]), ("no_candidate", target["expires_at"]))
                 decision, = [e for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
@@ -2735,8 +2762,8 @@ def start(inst, model, call):
         self.assertEqual((result["outcome"], result["session"]), ("done", info["session"]))
         self.assertFalse(self.state()["active"])
         follow = dict(self.job, session=result["session"])
-        denied = self.other.run("agents", "call", "--config", "-", input=json.dumps(follow),
-                                env={"ECHO_HOME": str(self.p.home)})
+        denied = peer.run("agents", "call", "--config", "-", input=json.dumps(follow),
+                          env={"ECHO_HOME": str(self.p.home)})
         self.assertIn("different project", denied.stderr)
         self.p.git("commit", "--allow-empty", "-qm", "later")
         self.assertEqual(client.call(follow, api=self.api)["session"], result["session"])
@@ -2746,6 +2773,7 @@ def start(inst, model, call):
         self.assertEqual([r["broker"] for r in decisions], [first.pid, first.pid, second.pid, second.pid])
 
     def test_renew_in_election_gap_then_handoff_on_replacement_with_same_lease(self):
+        other = self.project(units=["runner"])
         first = self.service(self.p)
         self.until(lambda: self.holder() == first.pid and len(self.state()["limits"]) == 2)
         job = dict(client.normalize(self.job, self.p.root), log=str(self.p.root / "agent.log"))
@@ -2759,7 +2787,7 @@ def start(inst, model, call):
             channel.send("renew", key=key)
             self.assertIsNotNone(channel.local)
             channel.send("finish", key=key, kind="limit", observed={"remaining": 0}, success=False)
-            second = self.service(self.other)
+            second = self.service(other)
             self.until(lambda: self.holder() == second.pid and time.monotonic() >= channel.discover_after)
             grant = client.handoff(channel, job, key, "x")["reservation"]
             self.assertEqual(grant["instance"], "y")
@@ -2820,13 +2848,16 @@ def model_account(inst, model):
         self.assertIsNone(rows["x"]["quota_problem"])
 
     def test_broker_confirms_limits_only_identity_for_export_on_redirect(self):
-        self.quota("x", .9, account="source")
+        self.p.write("x.json", json.dumps({"limits": {"remaining": .9, "account": "source"}}))
         adapter = Path(self.settings["instances"]["x"]["adapter"])
         with adapter.open("a") as out:
             out.write("""
 def export(inst, session):
     path = Path(inst["_history_dir"]) / "account.jsonl"
     path.write_text(json.dumps({"role":"user","text":inst["_account"] or "unknown"}))
+    if inst["name"] == "x":
+        with Path(inst["home"]).with_suffix(".exports").open("a") as out:
+            print(session, inst["_account"], file=out)
     return path
 
 
@@ -2838,16 +2869,25 @@ def import_(inst, path):
         service = self.service(self.p)
         self.until(lambda: self.holder() == service.pid and len(self.state()["limits"]) == 2)
         first = client.call(self.job, api=self.api)
-        self.assertEqual((first["outcome"], first["instance"]), ("done", "x"))
+        self.assertEqual((first["outcome"], first["instance"]), ("done", "x"), first)
+        # Change only the limits hook's answer. The cached quota remains
+        # usable until the broker revalidates the account for this resume.
+        cache = self.state()
+        self.assertFalse(cache["active"])
+        self.assertEqual(cache["limits"]["x"]["remaining"], .9)
         self.quota("x", 0, account="source")
         result = client.call(dict(self.job, session=first["session"]), api=self.api)
-        self.assertEqual((result["outcome"], result["hops"]), ("done", ["y"]))
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["y"]), result)
         self.assertEqual(result["session"], first["session"])
         events = self.machine.journal(str(self.api.project.common_dir), 7, 1)
         refused = next(e for e in events if e["event"] == "selection")
         self.assertEqual((refused["broker"], refused["chosen"]), (service.pid, None))
         source, = refused["candidates"]
         self.assertEqual((source["instance"], source["remaining"], source["account"]), ("x", 0, "source"))
+        self.assertEqual(source["reasons"], ["limit"])
+        # Both the original checkpoint and the export after redirection
+        # must carry the broker-confirmed account.
+        self.assertEqual((self.p.root / "x.exports").read_text().splitlines(), ["agent-session source"] * 2)
         self.assertEqual(json.loads((self.p.root / "y.received").read_text())["text"], "source")
 
     def test_identity_checks_during_an_active_poll_share_only_the_next_measurement(self):
@@ -3108,14 +3148,22 @@ def limits(inst):
         self.assertIn("TimeoutError", x["detail"])
 
     def test_active_polling_is_faster_and_remote_instances_are_never_probed(self):
+        adapter = Path(self.settings["instances"]["x"]["adapter"])
+        with adapter.open("a") as out:
+            out.write("""
+def session_binding(inst):
+    Path(inst["home"]).with_suffix(".binding").touch()
+    return inst["name"]
+""")
         proc = self.service(self.p)
         self.until(lambda: self.holder() == proc.pid and len(self.state()["limits"]) == 2)
         with ThreadPoolExecutor(max_workers=1) as pool:
             call = pool.submit(client.call, self.job, api=self.api)
             try:
-                self.until(lambda: (self.p.root / "running").exists())
-                self.p.write("x.json", json.dumps({"limits": {"remaining": .04}}))
+                self.running_source(call)
+                self.quota("x", .04)
                 self.until(lambda: self.state()["limits"]["x"]["remaining"] == .04)
+                self.assertGreaterEqual(len((self.p.root / "x.poll").read_text().splitlines()), 2)
                 self.assertEqual((self.p.root / "y.poll").read_text().splitlines(), ["poll"])
                 self.assertFalse((self.p.root / "elsewhere.poll").exists())
             finally:
@@ -3126,10 +3174,15 @@ def limits(inst):
         self.assertEqual(decision["broker"], proc.pid)
         x, = [c for c in decision["candidates"] if c["instance"] == "x"]
         self.assertEqual((x["remaining"], x["reasons"]), (.04, ["limit"]))
+        remote, = [c for c in decision["candidates"] if c["instance"] == "elsewhere"]
+        self.assertEqual(remote["detail"], "remote host unavailable")
         self.stop(proc)
         result = client.call(self.job, api=self.api)
         self.assertEqual((result["instance"], result["outcome"]), ("y", "done"))
         self.assertIn("broker_unavailable", [e["event"] for e in self.machine.journal(None, None, 1)])
+        self.assertTrue((self.p.root / "x.binding").exists())
+        self.assertFalse((self.p.root / "elsewhere.binding").exists())
+        self.assertFalse((self.p.root / "elsewhere.poll").exists())
 
     def test_service_reloads_the_registry_and_expires_an_idle_reservation(self):
         self.settings["reserve_seconds"] = 1
@@ -3253,7 +3306,7 @@ def limits(inst):
             _, new = client.decide(other, fresh)
             with other.lease(new["key"]):
                 self.assertEqual(new["chosen"], ["y", "m"])
-            self.p.write("x.json", json.dumps({"limits": {"remaining": .01}}))
+            self.quota("x", .01)
             self.until(lambda: self.state()["limits"]["x"]["remaining"] == .01)
             grant = client.handoff(channel, job, admitted["key"], "x")["reservation"]
             self.assertEqual(grant["instance"], "y")

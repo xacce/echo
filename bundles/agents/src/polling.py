@@ -2,6 +2,7 @@
 import json
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -78,7 +79,7 @@ def prepare(registry, pairs, previous, session=None):
     return Prepared(choice, previous, updates)
 
 
-def offline(api, registry, pairs, previous, session):
+def offline(api, registry, pairs, previous, session, *, deadline=None):
     """Keep launch context in the caller. Run arbitrary limits hooks in bounded children.
 
     Built-in limits read identity and windows collected by their time-limited health checks.
@@ -103,7 +104,8 @@ def offline(api, registry, pairs, previous, session):
         return prepared
     with ThreadPoolExecutor(max_workers=len(due)) as pool:
         probes = {name: pool.submit(isolated, api, registry, name, registry.poll_seconds, previous,
-                                    models=[c.model for c in group], call=registry.instances[name]["_call"])
+                                    models=[c.model for c in group], call=registry.instances[name]["_call"],
+                                    deadline=deadline)
                   for name, group in due.items()}
         for name, group in due.items():
             try:
@@ -145,7 +147,7 @@ def worker(api, argv):
                       "unavailable": unavailable}, allow_nan=False))
 
 
-def isolated(api, registry, name, interval, previous, *, models=None, call=None):
+def isolated(api, registry, name, interval, previous, *, models=None, call=None, deadline=None):
     """Bound even non-cooperative adapters, including their child processes."""
     argv = api.command("agents", "probe", [name, registry.version, interval])
     # Offline callers already selected exactly the stale models. Carry the job
@@ -154,8 +156,11 @@ def isolated(api, registry, name, interval, previous, *, models=None, call=None)
                 for k in ("limits", "providers")}
     payload = {"snapshot": snapshot, "call": call or {"tools": True},
                "models": models if models is not None else registry.quota_models(name)}
+    timeout = min(PROBE_TIMEOUT, deadline - time.monotonic()) if deadline is not None else PROBE_TIMEOUT
+    if timeout <= 0:
+        raise TimeoutError("quota probe deadline exceeded")
     with tempfile.TemporaryFile() as output:
-        proc = process.spawn(process.guarded(argv, PROBE_TIMEOUT), api.project.root, output, api.env(),
+        proc = process.spawn(process.guarded(argv, timeout), api.project.root, output, api.env(),
                              json.dumps(payload))
         code = proc.wait()
         if code == process.TIMEOUT_CODE:

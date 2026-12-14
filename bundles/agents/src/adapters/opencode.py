@@ -82,7 +82,8 @@ def classify(inst, log, code):
 
 
 def opened(inst, session, log):
-    return any(e.get("type") in ("step_start", "text", "tool_use") for e in events(log))
+    return any(e.get("type") in ("step_start", "text", "tool_use") and
+               (e.get("sessionID") or (e.get("part") or {}).get("sessionID")) == session for e in events(log))
 
 
 def reply(inst, log):
@@ -143,16 +144,20 @@ def visible(inst, session):
                             "JOIN session_message m ON p.message_id=m.id AND p.session_id=m.session_id "
                             "WHERE p.session_id=? ORDER BY p.time_created, p.id", (session,))
         for role, kind, raw, created in rows:
-            data = json.loads(raw)
-            if kind == "text" and role in ("assistant", "user"):
-                yield {"role": role, "text": data["text"],
-                       "at": datetime.fromtimestamp(created / 1000, timezone.utc).isoformat()}
-            elif kind == "tool":
-                state = data["state"]
-                key = data.get("callID") or data["id"]
-                yield history.tool(key, data["tool"], state.get("input", ""))
-                if state["status"] in ("completed", "error"):
-                    yield {"role": "tool_result", "id": key, "output": state.get("output", state.get("error", ""))}
+            try:
+                data = json.loads(raw)
+                if kind == "text" and role in ("assistant", "user"):
+                    yield {"role": role, "text": data["text"],
+                           "at": datetime.fromtimestamp(created / 1000, timezone.utc).isoformat()}
+                elif kind == "tool":
+                    state = data["state"]
+                    key = data.get("callID") or data["id"]
+                    yield history.tool(key, data["tool"], state.get("input", ""))
+                    if state["status"] in ("completed", "error"):
+                        yield {"role": "tool_result", "id": key, "output": state.get("output", state.get("error", ""))}
+            except (TypeError, ValueError, KeyError, AttributeError, OSError, OverflowError):
+                if invalid := inst.get("_invalid"):
+                    invalid()
 
 
 def export(inst, session):

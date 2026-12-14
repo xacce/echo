@@ -1,9 +1,10 @@
 """Clone-private recovery files. The broker only needs their names."""
+import shutil
 import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import history
+from . import history, hooks
 
 
 RECOVER = ("The previous agent was interrupted without a handoff note. "
@@ -20,7 +21,7 @@ def read(path):
 
 
 class Transfer:
-    def __init__(self, channel, job, base):
+    def __init__(self, channel, job, base, deadline, session):
         self.channel, self.job, self.base = channel, job, base
         self.root = channel.api.store("logs").path / "sessions" / channel.info["session"]
         self.root.mkdir(parents=True, exist_ok=True)
@@ -30,39 +31,72 @@ class Transfer:
             self.prompt.write_bytes(Path(job["prompt_file"]).read_bytes())
             self.initial.write_text(job.get("message") or "", encoding="utf-8")
         self.files = {}
-        self.source = self.native = self.prefix = None
+        self.source = self.native = self.published = None
+        self.deadline = deadline
+        self.archive = dict((session or {}).get("archive", {}))
 
     def path(self, suffix):
         return self.root / (uuid.uuid4().hex + suffix)
 
     def capture(self, inst, adapter, sid, note, limit):
-        """Re-encode even custom exports. Do not copy opaque records or reasoning blocks."""
-        self.source, self.native = inst, sid
-        output = self.path(".jsonl")
-        event = self.channel.event
+        """Keep a checkpoint of this native session plus any prefix outside it."""
+        self.source, self.native = (inst, sid) if adapter else (None, None)
         bad = 0
 
         def invalid():
             nonlocal bad
             bad += 1
 
-        def rows():
-            if self.prefix:
-                yield from history.read(self.prefix, invalid=invalid)
-            if sid and adapter:
-                try:
-                    with TemporaryDirectory(dir=self.root) as directory:
-                        source = dict(inst, _history_dir=directory, _output_chars=limit)
-                        path = adapter.export(source, sid)
-                        yield from history.read(path, invalid=invalid)
-                except (Exception, SystemExit) as exc:
-                    event("export_failed", instance=inst["name"], reason=type(exc).__name__)
-            if content := read(note):
-                yield {"role": "note", "text": content}
+        prefix = self.archive.get("prefix")
+        latest = self.archive.get("latest")
+        complete = fresh = False
+        output = self.path(".jsonl")
+        with TemporaryDirectory(dir=self.root) as directory:
+            part = Path(directory) / "visible.jsonl"
+            try:
+                if not sid or not adapter:
+                    raise LookupError("unverified source")
+                reply = hooks.run(dict(inst, _history_dir=directory, _output_chars=limit),
+                                  "export", sid, deadline=self.deadline)
+                bad += reply["skipped"]
+                history.write(part, history.read(reply["value"], invalid=invalid), limit, invalid)
+                if not part.stat().st_size:
+                    raise ValueError("empty transcript")
+                fresh = True
+                complete = not prefix or self.archive.get("prefix_complete", True)
+            except (Exception, SystemExit) as exc:
+                self.channel.event("export_failed", instance=inst["name"], reason=type(exc).__name__)
 
-        history.write(output, rows(), limit, invalid)
-        self.files = {"history": str(output), "note": str(note) if read(note) else None}
-        event("export", instance=inst["name"], path=str(output), skipped=bad, note=bool(self.files["note"]))
+            def rows():
+                nonlocal complete
+                prior = prefix if fresh else latest or prefix
+                if prior:
+                    try:
+                        yield from history.read(prior, invalid=invalid)
+                    except OSError:
+                        complete = False
+                        self.channel.event("history_unavailable", instance=inst["name"], reason="checkpoint lost")
+                if part.exists():
+                    yield from history.read(part)
+                if content := read(note):
+                    yield {"role": "note", "text": content}
+
+            history.write(output, rows(), limit, invalid)
+        self.files = {"history": str(output), "note": str(note) if read(note) else None, "complete": complete}
+        if not complete:
+            self.channel.event("history_unavailable", instance=inst["name"], reason="incomplete source export",
+                               checkpoint=latest or prefix)
+        self.channel.event("export", instance=inst["name"], path=str(output), skipped=bad,
+                           note=bool(self.files["note"]), complete=complete)
+        self.archive.update(latest=str(output), complete=complete)
+
+    def receiving(self, imported):
+        # A native reader already contains the transferred turns. A clean session
+        # only knows the new segment, so its next export needs the old prefix.
+        path = self.files["history"]
+        complete = self.files.get("complete", False)
+        self.archive = {"prefix": None if imported else path, "prefix_complete": complete,
+                        "latest": path, "complete": complete}
 
     def message(self):
         note = read(self.files.get("note"))
@@ -71,26 +105,42 @@ class Transfer:
             instruction += "\n\nCurrent request:\n" + self.job["message"]
         return instruction
 
-    def restore(self, inst, adapter):
-        """Prefer adapter-owned migration, then try the target's native reader."""
-        path = self.files["history"]
+    def restore(self, inst, adapter, directory):
+        """Prepare native files privately. Publish only after the broker accepts the claim."""
+        if not self.files.get("complete"):
+            return None, None
         methods = []
         if self.source and self.source["type"] == inst["type"] and self.native and hasattr(adapter, "migrate"):
-            methods.append(("migrate", (self.source, inst, self.native)))
-        if hasattr(adapter, "import_") and Path(path).is_file():
-            if any(row.get("role") != "note" for row in history.read(path)):
-                methods.append(("import_", (inst, path)))
+            methods.append(("migrate", (hooks.context(self.source), self.native)))
+        if hasattr(adapter, "import_") and Path(self.files["history"]).is_file():
+            methods.append(("import_", (self.files["history"],)))
         for method, args in methods:
             try:
-                native = getattr(adapter, method)(*args)
+                reply = hooks.run(dict(inst, _stage_dir=directory), method, *args, deadline=self.deadline)
+                native = reply["value"]
                 if not isinstance(native, str) or not native:
                     raise ValueError("no native session")
             except (Exception, SystemExit) as exc:
                 self.channel.event("transfer_failed", instance=inst["name"], method=method, reason=type(exc).__name__)
             else:
                 self.channel.event("transferred", instance=inst["name"], method=method)
-                return native
-        return None
+                return native, reply.get("publication")
+        return None, None
+
+    def publish(self, directory, inst, relative):
+        home = Path(inst["home"])
+        path = (home / relative).resolve()
+        if not path.is_relative_to(home):
+            raise ValueError("native session outside the target home")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with (Path(directory) / "native.jsonl").open("rb") as source, path.open("xb") as target:
+            self.published = path
+            shutil.copyfileobj(source, target)
+
+    def discard(self):
+        if self.published:
+            self.published.unlink(missing_ok=True)
+            self.published = None
 
     def worktree(self):
         api, base = self.channel.api, self.base
@@ -103,7 +153,7 @@ class Transfer:
             diff = api.git("diff", "--no-ext-diff", "--no-textconv", *args, "--", cwd=cwd)
             if not args:
                 diff = api.git("diff", "--cached", cwd=cwd) + "\n" + diff
-            if len(diff) > 32000:
+            if self.job["tools"] and len(diff) > 32000:
                 path = self.path(".diff")
                 path.write_text(diff, encoding="utf-8")
                 diff = "Full diff in " + str(path)
@@ -114,9 +164,13 @@ class Transfer:
             return f"Inspect the working copy from initial HEAD {base.get('head')}."
 
     def clean(self, job):
-        self.prefix = self.files["history"]
-        self.channel.event("clean_start", history=self.prefix)
-        return self.recover_input(job, "Searchable JSONL history: " + self.prefix)
+        self.receiving(False)
+        path = self.files["history"]
+        self.channel.event("clean_start", history=path)
+        pointer = "Searchable JSONL history: " + path
+        if not job["tools"]:
+            pointer = "Visible history (JSONL):\n" + read(path)
+        return self.recover_input(job, pointer)
 
     def recover_input(self, job, pointer=None):
         message = "\n\n".join(filter(None, [read(self.initial), self.message(), pointer, self.worktree()]))

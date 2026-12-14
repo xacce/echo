@@ -16,7 +16,11 @@ export(inst, session) returns a path to visible JSONL turns (user, assistant, to
 The client supplies a temporary _history_dir and an _output_chars limit for each tool result.
 Optional import_(inst, path) and same-type migrate(source, target, session) return a native id.
 notify(inst, session, text) delivers one live instruction. Return False if unavailable.
-opened(inst, session, log) may defer confirmation of an imported session until the CLI acknowledges it.
+safe_point, notify, export, import_ and migrate run in bounded child processes. They receive
+JSON call data and fresh _api and _spawn helpers. Importers can use history.stage with _stage_dir
+to defer publication in the target home until admission. The adapter owns any direct writes.
+Optional opened(inst, session, log) must confirm this exact session from CLI evidence. Without
+it, the client only commits a transfer on successful completion with a matching native id.
 """
 import hashlib
 import importlib.util

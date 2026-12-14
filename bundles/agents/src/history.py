@@ -1,6 +1,7 @@
 """Portable visible turns. Only allow-listed fields cross an adapter boundary."""
 import json
 import uuid
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -81,28 +82,43 @@ def write(path, rows, limit, invalid=None):
 def export(inst, rows):
     directory = Path(inst.get("_history_dir") or inst["home"])
     directory.mkdir(parents=True, exist_ok=True)
-    return write(directory / (uuid.uuid4().hex + ".jsonl"), rows, inst.get("_output_chars", 16000))
+    return write(directory / (uuid.uuid4().hex + ".jsonl"), rows, inst.get("_output_chars", 16000),
+                 inst.get("_invalid"))
 
 
 def native_rows(path):
     """Keep complete tool pairs. Never ask a recipient to execute a dangling call."""
     rows = list(read(path))
-    results = {r["id"] for r in rows if r["role"] == "tool_result"}
-    pending = set()
-    for row in rows:
-        role = row["role"]
-        if role == "note":
-            continue  # Delivered as the continuation message.
-        if role == "tool_call":
-            if row["id"] not in results:
-                yield {"role": "assistant", "text": "Interrupted tool call: " + text(row)}
-                continue
-            pending.add(row["id"])
-        if role == "tool_result":
-            if row["id"] not in pending:
-                continue
-            pending.remove(row["id"])
-        yield row
+    pending = defaultdict(deque)
+    paired = {}
+    used = set()
+    for i, row in enumerate(rows):
+        if row["role"] == "tool_call":
+            pending[row["id"]].append(i)
+        elif row["role"] == "tool_result" and pending[row["id"]]:
+            key = row["id"]
+            index = pending[key].popleft()
+            if key in used:
+                key = "call_" + uuid.uuid4().hex
+            used.add(key)
+            paired[index] = paired[i] = key
+    for i, row in enumerate(rows):
+        if row["role"] == "note":
+            continue
+        if i in paired:
+            yield dict(row, id=paired[i])
+        elif row["role"] == "tool_call":
+            yield {"role": "assistant", "text": "Interrupted tool call: " + text(row)}
+        elif row["role"] != "tool_result":
+            yield row
+
+
+def stage(inst, path, records):
+    """The client publishes the private copy only after revalidating the target."""
+    if "_stage_dir" in inst:
+        inst["_publication"] = str(path.relative_to(inst["home"]))
+        path = Path(inst["_stage_dir"]) / "native.jsonl"
+    native(path, records)
 
 
 def native(path, records):

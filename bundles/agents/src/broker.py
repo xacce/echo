@@ -34,7 +34,7 @@ class Poller:
                 self.providers.clear()
             return self.current
 
-    def for_call(self, registry, facts, state, when, reservation=None):
+    def for_call(self, registry, facts, state, when, reservation=None, deadline=None, resume=None):
         """Only stale or unverified identities need a second CLI interaction at admission."""
         periods = intervals(registry, state)
         for name, grant in state["reservations"].items():
@@ -48,10 +48,15 @@ class Poller:
                 continue
             record = selection.Candidate(name, model, inst, "", row["provider"]).current(state)
             identity = row["identity"]
+            if resume and record and record.get("account") is not None and "_account" not in identity:
+                periods[name] = 0  # A limits-only adapter has no independent login check.
             if (selection.due(record, inst, when, periods[name])
                     or ("_account" in identity and record["account"] != identity["_account"])):
                 pending[name] = self.schedule(registry, name, periods[name])
-        done, _ = wait(pending.values(), timeout=polling.PROBE_TIMEOUT + 2)
+        timeout = polling.PROBE_TIMEOUT + 2
+        if deadline is not None:
+            timeout = min(timeout, max(0, deadline - time.monotonic()))
+        done, _ = wait(pending.values(), timeout=timeout)
         return {name: flight.result() if flight in done else {None: "quota probe timed out"}
                 for name, flight in pending.items()}
 
@@ -169,6 +174,6 @@ def serve(api):
         except api.Busy:
             try:
                 transport.exchange(machine.store.path, {"op": "ping"})
-            except transport.Unavailable:
+            except (transport.Unavailable, transport.Incompatible):
                 pass  # Only the lock decides takeover.
             time.sleep(1)

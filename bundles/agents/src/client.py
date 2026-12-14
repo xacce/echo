@@ -27,7 +27,9 @@ import subprocess
 import sys
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from . import adapters, process, polling, selection
 from .supervision import Supervisor
@@ -80,15 +82,29 @@ def normalize(config, root):
     return job
 
 
+@dataclass
+class Admission:
+    choice: selection.Selection
+    answer: dict
+    job: dict
+    native: str | None
+    incoming: bool = False
+
+
+def earliest(*times):
+    return min((value for value in times if value), key=selection.timestamp, default=None)
+
+
 class Invocation:
     """One echo call. Every change of instance goes through the broker's selection policy."""
     def __init__(self, channel, job, session, result):
         self.channel, self.job, self.session, self.result = channel, job, session, result
         self.skipped = set()
-        self.redirect = None
-        self.grant = self.target = self.deadline = None
-        self.transfer = None
-        self.wait_until = None
+        self.redirect = self.grant = self.target = self.transfer = self.wait_until = None
+        channel.deadline = self.deadline = time.monotonic() + job["timeout"] if job.get("timeout") else None
+
+    def earliest_wait(self, available):
+        return earliest(self.wait_until, available)
 
     def expired(self):
         return self.deadline is not None and time.monotonic() >= self.deadline
@@ -104,141 +120,157 @@ class Invocation:
     def reserve(self, source, key):
         try:
             choice, answer = decide(self.channel, self.job, source=source, key=key, exclude=self.skipped,
-                                    redirect=None if key else self.redirect)
+                                    redirect=None if key else self.redirect, refresh=bool(key and len(self.result["hops"]) > 1))
         except Rejected as exc:
             self.channel.event("reservation_failed", instance=source, reason=str(exc))
-            return None
+            return exc.free_at
         self.grant = answer.get("reservation")
         if self.grant:
             self.target = choice
         return answer.get("free_at")
 
-    def claim(self, source, key, free):
+    def recipient(self, key, directory):
+        grant = self.grant
+        name, model = grant["instance"], grant["model"]
+        job = dict(self.job, log=str(self.transfer.path(".log")), session=None)
+        claim = dict(key=key, reservation=grant["token"], exclude=set(self.target.registry.instances) - {name})
+        if self.grant_expired():
+            raise Rejected("reservation expired before import")
+        # Custom importers may write directly into account state, so check the
+        # binding before invoking them as well as after potentially slow work.
+        choice, _ = decide(self.channel, job, checking=True, **claim)
+        if self.expired():
+            raise TimeoutError()
+        target = choice.candidates[name, model].inst
+        target.update(_account=grant["account"], _call=job, _baseline=dict(self.transfer.base))
+        sid, publication = self.transfer.restore(target, choice.registry.adapters[name], directory)
+        if self.expired():
+            raise TimeoutError()
+        if self.grant_expired():
+            raise Rejected("reservation expired during import")
+        if sid:
+            self.transfer.receiving(True)
+            job.update(message=self.transfer.message())
+        else:
+            job = self.transfer.clean(job)
+        choice, answer = decide(self.channel, job, **claim)
+        if publication and not self.expired():
+            try:
+                self.transfer.publish(directory, choice.candidates[name, model].inst, publication)
+            except OSError as exc:
+                self.transfer.discard()
+                self.channel.event("publication_failed", instance=name, reason=type(exc).__name__)
+                job, sid = self.transfer.clean(job), None
+        return Admission(choice, answer, job, sid, incoming=True)
+
+    def claim(self, source, key):
         """Keep X's lease until the broker atomically swaps it for a freshly checked Y."""
         expired = set()
         while not self.expired():
             if not self.grant:
                 available = self.reserve(source, key)
                 if not self.grant:
-                    return None, available or self.wait_until or free
-            grant = self.grant
-            name, model = grant["instance"], grant["model"]
-            if self.grant_expired():
-                self.channel.event("target_lost", instance=name, reason="reservation expired before import")
-                if name in expired:
-                    self.skipped.add(name)
-                expired.add(name)
-                self.release()
-                continue
-            target = self.target.candidates[name, model].inst
-            target.setdefault("_account", grant["account"])
-            job = dict(self.job, log=str(self.transfer.path(".log")), session=None)
-            target.update(_call=job, _event=self.channel.event, _baseline=dict(self.transfer.base))
-            sid = self.transfer.restore(target, self.target.registry.adapters[name])
-            if sid:
-                job.update(message=self.transfer.message())
-            else:
-                job = self.transfer.clean(job)
-            if self.expired():
-                break
+                    self.wait_until = self.earliest_wait(available)
+                    return None
+            name = self.grant["instance"]
             try:
-                if self.grant_expired():
-                    raise Rejected("reservation expired during import")
-                choice, answer = decide(self.channel, job, key=key, reservation=grant["token"],
-                                        exclude=set(self.target.registry.instances) - {name})
+                with TemporaryDirectory(dir=self.transfer.root) as directory:
+                    admission = self.recipient(key, directory)
             except Rejected as exc:
                 self.channel.event("target_lost", instance=name, reason=str(exc))
+                self.wait_until = self.earliest_wait(exc.free_at)
                 if name in expired or not self.grant_expired():
                     self.skipped.add(name)
                 expired.add(name)
                 self.release()
                 continue
             self.grant = self.target = None
-            return (choice, answer, job, sid, True), free
-        self.result["code"] = process.TIMEOUT_CODE
-        return None, free
+            return admission
+        return None
 
     def initial(self):
         job, session = self.job, self.session
         choice, answer = decide(self.channel, job, session=session)
-        if not answer["chosen"]:
-            if (session and job.get("model_tag") and session.get("filters") == selection.filters(job)):
-                self.wait_until = answer["free_at"]
-                self.redirect = answer.get("redirect")
-                self.skipped.add(session["instance"])
-                self.reserve(session["instance"], None)
-            if not self.grant:
-                self.result.update(outcome="no_candidate", free_at=answer["free_at"])
-                return None
-            self.transfer = Transfer(self.channel, job, session["baseline"])
-            self.transfer.files = session.get("transfer") or {}
-            if not self.transfer.files:
-                candidate = next((c for c in choice.candidates.values()
-                                  if c.inst.get("_account") == session.get("account")), None)
-                inst = candidate.inst if candidate else {"name": session["instance"]}
-                adapter = choice.registry.adapters.get(session["instance"]) if candidate else None
-                self.transfer.capture(inst, adapter, session["native"], None, choice.registry.output_chars)
-            item, free = self.claim(session["instance"], None, answer["free_at"])
-            if not item:
-                self.result.update(outcome="limited_wait", free_at=free)
-            return item
-        return choice, answer, job, session.get("native") if session else None, False
+        if answer["chosen"]:
+            return Admission(choice, answer, job, session.get("native") if session else None)
+        self.wait_until = answer["free_at"]
+        if session and job.get("model_tag") and session.get("filters") == selection.filters(job):
+            self.redirect = answer.get("redirect")
+            self.skipped.add(session["instance"])
+            self.wait_until = self.earliest_wait(self.reserve(session["instance"], None))
+        if not self.grant:
+            if choice.binding_error:
+                raise Rejected(choice.binding_error)
+            self.result.update(outcome="no_candidate", free_at=self.wait_until)
+            return None
+        self.transfer = Transfer(self.channel, job, session["baseline"], self.deadline, session)
+        self.transfer.files = session.get("transfer") or {}
+        if not self.transfer.files:
+            pair = answer.get("readable")
+            if pair:
+                inst = choice.candidates[tuple(pair)].inst
+                inst["_account"] = session.get("account")
+                adapter = choice.registry.adapters[session["instance"]]
+            else:
+                inst, adapter = {"name": session["instance"]}, None
+            self.transfer.capture(inst, adapter, session["native"], None, choice.registry.output_chars)
+        item = self.claim(session["instance"], None)
+        if not item:
+            self.result.update(outcome="limited_wait", free_at=self.wait_until)
+        return item
 
     def step(self, item):
-        choice, answer, job, sid, incoming = item
+        choice, answer = item.choice, item.answer
         key = answer["key"]
         name, model = answer["chosen"]
         inst = choice.candidates[name, model].inst
         self.skipped.add(name)
         self.result.update(instance=name, type=inst["type"], model=model, stage="baseline")
         if not self.transfer:
-            base = self.session["baseline"] if self.session else baseline(self.channel.api, Path(job["cwd"]))
-            self.transfer = Transfer(self.channel, job, base)
+            base = self.session["baseline"] if self.session else baseline(self.channel.api, Path(item.job["cwd"]))
+            self.transfer = Transfer(self.channel, item.job, base, self.deadline, self.session)
             if self.session and self.session.get("transfer"):
                 self.transfer.files = self.session["transfer"]
-                job = dict(job, message=self.transfer.message()) if sid else self.transfer.clean(job)
-            elif self.session and not sid:
-                job = self.transfer.recover_input(job)
-            elif self.session and self.session.get("interrupted") and not job.get("message"):
-                job = dict(job, message="Continue the interrupted task from where you left off.")
-        run = Supervisor(self, choice, answer, job, sid, incoming)
-        kind, free = run.run()
-        if kind == "done" or kind == "timeout" or not model:
-            return None
-        if kind == "other" and not self.grant:
+                item.job = (dict(item.job, message=self.transfer.message()) if item.native
+                            else self.transfer.clean(item.job))
+            elif self.session and not item.native:
+                item.job = self.transfer.recover_input(item.job)
+            elif self.session and self.session.get("interrupted") and not item.job.get("message"):
+                item.job = dict(item.job, message="Continue the interrupted task from where you left off.")
+        run = Supervisor(self, item)
+        kind = run.run()
+        if kind in ("done", "timeout") or not model or (kind == "other" and not self.grant):
             return None
         self.result["stage"] = "handoff"
         if not self.grant:
-            available = self.reserve(name, key)
-            if not free:
-                free = available
+            self.wait_until = self.earliest_wait(self.reserve(name, key))
+        if run.confirmed and not self.expired():
+            self.transfer.capture(inst, run.adapter, run.sid, run.note, choice.registry.output_chars)
+            # If nobody can take over, checkpoint X without changing the next
+            # ordinary resume on X into a recovery instruction.
+            files = self.transfer.files if self.grant or run.note else None
+            self.channel.send("transfer", key=key, files=files, archive=self.transfer.archive)
         if self.grant:
-            if run.confirmed:
-                self.transfer.capture(inst, run.adapter, run.sid, run.note, choice.registry.output_chars)
-                self.channel.send("transfer", key=key, files=self.transfer.files)
-            next_item, free = self.claim(name, key, free)
+            next_item = self.claim(name, key)
             if next_item or self.expired():
                 return next_item
-        if kind != "network":
-            free = free or self.wait_until
-            self.result.update(outcome="limited_wait", free_at=free)
-        self.channel.event("handoff_wait", instance=name, reason=kind, free_at=free)
+        if kind == "network" and not self.wait_until:
+            self.wait_until = selection.retry_time(selection.now(), choice.registry.retry_seconds)
+        self.result.update(outcome="limited_wait", free_at=self.wait_until)
+        self.channel.event("handoff_wait", instance=name, reason=kind, free_at=self.wait_until)
         return None
 
     def run(self):
         try:
             item = self.initial()
-            if self.job.get("timeout"):
-                self.deadline = time.monotonic() + self.job["timeout"]
             while item:
-                choice, answer, *_ = item
-                with self.channel.lease(answer["key"]):
+                with self.channel.lease(item.answer["key"]):
                     try:
                         item = self.step(item)
                     except (Exception, SystemExit) as exc:
                         result = self.result
                         result.update(code=result["code"] or 1, error=type(exc).__name__)
-                        failure = choice.candidates[tuple(answer["chosen"])].inst.get("_failure")
+                        failure = item.choice.candidates[tuple(item.answer["chosen"])].inst.get("_failure")
                         if isinstance(failure, Failure):
                             result["reason"] = failure.value
                         elif isinstance(exc, FileNotFoundError):
@@ -251,7 +283,16 @@ class Invocation:
             if self.result["outcome"] != "done" and not self.result["code"]:
                 self.result["code"] = 1
             self.result.pop("stage", None)
+        except (TimeoutError, Rejected):
+            if not self.expired():
+                raise
         finally:
+            if self.expired():
+                self.result.update(code=process.TIMEOUT_CODE, outcome="failed", reason="call deadline exceeded")
+                self.result.pop("free_at", None)
+                self.result.pop("reply", None)
+            if self.transfer:
+                self.transfer.discard()
             self.release()
 
 
@@ -261,39 +302,49 @@ def call(config, *, api=None):
     return invoke(config, api, api.unit.name)
 
 
-def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=False):
+def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=False, deadline=None):
     pairs = [pair for pair in registry.candidates(job, session) if pair[0] not in exclude]
     names = dict.fromkeys(name for name, _ in pairs)
+    binding_error = None
     for name in names:
         inst = registry.instances[name]
-        if session and any(inst[k] != session[k] for k in ("type", "home")):
-            raise Rejected("session instance changed type or home")
+        if session and any(inst[k] != session[k] for k in ("type", "home", "host")):
+            binding_error = "session instance changed type, home or host"
+            pairs = []
+            break
         handler = adapters.session_binding(registry.adapters[name], inst)
         if session and handler != session.get("handler"):
-            raise Rejected("session handler changed or cannot be verified")
+            binding_error = "session handler changed or cannot be verified"
+            pairs = []
+            break
         inst.update(_api=api, _call=job, _spawn=process.spawn, _handler=handler)
     if previous is not None:
+        if session and session.get("account") is not None and session["instance"] in names:
+            refresh |= "adapter" in registry.instances[session["instance"]]
+        interval = registry.poll_seconds
         if refresh:
-            # A reservation holds capacity, not quota. Measure again after the transfer.
-            interval = registry.poll_seconds
             registry.poll_seconds = 0
-            try:
-                return polling.offline(api, registry, pairs, previous, session)
-            finally:
-                registry.poll_seconds = interval
-        return polling.offline(api, registry, pairs, previous, session)
-    return polling.prepare(registry, pairs, None, session)
+        try:
+            prepared = polling.offline(api, registry, pairs, previous, session, deadline=deadline)
+        finally:
+            registry.poll_seconds = interval
+    else:
+        prepared = polling.prepare(registry, pairs, None, session)
+    prepared.choice.binding_error = binding_error
+    return prepared
 
 
-def decide(channel, job, *, source=None, key=None, session=None, reservation=None, exclude=(), redirect=None):
+def decide(channel, job, *, source=None, key=None, session=None, reservation=None, exclude=(), redirect=None,
+           checking=False, refresh=False):
     """Retry preparation only after an explicit refusal to commit stale policy."""
     op = "handoff" if key and source else "reserve" if source else "admit"
     for _ in range(3):
         registry = Registry(channel.api)
         prepared = prepare(channel.api, registry, job, channel.snapshot(), session,
-                           exclude=set(exclude) | ({source} if source else set()), refresh=bool(reservation))
+                           exclude=set(exclude) | ({source} if source else set()), refresh=bool(reservation) or refresh,
+                           deadline=channel.deadline)
         answer = channel.decide(op, prepared, job, source=source, key=key, session=session, reservation=reservation,
-                                redirect=redirect)
+                                redirect=redirect, checking=checking)
         if not answer.get("retry"):
             return prepared.choice, answer
         channel.event("prepare_retry", reason="registry or broker changed")

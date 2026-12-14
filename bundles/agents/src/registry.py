@@ -6,7 +6,7 @@ from pathlib import Path
 from . import adapters
 
 # Independent of transport framing and of documentation in each set's schema.
-CONTRACT = 2
+CONTRACT = 3
 
 
 def tags(values, at):

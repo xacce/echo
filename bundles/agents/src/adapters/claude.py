@@ -150,16 +150,15 @@ def visible(record):
             output = part.get("content", "")
             if isinstance(output, list):
                 output = "\n".join(p["text"] for p in output if p.get("type") == "text")
-            yield {"role": "tool_result", "id": part["tool_use_id"], "output": output}
+            yield {"role": "tool_result", "id": part["tool_use_id"], "output": output,
+                   "cut": part["tool_use_id"] in record.get("echo_cut", [])}
 
 
 def export(inst, session):
-    path = common.transcript(PATTERN, inst, session)
-    return history.export(inst, history.read(path, visible) if path else ())
+    return common.export_transcript(PATTERN, inst, session, visible)
 
 
-def imported(path, sid, cwd):
-    parent = None
+def blocks(path):
     for row in history.native_rows(path):
         role = row["role"]
         if role == "tool_call":
@@ -175,10 +174,22 @@ def imported(path, sid, cwd):
             part = {"type": "tool_result", "tool_use_id": row["id"], "content": row["output"]}
         else:
             part = {"type": "text", "text": row["text"]}
+        yield role, part, row
+
+
+def imported(path, sid, cwd):
+    # Claude resolves tools against the immediately preceding assistant message.
+    # Group concurrent calls and all their results before emitting the next turn.
+    from itertools import groupby
+    parent = None
+    for role, group in groupby(blocks(path), key=lambda block: block[0]):
+        parts = list(group)
+        row = parts[0][2]
+        cuts = [r["id"] for _, _, r in parts if r.get("cut")]
         uid = str(uuid.uuid4())
-        yield {"type": role, "uuid": uid, "parentUuid": parent, "sessionId": sid, "cwd": cwd,
+        yield {"type": role, "echo_cut": cuts, "uuid": uid, "parentUuid": parent, "sessionId": sid, "cwd": cwd,
                "timestamp": row.get("at") or history.now(), "isSidechain": False, "userType": "external",
-               "message": {"role": role, "content": [part]}}
+               "message": {"role": role, "content": [part for _, part, _ in parts]}}
         parent = uid
 
 
@@ -186,5 +197,5 @@ def import_(inst, path):
     sid = str(uuid.uuid4())
     cwd = inst["_call"]["cwd"]
     folder = Path(inst["home"]) / "projects" / re.sub("[^A-Za-z0-9]", "-", cwd)
-    history.native(folder / (sid + ".jsonl"), imported(path, sid, cwd))
+    history.stage(inst, folder / (sid + ".jsonl"), imported(path, sid, cwd))
     return sid

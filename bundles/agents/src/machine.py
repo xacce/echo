@@ -29,6 +29,9 @@ def same_call(item, info):
 
 class Rejected(ValueError):
     """A fixed diagnostic safe for the shared journal."""
+    def __init__(self, reason, free_at=None):
+        super().__init__(reason)
+        self.free_at = free_at
 
 
 def same_file(a, b):
@@ -145,7 +148,7 @@ class Machine:
             raise Rejected("session belongs to a different project, task or unit")
         return record
 
-    def save_session(self, info, inst, sid, base, *, filters=None, interrupted=False, state=None):
+    def save_session(self, info, inst, sid, base, *, filters=None, interrupted=False, state=None, archive=None):
         owner = owner_of(info)
         previous = self.session(info["session"], owner, required=False)
         history = previous.get("history", []) if previous else []
@@ -153,6 +156,7 @@ class Machine:
             history.append({"from": previous["instance"], "to": inst["name"], "at": selection.now().isoformat(),
                             "native": previous["native"], "call": info["call"]})
         record = {**info, "filters": filters, "interrupted": interrupted,
+                  "archive": archive if archive is not None else (previous or {}).get("archive", {}),
                   "history": history, "host": inst["host"], "instance": inst["name"],
                   "type": inst["type"], "home": inst["home"], "native": sid,
                   "baseline": previous["baseline"] if previous else base,
@@ -217,6 +221,9 @@ class Machine:
 
     def dispatch(self, request, *, broker=None, prepared=None):
         """The only write interface used by clients, over TCP or in process."""
+        contract = request.get("contract", 2)
+        if contract != CONTRACT:
+            raise Rejected(f"incompatible agents contracts (client {contract}, broker {CONTRACT})")
         op, info = request["op"], request["info"]
         if op in DECISIONS:
             return self.decide(request, broker=broker, prepared=prepared)
@@ -246,11 +253,11 @@ class Machine:
                 raise Rejected("unknown or expired agent lease")
             if op == "watch":
                 return self.watch(state, item, request)
-            if op == "note":
+            if op in ("note", "note_check"):
                 grant = state["reservations"].get(request["target"])
                 valid = (grant and grant["token"] == request["token"] and same_call(grant, info)
                          and not selection.reservation_expired(grant, selection.now()) and self.current_source(grant))
-                if valid and item.get("note") != request["path"]:
+                if valid and op == "note" and item.get("note") != request["path"]:
                     item["note"] = request["path"]
                     self.record(state, "note_requested", **info, instance=item["instance"], target=request["target"],
                                 path=item["note"], method=request["method"])
@@ -263,6 +270,7 @@ class Machine:
                 if "native" in item:
                     session = self.session(info["session"], owner_of(info))
                     session["transfer"] = item["transfer"]
+                    session["archive"] = request["archive"]
                     state.setdefault("outbox", {})["session"] = session
                 self.save(state)
                 return {}
@@ -301,7 +309,7 @@ class Machine:
                 if (sid or request.get("interrupted")) and not request.get("provisional"):
                     inst = self.admitted(item).inst
                     self.save_session(info, inst, sid, request["baseline"], filters=item["filters"],
-                                      interrupted=True, state=state)
+                                      interrupted=True, state=state, archive=request.get("archive"))
                     item["native"] = sid
                     item.pop("incoming", None)
                 self.record(state, op, **info, instance=item["instance"], native=sid, **fields)
@@ -309,9 +317,11 @@ class Machine:
             elif op == "finish":
                 if "classification" not in item:
                     item["classification"] = self.finish(state, key, info, request)
-                    if item.get("native") and request["success"]:
+                    if item.get("native") and (request["success"] or request.get("archive")):
                         session = self.session(info["session"], owner_of(info))
-                        session["interrupted"] = False
+                        session["interrupted"] = not request["success"]
+                        if request.get("archive"):
+                            session["archive"] = request["archive"]
                         state.setdefault("outbox", {})["session"] = session
                 self.save(state)
                 return item["classification"]
@@ -408,7 +418,8 @@ class Machine:
             registry = None  # Lost the broker before commit. Fence the old request and prepare locally.
         problems = {}
         if self.poller and registry.version == request["version"]:
-            problems = self.poller.for_call(registry, request["facts"], state, when, request.get("reservation"))
+            problems = self.poller.for_call(registry, request["facts"], state, when,
+                                            request.get("reservation"), request.get("deadline"), request.get("resume"))
         with self.store.lock():
             when = selection.now()
             state = self.load()
@@ -525,6 +536,13 @@ class Machine:
             if (not old or not same_call(old, info) or old["filters"] != request["filters"]
                     or process.running(old) or not (old.get("transfer") or old.get("incoming"))):
                 raise Rejected("cannot replace active source")
+        if request.get("deadline") is not None and time.monotonic() >= request["deadline"]:
+            return {"error": "call deadline exceeded"}
+        if token and request.get("checking"):
+            self.record(state, "recipient_checked", **info, chosen=chosen, candidates=rows)
+            if chosen:
+                return {"chosen": list(chosen)}
+            return {"error": "reservation expired or target unavailable", "free_at": free}
         if chosen and not reserve:
             self.check_log(log)
             if any(same_file(log, a.get("log")) or same_file(log, a.get("prompt_file"))
@@ -543,11 +561,20 @@ class Machine:
         self.record(state, "selection", **info, broker=broker, candidates=rows, chosen=None if reason else chosen,
                    free_at=None if chosen else free, reason=reason)
         if reason:
-            return {"error": reason}
+            return {"error": reason, "free_at": free}
         answer = {"chosen": list(chosen) if chosen else None, "free_at": None if chosen else free}
         if not chosen:
             if request.get("resume") and not reserve:
                 answer.update(redirect=key, generation=request["resume"], session=info["session"], call=info["call"])
+                # Only the store owner knows the account for a limits-only adapter.
+                prior = self.session(info["session"], owner_of(info))
+                for c in candidates:
+                    if (not c.problem and c.name == prior["instance"] and c.inst["type"] == prior["type"]
+                            and c.inst["home"] == prior["home"] and c.inst["host"] == prior["host"]
+                            and c.inst.get("_handler") == prior.get("handler")
+                            and c.inst.get("_account") == prior.get("account")):
+                        answer["readable"] = [c.name, c.model]
+                        break
             return answer
         name, model = chosen
         candidate = next(c for c in candidates if (c.name, c.model) == chosen)

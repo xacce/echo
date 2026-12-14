@@ -4,12 +4,13 @@ import time
 import uuid
 from pathlib import Path
 
-from . import polling, process, selection
+from . import freeze, hooks, polling, process, selection
 from .transfer import read
 
 
 class Supervisor:
-    def __init__(self, call, choice, answer, job, native, incoming):
+    def __init__(self, call, item):
+        choice, answer = item.choice, item.answer
         self.call, self.channel = call, call.channel
         self.key = answer["key"]
         self.name, model = answer["chosen"]
@@ -19,9 +20,12 @@ class Supervisor:
         self.registry = choice.registry
         self.adapter = self.registry.adapters[self.name]
         self.model = self.registry.models[model]["runs_on"][self.inst["type"]] if model else None
-        self.job, self.sid = job, native
-        self.incoming = incoming
-        self.confirmed = not incoming
+        self.job, self.sid = item.job, item.native
+        self.incoming = item.incoming
+        self.confirmed = not item.incoming
+        self.expected = item.native if item.incoming else None
+        self.reported = self.note_deadline = None
+        self.failed_note = False
         self.registered = None
         self.notify_unavailable = False
         self.note = self.note_command = None
@@ -54,7 +58,7 @@ class Supervisor:
             if selection.due(old, self.inst, selection.now(), interval):
                 try:
                     poll = polling.isolated(self.channel.api, self.registry, self.name, interval, snapshot,
-                                            models=[self.candidate.model], call=self.job)
+                                            models=[self.candidate.model], call=self.job, deadline=self.call.deadline)
                     measured = poll.choice.candidates[self.name, self.candidate.model]
                     if measured.problem:
                         self.event("poll_failed", reason=measured.problem)
@@ -75,63 +79,106 @@ class Supervisor:
                 self.event("stream_failed", reason=type(exc).__name__)
         return self.channel.send("watch", key=self.key, **fields)["due"]
 
+    def authorized(self, method=None):
+        grant = self.call.grant
+        if not grant or self.call.grant_expired():
+            return False
+        reply = self.channel.send("note" if method else "note_check", key=self.key, target=grant["instance"],
+                                  token=grant["token"], path=str(self.note), method=method)
+        return reply["valid"] and not self.call.grant_expired() and not self.call.expired()
+
     def request_note(self, proc):
         if not self.sid or not self.confirmed or not self.call.grant:
             return False
-        grant = self.call.grant
-        if self.call.grant_expired():
+        if not self.authorized():
             self.call.release()
             return False
-        notify = None if self.notify_unavailable else getattr(self.adapter, "notify", None)
-        if not notify:
-            try:
-                if not self.adapter.safe_point(self.inst, self.sid):
-                    return False
-            except (Exception, SystemExit) as exc:
-                self.event("safe_point_failed", reason=type(exc).__name__)
-                self.call.release()
-                return False
         path = self.call.transfer.path(".note.md")
-        confirmed = self.channel.send("note", key=self.key, target=grant["instance"], token=grant["token"],
-                                      path=str(path), method="notify" if notify else "resume")
-        if not confirmed["valid"]:
-            self.call.release()
-            return False
-        if proc.poll() is not None or self.call.grant_expired():
-            return False
+        destination = f"to this file: {path}" if self.job["tools"] else "as your only reply"
         command = ("Handoff confirmed. Write a handoff note describing progress, next steps and important details "
-                   f"to this file: {path}\nThen exit. Do no other work.")
-        if not self.job["tools"]:
-            command += " File tools are disabled, so return the note as your only reply."
-        if notify:
+                   f"{destination}\nThen exit. Do no other work.")
+        if not self.notify_unavailable and hasattr(self.adapter, "notify"):
+            self.note = path
+            if not self.authorized("notify") or proc.poll() is not None:
+                self.note = None
+                return False
+            self.begin_note()
             try:
-                if notify(self.inst, self.sid, command) is False:
+                reply = hooks.run(self.inst, "notify", self.sid, command, deadline=self.note_deadline)
+                if reply["value"] is False:
                     raise NotImplementedError()
+            except TimeoutError:
+                self.event("note_timeout", method="notify")
+                self.failed_note = True
+                process.stop(proc)
             except (Exception, SystemExit) as exc:
                 self.event("notify_failed", reason=type(exc).__name__)
                 self.notify_unavailable = True
+                self.note = None
                 return False
-        else:
+            return True
+
+        # No tool may start between the adapter reading its transcript and the
+        # stop. If even one descendant cannot be held, leave the CLI running.
+        with freeze.tree(proc) as held:
+            if not held:
+                self.event("safe_point_failed", reason="could not suspend agent tree")
+                return False
+            try:
+                limit = time.monotonic() + 10
+                reply = hooks.run(self.inst, "safe_point", self.sid, deadline=min(limit, self.call.deadline or limit))
+            except (Exception, SystemExit) as exc:
+                self.event("safe_point_failed", reason=type(exc).__name__)
+                return False
+            if reply["value"] is not True or not self.authorized() or proc.poll() is not None:
+                return False
             process.stop(proc)
-            self.note_command = command
+        self.note_command = command
         self.note = path
         return True
 
-    def note_wait(self, proc):
+    def begin_note(self):
         end = time.monotonic() + self.registry.note_seconds
-        if self.call.deadline:
-            end = min(end, self.call.deadline)
+        self.note_deadline = min(end, self.call.deadline or end)
+
+    def note_wait(self, proc):
         try:
-            return process.wait(proc, end)
+            return process.wait(proc, self.note_deadline)
         except subprocess.TimeoutExpired:
             self.event("note_timeout")
+            self.failed_note = True
             process.stop(proc)
             return process.TIMEOUT_CODE
 
-    def opened(self):
-        # A caller-supplied native id is not evidence that the CLI has read it.
+    def opened(self, *, completed=False):
+        if not self.sid or (self.expected and self.sid != self.expected):
+            return False
         check = getattr(self.adapter, "opened", None)
-        return not check or check(self.inst, self.sid, self.job["log"])
+        if check is None:
+            # Successful completion is the only evidence for an opaque adapter.
+            return completed and self.reported == self.sid
+        return check(self.inst, self.sid, self.job["log"]) is True
+
+    def accept(self):
+        self.confirmed = True
+        self.registered = self.sid
+        self.call.transfer.published = None
+        self.result["session"] = self.channel.info["session"]
+        if self.incoming:
+            self.call.skipped = {self.name}
+            self.call.wait_until = None
+
+    def finish_note(self, success):
+        if success and not self.failed_note and not self.job["tools"]:
+            try:
+                self.note.write_text(self.adapter.reply(self.inst, self.job["log"]), encoding="utf-8")
+            except (Exception, SystemExit) as exc:
+                self.event("note_failed", reason=type(exc).__name__)
+                success = False
+        if not success or self.failed_note or not read(self.note):
+            self.note.unlink(missing_ok=True)
+            self.note = None
+        self.event("note_finished", written=bool(self.note))
 
     def wait(self, proc):
         if self.note_turn:
@@ -151,11 +198,10 @@ class Supervisor:
             if not self.sid and hasattr(self.adapter, "session_id"):
                 self.sid = self.adapter.session_id(self.inst, self.job["log"])
             if self.sid and self.registered != self.sid and self.opened():
-                self.channel.send("confirm", key=self.key, native=self.sid, baseline=self.call.transfer.base)
-                self.registered = self.sid
-                self.confirmed = True
-                self.result["session"] = self.channel.info["session"]
-            if not self.call.grant and time.monotonic() >= next_check:
+                self.channel.send("confirm", key=self.key, native=self.sid, baseline=self.call.transfer.base,
+                                  archive=self.call.transfer.archive)
+                self.accept()
+            if self.confirmed and not self.call.grant and time.monotonic() >= next_check:
                 if self.due() and proc.poll() is None:
                     self.call.reserve(self.name, self.key)
                 next_check = time.monotonic() + min(2, self.registry.active_poll_seconds)
@@ -173,15 +219,20 @@ class Supervisor:
         Path(job["log"]).parent.mkdir(parents=True, exist_ok=True)
         self.channel.send("launching", key=self.key)
         try:
+            if self.note_turn:
+                if not self.authorized("resume"):
+                    raise ValueError("reservation lost before note resume")
+                self.begin_note()
             if self.sid:
                 proc, native = adapter.resume(self.inst, self.model, self.sid, job.get("message") or "")
             else:
                 proc, native = adapter.start(self.inst, self.model, job)
             if self.child is None:
                 self.started(proc)
+            self.reported = native
             self.sid = native or self.sid
             self.channel.send("start", key=self.key, native=self.sid, baseline=self.call.transfer.base,
-                              provisional=not self.confirmed)
+                              provisional=not self.confirmed, archive=self.call.transfer.archive)
             if self.sid and self.confirmed:
                 self.registered = self.sid
                 self.result["session"] = self.channel.info["session"]
@@ -222,16 +273,28 @@ class Supervisor:
             observed = {**(observed or {}), "remaining": 0, "source": "exit",
                         "resets_at": (observed or {}).get("resets_at") or outcome.get("resets_at")}
         success = code == 0 and kind == "other" and not outcome.get("failed")
-        self.confirmed |= success or bool(self.note)
-        self.channel.send("exit", key=self.key, code=code, native=self.sid, baseline=self.call.transfer.base,
-                          provisional=not self.confirmed, interrupted=kind in ("network", "limit"))
+        if not self.confirmed and success:
+            if self.opened(completed=True):
+                self.accept()
+            else:
+                success = False
+                self.event("unconfirmed_session", reason="missing or mismatched native session")
+        transfer = self.call.transfer
+        self.channel.send("exit", key=self.key, code=code, native=self.sid, baseline=transfer.base,
+                          provisional=not self.confirmed, interrupted=kind in ("network", "limit"),
+                          archive=transfer.archive)
         if self.confirmed and (self.sid or kind in ("network", "limit")):
             self.result["session"] = self.channel.info["session"]
-        answer = self.channel.send("finish", key=self.key, kind=kind, observed=observed,
-                                   success=success and not self.note)
+        done = success and not self.note
+        if done and self.model and self.sid:
+            transfer.capture(self.inst, self.adapter, self.sid, None, self.registry.output_chars)
+        answer = self.channel.send("finish", key=self.key, kind=kind, observed=observed, success=done,
+                                   archive=transfer.archive if done else None)
         if self.confirmed:
             self.call.wait_until = answer["source_free_at"]
-        return kind, success, answer["free_at"]
+        else:
+            self.call.wait_until = self.call.earliest_wait(answer["source_free_at"])
+        return kind, success
 
     def restart(self, job, reason):
         self.job = dict(job, log=str(self.call.transfer.path(".log")))
@@ -244,45 +307,48 @@ class Supervisor:
         while True:
             if self.call.expired():
                 self.result["code"] = process.TIMEOUT_CODE
-                return "timeout", None
+                return "timeout"
             try:
                 code = self.launch()
-                kind, success, free = self.classify(code)
+                kind, success = self.classify(code)
             except (Exception, SystemExit) as exc:
                 if self.note:
                     self.event("note_failed", reason=type(exc).__name__)
-                    return "handoff", None
+                    self.finish_note(False)
+                    return "handoff"
                 if self.confirmed or self.result["stage"] not in ("start", "resume"):
                     raise
                 self.event("launch_failed", reason=type(exc).__name__)
-                kind, success, free, code = "other", False, None, 1
+                kind, success, code = "other", False, 1
             if self.note_command and not self.note_turn and kind != "limit":
                 self.note_turn = True
                 self.restart(dict(self.job, message=self.note_command), "handoff note")
                 continue
             if self.note:
-                if not self.job["tools"] and success and not read(self.note):
-                    self.note.write_text(self.adapter.reply(self.inst, self.job["log"]), encoding="utf-8")
-                self.event("note_finished", written=bool(read(self.note)))
-                return "handoff", free
+                self.finish_note(success)
+                return "handoff"
             if success:
                 if not self.job["tools"]:
                     self.result["stage"] = "reply"
                     self.result["reply"] = self.adapter.reply(self.inst, self.job["log"])
                 self.result.update(outcome="done", code=0)
-                return "done", None
+                return "done"
             if code == process.TIMEOUT_CODE:
-                return "timeout", None
+                return "timeout"
+            if self.expected and self.sid != self.expected:
+                kind = "other"  # Never retry a resume on a different native session.
             if kind == "network" and retries and self.model:
                 retries -= 1
                 self.restart(self.job, "network")
                 continue
+            if not self.confirmed:
+                self.call.transfer.discard()
             if kind == "other" and not self.confirmed:
                 if imported:
-                    imported, self.sid = False, None
+                    imported, self.sid, self.expected = False, None, None
                     self.restart(self.call.transfer.clean(self.job), "native session did not open")
                     continue
-                return "launch_failed", None
+                return "launch_failed"
             if kind == "other":
                 self.result["reason"] = "CLI reported failure or an incomplete result"
-            return kind, free
+            return kind

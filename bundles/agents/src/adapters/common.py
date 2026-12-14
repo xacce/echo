@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
-from .. import process, selection
+from .. import history, process, selection
 from . import tools
 from ..session import INDEX_ENV, JOB_ENV, context
 
@@ -142,6 +142,13 @@ def transcript(pattern, inst, session):
     return next(Path(inst["home"]).glob(pattern.format(session)), None)
 
 
+def export_transcript(pattern, inst, session, convert):
+    path = transcript(pattern, inst, session)
+    if not path:
+        raise FileNotFoundError("missing native session")
+    return history.export(inst, history.read(path, convert, inst.get("_invalid")))
+
+
 def safe_point(pattern, inst, session, tool_events):
     """Scan every record: parallel calls can span arbitrarily large tool output."""
     pending = set()
@@ -160,9 +167,13 @@ def safe_point(pattern, inst, session, tool_events):
                     if not key:
                         return False
                     if opened:
+                        if key in pending:
+                            return False
                         pending.add(key)
+                    elif key in pending:
+                        pending.remove(key)
                     else:
-                        pending.discard(key)
+                        return False
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         return False
     return seen and not pending

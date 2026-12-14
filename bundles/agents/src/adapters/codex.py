@@ -231,12 +231,11 @@ def visible(record):
             args = item.get("arguments", item.get("input", item.get("action", "")))
             yield history.tool(key, item.get("name", kind), args)
         else:
-            yield {"role": "tool_result", "id": key, "output": item["output"]}
+            yield {"role": "tool_result", "id": key, "output": item["output"], "cut": record.get("echo_cut")}
 
 
 def export(inst, session):
-    path = common.transcript(PATTERN, inst, session)
-    return history.export(inst, history.read(path, visible) if path else ())
+    return common.export_transcript(PATTERN, inst, session, visible)
 
 
 def imported(path, sid, cwd, stamp):
@@ -252,12 +251,13 @@ def imported(path, sid, cwd, stamp):
         else:
             part = {"type": "input_text" if role == "user" else "output_text", "text": row["text"]}
             item = {"type": "message", "role": role, "content": [part]}
-        yield {"type": "response_item", "timestamp": row.get("at") or stamp, "payload": item}
+        yield {"type": "response_item", "timestamp": row.get("at") or stamp, "payload": item,
+               **({"echo_cut": True} if row.get("cut") else {})}
 
 
 def import_(inst, path):
     sid, stamp = str(uuid.uuid4()), history.now()
     folder = Path(inst["home"]) / "sessions" / stamp[:10].replace("-", "/")
     filename = f"rollout-{stamp[:19].replace(':', '-')}-{sid}.jsonl"
-    history.native(folder / filename, imported(path, sid, inst["_call"]["cwd"], stamp))
+    history.stage(inst, folder / filename, imported(path, sid, inst["_call"]["cwd"], stamp))
     return sid

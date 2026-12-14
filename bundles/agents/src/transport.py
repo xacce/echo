@@ -11,11 +11,16 @@ import socketserver
 
 from . import process
 from .machine import DECISIONS, Rejected
+from .registry import CONTRACT
 
 ENDPOINT = "broker.json"
 LOCAL = "127.0.0.1"
 TIMEOUT = 3
 MAX_FRAME = 4 * 1024 * 1024
+
+
+class Incompatible(Rejected):
+    """Authenticated peer cannot interpret this client's lifecycle operations."""
 
 
 class Unavailable(Exception):
@@ -60,14 +65,18 @@ def exchange(address, request):
         secret = address["secret"]
         with socket.create_connection((LOCAL, address["port"]), timeout=TIMEOUT) as sock, sock.makefile("rwb") as stream:
             nonce = secrets.token_hex(32)
-            send(stream, version=2, nonce=nonce)
+            send(stream, version=2, nonce=nonce, contract=CONTRACT)
             hello = read(stream)
             if not hmac.compare_digest(hello["proof"], proof(secret, "server", nonce)):
                 raise Unavailable("broker authentication failed")
+            if hello.get("contract", 2) != CONTRACT:
+                raise Incompatible("incompatible agent broker, update all runners and clients together")
             send(stream, proof=proof(secret, "client", hello["nonce"]), request=request)
             if request["op"] in DECISIONS:
                 sock.settimeout(35)  # Account probes may need a full CLI timeout.
             return read(stream)["answer"]
+    except Incompatible:
+        raise
     except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
         raise Unavailable(type(exc).__name__) from exc
 
@@ -82,7 +91,9 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             nonce = secrets.token_hex(32)
             secret = self.server.secret
-            send(self.wfile, nonce=nonce, proof=proof(secret, "server", hello["nonce"]))
+            send(self.wfile, nonce=nonce, proof=proof(secret, "server", hello["nonce"]), contract=CONTRACT)
+            if hello.get("contract") != CONTRACT:
+                return
             message = read(self.rfile)
             if not hmac.compare_digest(message["proof"], proof(secret, "client", nonce)):
                 return

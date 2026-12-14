@@ -9,7 +9,8 @@
  "data": {"calls": {"scope": "machine", "kind": "data", "format": 2},
           "logs": {"scope": "clone", "kind": "data", "format": 1}},
  "settings": {
-  "machine": ["instances", "models", "poll_seconds", "active_poll_seconds", "reserve_seconds", "retry_seconds"],
+  "machine": ["instances", "models", "poll_seconds", "active_poll_seconds", "reserve_seconds", "retry_seconds",
+              "network_retries", "note_seconds", "output_chars"],
   "schema": {
    "type": "object", "additionalProperties": false,
    "$defs": {
@@ -38,6 +39,9 @@
     }
    },
    "properties": {
+    "network_retries": {"type": "integer", "minimum": 0, "default": 2},
+    "note_seconds": {"type": "integer", "minimum": 1, "default": 90},
+    "output_chars": {"type": "integer", "minimum": 1, "default": 16000},
     "retry_seconds": {"type": "integer", "minimum": 1, "default": 900},
     "poll_seconds": {"type": "integer", "minimum": 1, "default": 300},
     "active_poll_seconds": {"type": "integer", "minimum": 1, "default": 60},

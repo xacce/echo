@@ -1795,6 +1795,34 @@ class FakeCLI(TestCase):
             finally:
                 release.set()
 
+    def test_native_history_round_trip_retains_visible_turns_only(self):
+        for kind, other in [("claude", "codex"), ("codex", "claude")]:
+            with self.subTest(kind=kind):
+                source = adapters.BUILTINS[kind]
+                target = adapters.BUILTINS[other]
+                inst = {"home": str(self.p.tmp / kind), "_call": {"cwd": str(self.p.root)},
+                        "_history_dir": self.p.tmp, "_output_chars": 4}
+                rows = [{"role": "user", "text": "first"}, {"role": "assistant", "text": "second"},
+                        {"role": "tool_call", "id": "c1", "kind": "shell", "tool": "Bash", "input": "pwd"},
+                        {"role": "tool_result", "id": "c1", "output": "abcdef"}]
+                path = self.p.write("history", "".join(json.dumps(row) + "\n" for row in rows))
+                native = source.import_(inst, path)
+                transcript = next(Path(inst["home"]).rglob(f"*{native}.jsonl"))
+                with transcript.open("a") as out:
+                    print(json.dumps({"type": "response_item", "payload": {"type": "reasoning", "text": "hidden"}}), file=out)
+                    print(json.dumps({"type": "assistant", "message": {"content": [
+                        {"type": "thinking", "thinking": "hidden"}]}}), file=out)
+                    print("{truncated", file=out)
+                exported = Path(source.export(inst, native))
+                self.assertNotIn("hidden", exported.read_text())
+                turns = [json.loads(line) for line in exported.read_text().splitlines()]
+                self.assertEqual([r["role"] for r in turns], [r["role"] for r in rows])
+                self.assertEqual(turns[-1], {"role": "tool_result", "id": "c1", "output": "abcd", "cut": True})
+                dest = dict(inst, home=str(self.p.tmp / other))
+                imported = target.import_(dest, exported)
+                self.assertTrue(target.safe_point(dest, imported))
+                self.assertIn("second", Path(target.export(dest, imported)).read_text())
+
     def test_claude_requires_explicit_login_but_email_is_optional(self):
         api = self.account("claude")
         for auth in ({}, {"loggedIn": False}, {"loggedIn": "true"}, {"loggedIn": True, "authMethod": "none"}):

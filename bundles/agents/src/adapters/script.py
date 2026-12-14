@@ -4,8 +4,9 @@ import uuid
 from pathlib import Path
 
 from .. import process
+from .. import history
 from . import common
-from .common import export, launch
+from .common import launch
 
 modelless = True
 
@@ -61,3 +62,9 @@ def spend(inst, session, since, until):
 
 def reply(inst, log):
     return Path(log).read_text(encoding="utf-8", errors="replace").strip()
+
+
+def export(inst, session):
+    call = inst["_call"]
+    return history.export(inst, [{"role": "user", "text": common.prompt(inst, call, call.get("session"))},
+                                 {"role": "assistant", "text": reply(inst, call["log"])}])

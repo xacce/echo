@@ -4,12 +4,14 @@ import os
 import subprocess
 import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
 from .. import process
+from .. import history
 from . import common, tools
-from .common import events, export, launch, limits_for, probe
+from .common import events, launch, limits_for, probe
 
 PATTERN = "sessions/*/*/*/rollout-*-{}.jsonl"
 supports_no_tools = False
@@ -209,3 +211,49 @@ def codex_spend(chat: Path, t0: datetime, t1: datetime, out: dict) -> dict:
         out["reasoning"] += u.get("reasoning_output_tokens") or 0
         out["messages"] += 1
     return out
+
+
+def visible(record):
+    if record.get("type") != "response_item":
+        return
+    item = record["payload"]
+    kind = item["type"]
+    if kind == "message" and item["role"] in ("user", "assistant"):
+        for part in item["content"]:
+            if part["type"] in ("input_text", "output_text"):
+                yield {"role": item["role"], "text": part["text"], "at": record.get("timestamp")}
+    for opened, key in tool_events(record):
+        if opened:
+            args = item.get("arguments", item.get("input", item.get("action", "")))
+            yield history.tool(key, item.get("name", kind), args)
+        else:
+            yield {"role": "tool_result", "id": key, "output": item["output"]}
+
+
+def export(inst, session):
+    path = common.transcript(PATTERN, inst, session)
+    return history.export(inst, history.read(path, visible) if path else ())
+
+
+def imported(path, sid, cwd, stamp):
+    yield {"type": "session_meta", "timestamp": stamp,
+           "payload": {"id": sid, "timestamp": stamp, "cwd": cwd, "originator": "echo",
+                       "cli_version": "0.0.0", "source": "exec"}}
+    for row in history.native_rows(path):
+        role = row["role"]
+        if role == "tool_call":
+            item = {"type": "function_call", "name": row["tool"], "arguments": row["input"], "call_id": row["id"]}
+        elif role == "tool_result":
+            item = {"type": "function_call_output", "call_id": row["id"], "output": row["output"]}
+        else:
+            part = {"type": "input_text" if role == "user" else "output_text", "text": row["text"]}
+            item = {"type": "message", "role": role, "content": [part]}
+        yield {"type": "response_item", "timestamp": row.get("at") or stamp, "payload": item}
+
+
+def import_(inst, path):
+    sid, stamp = str(uuid.uuid4()), history.now()
+    folder = Path(inst["home"]) / "sessions" / stamp[:10].replace("-", "/")
+    filename = f"rollout-{stamp[:19].replace(':', '-')}-{sid}.jsonl"
+    history.native(folder / filename, imported(path, sid, inst["_call"]["cwd"], stamp))
+    return sid

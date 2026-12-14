@@ -175,7 +175,3 @@ def spend_window(since, until):
     t0 = datetime.fromisoformat(since)
     t1 = datetime.fromisoformat(until) if until else datetime.now(timezone.utc)
     return t0, t1, dict.fromkeys(SPEND_KEYS, 0) | {"messages": 0, "cost": None}
-
-
-def export(inst, session):
-    raise NotImplementedError("common session history is not available yet")

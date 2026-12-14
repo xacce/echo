@@ -1,11 +1,13 @@
 """Claude Code. auth status identifies the account. Quota arrives only on a live stream."""
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .. import history
 from . import common
-from .common import events, export, launch, limits_for, probe
+from .common import events, launch, limits_for, probe
 
 PATTERN = "projects/*/{}.jsonl"
 
@@ -127,3 +129,57 @@ def read_spend(chat, since, until):
             out["cost"] = (out["cost"] or 0) + u["_cost"]
     out["messages"] = len(seen)
     return out
+
+
+def visible(record):
+    role = record.get("type")
+    if role not in ("assistant", "user"):
+        return
+    content = record["message"]["content"]
+    for part in [{"type": "text", "text": content}] if isinstance(content, str) else content:
+        if part["type"] == "text":
+            yield {"role": role, "text": part["text"], "at": record.get("timestamp")}
+        elif part["type"] == "tool_use":
+            yield history.tool(part["id"], part["name"], part["input"])
+        elif part["type"] == "tool_result":
+            output = part.get("content", "")
+            if isinstance(output, list):
+                output = "\n".join(p["text"] for p in output if p.get("type") == "text")
+            yield {"role": "tool_result", "id": part["tool_use_id"], "output": output}
+
+
+def export(inst, session):
+    path = common.transcript(PATTERN, inst, session)
+    return history.export(inst, history.read(path, visible) if path else ())
+
+
+def imported(path, sid, cwd):
+    parent = None
+    for row in history.native_rows(path):
+        role = row["role"]
+        if role == "tool_call":
+            role = "assistant"
+            try:
+                args = json.loads(row["input"])
+            except ValueError:
+                args = None
+            part = {"type": "tool_use", "id": row["id"], "name": row["tool"],
+                    "input": args if isinstance(args, dict) else {"input": row["input"]}}
+        elif role == "tool_result":
+            role = "user"
+            part = {"type": "tool_result", "tool_use_id": row["id"], "content": row["output"]}
+        else:
+            part = {"type": "text", "text": row["text"]}
+        uid = str(uuid.uuid4())
+        yield {"type": role, "uuid": uid, "parentUuid": parent, "sessionId": sid, "cwd": cwd,
+               "timestamp": row.get("at") or history.now(), "isSidechain": False, "userType": "external",
+               "message": {"role": role, "content": [part]}}
+        parent = uid
+
+
+def import_(inst, path):
+    sid = str(uuid.uuid4())
+    cwd = inst["_call"]["cwd"]
+    folder = Path(inst["home"]) / "projects" / re.sub("[^A-Za-z0-9]", "-", cwd)
+    history.native(folder / (sid + ".jsonl"), imported(path, sid, cwd))
+    return sid

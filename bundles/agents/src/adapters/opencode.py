@@ -7,8 +7,9 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
+from .. import history
 from . import common
-from .common import events, export, launch, probe
+from .common import events, launch, probe
 
 
 supports_no_tools = False
@@ -129,3 +130,26 @@ def read_spend(db, session, since, until):
             out["cost"] = (out["cost"] or 0) + d["cost"]
         out["messages"] += 1
     return out
+
+
+def visible(inst, session):
+    db = Path(env(inst)["OPENCODE_DB"])
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        rows = conn.execute("SELECT m.type, p.type, p.data, p.time_created FROM session_part p "
+                            "JOIN session_message m ON p.message_id=m.id AND p.session_id=m.session_id "
+                            "WHERE p.session_id=? ORDER BY p.time_created, p.id", (session,))
+        for role, kind, raw, created in rows:
+            data = json.loads(raw)
+            if kind == "text" and role in ("assistant", "user"):
+                yield {"role": role, "text": data["text"],
+                       "at": datetime.fromtimestamp(created / 1000, timezone.utc).isoformat()}
+            elif kind == "tool":
+                state = data["state"]
+                key = data.get("callID") or data["id"]
+                yield history.tool(key, data["tool"], state.get("input", ""))
+                if state["status"] in ("completed", "error"):
+                    yield {"role": "tool_result", "id": key, "output": state.get("output", state.get("error", ""))}
+
+
+def export(inst, session):
+    return history.export(inst, visible(inst, session))

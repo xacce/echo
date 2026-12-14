@@ -531,6 +531,71 @@ def start(inst, model, call):
         with channel.lease(answer["key"]):
             yield tuple(answer["chosen"]), channel, answer["key"]
 
+    def test_repeated_delivery_of_call_and_result_preserves_intervening_events(self):
+        api = self.configure({"one": self.instance("one", .8)})
+        machine = client.Machine(api)
+        info = {"call": "call", "session": "sid", "project": str(api.project.common_dir), "task": 7, "unit": None}
+
+        def lost(address, request):
+            machine.dispatch(request)
+            if request["event"] == "call":
+                with machine.store.lock():
+                    machine.event("selection", **info, chosen=["one", "base"])
+            raise transport.Unavailable("reply lost after append")
+
+        with mock.patch.object(transport, "discover", return_value={"version": 2}), \
+                mock.patch.object(transport, "exchange", side_effect=lost) as send:
+            client.Channel(api, info).event("call", config={"log": str(self.p.root / "agent.log")})
+            client.Channel(api, info).event("result", result={"code": 0})
+        self.assertEqual(send.call_count, 2)
+        events = [row for row in machine.journal(info["project"], 7, 1) if row["event"] != "broker_unavailable"]
+        self.assertEqual([e["event"] for e in events], ["call", "selection", "result"])
+        self.assertNotEqual(events[0]["event_id"], events[-1]["event_id"])
+
+    def test_only_interrupted_sessions_can_reserve_with_original_filters(self):
+        api = self.configure({"x": self.instance("x", .9), "y": self.instance("y", .6)})
+        result = client.call(self.config, api=api)
+        machine = client.Machine(api)
+        project = str(api.project.common_dir)
+        owner = {"project": project, "task": 7, "unit": None}
+        saved = machine.session(result["session"], owner)
+        self.assertEqual((saved["instance"], saved["native"], saved["interrupted"]), ("x", "agent-session", False))
+        info = dict(owner, session=result["session"], call="next")
+        job = client.normalize(self.config, self.p.root)
+        with self.assertRaisesRegex(ValueError, "interrupted"):
+            client.reserve(api, job, info, "x")
+        self.p.write("x.json", json.dumps({"classification": "limit"}))
+        limited = client.call(dict(job, session=result["session"]), api=api)
+        self.assertEqual(limited["outcome"], "limited_wait")
+        for changed, source in [(dict(job, tools=True), "x"), (dict(job, agent_tags=[]), "x"), (job, "y")]:
+            with self.assertRaisesRegex(ValueError, "original filters"):
+                client.reserve(api, changed, info, source)
+        grant = client.reserve(api, dict(job, agent_tags=["work", "local", "work"]), info, "x")["reservation"]
+        self.assertEqual((grant["instance"], grant["filters"]), ("y", selection.filters(job)))
+
+    def test_handoff_claim_keeps_filters_even_when_the_same_model_has_both_tags(self):
+        instances = {"x": self.instance("x", .9), "y": self.instance("y", .6)}
+        self.models["base"]["tags"].append("low")
+        api = self.configure(instances)
+        info = {"call": "a", "task": 7, "unit": None, "session": "a", "project": str(api.project.common_dir)}
+        job = client.normalize(self.config, self.p.root)
+        job["log"] = str(self.p.root / "agent.log")
+        channel = client.Channel(api, info)
+        _, admitted = client.decide(channel, job)
+        with channel.lease(admitted["key"]):
+            channel.send("finish", key=admitted["key"], kind="limit", observed={"remaining": 0}, success=False)
+            grant = client.handoff(channel, job, admitted["key"], "x")["reservation"]
+        self.assertEqual(grant["filters"], selection.filters(job))
+        for change in ({"tools": True}, {"agent_tags": []}, {"model_tag": "low"}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "reservation"):
+                client.decide(channel, dict(job, **change), reservation=grant["token"])
+        instances["y"]["tags"].remove("work")
+        channel = client.Channel(self.configure(instances), info)
+        for claim in (job, dict(job, tools=True, model_tag="low", agent_tags=[])):
+            with self.assertRaisesRegex(ValueError, "reservation"):
+                client.decide(channel, claim, reservation=grant["token"])
+        self.assertEqual(channel.snapshot()["reservations"]["y"], grant)
+
     def test_reservation_expiry_release_and_atomic_claim_without_broker(self):
         api = self.configure({"source": self.instance("a", 1), "target": self.instance("b", .8),
                               "wrong": dict(self.instance("c", 1), tags=["other"])})
@@ -808,6 +873,49 @@ Path('ended').touch()
         self.assertTrue((self.p.root / "ended").exists())
         self.assertFalse(json.loads(status.stdout)["one"]["active"])
 
+    def test_recovery_rechecks_a_renewal_or_late_pid_during_confirmation(self):
+        api = self.configure({"one": self.instance("one", .8)})
+        machine = client.Machine(api)
+        info = {"call": "a", "task": 7, "unit": None, "session": "a", "project": str(api.project.common_dir)}
+        job = dict(client.normalize(self.config, self.p.root), log=str(self.p.root / "agent.log"))
+        channel = client.Channel(api, info)
+        _, admitted = client.decide(channel, job)
+        key = admitted["key"]
+        channel.send("launching", key=key)
+        with machine.store.lock():
+            state = machine.read()
+            item = state["active"][key]
+            item["lease_until"] = "2001-01-01T00:00:00Z"
+            machine.prune(state, selection.now())
+            self.assertTrue(item["unconfirmed"])
+            machine.save(state)
+        with self.assertRaisesRegex(ValueError, "no unconfirmed"):
+            machine.recover("a", lambda lines: self.fail("live client"))
+        channel.send("renew", key=key)
+        self.assertNotIn("unconfirmed", machine.snapshot()["active"][key])
+
+        def resumed(lines):
+            channel.send("renew", key=key)
+            return True
+
+        def started(lines):
+            pid = os.getpid()
+            channel.send("started", key=key, pid=pid, birth=client.process.birth(pid), pgid=None)
+            return True
+
+        for confirm in (resumed, started):
+            with machine.store.lock():
+                state = machine.read()
+                state["active"][key].pop("client", None)
+                machine.save(state)
+            with self.assertRaisesRegex(ValueError, "changed during recovery"):
+                machine.recover("a", confirm)
+            self.assertNotIn("unconfirmed", machine.snapshot()["active"][key])
+        with self.assertRaisesRegex(ValueError, "no unconfirmed"):
+            machine.recover("a", lambda lines: True)
+        self.assertTrue(client.process.running(machine.snapshot()["active"][key]))
+        self.assertEqual(client.call(self.config, api=api)["outcome"], "no_candidate")
+
     def test_owner_can_recover_only_an_unconfirmed_launch_after_client_death(self):
         code = CUSTOM + """
 def start(inst, model, call):
@@ -1023,6 +1131,112 @@ def start(inst, model, call):
         self.assertEqual((saved["baseline"]["head"], saved["native"]), (original, "agent-session"))
         decisions = [r for r in self.machine.journal(None, None, 10) if r["event"] == "selection"]
         self.assertEqual([r["broker"] for r in decisions], [first.pid, first.pid, second.pid, second.pid])
+
+    def test_renew_in_election_gap_then_handoff_on_replacement_with_same_lease(self):
+        first = self.service(self.p)
+        self.until(lambda: self.holder() == first.pid and len(self.state()["limits"]) == 2)
+        job = dict(client.normalize(self.job, self.p.root), log=str(self.p.root / "agent.log"))
+        info = {"call": "a", "task": 7, "unit": None, "session": "a", "project": str(self.api.project.common_dir)}
+        channel = client.Channel(self.api, info)
+        channel.event("call", config={"log": job["log"]})
+        _, admitted = client.decide(channel, job)
+        key = admitted["key"]
+        with channel.lease(key):
+            self.stop(first)
+            channel.send("renew", key=key)
+            self.assertIsNotNone(channel.local)
+            channel.send("finish", key=key, kind="limit", observed={"remaining": 0}, success=False)
+            second = self.service(self.other)
+            self.until(lambda: self.holder() == second.pid and time.monotonic() >= channel.discover_after)
+            grant = client.handoff(channel, job, key, "x")["reservation"]
+            self.assertEqual(grant["instance"], "y")
+            self.assertIsNone(channel.local)
+            self.assertTrue(channel.send("release", token=grant["token"])["released"])
+        decisions = [e["broker"] for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
+        self.assertEqual(decisions, [first.pid, second.pid])
+        self.assertFalse(self.state()["active"])
+
+    def test_new_leader_schedules_from_original_measurement_for_active_and_idle_instances(self):
+        self.settings["active_poll_seconds"] = 60
+        (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+        leader = broker.Poller(self.api, self.machine, Event())
+        registry = leader.registry()
+        when = selection.now()
+        state = self.state()
+        state["active"]["lease"] = {"instance": "x"}
+        for name, age in (("x", 59), ("y", 299)):
+            measured = when - timedelta(seconds=age)
+            state["limits"][name] = selection.snapshot({"remaining": .8}, measured, registry.instances[name])
+        with mock.patch.object(leader, "schedule") as schedule:
+            leader.schedule_due(registry, state, when)
+            schedule.assert_not_called()
+            leader.schedule_due(registry, state, when + timedelta(seconds=1))
+            self.assertCountEqual([c.args[1:] for c in schedule.call_args_list], [("x", 60), ("y", 300)])
+
+    def test_status_explains_unavailable_provider_quota_without_compatible_models(self):
+        adapter = self.p.write("provider.py", CUSTOM + """
+def model_account(inst, model):
+    return {"provider": "demo", "id": "account"}, ""
+""")
+        self.settings["instances"]["provider"] = {"type": "provider", "adapter": str(adapter),
+                                                  "home": str(self.p.root / "x.json")}
+        (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+        status = self.p.run("agents", "status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        rows = json.loads(status.stdout)
+        self.assertIn("without a compatible model", rows["provider"]["quota_problem"])
+        self.assertIsNone(rows["x"]["quota_problem"])
+
+    def test_registry_documentation_is_not_policy_and_contract_mismatch_is_explicit(self):
+        registry = module("agents.registry")
+        schema = registry.schema_of(self.api)
+        schema["properties"]["poll_seconds"]["description"] = "Another set documents this field differently"
+        proc = self.service(self.p)
+        self.until(lambda: self.holder() == proc.pid and len(self.state()["limits"]) == 2)
+        info = {"call": "a", "task": 7, "unit": None, "session": "a", "project": str(self.api.project.common_dir)}
+        channel = client.Channel(self.api, info)
+        job = dict(client.normalize(self.job, self.p.root), log=str(self.p.root / "agent.log"))
+        with mock.patch.object(registry, "schema_of", return_value=schema):
+            _, admitted = client.decide(channel, job)
+            with channel.lease(admitted["key"]):
+                self.assertEqual(admitted["chosen"], ["x", "m"])
+        with mock.patch.object(module("agents.channel"), "CONTRACT", 99), \
+                self.assertRaisesRegex(ValueError, "client 99, broker 2"):
+            client.decide(channel, job)
+        prepared = client.prepare(self.api, client.Registry(self.api), job, channel.snapshot())
+        prepared.choice.registry.version = "different-defaults"
+        with self.assertRaisesRegex(ValueError, "incompatible agents defaults"):
+            channel.decide("admit", prepared, job)
+        self.assertIsNone(channel.local)
+
+    def test_hung_limits_process_is_stopped_and_healthy_candidate_can_start(self):
+        adapter = self.p.write("hung.py", CUSTOM + """
+def limits(inst):
+    import os
+    Path(inst["home"]).with_suffix(".pid").write_text(str(os.getpid()))
+    while True:
+        time.sleep(1)
+""")
+        self.settings["instances"]["x"]["adapter"] = str(adapter)
+        (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+        self.gate.touch()
+        poller = self.machine.poller = broker.Poller(self.api, self.machine, Event())
+
+        def exchange(address, request):
+            return self.machine.dispatch(request, broker=123)
+
+        with mock.patch.object(transport, "discover", return_value={"version": 2}), \
+                mock.patch.object(transport, "exchange", side_effect=exchange), \
+                mock.patch.object(client.polling, "PROBE_TIMEOUT", 4):
+            answer = client.call(self.job, api=self.api)
+        self.assertEqual((answer["instance"], answer["outcome"]), ("y", "done"))
+        pid = int((self.p.root / "x.pid").read_text())
+        self.assertIsNone(client.process.birth(pid))
+        self.assertFalse(poller.flights)
+        selection_event, = [e for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
+        self.assertEqual(selection_event["broker"], 123)
+        x, = [r for r in selection_event["candidates"] if r["instance"] == "x"]
+        self.assertIn("TimeoutError", x["detail"])
 
     def test_active_polling_is_faster_and_remote_instances_are_never_probed(self):
         proc = self.service(self.p)

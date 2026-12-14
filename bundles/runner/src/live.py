@@ -11,7 +11,6 @@ import re
 from echo_ext.tasks.runs import Runs, ago
 from echo_ext.tasks.store import Store
 
-LIMIT = re.compile(r"^(.+): usage limit until (\S+)$")  # the runner's own reason: backend and deadline
 TASK_ID = re.compile(r"^t?(\d+)$")  # a slot reserved for "t138" or "138" is held for task 138
 
 
@@ -26,9 +25,9 @@ def read(runs: Runs, ids: list[int] | None) -> dict:
     runs: task -> {agent, model, minutes, finish}, every session and every finish in flight (minutes since it
     started; of two runs of one task, the newest); a session that ended and whose finish runs is reported once, as
     the finish. waiting: task -> the reason the runner last gave for not starting it, only while it is alive, from
-    this runner's start on, and not past a usage limit it named. limits: backend -> until, the unexpired ones."""
+    this runner's start on, and not past a usage limit it named. limits: task -> free_at, the unexpired ones."""
     row = runs.row()
-    out = {"alive": runs.alive(), "runs": {}, "waiting": {}, "limits": runs.limits()}
+    out = {"alive": runs.alive(), "runs": {}, "waiting": {}, "limits": runs.waits()}
     if ids is not None and not ids:
         return out
     for r in runs.in_flight(ids):
@@ -42,15 +41,15 @@ def read(runs: Runs, ids: list[int] | None) -> dict:
         if event != "waiting":
             continue
         try:
-            why = json.loads(data).get("why")
+            details = json.loads(data)
+            why = details.get("why")
         except (TypeError, ValueError, AttributeError):
             continue  # one bad event: skipped, the others still read
         if not isinstance(why, str) or not why.strip():
             continue
         why = why.strip().splitlines()[0]
-        m = LIMIT.match(why)
-        if m and m.group(1) not in out["limits"]:
-            continue  # that backend has no unexpired limit now: the wait is over (an extended one keeps it)
+        if details.get("free_at") and str(tid) not in out["limits"]:
+            continue
         out["waiting"][str(tid)] = why
     return out
 

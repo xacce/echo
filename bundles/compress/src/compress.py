@@ -267,7 +267,7 @@ def prepare(api, task: dict) -> dict:
         else:
             cat = Catalog(api.of("catalog"))
             prompt = keys_head() + search.key_message(cat, f["area"], f["tag"], cat.text(f["area"], f["tag"]))
-    return {"input": prompt, "cwd": tempfile.gettempdir(), "job": "tool"}
+    return {"input": prompt, "cwd": tempfile.gettempdir(), "job": "tool", "tools": False}
 
 
 def _read(path: Path) -> str:
@@ -278,10 +278,11 @@ def finish(api, task: dict, run_: dict) -> None:
     tid = str(task["id"])
     f = task["fields"]
     log = Path(run_["log"])
+    answer = _read(log.with_suffix(".reply"))
     given = _read(log.with_suffix(".prompt.md"))  # the input the model had: the text it worked on is still there?
     try:
         if task["type"] == "compress":
-            m = re.findall(r"<<<TEXT\n(.*?)\nTEXT>>>", _read(log), re.S)
+            m = re.findall(r"<<<TEXT\n(.*?)\nTEXT>>>", answer, re.S)
             if not m:
                 raise Failed("the model gave no <<<TEXT block (see the run log)")
             text = m[-1].strip()
@@ -305,7 +306,7 @@ def finish(api, task: dict, run_: dict) -> None:
                     raise Failed(f"{e}: requeue the compression in the checkout that holds the text now") from None
             tasks(api, "move", tid, "done")
             return
-        got = search.parse_keys(_read(log))
+        got = search.parse_keys(answer)
         if not got:
             raise Failed("the model gave no <<<KEYS block (see the run log)")
         capi = api.of("catalog")

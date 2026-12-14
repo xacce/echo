@@ -1,5 +1,5 @@
 """runner: the loop through its commands, with a stand-in agent and the project's own task types; the parts of the
-loop called in this process (the agent chain, the pick, the TTL check, a survivor's kill)."""
+loop called in this process (retry deadlines, the pick, the TTL check, supervisor cleanup)."""
 import io
 import json
 import os
@@ -7,18 +7,21 @@ import random
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
-from echo.testkit import TestCase, module, stand_in
+from echo.testkit import TestCase, module
 from fixture import (BAD_TYPE, CHECK_TYPE, FAILING_TYPE, FULL_TYPE, GATED_TYPE, PLAIN_TYPE, RUN_SECONDS,
                      WISHES_TYPE, RunnerProject, unit_dir)
 
 loop = module("runner.loop")
-procs = module("runner.procs")
 store_ = module("tasks.store")
 
 
 class RunnerTests(RunnerProject, TestCase):
+    tags = ("cpu-low", "disk-low")
+
     def runner(self, **cfg):
         """The runner's loop in this process, on the project's store."""
         api = self.p.api("runner")
@@ -68,7 +71,8 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertIn("You work on task #1", self.calls()[0]["prompt"])
         self.assertEqual(self.calls()[0]["job"], "task")  # the agent's hooks give a task session echo's index
         t = listed[0]
-        self.assertEqual(t["fields"]["session"], self.calls()[0]["session"])
+        self.assertNotEqual(t["fields"]["session"], self.calls()[0]["session"])
+        self.assertEqual(self.sql("SELECT session FROM runs WHERE task=1")[0][0], t["fields"]["session"])
         self.assertEqual(t["sections"][0]["text"], "done by the fake agent")
         self.assertEqual(self.events(1), ["took", "started", "ended"])
         self.assertFalse(self.status()["alive"])
@@ -76,91 +80,229 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertEqual(len(builds), 1)  # the chain's set: the run, its agent and every child on it
         self.assertEqual({c["build"] for c in self.calls()}, builds)
 
-    def test_a_tier_gives_the_agent_and_model(self):
-        self.configure(tiers={"junior": {"agent": "script", "model": self.agent},
-                              "middle": {"agent": "script", "model": self.fail_agent},
-                              "senior": {"agent": "script", "model": self.agent}})
-        self.add("Easy", "--tier", "junior")
-        self.add("Medium", "--tier", "middle", "--field", f'fallback=["script:{self.agent}"]')
-        self.tasks("release", "2")
-        self.tasks("release", "1")
-        log = self.run_once()
-        self.assertEqual({c["task"]: c["mode"] for c in self.calls()}, {1: "ok", 2: "ok"})  # 2 failed, then fell back
-        self.assertIn("local stand fail", log.split("#2", 1)[1])  # the middle tier's model started task 2
-        self.assertEqual([self.task(t)["status"] for t in (1, 2)], ["done", "done"])
-
-    def test_a_task_s_own_pair_is_used_not_the_tier(self):
-        self.configure(tiers={t: {"agent": "script", "model": self.fail_agent}
-                              for t in ("junior", "middle", "senior")})
-        self.add("A", "--field", "agent=script", "--field", f"model={self.agent}")
+    def test_only_a_matching_instance_can_start(self):
+        self.add("A", "--agent-tag", "local", "--agent-tag", "work", "--model-tag", "low")
         self.tasks("release", "1")
         self.run_once()
-        self.assertEqual([c["mode"] for c in self.calls()], ["ok"])
-
-    def test_a_type_s_agent_beats_the_tier_and_a_tier_gives_its_effort(self):
-        self.configure(tiers={t: {"agent": "script", "model": self.agent} | ({"effort": "low"} if t == "middle"
-                                                                                  else {})
-                              for t in ("junior", "middle", "senior")},
-                       type_agents={"owner-check": {"agent": "codex", "model": "gpt-6.2-astra", "effort": "medium"},
-                                    "tests": "senior"})
-        api = self.p.api("runner")
-        chain = lambda ttype, chosen=None, **f: loop.agent_chain(api, {"id": 1, "type": ttype, "fields": f},  # noqa
-                                                                 chosen or {})[0]
-        astra = {"backend": "codex", "model": "gpt-6.2-astra", "effort": "medium"}
-        self.assertEqual(chain("owner-check", tier="middle"), astra)  # the type's agent, over the task's tier
-        self.assertEqual(chain("owner-check", tier="middle", effort="high")["effort"], "high")  # the task's effort first
-        self.assertEqual(chain("tests", tier="junior"), {"backend": "script", "model": self.agent, "effort": None})
-        self.assertEqual(chain("work", tier="middle")["effort"], "low")  # the tier's effort
-        self.assertEqual(chain("owner-check", agent="claude", model="opus")["backend"], "claude")  # the task's own pair
-        self.assertEqual(chain("owner-check", {"agent": "script", "model": "m"})["model"], "m")  # prepare's
-        self.assertEqual(chain("owner-check"), astra)  # no tier needed: the type gives the agent
-        with self.assertRaisesRegex(store_.TaskError, "it has no tier and no agent and model"):
-            chain("work")
-        self.configure(type_agents={"owner-check": "chief"})  # neither a tier nor an agent: the settings refuse it
-        with self.assertRaisesRegex(api.EchoError, "type_agents"):
-            loop.agent_chain(self.p.api("runner"), {"id": 1, "type": "owner-check", "fields": {"tier": "middle"}}, {})
-
-    def test_tiers_the_settings_refuse_start_nothing_until_fixed(self):
-        self.add("A")
-        self.tasks("release", "1")
-        self.configure(tiers={"junior": {"agent": "script", "model": self.agent},
-                              "middle": {"agent": "script", "model": self.agent}, "senior": {}})
-        r = self.echo("runner", "start", "--once", check=False)  # the senior tier lost its pair: no start
-        self.assertEqual((r.returncode, self.task(1)["status"]), (1, "open"))
-        self.assertIn("senior", r.stderr)
-        self.configure(tiers={"junior": {"agent": "script", "model": self.agent}})
-        r = self.echo("runner", "start", "--once", check=False)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("middle", r.stderr)
-        self.configure()  # fixed: the same task runs, nobody had to move it back
-        self.run_once()
+        self.assertEqual(self.sql("SELECT backend, model FROM runs"), [("stand", "low")])
         self.assertEqual(self.task(1)["status"], "done")
 
-    def test_a_task_without_a_model_waits_open_with_a_problem_until_it_has_one(self):
+    def test_no_candidate_releases_the_worker_and_retries(self):
+        self.configure(threads=1, wait_seconds=1)
+        self.add("A", "--agent-tag", "missing", "--model-tag", "low")
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: "no_candidate" in self.events_now(1), "client refusal")
+        self.assertFalse(self.calls())
+        self.add("B")
+        self.tasks("release", "2")
+        self.wait(lambda: self.task(2)["status"] == "done", "other task")
+        self.tasks("field", "1", "agent_tags", '["work"]')
+        self.wait(lambda: self.task(1)["status"] == "done", "retry")
+        self.stop(p)
+        self.assertEqual([x["task"] for x in self.calls()], [2, 1])
+
+    def test_recovery_respects_each_client_deadline_and_preserves_preparation(self):
+        r = self.runner(threads=2, wait_seconds=60)
+        reset = datetime(2030, 1, 1, tzinfo=timezone.utc).timestamp()
+        sid = "a" * 32
+        for tid, state in enumerate(("no_candidate", "limited_wait"), 1):
+            self.add(state)
+            self.tasks("release", str(tid))
+            r.store.move(tid, "work")
+            previous = {"session": sid, "model": "medium", "backend": "stand"} if state == "limited_wait" else {}
+            until = f"2030-01-01T00:00:0{tid}Z"
+            filters = {"agent_tags": [], "model_tag": "medium"}
+            request = {"task_filters": filters, "filters": filters, "message": "", "prepared": {}}
+            log = r.logs / f"prior-{tid}.log"
+            log.with_suffix(".prompt.md").write_text("saved input", encoding="utf-8")
+            rid = r.runs.add_run(tid, log=str(log), request=json.dumps(request), **previous)
+            r.runs.end_wait(rid, state, 1, until, state)
+        with mock.patch.object(loop, "time") as clock, mock.patch.object(loop.client, "start") as start:
+            start.return_value.pid = 123
+            clock.time.return_value = reset
+            r.recover()
+            r.take()
+            start.assert_not_called()
+            clock.time.return_value = reset + 1
+            r.take()
+            self.assertEqual(start.call_count, 1)
+            first = start.call_args.args[1]
+            self.assertEqual((first["task"], first["session"], first["model_tag"]), (1, None, "medium"))
+            self.assertIn("saved input", Path(first["prompt_file"]).read_text(encoding="utf-8"))
+            clock.time.return_value = reset + 2
+            r.take()
+            self.assertEqual(start.call_count, 2)
+            second = start.call_args.args[1]
+            self.assertEqual((second["task"], second["session"], second["message"]), (2, sid, "limited_wait"))
+            self.assertEqual(r.pending, [])
+
+    def pending_call(self, r, tid, outcome, until):
+        """A real run and prompt, with the client's last JSON line already on disk."""
+        self.add("A", "--agent-tag", "work", "--model-tag", "high")
+        self.tasks("release", str(tid))
+        r.store.move(tid, "work")
+        with mock.patch.object(loop.client, "start") as start:
+            start.return_value.pid = 123
+            r.launch(tid)
+        active = next(a for a in r.active.values() if a.task == tid)
+        result = {"instance": None, "session": None, "log": active.job["log"], "model": None}
+        lines = []
+        if outcome != "no_candidate":
+            result.update(instance="first", model="initial", session="a" * 32)
+            lines.append(json.dumps(result))
+        if outcome:
+            lines.append(json.dumps(dict(result, outcome=outcome, free_at=until, code=1)))
+        active.output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return active
+
+    def test_open_runs_recover_final_waits_but_a_start_record_is_interrupted(self):
+        r = self.runner()
+        until = "2099-01-01T00:00:00Z"
+        for tid, outcome in enumerate(("no_candidate", "limited_wait", None), 1):
+            self.pending_call(r, tid, outcome, until)
+        recovered = self.runner()
+        recovered.recover()
+        for tid, state in enumerate(("no_candidate", "limited_wait"), 1):
+            last = recovered.runs.last_run(tid)
+            self.assertEqual(last["state"], state)
+            self.assertEqual(recovered.runs.wait_info(last).free_at, until)
+            self.assertTrue(recovered.resting(tid))
+        self.assertEqual(recovered.runs.last_run(3)["state"], "interrupted")
+        self.assertFalse(recovered.resting(3))
+        self.assertEqual(dict(recovered.pending)[3], loop.MESSAGES["restarted"])
+
+    def test_stop_after_the_client_response_keeps_the_wait(self):
+        r = self.runner()
+        until = "2099-01-01T00:00:00Z"
+        for tid, outcome in enumerate(("no_candidate", "limited_wait"), 1):
+            active = self.pending_call(r, tid, outcome, until)
+            with mock.patch.object(loop.client, "cancel"):
+                r.stop(active, "interrupted", "stopping")
+            self.assertEqual(r.runs.last_run(tid)["state"], outcome)
+        restarted = self.runner()
+        restarted.recover()
+        self.assertEqual(restarted.runs.waits(), {"1": until, "2": until})
+        with mock.patch.object(loop.client, "start") as start:
+            restarted.take()
+            start.assert_not_called()
+
+    def test_prepare_can_only_narrow_task_filters_before_the_client_starts(self):
+        r = self.runner()
+        for tid, answer in enumerate(({"model_tag": "high"}, {"agent_tags": ["local", "work"]},
+                                      {"model_tag": "low"}, {"mechanical": True, "agent_tags": ["local"]}), 1):
+            self.add("A", "--agent-tag", "work", "--model-tag", "high")
+            self.tasks("release", str(tid))
+            r.store.move(tid, "work")
+            with mock.patch.object(r, "step", return_value=(0, json.dumps(answer))), \
+                    mock.patch.object(loop.client, "start") as start:
+                start.return_value.pid = 123
+                r.launch(tid)
+                if tid <= 2:
+                    job = start.call_args.args[1]
+                    self.assertEqual(job["model_tag"], "high")
+                    self.assertEqual(job["agent_tags"], ["work"] if tid == 1 else ["work", "local"])
+                else:
+                    start.assert_not_called()
+                    self.assertEqual(r.store.get(tid)["status"], "blocked")
+                    self.assertIsNone(r.runs.last_run(tid))
+
+    def test_resume_keeps_tags_added_by_the_initial_prepare(self):
+        r = self.runner()
+        # A step supplying environment values runs again after restart.
+        with mock.patch.object(r, "step", return_value=(0, '{"agent_tags":["local"],"env":{"KEY":"old"}}')):
+            for tid, outcome in enumerate(("limited_wait", "no_candidate"), 1):
+                self.pending_call(r, tid, outcome, "2000-01-01T00:00:00Z")
+        restarted = self.runner(threads=2)
+        restarted.recover()
+        with mock.patch.object(restarted, "step", return_value=(0, '{"env":{"KEY":"fresh"}}')) as step, \
+                mock.patch.object(loop.client, "start") as start:
+            start.return_value.pid = 123
+            restarted.take()
+        self.assertEqual({c.args[0]["id"]: c.args[2]["resume"] for c in step.call_args_list}, {1: True, 2: False})
+        jobs = {c.args[1]["task"]: c.args[1] for c in start.call_args_list}
+        self.assertEqual(jobs[1]["session"], "a" * 32)
+        self.assertIsNone(jobs[2]["session"])
+        for job in jobs.values():
+            self.assertEqual(job["agent_tags"], ["work", "local"])
+            self.assertEqual(job["model_tag"], "high")
+            self.assertEqual(job["env"]["KEY"], "fresh")
+
+    def test_deadline_crossed_during_take_retries_exactly_once_on_the_next_pass(self):
+        r = self.runner(threads=2)
+        for tid, outcome in enumerate(("no_candidate", "limited_wait"), 1):
+            active = self.pending_call(r, tid, outcome, "1970-01-01T00:00:10Z")
+            r.finished(active, 1)
+            with mock.patch.object(loop, "time") as clock, mock.patch.object(loop.client, "start") as start:
+                start.return_value.pid = 123
+                times = iter([9.99])
+                clock.time.side_effect = lambda: next(times, 10.01)
+                r.take()
+                start.assert_not_called()
+                self.assertEqual([task for task, _ in r.pending], [tid])
+                r.pending.append(r.pending[0])  # a duplicate must not launch another session
+                r.take()
+                start.assert_called_once()
+                self.assertEqual(start.call_args.args[1]["task"], tid)
+                self.assertEqual(r.pending, [])
+
+    def test_only_the_declared_mechanical_tag_can_replace_a_model_step(self):
+        requested = {"model_tag": "high", "agent_tags": ["account"]}
+        chosen = {"mechanical": True, "agent_tags": ["script"]}
+        self.assertEqual(loop.prepared_filters(requested, chosen, "script"), {"agent_tags": ["script"]})
+        for wrong in (dict(chosen, model_tag="high"), dict(chosen, agent_tags=["other"])):
+            with self.assertRaisesRegex(loop.TaskError, "mechanical_tag"):
+                loop.prepared_filters(requested, wrong, "script")
+
+    def test_retagged_tasks_get_full_input_after_a_limit_and_restart(self):
+        r = self.runner()
+        for tid, (key, value) in enumerate((("model_tag", "medium"), ("agent_tags", ["other"])), 1):
+            self.pending_call(r, tid, "limited_wait", "2000-01-01T00:00:00Z")
+            r.store.field(tid, key, value)
+        restarted = self.runner(threads=2)
+        restarted.recover()
+        with mock.patch.object(restarted, "step", return_value=(0, '{"input":"full task"}')) as step, \
+                mock.patch.object(loop.client, "start") as start:
+            start.return_value.pid = 123
+            restarted.take()
+        self.assertEqual([call.args[2]["resume"] for call in step.call_args_list], [False, False])
+        jobs = {call.args[1]["task"]: call.args[1] for call in start.call_args_list}
+        self.assertEqual(jobs[1]["model_tag"], "medium")
+        self.assertEqual(jobs[2]["agent_tags"], ["other"])
+        for job in jobs.values():
+            self.assertIsNone(job["session"])
+            self.assertIn("full task", Path(job["prompt_file"]).read_text(encoding="utf-8"))
+
+    def test_a_missing_machine_registry_refuses_before_claiming_tasks(self):
         self.add("A")
         self.tasks("release", "1")
-        self.tasks("field", "1", "tier", "--remove")  # the tier taken away after the release
+        (self.p.home / "settings.json").write_text("{}", encoding="utf-8")
+        r = self.echo("runner", "start", "--once", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("agents.instances", r.stderr)
+        self.assertIn("settings.json", r.stderr)
+        self.assertIn("example", r.stderr)
+        self.assertIn("runs_on", r.stderr)
+        self.assertEqual(self.task(1)["status"], "open")
+
+    def test_a_task_without_tags_or_type_defaults_waits_open_until_corrected(self):
+        self.add("A")
+        self.tasks("release", "1")
+        for key in ("model_tag", "agent_tags"):
+            self.tasks("field", "1", key, "--remove")
         log = self.run_once()
         self.assertEqual((self.calls(), self.task(1)["status"]), ([], "open"))  # waiting, not blocked
         self.assertIn("waiting #1", log)
         texts = [x["text"] for x in self.problems()]
         self.assertEqual(len(texts), 1)
-        self.assertIn("task #1: it has no tier and no agent and model", texts[0])
+        self.assertIn("task #1: give --model-tag", texts[0])
+        self.assertIn("--agent-tag", texts[0])
         self.run_once()  # a restart: the same problem is not added again
         self.assertEqual(len(self.problems()), 1)
-        self.tasks("field", "1", "tier", "junior")
+        self.tasks("field", "1", "model_tag", "low")
         self.run_once()
         self.assertEqual((len(self.calls()), self.task(1)["status"]), (1, "done"))
         self.assertEqual(self.problems(), [])  # closed with the fix
-
-    def test_an_agent_alone_is_no_model(self):
-        self.add("A")
-        self.tasks("release", "1")
-        self.tasks("field", "1", "tier", "--remove")
-        self.tasks("field", "1", "agent", "script")
-        self.run_once()
-        self.assertEqual((self.calls(), self.task(1)["status"]), ([], "open"))
-        self.assertIn("names only an agent", self.problems()[0]["text"])
 
     def test_the_runner_leaves_a_backlog_item_alone(self):
         self.add("Old backlog item", "--label", "backlog")
@@ -171,17 +313,8 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertEqual([c["task"] for c in self.calls()], [2])
         self.assertEqual(self.task(1)["status"], "open")
 
-    def test_fallback_agent(self):
-        self.add("A", "--field", f"model={self.fail_agent}",
-                 "--field", f'fallback=["script:{self.agent}"]')
-        self.tasks("release", "1")
-        self.run_once()
-        self.assertEqual([c["mode"] for c in self.calls()], ["fail", "ok"])
-        self.assertEqual(self.task(1)["status"], "done")
-        self.assertIn("fallback", self.events(1))
-
     def test_no_agent_left_blocks(self):
-        self.add("A", "--field", f"model={self.fail_agent}")
+        self.add("A", "--model-tag", "fail")
         self.tasks("release", "1")
         self.run_once()
         self.assertEqual(self.task(1)["status"], "blocked")
@@ -194,15 +327,15 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertEqual(self.task(1)["status"], "done")
         self.assertGreaterEqual(time.time() - began, 2)  # nothing started on the backend before its reset
         self.assertEqual(len(self.calls()), 2)
-        self.assertIn("limited", self.events(1))
+        self.assertIn("limited_wait", self.events(1))
         self.assertNotIn("blocked", self.events(1))
         first, second = self.calls()
         self.assertEqual(first["session"], second["resume"])
         self.assertIn("usage limit, which has reset now", second["prompt"])
-        self.assertEqual([r[0] for r in self.sql("SELECT state FROM runs ORDER BY id")], ["limited", "ended"])
+        self.assertEqual([r[0] for r in self.sql("SELECT state FROM runs ORDER BY id")], ["limited_wait", "ended"])
 
     def test_network_error_retries_the_same_agent(self):
-        self.add("A", "--field", "mode=net", "--field", f'fallback=["script:{self.fail_agent}"]')
+        self.add("A", "--field", "mode=net")
         self.tasks("release", "1")
         self.run_once()
         self.assertEqual(self.task(1)["status"], "done")
@@ -210,23 +343,21 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertIn("retry", self.events(1))
         self.assertNotIn("fallback", self.events(1))
 
-    def test_network_error_retries_then_falls_back(self):
-        self.add("A", "--field", "mode=net-always", "--field", f"fallback=[\"script:{self.agent}\"]")
+    def test_network_error_blocks_after_retries(self):
+        self.add("A", "--field", "mode=net-always")
         self.tasks("release", "1")
         self.run_once()
-        self.assertEqual(len(self.calls()), 5)  # the first run, 3 retries, then the fallback (also net-always)
+        self.assertEqual(len(self.calls()), 4)  # the first run and three retries
         self.assertEqual(self.task(1)["status"], "blocked")
-        self.assertIn("fallback", self.events(1))
+        self.assertNotIn("fallback", self.events(1))
 
     def test_usage_limit_shows_in_status(self):
-        self.configure(limit_minutes=1)
-        limit = stand_in(self.p, "limit", "print(\"You've hit your session limit\")\nraise SystemExit(1)\n")
-        self.add("A", "--field", f"model={limit}")
+        self.add("A", "--field", "mode=limit")
         self.tasks("release", "1")
         p = self.bg()
-        self.wait(lambda: "limited" in self.events_now(1), "the limit")
-        self.assertEqual(list(self.status()["limits"]), ["script"])
-        self.assertIn("script: usage limit until", self.echo("runner", "status").stdout)
+        self.wait(lambda: "limited_wait" in self.events_now(1), "the limit")
+        self.assertEqual(list(self.status()["limits"]), ["1"])
+        self.assertIn("#1: waiting for an agent until", self.echo("runner", "status").stdout)
         self.assertEqual(self.task(1)["status"], "work")
         self.stop(p)
 
@@ -259,7 +390,7 @@ class RunnerTests(RunnerProject, TestCase):
         self.wait(lambda: self.calls(), "the agent to start")
         st = self.status()
         self.assertTrue(st["alive"])
-        self.assertEqual([(r["task"], r["backend"]) for r in st["runs"]], [(1, "script")])
+        self.assertEqual([(r["task"], r["backend"]) for r in st["runs"]], [(1, "stand")])
         self.assertIn("already running", self.echo("runner", "start", check=False).stderr)
         self.tasks("move", "1", "dropped")
         self.wait(lambda: "cancelled" in self.events_now(1), "the cancel")
@@ -552,10 +683,10 @@ class RunnerTests(RunnerProject, TestCase):
         t = r.store.get(1)
         self.assertEqual((loop.ttl_of(t, {}, r.cfg), loop.ttl_of(t, {"ttl": "5m"}, r.cfg), loop.seconds("1h"),
                           loop.seconds("90s")), ("1m", "5m", 3600, 90))
-        last = {"backend": "claude", "chat": str(chat), "log": None}
+        last = {"model": "high", "chat": str(chat), "log": None}
         r.check_ttl(t, {"ttl": "1h"}, last)  # within its TTL
         r.check_ttl(t, {}, last)  # 2 min after, TTL 1 min
-        r.check_ttl(t, {}, {**last, "backend": "script"})  # no cache: no problem
+        r.check_ttl(t, {}, {**last, "model": None})  # no cache: no problem
         got = self.problems()
         self.assertEqual([(x["source"], x["task"], x["echo"], x["kind"]) for x in got],
                          [("runner", 1, 1, "ttl-missed")])  # echo's own, and named: one report title for all
@@ -578,6 +709,8 @@ class RunnerTests(RunnerProject, TestCase):
 
 class HandInTests(RunnerProject, TestCase):
     """Done only after the finish of a hand-in; a stop never loses one; survivors of a run are killed."""
+
+    tags = ("cpu-low", "disk-low")
 
     def test_a_hand_in_stays_in_work_until_its_finish_passes(self):
         self.slow_type(hand_in=True)
@@ -614,22 +747,19 @@ class HandInTests(RunnerProject, TestCase):
         self.assertIn("## test wishes\nCover the empty list.", calls[1]["prompt"])
         self.assertEqual(self.task(1)["status"], "done")
 
-    def test_a_repeat_whose_session_is_gone_starts_fresh_with_the_whole_input(self):
-        """Its session is no more where its backend keeps it (another machine): the task starts a fresh session, and
-        prepare gives its whole input."""
+    def test_repeat_uses_the_echo_session_even_without_the_run_log(self):
         self.type_script("full", FULL_TYPE)
         self.add("A", "--type", "full")
         self.tasks("release", "1")
         self.run_once()
         (chat,) = self.sql("SELECT chat FROM runs WHERE task=1")[0]
-        Path(chat).unlink()  # script's chat is its log: gone as a session of another machine
+        Path(chat).unlink()
         self.tasks("section", "1", "notes", "Rename the handler.")
         self.tasks("move", "1", "repeat")
         self.run_once()
         first, again = self.calls()
-        self.assertEqual(again["resume"], "")
-        self.assertNotEqual(again["session"], first["session"])
-        self.assertIn("THE WHOLE INPUT", again["prompt"])
+        self.assertEqual(again["resume"], first["session"])
+        self.assertNotIn("THE WHOLE INPUT", again["prompt"])
         self.assertIn("Rename the handler.", again["prompt"])  # the note it came back for, before the input
 
     def test_a_failed_finish_of_a_hand_in_blocks_it_never_done(self):
@@ -749,37 +879,28 @@ class HandInTests(RunnerProject, TestCase):
         self.tasks("move", "1", "done")  # a person, no run: moved as asked
         self.assertEqual(self.task(1)["status"], "done")
 
-    def test_a_start_kills_a_survivor_of_a_dead_runners_run_by_its_session(self):
-        """A dead runner's open run: its survivor dies, though the lookup is slow and the task resumes its session at
-        once; the resumed agent's process of the session lives, and so does a process that only names the session's
-        transcript."""
-        self.add("A", "--field", "mode=resumed")
+    def test_dead_runner_stops_the_client_tree_without_matching_unrelated_commands(self):
+        self.add("A", "--field", "mode=orphan")
         self.tasks("release", "1")
-        self.tasks("move", "1", "work")
-        session = "ses_echo" + os.urandom(8).hex()
-        survivor = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "--session", session])
-        reader = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
-                                   str(self.tmp / ".claude/projects/p" / f"{session}.jsonl")])
-        for proc in (survivor, reader):
-            self.addCleanup(lambda p=proc: p.poll() is None and p.kill())
-        self.open_run(1, session, model=self.agent)
-        real = procs.of_session
-        procs.of_session = lambda s: (time.sleep(1.5), real(s))[1]  # slower than the resume
-        self.addCleanup(setattr, procs, "of_session", real)
-        os.environ.update(AGENT_LOG=str(self.agent_log))
-        self.addCleanup(os.environ.pop, "AGENT_LOG", None)
-        api = self.p.api("runner")
-        store = store_.Store(api, scoped=False)
-        self.addCleanup(store.close)
-        self.assertEqual(loop.Runner(api, store, {**api.settings, "poll_seconds": 0.2}, out=io.StringIO())
-                         .run(once=True), 0)
+        p = self.bg()
         mark = Path(str(self.agent_log) + ".orphan")
-        resumed = int(mark.read_text())
-        self.addCleanup(lambda: self.alive(resumed) and os.kill(resumed, 9))
-        self.assertEqual([c["resume"] for c in self.calls()], [session])
-        self.assertEqual(self.task(1)["status"], "done")
-        survivor.wait(timeout=30)
-        self.assertTrue(self.alive(resumed))
+        self.wait(mark.exists, "agent descendant")
+        child = int(mark.read_text())
+        self.addCleanup(lambda: self.alive(child) and os.kill(child, 9))
+        reader = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
+                                   "--session", self.calls()[0]["session"]])
+        self.addCleanup(lambda: reader.poll() is None and (reader.kill(), reader.wait()))
+        # The guard and the broker observe the same parent independently.
+        # Neither may still hold this checkout when testkit removes it.
+        (guard,), = self.sql("SELECT pid FROM runs WHERE task=1")
+        services = [json.loads(data) for data, in self.sql(
+            "SELECT data FROM runner_events WHERE event='service-started'")]
+        broker, = [s["pid"] for s in services if s["name"] == "runner:broker"]
+        p.kill()
+        p.wait()
+        self.wait(lambda: not self.alive(child), "supervisor cleanup", seconds=10)
+        self.wait(lambda: loop.client.process.birth(guard) is None, "client guard exit", seconds=10)
+        self.wait(lambda: loop.client.process.birth(broker) is None, "broker exit", seconds=10)
         self.assertIsNone(reader.poll())
 
 
@@ -806,6 +927,8 @@ class ExclusionProcessTests(RunnerProject, TestCase):
 class ServicesTests(RunnerProject, TestCase):
     """runner:services: the runner starts a unit's long process, starts it again a minute after it ended, stops it."""
 
+    tags = ("cpu-low", "disk-low")
+
     def test_started_restarted_after_a_minute_and_stopped(self):
         self.services = {"long": {"command": "svc", "args": ["wait"]}, "short": {"command": "svc", "args": ["go"]}}
         self.write_local()
@@ -814,9 +937,13 @@ class ServicesTests(RunnerProject, TestCase):
         logs.mkdir()
         events = []
         s = services.Services(self.p.api("runner"), logs, lambda kind, **f: events.append((kind, f.get("name"))))
+        self.addCleanup(s.stop)
         s.check()
-        self.assertEqual(sorted(events), [("service-started", "local:long"), ("service-started", "local:short")])
+        self.assertEqual(sorted(events), [("service-started", name)
+                                          for name in ("local:long", "local:short", "runner:broker")])
+        broker = s.items["runner:broker"].proc
         s.items["local:short"].proc.wait(RUN_SECONDS)
+        self.assertIsNone(broker.poll(), (logs / "service-runner-broker.log").read_text(encoding="utf-8"))
         events.clear()
         s.check()
         self.assertEqual(events, [("service-ended", "local:short")])  # not again within a minute
@@ -825,6 +952,7 @@ class ServicesTests(RunnerProject, TestCase):
         self.assertEqual(events[-1], ("service-started", "local:short"))
         s.items["local:short"].proc.wait(RUN_SECONDS)
         s.stop()
+        self.assertIsNotNone(broker.poll())
         self.assertIsNone(s.items["local:long"].proc)
         self.assertIn(("service-stopped", "local:long"), events)
         self.assertEqual((logs / "service-local-short.log").read_text(encoding="utf-8"), "up go\nup go\n")

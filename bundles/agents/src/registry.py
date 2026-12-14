@@ -1,0 +1,127 @@
+"""Machine registries and the hard filters for a call."""
+import hashlib
+import json
+from pathlib import Path
+
+from . import adapters
+
+# Independent of transport framing and of documentation in each set's schema.
+CONTRACT = 3
+
+
+def tags(values, at):
+    if not isinstance(values, list) or len(values) > 32 or any(
+            not isinstance(v, str) or not v.strip() for v in values):
+        raise ValueError(f"{at}: expected up to 32 non-empty tags")
+    return values
+
+
+def machine_settings(api):
+    path = api.machine / "settings.json"
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from e
+    if not isinstance(doc, dict) or not isinstance(doc.get("agents", {}), dict):
+        raise ValueError(f"{path}: expected an object with an agents object")
+    return doc.get("agents", {})
+
+
+def schema_of(api):
+    return json.loads(api.unit.resource("unit.json").read_text(encoding="utf-8"))["settings"]["schema"]
+
+
+def digest(config):
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+def revision(api, config=None):
+    if config is None:
+        schema = schema_of(api)
+        config = {key: prop["default"] for key, prop in schema["properties"].items()}
+        config.update(machine_settings(api))
+    return digest(config)
+
+
+def settings(api, *, allow_empty=False, reload=False):
+    # Reject checkout overrides even in a long-lived command. Only a fresh core
+    # runtime can validate changed settings against the schema (api.settings caches).
+    path = api.machine / "settings.json"
+    result = api.settings
+    if revision(api, result) != revision(api):
+        if not reload:
+            raise ValueError(f"agents: configure only in {path}")
+        fresh = api.run("agents", "registry", capture_output=True, timeout=10)
+        if fresh.returncode:
+            raise ValueError(f"invalid agents registry in {path}")
+        result = json.loads(fresh.stdout)
+    if not allow_empty and not result["instances"]:
+        raise ValueError(f"{path}: missing agents.instances, for example {json.dumps(adapters.EXAMPLE)}")
+    return result
+
+
+class Registry:
+    def __init__(self, api, *, allow_empty=False):
+        self.settings_id = digest(machine_settings(api))
+        config = settings(api, allow_empty=allow_empty, reload=True)
+        self.version = revision(api, config)
+        self.poll_seconds = config["poll_seconds"]
+        self.active_poll_seconds = min(self.poll_seconds, config["active_poll_seconds"])
+        self.reserve_seconds = config["reserve_seconds"]
+        self.retry_seconds = config["retry_seconds"]
+        self.network_retries = config["network_retries"]
+        self.note_seconds = config["note_seconds"]
+        self.output_chars = config["output_chars"]
+        self.instances = {}
+        self.adapters = {}
+        self.models = config["models"]
+        kinds = set(adapters.BUILTINS)
+        for name, entry in config["instances"].items():
+            at = f"agents.instances.{name}"
+            inst = {"priority": 100, "host": "local", "handoff_at": 0.1, "max_parallel": 1,
+                    "tags": [], **entry, "name": name}
+            home = Path(inst["home"]).expanduser()
+            if not home.is_absolute():
+                raise ValueError(f"{at}.home: expected an absolute path or ~/...")
+            inst["home"] = str(home.resolve())
+            try:
+                self.adapters[name] = adapters.load(inst)
+            except (Exception, SystemExit) as e:
+                raise ValueError(f"{at}.adapter: {e}") from e
+            self.instances[name] = inst
+            kinds.add(inst["type"])
+        if not self.models and any(not getattr(a, "modelless", False) for a in self.adapters.values()):
+            raise ValueError(f"{api.machine / 'settings.json'}: empty agents.models, omit it for the defaults "
+                             f"or supply a registry, for example {json.dumps(adapters.EXAMPLE)}")
+        for name, model in self.models.items():
+            at = f"agents.models.{name}"
+            for kind in model["runs_on"]:
+                if kind not in kinds:
+                    raise ValueError(f"{at}.runs_on.{kind}: unknown agent type")
+
+    def quota_models(self, name):
+        kind = self.instances[name]["type"]
+        return [key for key, model in self.models.items() if kind in model["runs_on"]]
+
+    def quota_problem(self, name):
+        if hasattr(self.adapters[name], "model_account") and not self.quota_models(name):
+            return "provider quota unavailable without a compatible model"
+        return None
+
+    def candidates(self, config, session=None):
+        required = set(config.get("agent_tags", []))
+        tag = config.get("model_tag")
+        for name, inst in self.instances.items():
+            if session and name != session["instance"]:
+                continue
+            if not required.issubset(inst["tags"]):
+                continue
+            if getattr(self.adapters[name], "modelless", False):
+                if tag is None:
+                    yield name, None
+            elif tag is not None:
+                for key, model in self.models.items():
+                    if tag in model.get("tags", []) and inst["type"] in model["runs_on"]:
+                        yield name, key

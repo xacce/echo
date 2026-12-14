@@ -2,7 +2,7 @@
  "name": "catalog",
  "description": "Knowledge by area and tag in place of CLAUDE.md: index, prompt, search, hints and requests, usage stats, skills by area and tag.",
  "api": 1,
- "requires": {"agents": ">=1"},
+ "requires": {"agents": ">=4"},
  "exports": {"modules": ["catalog", "knowledge", "local", "records", "search"]},
  "commands": {
   "index": "cli:index", "prompt": "cli:prompt", "search": "cli:search",

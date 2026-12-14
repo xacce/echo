@@ -1,0 +1,348 @@
+"""One selection policy for clients and the machine broker. All times are UTC."""
+import json
+import os
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def timestamp(value):
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        raise ValueError("expected an ISO timestamp with time zone")
+    return dt.astimezone(timezone.utc)
+
+
+def reservation_expired(grant, when):
+    """Bound a local grant across leader changes, clock corrections and machine restarts."""
+    end = timestamp(grant["expires_at"])
+    if when >= end:
+        return True
+    if "issued_at" not in grant:
+        return False  # Existing grants only carry their UTC deadline.
+    start = timestamp(grant["issued_at"])
+    elapsed = time.monotonic() - grant["issued_monotonic"]
+    return when < start or not 0 <= elapsed < (end - start).total_seconds()
+
+
+def binding(inst):
+    return [inst["type"], os.path.normcase(inst["home"]), inst.get("adapter")]
+
+
+def matches(record, inst):
+    if not record or record.get("binding") != binding(inst):
+        return False
+    return "_account" not in inst or record.get("account") == inst["_account"]
+
+
+def low(remaining, threshold):
+    return remaining is not None and (remaining == 0 or remaining < threshold)
+
+
+def windows_for(inst, windows, when):
+    active = [(max(0, left), end) for left, end in windows if not end or end > when.timestamp()]
+    blocked = [end for left, end in active if end and low(left, inst["handoff_at"])]
+    return {"remaining": min((left for left, _ in active), default=None), "windows": active,
+            "resets_at": datetime.fromtimestamp(max(blocked), timezone.utc).isoformat() if blocked else None}
+
+
+def stale(limit, when, interval, inst=None):
+    if not limit:
+        return True
+    age = (when - timestamp(limit["checked_at"])).total_seconds()
+    if age < 0 or age >= interval:
+        return True
+    if inst and limit.get("windows") and not limit.get("exhausted"):
+        # Check the window that constrained this threshold at the previous observation.
+        limit = windows_for(inst, limit["windows"], timestamp(limit["checked_at"]))
+    reset = limit.get("resets_at")
+    return bool(reset and timestamp(reset) <= when)
+
+
+def retry_time(when, seconds):
+    return (when + timedelta(seconds=seconds)).isoformat()
+
+
+def due(record, inst, when, interval):
+    return (not matches(record, inst) or record.get("handoff_at") != inst["handoff_at"]
+            or stale(record, when, interval, inst))
+
+
+def snapshot(value, when, inst):
+    if value is not None and not isinstance(value, dict):
+        raise ValueError("limits must be an object or null")
+    value = value or {}
+    record = {key: value.get(key) for key in ("remaining", "resets_at", "source", "account", "windows")}
+    if record["account"] is None:
+        record["account"] = inst.get("_account")
+    record.update(checked_at=when.isoformat(), binding=binding(inst), handoff_at=inst["handoff_at"])
+    left = record["remaining"]
+    if left is not None and (type(left) not in (int, float) or not 0 <= left <= 1):
+        raise ValueError("limits.remaining must be 0..1 or null")
+    if record["resets_at"] is not None:
+        reset = timestamp(record["resets_at"])
+        if reset <= when:
+            record.update(remaining=None, resets_at=None)
+        else:
+            record["resets_at"] = reset.isoformat()
+    return record
+
+
+def effective(record, inst, when):
+    """Re-evaluate CLI windows at the current threshold, even between polls."""
+    if not matches(record, inst):
+        return {}
+    if record.get("exhausted"):
+        if record.get("resets_at") and timestamp(record["resets_at"]) <= when:
+            return {}
+        return record
+    if record.get("windows"):
+        return dict(record, **windows_for(inst, record["windows"], when))
+    if record.get("resets_at") and timestamp(record["resets_at"]) <= when:
+        return {}
+    return record
+
+
+def merge(previous, update, inst, when, *, poll):
+    """A poll refreshes freshness independently of a confirmed block. A parallel exit
+    cannot lift exhaustion. Only a new positive poll or the known reset can do so."""
+    current = effective(previous, inst, when)
+    if (previous and previous.get("binding") == binding(inst) and previous.get("account") is not None
+            and update.get("account") is None):
+        return previous
+    if not current or current.get("account") != update.get("account"):
+        return update
+    old_end = current.get("resets_at")
+    new_end = update.get("resets_at")
+    if update.get("exhausted"):
+        if old_end and (not new_end or timestamp(old_end) > timestamp(new_end)):
+            update["resets_at"] = old_end
+        return update
+    blocked = current.get("exhausted") and (not poll or not update.get("remaining"))
+    if blocked and new_end and (not old_end or timestamp(new_end) > timestamp(old_end)):
+        return dict(current, resets_at=new_end, checked_at=update["checked_at"])
+    if blocked or (old_end and (not new_end or timestamp(old_end) > timestamp(new_end))):
+        return dict(current, checked_at=update["checked_at"]) if poll else current
+    if update["remaining"] is None and not new_end and current.get("windows"):
+        return dict(current, checked_at=update["checked_at"])
+    return update
+
+
+def schedule_trial(record, inst, when, seconds):
+    """An empty background poll cannot refresh a quota reported only on the CLI stream."""
+    live = effective(record, inst, when)
+    if live.get("exhausted") or (live.get("windows") and low(live["remaining"], inst["handoff_at"])):
+        if not live.get("resets_at") and not live.get("retry_at"):
+            return dict(record, retry_at=retry_time(when, seconds))
+    return record
+
+
+def after_exit(current, update, inst, when, kind, success, trial, retry_seconds):
+    """Only the admitted trial may clear its block without a positive quota poll."""
+    live = effective(current, inst, when)
+    if trial and live.get("retry_at") == trial and not live.get("resets_at"):
+        if success:
+            return schedule_trial(update, inst, when, retry_seconds)
+        if kind != "limit":
+            return dict(current, retry_at=retry_time(when, retry_seconds))
+    if kind == "limit":
+        update["exhausted"] = True
+    record = merge(current, update, inst, when, poll=False)
+    return schedule_trial(record, inst, when, retry_seconds)
+
+
+@dataclass
+class Candidate:
+    name: str
+    model: str | None
+    inst: dict
+    problem: str
+    provider: str | None = None
+    model_priority: int = 0
+    connection_unavailable: bool = False
+
+    def facts(self):
+        """Only client observations travel over the socket. Policy comes from the registry."""
+        return {"name": self.name, "model": self.model, "provider": self.provider, "problem": self.problem,
+                "identity": {k: self.inst[k] for k in ("_account", "_handler") if k in self.inst}}
+
+    def policy(self):
+        """Freeze enough of the decision to account for a late exit after settings change."""
+        keys = ("type", "home", "host", "adapter", "_account", "_handler", "priority", "handoff_at", "max_parallel")
+        return {**vars(self), "inst": {k: self.inst[k] for k in keys if k in self.inst}}
+
+    def reservation(self, filters):
+        return {"instance": self.name, "model": self.model, "provider": self.provider,
+                "account": self.inst.get("_account"), "host": self.inst["host"],
+                "binding": binding(self.inst), "model_binding": self.inst.get("_model"),
+                "handler": self.inst.get("_handler"), "filters": filters}
+
+    def claims(self, item, info, token, filters):
+        return (bool(token) and item.get("token") == token and owns(item, info)
+                and all(k in item and item[k] == v for k, v in self.reservation(filters).items()))
+
+    def current(self, state):
+        """The last confirmed login is the snapshot shown by status."""
+        if self.provider is None:
+            return state["limits"].get(self.name)
+        return state.get("providers", {}).get(self.name, {}).get(self.provider)
+
+    def account_key(self, binding, account):
+        return json.dumps([self.name, self.provider, binding, account], sort_keys=True)
+
+    def read(self, state):
+        current = self.current(state)
+        if matches(current, self.inst):
+            return current
+        key = self.account_key(binding(self.inst), self.inst.get("_account"))
+        return state.get("accounts", {}).get(key)
+
+    def activate(self, state, record):
+        """Move the displaced account aside. A return or late exit can still find its quota."""
+        current = self.current(state)
+        if current and current.get("binding") and not matches(current, self.inst):
+            accounts = state.setdefault("accounts", {})
+            accounts[self.account_key(current["binding"], current.get("account"))] = current
+            accounts.pop(self.account_key(record["binding"], record["account"]), None)
+        if self.provider is None:
+            state["limits"][self.name] = record
+        else:
+            state.setdefault("providers", {}).setdefault(self.name, {})[self.provider] = record
+
+    def write_exit(self, state, record):
+        if matches(self.current(state), self.inst):
+            self.activate(state, record)
+        else:
+            key = self.account_key(record["binding"], record["account"])
+            state["accounts"][key] = record
+
+
+class Selection:
+    """One filtered set, including the account for each binding. Reuse it at exit."""
+    def __init__(self, registry, pairs, health, session=None):
+        self.registry = registry
+        self.candidates = {}
+        for name, key in pairs:
+            inst = registry.instances[name]
+            adapter = registry.adapters[name]
+            problem = health[name]
+            provider = None
+            unavailable = False
+            if not problem and key and hasattr(adapter, "model_account"):
+                account, problem = adapter.model_account(inst, registry.models[key]["runs_on"][inst["type"]])
+                unavailable = bool(problem)
+                if account:
+                    provider = account["provider"]
+                    inst = dict(inst, _account=account)
+                    if session and not account.get("id"):
+                        problem = "cannot verify the session's provider connection"
+            if session and not problem and "_account" in inst and session.get("account") != inst["_account"]:
+                problem = "session account changed or unavailable"
+            priority = registry.models[key].get("priority", 100) if key else 0
+            self.candidates[name, key] = Candidate(name, key, inst, problem, provider, priority, unavailable)
+
+    def poll_providers(self, previous, updates):
+        """Resolve per-model quota outside the store lock, once per provider."""
+        failures = {}
+        for candidate in self.candidates.values():
+            if not candidate.provider or candidate.problem:
+                continue
+            key = candidate.name, candidate.provider
+            if key in failures:
+                candidate.problem = failures[key]
+                continue
+            current = candidate.current(previous)
+            inst = candidate.inst
+            if key not in updates and due(current, inst, now(), self.registry.poll_seconds):
+                try:
+                    value = self.registry.adapters[candidate.name].limits(inst)
+                    updates[key] = snapshot(value, now(), inst)
+                except (Exception, SystemExit) as exc:
+                    failures[key] = candidate.problem = f"limits failed ({type(exc).__name__})"
+
+    def merge_polls(self, state, previous, updates, when):
+        """Validate snapshots against the locked state. Never run adapter code here."""
+        for candidate in self.candidates.values():
+            if candidate.problem or getattr(self.registry.adapters[candidate.name], "modelless", False):
+                continue
+            inst = candidate.inst
+            current = candidate.current(state)
+            if (candidate.provider and current and current.get("binding") == binding(inst)
+                    and (current.get("account") or {}).get("id") and not inst["_account"].get("id")):
+                candidate.problem = "previous provider connection could not be verified"
+                continue
+            record = candidate.read(state)
+            if current != candidate.current(previous):
+                if not matches(current, inst):
+                    candidate.problem = "account changed while polling"
+                continue
+            key = (candidate.name, candidate.provider) if candidate.provider else candidate.name
+            update = updates.get(key)
+            if record:
+                # Arm old snapshots before a null poll advances checked_at.
+                record = schedule_trial(record, inst, timestamp(record["checked_at"]), self.registry.retry_seconds)
+            if update and candidate.read(previous) == candidate.read(state):
+                record = merge(record, update, inst, when, poll=True)
+            if not matches(record, inst):
+                candidate.problem = "account changed before launch"
+                continue
+            candidate.activate(state, schedule_trial(record, inst, when, self.registry.retry_seconds))
+
+
+def filters(job):
+    return {"agent_tags": sorted(set(job.get("agent_tags", []))), "model_tag": job.get("model_tag"),
+            "tools": job.get("tools", True)}
+
+
+def owns(reservation, info):
+    if any(reservation.get(k) != info.get(k) for k in ("project", "task", "unit")):
+        return False
+    if reservation.get("session"):
+        return reservation["session"] == info["session"]
+    return info["task"] is not None
+
+
+def choose(candidates, state, info, when, token=None, filters=None):
+    ranked, rows, times = [], [], []
+    for candidate in candidates:
+        name, key = candidate.name, candidate.model
+        inst, problem = candidate.inst, candidate.problem
+        limits = effective(candidate.read(state), inst, when) if key else {}
+        left, reset = limits.get("remaining"), limits.get("resets_at")
+        active = [a for a in state["active"].values() if a["instance"] == name]
+        reservation = state["reservations"].get(name)
+        reasons, waits = [], []
+        if problem:
+            reasons.append("health")
+        blocked = limits.get("exhausted") or low(left, inst["handoff_at"])
+        retry = limits.get("retry_at") if blocked else None
+        trial = bool(retry and not reset and timestamp(retry) <= when)
+        if not trial and (blocked or reset):
+            reasons.append("limit")
+            if reset or retry:
+                waits.append(timestamp(reset or retry))
+        if (len(active) >= inst["max_parallel"] or any(a["session"] == info["session"] for a in active)
+                or (trial and any(a.get("trial") and a.get("provider") == candidate.provider
+                                  and a.get("account") == inst.get("_account") for a in active))):
+            reasons.append("busy")
+        if reservation and not candidate.claims(reservation, info, token, filters):
+            reasons.append("reserved")
+            waits.append(timestamp(reservation["expires_at"]))
+        priority = candidate.model_priority
+        row = {"instance": name, "model": key, "remaining": left, "account": inst.get("_account"),
+               "model_priority": priority, "priority": inst["priority"], "reasons": reasons, "trial": trial}
+        if problem:
+            row["detail"] = problem
+        if waits:
+            row["free_at"] = max(waits).isoformat()
+            if not problem:
+                times.append(max(waits))
+        rows.append(row)
+        if not reasons:
+            ranked.append((priority, -left if left is not None else 1, inst["priority"], name, key))
+    options = [(name, key) for *_, name, key in sorted(ranked)]
+    return options, rows, min(times).isoformat() if times else None

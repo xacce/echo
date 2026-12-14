@@ -16,7 +16,7 @@ set, with ECHO_SLOT_TAG=ARC (its parallel slots are ARC ones too) and without EC
 selection); a test it names on a `RESULT: ID` line (failed, too-slow, timeout, missing) has that result, every other
 one passed; a run that fails naming none of them is the request's error. The slot is freed at the end.
 
-Task type `arc` (own_model: no tier): fields `tests` (ids), `commit`, `callback` (a command `[unit, command,
+Task type `arc` (agent tag arc): fields `tests` (ids), `commit`, `callback` (a command `[unit, command,
 args...]`). Its prepare queues the request (field `request`) and answers `wait` while it is not done; bad fields or a
 commit that is none answer `block`. Then a script agent runs (`arc show N`: the request into the run's log) and the
 finish hands the results to the callback, JSON {task, request} on stdin: it passes, its output and the summary are the
@@ -279,7 +279,7 @@ def prepare(api, task: dict) -> dict:
         req = load(api, n)
     if req["state"] != "done":
         return {"wait": f"ARC request {req['id']} {req['state']}" + (f": {req['waits']}" if req.get("waits") else "")}
-    return {"agent": "script", "model": f"arc show {req['id']}", "input": summary(req)}  # it shows the request
+    return {"input": summary(req), "env": {"ECHO_ARC_REQUEST": str(req["id"])}}
 
 
 def finish(api, task: dict) -> None:

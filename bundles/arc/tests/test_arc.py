@@ -1,10 +1,11 @@
 """arc: the queue in the clone's store, serve's tick on the slots tagged ARC, a run of the tests unit in the borrowed
 slot's worktree and its results, a lost run, and the task type arc through its steps and through the runner."""
 import json
+import os
 from pathlib import Path
 from unittest import mock
 
-from echo.testkit import TestCase, module
+from echo.testkit import stand_registry, TestCase, module
 
 arc_ = module("arc.arc")
 
@@ -39,6 +40,8 @@ def callback(api, argv):
 
 
 class ArcTests(TestCase):
+    tags = ("cpu-low", "disk-low")
+
     def setUp(self):
         super().setUp()
         self.p = self.project(units=["arc"], files={"_echo/local/src/tools.py": FAKE, "a.fake": "t1\nt2\nt3\n"},
@@ -47,10 +50,8 @@ class ArcTests(TestCase):
                                      "contrib": {"tests:adapters": [{"id": "fake",
                                                                      "value": {"name": "fake", "command": "fake"}}]},
                                      "configure": {"slots": {"count": 2, "tags": {"ARC": [2]}},
-                                                   "tasks": {"tiers": {t: {"agent": "script", "model": "none"}
-                                                                       for t in ("junior", "middle", "senior")}},
                                                    "runner": {"poll_seconds": 0.2}}})
-        (self.p.home / "settings.json").write_text(json.dumps({"studio": {"enabled": False}}), encoding="utf-8")
+        stand_registry(self.p, {}, ["arc"])
         self.head = self.p.git("rev-parse", "HEAD")
         self.where = self.p.tmp / "where.txt"
         self.api = self.p.api("arc")
@@ -104,8 +105,8 @@ class ArcTests(TestCase):
         self.assertEqual(two["state"], "queued")
         self.assertIn("all slots of the tag ARC are taken", two["waits"])
         self.assertEqual(self.started, [1])
-        with mock.patch.dict("os.environ", {"FAKE_WHERE": str(self.where), "FAKE_FAIL": "t2",
-                                            "ECHO_TESTS_NOT": "very-slow"}):
+        env = dict(os.environ, FAKE_WHERE=str(self.where), FAKE_FAIL="t2", ECHO_TESTS_NOT="very-slow")
+        with mock.patch.object(os, "environ", env):
             arc_.execute(self.api, 1)
         one = self.req(1)
         self.assertIsNone(one["error"], one["error"])
@@ -198,7 +199,7 @@ class ArcTests(TestCase):
         self.assertEqual(self.step("prepare", tid), {"wait": "ARC request 1 queued: no slot has the tag ARC"})
         self.done_request(1, {"fake:t1": "passed", "fake:t2": "passed"})
         got = self.step("prepare", tid)
-        self.assertEqual((got["agent"], got["model"]), ("script", "arc show 1"))  # arc's command, no model
+        self.assertEqual(got["env"]["ECHO_ARC_REQUEST"], "1")  # arc's command, no model
         self.assertIn("2 passed, 0 failed", got["input"])
         self.assertEqual(len(arc_.numbers(self.api)), 1)
 

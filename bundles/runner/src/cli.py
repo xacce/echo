@@ -51,6 +51,8 @@ def start(api, argv) -> int:
     for k in (SCOPE_ENV, RUN_ENV):  # started from an agent's session: the runner is no agent of that task or run
         os.environ.pop(k, None)
     _main(api)
+    from echo_ext.agents import client
+    client.validate(api)
     if a.detach:
         log = api.store("logs").path / "runner.out"
         rest = [x for x in argv if x != "--detach"]
@@ -79,7 +81,7 @@ NOT_RUN = {"alive": False, "pid": None, "host": None, "started": None, "heartbea
 
 
 def show_status(s: dict) -> str:
-    limits = [f"  {b}: usage limit until {until}, its tasks wait" for b, until in s["limits"].items()]
+    limits = [f"  #{b}: waiting for an agent until {until}" for b, until in s["limits"].items()]
     syncs = s["syncs"]
     limits += [f"  chain #{root} suspended: its {len(held)} tasks start nothing " +
                (f"until sync #{syncs[root]} pulled dev into it" if root in syncs else
@@ -167,7 +169,7 @@ def fmt(s: dict) -> str:
 
 def show_spend(data: dict) -> str:
     if not data["runs"]:
-        return "no spend recorded (backends that tell none: codex, script)"
+        return "no spend recorded"
     lines = [f"#{r['task']} round {r['round']} run {r['run']} {r['backend']} {r['model']}: "
              + (r["spend"]["error"] if "error" in r["spend"] else fmt(r["spend"])) for r in data["runs"]]
     lines += [""] + [f"#{t}: {fmt(s)} ({s['runs']} runs)" for t, s in data["tasks"].items()]

@@ -1,7 +1,7 @@
 """The JSON Schema subset echo's contracts use (draft 2020-12 keywords below), stdlib only.
 
 type, enum, const, properties, required, additionalProperties, propertyNames, items, pattern, minLength,
-maxLength, minimum, oneOf, allOf, not, $ref (local `#/$defs/...` and the ids of core's spec schemas).
+maxLength, minimum, maximum, maxItems, minProperties, oneOf, allOf, not, $ref (local `#/$defs/...` and spec ids).
 Unknown keywords (description, default, title, $schema, $id) are ignored.
 """
 import json
@@ -64,7 +64,11 @@ def errors(value, schema: dict, root: dict | None = None, at: str = "") -> list[
             out.append(f"{here}: longer than {schema['maxLength']}")
     if _is_type(value, "number") and "minimum" in schema and value < schema["minimum"]:
         out.append(f"{here}: less than {schema['minimum']}")
+    if _is_type(value, "number") and "maximum" in schema and not value <= schema["maximum"]:
+        out.append(f"{here}: exceeds maximum {schema['maximum']}")
     if isinstance(value, dict):
+        if len(value) < schema.get("minProperties", 0):
+            out.append(f"{here}: expected at least {schema['minProperties']} properties")
         props = schema.get("properties", {})
         for key in schema.get("required", []):
             if key not in value:
@@ -80,9 +84,12 @@ def errors(value, schema: dict, root: dict | None = None, at: str = "") -> list[
                 out.append(f"{path}: unknown key")
             elif isinstance(schema.get("additionalProperties"), dict):
                 out += errors(item, schema["additionalProperties"], root, path)
-    if isinstance(value, list) and "items" in schema:
-        for i, item in enumerate(value):
-            out += errors(item, schema["items"], root, f"{at}[{i}]")
+    if isinstance(value, list):
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            out.append(f"{here}: expected at most {schema['maxItems']} items")
+        if "items" in schema:
+            for i, item in enumerate(value):
+                out += errors(item, schema["items"], root, f"{at}[{i}]")
     for sub in schema.get("allOf", []):
         out += errors(value, sub, root, at)
     if "oneOf" in schema:

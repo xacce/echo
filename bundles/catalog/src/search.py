@@ -171,7 +171,7 @@ def save_keys(api, area: str, tag: str | None, text: str, keys: list[str]) -> No
         _write(store, area, tag, text, keys)
 
 
-def make_keys(api, cat, everything: bool, backend: str, model: str, parallel: int, batch=None) -> dict:
+def make_keys(api, cat, everything: bool, agent_tags: list[str], model_tag: str, parallel: int, batch=None) -> dict:
     """Keys for the stale sections (all with `everything`) by `batch(jobs, parallel)` (default: agents); the keys of
     sections that are gone are dropped. {"made", "failed", "stale"}."""
     store = api.store("keys")
@@ -189,19 +189,19 @@ def make_keys(api, cat, everything: bool, backend: str, model: str, parallel: in
         if todo:
             tmp = Path(tempfile.mkdtemp(prefix="echo-keys-"))
             try:
-                jobs = [{"id": str(i), "backend": backend, "model": model, "prompt_file": str(PROMPT),
+                jobs = [{"id": str(i), "agent_tags": agent_tags, "model_tag": model_tag, "tools": False, "prompt_file": str(PROMPT),
                          "message": key_message(cat, a, t, text), "cwd": str(tmp), "log": str(tmp / f"{i}.log")}
                         for i, (a, t, text) in enumerate(todo)]
                 if batch is None:
-                    from echo_ext.agents import run
-                    results, _ = run.batch(api, jobs, parallel)
+                    from echo_ext.agents import client
+                    results, _ = client.batch(api, jobs, parallel)
                 else:
                     results = batch(jobs, parallel)
-                codes = {r["id"]: r["code"] for r in results}
+                answers = {r["id"]: r for r in results}
                 for j, (a, t, text) in zip(jobs, todo):
-                    log = Path(j["log"])
-                    got = parse_keys(log.read_text(encoding="utf-8", errors="replace")) if log.exists() else []
-                    if codes.get(j["id"]) == 0 and got:
+                    result = answers.get(j["id"], {})
+                    got = parse_keys(result.get("reply", ""))
+                    if result.get("code") == 0 and got:
                         keys[(a, t)] = _write(store, a, t, text, got)
                         made += 1
                     else:

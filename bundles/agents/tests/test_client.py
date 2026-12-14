@@ -1391,11 +1391,8 @@ class Handoffs(TestCase):
     tags = ("cpu-low", "disk-low")
 
     def setUp(self):
-        self.p = self.project(units=["agents"])
+        self.p = self.project(units=["agents"], files={"tracked": "baseline"})
         self.p.write("worker.py", WORKER)
-        self.p.write("tracked", "baseline")
-        self.p.git("add", "tracked")
-        self.p.git("commit", "-qm", "baseline")
         self.job = {"task": 7, "tools": True, "message": "initial input", "agent_tags": ["local", "work"],
                     "model_tag": "high", "prompt_file": str(self.p.write("task", "private prompt")), "timeout": 14}
 
@@ -1466,6 +1463,13 @@ def classify(inst, log, code):
     if inst["name"] == "x":
         Path(inst["home"]).with_name("advance").touch()
     return "other"
+
+
+export_session = export
+def export(inst, session):
+    if inst["name"] == "x":
+        log_event(inst, "export_context", inst["_call"]["log"], inst["_call"]["message"])
+    return export_session(inst, session)
 """, reserve_seconds=30)
         now = selection.now
 
@@ -1475,9 +1479,18 @@ def classify(inst, log, code):
         with mock.patch.object(selection, "now", side_effect=clock):
             result = self.invoke()
         self.assertEqual(result["outcome"], "done")
+        self.assertEqual(result["hops"], ["x", "y"])
         self.assertNotIn("note", [r[1] for r in self.rows])
         self.assertIn("interrupted", self.rows[-1][-1])
-        self.assertEqual(sum(e["event"] == "reserved" for e in self.events), 2)
+        events = [e["event"] for e in self.events]
+        self.assertNotIn("restart", events)
+        self.assertNotIn("note_requested", events)
+        started, = [e for e in self.events if e["event"] == "start" and e["instance"] == "x"]
+        self.assertIn(["x", "export_context", started["log"], self.job["message"]], self.rows)
+        first, second = [e["token"] for e in self.events if e["event"] == "reserved"]
+        self.assertNotEqual(first, second)
+        self.assertEqual([e["token"] for e in self.events if e["event"] == "reservation_expired"], [first])
+        self.assertEqual([e["token"] for e in self.events if e["event"] == "reservation_consumed"], [second])
 
     def test_no_tools_requests_only_a_reply_and_supplies_inline_history(self):
         self.configure({"x": {"live": True}, "y": {"clean": True}})

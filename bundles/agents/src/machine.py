@@ -609,7 +609,7 @@ class Machine:
                     del state["active"][replacing]
                 item["incoming"] = True
                 del state["reservations"][name]
-                self.record(state, "reservation_consumed", **info, instance=name)
+                self.record(state, "reservation_consumed", **info, instance=name, token=token)
             else:
                 for target, grant in list(state["reservations"].items()):
                     if grant.get("session") and selection.owns(grant, info):

@@ -306,8 +306,7 @@ class Supervisor:
         self.acknowledged = False
         self.resuming = self.sid
         job, adapter = self.job, self.adapter
-        self.inst["_call"] = job
-        self.result.update(log=job["log"], stage="resume" if self.sid else "start")
+        self.result["stage"] = "resume" if self.sid else "start"
         Path(job["log"]).parent.mkdir(parents=True, exist_ok=True)
         self.began = datetime.now(timezone.utc).isoformat()
         self.channel.send("launching", key=self.key)
@@ -317,6 +316,10 @@ class Supervisor:
                 if not self.authorized("resume"):
                     raise ValueError("reservation lost before note resume")
                 self.note.begin(Phase.RESUMING, self.registry.note_seconds, self.call.deadline)
+            # Keep the stopped CLI's log and input for export if the broker
+            # refuses the note turn at the last authorization check.
+            self.inst["_call"] = job
+            self.result["log"] = job["log"]
             if self.isolated or (resuming_note and "adapter" in self.inst):
                 proc, native = hooks.launch(self.inst, self.model, self.sid, self.call.transfer.path(".ready"),
                                             self.note.deadline if resuming_note else self.call.deadline,
@@ -427,7 +430,10 @@ class Supervisor:
                 self.event("launch_failed", reason=type(exc).__name__)
                 kind, success, code = "other", False, 1
             if self.note.phase == Phase.STOPPED:
-                if kind != "limit":
+                # Classification may outlive the reservation. Do not register
+                # another launch in that case. A live grant is checked again
+                # with the broker immediately before sending the command.
+                if kind != "limit" and not self.call.grant_expired():
                     self.restart(dict(self.job, message=self.note.command), "handoff note")
                     continue
                 self.finish_note(False)

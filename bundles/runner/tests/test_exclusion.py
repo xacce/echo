@@ -42,7 +42,7 @@ class ExclusionTests(RunnerProject, TestCase):
         return r
 
     def add(self, title, type_="task", deps=(), **fields) -> int:
-        return self.store.add(title, type_, deps=deps, fields={"tier": "middle", **fields})
+        return self.store.add(title, type_, deps=deps, fields={"model_tag": "medium", **fields})
 
     def release(self, tid):
         for t in self.store.release_order(tid):

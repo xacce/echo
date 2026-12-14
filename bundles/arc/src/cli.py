@@ -9,6 +9,7 @@
   step prepare|finish                                the steps of the task type arc (the runner calls them)
 """
 import argparse
+import os
 import json
 import sys
 
@@ -29,6 +30,11 @@ def request(api, argv) -> int:
     n = arc.request(api, a.commit, a.ids)
     print(json.dumps(arc.load(api, n), ensure_ascii=False) if a.json else n)
     return 0
+
+
+def session(api, argv):
+    """The request stays the same even on a resumed session with a new prompt."""
+    return show(api, [os.environ["ECHO_ARC_REQUEST"]])
 
 
 def show(api, argv) -> int:

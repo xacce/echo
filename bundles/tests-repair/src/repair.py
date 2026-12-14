@@ -7,7 +7,7 @@ The session (`tests-repair session`, a script agent) takes the perma red tests t
 (`tests perma --json`) that are still listed and that no work task still going was given (its field `repair_tests`),
 groups them by their file and plans a matt-flow chain repair-<id>: one work task per file with those tests (`tests` of
 the plan: bound to the task at its start, run whatever their speed, nothing else runs in its tests step); the work
-tasks' tier: this task's field `work_tier` (default middle). The chain is released, the slot and the branch go, the
+tasks use work_model_tag (default medium) and work_agent_tags. The chain is released, the slot and the branch go, the
 task is done with the chain in its result. No such test: done, nothing made. A failure: the task is blocked with why.
 A test leaves perma red when its work task records its owners (the branch carries that into the dev branch with the
 chain's merge). matt-flow's flow does the rest: it is matt-flow's exported module, bound to matt-flow's api.
@@ -20,8 +20,6 @@ from pathlib import Path
 from echo_ext.matt_flow import flow
 
 TYPE = "tests-repair"
-TIER = "middle"  # the work tasks' tier unless the field `work_tier` names one
-SESSION = "tests-repair session"  # the script agent of the task (its model: a unit command)
 UNIT = ("The given perma red tests pass again. Each failed outside the responsibility of whoever ran it and is no "
         "one's now: find whether the code or the test is wrong and fix that cause; never loosen or skip a test. A test "
         "may be rewritten, deleted when it checks nothing that still exists, or joined by new ones.")
@@ -38,11 +36,13 @@ def branch(tid: int | str) -> str:
 
 def prepare(data: dict) -> dict:
     task = data["task"]
+    if "work_tier" in task["fields"]:
+        raise flow.FlowError("work_tier was removed. Use work_model_tag and optional work_agent_tags")
     cwd = flow.slot_for(f"repair{task['id']}", branch(task["id"]), flow.dev_branch())  # its own branch at dev
     if isinstance(cwd, str):
         return {"wait": cwd}
     flow.tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
-    return {"agent": "script", "model": SESSION, "cwd": str(cwd), "input": TYPE}
+    return {"cwd": str(cwd), "input": TYPE}
 
 
 def taken() -> set[str]:
@@ -81,9 +81,12 @@ def run(tid: int) -> None:
     flow.git("merge", "-q", "--ff-only", flow.chain_base(cwd, flow.dev_branch()), cwd=cwd)  # dev's head now
     files = batch(cwd)
     if files:
-        tier = task["fields"].get("work_tier") or TIER
+        fields = task["fields"]
+        tags = {"model_tag": fields.get("work_model_tag", "medium")}
+        if "work_agent_tags" in fields:
+            tags["agent_tags"] = fields["work_agent_tags"]
         plan = {"name": f"repair-{tid}", "title": f"Repair perma red tests (#{tid})", "unit": UNIT,
-                "tasks": [{"key": f"f{n}", "title": f"Fix the perma red tests of {f}", "tier": tier,
+                "tasks": [{"key": f"f{n}", "title": f"Fix the perma red tests of {f}", **tags,
                            "body": body(f, rows), "tests": [r["id"] for r in rows]}
                           for n, (f, rows) in enumerate(sorted(files.items()), 1)]}
         fd, path = tempfile.mkstemp(suffix=".json")

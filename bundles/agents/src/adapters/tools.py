@@ -1,4 +1,4 @@
-"""CLI discovery and fallback parsing shared with the legacy invocation interface."""
+"""CLI discovery and diagnostic parsing for built-in adapters."""
 import glob
 import os
 import re

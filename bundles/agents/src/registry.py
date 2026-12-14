@@ -89,6 +89,9 @@ class Registry:
                 raise ValueError(f"{at}.adapter: {e}") from e
             self.instances[name] = inst
             kinds.add(inst["type"])
+        if not self.models and any(not getattr(a, "modelless", False) for a in self.adapters.values()):
+            raise ValueError(f"{api.machine / 'settings.json'}: empty agents.models, omit it for the defaults "
+                             f"or supply a registry, for example {json.dumps(adapters.EXAMPLE)}")
         for name, model in self.models.items():
             at = f"agents.models.{name}"
             for kind in model["runs_on"]:

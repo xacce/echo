@@ -88,7 +88,7 @@ def safe_point(inst, session):
 
 
 def spend(inst, session, since, until):
-    return None
+    return data(inst).get("spend")
 """
 
 
@@ -127,6 +127,84 @@ class Calls(TestCase):
         r = self.p.run("agents", "journal", "--task", "7", "--last", str(count))
         self.assertEqual(r.returncode, 0, r.stderr)
         return [json.loads(line) for line in r.stdout.splitlines()]
+
+    def test_missing_machine_registry_prints_a_usable_example(self):
+        result = self.p.run("agents", "call", "--config", "-", input=json.dumps(self.config))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("settings.json", result.stderr)
+        self.assertIn("agents.instances", result.stderr)
+        self.assertIn("example", result.stderr)
+        example, _ = json.JSONDecoder().raw_decode(result.stderr[result.stderr.index("{"):])
+        self.settings.write_text(json.dumps(example), encoding="utf-8")
+        # Validate the example through the registry without probing a real CLI.
+        supplied = registry.Registry(self.p.api("agents"))
+        self.assertTrue(list(supplied.candidates({"model_tag": "high"})))
+
+    def test_machine_can_use_default_model_tags_and_empty_models_explain_the_fix(self):
+        instance = {"type": "claude", "home": str(self.p.home)}
+        self.settings.write_text(json.dumps({"agents": {"instances": {"a": instance}}}), encoding="utf-8")
+        defaults = registry.Registry(self.p.api("agents")).models
+        self.assertTrue({"high", "medium", "low"} <= {tag for model in defaults.values() for tag in model["tags"]})
+        api = self.configure({"work": self.instance("work")}, {})
+        with self.assertRaisesRegex(ValueError, "empty agents.models.*example.*runs_on"):
+            registry.Registry(api)
+
+    def test_batch_can_share_one_instance_and_keeps_job_order(self):
+        api = self.configure({"only": self.instance("a", 1)})
+        jobs = [dict(self.config, id=str(i)) for i in range(3)]
+        jobs.append(dict(self.config, id="absent", model_tag="absent"))
+        results, _ = client.batch(api, jobs, parallel=3)
+        self.assertEqual([(r["id"], r["outcome"]) for r in results],
+                         [("0", "done"), ("1", "done"), ("2", "done"), ("absent", "no_candidate")])
+
+    def test_batch_retries_a_busy_peer_even_when_another_instance_has_a_reset_time(self):
+        tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        api = self.configure({"available": self.instance("one", 1),
+                              "limited": self.instance("two", limits={"remaining": 0, "resets_at": tomorrow})})
+        started, sibling_finished = Event(), Event()
+        deadlines = []
+        call = client.call
+
+        def hold_lease(progress):
+            # The first fake CLI is registered and its quotas are committed before
+            # the sibling reads them. Keep the lease until that call returns.
+            started.set()
+            if not sibling_finished.wait(10):
+                raise TimeoutError("the sibling never finished admission")
+
+        def overlap(job, *, api):
+            if job["message"] == "first":
+                return client.invoke(job, api, api.unit.name, progress=hold_lease)
+            try:
+                self.assertTrue(started.wait(10), "the first CLI never started")
+                result = call(job, api=api)
+                if result["outcome"] == "no_candidate":
+                    deadlines.append(result["free_at"])
+                return result
+            finally:
+                sibling_finished.set()
+
+        jobs = [dict(self.config, id=i, message=name) for i, name in enumerate(("first", "second"))]
+        with mock.patch.object(client, "call", overlap):
+            results, _ = client.batch(api, jobs, parallel=2)
+        self.assertEqual(deadlines, [tomorrow])
+        blocked, = [e for e in client.Machine(api).journal(None, None, 3)
+                    if e["event"] == "selection" and not e["chosen"]]
+        self.assertEqual({row["instance"]: row["reasons"] for row in blocked["candidates"]},
+                         {"available": ["busy"], "limited": ["limit"]})
+        self.assertEqual([(r["id"], r["outcome"], r["hops"]) for r in results],
+                         [(0, "done", ["available"]), (1, "done", ["available"])])
+
+    def test_tool_reply_and_session_spend_do_not_depend_on_streaming(self):
+        self.configure({"only": self.instance("one", 1, spend={"input": 17})})
+        job = dict(self.config, job="tool", tools=True)
+        for flags in ([], ["--stream"]):
+            result = self.p.run("agents", "call", "--config", "-", *flags, input=json.dumps(job))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = [json.loads(line) for line in result.stdout.splitlines()]
+            self.assertEqual(len(rows), 1 + len(flags))
+            self.assertEqual(rows[-1]["reply"], "native high")
+            self.assertEqual(rows[-1]["spend"], {"input": 17})
 
     def test_hard_filters_order_and_resume(self):
         instances = {"partial": dict(self.instance("a", 1), tags=["local"]),
@@ -1173,7 +1251,9 @@ def start(inst, model, call):
         api = project.api("runner")
         proc = subprocess.Popen(api.command("runner", "broker"), cwd=project.root,
                                 env={**api.env(), "ECHO_HOME": str(self.p.home)})
-        self.addCleanup(self.stop, proc)
+        # Test crashes kill just the leader. At teardown also reap any probes
+        # still using either temporary checkout before testkit removes them.
+        self.addCleanup(client.process.stop, proc)
         return proc
 
     def stop(self, proc):
@@ -1198,6 +1278,11 @@ def start(inst, model, call):
         except transport.Unavailable:
             return None
 
+    def quota(self, name, remaining):
+        # The live broker may poll at any point. Publish a complete snapshot.
+        from echo.stores import write_atomic
+        write_atomic(self.p.root / (name + ".json"), json.dumps({"limits": {"remaining": remaining}}).encode())
+
     def test_takeover_keeps_the_child_quota_reservation_and_session(self):
         first = self.service(self.p)
         self.until(lambda: self.holder() == first.pid and len(self.state()["limits"]) == 2)
@@ -1213,11 +1298,11 @@ def start(inst, model, call):
                 job = client.normalize(self.job, self.p.root)
                 with self.assertRaisesRegex(ValueError, "live session"):
                     client.reserve(self.api, job, info, "x")
-                self.p.write("x.json", json.dumps({"limits": {"remaining": .01}}))
+                self.quota("x", .01)
                 self.until(lambda: self.state()["limits"]["x"]["remaining"] == .01)
                 target = client.handoff(client.Channel(self.api, info), job, key, "x")["reservation"]
                 self.assertEqual(target["instance"], "y")
-                self.p.write("x.json", json.dumps({"limits": {"remaining": .9}}))
+                self.quota("x", .9)
                 self.assertIsNone(second.poll())
                 self.assertEqual(self.holder(), first.pid)
                 with self.assertRaises(self.api.Busy), self.machine.store.lock(key="broker", wait=0):

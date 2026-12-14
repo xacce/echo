@@ -10,29 +10,24 @@ A release, made by a person, runs the tests at release on dev and brings dev int
     python _echo/client/echo.py matt-flow pick TASK ID ...    the tests a work task's agent chose to run instead of
                                                               the project's (when those did not fit the budget)
     python _echo/client/echo.py matt-flow finish-release TASK a release (done or blocked) runs its finish again
-    python _echo/client/echo.py tasks add "Release" --type release    a release (tier senior unless one is named)
+    python _echo/client/echo.py tasks add "Release" --type release    a release (tag high unless one is named)
 The unit's other commands are the runner's: `step` (prepare, finish of every type here), `refresh` (tests-refresh's),
 `session` (the script session of a task without a model) and `arc-result` (an ARC task's callback).
 
 Plan file: {"name": "login", "title": "Login", "unit": "the unit of work the user agreed on", "tasks": [{"key":
-"api", "title": "...", "tier": "middle", "body": "what to build, how we know it is done", "test_wishes": "...",
+"api", "title": "...", "model_tag": "medium", "body": "what to build, how we know it is done", "test_wishes": "...",
 "after": ["other key"], "tests": ["NAME:ID"]}]}. `unit` (a text) and a model for every task are required, or the
-plan is refused: a `tier`
-(junior, middle or senior: tasks' setting `tiers`) or a direct `agent` and `model`; optional `effort`,
-`fallback`; a tier and a direct agent/model together are refused. The unit goes into every work task and the chain-end
+plan is refused. Use `model_tag` and optional `agent_tags`. The unit goes into every work task and the chain-end
 task as the section `unit`. `tests` (optional): the tests the task works on (e.g. perma
 red ones it fixes), its field `repair_tests`: bound to it at its start (`tests owners bind`), so --task runs them
 whatever their speed, and its tests task runs only its own tests, not the project's.
 Every task becomes a `work` task, an `owner-check` task after it and a `tests` task after that (both with the field
 `work`, the tests also `check`; the work names both in its fields `check` and `tests`); a task with `after` depends on
-the tests tasks of those tasks; the last `chain-end` task depends on every tests task; then a `merge-dev` task (tier senior) depends on the chain-end task, a `post-merge-tests` task on it and
+the tests tasks of those tasks; the last `chain-end` task depends on every tests task; then a `merge-dev` task (tag high) depends on the chain-end task, a `post-merge-tests` task on it and
 a `land` task on that (both no model, the field `merge`; merge-dev names them in its fields `post_merge` and `land`,
 `land` last): land is the chain's root, the one to release. The three hold the key `dev` (`exclusive` of their types), handed
 from one to the next with no gap: merges into dev go one at a time, a release (keys `dev`, `staging`) apart from them.
-Branch: chain/<name>. The owner check has its work's tier, at least middle
-(a junior's work is not checked by a junior; a direct agent and model apply to the work only, its check is
-tier middle); the chain-end task has tier
-middle; tests, post-merge-tests and land bring their own model (`own_model` of their types).
+Branch: chain/<name>. Owner checks, chain-end and script sessions have independent type defaults.
 Priority (optional, an integer from -10 to 10, default 0; the runner takes a higher one more often): "priority" of
 the plan (`{..., "priority": 1}`) is for every task without its own; a task's own (`"priority": 3`) is for its work,
 tests and owner-check tasks; the chain-end, merge-dev, post-merge-tests and land tasks take the highest of them all,
@@ -47,7 +42,7 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   (`tests owners record`: echo writes _echo/tests/owners/<id>.json and commits it on the branch, not the agent);
   a failure, or ids in no catalog file that are not the task's (they stay unowned), is the work's section `owners`,
   never red.
-- tests: no model; the session (`matt-flow session`) runs as the agent (backend script) in the work's slot: the work's own tests
+- tests: no model; the session (`matt-flow session`) runs as the agent in the work's slot: the work's own tests
   (`tests run --task`: those its chain owns in the owner catalog and its new ones, every speed), within the
   budget (5 min); then the project's tests but slow and very-slow (measured; an unmeasured test counts as very-slow
   outside its task), within the budget too; a work with given tests (`repair_tests`) runs only its own. Every
@@ -88,12 +83,12 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   agent to make them faster (the chain owns its tests). Red: back to it (99 rounds, as before: blocked).
   Green: the filler (`tests run --fill`, the same selection) gets the time left, but at least 3 tests, so the
   hand-in may run past budget_end by their time; each test it lists to fix (failed, order-dependent, flaky, too-slow)
-  becomes a draft task with the commit, the tier middle and the chain's label (a label only, no dependency); a task
+  becomes a draft task with the commit, the tag medium and the chain's label (a label only, no dependency); a task
   not gone with the same title gets this chain's commit in its section `seen again` instead. The filler never
   blocks; its lines go into the section `filler`, and so does a filler that did not run. Then the PR of the chain's
   branch into the dev branch (its pre-pr check skips slow and very-slow). Slow tests run at release (the type
   release below), not in a chain.
-- merge-dev: the agent (tier senior: alone on a shared branch, it must not lose a change) merges the dev branch into
+- merge-dev: the agent (tag high: alone on a shared branch, it must not lose a change) merges the dev branch into
   the chain's branch for the chain-end's PR into dev. One at a time, against a release too: the key `dev` (the
   runner starts no task whose key another holds; a blocked one keeps holding it). prepare: a slot on the chain's
   branch; the dev branch is merged into it there (a merge commit, never a rebase); conflicts are left for the agent to
@@ -107,8 +102,8 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   task done with no agent (field `mechanical`; its finish checks it as an agent's). Else, and when such a merge comes
   back (tests red, dev moved with conflicts), it spawns a merge-dev task for an agent in its place (`tasks spawn`:
   its fields, the notes, a section `merge plan`; field `resolved_by` here, which post-merge-tests and land follow
-  to their merge) and is done. The tier: the highest of the files left by `tiers` rules ([{"glob", "tier"}],
-  else `default`, senior), one up past `escalate_hunks` conflicts.
+  to their merge) and is done. The tag: the highest of the files left by `model_tags` rules ([{"glob", "model_tag"}],
+  else `default`, high), one up past `escalate_hunks` conflicts.
 - post-merge-tests: no model; a script session in merge-dev's slot. Dev is fetched again before the tests and after
   them: what came in meanwhile is merged (conflicts: back to merge-dev) and tested. The tests run when the merge moved
   the chain, under chain-end's rules (budget_end, too-slow alone, red's rounds: counted here, blocked here); the filler
@@ -129,8 +124,8 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   (--conflicts when there were any), the point `matt-flow:merged-dev` {chain, commit} (the PR's merge commit, from gh; dev's
   head when gh cannot name it), then the chain's branch deleted; each step is written into land, a failing one never
   undoes the merge. A PR merged already, or a land cut short: move land to open, only what is left runs.
-- release: made and released by a person (`tasks add "Release" --type release`, tier senior by default:
-  `default_tier` of its type); it holds the keys `dev` and `staging` from its start until done or dropped (blocked too:
+- release: made and released by a person (`tasks add "Release" --type release`, tag high by default:
+  `model_tag` of its type); it holds the keys `dev` and `staging` from its start until done or dropped (blocked too:
   `tasks show` of the next says `waits for dev held by #N`; finish that one or drop it), so releases go one at a
   time and no merge into dev runs meanwhile. prepare: a slot on its own branch release/<id> made from
   dev (dev itself may be checked out anywhere, e.g. main in the person's checkout). Staging not in dev (a merge back
@@ -158,12 +153,12 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   staging step.
 - sync (`tasks chain ID sync`, by hand: in the normal flow a chain meets dev at merge-dev): the chain is
   suspended; prepare waits until no step of it runs (session or finish; the runner's status unreadable: it waits
-  too), tier senior by default
-  (`default_tier` of its type); refuses a local chain branch diverged from origin's, then in the folder of the chain's branch (its slot,
+  too), tag high by default
+  (`model_tag` of its type); refuses a local chain branch diverged from origin's, then in the folder of the chain's branch (its slot,
   else one reserved, else, all slots taken, a worktree in <project>.sync/ID) the agent merges dev into the chain's
   branch and into the branches of its work tasks still in progress held by a clean folder, resolves the conflicts. Branches with uncommitted changes or no folder are skipped.
   The merge rail goes first : it merges dev into each branch by merge-dev's rules (the setting `merge`), commits; all merged, the sync is done without an agent (its finish below). Else, or when its finish
-  sends it back, it spawns the agent's sync task (the tier from what is left; the chain waits for that one) which
+  sends it back, it spawns the agent's sync task (the tag from what is left; the chain waits for that one) which
   takes the folders as they are, and is done.
   finish: every branch must hold dev, nothing uncommitted or half merged (else back to the agent); the tests of
   each merged branch (`--task` against dev, but very-slow) run; red goes back to it, in a task's branch only tests
@@ -176,8 +171,7 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
 - tests-refresh: stale tests (see refresh.py): a draft after a merge into dev, a script session, no model.
 The dev branch is pr's setting `dev` (default: the main branch): chains start from it and their
 last PR goes into it; a sync pulls it.
-Settings (matt-flow's): findings_agent and findings_model (both, or neither: the tier junior
-filters the findings), budget (300 seconds), budget_pick (180 seconds), budget_end (600 seconds),
+Settings include findings_agent_tags, findings_model_tag, budget (300 seconds), budget_pick (180 seconds), budget_end (600 seconds),
 merge_retry_seconds (60), budget_release (1800 seconds); refresh.py has its own (budget_refresh, release_parallel, draft_pause_hours). A budget is clean seconds: the
 tests unit spends it at the machine's load (a wall second costs 1 / the load's multiplier), so a run is never killed
 for the time the load took; one budget over several runs (the hand-in and its reruns alone, the release's three runs)
@@ -197,15 +191,13 @@ from typing import NamedTuple
 
 from echo_ext.pr import branches, gh as prgh, pr
 from echo_ext.slots import slots, state
-from echo_ext.tasks import tiers
 from echo_ext.tasks.runs import Runs
-from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, priority_problem
+from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, Workflow, priority_problem, selection
 from echo_ext.tests import engine as tests_engine
 
-TIERS = tiers.TIERS
 API = None  # the unit's api: every entry (a command, a handler) binds it first
 CLIENT = "python _echo/client/echo.py"
-SESSION = "matt-flow session"  # the script agent (its model: a unit command) of the tasks without a model
+MECHANICAL = {"mechanical": True, "agent_tags": ["matt-flow"]}
 MAX_ROUNDS = 3
 MAX_PR = 5
 MAX_TEST_ROUNDS = 99  # red tests: the agent fixes them round by round (as it always was)
@@ -220,15 +212,13 @@ FAST = ("--not", "slow", "--not", "very-slow")  # after a work's own tests: the 
 NOTHING = 3  # `versions next|make` exit code: nothing to release
 END_NOT = ("slow", "very-slow")  # chain-end runs the chain's fast and medium tests; slow ones run at release
 FILLER = "filler at "  # tests.py: the first line of the filler's section, `filler at COMMIT: ...`
-FILLER_TIER = "middle"  # a draft task to fix a test the filler found
+TEST_MAINTENANCE_MODEL_TAG = "medium"  # drafts from filler failures and refresh speed reports
 FILLER_TITLES = {"failed": "fix test {}: it fails", "order-dependent": "fix test {}: it leaks state",
                  "flaky": "fix test {}: it is flaky", "too-slow": "make test {} faster"}  # the last as tests.py's
 OVER = 3  # `tests run` exit code: over the budget
-END_TIER = "middle"  # the chain-end task: no plan task to take a model from
-MERGE_TIER = "senior"  # merge-dev: merges into a shared branch alone, resolves conflicts, must not lose a change
+MERGE_MODEL_TAG = "high"  # merge-dev: merges into a shared branch alone, resolves conflicts, must not lose a change
 MERGED_DEV = "matt-flow:merged-dev"  # called after the merge into the dev branch: {chain, commit}
 MERGE_RETRY = 60.0  # seconds, times the attempts so far: a merge-dev finish tried again without the agent
-CHECK_MIN = "middle"  # the owner check is the one who catches weak work: never weaker than this
 SHORT_TTL = "5m"  # one-prompt tasks: the cache is not read again an hour later
 KEEP = {slots.KEEP_ENV: "1"}  # the work's slot stays until its owner check accepts it
 LAND_BODY = "Push {chain} and merge its PR into the dev branch (a merge commit)."  # the land task's body
@@ -327,11 +317,6 @@ def section(task: dict, name: str) -> str:
 
 # --- plan ---
 
-def check_tier(tier: str) -> str:
-    """The tier of the owner check of a work task of `tier`: the work's, at least CHECK_MIN."""
-    return TIERS[max(TIERS.index(tier), TIERS.index(CHECK_MIN))]
-
-
 def plan_priority(item: dict, what: str, default: int = 0) -> int:
     """The priority a plan file gives `item` (a task or the plan), `default` when it gives none; refused when it is none."""
     if "priority" not in item:
@@ -361,15 +346,14 @@ def plan(path: Path) -> dict:
         raise FlowError("task keys must be unique")
     if not str(p.get("unit") or "").strip():
         raise FlowError('the plan needs "unit": the unit of work derived and agreed with the user (plan-tasks skill)')
+    defaults = Workflow(API.of("tasks")).defaults.get("work", {})
     for t in items:
-        direct = bool(t.get("agent") or t.get("model"))
-        if t.get("tier") is None and not (t.get("agent") and t.get("model")):
-            raise FlowError(f"task {t['key']!r} needs a \"tier\" ({', '.join(TIERS)}) or a direct \"agent\" and "
-                            "\"model\"")
-        if t.get("tier") is not None and direct:
-            raise FlowError(f"task {t['key']!r}: a tier gives the agent and model; name the tier or the pair, not both")
-        if t.get("tier") is not None and t["tier"] not in TIERS:
-            raise FlowError(f"task {t['key']!r}: unknown tier {t['tier']!r}; one of {', '.join(TIERS)}")
+        try:
+            tags = selection({**defaults, **t})
+            if "model_tag" not in tags:
+                raise TaskError("work needs a model_tag")
+        except TaskError as e:
+            raise FlowError(f"task {t['key']!r}: {e}") from None
     for t in items:
         for k in t.get("after", []):
             if k not in keys:
@@ -404,15 +388,8 @@ def plan(path: Path) -> dict:
                 "--body", t.get("body") or t["title"]]
         for d in t.get("after", []):
             args += ["--dep", str(made[d]["tests"])]
-        own = ["--tier", t["tier"]] if t.get("tier") else []
-        for f in ("agent", "model"):
-            if t.get(f):
-                own += ["--field", f"{f}={t[f]}"]
-        args += own
-        if t.get("effort"):
-            args += ["--field", f"effort={t['effort']}"]
-        if t.get("fallback"):
-            args += ["--field", "fallback=" + json.dumps(t["fallback"])]
+        for key, value in selection(t, required=False).items():
+            args += ["--field", f"{key}={json.dumps(value)}"]
         if t.get("tests"):
             args += ["--field", "repair_tests=" + json.dumps(list(t["tests"]))]
         w = tasks(*args)["id"]
@@ -421,7 +398,7 @@ def plan(path: Path) -> dict:
             tasks("section", str(w), "test wishes", t["test_wishes"], "--opens-at", "done")
         h = tasks("add", f"Owner check: {t['title']}", "--type", "owner-check", "--label", label,
                   "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
-                  "--tier", check_tier(t.get("tier") or CHECK_MIN), *extra, "--dep", str(w))["id"]
+                  *extra, "--dep", str(w))["id"]
         ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", "--label", label, "--field", f"chain={chain}",
                    "--field", f"work={w}", "--field", f"check={h}", *extra, "--dep", str(h))["id"]
         tasks("field", str(w), "check", str(h))
@@ -431,7 +408,7 @@ def plan(path: Path) -> dict:
     last = max([plan_priority(t, "", default) for t in items] + ([default] if "priority" in p else []), default=default)
     extra = ["--field", f"priority={last}"] if last else []
     end_args = ["add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
-                "--field", f"chain={chain}", "--tier", END_TIER, *extra, "--body", f"Bring {chain} to the dev branch."]
+                "--field", f"chain={chain}", *extra, "--body", f"Bring {chain} to the dev branch."]
     for m in made.values():
         end_args += ["--dep", str(m["tests"])]
     end = tasks(*end_args)["id"]
@@ -439,7 +416,7 @@ def plan(path: Path) -> dict:
     # into dev: three tasks holding the key `dev` (their types' exclusive), handed along with no gap from the merge to the landing
     title = p.get("title") or name
     merge = tasks("add", f"Merge into dev: {title}", "--type", "merge-dev", "--label", label,
-                  "--field", f"chain={chain}", "--tier", MERGE_TIER, *extra, "--dep", str(end),
+                  "--field", f"chain={chain}", *extra, "--dep", str(end),
                   "--body", f"Merge the dev branch into {chain} for its PR into the dev branch.")["id"]
     tested = tasks("add", f"Tests after the merge: {title}", "--type", "post-merge-tests", "--label", label,
                    "--field", f"chain={chain}", "--field", f"merge={merge}", *extra, "--dep", str(merge),
@@ -535,27 +512,11 @@ def chain_findings(task: dict) -> list[str]:
     return out
 
 
-def findings_model(cfg: dict) -> dict:
-    """The model that filters the findings: the tier `junior`, unless `findings_agent` and `findings_model` in the
-    matt-flow's settings name their own, both."""
-    agent, model, effort = cfg.get("findings_agent"), cfg.get("findings_model"), None
-    if bool(agent) != bool(model):
-        raise FlowError("matt-flow's settings name findings_agent or findings_model alone: name both, or neither (then "
-                        "the tier junior does it)")
-    if not agent:
-        try:
-            pair = tiers.resolve(API, "junior")
-        except TaskError as e:
-            raise FlowError(str(e)) from None
-        agent, model, effort = pair["agent"], pair["model"], pair.get("effort")
-    return {"backend": agent, "model": model} | ({"effort": effort} if effort else {})
-
-
 def select_findings(task: dict, findings: list[str]) -> str:
     """A cheap model keeps the findings that matter for this task, compressed; "" when none."""
     if not findings:
         return ""
-    from echo_ext.agents import run as agents
+    from echo_ext.agents import client
     cfg = settings()
     prompt = ("You filter notes. You do not do any task. Below, in <notes>, are notes agents left while working on "
               "a feature; in <task> is the next task someone else will do. Reply with only the notes that matter "
@@ -563,17 +524,16 @@ def select_findings(task: dict, findings: list[str]) -> str:
               "advice, no code. Reply with an empty message when none matters.\n\n<notes>\n" +
               "\n".join(f"- {f}" for f in findings) +
               f"\n</notes>\n\n<task>\n{task['title']}\n{section(task, 'description')}\n</task>\n")
-    d = Path(tempfile.mkdtemp(prefix="mattflow-"))
-    (d / "prompt.md").write_text(prompt, encoding="utf-8")
-    # No tools and an empty folder: in the project the model reads its CLAUDE.md, takes the task for its own and
-    # does it.
-    work = d / "empty"
-    work.mkdir()
-    job = {**findings_model(cfg), "prompt_file": str(d / "prompt.md"), "log": str(d / "out.log"), "cwd": str(work),
-           "tools": False, "env": {"CLAUDE_CODE_PROMPT_CACHE_TTL": SHORT_TTL}}
-    if agents.call(API.of("agents"), job)["code"] != 0:
+    with tempfile.TemporaryDirectory(prefix="mattflow-") as tmp:
+        d = Path(tmp)
+        (d / "prompt.md").write_text(prompt, encoding="utf-8")
+        work = d / "empty"
+        work.mkdir()
+        result = client.call({"agent_tags": cfg["findings_agent_tags"], "model_tag": cfg["findings_model_tag"],
+                              "prompt_file": str(d / "prompt.md"), "cwd": str(work), "tools": False}, api=API)
+    if result["outcome"] != "done":
         return ""
-    text = agents.reply(job)  # the answer only: opencode's log also holds its banner and tool lines
+    text = result["reply"]
     if text:
         tasks("field", str(task["id"]), "findings_selected", json.dumps(text))
     return text
@@ -799,7 +759,7 @@ def prepare_tests(data: dict) -> dict:
     cwd = work_folder(work)
     if isinstance(cwd, str):
         return {"wait": cwd}
-    return {"agent": "script", "model": SESSION, "cwd": str(cwd), "input": "tests"}
+    return {"cwd": str(cwd), "input": "tests"}
 
 
 def work_folder(work: dict) -> Path | str:
@@ -1365,7 +1325,7 @@ def filler_task(end: dict, commit: str, line: str) -> str:
                 f"a speed. Run it: `{CLIENT} {tests_unit()} run --id {test}`.")
         # `tests`: as tests.py's "make test ID faster" drafts; `tasks list --label tests` lists every test to fix
         labels = (*(("--label", f"chain:{chain.split('/', 1)[1]}") if chain else ()), "--label", "tests")
-        made = tasks("add", title, "--tier", FILLER_TIER, *labels, "--body", body)
+        made = tasks("add", title, "--model-tag", TEST_MAINTENANCE_MODEL_TAG, *labels, "--body", body)
     except FlowError as e:  # the filler never blocks the hand-in
         return f"{line}: no task made: {e}"
     return f"{line}: draft task #{made['id']}"
@@ -1471,8 +1431,8 @@ def merge_input(task: dict, cwd: Path, url: str, files: list[str]) -> str:
 
 # --- merge-dev by a script: what it can merge it merges, the rest it hands to an agent task it spawns ---
 
-LEVELS = ("junior", "middle", "senior")
-MERGE_DEFAULTS = {"union": [], "version": [], "regenerate": {}, "tiers": [], "default": MERGE_TIER,
+LEVELS = ("low", "medium", "high")
+MERGE_DEFAULTS = {"union": [], "version": [], "regenerate": {}, "model_tags": [], "default": MERGE_MODEL_TAG,
                   "escalate_hunks": 0}
 VERSION_LINE = re.compile(r'^(\s*"version"\s*:\s*")(\d+)(".*)$')
 
@@ -1481,8 +1441,8 @@ def merge_config() -> dict:
     """The setting `merge` over MERGE_DEFAULTS: `union` (globs: append-only files, both sides' lines kept; catalog's
     hits always), `version` (globs: a conflict where each side holds only a `"version": "N"` line takes the higher N plus
     one), `regenerate` ({"paths": [globs], "run": [[argv], ...]}: files made by commands, made again once nothing
-    else is left), `tiers` ([{"glob", "tier"}], the first that matches a file left over), `default` (the tier of a
-    file no rule matches), `escalate_hunks` (more conflicts than this: one tier up; 0: never)."""
+    else is left), `model_tags` ([{"glob", "model_tag"}], the first that matches a file left over), `default` (the tag of a
+    file no rule matches), `escalate_hunks` (more conflicts than this: one tag up; 0: never)."""
     cfg = {**MERGE_DEFAULTS, **(settings().get("merge") or {})}
     return {**cfg, "union": [*(f"{d}*.jsonl" for d in ignored()), *cfg["union"]]}
 
@@ -1571,13 +1531,13 @@ def resolve_mechanically(cwd: Path, files: list[str], cfg: dict) -> tuple[list[s
     return left, done, purpose
 
 
-def merge_tier(cwd: Path, files: list[str], cfg: dict) -> str:
-    """The tier for what is left: the highest its files' rules give (`tiers`, else `default`); more conflicts than
+def merge_model_tag(cwd: Path, files: list[str], cfg: dict) -> str:
+    """The tag for what is left: the highest its files' rules give (`model_tags`, else `default`); more conflicts than
     `escalate_hunks`: one up."""
     level = 0
     for f in files:
-        rule = next((r for r in cfg["tiers"] if fnmatch.fnmatch(f, r["glob"])), None)
-        level = max(level, LEVELS.index(rule["tier"] if rule else cfg["default"]))
+        rule = next((r for r in cfg["model_tags"] if fnmatch.fnmatch(f, r["glob"])), None)
+        level = max(level, LEVELS.index(rule["model_tag"] if rule else cfg["default"]))
     hunks = sum(len(MARKER_OPEN.findall((cwd / f).read_text(encoding="utf-8", errors="replace")))
                 for f in files if (cwd / f).is_file())
     if cfg["escalate_hunks"] and hunks > cfg["escalate_hunks"]:
@@ -1624,7 +1584,7 @@ def settle(cwd: Path, files: list[str], cfg: dict) -> tuple[list[str], list[str]
 Merged = list[tuple[str, Path, list[str], list[str]]]  # (branch, folder, left, done) per branch the task merges
 
 CAME_BACK = "The script merged it and its finish sent it back: see the notes above."
-NOT_HANDED = ("retry", "mechanical", "resolved_by", "spawned_by", "released", "tier", "agent", "model")
+NOT_HANDED = ("retry", "mechanical", "resolved_by", "spawned_by", "released", "model_tag")
 
 
 def scripted(task: dict) -> bool:
@@ -1653,8 +1613,8 @@ def by_script(task: dict, cwd: Path, merge) -> dict:
         done += [f"- {branch}: {d[2:]}" for d in did]
         left += [f"- {branch} ({folder}): {f}" for f in files]
         if files:
-            tier = cfg["default"] if stopped(files) else merge_tier(folder, files, cfg)
-            level = max(level, LEVELS.index(tier))
+            tag = cfg["default"] if stopped(files) else merge_model_tag(folder, files, cfg)
+            level = max(level, LEVELS.index(tag))
     if left or came_back:
         plan = ([CAME_BACK] if came_back else []) + (["Done by the script:", *done] if done else []) + (
             ["Left to you:", *left] if left else [])
@@ -1664,7 +1624,7 @@ def by_script(task: dict, cwd: Path, merge) -> dict:
     return script_session(task, cwd, "merged by the script", 0)
 
 
-def hand_off(task: dict, cwd: Path, tier: str, plan: str) -> dict:
+def hand_off(task: dict, cwd: Path, tag: str, plan: str) -> dict:
     """An agent task of the same type in this one's place (`tasks spawn`): every field but the session's
     (NOT_HANDED), the labels, the notes that came back and the `merge plan`; it takes the folders as they are. Tasks
     naming this one follow `resolved_by` (merge_of). This one is done (a script session)."""
@@ -1673,13 +1633,13 @@ def hand_off(task: dict, cwd: Path, tier: str, plan: str) -> dict:
     extra = [a for k, v in f.items() if k not in NOT_HANDED for a in ("--field", f"{k}={json.dumps(v)}")]
     extra += [a for label in task["labels"] for a in ("--label", label)]
     new = tasks("spawn", tid, f"Resolve what the script left: {task['title']}", "--type", task["type"],
-                "--tier", tier, "--field", f"spawned_by={tid}", *extra)["id"]
+                "--model-tag", tag, "--field", f"spawned_by={tid}", *extra)["id"]
     for sec in task["sections"]:
         if sec["name"] not in ("description", "result"):
             tasks("section", str(new), sec["name"], sec["text"])
     tasks("section", str(new), "merge plan", plan)
     set_field(task, "resolved_by", new)
-    tasks("section", tid, "result", f"handed to #{new} (tier {tier}):\n{plan}")
+    tasks("section", tid, "result", f"handed to #{new} (tag {tag}):\n{plan}")
     return script_session(task, cwd, f"handed to #{new}", 0)
 
 
@@ -1703,7 +1663,7 @@ def script_session(task: dict, cwd: Path | str, why: str, wait: float) -> dict:
     """A session without a model (`matt-flow session`): it waits, then moves the task to done, so its finish runs again
     with no agent's round spent."""
     set_field(task, "retry", {"why": why, "wait": wait})
-    return {"agent": "script", "model": SESSION, "cwd": str(cwd), "input": "merge-dev"}
+    return {**MECHANICAL, "cwd": str(cwd), "input": "merge-dev"}
 
 
 def prepare_merge(data: dict) -> dict:
@@ -2353,7 +2313,7 @@ def prepare_after(data: dict) -> dict:
             set_field(merge, "slot", str(cwd))
     if task["type"] == "land":
         cwd = root()
-    return {"agent": "script", "model": SESSION, "cwd": str(cwd), "input": task["type"]}
+    return {"cwd": str(cwd), "input": task["type"]}
 
 
 def pause(task: dict) -> None:

@@ -1,8 +1,8 @@
 {
  "name": "runner",
  "description": "Runs the released tasks with agents: one runner per clone, long sessions, each step of a task type through its unit's command on the chain's set; keeps the units' services running beside it.",
- "api": 2,
- "requires": {"tasks": ">=1", "agents": ">=3", "studio": ">=1", "problems": ">=1", "slots": ">=1", "catalog": ">=1"},
+ "api": 3,
+ "requires": {"tasks": ">=2", "agents": ">=4", "studio": ">=1", "problems": ">=1", "slots": ">=1", "catalog": ">=1"},
  "commands": {"start": "cli:start", "stop": "cli:stop", "status": "cli:status", "log": "cli:log", "spend": "cli:spend",
               "broker": "services:broker"},
  "points": {
@@ -27,10 +27,9 @@
               "command_hours": {"type": "number", "exclusiveMinimum": 0, "default": 4, "description": "one command of an agent running this long: stuck"},
               "log_days": {"type": "number", "exclusiveMinimum": 0, "default": 30, "description": "events and ended runs older than this are deleted, with their logs"},
               "unfinished_limit": {"type": "integer", "minimum": 1, "default": 3, "description": "sessions in a row ending with the task in work: blocked"},
-              "wait_seconds": {"type": "number", "minimum": 0, "default": 30, "description": "a prepare that asked to wait is asked again after this"},
+              "wait_seconds": {"type": "number", "minimum": 0, "default": 30, "description": "retry delay for a waiting prepare step or a client without a known release time"},
               "finish_minutes": {"type": "number", "exclusiveMinimum": 0, "default": 120, "description": "a finish step running longer is stopped"},
-              "limit_minutes": {"type": "number", "exclusiveMinimum": 0, "default": 15, "description": "a usage limit whose reset is not in the message rests this long"},
-              "ttl": {"type": "string", "pattern": "^\\d+(\\.\\d+)?[smh]?$", "default": "1h", "description": "claude's prompt-cache TTL (5m or 1h); a session resumed past it is a problem"},
+              "ttl": {"type": "string", "pattern": "^\\d+(\\.\\d+)?[smh]?$", "default": "1h", "description": "prompt-cache TTL (5m or 1h); a session resumed past it is a problem"},
               "network_retries": {"type": "integer", "minimum": 0, "default": 3, "description": "a network error: the same agent continues this many times in a row"},
               "handin_seconds": {"type": "number", "minimum": 0, "default": 60, "description": "an agent still running this long after its hand-in is stopped"}
              }},

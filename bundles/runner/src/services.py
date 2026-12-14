@@ -1,12 +1,14 @@
 """Services: long processes units keep running beside the runner, contributed to `runner:services`
 ({"command": "serve", "args": [...]}: a command of the contributing unit). The runner starts each when it starts,
 starts one that ended again (at most once a minute) and stops them when it stops; a service's output goes to the
-runner's logs, service-<unit>-<id>.log. Only the service itself is stopped: what it started finishes on its own. A
-service runs on the runner's own set."""
+runner's logs, service-<unit>-<id>.log. Independent work outlives the service. The broker owns only its quota
+probes and stops them with itself. Services run on the runner's own set."""
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from echo_ext.agents import client
 
 RESTART_SECONDS = 60
 
@@ -69,12 +71,17 @@ class Services:
         for s in self.items.values():
             if s.proc is None:
                 continue
-            if s.proc.poll() is None:
+            if s.name == "runner:broker":
+                # A probe can still hold the checkout while its guard notices a
+                # dead parent. Reap the broker tree before releasing the checkout.
+                client.stop(s.proc)
+            elif s.proc.poll() is None:
                 s.proc.terminate()
                 try:
                     s.proc.wait(10)
                 except subprocess.TimeoutExpired:
                     s.proc.kill()
+                    s.proc.wait()
             s.out.close()
             s.proc = None
             self.event("service-stopped", name=s.name)

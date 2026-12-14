@@ -179,3 +179,21 @@ def spend_window(since, until):
 
 def export(inst, session):
     raise NotImplementedError("common session history is not available yet")
+
+
+def pending_since(chat, tool_events):
+    """Recent unfinished calls in a native transcript, for the runner's command watchdog."""
+    pending = {}
+    with chat.open("rb") as stream:
+        stream.seek(max(0, chat.stat().st_size - 256 * 1024))
+        for line in stream:
+            try:
+                entry = json.loads(line)
+                for opened, key in tool_events(entry):
+                    if opened:
+                        pending[key] = entry.get("timestamp", "")
+                    else:
+                        pending.pop(key, None)
+            except (ValueError, AttributeError, KeyError, TypeError):
+                continue
+    return min(pending.values(), default=None)

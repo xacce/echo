@@ -1,8 +1,8 @@
 {
  "name": "analysis",
  "description": "LLM code analysis by profile: scripts split the code into units, agents return strict JSONL, a script validates and merges it; pr open refuses while a blocking problem sits on a changed line.",
- "api": 1,
- "requires": {"agents": ">=1", "catalog": ">=1", "pr": ">=1"},
+ "api": 2,
+ "requires": {"agents": ">=4", "catalog": ">=1", "pr": ">=1"},
  "exports": {"modules": ["analysis"]},
  "commands": {"run": "cli:run", "split": "cli:split", "merge": "cli:merge", "profiles": "cli:profiles"},
  "points": {
@@ -29,8 +29,7 @@
                                       "block": {"type": "array", "items": {"type": "string"}}
                                      }}},
               "models": {"$ref": "#/$defs/models",
-                         "default": [{"backend": "claude", "model": "haiku"},
-                                     {"backend": "opencode", "model": "opencode-go/deepseek-v4.1-flash"}],
+                         "default": [{"model_tag": "medium"}, {"model_tag": "low"}],
                          "description": "the agents every unit of code is given to, each analysis' own models first"},
               "max_lines": {"type": "integer", "minimum": 1, "default": 1500, "description": "lines of code one agent job reads"},
               "parallel": {"type": "integer", "minimum": 1, "default": 8, "description": "agent jobs at once"},
@@ -38,9 +37,10 @@
               "timeout": {"type": ["integer", "null"], "minimum": 1, "default": null, "description": "seconds one job may run; a timed-out job is not run again and the run is not trusted"}
              },
              "$defs": {"models": {"type": "array",
-                                  "items": {"type": "object", "additionalProperties": false, "required": ["backend", "model"],
-                                            "properties": {"backend": {"type": "string"}, "model": {"type": "string"},
-                                                           "effort": {"type": "string"}}}}}}
+                                  "items": {"type": "object", "additionalProperties": false, "required": ["model_tag"],
+                                            "properties": {"model_tag": {"type": "string", "pattern": "\\S"},
+                                                           "agent_tags": {"type": "array", "maxItems": 32,
+                                                                          "items": {"type": "string", "pattern": "\\S"}}}}}}}
  },
  "data": {
   "runs": {"scope": "clone", "kind": "scratch", "format": 1}

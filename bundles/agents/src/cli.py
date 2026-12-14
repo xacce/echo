@@ -4,53 +4,23 @@ import json
 import sys
 from pathlib import Path
 
-from . import run
-
-
-def _parser(cmd: str) -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog=f"agents {cmd}")
-    if cmd == "call":
-        ap.usage = ("agents call --config FILE\n"
-                    "       agents call --backend BACKEND --model MODEL --prompt-file FILE [options]")
-        ap.epilog = "Use --config FILE for machine selection. Use - to read the JSON call from stdin."
-        ap.add_argument("--backend", required=True, choices=run.BACKENDS)
-        ap.add_argument("--model", required=True, help="the model; script: a unit command, `<unit> <command> [arg ...]`")
-        ap.add_argument("--effort")
-        ap.add_argument("--prompt-file", required=True)
-        ap.add_argument("--message", default="")
-        ap.add_argument("--cwd")
-        ap.add_argument("--timeout", type=float)
-        ap.add_argument("--log")
-    else:
-        ap.add_argument("jobs", help="a JSON file: a list of jobs")
-        ap.add_argument("--parallel", type=int, default=4)
-        ap.add_argument("--check-clean", metavar="DIR", help="fail when the agents changed this git worktree")
-    return ap
+from . import client
 
 
 def call(api, argv) -> int:
-    """Run a machine-selected call or a legacy job and print its JSON result."""
-    if any(v == "--config" or v.startswith("--config=") for v in argv):
-        from . import client
-        parser = argparse.ArgumentParser(prog="agents call")
-        parser.add_argument("--config", required=True, help="machine-selected call, JSON file or - for stdin")
-        a = parser.parse_args(argv)
-        try:
-            text = sys.stdin.read() if a.config == "-" else Path(a.config).read_text(encoding="utf-8-sig")
-            result = client.invoke(json.loads(text), api, "@cli")
-        except (ValueError, OSError) as e:
-            raise api.EchoError(str(e))
-        print(json.dumps(result))
-        return result["code"]
-    a = _parser("call").parse_args(argv)
-    job = {"backend": a.backend, "model": a.model, "effort": a.effort, "prompt_file": a.prompt_file,
-           "message": a.message, "cwd": a.cwd, "timeout": a.timeout, "log": a.log}
+    """One client invocation. The runner also consumes progress records before the result."""
+    parser = argparse.ArgumentParser(prog="agents call")
+    parser.add_argument("--config", required=True, help="JSON file or - for stdin")
+    parser.add_argument("--stream", action="store_true", help="emit session start and result as JSON lines")
+    a = parser.parse_args(argv)
     try:
-        r = run.call(api, job)
-    except ValueError as e:
+        text = sys.stdin.read() if a.config == "-" else Path(a.config).read_text(encoding="utf-8-sig")
+        progress = (lambda data: print(json.dumps(data), flush=True)) if a.stream else None
+        result = client.invoke(json.loads(text), api, "@cli", progress=progress)
+    except (ValueError, OSError) as e:
         raise api.EchoError(str(e))
-    print(json.dumps(r))
-    return r["code"]
+    print(json.dumps(result), flush=True)
+    return result["code"]
 
 
 def journal(api, argv):
@@ -133,10 +103,14 @@ def recover(api, argv):
 
 def batch(api, argv) -> int:
     """Run a JSON list of jobs in parallel; prints their results."""
-    a = _parser("batch").parse_args(argv)
+    parser = argparse.ArgumentParser(prog="agents batch")
+    parser.add_argument("jobs", help="a JSON list of calls with optional ids")
+    parser.add_argument("--parallel", type=int, default=4)
+    parser.add_argument("--check-clean", metavar="DIR", help="fail when agents changed this git worktree")
+    a = parser.parse_args(argv)
     try:
-        results, left = run.batch(api, json.loads(Path(a.jobs).read_text(encoding="utf-8")), a.parallel,
-                                  a.check_clean)
+        results, left = client.batch(api, json.loads(Path(a.jobs).read_text(encoding="utf-8")), a.parallel,
+                                      a.check_clean)
     except ValueError as e:
         raise api.EchoError(str(e))
     print(json.dumps(results, indent=1))

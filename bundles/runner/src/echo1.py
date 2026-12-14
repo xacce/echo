@@ -1,13 +1,12 @@
 """core:import of runner: echo 1's run logs (`tasks/runs/`, `tasks/runner.out`) into the clone's store `logs`, the
 runs' log paths (tasks' database, imported before: runner requires tasks) pointed there, and the settings of
-`runner` in config.json. echo 1 read the tiers' agents from `runner.agent` / `runner.model` once: tasks' tiers hold
-them now, they are not carried."""
+`runner` in config.json."""
 import shutil
 from pathlib import Path
 
 from echo_ext.tasks.store import Store
 
-OLD = ("agent", "model")
+OLD = ("agent", "model", "limit_minutes")
 
 
 def take(api, payload: dict) -> dict:
@@ -35,6 +34,6 @@ def take(api, payload: dict) -> dict:
                 store.db.execute("UPDATE runs SET log = ? WHERE id = ?", (str(logs / name), rid))
                 moved += 1
     notes = [f"{n} run log files, {moved} runs' logs pointed at them"]
-    notes += [f"runner.{k} not carried: tasks' tiers name the agents" for k in OLD if k in cfg]
+    notes += [f"runner.{k} not carried: configure the machine registry" for k in OLD if k in cfg]
     return {"configure": {"runner": {k: v for k, v in cfg.items() if k not in OLD}} if set(cfg) - set(OLD) else {},
             "took": ["tasks/runs", "tasks/runner.out", "config.json:runner"], "notes": notes}

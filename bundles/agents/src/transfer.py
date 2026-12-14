@@ -30,7 +30,7 @@ class Transfer:
             self.prompt.write_bytes(Path(job["prompt_file"]).read_bytes())
             self.initial.write_text(job.get("message") or "", encoding="utf-8")
         self.files = {}
-        self.source = self.native = None
+        self.source = self.native = self.prefix = None
 
     def path(self, suffix):
         return self.root / (uuid.uuid4().hex + suffix)
@@ -47,6 +47,8 @@ class Transfer:
             bad += 1
 
         def rows():
+            if self.prefix:
+                yield from history.read(self.prefix, invalid=invalid)
             if sid and adapter:
                 try:
                     with TemporaryDirectory(dir=self.root) as directory:
@@ -112,9 +114,12 @@ class Transfer:
             return f"Inspect the working copy from initial HEAD {base.get('head')}."
 
     def clean(self, job):
-        self.channel.event("clean_start", history=self.files["history"])
-        message = "\n\n".join(filter(None, [read(self.initial), self.message(),
-                              "Searchable JSONL history: " + self.files["history"], self.worktree()]))
+        self.prefix = self.files["history"]
+        self.channel.event("clean_start", history=self.prefix)
+        return self.recover_input(job, "Searchable JSONL history: " + self.prefix)
+
+    def recover_input(self, job, pointer=None):
+        message = "\n\n".join(filter(None, [read(self.initial), self.message(), pointer, self.worktree()]))
         if not self.prompt.exists():
             self.prompt.write_text("Recover the original request from the history.", encoding="utf-8")
         return dict(job, session=None, prompt_file=str(self.prompt), message=message)

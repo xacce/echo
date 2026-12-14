@@ -83,6 +83,11 @@ def start(inst, model, call, session=None):
 resume = common.resume_with(start)
 
 
+def opened(inst, session, log):
+    return any(e.get("type") == "system" and e.get("subtype") == "init" and e.get("session_id") == session
+               for e in events(log))
+
+
 def reply(inst, log):
     return next((e.get("result", "") for e in events(log) if e.get("type") == "result"), "")
 

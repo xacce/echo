@@ -22,6 +22,8 @@ class Supervisor:
         self.job, self.sid = job, native
         self.incoming = incoming
         self.confirmed = not incoming
+        self.registered = None
+        self.notify_unavailable = False
         self.note = self.note_command = None
         self.note_turn = False
         self.result = call.result
@@ -74,10 +76,13 @@ class Supervisor:
         return self.channel.send("watch", key=self.key, **fields)["due"]
 
     def request_note(self, proc):
-        if not self.sid or not self.call.grant:
+        if not self.sid or not self.confirmed or not self.call.grant:
             return False
         grant = self.call.grant
-        notify = None if getattr(self, "notify_unavailable", False) else getattr(self.adapter, "notify", None)
+        if self.call.grant_expired():
+            self.call.release()
+            return False
+        notify = None if self.notify_unavailable else getattr(self.adapter, "notify", None)
         if not notify:
             try:
                 if not self.adapter.safe_point(self.inst, self.sid):
@@ -92,7 +97,7 @@ class Supervisor:
         if not confirmed["valid"]:
             self.call.release()
             return False
-        if proc.poll() is not None:
+        if proc.poll() is not None or self.call.grant_expired():
             return False
         command = ("Handoff confirmed. Write a handoff note describing progress, next steps and important details "
                    f"to this file: {path}\nThen exit. Do no other work.")
@@ -123,6 +128,11 @@ class Supervisor:
             process.stop(proc)
             return process.TIMEOUT_CODE
 
+    def opened(self):
+        # A caller-supplied native id is not evidence that the CLI has read it.
+        check = getattr(self.adapter, "opened", None)
+        return not check or check(self.inst, self.sid, self.job["log"])
+
     def wait(self, proc):
         if self.note_turn:
             return self.note_wait(proc)
@@ -140,9 +150,11 @@ class Supervisor:
                 pass
             if not self.sid and hasattr(self.adapter, "session_id"):
                 self.sid = self.adapter.session_id(self.inst, self.job["log"])
-            if self.sid and not self.confirmed:
+            if self.sid and self.registered != self.sid and self.opened():
                 self.channel.send("confirm", key=self.key, native=self.sid, baseline=self.call.transfer.base)
+                self.registered = self.sid
                 self.confirmed = True
+                self.result["session"] = self.channel.info["session"]
             if not self.call.grant and time.monotonic() >= next_check:
                 if self.due() and proc.poll() is None:
                     self.call.reserve(self.name, self.key)
@@ -171,6 +183,7 @@ class Supervisor:
             self.channel.send("start", key=self.key, native=self.sid, baseline=self.call.transfer.base,
                               provisional=not self.confirmed)
             if self.sid and self.confirmed:
+                self.registered = self.sid
                 self.result["session"] = self.channel.info["session"]
             if not self.result["hops"] or self.result["hops"][-1] != self.name:
                 self.result["hops"].append(self.name)
@@ -211,11 +224,13 @@ class Supervisor:
         success = code == 0 and kind == "other" and not outcome.get("failed")
         self.confirmed |= success or bool(self.note)
         self.channel.send("exit", key=self.key, code=code, native=self.sid, baseline=self.call.transfer.base,
-                          provisional=not self.confirmed)
-        if self.sid and self.confirmed:
+                          provisional=not self.confirmed, interrupted=kind in ("network", "limit"))
+        if self.confirmed and (self.sid or kind in ("network", "limit")):
             self.result["session"] = self.channel.info["session"]
         answer = self.channel.send("finish", key=self.key, kind=kind, observed=observed,
                                    success=success and not self.note)
+        if self.confirmed:
+            self.call.wait_until = answer["source_free_at"]
         return kind, success, answer["free_at"]
 
     def restart(self, job, reason):

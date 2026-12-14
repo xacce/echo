@@ -172,6 +172,10 @@ def session_id(inst, log):
     return next((e.get("thread_id") for e in events(log) if e.get("type") == "thread.started"), None)
 
 
+def opened(inst, session, log):
+    return session_id(inst, log) == session
+
+
 def reply(inst, log):
     answer = ""
     for event in events(log):

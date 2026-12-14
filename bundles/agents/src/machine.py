@@ -259,7 +259,7 @@ class Machine:
                 if process.running(item):
                     raise Rejected("source still running")
                 item["transfer"] = request["files"]
-                if item.get("native"):
+                if "native" in item:
                     session = self.session(info["session"], owner_of(info))
                     session["transfer"] = item["transfer"]
                     state.setdefault("outbox", {})["session"] = session
@@ -297,7 +297,7 @@ class Machine:
                 sid = request["native"]
                 fields = ({"log": item["log"], "account": item["account"]} if op == "start"
                           else {"code": request["code"]} if op == "exit" else {})
-                if sid and not request.get("provisional"):
+                if (sid or request.get("interrupted")) and not request.get("provisional"):
                     inst = self.admitted(item).inst
                     self.save_session(info, inst, sid, request["baseline"], filters=item["filters"],
                                       interrupted=True, state=state)
@@ -333,6 +333,10 @@ class Machine:
                 record = selection.merge(current, update, inst, when, poll=poll)
                 source.write_exit(state, selection.schedule_trial(record, inst, when, item["retry_seconds"]))
                 self.save(state)
+        limits = selection.effective(source.read(state), inst, when)
+        trial = item.get("trial")
+        if trial and limits.get("retry_at") == trial and not observed:
+            return {"due": False}
         return {"due": self.below_threshold(source, state, when)}
 
     @staticmethod
@@ -403,7 +407,7 @@ class Machine:
             registry = None  # Lost the broker before commit. Fence the old request and prepare locally.
         problems = {}
         if self.poller and registry.version == request["version"]:
-            problems = self.poller.for_call(registry, request["facts"], state, when)
+            problems = self.poller.for_call(registry, request["facts"], state, when, request.get("reservation"))
         with self.store.lock():
             when = selection.now()
             state = self.load()
@@ -476,7 +480,7 @@ class Machine:
         source = self.admitted(item)
         if not source.model:
             return False
-        if item.get("transfer") or item.get("incoming") and not process.running(item):
+        if (item.get("transfer") or item.get("incoming")) and not process.running(item):
             return True
         if item.get("classification", {}).get("kind") in ("limit", "network"):
             return True
@@ -494,10 +498,13 @@ class Machine:
             if any(a["session"] == info["session"] for a in state["active"].values()):
                 raise Rejected("a live session must request handoff through its lease")
             session = self.session(info["session"], owner_of(info))
-            generation = request.get("redirect")
-            if generation and session["call"] != generation:
-                raise Rejected("session changed during redirection")
-            if (not (session.get("interrupted") or generation) or session["instance"] != request["source"]
+            redirect = request.get("redirect")
+            if redirect:
+                receipt = state["pending"].get(redirect, {}).get("answer", {})
+                if (receipt.get("redirect") != redirect or receipt.get("generation") != session["call"]
+                        or receipt.get("session") != info["session"] or receipt.get("call") != info["call"]):
+                    raise Rejected("session changed during redirection")
+            if (not (session.get("interrupted") or redirect) or session["instance"] != request["source"]
                     or session.get("filters") != request["filters"]):
                 raise Rejected("reservation requires an interrupted session and its original filters")
         if request["op"] == "handoff" and not self.handoff_due(state, request, registry, when):
@@ -538,6 +545,8 @@ class Machine:
             return {"error": reason}
         answer = {"chosen": list(chosen) if chosen else None, "free_at": None if chosen else free}
         if not chosen:
+            if request.get("resume") and not reserve:
+                answer.update(redirect=key, generation=request["resume"], session=info["session"], call=info["call"])
             return answer
         name, model = chosen
         candidate = next(c for c in candidates if (c.name, c.model) == chosen)
@@ -562,7 +571,7 @@ class Machine:
             if token:
                 if replacing:
                     del state["active"][replacing]
-                item["incoming"] = state["reservations"][name]["source_call"] or True
+                item["incoming"] = True
                 del state["reservations"][name]
                 self.record(state, "reservation_consumed", **info, instance=name)
             else:
@@ -615,7 +624,9 @@ class Machine:
         self.record(state, "classification", **info, instance=name, kind=kind,
                     resets_at=(observed or {}).get("resets_at"), free_at=free)
         state["active"][key] = active
-        return {"free_at": free, "kind": kind}
+        limits = selection.effective(candidate.read(state), inst, when)
+        return {"free_at": free, "kind": kind,
+                "source_free_at": limits.get("resets_at") or limits.get("retry_at")}
 
     def journal(self, project, task, count):
         path = self.store.path / "journal.jsonl"

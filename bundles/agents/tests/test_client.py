@@ -1209,6 +1209,8 @@ def import_(inst, history):
     options = data(inst)
     if options.get("disappear"):
         Path(inst["home"]).write_text('{"healthy":false}')
+    if options.get("lost_quota"):
+        Path(inst["home"]).write_text('{"limits":{"remaining":0}}')
     if options.get("clean"):
         raise NotImplementedError()
     return inst["name"] + "-import"
@@ -1278,6 +1280,26 @@ class Handoffs(TestCase):
             again = self.invoke(session=first["session"], message="continue")
         self.assertEqual((again["outcome"], again["session"]), ("done", first["session"]))
         self.assertEqual(self.rows[-1], ["x", "resume", "x-id", "continue"])
+
+    def test_lone_live_agent_can_finish_below_threshold_without_a_note(self):
+        self.configure({"x": {"live": True}})
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            call = pool.submit(client.call, self.job, api=self.api)
+            try:
+                end = time.monotonic() + 8
+                while time.monotonic() < end:
+                    events = self.machine.journal(None, None, 1)
+                    if sum(e["event"] == "selection" for e in events) >= 2:
+                        break
+                    time.sleep(.05)
+                else:
+                    self.fail("no search for a successor at the threshold")
+                self.assertFalse(call.done())
+            finally:
+                self.p.write("stop", "")
+            result = call.result()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))
+        self.assertNotIn("note_requested", [e["event"] for e in self.machine.journal(None, None, 1)])
 
     def test_live_reservation_precedes_safe_stop_and_note_only_resume(self):
         self.configure({"x": {"live": True}, "wrong": {}, "y": {}})
@@ -1353,6 +1375,53 @@ def notify(inst, session, text):
         self.assertEqual([e["instance"] for e in self.events if e["event"] == "reserved"], ["y", "z", "last"])
         self.assertEqual(self.machine.session(result["session"], {})["history"][0]["to"], "last")
 
+    def test_loss_of_quota_during_import_preserves_note_across_a_wait(self):
+        self.configure({"x": {"live": True}, "y": {"lost_quota": True}}, poll_seconds=1)
+        first = self.invoke()
+        self.assertEqual((first["outcome"], first["hops"]), ("limited_wait", ["x"]))
+        self.assertEqual(self.machine.session(first["session"], {})["instance"], "x")
+        self.p.write("y.json", '{"limits":{"remaining":1}}')
+        with mock.patch.object(selection, "now", return_value=selection.now() + timedelta(seconds=2)):
+            self.p.write("x.json", '{"limits":{"remaining":0}}')
+            result = self.invoke(session=first["session"], message="next request")
+        self.assertEqual((result["outcome"], result["session"], result["hops"]), ("done", first["session"], ["y"]))
+        self.assertIn("private progress", self.rows[-1][-1])
+        self.assertIn("next request", self.rows[-1][-1])
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+
+    def test_same_type_migration_keeps_the_native_session_and_skips_import(self):
+        self.configure({"x": {"classification": "limit"}, "y": {}}, extra="""
+def migrate(source, target, session):
+    log_event(target, "migrate", source["name"], session)
+    return "copied-session"
+""")
+        settings = self.p.home / "settings.json"
+        doc = json.loads(settings.read_text())
+        doc["agents"]["instances"]["y"]["type"] = "x"
+        del doc["agents"]["models"]["m"]["runs_on"]["y"]
+        settings.write_text(json.dumps(doc))
+        self.api = self.p.api("agents")
+        result = self.invoke()
+        self.assertEqual(result["outcome"], "done")
+        self.assertEqual(self.rows[-2], ["y", "migrate", "x", "x-id"])
+        self.assertEqual(self.rows[-1][1:3], ["resume", "copied-session"])
+        self.assertNotIn("import", [row[1] for row in self.rows])
+
+    def test_offline_active_poll_reserves_before_interrupting_a_live_source(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def limits(inst):
+    if inst["name"] == "x" and Path(inst["home"]).with_name("tracked").read_text() != "baseline":
+        return {"remaining": .01}
+    return data(inst)["limits"]
+
+
+def observed_limits(inst, log):
+    return None
+""", active_poll_seconds=1)
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertIn("private progress", self.rows[-1][-1])
+
     def test_expired_reservation_during_export_cannot_authorize_launch(self):
         self.configure({"x": {"live": True, "slow_export": True}, "y": {}, "z": {}}, reserve_seconds=1)
         result = self.invoke()
@@ -1427,6 +1496,44 @@ def start(inst, model, call):
             return (transport.exchange(self.machine.store.path, {"op": "ping"}) or {}).get("pid")
         except transport.Unavailable:
             return None
+
+    def test_new_leader_completes_the_reserved_handoff_during_a_live_note(self):
+        adapter = Path(self.settings["instances"]["x"]["adapter"])
+        with adapter.open("a") as out:
+            out.write("""
+def notify(inst, session, command):
+    Path(command.split("file: ")[1].splitlines()[0]).write_text("finish the edit")
+    Path(inst["home"]).with_suffix(".notified").touch()
+
+
+launch = start
+def start(inst, model, call):
+    if inst["name"] == "y":
+        Path(inst["home"]).with_suffix(".received").write_text(call["message"])
+    return launch(inst, model, call)
+""")
+        first = self.service(self.p)
+        self.until(lambda: self.holder() == first.pid and len(self.state()["limits"]) == 2)
+        second = self.service(self.other)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            call = pool.submit(client.call, self.job, api=self.api)
+            try:
+                self.until(lambda: (self.p.root / "running").exists())
+                self.p.write("x.json", json.dumps({"limits": {"remaining": .01}}))
+                self.until(lambda: (self.p.root / "x.notified").exists())
+                target = self.state()["reservations"]["y"]
+                self.stop(first)
+                self.until(lambda: self.holder() == second.pid)
+                self.assertEqual(self.state()["reservations"]["y"], target)
+                self.assertFalse((self.p.root / "y.received").exists())
+            finally:
+                self.gate.touch()
+            result = call.result()
+        self.assertEqual((result["hops"], result["outcome"]), (["x", "y"], "done"))
+        self.assertEqual(result["session"], target["session"])
+        self.assertIn("finish the edit", (self.p.root / "y.received").read_text())
+        self.assertFalse(self.state()["active"])
+        self.assertFalse(self.state()["reservations"])
 
     def test_takeover_keeps_the_child_quota_reservation_and_session(self):
         first = self.service(self.p)

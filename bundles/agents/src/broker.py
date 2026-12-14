@@ -34,9 +34,12 @@ class Poller:
                 self.providers.clear()
             return self.current
 
-    def for_call(self, registry, facts, state, when):
+    def for_call(self, registry, facts, state, when, reservation=None):
         """Only stale or unverified identities need a second CLI interaction at admission."""
         periods = intervals(registry, state)
+        for name, grant in state["reservations"].items():
+            if reservation and grant.get("token") == reservation:
+                periods[name] = 0
         pending = {}
         for row in facts:
             name, model = row["name"], row["model"]

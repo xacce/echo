@@ -81,6 +81,10 @@ def classify(inst, log, code):
     return common.final_error(log, code, error_of)
 
 
+def opened(inst, session, log):
+    return any(e.get("type") in ("step_start", "text", "tool_use") for e in events(log))
+
+
 def reply(inst, log):
     return "".join((e.get("part") or {}).get("text", "") for e in events(log) if e.get("type") == "text").strip()
 

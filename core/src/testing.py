@@ -12,6 +12,8 @@ group runs in its own process in the unit's tests/, several at once, with the te
 (the tree's set), ECHO_TEST_BUILDS, the built core on PYTHONPATH, no other ECHO_* variable.
 
 `python -m echo.testing list` and `python -m echo.testing child REPORT ID...` are the processes' own entries."""
+from __future__ import annotations
+
 import inspect
 import json
 import os

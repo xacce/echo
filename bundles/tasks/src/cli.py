@@ -72,7 +72,9 @@ done hands it in: the task
 stays in `work`, `list` marks it `[handed in]`, `show` says since when; the runner runs its type's finish and moves it
 to done when that passes (a finish may move it elsewhere: back to the agent, blocked). The hand-in also tells the point
 `tasks:handed-in` with the task's work context (below), so a unit that keeps a link to the task records it then; a
-repeated hand-in (the finish sent the task back) tells it again, and what it kept stays. A run that is over (the runner
+repeated hand-in (the finish sent the task back) tells it again, and what it kept stays. The context says where the
+work was: `folder` is the folder the agent's run was started in (`runs`), `branch` is ECHO_TASK_BRANCH, which a
+workflow's prepare puts in the agent's env (`prepare` returns `env`). A run that is over (the runner
 stopped or ended it) changes nothing any more: an agent that outlived it is refused. A move without a run (a person,
 a script), or of a type not in `hand_in`, moves as asked (the finish runs after it, as before the hand-in).
 Backlog: a backlog item is a task labelled `backlog` (however it got the label: `add --label backlog` and `label`
@@ -117,9 +119,11 @@ Points (contribute in unit.json; payloads are JSON):
                      a refusal (or a failing handler) refuses the move
   tasks:moved        call, after it, the same payload
   tasks:handed-in    call, after a hand-in: the task's work context {"id", "type", "title", "status", "areas",
-                     "fields", "roots", "chain_branches", "handed_in"} (roots: the chains going that hold it then;
-                     chain_branches: the branches its `chain:<name>` labels name). A unit that links something to the
-                     task keeps it there (tests: the tests the task made, their creator, chain roots, areas, commit)
+                     "roots", "chain_branches", "folder", "branch", "handed_in"} (roots: the chains going that hold
+                     it then, the one it heads and every one that holds it; chain_branches: the branches its
+                     `chain:<name>` labels name; folder: the cwd its run started in; branch: ECHO_TASK_BRANCH of a
+                     workflow's prepare env). A unit that links something to the task keeps it there (tests: the
+                     tests the task made, their creator, chain roots, areas, commit)
 A failing handler of a call point is printed as a warning. Handlers see every task (the run's scope is lifted).
 """
 import argparse

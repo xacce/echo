@@ -505,21 +505,23 @@ class HandInLinkEndToEnd(EndToEnd):
         self.run_echo("tasks", "release", str(made["land"]))
         return made
 
-    def work_slot(self, made: dict) -> tuple[int, Path]:
-        """The work task prepared in its slot with one new test committed there: (its id, its folder)."""
+    def work_slot(self, made: dict) -> tuple[int, Path, dict]:
+        """The work task prepared in its slot with one new test committed there: (its id, its folder, its prepare
+        answer with the agent's env)."""
         work = made["tasks"]["a"]["work"]
-        slot = Path(self.step("prepare", work)["cwd"])
+        prep = self.step("prepare", work)
+        slot = Path(prep["cwd"])
         self.assertNotEqual(slot.resolve(), self.repo.resolve())
         (slot / "more.fake").write_text("t1\n", encoding="utf-8")
         git(slot, "add", "more.fake")
         git(slot, "commit", "-q", "-m", "work")
-        return work, slot
+        return work, slot, prep
 
-    def run_env(self, tid: int) -> dict:
-        """The env of a task's agent: its scope and the run the runner has open on it."""
+    def run_env(self, tid: int, cwd: Path) -> dict:
+        """The env of a task's agent: its scope and the run the runner has open on it, started in `cwd`."""
         store, runs = self.runs()
         try:
-            rid = runs.add_run(tid, backend="script")
+            rid = runs.add_run(tid, cwd=str(cwd), backend="script")
         finally:
             store.close()
         return {"ECHO_TASK_SCOPE": str(tid), "ECHO_TASK_RUN": str(rid)}
@@ -529,12 +531,13 @@ class HandInLinkEndToEnd(EndToEnd):
 
     def test_the_hand_in_in_the_slot_links_the_new_test_on_the_work_s_branch(self):
         made = self.planned("link")
-        work, slot = self.work_slot(made)
+        work, slot, prep = self.work_slot(made)
         commit = git(slot, "rev-parse", "HEAD")
         self.run_echo("tasks", "move", str(work), "work")
         r = subprocess.run([sys.executable, CLIENT, "tasks", "move", str(work), "done"], cwd=slot,
                            capture_output=True, text=True, encoding="utf-8",
-                           env={**self.env(), **self.run_env(work)}, timeout=STEP_SECONDS)
+                           env={**self.env(), **(prep.get("env") or {}), **self.run_env(work, slot)},
+                           timeout=STEP_SECONDS)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"tests: 1 new test(s) of #{work} linked to it (committed): fake:t1", r.stdout)
         self.assertIn(f"tests: #{work} linked to chain root(s) {made['land']} (committed)", r.stdout)
@@ -551,10 +554,11 @@ class HandInLinkEndToEnd(EndToEnd):
 
     def test_a_hand_in_from_another_folder_links_nothing_and_the_finish_s_retry_links_it(self):
         made = self.planned("retry")
-        work, slot = self.work_slot(made)
+        work, slot, prep = self.work_slot(made)
         commit = git(slot, "rev-parse", "HEAD")
         self.run_echo("tasks", "move", str(work), "work")
-        r = self.client("tasks", "move", str(work), "done", env=self.run_env(work))  # from the main checkout
+        r = self.client("tasks", "move", str(work), "done",
+                        env={**(prep.get("env") or {}), **self.run_env(work, slot)})  # from the main checkout
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("warning: tasks:handed-in: tests: the link of the task's new tests was not recorded; the hand-in "
                       "stands", r.stderr)

@@ -24,26 +24,28 @@
                             tree killed at the bound
   owners [--task N] [--chain C] [--root R] [--area A] [--json]
                             each test's link from the catalog (nothing is listed or run): the task it is with, its
-                            author (the task that made it), why it is linked (`created`, or `required`/`selected`
-                            when the task was only given or picked it), the roots of the chains it was made in or the
-                            branch of a record from before roots, its areas and the commit it was made at, or `base`
-                            (it was there before the catalog); the filters together. `--chain` reads records from
-                            before roots by their branch (a note says so when records with roots exist; --root reads
-                            them). --json adds each row's `author`, `basis`, `roots` and `commit`
+                            author (the task whose record made it, any record's), why it is linked (`created`, or
+                            `required`/`selected` when the task was only given or picked it), the roots of the chains
+                            it was made in or the branch of a record from before roots, its areas and the commit it
+                            was made at, or `base` (it was there before the catalog); the filters together. `--chain`
+                            reads records from before roots by their branch (a note on stderr says so when records
+                            with roots exist, --json alike; --root reads them). --json adds each row's `author`,
+                            `basis`, `roots` and `commit`
   owners base               every listed test in no catalog file goes into base.json (once, on the dev branch, when
                             the catalog ships; again only for tests that came in without an owner)
   owners record --task N [--area A ...] [--base REF] [--chain C]
                             the tests listed now that are in no catalog file, in a file the branch's own work changed
-                            since it left the task's base, and not already in that file at the base are the task's:
-                            added to its file with HEAD's commit (`created`), its areas and the roots of the chains
-                            going that hold it (the task's work context; --base, else the task's chain branches - the
-                            `chain:<name>` labels name `chain/<name>` -, else --chain's branch, else the dev branch);
-                            committed on the current branch (only that file). A record from before roots or areas gains
-                            them when the context has them (its old tests keep no `created`: their author stays
-                            unknown). Other ids in no file stay unowned and are named. tasks tells it at a hand-in
-                            (`tasks:handed-in`). Ids in the task's file no longer listed (the task deleted them) leave
-                            it; the task's tests, and those it deleted, leave perma red (the branch carries that into
-                            the dev branch only with its merge)
+                            since it left the task's base, and not already in that file at the base (method and class
+                            names as words in the file as it was there) are the task's: added to its file with HEAD's
+                            commit (`created`), its areas and the roots of the chains going that hold it (the task's
+                            work context; --base when given, else the task's chain branches - the `chain:<name>`
+                            labels name `chain/<name>` -, else --chain's branch - the base, not a record key -, else
+                            the dev branch); committed on the current branch (only that file). A record from before
+                            roots or areas gains them when the context has them (its old tests keep no `created`:
+                            their author stays unknown). Other ids in no file stay unowned and are named. tasks tells
+                            it at a hand-in (`tasks:handed-in`). Ids in the task's file no longer listed (the task
+                            deleted them) leave it; the task's tests, and those it deleted, leave perma red (the
+                            branch carries that into the dev branch only with its merge)
   owners bind --task N [--chain C] --id ID ...
                             these listed tests are the task's to run from its start: into its file as `required`,
                             committed on the current branch (only that file); --task selects them, whatever their
@@ -176,33 +178,41 @@ holds the pipes, so the kill comes first and the reading after) and the timeout 
 Owners: a catalog in git, the store tests:owners (_echo/data/tests/owners/): a link record per task, TASK.json
 {"task": N, "roots": [ROOT, ...], "areas": [A, ...], "tests": [ID, ...], "created": {ID: COMMIT}, "required":
 [ID, ...], "selected": [ID, ...]} (a file is named by its task and says the same; a base that holds no id is left
-out), so tasks in parallel never write the same file, and base.json {"tests": [ID, ...]}: the tests that were there
-before the catalog, with no owner. Three bases link a test to a task: `created` (a hand-in found a new id), `required`
-(a preparation task gave it: `owners bind`, a repair) and `selected` (the agent picked it; nothing writes it yet);
-`tests` is every id linked, the bases' union. A hand-in tells the point tasks:handed-in (tasks) the task's work
-context; the tests unit's handler runs the link with it: the tests the adapters list on the task's branch in no
-catalog file, in a file the branch's own work changed since it left its base (--base, else the latest merge-base with
-the task's chain branches - the `chain:<name>` labels name `chain/<name>` -, else --chain's branch, else the dev
-branch: first-parent commits, not what a merge brought in), and not already in that file at the base (the id's last
-name is looked up there: a file the branch added holds no old test, an old unowned test in a file the task edited is
-not its) are the task's new ones; they go into its file with the creator, the roots of the chains going that held it
-at that hand-in (a closed chain's root stays: the link outlives the chain), its areas and HEAD's commit, which echo
-commits there; it travels with the branch into dev like any change. The link is written in the task's work folder
-(context field `slot`) only: a hand-in run elsewhere is refused, and the workflow's finish runs the record again in
-the folder (idempotent: a link already made says nothing). A hand-in again (the finish sent the task back) adds the
-ids the work made since; the commit and the creator already written stay, so a test's author never moves; a record
-from before roots or areas gains them when the context has them (its old tests keep no `created`: their author stays
-unknown). Any other id in no catalog file (a record that failed, a branch from before the catalog) is not this task's:
-it stays unowned, named in the output (`owners: unowned ...`), until `owners base` takes it. A bound test is
-`required`, not `created`: its author stays whoever made it. A renamed test is a new id. Nothing is read from test
-code: an adapter only lists an id and its file. Without base.json `record` refuses (every test would be new): `owners
-base` on the dev branch first. --task: the tests of each catalog file (not base.json) that changed between the
-branch's fork from the dev branch and HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file
-and those merged into the chain's branch before it), plus the new tests `record` would take now. Areas and roots are
-recorded only; no selection reads them. Without base.json every test is unrecorded, so only that new-test rule
-decides: --task is then the tests in the files the branch's own work changed, the old rule, and says so on stderr each
-time; `owners base` on the dev branch starts the catalog. The pre-commit point (core:git-pre-commit) lists no adapter
-when every staged file is one the tests unit ignores (a doc, echo's own data): no test source is among them.
+out; every id of a base must be in `tests`), so tasks in parallel never write the same file, and base.json {"tests":
+[ID, ...]}: the tests that were there before the catalog, with no owner. Three bases link a test to a task: `created`
+(a hand-in found a new id), `required` (a preparation task gave it: `owners bind`, a repair) and `selected` (the
+agent picked it; nothing writes it yet); `tests` is every id linked, the bases' union; a row's author is the task
+whose record `created` the id, any record's (a task given a test another made shows that one as its author). A
+hand-in tells the point tasks:handed-in (tasks) the task's work context; the tests unit's handler runs the link with
+it: the tests the adapters list on the task's branch in no catalog file, in a file the branch's own work changed
+since it left its base (--base when given, else the latest merge-base with the task's chain branches - the
+`chain:<name>` labels name `chain/<name>` -, else --chain's branch, else the dev branch; first-parent commits, not
+what a merge brought in), and not already in that file at the base (its method and, when the id names one, its class
+are looked up as words in the file as it was there: a file absent at the base holds no old test, an old unowned test
+in a file the task edited is not its; nothing of test code is parsed, so a name only in an old comment reads as old)
+are the task's new ones; they go into its file with the creator, the roots of the chains going that held it at that
+hand-in (a closed chain's root stays: the link outlives the chain), its areas and HEAD's commit, which echo commits
+there; it travels with the branch into dev like any change; a new record has roots only (no `chain`). The link is
+written in the work's folder and on its branch only (the context's `folder` and `branch`: its run's cwd, and the
+branch a workflow's prepare env named): a hand-in run elsewhere or on another branch is refused and warns, and the
+workflow's finish runs the record again in the work's folder (idempotent: a link already made says nothing). A record
+from before roots or areas gains them when a hand-in of that task has them; an old record whose task never hands in
+again (a closed chain or finished task) keeps no roots and is not found by `owners --root` - which chain a closed
+chain's task worked in cannot be told afterwards; its old tests keep no `created` and no author. A hand-in again (the
+finish sent the task back) adds the ids the work made since; the commit and the creator already written stay, so a
+test's author never moves. Any other id in no catalog file (a record that failed, a branch from before the catalog) is
+not this task's: it stays unowned, named in the output (`owners: unowned ...`), until `owners base` takes it. A bound
+test is `required`, not `created`: its author stays whoever made it. A renamed test is a new id. Nothing is read from
+test code: an adapter only lists an id and its file. Without base.json `record` refuses (every test would be new):
+`owners base` on the dev branch first. --task: the tests of each catalog file (not base.json) that changed between
+the branch's fork from the dev branch and HEAD (its chain's tasks: on a task's branch off its chain's branch, its own
+file and those merged into the chain's branch before it), plus the tests new by the same rule as `record` (the same
+base: --base, else the chain branches of the task the run works on - ECHO_TASK_SCOPE -, else dev; the id and its
+class not already in the file at the base). Areas and roots are recorded only; no selection reads them. Without
+base.json every test is unrecorded, so only the file rule decides: --task is then the tests in the files the branch's
+own work changed, the old rule, and says so on stderr each time; `owners base` on the dev branch starts the catalog.
+The pre-commit point (core:git-pre-commit) lists no adapter when every staged file is one the tests unit ignores (a
+doc, echo's own data): no test source is among them.
 
 versions:report: the journal's verdict at the dev and staging heads for `versions status`: green when every test the
 last discovery listed passed on that code, red when some failed, stale when a test has no run at it; holds the
@@ -218,6 +228,7 @@ import json
 import math
 import os
 import random
+import re
 import shlex
 import signal
 import subprocess
@@ -548,36 +559,66 @@ def unrecorded(tests: list[Test], cat: dict[str, dict], base: str | None = None)
     return new, sorted(set(unowned) - new)
 
 
-def test_name(tid: str) -> str:
-    """The part of a test's id a source file holds: the last name of it (`module.Class.method` -> `method`, for
-    .NET `Class.Method` -> `Method`; an adapter's NAME: prefix is not in the source)."""
-    return tid.split(":", 1)[-1].rsplit(".", 1)[-1]
+def test_names(tid: str) -> list[str]:
+    """The names a source holds for a test: its last name (the method) and, when its id names one, the class before it
+    (`module.Class.method` -> method and Class; `Class.Method` -> Method and Class; `method` -> method). An adapter's
+    NAME: prefix is not in the source."""
+    parts = tid.split(":", 1)[-1].split(".")
+    return [p for p in (parts[-1], parts[-2] if len(parts) > 1 else "") if p]
+
+
+def word_in(name: str, text: str) -> bool:
+    """`name` as a whole word in `text` (letters, digits and _ make a word)."""
+    return bool(name) and re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text) is not None
 
 
 def existed_at_base(tests: list[Test], ids: set[str], mb: str) -> set[str]:
-    """Those of the listed `ids` whose test is already in its file at `mb`, the task's base: a file the branch added
-    there holds no old test, so every id in it is new; in a file the base had, the test's last name is looked up in
-    the file as it was then (`git grep`, the only thing an adapter's id and file say of a test)."""
+    """Those of the listed `ids` whose test is already in its file at `mb`, the task's base: the file as it was there
+    is read once (`git show`; a file absent at the base holds nothing), and every name of the id - its method and, when
+    the id names one, its class - must appear in it as a whole word. Nothing of test code is parsed: a new test that
+    reuses a class and a method name of an old one, or a name that only occurs in an old comment or string, reads as
+    old (the test stays unowned; `owners base` or a person settles it)."""
     if not ids or not mb:
         return set()
     files = {t.id: t.file for t in tests}
-    added = set(lines_of(git("diff", "--name-only", "--diff-filter=A", mb, "HEAD")))
+    texts: dict[str, str] = {}
     out = set()
     for tid in sorted(ids):
         path = files.get(tid)
-        if not path or path in added:
+        if not path:
             continue
-        name = test_name(tid)
-        if name and git("grep", "-F", "-w", "-e", name, mb, "--", path, check=False):
+        if path not in texts:
+            texts[path] = git("show", f"{mb}:{path}", check=False)
+        text = texts[path]
+        if text and all(word_in(name, text) for name in test_names(tid)):
             out.add(tid)
     return out
 
 
 
+def task_base() -> str | None:
+    """Where `--task`'s own tests start: --base when given (BASE_REF; fork_point takes it first); else the chain
+    branches of the task this run works on (`ECHO_TASK_SCOPE`'s work context: the branches its `chain:<name>` labels
+    name); else None (the dev branch)."""
+    if BASE_REF:
+        return None
+    scope = os.environ.get(SCOPE_ENV, "")
+    if not scope.isdigit():
+        return None
+    started = list((work_context(int(scope)) or {}).get("chain_branches") or [])
+    return chain_base(started) if started else None
+
+
 def task_tests(tests: list[Test]) -> set[str]:
-    """--task: the tests of the chain's catalog files and the branch's new tests not recorded yet."""
+    """--task: the tests of the chain's catalog files and the branch's own new ones not recorded yet - new by the same
+    rule as a hand-in's link: a file its own commits changed since its base, the id not already in that file at the
+    base. Without base.json the old rule holds: every unowned test in those files."""
     cat = catalog()
-    return {t for name in chain_records() & set(cat) for t in cat[name]["tests"]} | unrecorded(tests, cat)[0]
+    mb = fork_point(task_base())
+    new = unrecorded(tests, cat, mb)[0]
+    if new and BASE in cat:
+        new -= existed_at_base(tests, new, mb)
+    return {t for name in chain_records() & set(cat) for t in cat[name]["tests"]} | new
 
 
 def moved_here(tests: list[Test], runs: "Runs") -> list[str]:
@@ -1891,29 +1932,29 @@ def cmd_owners_bind(tests: list[Test], task: int, chain: str | None, ids: list[s
 
 def work_context(task: int) -> dict | None:
     """The task's work context as tasks reads it (its areas, the roots of the chains going that hold it, the branches
-    its `chain:<name>` labels name, its fields); None when this clone's store does not hold the task (a record written
-    for one it never had)."""
+    its `chain:<name>` labels name, where the work is); None when this clone's store does not hold the task (a record
+    written for one it never had) or cannot be read."""
     try:
         with Store(API.of("tasks")) as store:
             return store.work_context(task)
-    except (TaskError, echo_api.EchoError, OSError):
+    except (TaskError, echo_api.EchoError, OSError, ValueError):
         return None
 
 
 def cmd_owners(task: int | None, chain: str | None, areas: list[str], as_json: bool, roots=()) -> int:
     """Each test's link as the catalog holds it; a filter (all of them together) leaves base.json's tests out: they
     have no owner. `chain` reads the branch of a record from before roots; when the catalog holds records with roots,
-    a note on stderr says what reads them."""
+    a note on stderr says what reads them (JSON or text alike)."""
     cat = catalog()
     rows = links.rows(cat, BASE, task, roots, chain, areas)
+    if chain and any(links.roots_of(rec) for name, rec in cat.items() if name != BASE):
+        print(f"tests: --chain reads records from before roots by their branch; records with roots are read by "
+              f"`{CMD} owners --root ROOT` (the task the chain was released with)", file=sys.stderr)
     if as_json:
         print(json.dumps(rows))
         return 0
     if not (owners_dir() / f"{BASE}.json").exists():
         print(f"no owner catalog in {rel(owners_dir())}/ yet: `{CMD} owners base` starts it", file=sys.stderr)
-    if chain and any(links.roots_of(rec) for name, rec in cat.items() if name != BASE):
-        print(f"tests: --chain reads records from before roots by their branch; records with roots are read by "
-              f"`{CMD} owners --root ROOT` (the task the chain was released with)", file=sys.stderr)
     for r in rows:
         print(links.line(r))
     print(f"{len(rows)} test{'s' * (len(rows) != 1)}")
@@ -1936,9 +1977,10 @@ def link_owners(tests: list[Test], task: int, context: dict | None = None, areas
     """The task's link after this call (a hand-in's, or `owners record`): the tests in no catalog file whose file the
     branch's own work changed since it left the task's base, and that were not already in that file at the base, are
     the task's new ones (`created` at HEAD's commit); its file gains the roots of the chains going that hold it (a
-    closed chain's root stays: the link outlives it) and its areas. The base is --base, else the latest merge-base of
-    HEAD with the task's chain branches (the branches its `chain:<name>` labels name, a task's branch being cut from
-    its chain's), else `chain`'s branch, else the dev branch. `context`: the task's work context (the hand-in,
+    closed chain's root stays: the link outlives it) and its areas. The base is --base when given (nothing else is
+    consulted), else the latest merge-base of HEAD with the task's chain branches (the branches its `chain:<name>`
+    labels name, a task's branch being cut from its chain's), else `chain`'s branch, else the dev branch; one commit,
+    `mb`, is computed once and every rule below measures from it. `context`: the task's work context (the hand-in,
     `tasks`' `handed-in` point, gives what tasks told it); None: read it - a person's call. Ids in the task's file no
     longer listed leave it and its bases; the task's tests, and those deleted, leave perma red (the branch carries
     that into the dev branch only with its merge). Returns {"new", "gone", "cleared", "unowned", "roots", "areas",
@@ -1948,16 +1990,19 @@ def link_owners(tests: list[Test], task: int, context: dict | None = None, areas
         raise TestsError(f"no {rel(owners_dir())}/{BASE}.json: every test would be new; run `{CMD} owners base` on "
                          "the dev branch and commit it first")
     context = (work_context(task) or {}) if context is None else context
-    started = [*(context.get("chain_branches") or []), *([chain] if chain else [])]
-    base = chain_base(started) if started else None  # a branch this clone has not: the dev branch
-    if not fork_point(base):
+    if BASE_REF:
+        mb = fork_point()
+    else:
+        started = [*(context.get("chain_branches") or []), *([chain] if chain else [])]
+        mb = fork_point(chain_base(started) if started else None)
+    if not mb:
         raise TestsError("no base to compare the branch with (--base, the task's chain branch or the dev branch): "
                          "without it no new test can be told from an unowned one")
     roots = list(context.get("roots") or [])
     areas = [*areas, *(context.get("areas") or [])]
-    new, others = unrecorded(tests, cat, base)
+    new, others = unrecorded(tests, cat, mb)
     if new:
-        old_ids = existed_at_base(tests, new, base or fork_point(base))
+        old_ids = existed_at_base(tests, new, mb)
         new -= old_ids
         others = sorted(set(others) | old_ids)
     old = cat.get(str(task), {})
@@ -1967,7 +2012,7 @@ def link_owners(tests: list[Test], task: int, context: dict | None = None, areas
     paths, what = [], []
     if new or gone or roots_added or areas_added:
         paths.append(write_owners(str(task), links.created(old, task, {t.id for t in tests}, new,
-                                                           git("rev-parse", "HEAD"), areas, roots, chain)))
+                                                           git("rev-parse", "HEAD"), areas, roots)))
     mine = (set(old.get("tests", [])) | new) - gone
     perma = perma_red()
     cleared = sorted((mine | gone) & set(perma))
@@ -2024,19 +2069,24 @@ def same_folder(a, b) -> bool:
 
 def record_hand_in(context: dict) -> None:
     """`tasks:handed-in`: the task's work context says who made the tests this hand-in found, the roots of the chains
-    going that hold it, its areas and the branches it is cut from; the owner catalog keeps the link (the branch
-    echoes it into). The link is written in the task's work folder only: a hand-in run elsewhere (the main checkout, a
-    slot of another task) is refused and says so - the finish's retry records it in the work's folder. What was linked
-    or left unowned is said in the agent's output; a hand-in that changed nothing says nothing. A set with no test
-    adapter, or a project without the catalog (no base.json: nothing tells a new test from an old one), has nothing
-    to link."""
+    going that hold it, its areas, the branches it is cut from and where the work was (`folder`, `branch`); the owner
+    catalog keeps the link (the branch echoes it into). The link is written in the work's folder and on its branch
+    only: a hand-in run elsewhere (the main checkout, another slot) or on another branch says so and writes nothing -
+    the finish's retry records it in the work's folder. What was linked or left unowned is said in the agent's output;
+    a hand-in that changed nothing says nothing. A set with no test adapter, or a project without the catalog (no
+    base.json: nothing tells a new test from an old one), has nothing to link."""
     tid = int(context["id"])
     if not (owners_dir() / f"{BASE}.json").is_file():
         return
-    slot = (context.get("fields") or {}).get("slot")
-    if isinstance(slot, str) and slot and Path(slot).is_dir() and not same_folder(slot, ROOT):
-        raise TestsError(f"the hand-in ran in {ROOT}, not in the task's work folder {slot}: nothing is written (it "
+    folder = context.get("folder")
+    if isinstance(folder, str) and folder and not same_folder(folder, ROOT):
+        raise TestsError(f"the hand-in ran in {ROOT}, not in the task's work folder {folder}: nothing is written (it "
                          "would go to another branch)")
+    branch = context.get("branch")
+    if isinstance(branch, str) and branch:
+        at = git("rev-parse", "--abbrev-ref", "HEAD", check=False) or "no branch (detached HEAD)"
+        if at != branch:
+            raise TestsError(f"the work folder is on {at}, not on the task's branch {branch}: nothing is written")
     tests = discover()
     if not tests:
         return
@@ -2063,7 +2113,6 @@ def staged_ignored_only() -> bool:
     pre-commit has nothing to list the adapters for."""
     files = lines_of(git("diff", "--cached", "--name-only"))
     return all(ignored(f, ignore_globs()) for f in files)
-
 
 
 @dataclass

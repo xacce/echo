@@ -45,6 +45,12 @@ def problem(rec, name: str, base: str = "base") -> str | None:
         return '"created": {ID: COMMIT, ...}'
     if rec.get("chain") is not None and not isinstance(rec["chain"], str):
         return '"chain": the branch of the chain'
+    have = set(tests)
+    if not set(made) <= have:
+        return '"created": an id the record\'s "tests" does not list'
+    for key in ("required", "selected"):
+        if not set(rec.get(key, [])) <= have:
+            return f'"{key}": an id the record\'s "tests" does not list'
     return None
 
 
@@ -67,13 +73,12 @@ def record(task: int, tests, created: dict | None = None, required=(), selected=
     return out
 
 
-def created(old: dict | None, task: int, listed, new, commit: str, areas=(), roots=(), chain: str | None = None,
-            ) -> dict:
+def created(old: dict | None, task: int, listed, new, commit: str, areas=(), roots=()) -> dict:
     """The task's record after a hand-in: the ids it made (`new`) join `tests` and `created` at `commit`; an id
     already there keeps the commit it was first found at, so a repeated hand-in rewrites no creator and no time. An
     id without a commit is not recorded as made. `listed`: every id the adapters list now - a test no longer listed
-    leaves the record and its bases. `areas` and `roots` grow with what the hand-in tells; `chain` is the branch of a
-    record written before roots (kept, never invented)."""
+    leaves the record and its bases. `areas` and `roots` grow with what the hand-in tells; the branch of a record
+    written before roots (`chain`) is kept, a new record has roots only."""
     old = old or {}
     have = set(old.get("tests") or [])
     tests = (have | set(new)) & set(listed)
@@ -83,7 +88,7 @@ def created(old: dict | None, task: int, listed, new, commit: str, areas=(), roo
             made.setdefault(i, commit)
     return record(task, tests, made, old.get("required") or [], old.get("selected") or [],
                   set(old.get("areas") or []) | set(areas), set(old.get("roots") or []) | set(roots),
-                  chain or old.get("chain"))
+                  old.get("chain"))
 
 
 def bound(old: dict | None, task: int, ids, chain: str | None = None) -> dict:
@@ -137,9 +142,14 @@ def matches(rec: dict, task: int | None = None, roots=(), chain: str | None = No
 
 def rows(cat: dict[str, dict], base: str, task: int | None = None, roots=(), chain: str | None = None,
          areas=()) -> list[dict]:
-    """One row per linked test, `base`'s too (no owner): the id, the task the link is with, its author (None when the
-    record only holds it), the basis of the link, the chain's branch or roots, the areas and the commit it was made
-    at."""
+    """One row per linked test, `base`'s too (no owner): the id, the task the link is with, its author (the task whose
+    record `created` it - any record's, so a task given a test another made shows that one; None when no record made
+    it), the basis of the link, the chain's branch or roots, the areas and the commit it was made at."""
+    makers = {}
+    for name, rec in cat.items():
+        if name != base and isinstance(rec.get("task"), int):
+            for tid, commit in (rec.get("created") or {}).items():
+                makers.setdefault(tid, (rec["task"], commit))
     out = []
     for name, rec in cat.items():
         mine = name != base
@@ -148,10 +158,11 @@ def rows(cat: dict[str, dict], base: str, task: int | None = None, roots=(), cha
         if not mine and (task is not None or roots or chain or areas):
             continue  # a filter asks about an owner: base's tests have none
         out += [{"id": tid, "task": rec.get("task") if mine else None,
-                 "author": author(rec, tid) if mine else None, "basis": basis(rec, tid) if mine else None,
+                 "author": makers[tid][0] if mine and tid in makers else None,
+                 "basis": basis(rec, tid) if mine else None,
                  "chain": rec.get("chain") if mine else None,
                  "roots": roots_of(rec) if mine else [], "areas": list(rec.get("areas") or []) if mine else [],
-                 "commit": commit_of(rec, tid) if mine else None} for tid in rec["tests"]]
+                 "commit": makers[tid][1] if mine and tid in makers else None} for tid in rec["tests"]]
     out.sort(key=lambda r: (r["id"], r["task"] or 0))
     return out
 
@@ -166,12 +177,13 @@ def place(row: dict) -> str:
 
 def line(row: dict) -> str:
     """A row as `tests owners` prints it: the test, its task, where its chain is, its areas, and what the record says
-    of the link: the commit for one the task made, `required` or `selected` for one it was only given or picked."""
+    of the link: the commit it was made at (whose record made it), and `required` or `selected` for a test the task
+    was only given or picked."""
     if row["task"] is None:
         return f"{row['id']}  base"
     out = f"{row['id']}  #{row['task']}  {place(row)}  {', '.join(row['areas']) or '-'}"
     if row.get("commit"):
         out += f"  {row['commit'][:10]}"
-    elif row.get("basis") in ("required", "selected"):
+    if row.get("basis") in ("required", "selected"):
         out += f"  {row['basis']}"
     return out

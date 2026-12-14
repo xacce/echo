@@ -16,7 +16,7 @@ from echo.testkit import TestCase, module
 
 cli = module("tasks.cli")
 store_ = module("tasks.store")
-SCOPE, RUN = store_.SCOPE_ENV, store_.RUN_ENV
+SCOPE, RUN, BRANCH = store_.SCOPE_ENV, store_.RUN_ENV, store_.BRANCH_ENV
 
 HOOKS = """import json, os
 def log(api, payload, point):
@@ -44,14 +44,16 @@ class Tasks:
     def __init__(self, case, p):
         self.case, self.p, self.api = case, p, p.api("tasks")
 
-    def run(self, *args, scope=None, run=None, check=True, model=True):
+    def run(self, *args, scope=None, run=None, branch=None, check=True, model=True):
         if args[:1] == ("add",) and model and not has_model(args):
             args = (*args, "--model-tag", "medium")  # most tests are not about the model
-        env = {k: v for k, v in os.environ.items() if k not in (SCOPE, RUN)}
+        env = {k: v for k, v in os.environ.items() if k not in (SCOPE, RUN, BRANCH)}
         if scope is not None:
             env[SCOPE] = str(scope)
         if run is not None:
             env[RUN] = str(run)
+        if branch is not None:
+            env[BRANCH] = branch
         out, err = io.StringIO(), io.StringIO()
         # Replacing the mapping avoids rewriting unrelated environment entries.
         # On Windows repopulating os.environ loses empty Git configuration values.
@@ -80,14 +82,14 @@ class Tasks:
         for status in ("work", "done"):
             self.out("move", tid, status)
 
-    def open_run(self, tid: int) -> int:
-        """A run of the task, as the runner leaves one open on it when it starts it."""
+    def open_run(self, tid: int, cwd: str | None = None) -> int:
+        """A run of the task, as the runner leaves one open on it when it starts it (started in `cwd`)."""
         con = sqlite3.connect(self.p.api("tasks").store("tasks").path / "tasks.db")
         try:
             with con:
-                return con.execute("INSERT INTO runs (task, backend, model, session, started, state) VALUES "
-                                   "(?, 'script', 'medium', 'ses_work', '2026-01-01T00:00:00+00:00', 'running')",
-                                   (tid,)).lastrowid
+                return con.execute("INSERT INTO runs (task, backend, model, session, cwd, started, state) VALUES "
+                                   "(?, 'script', 'medium', 'ses_work', ?, '2026-01-01T00:00:00+00:00', 'running')",
+                                   (tid, cwd)).lastrowid
         finally:
             con.close()
 
@@ -785,9 +787,9 @@ class TasksTest(TestCase):
             {"point": "moved", "id": 1, "from": "draft", "to": "open", "scope": None}])
 
     def test_a_hand_in_tells_the_work_context_of_the_task_and_its_chains(self):
-        """`tasks:handed-in`: the task's id, type, status, areas, fields, the roots of the chains going that hold it,
-        the branches its `chain:<name>` labels name and its hand-in: a unit that links something to the task keeps
-        it there."""
+        """`tasks:handed-in`: the task's id, type, status, areas, the roots of the chains going that hold it (the one
+        it heads and every one that holds it), the branches its `chain:<name>` labels name, the folder its run started
+        in, the branch a workflow's prepare env named, and the hand-in."""
         t = self.tasks(local={"requires": {"tasks": ">=1"},
                               "contrib": {"tasks:types": [{"id": "work", "value": {"type": "work", "hand_in": True}}],
                                           "tasks:handed-in": [{"id": "log-hand-in", "run": "hooks:handed_in"}]}},
@@ -796,20 +798,23 @@ class TasksTest(TestCase):
         t.out("add", "Land it", "--type", "work", "--dep", "1")
         t.out("release", "2")
         t.out("move", "1", "work")
-        run = t.open_run(1)
-        t.out("move", "1", "done", scope=1, run=run)
+        run = t.open_run(1, cwd=str(t.p.root))
+        t.out("move", "1", "done", scope=1, run=run, branch="task/1")
         log = [json.loads(x) for x in (t.p.root / "hooks.jsonl").read_text(encoding="utf-8").splitlines()]
         (said,) = [e for e in log if e["point"] == "handed-in"]  # the move waits in work: no `moved` yet
-        self.assertEqual({k: said[k] for k in ("id", "type", "status", "areas", "roots", "chain_branches", "scope")},
+        self.assertEqual({k: said[k] for k in ("id", "type", "status", "areas", "roots", "chain_branches", "folder",
+                                               "branch", "scope")},
                          {"id": 1, "type": "work", "status": "work", "areas": ["api"], "roots": [2],
-                          "chain_branches": ["chain/login"], "scope": None})
+                          "chain_branches": ["chain/login"], "folder": str(t.p.root), "branch": "task/1", "scope": None})
         self.assertEqual(said["handed_in"]["run"], run)
-        self.assertEqual(said["fields"]["model_tag"], "medium")
-        for status in ("work", "done"):  # the chain is over: the context is the fact at the hand-in, not a guess
+        self.assertEqual(t.out("release", "1"), "nothing to release")  # it also heads a chain of its own
+        with store_.Store(t.api, scoped=False) as store:
+            self.assertEqual(store.work_context(1)["roots"], [1, 2])  # its own and the one that holds it
+            self.assertEqual(store.work_context(1)["chain_branches"], ["chain/login"])
+        for status in ("work", "done"):  # over: the context is the fact at the hand-in, not a guess
             t.out("move", "2", status)
         with store_.Store(t.api, scoped=False) as store:
-            self.assertEqual(store.work_context(1)["roots"], [])
-            self.assertEqual(store.work_context(1)["chain_branches"], ["chain/login"])
+            self.assertEqual(store.work_context(1)["roots"], [1])  # its own chain is still going
 
     def test_a_failing_handed_in_handler_is_a_warning_and_the_hand_in_stands(self):
         """A handler of `tasks:handed-in` that fails is reported as a warning (the ones before it ran); the task is
@@ -832,14 +837,14 @@ class TasksTest(TestCase):
         log = [json.loads(x) for x in (t.p.root / "hooks.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual([e["point"] for e in log if e["point"] == "handed-in"], ["handed-in"])  # it ran first
 
-    def test_a_context_that_cannot_be_built_is_a_warning_and_the_move_stands(self):
-        """A field whose value is no JSON (a hand edit of the store): the hand-in is written, the context is not
-        built, the point is not told, and the move does not fail after the fact."""
+    def test_a_broken_field_breaks_neither_the_hand_in_nor_its_context(self):
+        """A field whose value is not JSON (a hand edit of the store): the context reads no field, so the hand-in
+        still tells the point and the move stands."""
         t = self.tasks(local={"requires": {"tasks": ">=1"},
                               "contrib": {"tasks:types": [{"id": "work", "value": {"type": "work", "hand_in": True}}],
                                           "tasks:handed-in": [{"id": "log-hand-in", "run": "hooks:handed_in"}]}},
                        files={"_echo/local/src/hooks.py": HOOKS})
-        t.out("add", "Work", "--type", "work")
+        t.out("add", "Work", "--type", "work", "--area", "api")
         t.out("release", "1")
         t.out("move", "1", "work")
         con = sqlite3.connect(t.p.api("tasks").store("tasks").path / "tasks.db")
@@ -850,12 +855,15 @@ class TasksTest(TestCase):
             con.close()
         run = t.open_run(1)
         r = t.run("move", "1", "done", scope=1, run=run)
+        self.assertEqual(r.stderr, "")
         self.assertIn("handed in", r.stdout)
-        self.assertIn("warning: tasks:handed-in: ", r.stderr)
+        log = [json.loads(x) for x in (t.p.root / "hooks.jsonl").read_text(encoding="utf-8").splitlines()]
+        (said,) = [e for e in log if e["point"] == "handed-in"]
+        self.assertEqual((said["id"], said["areas"], said["roots"], said["handed_in"]["run"]),
+                         (1, ["api"], [1], run))
         with store_.Store(t.api, scoped=False) as store:
             self.assertEqual(store.handed_in(1)["run"], run)
             self.assertEqual(store.db.execute("SELECT status FROM tasks WHERE id=1").fetchone()[0], "work")
-        self.assertNotIn("hooks.jsonl", [p.name for p in t.p.root.iterdir()])
 
     def test_lifting_the_scope_leaves_an_empty_variable_for_what_runs_after(self):
         """An agent's session sets GIT_CONFIG_VALUE_0 to the empty string; putting the scope back must keep it for

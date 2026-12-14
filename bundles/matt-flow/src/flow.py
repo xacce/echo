@@ -191,7 +191,7 @@ from typing import NamedTuple
 from echo_ext.pr import branches, gh as prgh, pr
 from echo_ext.slots import slots, state
 from echo_ext.tasks.runs import Runs
-from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, Workflow, priority_problem, selection
+from echo_ext.tasks.store import GONE, BRANCH_ENV, SCOPE_ENV, Store, TaskError, Workflow, priority_problem, selection
 from echo_ext.tests import engine as tests_engine
 
 API = None  # the unit's api: every entry (a command, a handler) binds it first
@@ -574,11 +574,12 @@ def prepare_work(data: dict) -> dict:
     if isinstance(cwd, str):
         return {"wait": cwd}
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
+    env = {**KEEP, BRANCH_ENV: branch}  # the hand-in's links check the folder and the branch they are written from
     if data.get("resume"):
-        return {"cwd": str(cwd), "env": KEEP}
+        return {"cwd": str(cwd), "env": env}
     bind_tests(task, cwd)
     notes = select_findings(task, chain_findings(task))
-    return {"cwd": str(cwd), "env": KEEP, "input": work_input(task, cwd, branch, chain, notes)}
+    return {"cwd": str(cwd), "env": env, "input": work_input(task, cwd, branch, chain, notes)}
 
 
 def bind_tests(task: dict, cwd: Path) -> None:
@@ -720,13 +721,16 @@ def finish_work(data: dict) -> None:
 
 def retry_owners(task: dict, cwd: Path) -> None:
     """The hand-in linked the task's new tests already (`tasks:handed-in`, tests' own); here once more, in the work's
-    folder, for a link that hand-in could not write (a broken adapter, a torn catalog, a hand-in run from another
-    folder): idempotent, so a link already made says nothing. A failure or ids left unowned are the work's section
-    `owners`, never red; it goes when a later round links or finds nothing to say."""
+    folder, for a link that hand-in could not write (a broken adapter, a torn catalog, a hand-in run elsewhere or on
+    another branch): idempotent, so a link already made says nothing. The chain branch the task's `chain:<name>` label
+    names is given too: a base is known even when the task store says nothing. A failure or ids left unowned are the
+    work's section `owners`, never red; it goes when a later round links or finds nothing to say."""
     if not has_tests():
         return
     tid = str(task["id"])
-    r = tests_cli("owners", "record", "--task", tid, cwd=cwd, check=False)
+    label = next((x.split(":", 1)[1] for x in task.get("labels") or [] if x.startswith("chain:")), "")
+    args = ["owners", "record", "--task", tid, *(["--chain", f"chain/{label}"] if label else ())]
+    r = tests_cli(*args, cwd=cwd, check=False)
     if r.returncode:
         tasks("section", tid, "owners", "echo could not record the links of this task's new tests "
               "(not your work to fix, the hand-in goes on):\n" + (r.stdout + r.stderr).strip()[-TAIL:])

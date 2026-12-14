@@ -58,6 +58,7 @@ POOL = "open"  # a task the runner may take once its dependencies are done
 SCOPE_ENV = "ECHO_TASK_SCOPE"  # set by whoever runs an agent on one task: it reads what concerns that task and
 # changes only that task and the tasks it made (see Store.own/listed/readable)
 RUN_ENV = "ECHO_TASK_RUN"  # set by the runner with the scope: the run (its `runs` table) the agent belongs to
+BRANCH_ENV = "ECHO_TASK_BRANCH"  # set by a workflow's prepare env (the runner hands it to the agent): the work's branch
 MODES = ("static", "dynamic")  # a chain's plan is fixed once released, or may grow
 FINISHED = ("done", "dropped")  # a chain whose root is here holds nothing any more
 CANDIDATE_STATUSES = ("work", "repeat", "blocked")  # and `open`: the statuses a status view may show a task in
@@ -305,7 +306,7 @@ class Store:
         """The caller's run (RUN_ENV) in `runs` (runs.py); None without one."""
         if self.run is None:
             return None
-        return self.db.execute("SELECT task, ended, state FROM runs WHERE id=?", (self.run,)).fetchone()
+        return self.db.execute("SELECT task, ended, state, cwd FROM runs WHERE id=?", (self.run,)).fetchone()
 
     def _live(self) -> None:
         """Refuses a change from an agent whose run is over: one that outlived the runner's stop or its kill."""
@@ -362,12 +363,9 @@ class Store:
             f"WHERE t.status NOT IN ({','.join('?' * len(FINISHED))}) ORDER BY c.root", FINISHED)]
 
     def chain_roots(self, tid: int) -> list[int]:
-        """The chains going that `tid` belongs to: the one it heads, else every one that holds it."""
+        """The chains going that `tid` belongs to: the one it heads and every other one that holds it."""
         self._get(tid)
-        live = self.live_chains()
-        if tid in live:
-            return [tid]
-        return [root for root in live if tid in self.members(root)]
+        return sorted(root for root in self.live_chains() if tid in self.members(root))
 
     def chain_branches(self, tid: int) -> list[str]:
         """The branches of the chains the task is labelled for: the label `chain:<name>` names the branch
@@ -378,17 +376,19 @@ class Store:
 
     def work_context(self, tid: int) -> dict:
         """The task as a unit that links something to it at a hand-in reads it, and the payload of `tasks:handed-in`:
-        its id, type, title and status, its areas and fields, the roots of the chains going that hold it (the fact at
-        this moment: a closed chain's membership would be a guess), the branches its `chain:<name>` labels name, and
-        the hand-in waiting for its finish."""
+        its id, type, title and status, its areas, the roots of the chains going that hold it (the fact at this moment:
+        a closed chain's membership would be a guess), the branches its `chain:<name>` labels name, its hand-in, and
+        where the work was: `folder` (the cwd the run was started in, when a run is asking) and `branch` (the branch a
+        workflow's prepare env named, BRANCH_ENV). No task field is read: a broken one breaks nothing here."""
         row = self._get(tid)
         q = lambda sql: [r[0] for r in self.db.execute(sql, (tid,))]  # noqa: E731
+        run = self._run_row()
+        folder = run["cwd"] if run is not None and run["task"] == tid and run["cwd"] else None
         return {"id": tid, "type": row["type"], "title": row["title"], "status": row["status"],
                 "areas": q("SELECT area FROM areas WHERE task=? ORDER BY area"),
-                "fields": {r["key"]: json.loads(r["value"]) for r in
-                           self.db.execute("SELECT key, value FROM fields WHERE task=? ORDER BY key", (tid,))},
                 "roots": self.chain_roots(tid),
                 "chain_branches": self.chain_branches(tid),
+                "folder": folder, "branch": os.environ.get(BRANCH_ENV) or None,
                 "handed_in": self.handed_in(tid)}
 
     def suspend(self, tid: int, on: bool) -> tuple[int, bool]:

@@ -1,0 +1,31 @@
+{
+ "name": "resources",
+ "description": "The machine's collector: one service per machine for every project, runner and slot, which a runner starts; the CPU's time and the collector's own, as values with unit, interval, source and quality.",
+ "api": 1,
+ "requires": {"catalog": ">=1", "runner": ">=4"},
+ "exports": {"modules": ["api"]},
+ "commands": {"serve": "cli:serve", "snapshot": "cli:snapshot"},
+ "contrib": {
+  "runner:services": [{"id": "collector", "value": {"command": "serve", "stop": "stdin"}}]
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {
+              "poll_seconds": {"type": "number", "exclusiveMinimum": 0, "default": 1,
+                               "description": "the machine's: the interval while a reader asks for snapshots"},
+              "idle_seconds": {"type": "number", "exclusiveMinimum": 0, "default": 10,
+                               "description": "the machine's: the interval while nobody has asked for `idle_after` seconds"},
+              "idle_after": {"type": "number", "minimum": 0, "default": 60,
+                             "description": "the machine's: seconds without a reader before the collector polls at idle_seconds"},
+              "history_samples": {"type": "integer", "minimum": 1, "default": 600,
+                                  "description": "the machine's: samples buffered for the history; a full buffer drops the oldest and counts it lost"},
+              "history_bytes": {"type": "integer", "minimum": 1024, "default": 8388608,
+                                "description": "the machine's: a history file turns to the one previous before a batch that would pass it, so it is past this by one batch at most"}
+             }},
+  "machine": ["poll_seconds", "idle_seconds", "idle_after", "history_samples", "history_bytes"]
+ },
+ "data": {
+  "runtime": {"scope": "machine", "format": 1},
+  "history": {"scope": "machine", "kind": "scratch", "format": 1}
+ }
+}

@@ -361,13 +361,28 @@ class Store:
             "SELECT c.root FROM chains c JOIN tasks t ON t.id = c.root "
             f"WHERE t.status NOT IN ({','.join('?' * len(FINISHED))}) ORDER BY c.root", FINISHED)]
 
-    def chain_roots(self, tid: int) -> list[int]:
-        """The chains going that `tid` belongs to: the one it heads, else every one that holds it."""
+    def chain_roots(self, tid: int, live: bool = True) -> list[int]:
+        """The chains `tid` belongs to: those going (`live`), the one it heads first and no other, else every one that
+        holds it; live=False: every chain released with a root, a closed one's too (a link kept to a chain outlives it)."""
         self._get(tid)
-        live = self.live_chains()
-        if tid in live:
+        roots = self.live_chains() if live else [
+            r[0] for r in self.db.execute("SELECT root FROM chains ORDER BY root")]
+        if tid in roots:
             return [tid]
-        return [root for root in live if tid in self.members(root)]
+        return [root for root in roots if tid in self.members(root)]
+
+    def work_context(self, tid: int) -> dict:
+        """The task as a unit that links something to it at a hand-in reads it, and the payload of `tasks:handed-in`:
+        its id, type, title and status, its areas and fields, the roots of every chain it belongs to (a closed chain's
+        too) and the hand-in waiting for its finish."""
+        row = self._get(tid)
+        q = lambda sql: [r[0] for r in self.db.execute(sql, (tid,))]  # noqa: E731
+        return {"id": tid, "type": row["type"], "title": row["title"], "status": row["status"],
+                "areas": q("SELECT area FROM areas WHERE task=? ORDER BY area"),
+                "fields": {r["key"]: json.loads(r["value"]) for r in
+                           self.db.execute("SELECT key, value FROM fields WHERE task=? ORDER BY key", (tid,))},
+                "roots": self.chain_roots(tid, live=False),
+                "handed_in": self.handed_in(tid)}
 
     def suspend(self, tid: int, on: bool) -> tuple[int, bool]:
         """Suspends (or resumes) the chain `tid` heads or belongs to; returns its root and whether anything changed.

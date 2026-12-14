@@ -42,7 +42,9 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("owners", help="the owner catalog: read it (no ACTION), base, record, bind")
     s.add_argument("action", nargs="?", choices=("base", "record", "bind"))
     s.add_argument("--task", type=int)
-    s.add_argument("--chain")
+    s.add_argument("--chain", help="the chain's branch: where the work started from (a record from before roots keeps it)")
+    s.add_argument("--root", dest="roots", type=int, action="append", default=[],
+                   help="the root of a chain the tests were made in (read)")
     s.add_argument("--area", dest="areas", action="append", default=[])
     s.add_argument("--id", dest="ids", action="append", default=[])
     s.add_argument("--base", help="where the branch's own changes start; default: the dev branch")
@@ -84,7 +86,7 @@ def run(args, argv: list[str]) -> int:
     if args.cmd == "adapter":
         return e.cmd_adapter_check(args.name)
     if args.cmd == "owners" and not args.action:
-        return e.cmd_owners(args.task, args.chain, args.areas, args.json)
+        return e.cmd_owners(args.task, args.chain, args.roots, args.areas, args.json)
     if args.cmd == "perma" and args.action == "clear":
         return e.cmd_perma(None, args.action, args.ids, None, False)
     if args.cmd in ("perma", "owners", "lint"):
@@ -96,7 +98,7 @@ def run(args, argv: list[str]) -> int:
         if args.action == "bind":
             return e.cmd_owners_bind(tests, args.task, args.chain, args.ids)
         if args.action == "record":
-            return e.cmd_owners_record(tests, args.task, args.chain, args.areas)
+            return e.cmd_owners_record(tests, args.task, areas=args.areas, chain=args.chain)
         return e.cmd_owners_base(tests)
     c = e.chosen(args.cmd, args.tag, args.nots, args.task, args.ids, args.unmeasured)
     if args.cmd == "list":

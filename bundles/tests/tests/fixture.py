@@ -113,11 +113,15 @@ def adapter_printing(text: str) -> str:
     return f"import sys\ndef adapter(api, argv):\n    sys.stdout.write({text!r})\n    return 0\n"
 
 
-def local_unit(adapters: dict[str, str], configure: dict | None = None) -> dict:
-    """The local unit: each adapter NAME is the local command NAME running `module:function`."""
-    return {"name": "local", "description": "the test project.", "api": 1, "requires": {"tests": ">=1"},
+def local_unit(adapters: dict[str, str], configure: dict | None = None, contrib: dict | None = None,
+               requires: dict | None = None) -> dict:
+    """The local unit: each adapter NAME is the local command NAME running `module:function`; `contrib` adds its
+    other contributions (a task type, a point) and `requires` the units it contributes to."""
+    return {"name": "local", "description": "the test project.", "api": 1,
+            "requires": {"tests": ">=1", **(requires or {})},
             "commands": dict(adapters),
-            "contrib": {"tests:adapters": [{"id": n, "value": {"name": n, "command": n}} for n in adapters]},
+            "contrib": {"tests:adapters": [{"id": n, "value": {"name": n, "command": n}} for n in adapters],
+                        **(contrib or {})},
             "configure": configure or {}}
 
 
@@ -189,10 +193,12 @@ class TestsProject:
                               text=True)
 
     def local(self, adapters: dict[str, str] | None = None, configure: dict | None = None,
-              files: dict[str, str] | None = None) -> None:
-        """The local unit rewritten (more adapters, settings, its modules) and committed."""
-        self.write("_echo/local/unit.json", json.dumps(local_unit({**ADAPTERS, **(adapters or {})}, configure),
-                                                       indent=1))
+              files: dict[str, str] | None = None, contrib: dict | None = None,
+              requires: dict | None = None) -> None:
+        """The local unit rewritten (more adapters, settings, contributions, the units it needs, its modules) and
+        committed."""
+        self.write("_echo/local/unit.json", json.dumps(local_unit({**ADAPTERS, **(adapters or {})}, configure, contrib,
+                                                                  requires), indent=1))
         for name, text in (files or {}).items():
             self.write(name, text)
         git(self.repo, "add", "-A")

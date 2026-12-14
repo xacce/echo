@@ -70,7 +70,9 @@ for a sync task the chain it syncs, and any backlog item (by id or `list --backl
 Hand-in: the runner gives its agent ECHO_TASK_RUN=RUN too. That agent moving its task (of a type in `hand_in`) to
 done hands it in: the task
 stays in `work`, `list` marks it `[handed in]`, `show` says since when; the runner runs its type's finish and moves it
-to done when that passes (a finish may move it elsewhere: back to the agent, blocked). A run that is over (the runner
+to done when that passes (a finish may move it elsewhere: back to the agent, blocked). The hand-in also tells the point
+`tasks:handed-in` with the task's work context (below), so a unit that keeps a link to the task records it then; a
+repeated hand-in (the finish sent the task back) tells it again, and what it kept stays. A run that is over (the runner
 stopped or ended it) changes nothing any more: an agent that outlived it is refused. A move without a run (a person,
 a script), or of a type not in `hand_in`, moves as asked (the finish runs after it, as before the hand-in).
 Backlog: a backlog item is a task labelled `backlog` (however it got the label: `add --label backlog` and `label`
@@ -114,6 +116,10 @@ Points (contribute in unit.json; payloads are JSON):
   tasks:before-move  veto (every handler runs), before `move` and each move of `release`: {"id", "from", "to"};
                      a refusal (or a failing handler) refuses the move
   tasks:moved        call, after it, the same payload
+  tasks:handed-in    call, after a hand-in: the task's work context {"id", "type", "title", "status", "areas",
+                     "fields", "roots", "handed_in"} (roots: every chain it belongs to, a closed one's too). A unit
+                     that links something to the task keeps it there (tests: the tests the task made, their creator,
+                     chain roots, areas and commit)
 A failing handler of a call point is printed as a warning. Handlers see every task (the run's scope is lifted).
 """
 import argparse

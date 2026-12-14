@@ -37,11 +37,9 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
   the task, the folder and the findings of the chain that matter for it (chosen by a cheap model). finish, when
   the task is done: first the test wishes (a section opening at `done`) go back to the same session; then
-  uncommitted changes go back to it; then, before the tests, the tests on the task's branch that are in no owner
-  catalog file and in a file the branch changed since the chain's branch become the task's, with its chain and areas
-  (`tests owners record`: echo writes _echo/tests/owners/<id>.json and commits it on the branch, not the agent);
-  a failure, or ids in no catalog file that are not the task's (they stay unowned), is the work's section `owners`,
-  never red.
+  uncommitted changes go back to it. The tests the task made are recorded when its agent hands it in, not here: tasks
+  tells `tasks:handed-in` the task's work context and tests keeps the link (`owners record`: the creator, the roots of
+  the task's chains, its areas and the commit, in a file echo commits on the branch).
 - tests: no model; the session (`matt-flow session`) runs as the agent in the work's slot: the work's own tests
   (`tests run --task`: those its chain owns in the owner catalog and its new ones, every speed), within the
   budget (5 min); then the project's tests but slow and very-slow (measured; an unmeasured test counts as very-slow
@@ -204,7 +202,6 @@ MAX_TEST_ROUNDS = 99  # red tests: the agent fixes them round by round (as it al
 RERUN_FLOOR = 15.0  # seconds: less left in budget_end and a too-slow test is not run again alone (the slow limit)
 TAIL = 3000  # of a tests run's output, what goes back to an agent
 NEVER = "very-slow"  # tests of this speed run here only as a work task's own tests
-UNOWNED = "owners: unowned "  # `tests owners record`'s line naming ids in no catalog file that are not the task's
 BUDGET, BUDGET_PICK, BUDGET_END = 300, 180, 600  # clean seconds (spent at the machine's load): a run over it is killed
 BUDGET_RELEASE = 1800  # seconds: the release's tests together
 RELEASE_SELECT = (("--unmeasured",), ("--not", "very-slow"), ("--tag", "staging"))  # 3 runs, 1 budget: no union
@@ -577,19 +574,21 @@ def prepare_work(data: dict) -> dict:
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
     if data.get("resume"):
         return {"cwd": str(cwd), "env": KEEP}
-    bind_tests(task, cwd, chain)
+    bind_tests(task, cwd)
     notes = select_findings(task, chain_findings(task))
     return {"cwd": str(cwd), "env": KEEP, "input": work_input(task, cwd, branch, chain, notes)}
 
 
-def bind_tests(task: dict, cwd: Path, chain: str) -> None:
+def bind_tests(task: dict, cwd: Path) -> None:
     """The tests the plan gave the task (field `repair_tests`) are its own from its start: `tests owners bind`
-    commits its catalog file on its branch. Refused: the task does not start."""
+    commits its catalog file on its branch; they are the task's to run, not its `created` ones (their author stays).
+    The chain's root the link needs comes from tasks at its hand-in, never from the workflow. Refused: the task does
+    not start."""
     ids = task["fields"].get("repair_tests") or []
     if not ids:
         return
-    r = tests_cli("owners", "bind", "--task", str(task["id"]), "--chain", chain,
-             *(a for i in ids for a in ("--id", i)), cwd=cwd, check=False)
+    r = tests_cli("owners", "bind", "--task", str(task["id"]), *(a for i in ids for a in ("--id", i)),
+             cwd=cwd, check=False)
     if r.returncode:
         raise FlowError(f"the task's tests could not be bound to it (`tests owners bind`):\n"
                         + (r.stdout + r.stderr).strip()[-TAIL:])
@@ -711,31 +710,9 @@ def finish_work(data: dict) -> None:
     cwd = Path(task["fields"]["slot"])
     if not uncommitted(task, cwd):
         return
-    record_owners(task, cwd)
     if not task["fields"].get("tests"):
         raise FlowError(f"#{task['id']} names no tests task (field tests): a work task of `matt-flow plan` has one")
-    # its tests task runs the tests and opens the PR
-
-
-def record_owners(task: dict, cwd: Path) -> None:
-    """At hand-in, before the tests: the tests on the task's branch in no owner catalog file are the task's (`tests
-    owners record`, echo commits the task's file there). A failure is the section `owners` (never red, the hand-in
-    goes on); it goes when a later hand-in records."""
-    if not has_tests():
-        return
-    tid, chain = str(task["id"]), task["fields"]["chain"]
-    areas = [a for x in task.get("areas") or [] for a in ("--area", x)]
-    r = tests_cli("owners", "record", "--task", tid, "--chain", chain, *areas, cwd=cwd,
-             env={"ECHO_PR_BASE": chain_base(cwd, chain)}, check=False)
-    if r.returncode:
-        tasks("section", tid, "owners", "echo could not record the owners of this task's new tests "
-              "(not your work to fix, the hand-in goes on):\n" + (r.stdout + r.stderr).strip()[-TAIL:])
-    elif UNOWNED in r.stdout:
-        tasks("section", tid, "owners", "Tests in no owner catalog file and in no file this task changed are not this "
-              "task's: they stay unowned (not your work to fix, the hand-in goes on):\n"
-              + "\n".join(l for l in r.stdout.splitlines() if l.startswith(UNOWNED))[-TAIL:])
-    else:
-        settled(task, "owners")
+    # its tests task runs the tests and opens the PR; its new tests were linked at its hand-in (tests' own)
 
 
 def work_of(task: dict) -> dict | None:

@@ -26,6 +26,7 @@ def created(api, payload): log(api, payload, "created")
 def changed(api, payload): log(api, payload, "changed")
 def finding(api, payload): log(api, payload, "finding")
 def moved(api, payload): log(api, payload, "moved")
+def handed_in(api, payload): log(api, payload, "handed-in")
 def before(api, payload):
     if (api.project.root / "refuse").exists():
         raise api.Refuse("not now")
@@ -43,12 +44,14 @@ class Tasks:
     def __init__(self, case, p):
         self.case, self.p, self.api = case, p, p.api("tasks")
 
-    def run(self, *args, scope=None, check=True, model=True):
+    def run(self, *args, scope=None, run=None, check=True, model=True):
         if args[:1] == ("add",) and model and not has_model(args):
             args = (*args, "--model-tag", "medium")  # most tests are not about the model
         env = {k: v for k, v in os.environ.items() if k not in (SCOPE, RUN)}
         if scope is not None:
             env[SCOPE] = str(scope)
+        if run is not None:
+            env[RUN] = str(run)
         out, err = io.StringIO(), io.StringIO()
         # Replacing the mapping avoids rewriting unrelated environment entries.
         # On Windows repopulating os.environ loses empty Git configuration values.
@@ -76,6 +79,17 @@ class Tasks:
     def done(self, tid: str) -> None:
         for status in ("work", "done"):
             self.out("move", tid, status)
+
+    def open_run(self, tid: int) -> int:
+        """A run of the task, as the runner leaves one open on it when it starts it."""
+        con = sqlite3.connect(self.p.api("tasks").store("tasks").path / "tasks.db")
+        try:
+            with con:
+                return con.execute("INSERT INTO runs (task, backend, model, session, started, state) VALUES "
+                                   "(?, 'script', 'medium', 'ses_work', '2026-01-01T00:00:00+00:00', 'running')",
+                                   (tid,)).lastrowid
+        finally:
+            con.close()
 
 
 def types(*entries) -> dict:
@@ -769,6 +783,30 @@ class TasksTest(TestCase):
             {"point": "finding", "id": 1, "finding": 1, "scope": None},
             {"point": "before-move", "id": 1, "from": "draft", "to": "open", "scope": None},
             {"point": "moved", "id": 1, "from": "draft", "to": "open", "scope": None}])
+
+    def test_a_hand_in_tells_the_work_context_of_the_task_and_its_chains(self):
+        """`tasks:handed-in`: the task's id, type, status, areas, fields, the roots of every chain it belongs to (a
+        closed one's too) and its hand-in: a unit that links something to the task keeps it there."""
+        t = self.tasks(local={"requires": {"tasks": ">=1"},
+                              "contrib": {"tasks:types": [{"id": "work", "value": {"type": "work", "hand_in": True}}],
+                                          "tasks:handed-in": [{"id": "log-hand-in", "run": "hooks:handed_in"}]}},
+                       files={"_echo/local/src/hooks.py": HOOKS})
+        t.out("add", "Work", "--type", "work", "--area", "api")
+        t.out("add", "Land it", "--type", "work", "--dep", "1")
+        t.out("release", "2")
+        t.out("move", "1", "work")
+        run = t.open_run(1)
+        t.out("move", "1", "done", scope=1, run=run)
+        log = [json.loads(x) for x in (t.p.root / "hooks.jsonl").read_text(encoding="utf-8").splitlines()]
+        (said,) = [e for e in log if e["point"] == "handed-in"]  # the move waits in work: no `moved` yet
+        self.assertEqual({k: said[k] for k in ("id", "type", "status", "areas", "roots", "scope")},
+                         {"id": 1, "type": "work", "status": "work", "areas": ["api"], "roots": [2], "scope": None})
+        self.assertEqual(said["handed_in"]["run"], run)
+        self.assertEqual(said["fields"]["model_tag"], "medium")
+        for status in ("work", "done"):  # the chain is over; its root stays in the context a link keeps
+            t.out("move", "2", status)
+        with store_.Store(t.api, scoped=False) as store:
+            self.assertEqual(store.work_context(1)["roots"], [2])
 
     def test_lifting_the_scope_leaves_an_empty_variable_for_what_runs_after(self):
         """An agent's session sets GIT_CONFIG_VALUE_0 to the empty string; putting the scope back must keep it for

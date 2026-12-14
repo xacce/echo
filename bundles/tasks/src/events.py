@@ -1,6 +1,7 @@
-"""What happens to a task, told through the points of tasks (unit.json): `created`, `changed`, `finding` and `moved`
-are call points (observers: a handler's failure is a warning, never a refusal), `before-move` is a veto point (a
-refusal or a failure refuses the move). Shared by the tasks commands and the units that move tasks (the runner).
+"""What happens to a task, told through the points of tasks (unit.json): `created`, `changed`, `finding`, `moved` and
+`handed-in` are call points (observers: a handler's failure is a warning, never a refusal), `before-move` is a veto
+point (a refusal or a failure refuses the move). Shared by the tasks commands and the units that move tasks (the
+runner).
 
 Handlers see every task: the task run's scope (ECHO_TASK_SCOPE, ECHO_TASK_RUN) is lifted while they run. Only the
 variables dropped are put back after: refilling the whole environment would drop, on Windows, a variable set to the
@@ -51,14 +52,18 @@ def check_move(store: Store, tid: int, old: str, new: str) -> list[str]:
 def move(store: Store, tid: int, status: str, reason: str = "", judged: bool = False) -> str:
     """Moves a task through the points: a refusal of `tasks:before-move` refuses the move. Returns the old status.
     The agent of the task's run moving it to done hands it in (`Store.hand_in`): `before-move` judges it as the
-    move to done; it stays in work, so `moved` is told when the runner moves it after its finish.
+    move to done; it stays in work, so `moved` is told when the runner moves it after its finish. `handed-in` then
+    tells the task's work context (a unit keeping something of the task for later records it there).
     judged: `before-move` passed this move already (the hand-in the runner settles): it is not asked again."""
     old = store.check_move(tid, status)
     errors = [] if judged else check_move(store, tid, old, status)
     if errors:
         raise TaskError(f"#{tid}: move refused:\n" + "\n".join(errors))
     if store.hands_in(tid, status):
-        return store.hand_in(tid, reason)
+        old = store.hand_in(tid, reason)
+        # after the hand-in is written: the context says since when the task waits for its finish
+        warn(fire(store, "handed-in", store.work_context(tid)))
+        return old
     store.move(tid, status, reason)
     warn(fire(store, "moved", {"id": tid, "from": old, "to": status}))
     return old

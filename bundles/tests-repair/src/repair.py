@@ -9,8 +9,8 @@ groups them by their file and plans a matt-flow chain repair-<id>: one work task
 the plan: bound to the task at its start, run whatever their speed, nothing else runs in its tests step); the work
 tasks use work_model_tag (default medium) and work_agent_tags. The chain is released, the slot and the branch go, the
 task is done with the chain in its result. No such test: done, nothing made. A failure: the task is blocked with why.
-A test leaves perma red when its work task records its owners (the branch carries that into the dev branch with the
-chain's merge). matt-flow's flow does the rest: it is matt-flow's exported module, bound to matt-flow's api.
+A test leaves perma red when its work task records it at its hand-in (the branch carries that into the dev branch with
+the chain's merge). matt-flow's flow does the rest: it is matt-flow's exported module, bound to matt-flow's api.
 """
 import json
 import os

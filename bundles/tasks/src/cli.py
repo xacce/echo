@@ -117,9 +117,9 @@ Points (contribute in unit.json; payloads are JSON):
                      a refusal (or a failing handler) refuses the move
   tasks:moved        call, after it, the same payload
   tasks:handed-in    call, after a hand-in: the task's work context {"id", "type", "title", "status", "areas",
-                     "fields", "roots", "handed_in"} (roots: every chain it belongs to, a closed one's too). A unit
-                     that links something to the task keeps it there (tests: the tests the task made, their creator,
-                     chain roots, areas and commit)
+                     "fields", "roots", "chain_branches", "handed_in"} (roots: the chains going that hold it then;
+                     chain_branches: the branches its `chain:<name>` labels name). A unit that links something to the
+                     task keeps it there (tests: the tests the task made, their creator, chain roots, areas, commit)
 A failing handler of a call point is printed as a warning. Handlers see every task (the run's scope is lifted).
 """
 import argparse

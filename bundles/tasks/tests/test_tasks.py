@@ -785,13 +785,14 @@ class TasksTest(TestCase):
             {"point": "moved", "id": 1, "from": "draft", "to": "open", "scope": None}])
 
     def test_a_hand_in_tells_the_work_context_of_the_task_and_its_chains(self):
-        """`tasks:handed-in`: the task's id, type, status, areas, fields, the roots of every chain it belongs to (a
-        closed one's too) and its hand-in: a unit that links something to the task keeps it there."""
+        """`tasks:handed-in`: the task's id, type, status, areas, fields, the roots of the chains going that hold it,
+        the branches its `chain:<name>` labels name and its hand-in: a unit that links something to the task keeps
+        it there."""
         t = self.tasks(local={"requires": {"tasks": ">=1"},
                               "contrib": {"tasks:types": [{"id": "work", "value": {"type": "work", "hand_in": True}}],
                                           "tasks:handed-in": [{"id": "log-hand-in", "run": "hooks:handed_in"}]}},
                        files={"_echo/local/src/hooks.py": HOOKS})
-        t.out("add", "Work", "--type", "work", "--area", "api")
+        t.out("add", "Work", "--type", "work", "--area", "api", "--label", "chain:login")
         t.out("add", "Land it", "--type", "work", "--dep", "1")
         t.out("release", "2")
         t.out("move", "1", "work")
@@ -799,14 +800,16 @@ class TasksTest(TestCase):
         t.out("move", "1", "done", scope=1, run=run)
         log = [json.loads(x) for x in (t.p.root / "hooks.jsonl").read_text(encoding="utf-8").splitlines()]
         (said,) = [e for e in log if e["point"] == "handed-in"]  # the move waits in work: no `moved` yet
-        self.assertEqual({k: said[k] for k in ("id", "type", "status", "areas", "roots", "scope")},
-                         {"id": 1, "type": "work", "status": "work", "areas": ["api"], "roots": [2], "scope": None})
+        self.assertEqual({k: said[k] for k in ("id", "type", "status", "areas", "roots", "chain_branches", "scope")},
+                         {"id": 1, "type": "work", "status": "work", "areas": ["api"], "roots": [2],
+                          "chain_branches": ["chain/login"], "scope": None})
         self.assertEqual(said["handed_in"]["run"], run)
         self.assertEqual(said["fields"]["model_tag"], "medium")
-        for status in ("work", "done"):  # the chain is over; its root stays in the context a link keeps
+        for status in ("work", "done"):  # the chain is over: the context is the fact at the hand-in, not a guess
             t.out("move", "2", status)
         with store_.Store(t.api, scoped=False) as store:
-            self.assertEqual(store.work_context(1)["roots"], [2])
+            self.assertEqual(store.work_context(1)["roots"], [])
+            self.assertEqual(store.work_context(1)["chain_branches"], ["chain/login"])
 
     def test_a_failing_handed_in_handler_is_a_warning_and_the_hand_in_stands(self):
         """A handler of `tasks:handed-in` that fails is reported as a warning (the ones before it ran); the task is
@@ -828,6 +831,31 @@ class TasksTest(TestCase):
         self.assertEqual((shown["status"], shown["handed_in"]["run"]), ("work", run))
         log = [json.loads(x) for x in (t.p.root / "hooks.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual([e["point"] for e in log if e["point"] == "handed-in"], ["handed-in"])  # it ran first
+
+    def test_a_context_that_cannot_be_built_is_a_warning_and_the_move_stands(self):
+        """A field whose value is no JSON (a hand edit of the store): the hand-in is written, the context is not
+        built, the point is not told, and the move does not fail after the fact."""
+        t = self.tasks(local={"requires": {"tasks": ">=1"},
+                              "contrib": {"tasks:types": [{"id": "work", "value": {"type": "work", "hand_in": True}}],
+                                          "tasks:handed-in": [{"id": "log-hand-in", "run": "hooks:handed_in"}]}},
+                       files={"_echo/local/src/hooks.py": HOOKS})
+        t.out("add", "Work", "--type", "work")
+        t.out("release", "1")
+        t.out("move", "1", "work")
+        con = sqlite3.connect(t.p.api("tasks").store("tasks").path / "tasks.db")
+        try:
+            with con:
+                con.execute("UPDATE fields SET value='not json' WHERE task=1 AND key='model_tag'")
+        finally:
+            con.close()
+        run = t.open_run(1)
+        r = t.run("move", "1", "done", scope=1, run=run)
+        self.assertIn("handed in", r.stdout)
+        self.assertIn("warning: tasks:handed-in: ", r.stderr)
+        with store_.Store(t.api, scoped=False) as store:
+            self.assertEqual(store.handed_in(1)["run"], run)
+            self.assertEqual(store.db.execute("SELECT status FROM tasks WHERE id=1").fetchone()[0], "work")
+        self.assertNotIn("hooks.jsonl", [p.name for p in t.p.root.iterdir()])
 
     def test_lifting_the_scope_leaves_an_empty_variable_for_what_runs_after(self):
         """An agent's session sets GIT_CONFIG_VALUE_0 to the empty string; putting the scope back must keep it for

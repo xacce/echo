@@ -448,6 +448,125 @@ class MattFlowTests(EndToEnd):
         self.assertEqual((got[8]["fields"]["merged"], "slot" in got[8]["fields"]), (True, False))
 
 
+# The project's test adapter for the work hand-in: a test is a line `ID` in a *.fake file.
+FAKE_TESTS = """import json, subprocess
+from pathlib import Path
+
+
+def adapter(api, argv):
+    folder = Path(argv[1])
+    if argv[0] == "list":
+        files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.fake"],
+                               cwd=folder, capture_output=True, text=True).stdout.split()
+        out = []
+        for f in files:
+            for line in (folder / f).read_text().splitlines():
+                if line.strip():
+                    out.append({"id": line.strip(), "file": f, "tags": []})
+        print(json.dumps(out))
+    else:
+        ids = Path(argv[2]).read_text().split()
+        Path(argv[3]).write_text(json.dumps({i: {"result": "passed", "seconds": 0.1} for i in ids}))
+    return 0
+"""
+
+
+class HandInLinkEndToEnd(EndToEnd):
+    """A matt-flow work task handed in by its agent in its slot: the hand-in links the new test to the task on the
+    task's branch (its creator, the chain's root, its areas, the commit); a hand-in run from another folder links
+    nothing there, and the finish's retry links it in the work's folder."""
+
+    def local(self, slots: int = 3, dev: str | None = None) -> dict:
+        unit = super().local(slots, dev)
+        unit["requires"] = {**unit["requires"], "tests": ">=2"}
+        unit["commands"] = {**unit["commands"], "fake": "fake:adapter"}
+        unit["contrib"] = {**unit["contrib"],
+                           "tests:adapters": [{"id": "fake", "value": {"name": "fake", "command": "fake"}}]}
+        return unit
+
+    def setUp(self):
+        super().setUp()
+        self.p.write("_echo/local/src/fake.py", FAKE_TESTS)
+        self.p.write("base.fake", "b1\n")
+        git(self.repo, "add", "_echo/local/src/fake.py", "base.fake")
+        git(self.repo, "commit", "-q", "-m", "the fake test adapter")
+        r = self.client("tests", "owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "add", "_echo/data/tests/owners")
+        git(self.repo, "commit", "-q", "-m", "the owner catalog")
+        git(self.repo, "push", "-q", "origin", "main")
+
+    def planned(self, name: str) -> dict:
+        """A one-task chain of matt-flow planned: its task ids and the chain's root."""
+        plan = self.tmp / f"{name}.json"
+        plan.write_text(json.dumps({"name": name, "title": "Link", "unit": "one linked test", "tasks": [
+            {"key": "a", "title": "Add a test", "model_tag": "low", "body": "Adds a test."}]}), encoding="utf-8")
+        made = json.loads(self.run_echo("matt-flow", "plan", str(plan)))
+        self.run_echo("tasks", "release", str(made["land"]))
+        return made
+
+    def work_slot(self, made: dict) -> tuple[int, Path]:
+        """The work task prepared in its slot with one new test committed there: (its id, its folder)."""
+        work = made["tasks"]["a"]["work"]
+        slot = Path(self.step("prepare", work)["cwd"])
+        self.assertNotEqual(slot.resolve(), self.repo.resolve())
+        (slot / "more.fake").write_text("t1\n", encoding="utf-8")
+        git(slot, "add", "more.fake")
+        git(slot, "commit", "-q", "-m", "work")
+        return work, slot
+
+    def run_env(self, tid: int) -> dict:
+        """The env of a task's agent: its scope and the run the runner has open on it."""
+        store, runs = self.runs()
+        try:
+            rid = runs.add_run(tid, backend="script")
+        finally:
+            store.close()
+        return {"ECHO_TASK_SCOPE": str(tid), "ECHO_TASK_RUN": str(rid)}
+
+    def record_of(self, folder: Path, tid: int) -> dict:
+        return json.loads((folder / "_echo/data/tests/owners" / f"{tid}.json").read_text(encoding="utf-8"))
+
+    def test_the_hand_in_in_the_slot_links_the_new_test_on_the_work_s_branch(self):
+        made = self.planned("link")
+        work, slot = self.work_slot(made)
+        commit = git(slot, "rev-parse", "HEAD")
+        self.run_echo("tasks", "move", str(work), "work")
+        r = subprocess.run([sys.executable, CLIENT, "tasks", "move", str(work), "done"], cwd=slot,
+                           capture_output=True, text=True, encoding="utf-8",
+                           env={**self.env(), **self.run_env(work)}, timeout=STEP_SECONDS)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"tests: 1 new test(s) of #{work} linked to it (committed): fake:t1", r.stdout)
+        self.assertIn(f"tests: #{work} linked to chain root(s) {made['land']} (committed)", r.stdout)
+        self.assertEqual(self.task(work)["status"], "work")
+        self.assertEqual(self.record_of(slot, work),
+                         {"task": work, "roots": [made["land"]], "areas": [], "tests": ["fake:t1"],
+                          "created": {"fake:t1": commit}})
+        self.assertEqual(git(slot, "log", "-1", "--format=%s"), f"#{work} tests: owner of 1 new test(s)")
+        self.assertEqual(git(slot, "show", "--name-only", "--format=").split(),
+                         [f"_echo/data/tests/owners/{work}.json"])
+        self.step("finish", work)  # the retry finds the link in: it says nothing and commits nothing
+        self.assertEqual(git(slot, "log", "-1", "--format=%s"), f"#{work} tests: owner of 1 new test(s)")
+        self.assertEqual(self.task(work)["fields"]["tests"], made["tasks"]["a"]["tests"])
+
+    def test_a_hand_in_from_another_folder_links_nothing_and_the_finish_s_retry_links_it(self):
+        made = self.planned("retry")
+        work, slot = self.work_slot(made)
+        commit = git(slot, "rev-parse", "HEAD")
+        self.run_echo("tasks", "move", str(work), "work")
+        r = self.client("tasks", "move", str(work), "done", env=self.run_env(work))  # from the main checkout
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("warning: tasks:handed-in: tests: the link of the task's new tests was not recorded; the hand-in "
+                      "stands", r.stderr)
+        self.assertFalse((self.repo / "_echo/data/tests/owners" / f"{work}.json").exists())
+        self.assertFalse((slot / "_echo/data/tests/owners" / f"{work}.json").exists())
+        self.step("finish", work)  # the retry runs in the work's folder: the link lands on the task's branch
+        self.assertEqual(self.record_of(slot, work),
+                         {"task": work, "roots": [made["land"]], "areas": [], "tests": ["fake:t1"],
+                          "created": {"fake:t1": commit}})
+        self.assertEqual(git(slot, "log", "-1", "--format=%s"), f"#{work} tests: owner of 1 new test(s)")
+
+
 class MattFlowHumanCheckTests(EndToEnd):
     """main as the dev branch: the sync."""
 

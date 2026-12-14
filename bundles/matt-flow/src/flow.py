@@ -37,9 +37,10 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
   the task, the folder and the findings of the chain that matter for it (chosen by a cheap model). finish, when
   the task is done: first the test wishes (a section opening at `done`) go back to the same session; then
-  uncommitted changes go back to it. The tests the task made are recorded when its agent hands it in, not here: tasks
-  tells `tasks:handed-in` the task's work context and tests keeps the link (`owners record`: the creator, the roots of
-  the task's chains, its areas and the commit, in a file echo commits on the branch).
+  uncommitted changes go back to it; then the tests the task made are linked once more in the work's folder (the
+  hand-in's own `tasks:handed-in` link is the first try; `tests owners record` is idempotent, so a link already made
+  says nothing, and a hand-in that ran elsewhere or could not write is recorded here instead; a failure, or ids that
+  stay unowned, is the work's section `owners`, never red).
 - tests: no model; the session (`matt-flow session`) runs as the agent in the work's slot: the work's own tests
   (`tests run --task`: those its chain owns in the owner catalog and its new ones, every speed), within the
   budget (5 min); then the project's tests but slow and very-slow (measured; an unmeasured test counts as very-slow
@@ -202,6 +203,7 @@ MAX_TEST_ROUNDS = 99  # red tests: the agent fixes them round by round (as it al
 RERUN_FLOOR = 15.0  # seconds: less left in budget_end and a too-slow test is not run again alone (the slow limit)
 TAIL = 3000  # of a tests run's output, what goes back to an agent
 NEVER = "very-slow"  # tests of this speed run here only as a work task's own tests
+UNOWNED = "owners: unowned "  # `tests owners record`'s line naming ids in no catalog file that are not the task's
 BUDGET, BUDGET_PICK, BUDGET_END = 300, 180, 600  # clean seconds (spent at the machine's load): a run over it is killed
 BUDGET_RELEASE = 1800  # seconds: the release's tests together
 RELEASE_SELECT = (("--unmeasured",), ("--not", "very-slow"), ("--tag", "staging"))  # 3 runs, 1 budget: no union
@@ -710,9 +712,30 @@ def finish_work(data: dict) -> None:
     cwd = Path(task["fields"]["slot"])
     if not uncommitted(task, cwd):
         return
+    retry_owners(task, cwd)
     if not task["fields"].get("tests"):
         raise FlowError(f"#{task['id']} names no tests task (field tests): a work task of `matt-flow plan` has one")
-    # its tests task runs the tests and opens the PR; its new tests were linked at its hand-in (tests' own)
+    # its tests task runs the tests and opens the PR
+
+
+def retry_owners(task: dict, cwd: Path) -> None:
+    """The hand-in linked the task's new tests already (`tasks:handed-in`, tests' own); here once more, in the work's
+    folder, for a link that hand-in could not write (a broken adapter, a torn catalog, a hand-in run from another
+    folder): idempotent, so a link already made says nothing. A failure or ids left unowned are the work's section
+    `owners`, never red; it goes when a later round links or finds nothing to say."""
+    if not has_tests():
+        return
+    tid = str(task["id"])
+    r = tests_cli("owners", "record", "--task", tid, cwd=cwd, check=False)
+    if r.returncode:
+        tasks("section", tid, "owners", "echo could not record the links of this task's new tests "
+              "(not your work to fix, the hand-in goes on):\n" + (r.stdout + r.stderr).strip()[-TAIL:])
+    elif UNOWNED in r.stdout:
+        tasks("section", tid, "owners", "Tests in no owner catalog file and not new since this task's base are not "
+              "this task's: they stay unowned (not your work to fix, the hand-in goes on):\n"
+              + "\n".join(l for l in r.stdout.splitlines() if l.startswith(UNOWNED))[-TAIL:])
+    else:
+        settled(task, "owners")
 
 
 def work_of(task: dict) -> dict | None:

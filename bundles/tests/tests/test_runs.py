@@ -183,6 +183,18 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(shown.splitlines(), ["fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead"])
         self.assertIn("fake:H: 0.5s wall", self.run_tests("groups", "--id", "fake:t3", "--all").stdout)
 
+    def test_a_commit_of_no_test_code_lists_no_adapter_for_the_pre_commit(self):
+        """The pre-commit lint lists adapters only for staged test code: a doc or echo's data changes no test, so a
+        project whose adapter is broken still commits them; a changed test source lists them."""
+        self.local(adapters={"broken": "broken:adapter"},
+                   files={"_echo/local/src/broken.py": adapter_printing("not json")})
+        r = self.commit("notes.md", "a doc\n", hook=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.commit("bad.fake", "t1\n", hook=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("adapter broken", r.stdout + r.stderr)
+        self.assertIn("bad list output", r.stdout + r.stderr)
+
     def test_unclassified_tests_block_commit_and_run(self):
         r = self.commit("bad.fake", "t1 fast cpu-high cpu-low\n", hook=True)
         self.assertNotEqual(r.returncode, 0)

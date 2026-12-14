@@ -25,10 +25,13 @@ def before(api, payload) -> None:
 
 
 def lint(api, payload) -> None:
-    """core:git-pre-commit: the staged tests' tags are right."""
+    """core:git-pre-commit: the staged tests' tags are right. Staged files the tests unit ignores (docs, echo's own
+    data) change no test: the adapters are not listed for them."""
     engine.bind(api)
     out = io.StringIO()
     try:
+        if engine.staged_ignored_only():
+            return
         with contextlib.redirect_stdout(out):
             code = engine.cmd_lint(engine.discover(), staged=True)
     except engine.TestsError as e:
@@ -44,12 +47,13 @@ def report(api, payload) -> list[dict]:
 
 
 def hand_in(api, payload) -> None:
-    """tasks:handed-in: the tests the task made are its own links from now on - its creator, the roots of its chains (a
-    closed one's too), its areas and the commit (`owners record`, in the folder the hand-in runs in: the work's
-    branch). A failure is a warning of tasks' saying `tests: ...`: the hand-in goes on, and the next hand-in records
-    what this one could not."""
+    """tasks:handed-in: the tests the task made are its own links from now on - its creator, the roots of the chains
+    going that hold it, its areas, the commit it was handed in at and the branches of its chain labels (the base)
+    (`owners record`, in the folder the hand-in runs in: the work's branch; one run elsewhere writes nothing and the
+    finish's retry does it in the work folder). A failure is a warning of tasks' that says the link was not written and
+    the hand-in stands."""
     engine.bind(api)
     try:
         engine.record_hand_in(payload)
     except engine.TestsError as e:
-        raise api.EchoError(f"tests: {e}")
+        raise api.EchoError(f"tests: the link of the task's new tests was not recorded; the hand-in stands: {e}")

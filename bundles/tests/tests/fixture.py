@@ -213,3 +213,13 @@ class TestsProject:
 
     def owners(self) -> Path:
         return self.repo / "_echo" / "data" / "tests" / "owners"
+
+    def owners_file(self, name: str) -> dict:
+        """The owner catalog's record NAME (a task id, or `base`)."""
+        return json.loads((self.repo / "_echo" / "data" / "tests" / "owners" / f"{name}.json").read_text(encoding="utf-8"))
+
+    def head(self) -> tuple[str, list[str]]:
+        """HEAD's subject and the files it changed."""
+        out = subprocess.run(["git", "-C", str(self.repo), "show", "--name-only", "--format=%s", "HEAD"],
+                             capture_output=True, text=True).stdout.split("\n")
+        return out[0], [l for l in out[1:] if l]

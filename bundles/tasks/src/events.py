@@ -61,8 +61,12 @@ def move(store: Store, tid: int, status: str, reason: str = "", judged: bool = F
         raise TaskError(f"#{tid}: move refused:\n" + "\n".join(errors))
     if store.hands_in(tid, status):
         old = store.hand_in(tid, reason)
-        # after the hand-in is written: the context says since when the task waits for its finish
-        warn(fire(store, "handed-in", store.work_context(tid)))
+        try:
+            context = store.work_context(tid)
+        except Exception as e:  # a context that cannot be built (a broken field): said; the hand-in stands
+            warn([f"tasks:handed-in: {e}"])
+            return old
+        warn(fire(store, "handed-in", context))
         return old
     store.move(tid, status, reason)
     warn(fire(store, "moved", {"id": tid, "from": old, "to": status}))

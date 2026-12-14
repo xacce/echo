@@ -39,15 +39,6 @@ class OwnersCatalogTests(TestsProject, TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r
 
-    def owners_file(self, name: str) -> dict:
-        return json.loads((self.repo / OWNERS / f"{name}.json").read_text(encoding="utf-8"))
-
-    def head(self) -> tuple[str, list[str]]:
-        """HEAD's subject and the files it changed."""
-        out = subprocess.run(["git", "-C", str(self.repo), "show", "--name-only", "--format=%s", "HEAD"],
-                             capture_output=True, text=True).stdout.split("\n")
-        return out[0], [l for l in out[1:] if l]
-
     def seed_owners(self) -> None:
         """The catalog as it ships: every test there before it in base.json, committed on main; then a task's branch."""
         r = self.run_tests("owners", "base")
@@ -158,8 +149,8 @@ class OwnersCatalogTests(TestsProject, TestCase):
         self.assertEqual(self.owners_file("2")["tests"], ["fake:n1"])
         unowned = [l for l in r.stdout.splitlines() if l.startswith(module("tests.engine").UNOWNED)]
         self.assertEqual(len(unowned), 1, r.stdout)
-        self.assertIn("2 test(s) in no catalog file and in no file this branch changed, so not #2's: fake:a1, fake:a2",
-                      unowned[0])
+        self.assertIn("2 test(s) not #2's (in no catalog file, and not new since its base: not in a file its own work "
+                      "changed, or already there): fake:a1, fake:a2", unowned[0])
         self.assertIn(f"owners: 2 test(s) into {OWNERS}/base.json", self.run_tests("owners", "base").stdout)
         self.assertEqual(self.owners_file("base"), {"tests": ["fake:a1", "fake:a2", "fake:b1"]})
 
@@ -230,11 +221,11 @@ class OwnersCatalogTests(TestsProject, TestCase):
         self.assertEqual(ids("--area", "api", "--task", "8"), [])
         self.assertEqual(ids("--root", "9"), [])  # no record of that chain
         (base,) = [r for r in rows() if r["id"] == "fake:b1"]
-        self.assertEqual(base, {"id": "fake:b1", "task": None, "author": None, "chain": None, "roots": [],
-                                "areas": [], "commit": None})
+        self.assertEqual(base, {"id": "fake:b1", "task": None, "author": None, "basis": None, "chain": None,
+                                "roots": [], "areas": [], "commit": None})
         (made,) = rows("--task", "7")
-        self.assertEqual(made, {"id": "fake:t1", "task": 7, "author": 7, "chain": "chain/x", "roots": [],
-                                "areas": ["api"], "commit": first})
+        self.assertEqual(made, {"id": "fake:t1", "task": 7, "author": 7, "basis": "created", "chain": "chain/x",
+                                "roots": [], "areas": ["api"], "commit": first})
 
     def test_a_record_from_before_roots_reads_with_its_branch_and_no_maker(self):
         """A file written before roots and created: its chain's branch stands for the roots, its tests have no maker,
@@ -245,11 +236,31 @@ class OwnersCatalogTests(TestsProject, TestCase):
         out = self.run_tests("owners", "--task", "14").stdout.splitlines()
         self.assertEqual(out, ["fake:t1  #14  chain/old  ui", "1 test"])
         (row,) = json.loads(self.run_tests("owners", "--json", "--task", "14").stdout)
-        self.assertEqual(row, {"id": "fake:t1", "task": 14, "author": None, "chain": "chain/old", "roots": [],
-                               "areas": ["ui"], "commit": None})
-        self.assertEqual([r["id"] for r in json.loads(self.run_tests("owners", "--json", "--chain", "old").stdout)],
+        self.assertEqual(row, {"id": "fake:t1", "task": 14, "author": None, "basis": None, "chain": "chain/old",
+                               "roots": [], "areas": ["ui"], "commit": None})
+        r = self.run_tests("owners", "--chain", "old")
+        self.assertEqual([x["id"] for x in json.loads(self.run_tests("owners", "--json", "--chain", "old").stdout)],
                          ["fake:t1"])
+        self.assertNotIn("--chain reads records", r.stderr)  # only old-form records here: no note
         self.assertEqual(self.run_tests("owners", "--root", "14").stdout.splitlines(), ["0 tests"])
+
+    def test_a_record_named_for_another_task_or_nameless_is_refused(self):
+        """A file is named by its task and says the same: a mismatch or a missing task is an error naming the file
+        (the catalog is read whole or not at all), so tests never leak from one record into another."""
+        self.seed_owners()
+        self.write(f"{OWNERS}/7.json", json.dumps({"task": 8, "tests": ["fake:t1"]}) + "\n")
+        r = self.run_tests("owners", "--task", "7")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"{OWNERS}/7.json", r.stderr)
+        self.assertIn('"task" 8 is not the file\'s task (7.json)', r.stderr)
+        self.write(f"{OWNERS}/7.json", json.dumps({"tests": ["fake:t1"]}) + "\n")
+        r = self.run_tests("owners", "--task", "7")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('"task": the id of the task the file is named by', r.stderr)
+        self.write(f"{OWNERS}/7.json", json.dumps({"task": 7, "required": [1], "tests": ["fake:t1"]}) + "\n")
+        r = self.run_tests("owners", "--task", "7")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('"required": [ID, ...]', r.stderr)
 
     def test_a_torn_catalog_file_is_named(self):
         self.seed_owners()
@@ -293,11 +304,13 @@ class OwnersCatalogTests(TestsProject, TestCase):
         r = self.run_tests("owners", "bind", "--task", "7", "--chain", "chain/r", "--id", "fake:b1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.owners_file("7"), {"task": 7, "roots": [], "areas": [], "tests": ["fake:b1"],
-                                                 "chain": "chain/r"})
+                                                 "required": ["fake:b1"], "chain": "chain/r"})
         self.assertEqual(self.head(), ("#7 tests: bound 1 test(s)", [f"{OWNERS}/7.json"]))
         self.assertEqual(self.task_ids("main"), ["fake:b1"])
         (row,) = json.loads(self.run_tests("owners", "--json", "--task", "7").stdout)
-        self.assertEqual((row["author"], row["commit"]), (None, None))
+        self.assertEqual((row["author"], row["basis"], row["commit"]), (None, "required", None))
+        self.assertEqual(self.run_tests("owners", "--task", "7").stdout.splitlines(),
+                         ["fake:b1  #7  chain/r  -  required", "1 test"])
         self.assertIn("are #7's already", self.run_tests("owners", "bind", "--task", "7", "--id", "fake:b1").stdout)
         r = self.run_tests("owners", "bind", "--task", "7", "--id", "fake:zz")
         self.assertEqual(r.returncode, 1)
@@ -323,20 +336,9 @@ class OwnersCatalogTests(TestsProject, TestCase):
         self.assertEqual(git_status(self.repo), "")
 
 
-class HandInLinkTests(TestsProject, TestCase):
-    """The hand-in (`tasks:handed-in`, tests' hook): the tests a task made are linked to it, with its creator, the
-    roots of its chains (a closed one's too), its areas and the commit; no link of an older test moves, and a test is
-    new by its id, never by the file it lies in."""
 
-    def setUp(self):
-        super().setUp()
-        git(self.repo, "remote", "remove", "origin")  # no origin: the dev branch is main
-        self.local(contrib=WORK, requires={"tasks": ">=1"})  # the project's own type whose move to done is a hand-in
-        r = self.run_tests("owners", "base")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        git(self.repo, "add", OWNERS)
-        git(self.repo, "commit", "-q", "-m", "owners base")
-        git(self.repo, "switch", "-q", "-c", "work")
+class HandInProject(TestsProject):
+    """A tests project whose `work` type hands in: tasks and hand-ins as the runner's agent does them."""
 
     def add(self, *args: str) -> int:
         r = self.echo("tasks", "add", *args)
@@ -367,6 +369,26 @@ class HandInLinkTests(TestsProject, TestCase):
         self.assertNotIn("tasks:handed-in", r.stderr)  # a warning here says the hook could not link
         return r
 
+    def seed_hand_in(self) -> None:
+        """The catalog on main, the project's hand-in type, a task's branch."""
+        git(self.repo, "remote", "remove", "origin")  # no origin: the dev branch is main
+        self.local(contrib=WORK, requires={"tasks": ">=1"})
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "add", OWNERS)
+        git(self.repo, "commit", "-q", "-m", "owners base")
+
+
+class HandInLinkTests(HandInProject, TestCase):
+    """The hand-in (`tasks:handed-in`, tests' hook): the tests a task made are linked to it, with its creator, the
+    roots of the chains going that hold it, its areas and the commit; no link of an older test moves, and a test is
+    new by its id, never by the file it lies in."""
+
+    def setUp(self):
+        super().setUp()
+        self.seed_hand_in()
+        git(self.repo, "switch", "-q", "-c", "work")
+
     def test_a_hand_in_links_its_new_tests_to_the_task_roots_areas_and_commit(self):
         self.commit("more.fake", "t1\n")  # the work's own new test
         work = self.add("Dress the login", "--type", "work", "--model-tag", "low", "--area", "api")
@@ -377,7 +399,8 @@ class HandInLinkTests(TestsProject, TestCase):
         self.tasks("move", str(work), "work")
         made = git(self.repo, "rev-parse", "HEAD")
         r = self.hand_in(work)
-        self.assertIn(f"owners: 1 new test(s) of #{work} in {OWNERS}/{work}.json, committed: fake:t1", r.stdout)
+        self.assertIn(f"tests: 1 new test(s) of #{work} linked to it (committed): fake:t1", r.stdout)
+        self.assertIn(f"tests: #{work} linked to chain root(s) {roots[0]}, {roots[1]} (committed)", r.stdout)
         self.assertNotIn("unowned", r.stdout)
         self.assertEqual(self.owners_file(str(work)), {"task": work, "roots": roots, "areas": ["api"],
                                                        "tests": ["fake:t1"], "created": {"fake:t1": made}})
@@ -389,15 +412,19 @@ class HandInLinkTests(TestsProject, TestCase):
             for status in ("work", "done"):
                 self.tasks("move", str(root), status)
             out = self.run_tests("owners", "--root", str(root)).stdout.splitlines()
-            self.assertEqual(out, [f"fake:t1  #{work}  roots {roots[0]}, {roots[1]}  api  {made[:10]}", "1 test"])
+            self.assertEqual(out, [f"fake:t1  #{work}  roots #{roots[0]}, #{roots[1]}  api  {made[:10]}", "1 test"])
             rows = json.loads(self.run_tests("owners", "--json", "--root", str(root)).stdout)
-            self.assertEqual(rows, [{"id": "fake:t1", "task": work, "author": work, "chain": None,
-                                     "roots": roots, "areas": ["api"], "commit": made}])
+            self.assertEqual(rows, [{"id": "fake:t1", "task": work, "author": work, "basis": "created",
+                                     "chain": None, "roots": roots, "areas": ["api"], "commit": made}])
         # every --root asked for must hold the record
         both = json.loads(self.run_tests("owners", "--json", "--root", str(roots[0]), "--root", str(roots[1])).stdout)
         self.assertEqual([x["id"] for x in both], ["fake:t1"])
         self.assertEqual(self.run_tests("owners", "--root", str(roots[0]), "--root", "99").stdout.splitlines(),
                          ["0 tests"])
+        # --chain reads a record's branch from before roots: with roots in the catalog it says so
+        r = self.run_tests("owners", "--chain", "chain/x")
+        self.assertEqual(r.stdout.splitlines(), ["0 tests"])
+        self.assertIn("--chain reads records from before roots", r.stderr)
 
     def test_a_chain_root_finds_every_task_s_new_test_with_its_own_author(self):
         first = self.add("Work 1", "--type", "work", "--model-tag", "low", "--area", "api")
@@ -415,8 +442,8 @@ class HandInLinkTests(TestsProject, TestCase):
         for status in ("work", "done"):  # the chain is over
             self.tasks("move", str(root), status)
         out = self.run_tests("owners", "--root", str(root)).stdout.splitlines()
-        self.assertEqual(out, [f"fake:a1  #{first}  root {root}  api  {made_first[:10]}",
-                               f"fake:a2  #{second}  root {root}  ui  {made_second[:10]}", "2 tests"])
+        self.assertEqual(out, [f"fake:a1  #{first}  root #{root}  api  {made_first[:10]}",
+                               f"fake:a2  #{second}  root #{root}  ui  {made_second[:10]}", "2 tests"])
         rows = json.loads(self.run_tests("owners", "--json", "--root", str(root)).stdout)
         self.assertEqual([(r["id"], r["author"], r["areas"], r["commit"]) for r in rows],
                          [("fake:a1", first, ["api"], made_first), ("fake:a2", second, ["ui"], made_second)])
@@ -439,32 +466,94 @@ class HandInLinkTests(TestsProject, TestCase):
         self.tasks("area", str(work), "ui")  # an area added later grows the record with the next change
         self.commit("more.fake", "t1\n")  # t2 is gone: it leaves the record, its author does not move
         r = self.hand_in(work, run)
-        self.assertIn(f"owners: 1 deleted test(s) out of {OWNERS}/{work}.json, committed: fake:t2", r.stdout)
+        self.assertIn(f"tests: 1 deleted test(s) removed from #{work} (committed): fake:t2", r.stdout)
+        self.assertIn(f"tests: #{work} linked to areas ui (committed)", r.stdout)
         self.assertEqual(self.owners_file(str(work)),
                          {"task": work, "roots": [work], "areas": ["api", "ui"], "tests": ["fake:t1"],
                           "created": {"fake:t1": first}})
         self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), f"#{work} tests: 1 deleted test(s) out")
         r = self.hand_in(work, run)  # a hand-in that adds nothing says nothing and commits nothing
-        self.assertNotIn("owners:", r.stdout)
+        self.assertNotIn("tests:", r.stdout)
         self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), f"#{work} tests: 1 deleted test(s) out")
         self.assertEqual(self.owners_file(str(work))["created"], {"fake:t1": first})
 
     def test_a_task_branch_off_its_chain_takes_no_test_the_chain_made_before(self):
-        """The base is the chain's branch: a test an earlier task of the chain left unowned (its record failed) is
-        not this task's new test, though the branch's history holds it."""
+        """The base is the chain's branch its `chain:<name>` label names: a test an earlier task of the chain left
+        unowned (its record failed) is not this task's new test, though the branch's history holds it."""
         git(self.repo, "switch", "-q", "-c", "chain/x", "main")
         self.commit("old.fake", "o1\n")
         git(self.repo, "switch", "-q", "-c", "work", "chain/x")
         self.commit("more.fake", "t1\n")
-        work = self.add("Dress it", "--type", "work", "--model-tag", "low", "--field", "chain=chain/x")
+        work = self.add("Dress it", "--type", "work", "--model-tag", "low", "--label", "chain:x")
         self.tasks("release", str(work))
         self.tasks("move", str(work), "work")
         made = git(self.repo, "rev-parse", "HEAD")
         r = self.hand_in(work)
         self.assertEqual(self.owners_file(str(work)), {"task": work, "roots": [work], "areas": [],
                                                        "tests": ["fake:t1"], "created": {"fake:t1": made}})
-        self.assertIn("owners: unowned 1 test(s)", r.stdout)
-        self.assertIn("fake:o1", r.stdout)
+        self.assertIn(f"tests: 1 test(s) in no catalog file and not new for #{work} stay unowned (not your work; the "
+                      "hand-in stands): fake:o1", r.stdout)
+
+    def test_an_old_unowned_test_in_a_file_the_task_edited_is_not_its_new_one(self):
+        """A test dev got after the catalog was seeded (no record holds it) in the file a repair task edits: the file
+        changed, the id was there at the base - it is not the task's new test, the one it added is."""
+        git(self.repo, "switch", "-q", "main")
+        self.commit("old.fake", "p1\n")
+        git(self.repo, "switch", "-q", "-c", "fix", "main")
+        self.commit("old.fake", "p1\np2\n")
+        work = self.add("Repair old tests", "--type", "work", "--model-tag", "low")
+        self.tasks("release", str(work))
+        self.tasks("move", str(work), "work")
+        made = git(self.repo, "rev-parse", "HEAD")
+        r = self.hand_in(work)
+        self.assertEqual(self.owners_file(str(work)), {"task": work, "roots": [work], "areas": [],
+                                                       "tests": ["fake:p2"], "created": {"fake:p2": made}})
+        self.assertIn("stay unowned", r.stdout)
+        self.assertIn("fake:p1", r.stdout)
+
+    def test_an_old_record_gains_the_roots_and_areas_the_hand_in_brings(self):
+        """A file written before roots and created keeps its tests; the hand-in adds the roots and areas it has, and
+        the old tests keep no maker (their author stays unknown, never the task by default)."""
+        self.commit("more.fake", "t1\n")
+        work = self.add("Dress it", "--type", "work", "--model-tag", "low", "--area", "api")
+        self.tasks("release", str(work))
+        self.write(f"{OWNERS}/{work}.json", json.dumps({"task": work, "chain": "chain/x", "areas": [],
+                                                        "tests": ["fake:t1"]}, indent=1) + "\n")
+        git(self.repo, "add", f"{OWNERS}/{work}.json")
+        git(self.repo, "commit", "-q", "-m", "old record")
+        self.tasks("move", str(work), "work")
+        r = self.hand_in(work)
+        self.assertEqual(self.owners_file(str(work)), {"task": work, "roots": [work], "areas": ["api"],
+                                                       "tests": ["fake:t1"], "chain": "chain/x"})
+        self.assertIn(f"tests: #{work} linked to chain root(s) {work} (committed)", r.stdout)
+        self.assertIn(f"tests: #{work} linked to areas api (committed)", r.stdout)
+        self.assertNotIn("new test(s)", r.stdout)
+        self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), f"#{work} tests: roots {work}; areas api")
+        rows = json.loads(self.run_tests("owners", "--json", "--root", str(work)).stdout)
+        self.assertEqual([(x["id"], x["author"], x["basis"], x["commit"]) for x in rows],
+                         [("fake:t1", None, None, None)])
+
+    def test_a_hand_in_run_from_another_folder_writes_nothing(self):
+        """The link goes to the work's branch only: a hand-in run elsewhere (the main checkout) says so and writes
+        nothing; one run in the task's own work folder links."""
+        self.commit("more.fake", "t1\n")
+        work = self.add("Dress it", "--type", "work", "--model-tag", "low")
+        self.tasks("release", str(work))
+        other = self.repo.parent / "elsewhere"
+        other.mkdir()
+        self.tasks("field", str(work), "slot", json.dumps(str(other)))
+        self.tasks("move", str(work), "work")
+        run = self.open_run(work)
+        r = self.echo("tasks", "move", str(work), "done", ECHO_TASK_SCOPE=str(work), ECHO_TASK_RUN=str(run))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("warning: tasks:handed-in: tests: the link of the task's new tests was not recorded; the "
+                      "hand-in stands", r.stderr)
+        self.assertIn("not in the task's work folder", r.stderr)
+        self.assertFalse((self.repo / OWNERS / f"{work}.json").exists())
+        self.assertEqual(json.loads(self.tasks("show", str(work), "--json"))["handed_in"]["run"], run)
+        self.tasks("field", str(work), "slot", json.dumps(str(self.repo)))  # the task's folder is this one
+        self.hand_in(work, run)
+        self.assertEqual(self.owners_file(str(work))["tests"], ["fake:t1"])
 
     def test_a_hand_in_that_cannot_read_the_catalog_warns_and_still_hands_in(self):
         self.commit("more.fake", "t1\n")
@@ -477,7 +566,8 @@ class HandInLinkTests(TestsProject, TestCase):
         run = self.open_run(work)
         r = self.echo("tasks", "move", str(work), "done", ECHO_TASK_SCOPE=str(work), ECHO_TASK_RUN=str(run))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("warning: tasks:handed-in: tests:", r.stderr)
+        self.assertIn("warning: tasks:handed-in: tests: the link of the task's new tests was not recorded; the "
+                      "hand-in stands", r.stderr)
         self.assertIn(f"{OWNERS}/9.json: not JSON", r.stderr)
         self.assertFalse((self.repo / OWNERS / f"{work}.json").exists())
         shown = json.loads(self.tasks("show", str(work), "--json"))
@@ -491,7 +581,7 @@ class HandInLinkTests(TestsProject, TestCase):
         self.tasks("release", str(work))
         self.tasks("move", str(work), "work")
         r = self.hand_in(work)
-        self.assertNotIn("owners:", r.stdout)
+        self.assertNotIn("tests:", r.stdout)
         self.assertFalse((self.repo / OWNERS / f"{work}.json").exists())
         self.assertEqual(json.loads(self.tasks("show", str(work), "--json"))["status"], "work")
 
@@ -504,7 +594,7 @@ class HandInLinkTests(TestsProject, TestCase):
                       ECHO_TASK_RUN=str(self.open_run(plain)))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(json.loads(self.tasks("show", str(plain), "--json"))["status"], "done")
-        self.assertNotIn("owners:", r.stdout)
+        self.assertNotIn("tests:", r.stdout)
         self.assertFalse((self.repo / OWNERS / f"{plain}.json").exists())
         work = self.add("Work", "--type", "work", "--model-tag", "low")
         for status in ("open", "work", "done"):  # a person's move, no run: no hand-in
@@ -538,25 +628,31 @@ class HandInLinkTests(TestsProject, TestCase):
         r = self.run_tests("owners", "bind", "--task", str(repair), "--id", "fake:b1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.owners_file(str(repair)), {"task": repair, "roots": [], "areas": [],
-                                                         "tests": ["fake:b1"]})
+                                                         "tests": ["fake:b1"], "required": ["fake:b1"]})
+        out = self.run_tests("owners", "--task", str(repair)).stdout.splitlines()
+        self.assertEqual(out, [f"fake:b1  #{repair}  -  -  required", "1 test"])
         (row,) = json.loads(self.run_tests("owners", "--json", "--task", str(repair)).stdout)
-        self.assertEqual((row["id"], row["author"], row["commit"]), ("fake:b1", None, None))
+        self.assertEqual((row["id"], row["author"], row["basis"], row["commit"]), ("fake:b1", None, "required", None))
         for status in ("open", "work"):  # the repair hands in too: it made no test, so nothing changes
             self.tasks("move", str(repair), status)
         self.hand_in(repair)
         self.assertEqual(self.owners_file(str(repair)), {"task": repair, "roots": [], "areas": [],
-                                                         "tests": ["fake:b1"]})
-        # a test bound to the task that made t1 joins its tests but not its created ones
+                                                         "tests": ["fake:b1"], "required": ["fake:b1"]})
+        # a test bound to the task that made t1 joins its tests as required, not its created ones
         r = self.run_tests("owners", "bind", "--task", str(work), "--id", "fake:b1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.owners_file(str(work)), {"task": work, "roots": [work], "areas": [],
                                                        "tests": ["fake:b1", "fake:t1"],
-                                                       "created": {"fake:t1": made}})
+                                                       "created": {"fake:t1": made}, "required": ["fake:b1"]})
+        out = self.run_tests("owners", "--task", str(work)).stdout.splitlines()
+        self.assertEqual(out, [f"fake:b1  #{work}  root #{work}  -  required",
+                               f"fake:t1  #{work}  root #{work}  -  {made[:10]}", "2 tests"])
         rows = json.loads(self.run_tests("owners", "--json", "--task", str(work)).stdout)
-        self.assertEqual([(r["id"], r["author"], r["commit"]) for r in rows],
-                         [("fake:b1", None, None), ("fake:t1", work, made)])
+        self.assertEqual([(r["id"], r["author"], r["basis"], r["commit"]) for r in rows],
+                         [("fake:b1", None, "required", None), ("fake:t1", work, "created", made)])
         self.hand_in(work)  # a later hand-in keeps the author and the binding
-        self.assertEqual(self.owners_file(str(work))["created"], {"fake:t1": made})
+        self.assertEqual((self.owners_file(str(work))["created"], self.owners_file(str(work))["required"]),
+                         ({"fake:t1": made}, ["fake:b1"]))
 
     def test_a_test_a_merge_brought_in_is_named_unowned_not_the_task_s(self):
         self.commit("more.fake", "t1\n")
@@ -569,4 +665,97 @@ class HandInLinkTests(TestsProject, TestCase):
         git(self.repo, "merge", "-q", "--no-edit", "sibling")  # the work's branch only changed with the merge
         r = self.hand_in(work)
         self.assertEqual(self.owners_file(str(work))["tests"], ["fake:t1"])
-        self.assertIn("owners: unowned 1 test(s)", r.stdout)
+        self.assertIn("stay unowned", r.stdout)
+        self.assertIn("fake:s1", r.stdout)
+
+
+class ChainBaseTests(HandInProject, TestCase):
+    """The base a hand-in measures new tests from is the task's chain branch (its `chain:<name>` label names
+    `chain/<name>`): the latest merge-base HEAD has with the refs this clone holds for it - a stale local branch or a
+    stale remote-tracking one must not put the chain's own commits into the branch's work."""
+
+    def setUp(self):
+        super().setUp()
+        self.local(contrib=WORK, requires={"tasks": ">=1"})  # origin stays: the chain's branch is its origin one
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "add", OWNERS)
+        git(self.repo, "commit", "-q", "-m", "owners base")
+
+    def write_commit(self, name: str, text: str) -> None:
+        self.write(name, text)
+        git(self.repo, "add", name)
+        git(self.repo, "commit", "-q", "-m", name)
+
+    def test_a_stale_local_chain_branch_does_not_widen_the_base(self):
+        git(self.repo, "switch", "-q", "-c", "chain/x", "main")
+        self.write_commit("old.fake", "o1\n")
+        git(self.repo, "push", "-q", "origin", "chain/x")
+        git(self.repo, "switch", "-q", "main")
+        git(self.repo, "branch", "-f", "chain/x", "main")  # the local chain branch lags behind origin's
+        git(self.repo, "fetch", "-q", "origin")
+        git(self.repo, "switch", "-q", "-c", "work", "origin/chain/x")  # cut from origin's branch, as pr start does
+        self.write_commit("more.fake", "t1\n")
+        work = self.add("Dress it", "--type", "work", "--model-tag", "low", "--label", "chain:x")
+        self.tasks("release", str(work))
+        self.tasks("move", str(work), "work")
+        made = git(self.repo, "rev-parse", "HEAD")
+        r = self.hand_in(work)
+        self.assertEqual(self.owners_file(str(work)), {"task": work, "roots": [work], "areas": [],
+                                                       "tests": ["fake:t1"], "created": {"fake:t1": made}})
+        self.assertIn("fake:o1", r.stdout)
+        self.assertIn("stay unowned", r.stdout)
+
+    def test_a_chain_branch_ahead_of_origin_is_still_the_base(self):
+        git(self.repo, "switch", "-q", "-c", "chain/x", "main")
+        self.write_commit("old.fake", "o1\n")
+        git(self.repo, "push", "-q", "origin", "chain/x")  # origin's branch stops here
+        self.write_commit("local.fake", "o2\n")  # another task of the chain, in this clone only
+        git(self.repo, "switch", "-q", "-c", "work", "chain/x")
+        self.write_commit("more.fake", "t1\n")
+        work = self.add("Dress it", "--type", "work", "--model-tag", "low", "--label", "chain:x")
+        self.tasks("release", str(work))
+        self.tasks("move", str(work), "work")
+        made = git(self.repo, "rev-parse", "HEAD")
+        r = self.hand_in(work)
+        self.assertEqual(self.owners_file(str(work)), {"task": work, "roots": [work], "areas": [],
+                                                       "tests": ["fake:t1"], "created": {"fake:t1": made}})
+        self.assertIn("fake:o1", r.stdout)
+        self.assertIn("fake:o2", r.stdout)
+
+
+class LinksTests(TestCase):
+    """The link record's shape (`links`): a base keeps only ids the record holds, a test is `created` only with the
+    commit it was made at, the bases stay apart, and a file must name its own task."""
+
+    def test_a_made_test_needs_its_commit_and_bases_keep_only_recorded_ids(self):
+        links = module("tests.links")
+        rec = links.record(7, ["a", "b"], created={"a": "c1", "b": ""}, required=["b", "zz"], selected=["a"],
+                           areas=["api"], roots=[3])
+        self.assertEqual(rec, {"task": 7, "roots": [3], "areas": ["api"], "tests": ["a", "b"],
+                               "created": {"a": "c1"}, "required": ["b"], "selected": ["a"]})
+        rec = links.created(None, 7, {"a", "b"}, {"a", "b"}, "", areas=["api"], roots=[3])
+        self.assertEqual(rec, {"task": 7, "roots": [3], "areas": ["api"], "tests": ["a", "b"]})  # no commit: none made
+        rec = links.created(None, 7, {"a", "b"}, {"a"}, "c1")
+        self.assertEqual(rec, {"task": 7, "roots": [], "areas": [], "tests": ["a"], "created": {"a": "c1"}})
+        rec = links.created(rec, 7, {"a"}, {"b"}, "c2")  # b is gone from the listing: not made, not a test
+        self.assertEqual(rec, {"task": 7, "roots": [], "areas": [], "tests": ["a"], "created": {"a": "c1"}})
+
+    def test_bound_ids_are_required_apart_from_created_and_keep_no_author(self):
+        links = module("tests.links")
+        rec = links.created(None, 7, {"t1"}, {"t1"}, "c1")
+        rec = links.bound(rec, 7, ["b1"])
+        self.assertEqual((rec["tests"], rec.get("created"), rec["required"]), (["b1", "t1"], {"t1": "c1"}, ["b1"]))
+        self.assertEqual((links.author(rec, "t1"), links.author(rec, "b1")), (7, None))
+        self.assertEqual((links.basis(rec, "t1"), links.basis(rec, "b1"), links.basis(rec, "zz")),
+                         ("created", "required", None))
+        self.assertEqual(links.bound(rec, 7, ["b1"])["required"], ["b1"])  # again: once
+
+    def test_a_record_must_name_its_own_task(self):
+        links = module("tests.links")
+        self.assertIsNone(links.problem({"task": 7, "tests": ["t1"]}, "7"))
+        self.assertIsNone(links.problem({"tests": ["t1"]}, "base"))
+        self.assertIn("not the file's task", links.problem({"task": 8, "tests": ["t1"]}, "7"))
+        self.assertIn("the id of the task", links.problem({"tests": ["t1"]}, "7"))
+        self.assertIn('"created"', links.problem({"task": 7, "tests": ["t1"], "created": {"t1": None}}, "7"))
+        self.assertIn('"selected"', links.problem({"task": 7, "tests": ["t1"], "selected": "t1"}, "7"))

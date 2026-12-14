@@ -38,6 +38,7 @@
   "echo:agents/test_client.Handoffs.test_fast_opened_network_exports_the_recipient_work_to_the_next_agent",
   "echo:agents/test_client.Handoffs.test_ignored_note_times_out_and_target_recovers",
   "echo:agents/test_client.Handoffs.test_init_then_limit_without_the_command_preserves_the_pending_note",
+  "echo:agents/test_client.Handoffs.test_launch_reports_native_id_and_events_without_session_marker_files",
   "echo:agents/test_client.Handoffs.test_limit_before_reservation_transfers_history_without_restarting_source",
   "echo:agents/test_client.Handoffs.test_limit_during_note_recovers_on_target",
   "echo:agents/test_client.Handoffs.test_limit_with_no_eligible_target_never_requests_a_note_and_resumes_after_reset",

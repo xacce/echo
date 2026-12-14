@@ -2565,10 +2565,11 @@ def start(inst, model, call):
         except transport.Unavailable:
             return None
 
-    def quota(self, name, remaining):
+    def quota(self, name, remaining, **fields):
         # The live broker may poll at any point. Publish a complete snapshot.
         from echo.stores import write_atomic
-        write_atomic(self.p.root / (name + ".json"), json.dumps({"limits": {"remaining": remaining}}).encode())
+        limits = {"remaining": remaining, **fields}
+        write_atomic(self.p.root / (name + ".json"), json.dumps({"limits": limits}).encode())
 
     def test_new_leader_completes_the_reserved_handoff_during_a_live_note(self):
         # The worker acknowledges receipt and only completes the note after
@@ -2786,7 +2787,7 @@ def model_account(inst, model):
         self.assertIsNone(rows["x"]["quota_problem"])
 
     def test_broker_confirms_limits_only_identity_for_export_on_redirect(self):
-        self.p.write("x.json", '{"limits":{"remaining":0.9,"account":"source"}}')
+        self.quota("x", .9, account="source")
         adapter = Path(self.settings["instances"]["x"]["adapter"])
         with adapter.open("a") as out:
             out.write("""
@@ -2804,11 +2805,51 @@ def import_(inst, path):
         service = self.service(self.p)
         self.until(lambda: self.holder() == service.pid and len(self.state()["limits"]) == 2)
         first = client.call(self.job, api=self.api)
-        self.assertEqual(first["instance"], "x")
-        self.p.write("x.json", '{"limits":{"remaining":0,"account":"source"}}')
+        self.assertEqual((first["outcome"], first["instance"]), ("done", "x"))
+        self.quota("x", 0, account="source")
         result = client.call(dict(self.job, session=first["session"]), api=self.api)
         self.assertEqual((result["outcome"], result["hops"]), ("done", ["y"]))
+        self.assertEqual(result["session"], first["session"])
+        events = self.machine.journal(str(self.api.project.common_dir), 7, 1)
+        refused = next(e for e in events if e["event"] == "selection")
+        self.assertEqual((refused["broker"], refused["chosen"]), (service.pid, None))
+        source, = refused["candidates"]
+        self.assertEqual((source["instance"], source["remaining"], source["account"]), ("x", 0, "source"))
         self.assertEqual(json.loads((self.p.root / "y.received").read_text())["text"], "source")
+
+    def test_identity_checks_during_an_active_poll_share_only_the_next_measurement(self):
+        adapter = Path(self.settings["instances"]["x"]["adapter"])
+        with adapter.open("a") as out:
+            out.write("""
+read_limits = limits
+def limits(inst):
+    value = read_limits(inst)
+    home = Path(inst["home"])
+    home.with_suffix(".sampled").touch()
+    while not home.with_name("release").exists():
+        time.sleep(.025)
+    return value
+""")
+        leader = broker.Poller(self.api, self.machine, Event())
+        current = leader.registry()
+        self.quota("x", .9, account="source")
+        active = leader.schedule(current, "x", current.active_poll_seconds)
+        try:
+            self.until(lambda: (self.p.root / "x.sampled").exists())
+            self.quota("x", 0, account="replacement")
+            check = leader.schedule(current, "x", 0)
+            second = leader.schedule(current, "x", 0)
+            shared = leader.schedule(current, "x", current.active_poll_seconds)
+        finally:
+            self.gate.touch()
+            active.result(timeout=10)
+        self.assertEqual(check.result(timeout=10), {})
+        self.assertIs(shared, active)
+        self.assertIsNot(check, active)
+        self.assertIs(second, check)
+        record = self.state()["limits"]["x"]
+        self.assertEqual((record["remaining"], record["account"]), (0, "replacement"))
+        self.assertEqual((self.p.root / "x.poll").read_text().splitlines(), ["poll", "poll"])
 
     def test_silent_broker_cannot_extend_the_decision_past_the_call_budget(self):
         secret = "1" * 64

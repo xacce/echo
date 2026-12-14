@@ -39,6 +39,7 @@ def journal(api, argv):
 def upgrade(api, argv):
     """Upgrade the machine store once, after all old runners and clients have stopped."""
     import runpy
+    import tempfile
     parser = argparse.ArgumentParser(prog="agents upgrade")
     parser.add_argument("--stopped", required=True, action="store_true",
                         help="confirm all runners and agent clients sharing ECHO_HOME have stopped")
@@ -48,8 +49,25 @@ def upgrade(api, argv):
         api.store("calls")
         return
     try:
-        migration = runpy.run_path(str(api.unit.resource("migrate/calls/1.py")))
-        migration["upgrade"](root)
+        legacy = runpy.run_path(str(api.unit.resource("migrate/calls/1.py")))
+        exclusive = legacy["exclusive"]
+        stamp = root / ".format"
+        with exclusive(root / ".locks/broker.lock"), exclusive(root / ".lock"):
+            version = json.loads(stamp.read_bytes())["format"]
+            if version == 3:
+                return
+            if version not in (1, 2):
+                raise ValueError(f"unsupported calls format {version}")
+            if version == 1:
+                legacy["up"](root)
+            runpy.run_path(str(api.unit.resource("migrate/calls/2.py")))["up"](root)
+            # Both upgrades are checks only. Publish the fence in one atomic step.
+            with tempfile.NamedTemporaryFile(dir=root, delete=False) as tmp:
+                tmp.write(b'{"format": 3}\n')
+            try:
+                Path(tmp.name).replace(stamp)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
     except (OSError, ValueError) as exc:
         raise api.EchoError(f"cannot upgrade agent calls: {exc}") from exc
 

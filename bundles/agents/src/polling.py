@@ -1,11 +1,12 @@
 """Account and quota checks shared by the client and the machine service."""
 import json
 import sys
-import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 
-from . import process, selection
+from . import adapters, process, selection
 from .registry import Registry
 
 # Leave room for the broker to commit and reply before the transport deadline.
@@ -16,6 +17,8 @@ def probe(registry, names, previous, *, quotas):
     health, updates = {}, {}
     for name in names:
         inst, adapter = registry.instances[name], registry.adapters[name]
+        if inst.get("_deadline") is not None and time.monotonic() >= inst["_deadline"]:
+            raise TimeoutError("call deadline exceeded")
         health[name] = ""
         if inst["host"] != "local":
             health[name] = "remote host unavailable"
@@ -55,6 +58,7 @@ class Prepared:
     choice: selection.Selection
     previous: dict
     updates: dict
+    binding_error: str | None = None
 
     @property
     def registry(self):
@@ -78,7 +82,41 @@ def prepare(registry, pairs, previous, session=None):
     return Prepared(choice, previous, updates)
 
 
-def offline(api, registry, pairs, previous, session):
+def bounded(api, registry, pairs, previous, session, deadline):
+    """Run custom health, account and any due quota check in a single guarded process."""
+    direct = []
+    groups = {}
+    for name, model in pairs:
+        inst = registry.instances[name]
+        if inst["host"] == "local" and "adapter" in inst:
+            groups.setdefault(name, []).append(model)
+        else:
+            direct.append((name, model))
+    prepared = prepare(registry, direct, previous, session)
+    if not groups:
+        return prepared
+    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        probes = {name: pool.submit(isolated, api, registry, name, registry.poll_seconds, previous,
+                                    models=models, call=registry.instances[name]["_call"], deadline=deadline,
+                                    session=session, identity_only=previous is None, reuse=True)
+                  for name, models in groups.items()}
+        for name, probe in probes.items():
+            try:
+                result = probe.result()
+            except (Exception, SystemExit) as exc:
+                for model in groups[name]:
+                    prepared.choice.candidates[name, model] = selection.Candidate(
+                        name, model, registry.instances[name], f"health failed ({type(exc).__name__})")
+                continue
+            if result.binding_error:
+                prepared.binding_error = result.binding_error
+                continue
+            prepared.updates.update(result.updates)
+            prepared.choice.candidates.update(result.choice.candidates)
+    return prepared
+
+
+def offline(api, registry, pairs, previous, session, *, deadline=None):
     """Keep launch context in the caller. Run arbitrary limits hooks in bounded children.
 
     Built-in limits read identity and windows collected by their time-limited health checks.
@@ -103,7 +141,8 @@ def offline(api, registry, pairs, previous, session):
         return prepared
     with ThreadPoolExecutor(max_workers=len(due)) as pool:
         probes = {name: pool.submit(isolated, api, registry, name, registry.poll_seconds, previous,
-                                    models=[c.model for c in group], call=registry.instances[name]["_call"])
+                                    models=[c.model for c in group], call=registry.instances[name]["_call"],
+                                    deadline=deadline)
                   for name, group in due.items()}
         for name, group in due.items():
             try:
@@ -137,34 +176,45 @@ def worker(api, argv):
         raise api.EchoError("registry changed before probe")
     registry.poll_seconds = int(interval)
     request = json.load(sys.stdin)
-    registry.instances[name].update(_api=api, _call=request["call"], _spawn=process.spawn)
+    inst = registry.instances[name]
+    if request.get("verify_handler"):
+        handler = adapters.session_binding(registry.adapters[name], inst)
+        if request.get("session") and handler != request["session"].get("handler"):
+            print(json.dumps({"binding_error": "session handler changed or cannot be verified"}))
+            return
+        inst["_handler"] = handler
+    inst.update(_api=api, _call=request["call"], _spawn=partial(process.spawn, contained=True))
     pairs = [(name, key) for key in request["models"]]
-    prepared = prepare(registry, pairs or [(name, None)], request["snapshot"])
+    prepared = prepare(registry, pairs or [(name, None)], request["snapshot"], request.get("session"))
     unavailable = [c.model for c in prepared.choice.candidates.values() if c.connection_unavailable]
     print(json.dumps({"facts": prepared.facts(), "updates": list(prepared.updates.items()),
                       "unavailable": unavailable}, allow_nan=False))
 
 
-def isolated(api, registry, name, interval, previous, *, models=None, call=None):
+def isolated(api, registry, name, interval, previous, *, models=None, call=None, deadline=None,
+             session=None, identity_only=False, reuse=False):
     """Bound even non-cooperative adapters, including their child processes."""
+    if reuse and previous is not None:
+        # A child clock reading must not undo the caller's decision that a
+        # cached quota already expired, even across a backwards adjustment.
+        records = previous.get("providers", {}).get(name, {}).values()
+        if not records:
+            records = [previous["limits"].get(name)]
+        when = selection.now()
+        if any(selection.due(old, registry.instances[name], when, interval) for old in records):
+            interval = 0
     argv = api.command("agents", "probe", [name, registry.version, interval])
     # Offline callers already selected exactly the stale models. Carry the job
     # only on stdin to a local child, never in the command line or broker RPC.
-    snapshot = {k: {name: previous[k][name]} if call is None and name in previous.get(k, {}) else {}
+    snapshot = {k: {name: previous[k][name]} if (call is None or reuse) and name in (previous or {}).get(k, {}) else {}
                 for k in ("limits", "providers")}
-    payload = {"snapshot": snapshot, "call": call or {"tools": True},
+    payload = {"snapshot": None if identity_only else snapshot, "call": call or {"tools": True},
+               "session": session, "verify_handler": reuse,
                "models": models if models is not None else registry.quota_models(name)}
-    with tempfile.TemporaryFile() as output:
-        proc = process.spawn(process.guarded(argv, PROBE_TIMEOUT), api.project.root, output, api.env(),
-                             json.dumps(payload))
-        code = proc.wait()
-        if code == process.TIMEOUT_CODE:
-            raise TimeoutError("quota probe timed out") from None
-        if code:
-            raise RuntimeError("quota probe failed")
-        output.seek(0)
-        response = json.load(output)
+    response = process.guarded_json(api, argv, payload, PROBE_TIMEOUT, deadline)
     choice = selection.Selection(registry, [], {})
+    if "binding_error" in response:
+        return Prepared(choice, previous, {}, response["binding_error"])
     for row in response["facts"]:
         inst = dict(registry.instances[name], **row["identity"])
         choice.candidates[name, row["model"]] = selection.Candidate(

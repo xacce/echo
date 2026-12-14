@@ -46,7 +46,7 @@ class Active:
     job: dict
     output: Path
     prepared: dict
-    announced: bool = False
+    announced: dict | None = None
     handed: float | None = None  # when the runner saw the agent hand the task in
 
 
@@ -343,6 +343,7 @@ class Runner:
         job = {**filters, "task": tid, "prompt_file": str(prompt_file), "message": message if last else "",
                "cwd": cwd, "log": str(log), "session": session, "job": chosen.get("job") or "task",
                "tools": chosen.get("tools", True), "build": build, "ttl": ttl_of(task, chosen, self.cfg),
+               "network_retries": self.cfg["network_retries"],
                "env": {**chosen.get("env", {}), SCOPE_ENV: str(tid), RUN_ENV: str(rid)}}
         self.runs.update_run(rid, log=str(log), chat=str(log))
         with output.open("w", encoding="utf-8") as out:
@@ -475,7 +476,10 @@ class Runner:
         cols = {}
         if result.get("instance"):
             sid = result.get("session")
-            cols.update(backend=result["instance"], model=result["model"], session=sid, log=result["log"])
+            cols.update(backend=result["instance"], model=result["model"], session=sid)
+            # Keep the run's stream and prompt discoverable until the final record.
+            if "outcome" in result:
+                cols["log"] = result["log"]
             if sid and self.store.get(tid)["fields"].get("session") != sid:
                 self.store.field(tid, "session", sid)
         if result.get("spend") is not None:
@@ -498,11 +502,11 @@ class Runner:
 
     def watch(self) -> None:
         for rid, a in list(self.active.items()):
-            if not a.announced:
-                row = read_client(a.output)
-                if row.get("instance") and "outcome" not in row:
-                    self.runs.update_run(a.rid, **self.client_columns(a.task, row))
-                    a.announced = True
+            row = read_client(a.output)
+            if row.get("instance") and "outcome" not in row and row != a.announced:
+                a.job["log"] = row["log"]
+                self.runs.update_run(a.rid, **self.client_columns(a.task, row))
+                a.announced = row
             code = a.proc.poll()
             if code is not None:
                 self.finished(a, code)
@@ -562,8 +566,21 @@ class Runner:
             self.runs.end_run(rid, "cancelled", code)
             return
         cols = self.client_columns(tid, result)
+        for retry in range(result.get("network_retries", 0)):
+            self.event("retry", tid, rid, attempt=retry + 1)
+        log = cols.get("log") or run["log"]
+        if run["log"] and log != run["log"]:
+            # The final hop owns a different log. Consumers and future resumes
+            # find the original input next to the log recorded for the run.
+            prompt = Path(run["log"]).with_suffix(".prompt.md")
+            if prompt.is_file():
+                Path(log).with_suffix(".prompt.md").write_bytes(prompt.read_bytes())
         if task["status"] == "work" and not task["handed_in"] and outcome != "done":
-            if outcome in CLIENT_WAITS:
+            # A network-only failure across every eligible route has already
+            # used the runner's finite retry budget inside the client.
+            exhausted = (result.get("reason") == "network" and
+                         result.get("network_retries", 0) >= self.cfg["network_retries"])
+            if outcome in CLIENT_WAITS and not exhausted:
                 request = self.runs.request(run)
                 message = MESSAGES["limited"] if outcome == "limited_wait" else request.get("message", "")
                 until = result.get("free_at")
@@ -572,7 +589,7 @@ class Runner:
                 self.restore_wait(self.runs.run(rid), prepared)
                 return
             reason = result.get("reason") or result.get("error")
-            if reason == "network" and self.retries.get(tid, 0) < self.cfg["network_retries"]:
+            if reason == "network" and not exhausted and self.retries.get(tid, 0) < self.cfg["network_retries"]:
                 self.retries[tid] = self.retries.get(tid, 0) + 1
                 self.runs.end_run(rid, "interrupted", code, reason, **cols)
                 self.event("retry", tid, rid, attempt=self.retries[tid])
@@ -585,7 +602,7 @@ class Runner:
             self.block(tid, reason)
             return
         if "reply" in result:
-            Path(run["log"]).with_suffix(".reply").write_text(result["reply"], encoding="utf-8")
+            Path(log).with_suffix(".reply").write_text(result["reply"], encoding="utf-8")
         self.retries.pop(tid, None)
         # Keep exclusion keys held from the session through the finish.
         mark = {"finish": "running", "finish_started": now()} if self.step_of(task) else {}

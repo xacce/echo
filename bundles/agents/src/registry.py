@@ -6,7 +6,7 @@ from pathlib import Path
 from . import adapters
 
 # Independent of transport framing and of documentation in each set's schema.
-CONTRACT = 2
+CONTRACT = 3
 
 
 def tags(values, at):
@@ -71,6 +71,9 @@ class Registry:
         self.active_poll_seconds = min(self.poll_seconds, config["active_poll_seconds"])
         self.reserve_seconds = config["reserve_seconds"]
         self.retry_seconds = config["retry_seconds"]
+        self.network_retries = config["network_retries"]
+        self.note_seconds = config["note_seconds"]
+        self.output_chars = config["output_chars"]
         self.instances = {}
         self.adapters = {}
         self.models = config["models"]

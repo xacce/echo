@@ -2,11 +2,12 @@
 import json
 import os
 import subprocess
+import time
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
-from .. import process, selection
+from .. import history, process, selection
 from . import tools
 from ..session import INDEX_ENV, JOB_ENV, context
 
@@ -46,12 +47,17 @@ def environment(inst, overrides, *, protected=(), prefixes=(), provider_keys=Fal
     return child
 
 
+def budget(inst, maximum):
+    deadline = inst.get("_deadline")
+    return maximum if deadline is None else min(maximum, max(0, deadline - time.monotonic()))
+
+
 def probe(inst, env, *args):
     exe = tools.find_exe(inst["type"])
     if not exe:
         return None
     result = subprocess.run([exe, *args], env=env, cwd=inst.get("_call", {}).get("cwd"),
-                            stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=budget(inst, 10),
                             encoding="utf-8", errors="replace")
     return result.stdout if result.returncode == 0 else None
 
@@ -142,6 +148,13 @@ def transcript(pattern, inst, session):
     return next(Path(inst["home"]).glob(pattern.format(session)), None)
 
 
+def export_transcript(pattern, inst, session, convert):
+    path = transcript(pattern, inst, session)
+    if not path:
+        raise FileNotFoundError("missing native session")
+    return history.export(inst, history.read(path, convert, inst.get("_invalid")))
+
+
 def safe_point(pattern, inst, session, tool_events):
     """Scan every record: parallel calls can span arbitrarily large tool output."""
     pending = set()
@@ -160,9 +173,13 @@ def safe_point(pattern, inst, session, tool_events):
                     if not key:
                         return False
                     if opened:
+                        if key in pending:
+                            return False
                         pending.add(key)
+                    elif key in pending:
+                        pending.remove(key)
                     else:
-                        pending.discard(key)
+                        return False
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         return False
     return seen and not pending
@@ -175,10 +192,6 @@ def spend_window(since, until):
     t0 = datetime.fromisoformat(since)
     t1 = datetime.fromisoformat(until) if until else datetime.now(timezone.utc)
     return t0, t1, dict.fromkeys(SPEND_KEYS, 0) | {"messages": 0, "cost": None}
-
-
-def export(inst, session):
-    raise NotImplementedError("common session history is not available yet")
 
 
 def pending_since(chat, tool_events):

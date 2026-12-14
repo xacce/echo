@@ -337,13 +337,18 @@ class StatusTests(RunnerProject, TestCase):
         self.assertIn(f"#{started} идёт", self.card(started)["detail"])
 
     def test_a_bad_waiting_event_is_skipped_and_the_good_one_shows(self):
-        for data in ("null", "not json"):
-            self.sql("INSERT INTO runner_events (time, task, event, data) VALUES (?,?, 'waiting', ?)",
-                     (stamp(), self.w, data))
         good = self.make_task("A current wait", "work")
         self.release(good)
-        self.waiting(good, "the owner check is next")
-        self.assertEqual(self.card(good)["detail"], f"#{good} ждёт: the owner check is next")
+        # Only the newest event per task is read. Keep both malformed values
+        # current and publish the entire batch through the open fixture store.
+        now = stamp()
+        with self.store.db:
+            self.store.db.executemany("INSERT INTO runner_events (time, task, event, data) VALUES (?,?, 'waiting', ?)",
+                                      [(now, self.c, "null"), (now, self.w, "not json"),
+                                       (now, good, json.dumps({"why": "the owner check is next"}))])
+        details = {item["id"]: item["detail"] for item in self.cards()}
+        self.assertEqual(details[f"#{good}"], f"#{good} ждёт: the owner check is next")
+        self.assertEqual(details[f"#{self.l}"], "ждёт: the runner has not taken it yet")
 
     def test_a_dead_runner_is_the_hold(self):
         self.waiting(self.w, "all slots are taken")

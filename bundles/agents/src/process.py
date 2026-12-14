@@ -1,5 +1,7 @@
 """Starting, identifying and stopping local child processes without a daemon."""
+import json
 import os
+import tempfile
 import signal
 import subprocess
 import sys
@@ -32,19 +34,26 @@ def worktree(api, cwd, *, strict=True):
     return None
 
 
-def spawn(argv, cwd, out, env, stdin, started=None):
-    if started and os.name == "nt":
-        argv = [sys.executable, "-I", str(Path(__file__).with_name("windows_job.py")), *argv]
-    proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+def windows_supervisor():
+    return [sys.executable, "-I", "-S", str(Path(__file__).with_name("windows_job.py"))]
+
+
+def spawn(argv, cwd, out, env, stdin, started=None, *, contained=False, stderr=subprocess.STDOUT):
+    if started and not contained and os.name == "nt":
+        argv = [*windows_supervisor(), *argv]
+    proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=stderr,
                             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,
-                            encoding="utf-8", errors="replace", start_new_session=os.name != "nt")
-    if os.name != "nt":
+                            encoding="utf-8", errors="replace", start_new_session=not contained and os.name != "nt")
+    if not contained and os.name != "nt":
         proc.echo_group = proc.pid
     if started:
         try:
             started(proc)
         except BaseException:
-            stop(proc)
+            # Registration failed before the caller or feeder took ownership
+            # of either pipe. Close both even if stopping the child fails.
+            with proc:
+                stop(proc)
             raise
     if stdin is not None:
         # A child which reads late or never must not delay its caller's timeout.
@@ -60,31 +69,11 @@ def _feed(proc, text):
         pass
 
 
-def _windows_birth(pid):
-    import ctypes
-    from ctypes import wintypes
-
-    k = ctypes.WinDLL("kernel32", use_last_error=True)
-    k.OpenProcess.restype = wintypes.HANDLE
-    handle = k.OpenProcess(0x1000 | 0x100000, False, pid)  # QUERY_LIMITED_INFORMATION | SYNCHRONIZE
-    if not handle:
-        return None if ctypes.get_last_error() == 87 else "unknown"
-    h = wintypes.HANDLE(handle)
-    try:
-        if k.WaitForSingleObject(h, 0) == 0:
-            return None
-        times = [ctypes.c_uint64() for _ in range(4)]
-        if k.GetProcessTimes(h, *(ctypes.byref(t) for t in times)):
-            return str(times[0].value)
-        return "unknown"
-    finally:
-        k.CloseHandle(h)
-
-
 def birth(pid):
     """None only for a confirmed exit. Never release a place on an access error."""
     if os.name == "nt":
-        return _windows_birth(pid)
+        from .windows_job import birth as windows_birth
+        return windows_birth(pid)
     try:
         if Path("/proc/self/stat").is_file():
             fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
@@ -196,17 +185,42 @@ def stop(proc):
     proc.wait()
 
 
-def guarded(argv, seconds=None, *, supervise_tree=False):
-    """Run a probe or client under a watchdog tied to its parent."""
+def guarded_json(api, argv, payload, timeout, deadline):
+    """Run a bounded request and refuse results delivered after the caller's deadline."""
+    end = time.monotonic() + timeout
+    if deadline is not None:
+        end = min(end, deadline)
+    with tempfile.TemporaryFile() as output:
+        if time.monotonic() >= end:
+            raise TimeoutError("agent operation expired")
+        # Only stdout carries the JSON response. A probe or hook may write
+        # private diagnostics to stderr even when it succeeds.
+        proc = spawn(guarded(argv, end), api.project.root, output, api.env(), json.dumps(payload),
+                     stderr=subprocess.DEVNULL)
+        code = proc.wait()
+        if code == TIMEOUT_CODE or time.monotonic() >= end:
+            raise TimeoutError("agent operation timed out")
+        if code:
+            raise RuntimeError("agent operation failed")
+        output.seek(0)
+        return json.load(output)
+
+
+def guarded(argv, deadline=None, *, supervise_tree=False):
+    """Tie both short probes and long-lived runner clients to the requesting process."""
     pid = os.getpid()
+    limits = [str(pid), birth(pid) or "unknown"]
+    end = str(deadline if deadline is not None else float("inf"))
+    if os.name == "nt":
+        # The Windows job already covers descendants in other process groups.
+        return [*windows_supervisor(), "--watch", *limits, end, *argv]
     mode = "tree" if supervise_tree else "probe"
-    timeout = seconds if seconds is not None else float("inf")
-    return [sys.executable, "-I", str(Path(__file__)), str(pid), birth(pid) or "unknown", mode, str(timeout), *argv]
+    return [sys.executable, "-I", "-S", str(Path(__file__)), *limits, mode, end, *argv]
 
 
-def watch(parent, seconds, argv, *, supervise_tree):
-    if os.name == "nt" or not supervise_tree:
-        return supervise(parent, seconds, argv)
+def watch(parent, deadline, argv, *, supervise_tree):
+    if not supervise_tree:
+        return supervise(parent, deadline, argv)
 
     # A CLI may detach from both its process group and its immediate parent.
     # On Linux adopt such children here, in the private runner supervisor.
@@ -218,7 +232,7 @@ def watch(parent, seconds, argv, *, supervise_tree):
     cancelled = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: cancelled.set())
     try:
-        return supervise(parent, seconds, argv, cancelled)
+        return supervise(parent, deadline, argv, cancelled)
     finally:
         if sys.platform == "linux":
             # Kill and reap each newly adopted generation. Never match unrelated
@@ -233,31 +247,25 @@ def watch(parent, seconds, argv, *, supervise_tree):
                         stop_descendants(int(child))
 
 
-def supervise(parent, seconds, argv, cancelled=None):
-    # Do not import adapter code here. The guard must survive a blocked Python
-    # interpreter as well as an abrupt exit of the runner or offline client.
-    deadline = time.monotonic() + seconds
-    if os.name == "nt":
-        argv = [sys.executable, "-I", str(Path(__file__).with_name("windows_job.py")), *argv]
+def supervise(parent, deadline, argv, cancelled=None):
+    if not running(parent) or time.monotonic() >= deadline:
+        return TIMEOUT_CODE
     with subprocess.Popen(argv, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
-                          start_new_session=os.name != "nt") as child:
+                          start_new_session=True) as child:
         while not (cancelled and cancelled.is_set()) and running(parent) and time.monotonic() < deadline:
             try:
-                code = child.wait(timeout=.2)
+                code = child.wait(timeout=min(.2, max(0, deadline - time.monotonic())))
             except subprocess.TimeoutExpired:
                 continue
-            if os.name == "nt" or not group_alive(child.pid):
+            if not group_alive(child.pid):
                 return code
             time.sleep(.1)
-        if os.name == "nt":
-            child.kill()  # Closing the supervisor's last job handle kills the tree.
-        else:
-            try:
-                if child.poll() is None:
-                    stop_descendants(child.pid)
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        try:
+            if child.poll() is None:
+                stop_descendants(child.pid)
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         return TIMEOUT_CODE
 
 

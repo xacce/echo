@@ -19,6 +19,7 @@ from echo.testkit import STAND_COMMANDS, TestCase, module, stand_in
 client = module("agents.client")
 tools = module("agents.adapters.tools")
 selection = module("agents.selection")
+history = module("agents.history")
 adapters = module("agents.adapters")
 transport = module("agents.transport")
 broker = module("agents.broker")
@@ -372,7 +373,7 @@ class Calls(TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual([json.loads(line)["instance"] for line in proc.stdout.splitlines()], ["other"])
 
-    def test_limited_wait_uses_the_earliest_eligible_reset_but_resume_is_pinned(self):
+    def limited_pair(self):
         now = datetime.now(timezone.utc)
         soon = (now + timedelta(minutes=1)).isoformat()
         later = (now + timedelta(hours=1)).isoformat()
@@ -383,7 +384,29 @@ class Calls(TestCase):
         first = client.call(self.config, api=api)
         self.assertEqual((first["outcome"], first["free_at"]), ("limited_wait", soon))
         self.assertEqual(client.call(self.config, api=api)["free_at"], soon)
-        follow = client.call(dict(self.config, session=first["session"]), api=api)
+        return api, first["session"], soon, later
+
+    def test_limited_wait_and_resume_use_the_earliest_eligible_reset(self):
+        api, sid, soon, _ = self.limited_pair()
+        follow = client.call(dict(self.config, session=sid), api=api)
+        self.assertEqual((follow["outcome"], follow["free_at"]), ("no_candidate", soon))
+
+    def test_limited_wait_uses_the_earliest_eligible_reset_but_resume_is_pinned(self):
+        api, sid, _, later = self.limited_pair()
+        # Native admission is pinned to the owner even when b resets sooner.
+        info = {"call": "resume", "task": 7, "unit": None, "session": sid, "project": str(api.project.common_dir)}
+        channel = client.Channel(api, info)
+        session = channel.send("session")["session"]
+        job = client.normalize(dict(self.config, session=sid, log=self.p.root / "resume.log"), self.p.root)
+        _, answer = client.decide(channel, job, session=session)
+        self.assertEqual(session["instance"], "a")
+        self.assertIsNone(answer["chosen"])
+        self.assertEqual(answer["free_at"], later)
+
+        # Without an eligible handoff target the client must wait for that owner.
+        instances = json.loads(self.settings.read_text(encoding="utf-8"))["agents"]["instances"]
+        instances["b"]["tags"] = ["elsewhere"]
+        follow = client.call(dict(self.config, session=sid), api=self.configure(instances))
         self.assertEqual((follow["outcome"], follow["free_at"]), ("no_candidate", later))
 
     def test_exhaustion_without_reset_is_distinct_from_threshold_and_freshness(self):
@@ -636,9 +659,12 @@ def start(inst, model, call):
                     self.assertIn("broker_unavailable", [e["event"] for e in events])
 
     def test_resume_on_source_invalidates_old_reservation_and_its_receipt(self):
-        api = self.configure({"x": self.instance("x", .9, classification="network"), "y": self.instance("y", .6)})
+        # No live successor until the explicit reservation below.
+        api = self.configure({"x": self.instance("x", .9, classification="network"),
+                              "y": self.instance("y", .6, healthy=False)})
         first = client.call(self.config, api=api)
         sid = first["session"]
+        self.p.write("y.json", json.dumps({"limits": {"remaining": .6}}))
         info = {"call": "takeover", "session": sid, "project": str(api.project.common_dir), "task": 7, "unit": None}
         job = dict(client.normalize(self.config, self.p.root), log=str(self.p.root / "agent.log"))
         channel = client.Channel(api, info)
@@ -679,7 +705,8 @@ def start(inst, model, call):
         _, admitted = client.decide(channel, job, reservation=committed["token"])
         with channel.lease(admitted["key"]):
             for op in ("start", "exit"):
-                request = {"op": op, "info": info, "key": admitted["key"], "native": "new-session",
+                request = {"op": op, "info": info, "key": admitted["key"], "contract": registry.CONTRACT,
+                           "native": "new-session",
                            "baseline": {}, "code": 0}
                 write = machine.store.write
 
@@ -733,8 +760,10 @@ def start(inst, model, call):
         with self.assertRaisesRegex(ValueError, "interrupted"):
             client.reserve(api, job, info, "x")
         self.p.write("x.json", json.dumps({"classification": "limit"}))
+        self.p.write("y.json", json.dumps({"healthy": False}))
         limited = client.call(dict(job, session=result["session"]), api=api)
         self.assertEqual(limited["outcome"], "limited_wait")
+        self.p.write("y.json", json.dumps({"limits": {"remaining": .6}}))
         for changed, source in [(dict(job, tools=True), "x"), (dict(job, agent_tags=[]), "x"), (job, "y")]:
             with self.assertRaisesRegex(ValueError, "original filters"):
                 client.reserve(api, changed, info, source)
@@ -812,6 +841,27 @@ def start(inst, model, call):
             state = machine.read()
             self.assertNotIn("target", state["reservations"])
             self.assertEqual(state["active"][key]["session"], info["session"])
+
+    def test_clock_rollback_cannot_extend_a_reservation_across_broker_replacement(self):
+        api = self.configure({"y": self.instance("y", .9)})
+        job = dict(client.normalize(self.config, self.p.root), log=str(self.p.root / "agent.log"))
+        info = {"call": "a", "task": 7, "unit": None, "session": "a", "project": str(api.project.common_dir)}
+        channel = client.Channel(api, info)
+        interrupted(channel.local, info, "x", job)
+        with mock.patch.object(channel.local, "dispatch", wraps=channel.local.dispatch) as dispatch:
+            grant = client.decide(channel, job, source="x")[1]["reservation"]
+            request = dispatch.call_args.args[0]
+        earlier = selection.now() - timedelta(hours=1)
+        with mock.patch.object(selection, "now", return_value=earlier):
+            replacement = client.Channel(api, info)
+            self.assertIn("expired", replacement.local.dispatch(request)["error"])
+            with self.assertRaisesRegex(ValueError, "reservation"):
+                client.decide(replacement, job, reservation=grant["token"])
+            other = dict(info, session="b", task=8, call="b")
+            interrupted(replacement.local, other, "x", job)
+            fresh = client.reserve(api, job, other, "x")["reservation"]
+            self.assertNotEqual(fresh["token"], grant["token"])
+            self.assertTrue(replacement.local.release(other, fresh["token"]))
 
     def test_lost_and_late_reservation_replies_cannot_confirm_a_reassigned_target(self):
         api = self.configure({"y": self.instance("y", .8)})
@@ -927,9 +977,32 @@ def start(inst, model, call):
         resumed = client.call(dict(self.config, session=sid), api=api)
         self.assertEqual((resumed["outcome"], resumed["session"]), ("done", sid))
         self.assertEqual(client.Machine(api).session(sid, {})["baseline"], base)
-        legacy = type(store)("agents", "calls", {"format": 1}, store.path)
+        saved = client.Machine(api).session(sid, {})
+        self.assertEqual(saved["host"], "local")
+        self.assertEqual(saved["native"], "agent-session")
+        self.assertEqual(json.loads((store.path / ".format").read_bytes())["format"], 3)
+        for version in (1, 2):
+            legacy = type(store)("agents", "calls", {"format": version}, store.path)
+            with self.assertRaisesRegex(EchoError, "newer"):
+                legacy.open()
+
+    def test_format_two_upgrade_refuses_outstanding_publication_and_keeps_quota(self):
+        api = self.configure({"one": self.instance("one", .9)})
+        store = api.store("calls")
+        store.write(".format", '{"format":2}')
+        state = {"outbox": {"events": [{}]}, "limits": {"one": {"remaining": .4}}}
+        store.write("state.json", json.dumps(state))
+        blocked = self.p.run("agents", "upgrade", "--stopped")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertEqual(json.loads((store.path / ".format").read_bytes())["format"], 2)
+        del state["outbox"]
+        store.write("state.json", json.dumps(state))
+        for _ in range(2):
+            upgraded = self.p.run("agents", "upgrade", "--stopped")
+            self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
+        self.assertEqual(client.Machine(api).snapshot()["limits"], state["limits"])
         with self.assertRaisesRegex(EchoError, "newer"):
-            legacy.open()
+            type(store)("agents", "calls", {"format": 2}, store.path).open()
 
     def test_native_session_replacement_keeps_the_first_baseline_and_one_hop(self):
         api = self.configure({"a": self.instance("a", .9), "b": self.instance("b", .5)})
@@ -1214,12 +1287,1280 @@ while not Path('release').exists():
             self.assertEqual(first.result().returncode, 0)
 
 
+HANDOFF = CUSTOM + r'''
+def log_event(inst, *args):
+    with (Path(inst["home"]).parent / "trace").open("a") as out:
+        print(json.dumps([inst["name"], *args]), file=out)
+
+
+def launch(inst, mode, native, message):
+    call = inst["_call"]
+    log_event(inst, mode, native, message)
+    if data(inst).get("broken"):
+        raise OSError("private failure")
+    with open(call["log"], "w") as stream:
+        return subprocess.Popen([sys.executable, "worker.py", inst["name"], mode],
+                                cwd=call["cwd"], stdout=stream), native
+
+
+def start(inst, model, call):
+    return launch(inst, "start", inst["name"] + "-id", Path(call["prompt_file"]).read_text() + call["message"])
+
+
+def resume(inst, model, session, message):
+    if message.startswith("Handoff confirmed"):
+        if inst["_call"]["tools"]:
+            partial = data(inst).get("ignore") or data(inst).get("note_limit")
+            Path(message.split("file: ")[1].splitlines()[0]).write_text("partial note" if partial else "private progress")
+        else:
+            marker = next(line for line in message.splitlines() if line.startswith("HANDOFF-"))
+            Path(inst["home"]).with_suffix(".marker").write_text(marker)
+        return launch(inst, "note", session, message)
+    if data(inst).get("reject"):
+        raise ValueError("native session refused")
+    return launch(inst, "resume", session, message)
+
+
+def observed_limits(inst, log):
+    if data(inst).get("live"):
+        return {"remaining": .02}
+
+
+def classify(inst, log, code):
+    options = data(inst)
+    if options.get("note_limit") and Path(log).read_text().strip() == "note":
+        return "limit"
+    return options.get("classification", "other")
+
+
+def safe_point(inst, session):
+    marker = Path(inst["home"]).with_suffix(".busy")
+    if marker.exists():
+        log_event(inst, "busy")
+        marker.unlink()
+        return False
+    log_event(inst, "safe")
+    return True
+
+
+def export(inst, session):
+    log_event(inst, "export", session)
+    path = Path(inst["home"]).with_suffix(".jsonl")
+    path.write_text('{"role":"user","text":"old task","reasoning":"hidden"}\n'
+                    '{"role":"tool_result","id":"a","output":"123456789"}\n')
+    return path
+
+
+def import_(inst, history):
+    turns = [json.loads(line) for line in Path(history).read_text().splitlines()]
+    log_event(inst, "import", turns)
+    options = data(inst)
+    if options.get("disappear"):
+        Path(inst["home"]).write_text('{"healthy":false}')
+    if options.get("lost_quota"):
+        Path(inst["home"]).write_text('{"limits":{"remaining":0}}')
+    if options.get("clean"):
+        raise NotImplementedError()
+    return inst["name"] + "-import"
+'''
+
+WORKER = """
+import json, sys, time
+from pathlib import Path
+name, mode = sys.argv[1:]
+config = json.loads(Path(name + ".json").read_text())
+if mode == "note" and Path(name + ".marker").exists():
+    print(Path(name + ".marker").read_text())
+print(mode, flush=True)
+if mode == "start" and name == "x":
+    Path("tracked").write_text("work in progress")
+    if config.get("live"):
+        while not Path("stop").exists():
+            time.sleep(.025)
+if mode == "note" and config.get("ignore"):
+    time.sleep(30)
+if mode == "resume" and config.get("slow_refusal"):
+    time.sleep(1)
+    sys.exit(1)
+if mode == "start" and config.get("start_failure"):
+    sys.exit(1)
+"""
+
+
+class Handoffs(TestCase):
+    tags = ("cpu-low", "disk-low")
+
+    def setUp(self):
+        self.p = self.project(units=["agents"], files={"tracked": "baseline"})
+        self.p.write("worker.py", WORKER)
+        self.job = {"task": 7, "tools": True, "message": "initial input", "agent_tags": ["local", "work"],
+                    "model_tag": "high", "prompt_file": str(self.p.write("task", "private prompt")), "timeout": 14}
+
+    def configure(self, entries, extra="", **settings):
+        adapter = self.p.write("agent.py", HANDOFF + extra)
+        agents = {}
+        for i, (name, options) in enumerate(entries.items()):
+            home = self.p.write(name + ".json", json.dumps({"limits": {"remaining": .9 - .1 * i}, **options}))
+            agents[name] = {"type": name, "home": str(home), "adapter": str(adapter),
+                            "tags": ["local", "work"] if name != "wrong" else ["local"]}
+        models = {"m": {"tags": ["high"], "runs_on": {name: {"model": "fake"} for name in agents}}}
+        config = {"instances": agents, "models": models, "output_chars": 4, **settings}
+        (self.p.home / "settings.json").write_text(json.dumps({"agents": config}), encoding="utf-8")
+        self.api = self.p.api("agents")
+        self.machine = client.Machine(self.api)
+
+    def invoke(self, **fields):
+        result = client.call(dict(self.job, **fields), api=self.api)
+        self.events = self.machine.journal(str(self.api.project.common_dir), 7, 1)
+        trace = self.p.root / "trace"
+        if not trace.is_file():
+            # A failure before the first launch must not become a missing-file error.
+            status = {k: result.get(k) for k in ("outcome", "stage", "error", "reason", "code")}
+            reasons = [(c["instance"], c["reasons"], c.get("detail"))
+                       for e in self.events for c in e.get("candidates", [])]
+            self.fail(f"No adapter trace. Call returned {status}, candidate reasons {reasons}")
+        self.rows = [json.loads(line) for line in trace.read_text().splitlines()]
+        if result["outcome"] == "done":
+            # The last export is the durable checkpoint, separate from the transfer.
+            saved = self.machine.session(result["session"], {})
+            self.assertEqual(self.rows.pop(), [result["instance"], "export", saved["native"]])
+            self.assertTrue(Path(saved["archive"]["latest"]).is_file())
+        self.assertNotIn("private", json.dumps(self.events))
+        self.assertNotIn("initial input", json.dumps(self.events))
+        state = self.machine.snapshot()
+        self.assertFalse(state["active"])
+        self.assertFalse(state["reservations"])
+        return result
+
+    def test_tool_starts_during_reservation_check_and_cannot_start_during_stop(self):
+        self.configure({"x": {"live": True}, "y": {}})
+        self.p.write("worker.py", WORKER.replace("time.sleep(.025)", """
+            if Path("begin").exists():
+                Path("x.busy").touch()
+                Path("begin").unlink()
+            if Path("race").exists():
+                Path("started_during_stop").touch()
+            time.sleep(.025)"""))
+        send = client.Channel.send
+        checks = []
+
+        def intercept(channel, op, **fields):
+            if op == "note_check":
+                checks.append(op)
+                if len(checks) == 1:
+                    self.p.write("begin", "")
+                    end = time.monotonic() + 3
+                    while not (self.p.root / "x.busy").exists() and time.monotonic() < end:
+                        time.sleep(.01)
+                if len(checks) == 3:
+                    self.p.write("race", "")
+                    time.sleep(.15)
+            return send(channel, op, **fields)
+
+        with mock.patch.object(client.Channel, "send", intercept):
+            result = self.invoke()
+        self.assertEqual(result["outcome"], "done")
+        self.assertEqual(len(checks), 3)
+        self.assertEqual([r[1] for r in self.rows[1:4]], ["busy", "safe", "note"])
+        self.assertFalse((self.p.root / "started_during_stop").exists())
+
+    def test_reservation_expires_after_stop_before_note_resume(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def classify(inst, log, code):
+    if inst["name"] == "x":
+        Path(inst["home"]).with_name("advance").touch()
+    return "other"
+
+
+export_session = export
+def export(inst, session):
+    if inst["name"] == "x":
+        log_event(inst, "export_context", inst["_call"]["log"], inst["_call"]["message"])
+    return export_session(inst, session)
+""", reserve_seconds=30)
+        now = selection.now
+
+        def clock():
+            return now() + timedelta(seconds=40) if (self.p.root / "advance").exists() else now()
+
+        with mock.patch.object(selection, "now", side_effect=clock):
+            result = self.invoke()
+        self.assertEqual(result["outcome"], "done")
+        self.assertEqual(result["hops"], ["x", "y"])
+        self.assertNotIn("note", [r[1] for r in self.rows])
+        self.assertIn("interrupted", self.rows[-1][-1])
+        events = [e["event"] for e in self.events]
+        self.assertNotIn("restart", events)
+        self.assertNotIn("note_requested", events)
+        started, = [e for e in self.events if e["event"] == "start" and e["instance"] == "x"]
+        self.assertIn(["x", "export_context", started["log"], self.job["message"]], self.rows)
+        first, second = [e["token"] for e in self.events if e["event"] == "reserved"]
+        self.assertNotEqual(first, second)
+        self.assertEqual([e["token"] for e in self.events if e["event"] == "reservation_expired"], [first])
+        self.assertEqual([e["token"] for e in self.events if e["event"] == "reservation_consumed"], [second])
+
+    def test_no_tools_requests_only_a_reply_and_supplies_inline_history(self):
+        self.configure({"x": {"live": True}, "y": {"clean": True}})
+        result = self.invoke(tools=False)
+        self.assertEqual(result["outcome"], "done")
+        note, = [r[-1] for r in self.rows if r[1] == "note"]
+        self.assertIn("as your only reply", note)
+        self.assertNotIn("file", note)
+        self.assertIn("old task", self.rows[-1][-1])
+        self.assertIn("handoff note:\nnote", self.rows[-1][-1])
+        self.assertNotIn("interrupted", self.rows[-1][-1])
+
+    def test_slow_resume_refusal_then_failed_clean_start_preserves_source_for_z(self):
+        self.configure({"x": {"live": True}, "y": {"slow_refusal": True, "start_failure": True}, "z": {}})
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "z"]))
+        self.assertEqual([r[1] for r in self.rows if r[0] == "y"],
+                         ["import", "resume", "export", "start", "export"])
+        self.assertIn("private progress", self.rows[-1][-1])
+        saved = self.machine.session(result["session"], {})
+        self.assertEqual([(h["from"], h["to"]) for h in saved["history"]], [("x", "z")])
+
+    def test_zero_exit_with_wrong_id_or_no_acknowledgment_does_not_commit_import(self):
+        self.configure({"x": {"classification": "limit"}, "y": {"start_failure": True}, "z": {}}, extra="""
+def resume(inst, model, session, message):
+    return launch(inst, "resume", "wrong" if inst["name"] == "y" else session, message)
+
+
+def opened(inst, session, log):
+    # Confirm the mismatched id, but neither a failed clean start on Y
+    # nor the zero-exit resume without evidence on Z.
+    return session in {"x-id", "wrong", "z-id"}
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "z"]))
+        self.assertEqual([r[0] for r in self.rows if r[1] == "start"], ["x", "y", "z"])
+        self.assertEqual([e["instance"] for e in self.events if e["event"] == "unconfirmed_session"], ["y", "z"])
+        saved = self.machine.session(result["session"], {})
+        self.assertEqual(saved["native"], "z-id")
+        self.assertEqual([(h["from"], h["to"]) for h in saved["history"]], [("x", "z")])
+
+    def test_rebound_source_uses_last_checkpoint_and_never_reads_new_home(self):
+        self.configure({"x": {}, "y": {}})
+        first = self.invoke(tools=False)
+        settings = self.p.home / "settings.json"
+        doc = json.loads(settings.read_text())
+        doc["agents"]["instances"]["x"]["home"] = str(self.p.write("other.json", "{}"))
+        settings.write_text(json.dumps(doc))
+        self.api = self.p.api("agents")
+        result = self.invoke(session=first["session"], tools=False, message="next question")
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["y"]))
+        self.assertEqual([r[0] for r in self.rows if r[1] == "export"], ["x"])
+        self.assertEqual(self.rows[-1][:2], ["y", "start"])
+        for text in ("old task", "private prompt", "initial input", "next question", "git status"):
+            self.assertIn(text, self.rows[-1][-1])
+        self.assertIn("history_unavailable", [e["event"] for e in self.events])
+
+    def test_recipient_account_change_before_import_never_exposes_history(self):
+        self.configure({"x": {"classification": "limit"}, "y": {"limits": {"remaining": .8, "account": "old"}},
+                        "z": {}}, extra="""
+real_export = export
+def export(inst, session):
+    if inst["name"] == "x":
+        Path(inst["home"]).with_name("y.json").write_text('{"limits":{"remaining":1,"account":"new"}}')
+    return real_export(inst, session)
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "z"]))
+        self.assertEqual([r[0] for r in self.rows if r[1] == "import"], ["z"])
+        self.assertEqual([e["instance"] for e in self.events if e["event"] == "reserved"], ["y", "z"])
+
+    def test_launch_reports_native_id_and_events_without_session_marker_files(self):
+        self.configure({"x": {}}, extra="""
+import os
+original = start
+def start(inst, model, call):
+    # Neither a diagnostic written directly to the descriptor nor an event
+    # larger than a pipe buffer may corrupt or stall the launch response.
+    os.write(1, b'private diagnostic\\n')
+    print("private warning", file=sys.stderr, flush=True)
+    root = inst["_api"].store("logs").path / "sessions"
+    markers = [p.suffix for p in root.glob("*/*") if p.suffix in (".host", ".ready", ".tmp")]
+    inst["_event"]("starting_cli", markers=markers, detail="a" * 70000)
+    return original(inst, model, call)
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]), result)
+        self.assertEqual([row[:3] for row in self.rows], [["x", "start", "x-id"]])
+        report, = [e for e in self.events if e["event"] == "starting_cli"]
+        self.assertEqual(report["markers"], [])
+        self.assertEqual(report["detail"], "a" * 70000)
+        started, = [e for e in self.events if e["event"] == "start"]
+        self.assertEqual(started["native"], "x-id")
+
+    def test_confirmed_progress_on_y_allows_recovered_x_to_take_over_once(self):
+        self.configure({"x": {"classification": "limit"}, "y": {"classification": "limit", "clean": True}}, extra="""
+real_export = export
+def export(inst, session):
+    path = real_export(inst, session)
+    if inst["name"] == "y":
+        path.write_text(json.dumps({"role": "assistant", "text": "Y changed the file"}))
+    elif session == "x-import":
+        return path.with_name("received.jsonl")
+    return path
+
+
+real_import = import_
+def import_(inst, history):
+    if inst["name"] == "x":
+        Path(inst["home"]).with_name("received.jsonl").write_text(Path(history).read_text())
+    return real_import(inst, history)
+
+
+def opened(inst, session, log):
+    if inst["name"] == "y":
+        root = Path(inst["home"]).parent
+        (root / "x.json").write_text('{"limits":{"remaining":1}}')
+        (root / "ack").touch()
+    return True
+""")
+        self.p.write("worker.py", WORKER + """
+if name == "y":
+    while not Path("ack").exists():
+        time.sleep(.025)
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "x"]), result)
+        self.assertEqual([(e["instance"], e["native"]) for e in self.events if e["event"] == "start"],
+                         [("x", "x-id"), ("y", "y-id"), ("x", "x-import")])
+        saved = self.machine.session(result["session"], {})
+        self.assertEqual([r["text"] for r in history.read(saved["archive"]["latest"]) if "text" in r],
+                         ["old task", "Y changed the file"])
+        self.assertIsNone(saved["archive"]["prefix"])
+        self.assertEqual([h["to"] for h in saved["history"]], ["y", "x"])
+
+    def test_clean_prefix_survives_next_call_and_failed_export_forces_clean_recovery(self):
+        self.configure({"x": {"classification": "limit"}, "y": {"clean": True}, "z": {}}, extra="""
+real_export = export
+def export(inst, session):
+    if data(inst).get("lost"):
+        raise OSError()
+    path = real_export(inst, session)
+    if inst["name"] == "y":
+        path.write_text(json.dumps({"role": "assistant", "text": "Y saved progress"}))
+    return path
+""")
+        first = self.invoke(tools=False)
+        self.assertEqual(first["hops"], ["x", "y"])
+        self.p.write("y.json", '{"classification":"limit","lost":true,"limits":{"remaining":0.8}}')
+        result = self.invoke(session=first["session"], tools=False, message="follow up")
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["y", "z"]))
+        self.assertEqual([row[1] for row in self.rows if row[0] == "z"], ["start"])
+        message = self.rows[-1][-1]
+        for text in ("old task", "Y saved progress", "follow up", "+work in progress"):
+            self.assertEqual(message.count(text), 1)
+        self.assertFalse(self.machine.session(first["session"], {})["archive"]["complete"])
+
+    def test_session_binding_during_reservation_shares_the_live_source_deadline(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+import os
+def session_binding(inst):
+    assert "_call" not in inst
+    root = Path(inst["home"]).parent
+    if inst["name"] == "y" and (root / "source.pid").exists():
+        (root / "binding.pid").write_text(str(os.getpid()))
+        time.sleep(20)
+        (root / "escaped").touch()
+    return inst["name"]
+""")
+        self.p.write("worker.py", "import os\nfrom pathlib import Path\n"
+                     'Path("source.pid").write_text(str(os.getpid()))\n' + WORKER)
+        result = self.invoke(timeout=4)
+        self.assertEqual((result["code"], result["outcome"]), (client.process.TIMEOUT_CODE, "failed"))
+        self.assertFalse((self.p.root / "escaped").exists())
+        for path in ("binding.pid", "source.pid"):
+            self.assertIsNone(client.process.birth(int((self.p.root / path).read_text())))
+
+    def test_blocking_health_during_reservation_does_not_leave_the_source_running(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+import os
+def health(inst):
+    root = Path(inst["home"]).parent
+    if inst["name"] == "y" and (root / "source.pid").exists():
+        (root / "health.pid").write_text(str(os.getpid()))
+        time.sleep(60)
+    return True
+""")
+        self.p.write("worker.py", "import os\nfrom pathlib import Path\n"
+                     'Path("source.pid").write_text(str(os.getpid()))\n' + WORKER)
+        result = self.invoke(timeout=4)
+        self.assertEqual((result["code"], result["outcome"]), (client.process.TIMEOUT_CODE, "failed"))
+        for path in ("health.pid", "source.pid"):
+            self.assertIsNone(client.process.birth(int((self.p.root / path).read_text())))
+
+    def test_adapter_hanging_between_spawn_and_return_cannot_escape_the_call(self):
+        self.configure({"x": {}}, extra="""
+original = start
+def start(inst, model, call):
+    proc, session = original(inst, model, call)
+    Path(inst["home"]).with_suffix(".pid").write_text(str(proc.pid))
+    time.sleep(60)
+    return proc, session
+""")
+        self.p.write("worker.py", "import time\ntime.sleep(60)\n")
+        result = self.invoke(timeout=3)
+        self.assertEqual(result["code"], client.process.TIMEOUT_CODE)
+        self.assertIsNone(client.process.birth(int((self.p.root / "x.pid").read_text())))
+
+    def test_blocking_notify_is_bounded_by_the_note_budget(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def notify(inst, session, command):
+    Path(command.split("file: ")[1].splitlines()[0]).write_text("partial note")
+    Path(inst["home"]).with_suffix(".pid").write_text(str(__import__("os").getpid()))
+    time.sleep(60)
+""", note_seconds=2)
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "y"))
+        self.assertIn("interrupted", self.rows[-1][-1])
+        self.assertIsNone(client.process.birth(int((self.p.root / "x.pid").read_text())))
+        self.assert_partial_note_discarded()
+        self.assertIn(["x", "safe"], self.rows)
+
+    def test_blocking_export_expires_the_call_and_releases_the_reservation(self):
+        self.configure({"x": {"classification": "limit"}, "y": {}}, extra="""
+def export(inst, session):
+    Path(inst["home"]).with_suffix(".pid").write_text(str(__import__("os").getpid()))
+    time.sleep(60)
+""")
+        result = self.invoke(timeout=4)
+        self.assertEqual((result["outcome"], result["code"]), ("failed", client.process.TIMEOUT_CODE))
+        self.assertNotIn("free_at", result)
+        self.assertIsNone(client.process.birth(int((self.p.root / "x.pid").read_text())))
+        self.assertEqual([r[0] for r in self.rows], ["x"])
+
+    def test_blocking_import_on_resume_obeys_the_original_call_deadline(self):
+        self.configure({"x": {}, "y": {}}, extra="""
+def import_(inst, history):
+    Path(inst["home"]).with_suffix(".pid").write_text(str(__import__("os").getpid()))
+    time.sleep(60)
+""", poll_seconds=1)
+        first = self.invoke()
+        self.p.write("x.json", '{"limits":{"remaining":0}}')
+        with mock.patch.object(selection, "now", return_value=selection.now() + timedelta(seconds=2)):
+            result = self.invoke(session=first["session"], timeout=4)
+        self.assertEqual((result["outcome"], result["code"]), ("failed", client.process.TIMEOUT_CODE))
+        self.assertIsNone(client.process.birth(int((self.p.root / "y.pid").read_text())))
+        self.assertEqual(self.machine.session(first["session"], {})["instance"], "x")
+        self.assertNotIn("free_at", result)
+
+    def test_note_deadline_stops_a_stuck_resume_before_launch_without_a_call_timeout(self):
+        self.check_stuck_note_launch(None)
+
+    def test_note_deadline_precedes_a_long_call_timeout_during_resume(self):
+        self.check_stuck_note_launch(30)
+
+    def check_stuck_note_launch(self, timeout):
+        self.configure({"x": {"live": True}, "y": {}}, note_seconds=2, extra="""
+import os
+original = resume
+def resume(inst, model, session, message):
+    if inst["name"] == "x":
+        root = Path(inst["home"]).parent
+        (root / "host.pid").write_text(str(os.getpid()))
+        Path(message.split("file: ")[1].splitlines()[0]).write_text("partial note")
+        time.sleep(15)
+        (root / "late").touch()
+    return original(inst, model, session, message)
+""")
+        result = self.invoke(timeout=timeout)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertFalse((self.p.root / "late").exists())
+        self.assertIsNone(client.process.birth(int((self.p.root / "host.pid").read_text())))
+        self.assertEqual([e["instance"] for e in self.events if e["event"] == "start"], ["x", "y"])
+        self.assertIn("interrupted", self.rows[-1][-1])
+        self.assertIn("note_timeout", [e["event"] for e in self.events])
+        self.assert_partial_note_discarded()
+
+    def test_resume_hung_after_spawn_waits_for_the_running_tool(self):
+        self.configure({"x": {"live": True, "note_limit": True}, "y": {}}, note_seconds=2, extra="""
+original = resume
+def resume(inst, model, session, message):
+    child = original(inst, model, session, message)
+    if inst["name"] == "x":
+        time.sleep(20)
+    return child
+
+
+def safe_point(inst, session):
+    root = Path(inst["home"]).parent
+    if (root / "editing").exists():
+        (root / "observed_busy").touch()
+        return False
+    return True
+""")
+        self.p.write("worker.py", WORKER + """
+if mode == "note":
+    Path("editing").touch()
+    with Path("tracked").open("w") as out:
+        out.write("start")
+        out.flush()
+        while not Path("observed_busy").exists():
+            time.sleep(.025)
+        out.write(" finish")
+    Path("editing").unlink()
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertIn("note_timeout", [e["event"] for e in self.events])
+        self.assertEqual((self.p.root / "tracked").read_text(), "start finish")
+        self.assert_partial_note_discarded()
+
+    def test_note_resume_finishes_a_busy_tool_even_after_the_note_deadline(self):
+        self.configure({"x": {"live": True, "note_limit": True}, "y": {}}, note_seconds=2, extra="""
+real_safe = safe_point
+def safe_point(inst, session):
+    root = Path(inst["home"]).parent
+    if (root / "editing").exists() and not (root / "saved").exists():
+        (root / "observed_busy").touch()
+        return False
+    return real_safe(inst, session)
+""")
+        self.p.write("worker.py", WORKER + """
+if mode == "note":
+    Path("editing").touch()
+    with Path("tracked").open("w") as out:
+        out.write("start")
+        out.flush()
+        while not Path("observed_busy").exists():
+            time.sleep(.025)
+        out.write(" finish")
+    Path("saved").touch()
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertEqual((self.p.root / "tracked").read_text(), "start finish")
+        self.assertIn("interrupted", self.rows[-1][-1])
+        self.assertIn("note_timeout", [e["event"] for e in self.events])
+        self.assert_partial_note_discarded()
+
+    def test_unmarked_answer_to_live_notification_is_the_original_result(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def notify(inst, session, command):
+    log_event(inst, "notify", command)
+    Path(inst["home"]).with_name("stop").touch()
+""")
+        result = self.invoke(tools=False)
+        self.assertEqual((result["outcome"], result["reply"], result["hops"]), ("done", "start", ["x"]))
+        self.assertIn("HANDOFF-", self.rows[-1][-1])
+        self.assertIn("note_unacknowledged", [e["event"] for e in self.events])
+        self.assertFalse(any(row[0] == "y" for row in self.rows))
+
+    def test_transient_opened_error_does_not_cut_a_tool_write_or_hide_final_progress(self):
+        self.configure({"x": {"classification": "limit"}, "y": {"classification": "limit"}, "z": {}}, extra="""
+def opened(inst, session, log):
+    if inst["name"] == "y":
+        root = Path(inst["home"]).parent
+        if not (root / "observed").exists():
+            (root / "observed").touch()
+            raise OSError("transient read failure")
+        return (root / "saved").exists()
+    return True
+
+
+original = export
+def export(inst, session):
+    path = original(inst, session)
+    if inst["name"] == "y":
+        with path.open("a") as out:
+            print(json.dumps({"role": "assistant", "text": path.with_name("tracked").read_text()}), file=out)
+    return path
+""")
+        self.p.write("worker.py", WORKER + """
+if name == "y":
+    Path("x.json").write_text('{"limits":{"remaining":0}}')
+    with Path("tracked").open("w") as out:
+        out.write("start")
+        out.flush()
+        while not Path("observed").exists():
+            time.sleep(.025)
+        out.write(" finish")
+    Path("saved").touch()
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "z"]))
+        self.assertEqual([e["instance"] for e in self.events if e["event"] == "observation_failed"], ["y"])
+        self.assertEqual(self.rows[-2][:2], ["z", "import"])
+        self.assertEqual(self.rows[-2][-1][-1]["text"], "start finish")
+
+    def test_fast_opened_limit_exports_the_recipient_work_to_the_next_agent(self):
+        self.check_opened_failure("limit", False)
+
+    def test_polled_opened_limit_exports_the_same_recipient_work(self):
+        self.check_opened_failure("limit", True)
+
+    def test_fast_opened_network_exports_the_recipient_work_to_the_next_agent(self):
+        self.check_opened_failure("network", False)
+
+    def test_polled_opened_network_exports_the_same_recipient_work(self):
+        self.check_opened_failure("network", True)
+
+    def check_opened_failure(self, failure, wait_for_poll):
+        reset = selection.retry_time(selection.now(), 3600)
+        self.configure({"x": {"classification": {"kind": "limit", "resets_at": reset}},
+                        "y": {"classification": failure, "pause": wait_for_poll}, "z": {}}, network_retries=0,
+                       extra="""
+def opened(inst, session, log):
+    if inst["name"] != "y":
+        return True
+    if "processed" in Path(log).read_text():
+        Path(inst["home"]).with_name("observed").touch()
+        return session == "y-import"
+    return False
+
+
+original = export
+def export(inst, session):
+    path = original(inst, session)
+    if inst["name"] == "y":
+        with path.open("a") as out:
+            print(json.dumps({"role":"assistant","text":"processed by Y"}), file=out)
+    return path
+""")
+        self.p.write("worker.py", WORKER + """
+if name == "y":
+    print("processed", flush=True)
+    if config["pause"]:
+        while not Path("observed").exists():
+            time.sleep(.025)
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "z"]))
+        self.assertEqual([r[0] for r in self.rows if r[1] == "export"], ["x", "y"])
+        self.assertEqual(self.rows[-2][:2], ["z", "import"])
+        self.assertEqual(self.rows[-2][2][-1]["text"], "processed by Y")
+        self.assertEqual([h["to"] for h in self.machine.session(result["session"], {})["history"]], ["y", "z"])
+
+    def test_minimal_recipient_with_visible_work_is_watched_before_exit(self):
+        reset = selection.retry_time(selection.now(), 3600)
+        self.configure({"x": {"classification": {"kind": "limit", "resets_at": reset}},
+                        "y": {"live": True}, "z": {}}, extra="""
+original = export
+def export(inst, session):
+    path = original(inst, session)
+    if inst["name"] == "y":
+        with path.open("a") as out:
+            print(json.dumps({"role":"assistant","text":"new work"}), file=out)
+    return path
+
+
+del observed_limits
+def limits(inst):
+    if inst["name"] == "y" and Path(inst["home"]).with_name("working").exists():
+        return {"remaining": .01}
+    return data(inst)["limits"]
+""", active_poll_seconds=1)
+        self.p.write("worker.py", WORKER + """
+if name == "y" and mode == "resume":
+    Path("working").touch()
+    time.sleep(30)
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "z"]))
+        self.assertEqual([row[0] for row in self.rows if row[1] == "note"], ["y"])
+        self.assertIn("private progress", self.rows[-1][-1])
+
+    def test_two_network_failures_exhaust_one_round_even_with_no_timeout(self):
+        self.configure({"x": {"classification": "network"}, "y": {"classification": "network"}},
+                       network_retries=1, extra="""
+def opened(inst, session, log):
+    return True
+
+
+original = launch
+def launch(inst, mode, native, message):
+    trace = Path(inst["home"]).with_name("trace")
+    if trace.exists() and len(trace.read_text().splitlines()) > 10:
+        raise RuntimeError("unbounded retries")
+    return original(inst, mode, native, message)
+""")
+        result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"]), ("limited_wait", ["x", "y"]))
+        self.assertGreater(selection.timestamp(result["free_at"]), selection.now())
+        self.assertEqual([e["instance"] for e in self.events if e["event"] == "classification"], ["x", "x", "y", "y"])
+        self.assertEqual((result["reason"], result["network_retries"]), ("network", 2))
+
+    def test_network_source_becomes_eligible_after_real_progress_on_y(self):
+        self.configure({"x": {"classification": "network"}, "y": {"classification": "limit"}},
+                       network_retries=0, extra="""
+def opened(inst, session, log):
+    return True
+
+
+original = export
+def export(inst, session):
+    path = original(inst, session)
+    if inst["name"] == "y":
+        Path(inst["home"]).with_name("x.json").write_text('{"limits":{"remaining":1}}')
+        with path.open("a") as out:
+            print(json.dumps({"role":"assistant","text":"completed a step"}), file=out)
+    return path
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "x"]))
+        self.assertEqual(self.rows[-2][2][-1]["text"], "completed a step")
+
+    def test_partial_history_keeps_checkpoint_and_new_turns_but_requires_clean_start(self):
+        self.configure({"x": {}, "y": {}}, extra=r"""
+original = export
+def export(inst, session):
+    path = original(inst, session)
+    if data(inst).get("corrupt"):
+        path.write_text('{broken\n{"role":"assistant","text":"new valid answer"}\n'
+                        '{"role":"reasoning","text":"hidden"}\n{"role":"user"')
+    return path
+""")
+        first = self.invoke(tools=False)
+        self.p.write("x.json", '{"classification":"limit","corrupt":true,"limits":{"remaining":0.8}}')
+        result = self.invoke(session=first["session"], tools=False, message="follow up")
+        self.assertEqual(result["outcome"], "done")
+        self.assertEqual(self.rows[-1][:2], ["y", "start"])
+        self.assertNotIn("import", [row[1] for row in self.rows])
+        for text in ("old task", "new valid answer", "private prompt", "initial input", "+work in progress"):
+            self.assertIn(text, self.rows[-1][-1])
+        self.assertNotIn("hidden", self.rows[-1][-1])
+        exported = next(e for e in self.events if e["event"] == "export")
+        self.assertFalse(exported["complete"])
+        self.assertGreaterEqual(exported["skipped"], 2)
+
+    def test_failed_publication_reselects_with_the_original_packet_and_no_stale_lease(self):
+        self.configure({"x": {"classification": "limit"}, "y": {}, "z": {}}, extra="""
+real_import = import_
+def import_(inst, history):
+    if inst["name"] == "y":
+        inst["_publication"] = "../outside"
+        Path(inst["_stage_dir"]).joinpath("native.jsonl").write_text("private")
+    return real_import(inst, history)
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "z"]))
+        self.assertFalse((self.p.root / "outside").exists())
+        self.assertEqual([r[0] for r in self.rows if r[1] == "import"], ["y", "z"])
+        self.assertEqual([e["instance"] for e in self.events if e["event"] == "target_lost"], ["y"])
+        self.assertEqual([h["to"] for h in self.machine.session(result["session"], {})["history"]], ["z"])
+
+    def test_limit_with_no_eligible_target_never_requests_a_note_and_resumes_after_reset(self):
+        reset = (selection.now() + timedelta(hours=1)).isoformat()
+        self.configure({"x": {"classification": {"kind": "limit", "resets_at": reset}}, "wrong": {}})
+        first = self.invoke()
+        self.assertEqual((first["outcome"], first["free_at"], first["hops"]), ("limited_wait", reset, ["x"]))
+        self.assertEqual([r[1] for r in self.rows], ["start", "export"])
+        self.assertFalse(self.machine.session(first["session"], {}).get("transfer"))
+        self.assertNotIn("note_requested", [e["event"] for e in self.events])
+        self.p.write("x.json", '{"limits":{"remaining":1}}')
+        with mock.patch.object(selection, "now", return_value=selection.now() + timedelta(hours=2)):
+            again = self.invoke(session=first["session"], message="continue")
+        self.assertEqual((again["outcome"], again["session"]), ("done", first["session"]))
+        self.assertEqual(self.rows[-1], ["x", "resume", "x-id", "continue"])
+
+    def test_lone_live_agent_can_finish_below_threshold_without_a_note(self):
+        self.configure({"x": {"live": True}})
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            call = pool.submit(client.call, self.job, api=self.api)
+            try:
+                end = time.monotonic() + 8
+                while time.monotonic() < end:
+                    events = self.machine.journal(None, None, 1)
+                    if sum(e["event"] == "selection" for e in events) >= 2:
+                        break
+                    time.sleep(.05)
+                else:
+                    self.fail("no search for a successor at the threshold")
+                self.assertFalse(call.done())
+            finally:
+                self.p.write("stop", "")
+            result = call.result()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))
+        self.assertNotIn("note_requested", [e["event"] for e in self.machine.journal(None, None, 1)])
+
+    def test_limit_before_reservation_transfers_history_without_restarting_source(self):
+        self.configure({"x": {"classification": "limit"}, "y": {}})
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertEqual([r[1] for r in self.rows], ["start", "export", "import", "resume"])
+        self.assertIn("interrupted", self.rows[-1][-1])
+        events = [e["event"] for e in self.events]
+        self.assertLess(events.index("classification"), events.index("reserved"))
+        self.assertNotIn("note_requested", events)
+
+    def test_source_hits_limit_after_reservation_while_a_tool_is_running(self):
+        self.configure({"x": {"live": True, "classification": "limit"}, "y": {}}, extra="""
+def safe_point(inst, session):
+    log_event(inst, "tool_running")
+    Path(inst["home"]).with_name("stop").touch()
+    return False
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertIn("tool_running", [r[1] for r in self.rows])
+        events = [e["event"] for e in self.events]
+        self.assertLess(events.index("reserved"), events.index("exit"))
+        self.assertEqual(events.count("reserved"), 1)
+        self.assertNotIn("note_requested", events)
+        self.assertEqual(next(e["kind"] for e in self.events if e["event"] == "classification"), "limit")
+        self.assertIn("interrupted", self.rows[-1][-1])
+
+    def test_live_reservation_precedes_safe_stop_and_note_only_resume(self):
+        self.configure({"x": {"live": True}, "wrong": {}, "y": {}})
+        self.p.write("x.busy", "")
+        result = self.invoke()
+        self.assertEqual((result["hops"], result["outcome"]), (["x", "y"], "done"))
+        self.assertEqual([r[1] for r in self.rows], ["start", "busy", "safe", "note", "export", "import", "resume"])
+        self.assertNotIn("initial input", self.rows[3][-1])
+        self.assertEqual(self.rows[3][2], "x-id")
+        self.assertEqual(self.rows[-1][2], "y-import")
+        self.assertIn("private progress", self.rows[-1][-1])
+        turns = self.rows[-2][2]
+        self.assertEqual([t["role"] for t in turns], ["user", "tool_result", "note"])
+        self.assertEqual((turns[1]["output"], turns[1]["cut"]), ("1234", True))
+        events = [e["event"] for e in self.events]
+        self.assertLess(events.index("reserved"), events.index("note_requested"))
+        self.assertLess(events.index("note_requested"), events.index("reservation_consumed"))
+        saved = self.machine.session(result["session"], {})
+        self.assertEqual([(h["from"], h["to"]) for h in saved["history"]], [("x", "y")])
+        self.assertEqual(saved["native"], "y-import")
+        self.assertEqual(Path(result["log"]).read_text().strip(), "resume")
+
+    def test_stream_keeps_one_echo_session_and_reports_spend_and_reply_across_hops(self):
+        self.configure({"x": {"classification": "limit", "spend": {"input": 5, "cost": None}},
+                        "y": {"spend": {"input": 7, "cost": .25}}})
+        job = dict(self.job, job="tool", tools=True)
+        response = self.p.run("agents", "call", "--stream", "--config", "-", input=json.dumps(job))
+        self.assertEqual(response.returncode, 0, response.stderr)
+        first, second, result = [json.loads(line) for line in response.stdout.splitlines()]
+        self.assertEqual([first["instance"], second["instance"]], ["x", "y"])
+        self.assertEqual([first["session"], second["session"]], [result["session"]] * 2)
+        self.assertEqual(result["hops"], ["x", "y"])
+        self.assertNotEqual(first["log"], second["log"])
+        self.assertEqual((result["log"], result["reply"]), (second["log"], "resume"))
+        self.assertEqual(result["spend"], {"input": 12, "cost": .25})
+
+    def test_clean_recovery_shows_a_preexisting_edit_reverted_by_x(self):
+        self.configure({"x": {"classification": "limit"}, "y": {"clean": True}})
+        self.p.write("tracked", "preexisting")
+        self.p.write("worker.py", WORKER.replace("work in progress", "baseline"))
+        result = self.invoke()
+        self.assertEqual(result["outcome"], "done")
+        initial, current = self.rows[-1][-1].split("Git diff from initial HEAD:")
+        self.assertIn("+preexisting", initial)
+        self.assertIn("-baseline", initial)
+        self.assertEqual(current.strip(), "(no tracked changes)")
+
+    def test_clean_recovery_does_not_apply_the_old_head_to_another_worktree(self):
+        self.configure({"x": {}, "y": {"clean": True}})
+        first = self.invoke()
+        other = self.p.tmp / "other-tree"
+        self.p.git("init", str(other))
+        (other / "worker.py").write_text(WORKER)
+        for name in ("x", "y"):
+            (other / (name + ".json")).write_text("{}")
+        self.p.write("x.json", '{"classification":"limit","limits":{"remaining":0.9}}')
+        result = self.invoke(session=first["session"], cwd=str(other))
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertIn("Different working copy", self.rows[-1][-1])
+        self.assertNotIn("Git diff from initial HEAD", self.rows[-1][-1])
+        self.assertIn("worktree_changed", [e["event"] for e in self.events])
+
+    def test_live_notify_and_failed_import_recover_original_input_history_and_diff(self):
+        self.configure({"x": {"live": True}, "y": {"reject": True}}, extra="""
+def notify(inst, session, text):
+    log_event(inst, "notify", session)
+    Path(text.split("file: ")[1].splitlines()[0]).write_text("private progress")
+    (Path(inst["home"]).parent / "stop").touch()
+""")
+        result = self.invoke()
+        self.assertEqual((result["hops"], result["outcome"]), (["x", "y"], "done"))
+        self.assertEqual([r[1] for r in self.rows], ["start", "notify", "export", "import", "start"])
+        message = self.rows[-1][-1]
+        for text in ("private progress", "private prompt", "initial input", "+work in progress", "git status"):
+            self.assertIn(text, message)
+        saved = next(e["path"] for e in self.events if e["event"] == "export")
+        self.assertIn(saved, message)
+        self.assertNotIn("hidden", Path(saved).read_text())
+
+    def test_network_retries_then_proceeds_without_a_note_across_a_second_limit(self):
+        self.configure({"x": {"classification": "network"}, "y": {"classification": "limit"},
+                        "z": {"clean": True}}, network_retries=2, extra="""
+def health(inst):
+    print("private probe warning", file=sys.stderr, flush=True)
+    return data(inst).get("healthy", True)
+
+
+def opened(inst, session, log):
+    print("private hook warning", file=sys.stderr, flush=True)
+    return inst["name"] != "y" and Path(log).read_text().strip() in ("start", "resume")
+""")
+        result = self.invoke(tools=False)
+        self.assertEqual(result["outcome"], "done", result)
+        self.assertEqual((result["hops"], result["reply"]), (["x", "y", "z"], "start"))
+        self.assertEqual(result["network_retries"], 2)
+        self.assertNotIn("reason", result)
+        self.assertEqual([r[1] for r in self.rows[:3]], ["start", "resume", "resume"])
+        launches = [row[:3] for row in self.rows if row[1] in ("start", "resume")]
+        self.assertEqual(launches, [["x", "start", "x-id"], ["x", "resume", "x-id"], ["x", "resume", "x-id"],
+                                    ["y", "resume", "y-import"], ["z", "start", "z-id"]])
+        self.assertEqual([e["reason"] for e in self.events if e["event"] == "restart"], ["network", "network"])
+        for retry in self.rows[1:3]:
+            self.assertIn("continue the accepted request", retry[-1])
+            self.assertNotIn("initial input", retry[-1])
+        self.assertEqual([e["kind"] for e in self.events if e["event"] == "classification"],
+                         ["network", "network", "network", "limit", "other"])
+        self.assertFalse(any(r[1] == "note" for r in self.rows))
+        self.assertFalse(any(e["event"] == "note_requested" for e in self.events))
+        self.assertIn("old task", self.rows[-1][-1])
+        self.assertIn("interrupted", self.rows[-1][-1])
+        self.assertIn("initial input", self.rows[-1][-1])
+
+    def assert_partial_note_discarded(self):
+        note, = [e for e in self.events if e["event"] == "note_finished"]
+        self.assertFalse(note["written"])
+        self.assertNotIn("partial note", json.dumps(self.rows))
+        for event in self.events:
+            if event["event"] == "export":
+                self.assertNotIn("partial note", Path(event["path"]).read_text())
+            if event["event"] == "note_requested":
+                self.assertFalse(Path(event["path"]).exists())
+
+    def test_ignored_note_times_out_and_target_recovers(self):
+        self.configure({"x": {"live": True, "ignore": True}, "y": {}}, note_seconds=1)
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "y"))
+        self.assertIn("interrupted", self.rows[-1][-1])
+        self.assertIn("note_timeout", [e["event"] for e in self.events])
+        self.assert_partial_note_discarded()
+
+    def test_limit_during_note_recovers_on_target(self):
+        self.configure({"x": {"live": True, "note_limit": True}, "y": {}})
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "y"))
+        self.assertIn("interrupted", self.rows[-1][-1])
+        self.assertTrue(self.machine.snapshot()["limits"]["x"]["exhausted"])
+        self.assert_partial_note_discarded()
+
+    def test_target_disappears_or_cannot_launch_and_selection_reuses_the_note(self):
+        self.configure({"x": {"live": True}, "y": {"disappear": True},
+                        "z": {"broken": True}, "last": {}})
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "last"))
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+        self.assertIn("private progress", self.rows[-1][-1])
+        self.assertEqual([e["instance"] for e in self.events if e["event"] == "reserved"], ["y", "z", "last"])
+        self.assertEqual(self.machine.session(result["session"], {})["history"][0]["to"], "last")
+
+    def test_loss_of_quota_during_import_preserves_note_across_a_wait(self):
+        self.configure({"x": {"live": True}, "y": {"lost_quota": True}}, poll_seconds=1)
+        first = self.invoke()
+        self.assertEqual((first["outcome"], first["hops"]), ("limited_wait", ["x"]))
+        saved = self.machine.session(first["session"], {})
+        self.assertEqual(saved["instance"], "x")
+        self.assertEqual(Path(saved["transfer"]["note"]).read_text(), "private progress")
+        self.assertEqual(self.machine.snapshot()["limits"]["y"]["remaining"], 0)
+        polls = self.p.root / "y.poll"
+        previous = polls.read_text().splitlines()
+        self.p.write("y.json", '{"limits":{"remaining":1}}')
+        with mock.patch.object(selection, "now", return_value=selection.now() + timedelta(seconds=2)):
+            self.p.write("x.json", '{"limits":{"remaining":0}}')
+            result = self.invoke(session=first["session"], message="next request")
+        self.assertEqual((result["outcome"], result["session"], result["hops"]), ("done", first["session"], ["y"]))
+        self.assertIn("private progress", self.rows[-1][-1])
+        self.assertIn("next request", self.rows[-1][-1])
+        self.assertGreater(len(polls.read_text().splitlines()), len(previous))
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+
+    def test_same_type_migration_keeps_the_native_session_and_skips_import(self):
+        self.configure({"x": {"classification": "limit"}, "y": {}}, extra="""
+def migrate(source, target, session):
+    log_event(target, "migrate", source["name"], session)
+    return "copied-session"
+""")
+        settings = self.p.home / "settings.json"
+        doc = json.loads(settings.read_text())
+        doc["agents"]["instances"]["y"]["type"] = "x"
+        del doc["agents"]["models"]["m"]["runs_on"]["y"]
+        settings.write_text(json.dumps(doc))
+        self.api = self.p.api("agents")
+        result = self.invoke()
+        self.assertEqual(result["outcome"], "done")
+        self.assertEqual(self.rows[-2], ["y", "migrate", "x", "x-id"])
+        self.assertEqual(self.rows[-1][1:3], ["resume", "copied-session"])
+        self.assertNotIn("import", [row[1] for row in self.rows])
+
+    def test_offline_active_poll_reserves_before_interrupting_a_live_source(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def limits(inst):
+    if inst["name"] == "x" and Path(inst["home"]).with_name("tracked").read_text() != "baseline":
+        return {"remaining": .01}
+    return data(inst)["limits"]
+
+
+def observed_limits(inst, log):
+    return None
+""", active_poll_seconds=1)
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertIn("private progress", self.rows[-1][-1])
+
+    def test_source_can_no_longer_export_after_writing_its_note(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+real_export = export
+def export(inst, session):
+    if inst["name"] == "x":
+        raise RuntimeError("private quota error")
+    return real_export(inst, session)
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertEqual(self.rows[-1][:2], ["y", "start"])
+        for text in ("private progress", "private prompt", "initial input", "+work in progress"):
+            self.assertIn(text, self.rows[-1][-1])
+        self.assertIn("export_failed", [e["event"] for e in self.events])
+        self.assertNotIn("import", [r[1] for r in self.rows])
+
+    def test_recipient_loses_quota_during_export_and_reselection_respects_both_tags(self):
+        self.configure({"x": {"live": True}, "wrong": {}, "low": {}, "y": {}, "z": {}}, extra="""
+original_export = export
+def export(inst, session):
+    Path(inst["home"]).with_name("y.json").write_text('{"limits":{"remaining":0}}')
+    return original_export(inst, session)
+""")
+        settings = self.p.home / "settings.json"
+        doc = json.loads(settings.read_text())
+        models = doc["agents"]["models"]
+        models["small"] = {"tags": ["low"], "priority": 1, "runs_on": {"low": models["m"]["runs_on"].pop("low")}}
+        settings.write_text(json.dumps(doc))
+        self.api = self.p.api("agents")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"], result["model"]), ("done", ["x", "z"], "m"))
+        self.assertEqual([e["instance"] for e in self.events if e["event"] == "reserved"], ["y", "z"])
+        for event in self.events:
+            if event["event"] == "selection":
+                for row in event["candidates"]:
+                    self.assertIn(row["instance"], ("x", "y", "z"))
+                    self.assertEqual(row["model"], "m")
+        self.assertEqual([r[0] for r in self.rows if r[1] in ("start", "resume")], ["x", "z"])
+        self.assertEqual([r[0] for r in self.rows if r[1] == "import"], ["z"])
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+        self.assertIn("private progress", self.rows[-1][-1])
+
+    def test_init_then_limit_without_the_command_preserves_the_pending_note(self):
+        self.check_init_then_limit(False)
+
+    def test_short_first_export_after_init_recovers_the_full_packet_with_a_clean_start(self):
+        self.check_init_then_limit(True)
+
+    def check_init_then_limit(self, truncate):
+        self.configure({"x": {"live": True}, "y": {"classification": "limit", "truncate": truncate},
+                        "z": {}}, extra="""
+def opened(inst, session, log):
+    if inst["name"] == "y":
+        Path(inst["home"]).with_name("x.json").write_text('{"limits":{"remaining":0}}')
+    return True
+
+
+original = export
+def export(inst, session):
+    path = original(inst, session)
+    if data(inst).get("truncate"):
+        path.write_text(path.read_text().splitlines()[0])
+    return path
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "z"]))
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+        self.assertIn("private progress", self.rows[-1][-1])
+        exported, = [e for e in self.events if e["event"] == "export" and e["instance"] == "y"]
+        self.assertEqual(exported["complete"], not truncate)
+        self.assertTrue(exported["note"])
+        turns = list(history.read(exported["path"]))
+        self.assertEqual([r["role"] for r in turns], ["user", "tool_result", "note"])
+        self.assertEqual(turns[-1]["text"], "private progress")
+        if truncate:
+            self.assertEqual([r[1] for r in self.rows if r[0] == "z"], ["start"])
+            for text in ("initial input", "+work in progress", exported["path"]):
+                self.assertIn(text, self.rows[-1][-1])
+        else:
+            self.assertEqual(self.rows[-2], ["z", "import", turns])
+            self.assertEqual(self.rows[-1][:3], ["z", "resume", "z-import"])
+        saved = self.machine.session(result["session"], {})
+        self.assertEqual([h["to"] for h in saved["history"]], ["y", "z"])
+
+    def test_persisted_user_command_acknowledges_delivery_of_the_note(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+real_resume = resume
+def resume(inst, model, session, message):
+    if inst["name"] == "y":
+        Path(inst["home"]).with_suffix(".command").write_text(message)
+    return real_resume(inst, model, session, message)
+
+
+real_export = export
+def export(inst, session):
+    path = real_export(inst, session)
+    if inst["name"] == "y":
+        with path.open("a") as out:
+            print(json.dumps({"role": "user", "text": path.with_suffix(".command").read_text()}), file=out)
+    return path
+""")
+        result = self.invoke()
+        self.assertEqual(result["outcome"], "done")
+        archive = self.machine.session(result["session"], {})["archive"]
+        self.assertIsNone(archive["pending_note"])
+        self.assertEqual(Path(archive["latest"]).read_text().count("private progress"), 1)
+
+    def test_recipient_hits_limit_at_start_and_next_recipient_gets_the_same_note(self):
+        self.configure({"x": {"live": True}, "y": {"classification": "limit"}, "z": {}}, extra="""
+def opened(inst, session, log):
+    return inst["name"] != "y"
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "z"]))
+        self.assertEqual([r[0] for r in self.rows if r[1] == "export"], ["x"])
+        self.assertEqual([r[0] for r in self.rows if r[1] == "resume"], ["y", "z"])
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+        self.assertIn("private progress", self.rows[-1][-1])
+        self.assertTrue(self.machine.snapshot()["limits"]["y"]["exhausted"])
+        session = self.machine.session(result["session"], {})
+        self.assertEqual([(h["from"], h["to"]) for h in session["history"]], [("x", "z")])
+
+    def test_exactly_one_active_owner_through_note_export_import_and_start(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def pause(inst, stage):
+    root = Path(inst["home"]).parent
+    (root / stage).touch()
+    deadline = time.monotonic() + 10
+    while not (root / (stage + ".go")).exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError(stage)
+        time.sleep(.025)
+
+
+real_resume, real_export, real_import = resume, export, import_
+
+
+def safe_point(inst, session):
+    pause(inst, "reserved")
+    return True
+
+
+def resume(inst, model, session, message):
+    pause(inst, "note" if inst["name"] == "x" else "starting")
+    return real_resume(inst, model, session, message)
+
+
+def export(inst, session):
+    pause(inst, "exporting")
+    return real_export(inst, session)
+
+
+def import_(inst, history):
+    pause(inst, "importing")
+    return real_import(inst, history)
+""")
+        self.p.write("worker.py", WORKER + """
+if name == "y":
+    Path("running").touch()
+    while not Path("running.go").exists():
+        time.sleep(.025)
+""")
+        stages = ["reserved", "note", "exporting", "importing", "starting", "running"]
+        sid = None
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            call = pool.submit(client.call, dict(self.job, timeout=30), api=self.api)
+            try:
+                for stage in stages:
+                    deadline = time.monotonic() + 8
+                    while not (self.p.root / stage).exists():
+                        if call.done() or time.monotonic() >= deadline:
+                            self.fail(f"handoff did not reach {stage}")
+                        time.sleep(.025)
+                    state = self.machine.snapshot()
+                    owner, = state["active"].values()
+                    sid = sid or owner["session"]
+                    self.assertEqual(owner["session"], sid)
+                    pending = stage not in ("starting", "running")
+                    self.assertEqual(owner["instance"], "x" if pending else "y", stage)
+                    self.assertEqual(list(state["reservations"]), ["y"] if pending else [], stage)
+                    if pending:
+                        self.assertEqual(state["reservations"]["y"]["session"], sid)
+                        self.assertEqual(self.machine.session(sid, {})["instance"], "x")
+                    if stage in ("exporting", "running"):
+                        rival = client.call(dict(self.job, session=sid, message="concurrent resume"), api=self.api)
+                        self.assertEqual((rival["outcome"], rival["hops"]), ("no_candidate", []))
+                        self.assertEqual(list(self.machine.snapshot()["active"]), list(state["active"]))
+                    (self.p.root / (stage + ".go")).touch()
+            finally:
+                for stage in stages:
+                    (self.p.root / (stage + ".go")).touch()
+                (self.p.root / "stop").touch()
+            result = call.result()
+        self.assertEqual((result["outcome"], result["session"], result["hops"]), ("done", sid, ["x", "y"]))
+        self.assertEqual(self.machine.session(sid, {})["instance"], "y")
+        self.assertFalse(self.machine.snapshot()["active"])
+        self.assertFalse(self.machine.snapshot()["reservations"])
+
+    def test_clock_rollback_during_import_requires_fresh_authority_without_a_second_note(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+real_import = import_
+def import_(inst, history):
+    Path(inst["home"]).with_name("rollback").touch()
+    return real_import(inst, history)
+""")
+        marker = self.p.root / "rollback"
+        now = selection.now
+
+        def clock():
+            return now() - timedelta(hours=1) if marker.exists() else now()
+
+        with mock.patch.object(selection, "now", side_effect=clock):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        first, second = [e for e in self.events if e["event"] == "reserved"]
+        self.assertNotEqual(first["token"], second["token"])
+        self.assertLess(selection.timestamp(second["at"]), selection.timestamp(first["at"]))
+        self.assertEqual([e["token"] for e in self.events if e["event"] == "reservation_expired"], [first["token"]])
+        self.assertEqual([e["event"] for e in self.events if e["event"] in
+                          ("reserved", "recipient_checked", "transferred", "reservation_expired", "reservation_consumed")],
+                         ["reserved", "recipient_checked", "transferred", "reservation_expired",
+                          "reserved", "recipient_checked", "transferred", "reservation_consumed"])
+        first_import, second_import = [r for r in self.rows if r[1] == "import"]
+        self.assertEqual(first_import, second_import)
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+        self.assertEqual(sum(r[1] == "resume" for r in self.rows), 1)
+        self.assertIn("private progress", self.rows[-1][-1])
+
+    def test_expired_reservation_during_export_cannot_authorize_launch(self):
+        self.configure({"x": {"live": True}, "y": {}, "z": {}}, extra="""
+real_export = export
+def export(inst, session):
+    path = real_export(inst, session)
+    Path(inst["home"]).with_name("exported").touch()
+    return path
+""", reserve_seconds=30)
+        now = selection.now
+
+        def clock():
+            return now() + timedelta(seconds=40) if (self.p.root / "exported").exists() else now()
+
+        with mock.patch.object(selection, "now", side_effect=clock):
+            result = self.invoke()
+        self.assertEqual(result["outcome"], "done")
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+        self.assertIn("private progress", self.rows[-1][-1])
+        self.assertIn("reservation_expired", [e["event"] for e in self.events])
+        first, second = [e for e in self.events if e["event"] == "reserved"]
+        self.assertNotEqual(first["token"], second["token"])
+        self.assertEqual([e["token"] for e in self.events if e["event"] == "reservation_expired"], [first["token"]])
+        self.assertEqual(sum(r[1] == "import" for r in self.rows), 1)
+
+
 class Broker(TestCase):
     tags = ("cpu-low", "disk-low")
 
     def setUp(self):
         self.p = self.project(units=["runner"])
-        self.other = self.project(units=["runner"])
         self.api = self.p.api("agents")
         self.machine = client.Machine(self.api)
         self.job = {"task": 7, "model_tag": "high", "prompt_file": str(self.p.write("prompt", "private text")),
@@ -1234,6 +2575,18 @@ while not Path('release').exists():
 print('done')
 """)
         adapter = self.p.write("adapter.py", CUSTOM + f"""
+initial_limits = limits
+def limits(inst):
+    initial = initial_limits(inst)
+    try:
+        return json.loads(Path(inst["home"]).with_suffix(".quota").read_bytes())
+    except FileNotFoundError:
+        return initial
+
+
+def safe_point(inst, session):
+    return False  # The worker is waiting for its tool.
+
 def start(inst, model, call):
     with open(call["log"], "w") as stream:
         return subprocess.Popen([sys.executable, {str(worker)!r}], cwd=call["cwd"], stdout=stream), 'agent-session'
@@ -1278,15 +2631,102 @@ def start(inst, model, call):
         except transport.Unavailable:
             return None
 
-    def quota(self, name, remaining):
-        # The live broker may poll at any point. Publish a complete snapshot.
+    def quota(self, name, remaining, **fields):
+        # Only limits sees the change. Never replace the adapter configuration
+        # while health or classification is reading it in a different process.
         from echo.stores import write_atomic
-        write_atomic(self.p.root / (name + ".json"), json.dumps({"limits": {"remaining": remaining}}).encode())
+        limits = {"remaining": remaining, **fields}
+        write_atomic(self.p.root / (name + ".quota"), json.dumps(limits).encode())
 
-    def test_takeover_keeps_the_child_quota_reservation_and_session(self):
+    def running_source(self, call):
+        # A CLI can signal readiness before its adapter returns the native ID.
+        # Change the quota only after the broker has committed that same start.
+        def registered():
+            return (self.p.root / "running").exists() and any(
+                item.get("native") for item in self.state()["active"].values())
+
+        self.until(lambda: call.done() or registered())
+        if call.done():
+            self.fail(f"client exited before the quota change: {call.result()}")
+        source, = self.state()["active"].values()
+        self.assertEqual((source["instance"], source["native"]), ("x", "agent-session"))
+        self.assertTrue(client.process.running(source))
+        return source
+
+    def test_new_leader_completes_the_reserved_handoff_during_a_live_note(self):
+        # The worker acknowledges receipt and only completes the note after
+        # takeover. A return from notify alone cannot prove the CLI saw it.
+        self.p.write("worker.py", """
+import time
+from pathlib import Path
+if not Path("release").exists():
+    Path("running").touch()
+    while not Path("instruction").exists():
+        time.sleep(.025)
+    command = Path("instruction").read_text(encoding="utf-8")
+    note = Path(command.split("file: ")[1].splitlines()[0])
+    note.write_text("finish", encoding="utf-8")
+    Path("x.notified").touch()
+    while not Path("release").exists():
+        time.sleep(.025)
+    note.write_text("finish the edit", encoding="utf-8")
+print("done")
+""")
+        adapter = Path(self.settings["instances"]["x"]["adapter"])
+        with adapter.open("a") as out:
+            out.write("""
+def notify(inst, session, command):
+    root = Path(inst["home"]).parent
+    temp = root / "pending"
+    temp.write_text(command, encoding="utf-8")
+    temp.replace(root / "instruction")
+
+
+launch = start
+def start(inst, model, call):
+    if inst["name"] == "y":
+        Path(inst["home"]).with_suffix(".received").write_text(call["message"], encoding="utf-8")
+    return launch(inst, model, call)
+""")
+        other = self.project(units=["runner"])
         first = self.service(self.p)
         self.until(lambda: self.holder() == first.pid and len(self.state()["limits"]) == 2)
-        second = self.service(self.other)
+        second = self.service(other)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            call = pool.submit(client.call, self.job, api=self.api)
+            try:
+                registered = self.running_source(call)
+                self.quota("x", .01)
+                self.until(lambda: (self.p.root / "x.notified").exists() or call.done())
+                if call.done():
+                    self.fail(f"client exited before delivery: {call.result()}")
+                source, = self.state()["active"].values()
+                self.assertEqual(source["instance"], "x")
+                self.assertEqual(source["session"], registered["session"])
+                self.assertEqual(Path(source["note"]).read_text(), "finish")
+                target = self.state()["reservations"]["y"]
+                self.stop(first)
+                self.until(lambda: self.holder() == second.pid)
+                self.assertEqual(self.state()["reservations"]["y"], target)
+                self.assertFalse((self.p.root / "y.received").exists())
+            finally:
+                self.gate.touch()
+            result = call.result()
+        self.assertEqual((result["hops"], result["outcome"]), (["x", "y"], "done"))
+        self.assertEqual(result["session"], target["session"])
+        self.assertIn("finish the edit", (self.p.root / "y.received").read_text(encoding="utf-8"))
+        events = self.machine.journal(str(self.api.project.common_dir), 7, 1)
+        self.assertEqual([e["token"] for e in events if e["event"] == "reserved"], [target["token"]])
+        self.assertEqual([e["broker"] for e in events if e["event"] == "selection" and e["chosen"] == ["y", "m"]],
+                         [first.pid, second.pid])
+        self.assertFalse(self.state()["active"])
+        self.assertFalse(self.state()["reservations"])
+
+    def test_takeover_keeps_the_child_quota_reservation_and_session(self):
+        peer = self.project(units=["runner"])
+        first = self.service(self.p)
+        self.until(lambda: self.holder() == first.pid and len(self.state()["limits"]) == 2)
+        second = self.service(peer)
         original = self.p.git("rev-parse", "HEAD")
         with ThreadPoolExecutor(max_workers=1) as pool:
             call = pool.submit(client.call, self.job, api=self.api)
@@ -1300,7 +2740,8 @@ def start(inst, model, call):
                     client.reserve(self.api, job, info, "x")
                 self.quota("x", .01)
                 self.until(lambda: self.state()["limits"]["x"]["remaining"] == .01)
-                target = client.handoff(client.Channel(self.api, info), job, key, "x")["reservation"]
+                self.until(lambda: "y" in self.state()["reservations"])
+                target = self.state()["reservations"]["y"]
                 self.assertEqual(target["instance"], "y")
                 self.quota("x", .9)
                 self.assertIsNone(second.poll())
@@ -1314,13 +2755,24 @@ def start(inst, model, call):
                 self.stop(first)
                 self.until(lambda: self.holder() == second.pid)
                 self.assertFalse(call.done())
-                self.assertEqual(int((self.p.root / "running").read_text()), os.getpid())
+                # The adapter host is a child of this client, never of the broker.
+                lease = self.state()["active"][key]
+                self.assertEqual(lease["client"]["pid"], os.getpid())
+                self.assertEqual(lease["pid"], active["pid"])
+                self.assertTrue(client.process.running(lease))
+                parent = int((self.p.root / "running").read_text())
+                if os.name == "nt":
+                    freeze = module("agents.freeze")
+                    self.assertIn(lease["pid"], freeze.windows_children(os.getpid()))
+                    self.assertIn(parent, freeze.windows_children(lease["pid"]))
+                else:
+                    self.assertEqual(os.getpgid(parent), lease["pid"])
                 self.assertEqual(self.state()["reservations"]["y"], target)
                 self.until(lambda: self.state()["limits"]["x"]["remaining"] == .9)
                 with self.machine.store.lock(shared=True):
                     self.assertEqual(self.machine.session(info["session"], owner), before)
-                other = self.other.run("agents", "call", "--config", "-", input=json.dumps(self.job),
-                                       env={"ECHO_HOME": str(self.p.home)})
+                other = peer.run("agents", "call", "--config", "-", input=json.dumps(self.job),
+                                 env={"ECHO_HOME": str(self.p.home)})
                 blocked = json.loads(other.stdout)
                 self.assertEqual((blocked["outcome"], blocked["free_at"]), ("no_candidate", target["expires_at"]))
                 decision, = [e for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
@@ -1335,8 +2787,8 @@ def start(inst, model, call):
         self.assertEqual((result["outcome"], result["session"]), ("done", info["session"]))
         self.assertFalse(self.state()["active"])
         follow = dict(self.job, session=result["session"])
-        denied = self.other.run("agents", "call", "--config", "-", input=json.dumps(follow),
-                                env={"ECHO_HOME": str(self.p.home)})
+        denied = peer.run("agents", "call", "--config", "-", input=json.dumps(follow),
+                          env={"ECHO_HOME": str(self.p.home)})
         self.assertIn("different project", denied.stderr)
         self.p.git("commit", "--allow-empty", "-qm", "later")
         self.assertEqual(client.call(follow, api=self.api)["session"], result["session"])
@@ -1346,6 +2798,7 @@ def start(inst, model, call):
         self.assertEqual([r["broker"] for r in decisions], [first.pid, first.pid, second.pid, second.pid])
 
     def test_renew_in_election_gap_then_handoff_on_replacement_with_same_lease(self):
+        other = self.project(units=["runner"])
         first = self.service(self.p)
         self.until(lambda: self.holder() == first.pid and len(self.state()["limits"]) == 2)
         job = dict(client.normalize(self.job, self.p.root), log=str(self.p.root / "agent.log"))
@@ -1359,7 +2812,7 @@ def start(inst, model, call):
             channel.send("renew", key=key)
             self.assertIsNotNone(channel.local)
             channel.send("finish", key=key, kind="limit", observed={"remaining": 0}, success=False)
-            second = self.service(self.other)
+            second = self.service(other)
             self.until(lambda: self.holder() == second.pid and time.monotonic() >= channel.discover_after)
             grant = client.handoff(channel, job, key, "x")["reservation"]
             self.assertEqual(grant["instance"], "y")
@@ -1419,6 +2872,154 @@ def model_account(inst, model):
         self.assertIn("without a compatible model", rows["provider"]["quota_problem"])
         self.assertIsNone(rows["x"]["quota_problem"])
 
+    def test_broker_confirms_limits_only_identity_for_export_on_redirect(self):
+        self.p.write("x.json", json.dumps({"limits": {"remaining": .9, "account": "source"}}))
+        adapter = Path(self.settings["instances"]["x"]["adapter"])
+        with adapter.open("a") as out:
+            out.write("""
+def export(inst, session):
+    path = Path(inst["_history_dir"]) / "account.jsonl"
+    path.write_text(json.dumps({"role":"user","text":inst["_account"] or "unknown"}))
+    if inst["name"] == "x":
+        with Path(inst["home"]).with_suffix(".exports").open("a") as out:
+            print(session, inst["_account"], file=out)
+    return path
+
+
+def import_(inst, path):
+    Path(inst["home"]).with_suffix(".received").write_text(Path(path).read_text())
+    return "agent-session"
+""")
+        self.gate.touch()
+        service = self.service(self.p)
+        self.until(lambda: self.holder() == service.pid and len(self.state()["limits"]) == 2)
+        first = client.call(self.job, api=self.api)
+        self.assertEqual((first["outcome"], first["instance"]), ("done", "x"), first)
+        # Change only the limits hook's answer. The cached quota remains
+        # usable until the broker revalidates the account for this resume.
+        cache = self.state()
+        self.assertFalse(cache["active"])
+        self.assertEqual(cache["limits"]["x"]["remaining"], .9)
+        self.quota("x", 0, account="source")
+        result = client.call(dict(self.job, session=first["session"]), api=self.api)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["y"]), result)
+        self.assertEqual(result["session"], first["session"])
+        events = self.machine.journal(str(self.api.project.common_dir), 7, 1)
+        refused = next(e for e in events if e["event"] == "selection")
+        self.assertEqual((refused["broker"], refused["chosen"]), (service.pid, None))
+        source, = refused["candidates"]
+        self.assertEqual((source["instance"], source["remaining"], source["account"]), ("x", 0, "source"))
+        self.assertEqual(source["reasons"], ["limit"])
+        # Both the original checkpoint and the export after redirection
+        # must carry the broker-confirmed account.
+        self.assertEqual((self.p.root / "x.exports").read_text().splitlines(), ["agent-session source"] * 2)
+        self.assertEqual(json.loads((self.p.root / "y.received").read_text())["text"], "source")
+
+    def test_identity_checks_during_an_active_poll_share_only_the_next_measurement(self):
+        adapter = Path(self.settings["instances"]["x"]["adapter"])
+        with adapter.open("a") as out:
+            out.write("""
+read_limits = limits
+def limits(inst):
+    value = read_limits(inst)
+    home = Path(inst["home"])
+    home.with_suffix(".sampled").touch()
+    while not home.with_name("release").exists():
+        time.sleep(.025)
+    return value
+""")
+        leader = broker.Poller(self.api, self.machine, Event())
+        current = leader.registry()
+        self.quota("x", .9, account="source")
+        active = leader.schedule(current, "x", current.active_poll_seconds)
+        try:
+            self.until(lambda: (self.p.root / "x.sampled").exists())
+            self.quota("x", 0, account="replacement")
+            check = leader.schedule(current, "x", 0)
+            second = leader.schedule(current, "x", 0)
+            shared = leader.schedule(current, "x", current.active_poll_seconds)
+        finally:
+            self.gate.touch()
+            active.result(timeout=10)
+        self.assertEqual(check.result(timeout=10), {})
+        self.assertIs(shared, active)
+        self.assertIsNot(check, active)
+        self.assertIs(second, check)
+        record = self.state()["limits"]["x"]
+        self.assertEqual((record["remaining"], record["account"]), (0, "replacement"))
+        self.assertEqual((self.p.root / "x.poll").read_text().splitlines(), ["poll", "poll"])
+
+    def test_silent_broker_cannot_extend_the_decision_past_the_call_budget(self):
+        secret = "1" * 64
+        received = Event()
+        release = Event()
+
+        def hang(listener):
+            conn, _ = listener.accept()
+            with conn, conn.makefile("rwb") as stream:
+                hello = transport.read(stream)
+                transport.send(stream, nonce="2" * 64, contract=registry.CONTRACT,
+                               proof=transport.proof(secret, "server", hello["nonce"]))
+                self.assertEqual(transport.read(stream)["request"]["op"], "admit")
+                received.set()
+                release.wait(5)
+
+        with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
+            listener.bind((transport.LOCAL, 0))
+            listener.listen()
+            listener.settimeout(4)
+            server = pool.submit(hang, listener)
+            address = {"port": listener.getsockname()[1], "version": 2, "secret": secret,
+                       "pid": os.getpid(), "birth": client.process.birth(os.getpid())}
+            start = time.monotonic()
+            try:
+                with self.assertRaises(transport.Unavailable):
+                    transport.exchange(address, {"op": "admit", "deadline": start + .5})
+                self.assertTrue(received.is_set())
+                self.assertLess(time.monotonic() - start, 2)
+            finally:
+                release.set()
+                server.result()
+
+    def test_v2_wire_client_receives_authenticated_refusal_without_local_fallback(self):
+        service = self.service(self.p)
+        self.until(lambda: self.holder() == service.pid and len(self.state()["limits"]) == 2)
+        address = transport.discover(self.machine.store.path)
+        secret = address["secret"]
+        nonce = "1" * 64
+        # The old framing omitted contract in both the hello and lifecycle message.
+        # An EOF or invalid envelope here would tell that client to write locally.
+        request = {"op": "event", "id": "legacy", "event": "old_client", "info": {}, "fields": {},
+                   "until": selection.retry_time(selection.now(), 60)}
+        with socket.create_connection((transport.LOCAL, address["port"]), timeout=3) as sock, sock.makefile("rwb") as stream:
+            transport.send(stream, version=2, nonce=nonce)
+            hello = transport.read(stream)
+            self.assertEqual(hello["proof"], transport.proof(secret, "server", nonce))
+            transport.send(stream, proof=transport.proof(secret, "client", hello["nonce"]), request=request)
+            answer = transport.read(stream)["answer"]
+        self.assertIn("incompatible", answer["error"])
+        self.assertNotIn("event:legacy", self.state()["pending"])
+        self.assertFalse(self.state()["active"])
+
+    def test_incompatible_leader_never_receives_provisional_lifecycle_messages(self):
+        proc = self.service(self.p)
+        self.until(lambda: self.holder() == proc.pid and len(self.state()["limits"]) == 2)
+        info = {"call": "a", "task": 7, "unit": None, "session": "sid", "project": str(self.api.project.common_dir)}
+        channel = client.Channel(self.api, info)
+        job = dict(client.normalize(self.job, self.p.root), log=str(self.p.root / "agent.log"))
+        _, admitted = client.decide(channel, job)
+        key = admitted["key"]
+        with channel.lease(key):
+            with mock.patch.object(transport, "CONTRACT", 2), mock.patch.object(transport, "send", wraps=transport.send) as sent:
+                with self.assertRaises(transport.Incompatible):
+                    client.Channel(self.api, info).send("session")
+                channel.send("start", key=key, native="provisional", provisional=True, baseline={})
+                self.assertTrue(channel.incompatible)
+                self.assertFalse(channel.send("watch", key=key)["due"])
+                self.assertFalse(any("request" in c.kwargs for c in sent.call_args_list))
+                self.assertIsNone(self.machine.session("sid", {}, required=False))
+        self.assertFalse(self.state()["active"])
+
     def test_registry_documentation_is_not_policy_and_contract_mismatch_is_explicit(self):
         schema = registry.schema_of(self.api)
         schema["properties"]["poll_seconds"]["description"] = "Another set documents this field differently"
@@ -1432,7 +3033,7 @@ def model_account(inst, model):
             with channel.lease(admitted["key"]):
                 self.assertEqual(admitted["chosen"], ["x", "m"])
         with mock.patch.object(channel_module, "CONTRACT", 99), \
-                self.assertRaisesRegex(ValueError, "client 99, broker 2"):
+                self.assertRaisesRegex(ValueError, "client 99, broker 3"):
             client.decide(channel, job)
         prepared = client.prepare(self.api, client.Registry(self.api), job, channel.snapshot())
         prepared.registry.version = "different-defaults"
@@ -1469,29 +3070,70 @@ def model_account(inst, model):
         adapter = self.p.write("hung.py", CUSTOM + """
 def limits(inst):
     import os
-    Path(inst["home"]).with_suffix(".pid").write_text(str(os.getpid()))
-    while True:
-        time.sleep(1)
+    from echo_ext.agents import process
+    pid = os.getpid()
+    with inst["_api"].store("logs").lock(key="hung-probe", wait=0) as store:
+        store.write("hung-probe.json", json.dumps({"pid": pid, "birth": process.birth(pid)}))
+        while True:
+            time.sleep(1)
 """)
+        self.probe_store = self.api.store("logs")
+        self.probe_marker = self.probe_store.path / "hung-probe.json"
         self.settings["instances"]["x"]["adapter"] = str(adapter)
         (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+
+    def assert_probe_stopped(self, probe):
+        # A later CLI can already have reused the PID. Check the original
+        # process and independently require the OS to have released its lock.
+        self.assertGreater(probe["pid"], 0)
+        self.assertIsNotNone(probe["birth"])
+        self.assertFalse(client.process.running(probe), probe)
+        with self.probe_store.lock(key="hung-probe", wait=0):
+            self.assertEqual(json.loads(self.probe_marker.read_bytes()), probe)
+
+    def test_probe_deadline_covers_descendants_after_the_adapter_returns(self):
+        self.p.write("descendant.py", """
+import time
+from pathlib import Path
+end = time.monotonic() + 15
+while not Path("release").exists() and time.monotonic() < end:
+    time.sleep(.05)
+Path("escaped").touch()
+""")
+        wrapper = self.p.write("probe.py", """
+import subprocess, sys
+from pathlib import Path
+worker = subprocess.Popen([sys.executable, "descendant.py"])
+Path("descendant.pid").write_text(str(worker.pid))
+print("{}")
+""")
+        try:
+            with self.assertRaises(TimeoutError):
+                client.process.guarded_json(self.api, [sys.executable, str(wrapper)], {}, 2, None)
+            pid = int((self.p.root / "descendant.pid").read_text())
+            self.until(lambda: client.process.birth(pid) is None)
+            self.assertFalse((self.p.root / "escaped").exists())
+        finally:
+            self.gate.touch()
 
     def test_dead_leader_loses_its_hung_probe_but_the_client_keeps_its_agent(self):
         self.hang_first_probe()
         self.settings["instances"]["y"]["tags"].append("only-y")
         (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
         first = self.service(self.p)
-        marker = self.p.root / "x.pid"
-        self.until(lambda: marker.exists() and marker.read_text() and "y" in self.state()["limits"])
-        pid = int(marker.read_text())
-        self.assertIsNotNone(client.process.birth(pid))
+        self.until(lambda: self.probe_marker.exists() and "y" in self.state()["limits"])
+        probe = json.loads(self.probe_marker.read_bytes())
+        self.assertTrue(client.process.running(probe), probe)
+        with self.assertRaises(self.api.Busy), self.probe_store.lock(key="hung-probe", wait=0):
+            self.fail("the live probe must hold its lock")
         with ThreadPoolExecutor(max_workers=1) as pool:
             call = pool.submit(client.call, dict(self.job, agent_tags=["only-y"]), api=self.api)
             try:
                 self.until(lambda: (self.p.root / "running").exists()
                            and any(client.process.running(a) for a in self.state()["active"].values()))
                 self.stop(first)
-                self.until(lambda: client.process.birth(pid) is None)
+                self.until(lambda: not client.process.running(probe))
+                self.assert_probe_stopped(probe)
                 self.assertFalse(call.done())
                 agent, = self.state()["active"].values()
                 self.assertEqual(agent["instance"], "y")
@@ -1516,8 +3158,7 @@ def limits(inst):
             answer = client.call(dict(self.job, env={"PROBE_INPUT": "private context"}), api=self.api)
         self.assertEqual((answer["instance"], answer["outcome"]), ("y", "done"))
         self.assertEqual(self.state()["limits"]["y"]["remaining"], .76)
-        pid = int((self.p.root / "x.pid").read_text())
-        self.assertIsNone(client.process.birth(pid))
+        self.assert_probe_stopped(json.loads(self.probe_marker.read_bytes()))
         journal = self.machine.journal(None, None, 1)
         self.assertNotIn("private context", json.dumps(journal))
         decision, = [e for e in journal if e["event"] == "selection"]
@@ -1529,17 +3170,25 @@ def limits(inst):
         self.hang_first_probe()
         self.gate.touch()
         poller = self.machine.poller = broker.Poller(self.api, self.machine, Event())
+        probes = []
 
         def exchange(address, request):
-            return self.machine.dispatch(request, broker=123)
+            reply = self.machine.dispatch(request, broker=123)
+            if request["op"] == "admit":
+                self.assertEqual(reply["chosen"], ["y", "m"])
+                probe = json.loads(self.probe_marker.read_bytes())
+                self.assert_probe_stopped(probe)
+                probes.append(probe)
+                self.assertFalse(poller.flights)
+            return reply
 
         with mock.patch.object(transport, "discover", return_value={"version": 2}), \
                 mock.patch.object(transport, "exchange", side_effect=exchange), \
                 mock.patch.object(client.polling, "PROBE_TIMEOUT", 4):
             answer = client.call(self.job, api=self.api)
         self.assertEqual((answer["instance"], answer["outcome"]), ("y", "done"))
-        pid = int((self.p.root / "x.pid").read_text())
-        self.assertIsNone(client.process.birth(pid))
+        probe, = probes
+        self.assert_probe_stopped(probe)
         self.assertFalse(poller.flights)
         selection_event, = [e for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
         self.assertEqual(selection_event["broker"], 123)
@@ -1547,14 +3196,22 @@ def limits(inst):
         self.assertIn("TimeoutError", x["detail"])
 
     def test_active_polling_is_faster_and_remote_instances_are_never_probed(self):
+        adapter = Path(self.settings["instances"]["x"]["adapter"])
+        with adapter.open("a") as out:
+            out.write("""
+def session_binding(inst):
+    Path(inst["home"]).with_suffix(".binding").touch()
+    return inst["name"]
+""")
         proc = self.service(self.p)
         self.until(lambda: self.holder() == proc.pid and len(self.state()["limits"]) == 2)
         with ThreadPoolExecutor(max_workers=1) as pool:
             call = pool.submit(client.call, self.job, api=self.api)
             try:
-                self.until(lambda: (self.p.root / "running").exists())
-                self.p.write("x.json", json.dumps({"limits": {"remaining": .04}}))
+                self.running_source(call)
+                self.quota("x", .04)
                 self.until(lambda: self.state()["limits"]["x"]["remaining"] == .04)
+                self.assertGreaterEqual(len((self.p.root / "x.poll").read_text().splitlines()), 2)
                 self.assertEqual((self.p.root / "y.poll").read_text().splitlines(), ["poll"])
                 self.assertFalse((self.p.root / "elsewhere.poll").exists())
             finally:
@@ -1565,10 +3222,15 @@ def limits(inst):
         self.assertEqual(decision["broker"], proc.pid)
         x, = [c for c in decision["candidates"] if c["instance"] == "x"]
         self.assertEqual((x["remaining"], x["reasons"]), (.04, ["limit"]))
+        remote, = [c for c in decision["candidates"] if c["instance"] == "elsewhere"]
+        self.assertEqual(remote["detail"], "remote host unavailable")
         self.stop(proc)
         result = client.call(self.job, api=self.api)
         self.assertEqual((result["instance"], result["outcome"]), ("y", "done"))
         self.assertIn("broker_unavailable", [e["event"] for e in self.machine.journal(None, None, 1)])
+        self.assertTrue((self.p.root / "x.binding").exists())
+        self.assertFalse((self.p.root / "elsewhere.binding").exists())
+        self.assertFalse((self.p.root / "elsewhere.poll").exists())
 
     def test_service_reloads_the_registry_and_expires_an_idle_reservation(self):
         self.settings["reserve_seconds"] = 1
@@ -1632,15 +3294,25 @@ def limits(inst):
     def test_parallel_clients_share_one_refresh_of_a_stale_quota(self):
         from threading import Barrier
         self.settings["instances"]["x"]["max_parallel"] = 2
+        # Count only the refresh needed for admission. A separate test checks
+        # the periodic active poll, which can run while the CLI is finishing.
+        self.settings["active_poll_seconds"] = self.settings["poll_seconds"]
         (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
         proc = self.service(self.p)
         self.until(lambda: self.holder() == proc.pid and len(self.state()["limits"]) == 2)
         self.gate.touch()
-        with self.machine.store.lock():
-            state = self.machine.read()
-            state["limits"]["x"]["checked_at"] = "2001-01-01T00:00:00Z"
-            self.machine.save(state)
-        barrier = Barrier(2, timeout=10)
+
+        def expire():
+            # Invalidate only once both clients are ready to send. Otherwise
+            # maintenance can finish the refresh during client preparation.
+            with self.machine.store.lock():
+                state = self.machine.read()
+                self.assertEqual(state["limits"]["x"]["remaining"], .9)
+                self.quota("x", .8)
+                state["limits"]["x"]["checked_at"] = "2001-01-01T00:00:00Z"
+                self.machine.save(state)
+
+        barrier = Barrier(2, action=expire, timeout=10)
         exchange = transport.exchange
 
         def together(address, request):
@@ -1652,6 +3324,12 @@ def limits(inst):
             calls = [pool.submit(client.call, dict(self.job, task=i), api=self.api) for i in (1, 2)]
             results = [f.result() for f in calls]
         self.assertEqual([(r["outcome"], r["instance"]) for r in results], [("done", "x")] * 2)
+        for task in (1, 2):
+            events = self.machine.journal(str(self.api.project.common_dir), task, 1)
+            decision, = [e for e in events if e["event"] == "selection"]
+            self.assertEqual(decision["broker"], proc.pid)
+            x, = [row for row in decision["candidates"] if row["instance"] == "x"]
+            self.assertEqual(x["remaining"], .8)
         self.assertEqual((self.p.root / "x.poll").read_text().splitlines(), ["poll", "poll"])
         self.assertEqual((self.p.root / "y.poll").read_text().splitlines(), ["poll"])
 
@@ -1676,7 +3354,7 @@ def limits(inst):
             _, new = client.decide(other, fresh)
             with other.lease(new["key"]):
                 self.assertEqual(new["chosen"], ["y", "m"])
-            self.p.write("x.json", json.dumps({"limits": {"remaining": .01}}))
+            self.quota("x", .01)
             self.until(lambda: self.state()["limits"]["x"]["remaining"] == .01)
             grant = client.handoff(channel, job, admitted["key"], "x")["reservation"]
             self.assertEqual(grant["instance"], "y")
@@ -1757,6 +3435,25 @@ elif args[0] == "app-server":
                        "primary": {"usedPercent": 12, "resetsAt": int(time.time()) + 3600},
                        "secondary": {"usedPercent": 72, "resetsAt": int(time.time()) + 7200}}}}
         emit(id=request["id"], result=replies[request["method"]])
+elif kind == "claude" and os.environ.get("FAKE_CONNECT"):
+    mode = os.environ["FAKE_CONNECT"]
+    attempts = Path(__file__).with_name("attempts.jsonl")
+    number = len(attempts.read_text().splitlines()) if attempts.exists() else 0
+    flag = "--resume" if "--resume" in args else "--session-id"
+    sid = args[args.index(flag) + 1]
+    with attempts.open("a") as out:
+        print(json.dumps([flag, sid, sys.stdin.read()]), file=out)
+    if not number:
+        if mode != "before":
+            emit(type="system", subtype="init", session_id=sid)
+            emit(type="assistant", message={"content":[{"type":"text","text":"edited"}]})
+        emit(type="result", is_error=True, result="connection reset by peer")
+        sys.exit(1)
+    if mode == "refused" and number == 1:
+        emit(type="result", is_error=True, result="invalid session")
+        sys.exit(1)
+    emit(type="system", subtype="init", session_id=sid)
+    emit(type="result", result="completed")
 elif os.environ.get("FAKE_CLI_ERROR"):
     print(os.environ["FAKE_CLI_ERROR"])
     sys.exit(1)
@@ -1880,6 +3577,125 @@ class FakeCLI(TestCase):
             finally:
                 release.set()
 
+    def test_orphan_results_cannot_complete_later_calls_and_reused_ids_get_new_pairs(self):
+        def call(key):
+            return history.tool(key, "Bash", "pwd")
+
+        def output(key):
+            return {"role": "tool_result", "id": key, "output": key}
+
+        rows = [output("late"), call("late"), call("same"), output("same"), call("same"), output("same")]
+        path = history.write(self.p.root / "ordered.jsonl", rows, 100)
+        interrupted, first, one, second, two = history.native_rows(path)
+        self.assertEqual(interrupted["role"], "assistant")
+        self.assertIn("Interrupted tool call", interrupted["text"])
+        self.assertEqual([first["id"], second["id"]], [one["id"], two["id"]])
+        self.assertNotEqual(first["id"], second["id"])
+
+    def test_claude_refuses_interleaved_results_before_publishing_a_native_session(self):
+        rows = [{"role": "user", "text": "read three files"}]
+        for op, key in [("call", "a"), ("call", "b"), ("result", "a"),
+                        ("call", "c"), ("result", "b"), ("result", "c")]:
+            if op == "call":
+                rows.append({"role": "tool_call", "id": key, "tool": "Read", "input": "{}"})
+            else:
+                rows.append({"role": "tool_result", "id": key, "output": key})
+        path = self.p.write("interleaved.jsonl", "".join(json.dumps(row) + "\n" for row in rows))
+        stage = self.p.tmp / "stage"
+        inst = {"home": str(self.p.root), "_call": {"cwd": str(self.p.root)}, "_stage_dir": str(stage)}
+        with self.assertRaisesRegex(ValueError, "immediately follow"):
+            adapters.claude.import_(inst, path)
+        self.assertFalse((stage / "native.jsonl").exists())
+        self.assertFalse((self.p.root / inst["_publication"]).exists())
+
+    def test_parallel_native_tool_transcripts_keep_both_results_and_truncation(self):
+        # Independent excerpts in CLI record layouts, including reversed completion order.
+        claude = """{"type":"user","message":{"role":"user","content":"read two files"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Read","input":{"file_path":"a"}},{"type":"tool_use","id":"b","name":"Read","input":{"file_path":"b"}}]}}
+{broken
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"OUTPUT_B_more"},{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"OUTPUT_A_more"}]}]}}
+"""
+        codex = """{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"read two files"}]}}
+{"type":"response_item","payload":{"type":"function_call","name":"read_file","arguments":"{}","call_id":"a"}}
+{"type":"response_item","payload":{"type":"function_call","name":"read_file","arguments":"{}","call_id":"b"}}
+{broken
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"b","output":"OUTPUT_B_more"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":"OUTPUT_A_more"}}
+"""
+        for source, target, name, data in [
+            (adapters.claude, adapters.codex, "projects/test/sid.jsonl", claude),
+            (adapters.codex, adapters.claude, "sessions/2026/12/14/rollout-test-sid.jsonl", codex),
+        ]:
+            with self.subTest(source=source.__name__):
+                self.p.write(name, data)
+                invalid = mock.Mock()
+                inst = {"home": str(self.p.root), "_call": {"cwd": str(self.p.root)},
+                        "_output_chars": 8, "_invalid": invalid}
+                path = source.export(inst, "sid")
+                invalid.assert_called_once_with()
+                stage = self.p.tmp / source.__name__
+                dest = dict(inst, _output_chars=100, _stage_dir=str(stage))
+                native = target.import_(dest, path)
+                expected = self.p.root / dest["_publication"]
+                self.assertFalse(expected.exists())
+                records = list(history.read(stage / "native.jsonl"))
+                if target is adapters.claude:
+                    self.assertEqual([r["type"] for r in records], ["user", "assistant", "user"])
+                    self.assertEqual([len(r["message"]["content"]) for r in records], [1, 2, 2])
+                    self.assertEqual([block["id"] for block in records[1]["message"]["content"]], ["a", "b"])
+                    self.assertEqual([block["tool_use_id"] for block in records[2]["message"]["content"]], ["b", "a"])
+                expected.parent.mkdir(parents=True, exist_ok=True)
+                (stage / "native.jsonl").replace(expected)
+                self.assertTrue(target.safe_point(dest, native))
+                turns = list(history.read(target.export(dest, native)))
+                self.assertEqual([r["id"] for r in turns[1:]], ["a", "b", "b", "a"])
+                self.assertEqual([(r["output"], r["cut"]) for r in turns[-2:]],
+                                 [("OUTPUT_B", True), ("OUTPUT_A", True)])
+
+    def test_opencode_skips_one_corrupt_part_without_losing_the_next_message(self):
+        db = self.p.root / "opencode/opencode.db"
+        db.parent.mkdir()
+        conn = sqlite3.connect(db)
+        self.addCleanup(conn.close)
+        conn.execute("CREATE TABLE session_message(session_id, id, type)")
+        conn.execute("CREATE TABLE session_part(session_id, message_id, id, type, data, time_created)")
+        conn.execute("INSERT INTO session_message VALUES('s', 'm', 'assistant')")
+        conn.executemany("INSERT INTO session_part VALUES('s', 'm', ?, 'text', ?, 1000)",
+                         enumerate(['{"text":"before"}', '{bad', '{"text":"after"}']))
+        conn.commit()
+        invalid = mock.Mock()
+        path = adapters.opencode.export({"home": str(self.p.root), "_invalid": invalid}, "s")
+        self.assertEqual([turn["text"] for turn in history.read(path)], ["before", "after"])
+        invalid.assert_called_once_with()
+
+    def test_native_history_round_trip_retains_visible_turns_only(self):
+        for kind, other in [("claude", "codex"), ("codex", "claude")]:
+            with self.subTest(kind=kind):
+                source = adapters.BUILTINS[kind]
+                target = adapters.BUILTINS[other]
+                inst = {"home": str(self.p.tmp / kind), "_call": {"cwd": str(self.p.root)},
+                        "_history_dir": self.p.tmp, "_output_chars": 4}
+                rows = [{"role": "user", "text": "first"}, {"role": "assistant", "text": "second"},
+                        {"role": "tool_call", "id": "c1", "kind": "shell", "tool": "Bash", "input": "pwd"},
+                        {"role": "tool_result", "id": "c1", "output": "abcdef"}]
+                path = self.p.write("history", "".join(json.dumps(row) + "\n" for row in rows))
+                native = source.import_(inst, path)
+                transcript = next(Path(inst["home"]).rglob(f"*{native}.jsonl"))
+                with transcript.open("a") as out:
+                    print(json.dumps({"type": "response_item", "payload": {"type": "reasoning", "text": "hidden"}}), file=out)
+                    print(json.dumps({"type": "assistant", "message": {"content": [
+                        {"type": "thinking", "thinking": "hidden"}]}}), file=out)
+                    print("{truncated", file=out)
+                exported = Path(source.export(inst, native))
+                self.assertNotIn("hidden", exported.read_text())
+                turns = [json.loads(line) for line in exported.read_text().splitlines()]
+                self.assertEqual([r["role"] for r in turns], [r["role"] for r in rows])
+                self.assertEqual(turns[-1], {"role": "tool_result", "id": "c1", "output": "abcd", "cut": True})
+                dest = dict(inst, home=str(self.p.tmp / other))
+                imported = target.import_(dest, exported)
+                self.assertTrue(target.safe_point(dest, imported))
+                self.assertIn("second", Path(target.export(dest, imported)).read_text())
+
     def test_claude_requires_explicit_login_but_email_is_optional(self):
         api = self.account("claude")
         for auth in ({}, {"loggedIn": False}, {"loggedIn": "true"}, {"loggedIn": True, "authMethod": "none"}):
@@ -1957,7 +3773,8 @@ class FakeCLI(TestCase):
         journal = self.p.run("agents", "journal", "--last", "1")
         self.assertEqual(journal.returncode, 0, journal.stderr)
         events = [json.loads(line) for line in journal.stdout.splitlines()]
-        self.assertEqual([e["kind"] for e in events if e["event"] == "classification"], [expected])
+        attempts = 1 + api.settings["network_retries"] if expected == "network" else 1
+        self.assertEqual([e["kind"] for e in events if e["event"] == "classification"], [expected] * attempts)
         return result
 
     def test_auth_overrides_from_both_parent_and_call_are_removed(self):
@@ -2003,14 +3820,46 @@ class FakeCLI(TestCase):
         classification = adapters.claude.classify({}, result["log"], 0)
         self.assertEqual(classification, {"kind": "limit", "resets_at": expected})
 
+    def connect(self, mode, message=""):
+        api = self.account("claude")
+        result = client.call(dict(self.job, message=message, env={"FAKE_CONNECT": mode}), api=api)
+        self.assertEqual((result["outcome"], result["reply"]), ("done", "completed"))
+        return [json.loads(line) for line in (self.p.root / "attempts.jsonl").read_text().splitlines()]
+
+    def test_network_before_acceptance_repeats_prompt_file_as_a_fresh_start(self):
+        first, second = self.connect("before")
+        self.assertEqual((first[0], second[0]), ("--session-id", "--session-id"))
+        self.assertNotEqual(first[1], second[1])
+        self.assertEqual(first[2].strip(), "private prompt")
+        self.assertEqual(second[2], first[2])
+
+    def test_network_after_acceptance_resumes_without_replaying_the_request(self):
+        first, second = self.connect("after", "apply this edit once")
+        self.assertIn("apply this edit once", first[2])
+        self.assertEqual(second[:2], ["--resume", first[1]])
+        self.assertIn("continue the accepted request", second[2])
+        self.assertNotIn("apply this edit once", second[2])
+
+    def test_rejected_network_continuation_recovers_the_original_input_and_diff(self):
+        first, second, third = self.connect("refused", "initial request")
+        self.assertEqual(second[:2], ["--resume", first[1]])
+        self.assertEqual(third[0], "--session-id")
+        self.assertNotEqual(third[1], first[1])
+        for text in ("private prompt", "initial request", "git status", "interrupted"):
+            self.assertIn(text, third[2])
+
     def test_network_and_other_errors_do_not_block_the_account(self):
         for kind in ("claude", "codex", "opencode"):
             api = self.account(kind)
             for expected, error in [("network", "connection reset by peer"), ("other", "invalid argument")]:
                 with self.subTest(kind=kind, failure=expected):
                     result = self.failure(api, kind, error, expected)
-                    self.assertEqual(result["outcome"], "failed")
-                    self.assertNotIn("free_at", result)
+                    if expected == "network":
+                        self.assertEqual(result["outcome"], "limited_wait")
+                        self.assertGreater(selection.timestamp(result["free_at"]), selection.now())
+                    else:
+                        self.assertEqual(result["outcome"], "failed")
+                        self.assertNotIn("free_at", result)
             self.assertEqual(client.call(self.job, api=api)["outcome"], "done")
 
     def test_reactive_limit_blocks_another_call_until_reset(self):

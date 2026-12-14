@@ -20,7 +20,9 @@ class Channel:
         self.root = api.machine / "state" / "agents" / "calls"
         self.local = None
         self.address = None
-        self.failure = None
+        self.failure = self.deadline = None
+        self.leased = 0
+        self.incompatible = False
         try:
             self.address = transport.discover(self.root)
         except transport.Unavailable as exc:
@@ -35,13 +37,16 @@ class Channel:
             self.failure = str(error)
 
     def reconnect(self):
-        if not self.local or time.monotonic() < self.discover_after:
+        if self.incompatible or not self.local or time.monotonic() < self.discover_after:
             return
         try:
             address = transport.discover(self.root)
             if not isinstance(address, dict) or not address.get("pid"):
                 return
-            pong = transport.exchange(address, {"op": "ping"})
+            pong = transport.exchange(address, {"op": "ping", "deadline": self.deadline})
+        except transport.Incompatible as exc:
+            self.drain(exc)
+            return
         except transport.Unavailable:
             return
         finally:
@@ -49,13 +54,21 @@ class Channel:
         if isinstance(pong, dict) and pong.get("pid") == address["pid"]:
             self.address, self.local = address, None
 
+    def drain(self, error):
+        # Never pass a lifecycle message to an older leader. A CLI already in
+        # our care must be allowed to finish under its original local lease.
+        if not self.leased:
+            raise error
+        self.incompatible = True
+        self.fallback(error)
+
     def snapshot(self):
         with self.lock:
             self.reconnect()
             return self.local.snapshot() if self.local else None
 
     def send(self, op, *, prepared=None, **fields):
-        request = {"op": op, "info": self.info, **fields}
+        request = {"op": op, "info": self.info, "contract": CONTRACT, "deadline": self.deadline, **fields}
         # A renewal must not switch transports under another message.
         with self.lock:
             self.reconnect()
@@ -63,12 +76,23 @@ class Channel:
                 # The leader appeared during offline preparation. Drop local quota
                 # observations (including failures) and send only fresh identity checks.
                 return {"retry": True}
-            answer = self.exchange(request, prepared)
+            try:
+                answer = self.exchange(request, prepared)
+            except transport.Incompatible as exc:
+                self.drain(exc)
+                answer = self.exchange(request, prepared)
         if "error" in answer:
-            raise Rejected(answer["error"])
+            raise Rejected(answer["error"], answer.get("free_at"))
         return answer
 
     def exchange(self, request, prepared):
+        if self.incompatible:
+            if prepared:
+                raise transport.Incompatible("incompatible agent broker during handoff")
+            if request["op"] == "watch":
+                return {"due": False}
+            if request["op"] in ("note", "note_check"):
+                return {"valid": False}
         if not self.local:
             try:
                 return transport.exchange(self.address, request)
@@ -93,18 +117,18 @@ class Channel:
         self.send("event", event=event, id=uuid.uuid4().hex, fields=fields,
                   until=selection.retry_time(selection.now(), 60))
 
-    def decide(self, op, prepared, job, *, source=None, key=None, reservation=None, session=None):
+    def decide(self, op, prepared, job, *, source=None, key=None, reservation=None, session=None, redirect=None, checking=False):
         pid = os.getpid()
         answer = self.send(op, prepared=prepared, id=uuid.uuid4().hex,
                            until=selection.retry_time(selection.now(), 60),
                            client={"pid": pid, "birth": process.birth(pid)}, key=key,
-                           contract=CONTRACT, settings=prepared.registry.settings_id,
+                           checking=checking, settings=prepared.registry.settings_id,
                            version=prepared.registry.version, facts=prepared.facts(),
                            filters=selection.filters(job), source=source, reservation=reservation,
-                           resume=session["call"] if session else None,
+                           resume=session["call"] if session else None, redirect=redirect,
                            log=job.get("log"), prompt_file=job.get("prompt_file"))
         grant = answer.get("reservation")
-        if grant and selection.timestamp(grant["expires_at"]) <= selection.now():
+        if grant and selection.reservation_expired(grant, selection.now()):
             raise Rejected("reservation expired before delivery")
         return answer
 
@@ -117,6 +141,7 @@ class Channel:
 
     @contextmanager
     def lease(self, key):
+        self.leased += 1
         stop = threading.Event()
         worker = threading.Thread(target=self.renew, args=(key, stop), daemon=True)
         worker.start()
@@ -126,3 +151,4 @@ class Channel:
             stop.set()
             worker.join()
             self.send("close", key=key)
+            self.leased -= 1

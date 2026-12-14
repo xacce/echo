@@ -1,11 +1,13 @@
 """Claude Code. auth status identifies the account. Quota arrives only on a live stream."""
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .. import history
 from . import common
-from .common import events, export, launch, limits_for, probe
+from .common import events, launch, limits_for, probe
 
 PATTERN = "projects/*/{}.jsonl"
 
@@ -84,6 +86,11 @@ def start(inst, model, call, session=None):
 resume = common.resume_with(start)
 
 
+def opened(inst, session, log):
+    return any(e.get("type") == "system" and e.get("subtype") == "init" and e.get("session_id") == session
+               for e in events(log))
+
+
 def reply(inst, log):
     return next((e.get("result", "") for e in events(log) if e.get("type") == "result"), "")
 
@@ -130,3 +137,78 @@ def read_spend(chat, since, until):
             out["cost"] = (out["cost"] or 0) + u["_cost"]
     out["messages"] = len(seen)
     return out
+
+
+def visible(record):
+    role = record.get("type")
+    if role not in ("assistant", "user"):
+        return
+    content = record["message"]["content"]
+    for part in [{"type": "text", "text": content}] if isinstance(content, str) else content:
+        if part["type"] == "text":
+            yield {"role": role, "text": part["text"], "at": record.get("timestamp")}
+        elif part["type"] == "tool_use":
+            yield history.tool(part["id"], part["name"], part["input"])
+        elif part["type"] == "tool_result":
+            output = part.get("content", "")
+            if isinstance(output, list):
+                output = "\n".join(p["text"] for p in output if p.get("type") == "text")
+            yield {"role": "tool_result", "id": part["tool_use_id"], "output": output,
+                   "cut": part["tool_use_id"] in record.get("echo_cut", [])}
+
+
+def export(inst, session):
+    return common.export_transcript(PATTERN, inst, session, visible)
+
+
+def blocks(path):
+    for row in history.native_rows(path):
+        role = row["role"]
+        if role == "tool_call":
+            role = "assistant"
+            try:
+                args = json.loads(row["input"])
+            except ValueError:
+                args = None
+            part = {"type": "tool_use", "id": row["id"], "name": row["tool"],
+                    "input": args if isinstance(args, dict) else {"input": row["input"]}}
+        elif role == "tool_result":
+            role = "user"
+            part = {"type": "tool_result", "tool_use_id": row["id"], "content": row["output"]}
+        else:
+            part = {"type": "text", "text": row["text"]}
+        yield role, part, row
+
+
+def imported(path, sid, cwd):
+    # Claude resolves tools against the immediately preceding assistant message.
+    # Group concurrent calls and all their results before emitting the next turn.
+    from itertools import groupby
+    parent = None
+    pending = set()
+    for role, group in groupby(blocks(path), key=lambda block: block[0]):
+        parts = list(group)
+        if role == "assistant":
+            pending = {r["id"] for _, _, r in parts if r["role"] == "tool_call"}
+        else:
+            results = [i for i, (_, _, r) in enumerate(parts) if r["role"] == "tool_result"]
+            if results != list(range(len(pending))) or {parts[i][2]["id"] for i in results} != pending:
+                raise ValueError("tool results must immediately follow their Claude assistant group")
+            pending.clear()
+        row = parts[0][2]
+        cuts = [r["id"] for _, _, r in parts if r.get("cut")]
+        uid = str(uuid.uuid4())
+        yield {"type": role, "echo_cut": cuts, "uuid": uid, "parentUuid": parent, "sessionId": sid, "cwd": cwd,
+               "timestamp": row.get("at") or history.now(), "isSidechain": False, "userType": "external",
+               "message": {"role": role, "content": [part for _, part, _ in parts]}}
+        parent = uid
+    if pending:
+        raise ValueError("missing Claude tool results")
+
+
+def import_(inst, path):
+    sid = str(uuid.uuid4())
+    cwd = inst["_call"]["cwd"]
+    folder = Path(inst["home"]) / "projects" / re.sub("[^A-Za-z0-9]", "-", cwd)
+    history.stage(inst, folder / (sid + ".jsonl"), imported(path, sid, cwd))
+    return sid

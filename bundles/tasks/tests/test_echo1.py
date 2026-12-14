@@ -15,7 +15,9 @@ def task_db(path, heartbeat="2026-01-01T00:00:00+00:00", ended="2026-01-01T00:00
     """A pre-client tasks database. Echo 1 has no build columns and an unused segments table."""
     path.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(path)
-    c.executescript(store_.SCHEMA)
+    # Create the legacy schema and rows in one transaction. Otherwise SQLite
+    # flushes a separate rollback journal for each CREATE and ALTER.
+    c.executescript("BEGIN;\n" + store_.SCHEMA)
     c.execute("ALTER TABLE runs DROP COLUMN request")
     if echo1:
         c.execute("ALTER TABLE chains DROP COLUMN build")

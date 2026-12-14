@@ -7,7 +7,9 @@ and Codex, the XDG data root for OpenCode. A script uses command="<unit> <comman
 
 agents call --config FILE takes e.g. {"agent_tags":["work"], "model_tag":"high",
 "prompt_file":"job.md", "tools":false}. Omit model_tag for a modelless adapter.
-Tool jobs return the reply on success. A recorded session includes spend when available.
+Tool jobs return the final reply on success. Spend covers all recorded attempts.
+network_retries can override the machine default per call. The runner passes its
+own retry budget so a network error does not start two separate retry loops.
 The result names the registry model. Pass session back with the same project and task
 and a new message to continue. With no available instance, free_at is the earliest
 known release in UTC, or null. Unknown quota ranks after known quota at equal model
@@ -29,10 +31,14 @@ import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from . import adapters, process, polling
+from . import adapters, process, polling, selection
+from .supervision import Supervisor
+from .transfer import Transfer
 from .adapters.common import Failure
 from .machine import Machine, Rejected, baseline, same_file
 from .channel import Channel
@@ -46,7 +52,7 @@ def normalize(config, root):
     if not isinstance(config, dict):
         raise ValueError("call: expected a JSON object")
     allowed = {"agent_tags", "model_tag", "prompt_file", "message", "cwd", "log", "tools",
-               "job", "env", "timeout", "session", "task", "build", "ttl"}
+               "job", "env", "timeout", "session", "task", "build", "ttl", "network_retries"}
     unknown = config.keys() - allowed
     if unknown:
         raise ValueError(f"call: unknown fields {', '.join(sorted(unknown))}")
@@ -66,6 +72,8 @@ def normalize(config, root):
     if not isinstance(job["env"], dict) or not all(isinstance(k, str) and isinstance(v, str)
                                                    for k, v in job["env"].items()):
         raise ValueError("env: expected an object of strings")
+    if "network_retries" in job and (type(job["network_retries"]) is not int or job["network_retries"] < 0):
+        raise ValueError("network_retries: expected a nonnegative integer")
     timeout = job.get("timeout")
     if timeout is not None and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0):
         raise ValueError("timeout: expected positive seconds or null")
@@ -84,93 +92,297 @@ def normalize(config, root):
     return job
 
 
-def execute(channel, key, choice, job, session, result, progress=None):
-    registry = choice.registry
-    inst = choice.candidates[result["instance"], result["model"]].inst
-    adapter = registry.adapters[result["instance"]]
-    model = registry.models[result["model"]]["runs_on"][inst["type"]] if result["model"] else None
-    log = job["log"]
-    result["stage"] = "baseline"
-    base = session["baseline"] if session else baseline(inst["_api"], Path(job["cwd"]))
+@dataclass
+class Admission:
+    choice: selection.Selection
+    answer: dict
+    job: dict
+    native: str | None
+    incoming: bool = False
 
-    inst.update(_baseline=dict(base), _event=channel.event)
-    result["stage"] = "resume" if session else "start"
-    Path(log).parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + job["timeout"] if job.get("timeout") else None
-    child = None
-    began = datetime.now(timezone.utc).isoformat()
+    @property
+    def candidate(self):
+        return self.choice.candidates[tuple(self.answer["chosen"])]
 
-    def started(proc):
-        nonlocal child
-        child = proc
-        channel.send("started", key=key, pid=proc.pid, birth=process.birth(proc.pid), pgid=process.group(proc))
 
-    inst["_started"] = started
-    channel.send("launching", key=key)
-    try:
-        if session:
-            proc, sid = adapter.resume(inst, model, session["native"], job.get("message") or "")
+def earliest(*times):
+    return min((value for value in times if value), key=selection.timestamp, default=None)
+
+
+class Invocation:
+    """One echo call. Every change of instance goes through the broker's selection policy."""
+    def __init__(self, channel, job, session, result, progress):
+        self.progress = progress
+        self.last_progress = None
+        self.channel, self.job, self.session, self.result = channel, job, session, result
+        self.skipped = set()
+        self.network_until = {}
+        self.leases = ExitStack()
+        self.active = None
+        self.redirect = self.grant = self.target = self.transfer = self.wait_until = None
+        self.deadline = channel.deadline
+
+    def announce(self):
+        if self.progress:
+            row = {key: self.result[key] for key in ("instance", "model", "session", "log")}
+            if row != self.last_progress:
+                self.progress(row)
+                self.last_progress = row
+
+    def account(self, spend):
+        """One client result covers all its attempts, including the note-only turn."""
+        if spend is None:
+            return
+        if not isinstance(spend, dict):
+            spend = {"error": "invalid spend report"}
+        total = self.result.setdefault("spend", {})
+        if "error" in spend:
+            self.result["spend"] = spend
+        elif "error" not in total:
+            for field, value in spend.items():
+                if value is None:
+                    total.setdefault(field, None)
+                elif isinstance(value, (int, float)):
+                    total[field] = (total.get(field) or 0) + value
+
+    def own(self, answer):
+        # Admission has already swapped leases in the store. Start protecting
+        # the new key before publication, cleanup or any other fallible work.
+        previous, self.leases = self.leases, ExitStack()
+        self.active = answer["key"]
+        try:
+            self.leases.enter_context(self.channel.lease(self.active))
+        except BaseException:
+            self.channel.send("close", key=self.active)
+            raise
+        finally:
+            previous.close()
+
+    def accepted(self, name):
+        self.transfer.commit()
+        self.skipped = {name}
+        self.wait_until = None
+
+    def earliest_wait(self, available):
+        return earliest(self.wait_until, available)
+
+    def expired(self):
+        return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def release(self):
+        if self.grant:
+            self.channel.send("release", token=self.grant["token"])
+            self.grant = self.target = None
+
+    def grant_expired(self):
+        return selection.reservation_expired(self.grant, selection.now())
+
+    def reserve(self, source, key):
+        try:
+            now = selection.now()
+            self.network_until = {name: end for name, end in self.network_until.items()
+                                  if selection.timestamp(end) > now}
+            choice, answer = decide(self.channel, self.job, source=source, key=key,
+                                    exclude=self.skipped | self.network_until.keys(),
+                                    redirect=None if key else self.redirect, refresh=bool(key and len(self.result["hops"]) > 1))
+        except Rejected as exc:
+            self.channel.event("reservation_failed", instance=source, reason=str(exc))
+            return exc.free_at
+        self.grant = answer.get("reservation")
+        if self.grant:
+            self.target = choice
+        return earliest(answer.get("free_at"), *self.network_until.values())
+
+    def recipient(self, key, directory):
+        grant = self.grant
+        name, model = grant["instance"], grant["model"]
+        job = dict(self.job, log=str(self.transfer.path(".log")), session=None)
+        claim = dict(key=key, reservation=grant["token"], exclude=set(self.target.registry.instances) - {name})
+        if self.grant_expired():
+            raise Rejected("reservation expired before import")
+        # Custom importers may write directly into account state, so check the
+        # binding before invoking them as well as after potentially slow work.
+        choice, _ = decide(self.channel, job, checking=True, **claim)
+        if self.expired():
+            raise TimeoutError()
+        target = choice.candidates[name, model].inst
+        target.update(_account=grant["account"], _call=job, _baseline=dict(self.transfer.base))
+        sid, publication = self.transfer.restore(target, choice.registry.adapters[name], directory)
+        if self.expired():
+            raise TimeoutError()
+        if self.grant_expired():
+            raise Rejected("reservation expired during import")
+        if sid:
+            self.transfer.receiving(sid)
+            job.update(message=self.transfer.message())
         else:
-            proc, sid = adapter.start(inst, model, job)
-        if child is None:
-            started(proc)
-        channel.send("start", key=key, native=sid, baseline=base)
-        result["hops"].append(inst["name"])
-        if progress:
-            progress({"instance": inst["name"], "model": result["model"],
-                      "session": channel.info["session"] if sid else None, "log": log})
-        result["stage"] = "wait"
-        try:
-            code = process.wait(proc, deadline)
-        except subprocess.TimeoutExpired:
-            process.stop(proc)
-            code = process.TIMEOUT_CODE
-    finally:
-        if child is not None and child.poll() is None:
-            process.stop(child)
-        if inst.get("_attachment"):
-            inst["_attachment"].unlink(missing_ok=True)
-    result["code"] = code
-    result["stage"] = "session"
-    sid = sid or (session and session["native"])
-    if not sid and hasattr(adapter, "session_id"):
-        sid = adapter.session_id(inst, log)
-    channel.send("exit", key=key, code=code, native=sid, baseline=base)
-    if sid:
-        result["session"] = channel.info["session"]
+            job = self.transfer.clean(job)
+        choice, answer = decide(self.channel, job, **claim)
+        self.own(answer)
+        if publication and not self.expired():
+            self.transfer.publish(directory, choice.candidates[name, model].inst, publication)
+        return Admission(choice, answer, job, sid, incoming=True)
 
-    result["stage"] = "classify"
-    classification = adapter.classify(inst, log, code)
-    if isinstance(classification, str):
-        classification = {"kind": classification}
-    kind = classification["kind"]
-    if kind not in ("other", "network", "limit"):
-        raise ValueError("invalid adapter classification")
-    observed = adapter.observed_limits(inst, log) if hasattr(adapter, "observed_limits") else None
-    if kind == "limit":
-        observed = {**(observed or {}), "remaining": 0, "source": "exit",
-                    "resets_at": (observed or {}).get("resets_at") or classification.get("resets_at")}
-    success = code == 0 and kind == "other" and not classification.get("failed")
-    if classification.get("failed"):
-        result["reason"] = "CLI reported failure or an incomplete result"
-    free = channel.send("finish", key=key, kind=kind, observed=observed, success=success)["free_at"]
-    if sid:
+    def claim(self, source, key):
+        """Keep X's lease until the broker atomically swaps it for a freshly checked Y."""
+        expired = set()
+        while not self.expired():
+            if not self.grant:
+                available = self.reserve(source, key)
+                if not self.grant:
+                    self.wait_until = self.earliest_wait(available)
+                    return None
+            name = self.grant["instance"]
+            try:
+                with TemporaryDirectory(dir=self.transfer.root) as directory:
+                    admission = self.recipient(key, directory)
+            except (OSError, ValueError, RuntimeError) as exc:
+                reason = str(exc) if isinstance(exc, Rejected) else type(exc).__name__
+                self.channel.event("target_lost", instance=name, reason=reason)
+                self.wait_until = self.earliest_wait(getattr(exc, "free_at", None))
+                if self.active != key:
+                    # Y was admitted but never started. Its incoming lease
+                    # authorizes reselection with the untouched X packet.
+                    source, key = name, self.active
+                    self.skipped.add(name)
+                    self.transfer.discard()
+                    self.grant = self.target = None
+                else:
+                    if name in expired or not self.grant_expired():
+                        self.skipped.add(name)
+                    expired.add(name)
+                    self.release()
+                continue
+            self.grant = self.target = None
+            return admission
+        return None
+
+    def initial(self):
+        job, session = self.job, self.session
+        choice, answer = decide(self.channel, job, session=session)
+        if answer["chosen"]:
+            self.own(answer)
+            return Admission(choice, answer, job, session.get("native") if session else None)
+        self.wait_until = answer["free_at"]
+        if session and job.get("model_tag") and session.get("filters") == selection.filters(job):
+            self.redirect = answer.get("redirect")
+            self.skipped.add(session["instance"])
+            self.wait_until = self.earliest_wait(self.reserve(session["instance"], None))
+        if not self.grant:
+            if choice.binding_error:
+                raise Rejected(choice.binding_error)
+            self.result.update(outcome="no_candidate", free_at=self.wait_until)
+            return None
+        self.transfer = Transfer(self.channel, job, session["baseline"], self.deadline, session)
+        self.transfer.files = session.get("transfer") or {}
+        if not self.transfer.files:
+            pair = answer.get("readable")
+            if pair:
+                inst = choice.candidates[tuple(pair)].inst
+                inst["_account"] = session.get("account")
+                adapter = choice.registry.adapters[session["instance"]]
+            else:
+                inst, adapter = {"name": session["instance"]}, None
+            self.transfer.capture(inst, adapter, session["native"], None, choice.registry.output_chars)
+        item = self.claim(session["instance"], None)
+        if not item:
+            self.result.update(outcome="limited_wait", free_at=self.wait_until)
+        return item
+
+    def step(self, item):
+        choice, answer = item.choice, item.answer
+        key = answer["key"]
+        name, model = answer["chosen"]
+        inst = item.candidate.inst
+        self.skipped.add(name)
+        self.result.update(instance=name, type=inst["type"], model=model, stage="baseline")
+        if not self.transfer:
+            base = self.session["baseline"] if self.session else baseline(self.channel.api, Path(item.job["cwd"]))
+            self.transfer = Transfer(self.channel, item.job, base, self.deadline, self.session)
+            if self.session and self.session.get("transfer"):
+                self.transfer.files = self.session["transfer"]
+                item.job = (dict(item.job, message=self.transfer.message()) if item.native
+                            else self.transfer.clean(item.job))
+            elif self.session and self.session.get("interrupted") and self.transfer.archive.get("pending_note"):
+                item.job = dict(item.job, message=self.transfer.message())
+            elif self.session and not item.native:
+                item.job = self.transfer.recover_input(item.job)
+            elif self.session and self.session.get("interrupted") and not item.job.get("message"):
+                item.job = dict(item.job, message="Continue the interrupted task from where you left off.")
+        run = Supervisor(self, item)
+        kind = run.run()
+        if (self.network_until and run.confirmed and kind in ("limit", "network") and run.sid
+                and self.transfer.progressed(inst, run.sid, choice.registry.output_chars)):
+            self.network_until.clear()
+        if kind == "network":
+            # A CLI init alone cannot reset another instance's retry budget.
+            self.network_until[name] = selection.retry_time(selection.now(), choice.registry.retry_seconds)
+        if not model and kind == "network":
+            self.result["reason"] = "network"
+        if kind in ("done", "timeout") or not model or (kind == "other" and not self.grant):
+            return None
+        self.result["stage"] = "handoff"
+        if not self.grant:
+            self.wait_until = self.earliest_wait(self.reserve(name, key))
+        if run.confirmed and not self.expired():
+            self.transfer.capture(inst, run.adapter, run.sid, run.note.written, choice.registry.output_chars)
+            # If nobody can take over, checkpoint X without changing the next
+            # ordinary resume on X into a recovery instruction.
+            files = self.transfer.files if self.grant or self.transfer.files["note"] else None
+            self.channel.send("transfer", key=key, files=files, archive=self.transfer.archive)
+        if self.grant:
+            next_item = self.claim(name, key)
+            if next_item or self.expired():
+                return next_item
+        if kind == "network":
+            if not self.wait_until:
+                self.wait_until = selection.retry_time(selection.now(), choice.registry.retry_seconds)
+            # Distinguish an exhausted network retry budget on every route
+            # from a wait for a busy or quota-limited alternative.
+            if all(agent in self.network_until for agent, _ in choice.registry.candidates(self.job)):
+                self.result["reason"] = "network"
+        self.result.update(outcome="limited_wait", free_at=self.wait_until)
+        self.channel.event("handoff_wait", instance=name, reason=kind, free_at=self.wait_until)
+        return None
+
+    def run(self):
         try:
-            result["spend"] = adapter.spend(inst, sid, began, datetime.now(timezone.utc).isoformat())
-        except Exception as exc:
-            result["spend"] = {"error": type(exc).__name__}
-    if kind == "network":
-        result["reason"] = "network"
-    if kind == "limit":
-        result.update(outcome="limited_wait", free_at=free)
-    elif success:
-        if job["job"] == "tool":
-            result["stage"] = "reply"
-            result["reply"] = adapter.reply(inst, log)
-        result["outcome"] = "done"
-    if result["outcome"] != "done" and code == 0:
-        result["code"] = 1
-    del result["stage"]
+            item = self.initial()
+            while item:
+                try:
+                    item = self.step(item)
+                except (Exception, SystemExit) as exc:
+                    result = self.result
+                    result.update(code=result["code"] or 1, error=type(exc).__name__)
+                    failure = item.candidate.inst.get("_failure")
+                    if isinstance(failure, Failure):
+                        result["reason"] = failure.value
+                    elif isinstance(exc, FileNotFoundError):
+                        result["reason"] = "required file or executable unavailable"
+                    elif isinstance(exc, PermissionError):
+                        result["reason"] = "permission denied"
+                    else:
+                        result["reason"] = f"agent {result['stage']} failed"
+                    return
+            if self.result["outcome"] != "done" and not self.result["code"]:
+                self.result["code"] = 1
+            self.result.pop("stage", None)
+        except (TimeoutError, Rejected):
+            if not self.expired():
+                raise
+        finally:
+            if self.expired():
+                self.result.update(code=process.TIMEOUT_CODE, outcome="failed", reason="call deadline exceeded")
+                self.result.pop("free_at", None)
+                self.result.pop("reply", None)
+            try:
+                self.leases.close()
+            finally:
+                try:
+                    self.release()
+                finally:
+                    if self.transfer:
+                        self.transfer.discard()
 
 
 def call(config, *, api=None):
@@ -179,30 +391,58 @@ def call(config, *, api=None):
     return invoke(config, api, api.unit.name)
 
 
-def prepare(api, registry, job, previous, session=None, *, exclude=()):
+def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=False, deadline=None):
     pairs = [pair for pair in registry.candidates(job, session) if pair[0] not in exclude]
     names = dict.fromkeys(name for name, _ in pairs)
+    binding_error = None
     for name in names:
         inst = registry.instances[name]
-        if session and any(inst[k] != session[k] for k in ("type", "home")):
-            raise Rejected("session instance changed type or home")
+        if session and any(inst[k] != session[k] for k in ("type", "home", "host")):
+            binding_error = "session instance changed type, home or host"
+            pairs = []
+            break
+        if inst["host"] != "local":
+            continue  # Keep the rejection in the decision without invoking the remote handler.
+        if deadline is not None and "adapter" in inst:
+            inst.update(_api=api, _call=job, _spawn=process.spawn, _deadline=deadline)
+            continue  # The bounded probe must verify the handler before health.
         handler = adapters.session_binding(registry.adapters[name], inst)
         if session and handler != session.get("handler"):
-            raise Rejected("session handler changed or cannot be verified")
-        inst.update(_api=api, _call=job, _spawn=process.spawn, _handler=handler)
-    if previous is not None:
-        return polling.offline(api, registry, pairs, previous, session)
-    return polling.prepare(registry, pairs, None, session)
+            binding_error = "session handler changed or cannot be verified"
+            pairs = []
+            break
+        inst.update(_api=api, _call=job, _spawn=process.spawn, _handler=handler, _deadline=deadline)
+    if session and session.get("account") is not None and session["instance"] in names:
+        refresh |= "adapter" in registry.instances[session["instance"]]
+    interval = registry.poll_seconds
+    if refresh:
+        registry.poll_seconds = 0
+    try:
+        if deadline is not None:
+            prepared = polling.bounded(api, registry, pairs, previous, session, deadline)
+        elif previous is not None:
+            prepared = polling.offline(api, registry, pairs, previous, session)
+        else:
+            prepared = polling.prepare(registry, pairs, None, session)
+    finally:
+        registry.poll_seconds = interval
+    prepared.choice.binding_error = binding_error or prepared.binding_error
+    return prepared
 
 
-def decide(channel, job, *, source=None, key=None, session=None, reservation=None):
+def decide(channel, job, *, source=None, key=None, session=None, reservation=None, exclude=(), redirect=None,
+           checking=False, refresh=False):
     """Retry preparation only after an explicit refusal to commit stale policy."""
-    op = "handoff" if key else "reserve" if source else "admit"
+    op = "handoff" if key and source else "reserve" if source else "admit"
     for _ in range(3):
+        if channel.deadline is not None and time.monotonic() >= channel.deadline:
+            raise TimeoutError("call deadline exceeded")
         registry = Registry(channel.api)
         prepared = prepare(channel.api, registry, job, channel.snapshot(), session,
-                           exclude={source} if op == "reserve" else ())
-        answer = channel.decide(op, prepared, job, source=source, key=key, session=session, reservation=reservation)
+                           exclude=set(exclude) | ({source} if source else set()), refresh=bool(reservation) or refresh,
+                           deadline=channel.deadline)
+        answer = channel.decide(op, prepared, job, source=source, key=key, session=session, reservation=reservation,
+                                redirect=redirect, checking=checking)
         if not answer.get("retry"):
             return prepared.choice, answer
         channel.event("prepare_retry", reason="registry or broker changed")
@@ -226,6 +466,8 @@ def invoke(config, api, caller, *, progress=None):
              "unit": caller if job.get("task") is None else None}
     info = {**owner, "call": uuid.uuid4().hex, "session": job.get("session") or uuid.uuid4().hex}
     channel = Channel(api, info)
+    if job.get("timeout"):
+        channel.deadline = time.monotonic() + job["timeout"]
     job["log"] = job.get("log") or str(api.store("logs").path / (info["call"] + ".log"))
     result = {"code": 1, "instance": None, "type": None, "model": None, "session": job.get("session"),
               "log": job["log"], "outcome": "failed", "hops": [], "stage": "registry"}
@@ -233,30 +475,7 @@ def invoke(config, api, caller, *, progress=None):
     try:
         result["stage"] = "session"
         session = channel.send("session")["session"] if job.get("session") else None
-        choice, answer = decide(channel, job, session=session)
-        if not answer["chosen"]:
-            result.update(outcome="no_candidate", free_at=answer["free_at"])
-            del result["stage"]
-        else:
-            chosen = tuple(answer["chosen"])
-            name, model = chosen
-            inst = choice.candidates[chosen].inst
-            inst.setdefault("_account", answer["account"])
-            result.update(instance=name, type=inst["type"], model=model)
-            with channel.lease(answer["key"]):
-                try:
-                    execute(channel, answer["key"], choice, job, session, result, progress)
-                except (Exception, SystemExit) as e:
-                    result.update(code=result["code"] or 1, error=type(e).__name__)
-                    failure = choice.candidates[chosen].inst.get("_failure")
-                    if isinstance(failure, Failure):
-                        result["reason"] = failure.value
-                    elif isinstance(e, FileNotFoundError):
-                        result["reason"] = "required file or executable unavailable"
-                    elif isinstance(e, PermissionError):
-                        result["reason"] = "permission denied"
-                    else:
-                        result["reason"] = f"agent {result['stage']} failed"
+        Invocation(channel, job, session, result, progress).run()
         return result
     except (Exception, SystemExit) as exc:
         # Only known client rejections are safe to quote. Adapter messages can contain input.

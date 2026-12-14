@@ -23,6 +23,7 @@ class Poller:
         self.lock = threading.Lock()
         self.current = None
         self.flights = {}
+        self.rechecks = {}
         self.failures = {}
         self.providers = {}
 
@@ -34,9 +35,12 @@ class Poller:
                 self.providers.clear()
             return self.current
 
-    def for_call(self, registry, facts, state, when):
+    def for_call(self, registry, facts, state, when, reservation=None, deadline=None, resume=None):
         """Only stale or unverified identities need a second CLI interaction at admission."""
         periods = intervals(registry, state)
+        for name, grant in state["reservations"].items():
+            if reservation and grant.get("token") == reservation:
+                periods[name] = 0
         pending = {}
         for row in facts:
             name, model = row["name"], row["model"]
@@ -45,10 +49,16 @@ class Poller:
                 continue
             record = selection.Candidate(name, model, inst, "", row["provider"]).current(state)
             identity = row["identity"]
-            if (selection.due(record, inst, when, periods[name])
-                    or ("_account" in identity and record["account"] != identity["_account"])):
+            if resume and record and record.get("account") is not None and "_account" not in identity:
+                periods[name] = 0  # A limits-only adapter has no independent login check.
+            if record and "_account" in identity and record["account"] != identity["_account"]:
+                periods[name] = 0
+            if selection.due(record, inst, when, periods[name]):
                 pending[name] = self.schedule(registry, name, periods[name])
-        done, _ = wait(pending.values(), timeout=polling.PROBE_TIMEOUT + 2)
+        timeout = polling.PROBE_TIMEOUT + 2
+        if deadline is not None:
+            timeout = min(timeout, max(0, deadline - time.monotonic()))
+        done, _ = wait(pending.values(), timeout=timeout)
         return {name: flight.result() if flight in done else {None: "quota probe timed out"}
                 for name, flight in pending.items()}
 
@@ -56,15 +66,23 @@ class Poller:
         key = registry.version, name
         with self.lock:
             if key in self.flights:
-                return self.flights[key]
+                if interval:
+                    return self.flights[key]
+                # Resume and reservation checks require an observation made
+                # after the request. Share the next probe, never the older one.
+                return self.rechecks.setdefault(key, Future())
             flight = Future()
             failed = self.failures.get(key)
-            if failed and time.monotonic() < failed[0]:
+            if interval and failed and time.monotonic() < failed[0]:
                 flight.set_result(failed[1])
                 return flight
-            self.flights[key] = flight
-            threading.Thread(target=self.measure, args=(registry, name, interval, flight), daemon=True).start()
+            self.start(registry, name, interval, flight)
             return flight
+
+    def start(self, registry, name, interval, flight):
+        """Called under the scheduler lock, after any previous probe has published."""
+        self.flights[registry.version, name] = flight
+        threading.Thread(target=self.measure, args=(registry, name, interval, flight), daemon=True).start()
 
     def measure(self, registry, name, interval, flight):
         key = registry.version, name
@@ -78,6 +96,9 @@ class Poller:
             else:
                 self.failures.pop(key, None)
             del self.flights[key]
+            recheck = self.rechecks.pop(key, None)
+            if recheck is not None:
+                self.start(registry, name, 0, recheck)
             flight.set_result(problems)
         if problems:
             with self.machine.store.lock():
@@ -166,6 +187,6 @@ def serve(api):
         except api.Busy:
             try:
                 transport.exchange(machine.store.path, {"op": "ping"})
-            except transport.Unavailable:
+            except (transport.Unavailable, transport.Incompatible):
                 pass  # Only the lock decides takeover.
             time.sleep(1)

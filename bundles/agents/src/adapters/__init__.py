@@ -11,7 +11,20 @@ The client registers the returned process otherwise. Use inst["_spawn"](argv, cw
 inst["_started"]) to track the whole tree even if a wrapper exits first. A custom Popen must stay
 alive for its children or use a separate POSIX process group.
 health returns bool, limits returns None or {remaining, resets_at, source, account?}, classify returns
-{kind: limit|network|other, resets_at?}. Times are ISO in UTC. Optional hooks: import_, migrate, notify.
+{kind: limit|network|other, resets_at?}. Times are ISO in UTC.
+export(inst, session) returns a path to visible JSONL turns (user, assistant, tool_call, tool_result, note).
+The client supplies a temporary _history_dir and an _output_chars limit for each tool result.
+Optional import_(inst, path) and same-type migrate(source, target, session) return a native id.
+notify(inst, session, text) delivers one live instruction. Return False if unavailable.
+safe_point, notify, export, import_ and migrate run in bounded child processes. They receive
+JSON call data and fresh _api and _spawn helpers. Importers can use history.stage with _stage_dir
+to defer publication in the target home until admission. The adapter owns any direct writes.
+With a call deadline, custom binding, launch and inspection also run in supervised processes.
+A note-only resume always runs under supervision, even without a call deadline. Do not rely
+on module globals or instance mutations to communicate between hooks. Return a native session
+id and write evidence to the log or transcript. Optional opened(inst, session, log) must confirm
+this exact session from CLI evidence, even on failure. Without it, a matching native id plus a
+new visible action in export or successful completion confirms the transfer.
 """
 import hashlib
 import importlib.util
@@ -60,8 +73,9 @@ def load(inst):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     signatures = dict(REQUIRED)
-    if hasattr(module, "session_binding"):
-        signatures["session_binding"] = 1
+    for hook, count in {"session_binding": 1, "import_": 2, "migrate": 3, "notify": 3, "opened": 3}.items():
+        if hasattr(module, hook):
+            signatures[hook] = count
     for name, arity in signatures.items():
         try:
             inspect.signature(getattr(module, name)).bind(*([None] * arity))

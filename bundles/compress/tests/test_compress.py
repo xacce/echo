@@ -58,7 +58,7 @@ class CompressTests(TestCase):
         model = stand_in(self.p, "model", FAKE_MODEL)
         self.p.git("add", "-A")
         self.p.git("commit", "-q", "-m", "the model")
-        stand_registry(self.p, {"low": model})
+        stand_registry(self.p, {"text": model})
         self.jobs = self.tmp / "jobs"
         self.slot_dir = self.tmp / "project.slots" / "1"
 
@@ -101,6 +101,8 @@ class CompressTests(TestCase):
         answer = json.loads(self.echo("compress", "step", "prepare", input=json.dumps(
             {"task": self.task(tid), "deps": [], "message": "", "resume": False, "attempt": 1})))
         self.assertEqual("block" in answer, block, answer)
+        if not block:
+            self.assertIs(answer["tools"], False)
         return answer["block"] if block else answer["input"]
 
     def finish(self, tid, answer: str, given: str | None = None) -> None:
@@ -137,7 +139,7 @@ class CompressTests(TestCase):
         hid = self.echo("catalog", "hint", "add", "--area", "billing", "Короче, суммы в INT CENTS. Не float, пожалуйста.")
         tid = self.echo("compress", "hint", hid, "--area", "billing", "--tag", "rules")
         self.assertEqual(self.text(), "")  # nothing is set until the runner did it
-        self.assertEqual(self.task(tid)["fields"]["model_tag"], "low")  # the type's default model tag
+        self.assertEqual(self.task(tid)["fields"]["model_tag"], "text")  # the type's default model tag
         self.run_once()
         self.assertIn("amounts = int cents; !float\n", self.text())
         jobs = self.jobs.read_text(encoding="utf-8").split()
@@ -154,10 +156,10 @@ class CompressTests(TestCase):
             runner = loop.Runner(api, store, api.settings, out=io.StringIO())
             log = runner.logs / f"prior-{tid}.log"
             log.with_suffix(".prompt.md").write_text(original, encoding="utf-8")
-            prior = {"log": str(log), "session": "a" * 32, "backend": "stand", "model": "low", "cwd": str(self.tmp)}
+            prior = {"log": str(log), "session": "a" * 32, "backend": "stand", "model": "text", "cwd": str(self.tmp)}
             with mock.patch.object(loop.client, "start") as start:
                 start.return_value.pid = 123
-                runner.start(store.get(tid), {"model_tag": "low"}, {"job": "tool"}, "continue", prior)
+                runner.start(store.get(tid), {"model_tag": "text"}, {"job": "tool", "tools": False}, "continue", prior)
             active, = runner.active.values()
             self.assertEqual(active.job["message"], "continue")
             self.assertEqual(Path(active.job["prompt_file"]).read_text(encoding="utf-8"), original)
@@ -213,7 +215,7 @@ class CompressTests(TestCase):
         self.echo("catalog", "set", "billing", "Amounts are int cents. Never float.", "--tag", "rules")
         [t] = self.tasks()
         self.assertEqual(t["fields"], {"area": "billing", "tag": "rules", "worktree": str(self.p.root),
-                                       "file": KNOWLEDGE, "agent_tags": [], "model_tag": "low"})
+                                       "file": KNOWLEDGE, "agent_tags": [], "model_tag": "text"})
         self.compressed(t["id"], "amounts are int cents")
         self.assertEqual(self.task(t["id"])["status"], "done")
         self.assertIn("amounts are int cents\n", self.text())

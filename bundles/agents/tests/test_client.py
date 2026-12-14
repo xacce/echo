@@ -88,7 +88,7 @@ def safe_point(inst, session):
 
 
 def spend(inst, session, since, until):
-    return None
+    return data(inst).get("spend")
 """
 
 
@@ -156,6 +156,41 @@ class Calls(TestCase):
         results, _ = client.batch(api, jobs, parallel=3)
         self.assertEqual([(r["id"], r["outcome"]) for r in results],
                          [("0", "done"), ("1", "done"), ("2", "done"), ("absent", "no_candidate")])
+
+    def test_batch_retries_a_busy_peer_even_when_another_instance_has_a_reset_time(self):
+        tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        api = self.configure({"available": self.instance("one", 1),
+                              "limited": self.instance("two", limits={"remaining": 0, "resets_at": tomorrow})})
+        refusal = Event()
+        deadlines = []
+        decide = client.decide
+
+        def overlap(*args, **kwargs):
+            choice, answer = decide(*args, **kwargs)
+            if answer["chosen"]:
+                # Keep the first real admission occupied until the sibling has been refused.
+                self.assertTrue(refusal.wait(10))
+            else:
+                deadlines.append(answer["free_at"])
+                refusal.set()
+            return choice, answer
+
+        with mock.patch.object(client, "decide", overlap):
+            results, _ = client.batch(api, [dict(self.config, id=i) for i in range(2)], parallel=2)
+        self.assertEqual(deadlines, [tomorrow])
+        self.assertEqual([(r["id"], r["outcome"], r["hops"]) for r in results],
+                         [(0, "done", ["available"]), (1, "done", ["available"])])
+
+    def test_tool_reply_and_session_spend_do_not_depend_on_streaming(self):
+        self.configure({"only": self.instance("one", 1, spend={"input": 17})})
+        job = dict(self.config, job="tool", tools=True)
+        for flags in ([], ["--stream"]):
+            result = self.p.run("agents", "call", "--config", "-", *flags, input=json.dumps(job))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = [json.loads(line) for line in result.stdout.splitlines()]
+            self.assertEqual(len(rows), 1 + len(flags))
+            self.assertEqual(rows[-1]["reply"], "native high")
+            self.assertEqual(rows[-1]["spend"], {"input": 17})
 
     def test_hard_filters_order_and_resume(self):
         instances = {"partial": dict(self.instance("a", 1), tags=["local"]),

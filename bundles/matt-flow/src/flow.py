@@ -197,7 +197,7 @@ from echo_ext.tests import engine as tests_engine
 
 API = None  # the unit's api: every entry (a command, a handler) binds it first
 CLIENT = "python _echo/client/echo.py"
-MECHANICAL = {"agent_tags": ["matt-flow"]}
+MECHANICAL = {"mechanical": True, "agent_tags": ["matt-flow"]}
 MAX_ROUNDS = 3
 MAX_PR = 5
 MAX_TEST_ROUNDS = 99  # red tests: the agent fixes them round by round (as it always was)
@@ -1584,7 +1584,7 @@ def settle(cwd: Path, files: list[str], cfg: dict) -> tuple[list[str], list[str]
 Merged = list[tuple[str, Path, list[str], list[str]]]  # (branch, folder, left, done) per branch the task merges
 
 CAME_BACK = "The script merged it and its finish sent it back: see the notes above."
-NOT_HANDED = ("retry", "mechanical", "resolved_by", "spawned_by", "released", "agent_tags", "model_tag")
+NOT_HANDED = ("retry", "mechanical", "resolved_by", "spawned_by", "released", "model_tag")
 
 
 def scripted(task: dict) -> bool:

@@ -7,6 +7,7 @@ and Codex, the XDG data root for OpenCode. A script uses command="<unit> <comman
 
 agents call --config FILE takes e.g. {"agent_tags":["work"], "model_tag":"high",
 "prompt_file":"job.md", "tools":false}. Omit model_tag for a modelless adapter.
+Tool jobs return the reply on success. A recorded session includes spend when available.
 The result names the registry model. Pass session back with the same project and task
 and a new message to continue. With no available instance, free_at is the earliest
 known release in UTC, or null. Unknown quota ranks after known quota at equal model
@@ -153,7 +154,7 @@ def execute(channel, key, choice, job, session, result, progress=None):
     if classification.get("failed"):
         result["reason"] = "CLI reported failure or an incomplete result"
     free = channel.send("finish", key=key, kind=kind, observed=observed, success=success)["free_at"]
-    if progress and sid:
+    if sid:
         try:
             result["spend"] = adapter.spend(inst, sid, began, datetime.now(timezone.utc).isoformat())
         except Exception as exc:
@@ -163,7 +164,7 @@ def execute(channel, key, choice, job, session, result, progress=None):
     if kind == "limit":
         result.update(outcome="limited_wait", free_at=free)
     elif success:
-        if not job["tools"] or (progress and job["job"] == "tool"):
+        if job["job"] == "tool":
             result["stage"] = "reply"
             result["reply"] = adapter.reply(inst, log)
         result["outcome"] = "done"
@@ -304,8 +305,9 @@ def batch(api, jobs: list[dict], parallel: int, check_clean: str | None = None) 
         return {**result, "id": jobs[index].get("id")}
 
     # A batch can occupy its own last eligible instance. Allow refused calls to
-    # run after their peers release it. Narrow each round down to a serial pass,
-    # never retry a started session or wait for an external quota here.
+    # run after their peers release it. A known free_at may concern another
+    # instance. Narrow to a serial pass without waiting for external quota
+    # or retrying any job that started.
     width = max(1, parallel)
     pending = list(range(len(jobs)))
     results = [None] * len(jobs)
@@ -315,7 +317,7 @@ def batch(api, jobs: list[dict], parallel: int, check_clean: str | None = None) 
                 results[i] = result
         if width == 1 or not any(results[i]["hops"] for i in pending):
             break
-        pending = [i for i in pending if results[i]["outcome"] == "no_candidate" and not results[i]["free_at"]]
+        pending = [i for i in pending if results[i]["outcome"] == "no_candidate"]
         width //= 2
     return results, sorted(worktree_changes(check_clean) - before) if check_clean else []
 

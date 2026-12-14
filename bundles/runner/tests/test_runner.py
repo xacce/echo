@@ -111,13 +111,13 @@ class RunnerTests(RunnerProject, TestCase):
             self.tasks("release", str(tid))
             r.store.move(tid, "work")
             previous = {"session": sid, "model": "medium", "backend": "stand"} if state == "limited_wait" else {}
-            note = {"free_at": f"2030-01-01T00:00:0{tid}Z", "message": state}
+            until = f"2030-01-01T00:00:0{tid}Z"
             filters = {"agent_tags": [], "model_tag": "medium"}
             request = {"task_filters": filters, "filters": filters, "message": "", "prepared": {}}
             log = r.logs / f"prior-{tid}.log"
             log.with_suffix(".prompt.md").write_text("saved input", encoding="utf-8")
             rid = r.runs.add_run(tid, log=str(log), request=json.dumps(request), **previous)
-            r.runs.end_run(rid, state, 1, json.dumps(note))
+            r.runs.end_wait(rid, state, 1, until, state)
         with mock.patch.object(loop, "time") as clock, mock.patch.object(loop.client, "start") as start:
             start.return_value.pid = 123
             clock.time.return_value = reset
@@ -166,7 +166,7 @@ class RunnerTests(RunnerProject, TestCase):
         for tid, state in enumerate(("no_candidate", "limited_wait"), 1):
             last = recovered.runs.last_run(tid)
             self.assertEqual(last["state"], state)
-            self.assertEqual(json.loads(last["note"])["free_at"], until)
+            self.assertEqual(recovered.runs.wait_info(last).free_at, until)
             self.assertTrue(recovered.resting(tid))
         self.assertEqual(recovered.runs.last_run(3)["state"], "interrupted")
         self.assertFalse(recovered.resting(3))
@@ -186,6 +186,51 @@ class RunnerTests(RunnerProject, TestCase):
         with mock.patch.object(loop.client, "start") as start:
             restarted.take()
             start.assert_not_called()
+
+    def test_prepare_can_only_narrow_task_filters_before_the_client_starts(self):
+        r = self.runner()
+        for tid, answer in enumerate(({"model_tag": "high"}, {"agent_tags": ["local", "work"]},
+                                      {"model_tag": "low"}, {"mechanical": True, "agent_tags": ["local"]}), 1):
+            self.add("A", "--agent-tag", "work", "--model-tag", "high")
+            self.tasks("release", str(tid))
+            r.store.move(tid, "work")
+            with mock.patch.object(r, "step", return_value=(0, json.dumps(answer))), \
+                    mock.patch.object(loop.client, "start") as start:
+                start.return_value.pid = 123
+                r.launch(tid)
+                if tid <= 2:
+                    job = start.call_args.args[1]
+                    self.assertEqual(job["model_tag"], "high")
+                    self.assertEqual(job["agent_tags"], ["work"] if tid == 1 else ["work", "local"])
+                else:
+                    start.assert_not_called()
+                    self.assertEqual(r.store.get(tid)["status"], "blocked")
+                    self.assertIsNone(r.runs.last_run(tid))
+
+    def test_resume_keeps_tags_added_by_the_initial_prepare(self):
+        r = self.runner()
+        # A step supplying environment values runs again after restart.
+        with mock.patch.object(r, "step", return_value=(0, '{"agent_tags":["local"],"env":{}}')):
+            self.pending_call(r, 1, "limited_wait", "2000-01-01T00:00:00Z")
+        restarted = self.runner()
+        restarted.recover()
+        with mock.patch.object(restarted, "step", return_value=(0, "{}")) as step, \
+                mock.patch.object(loop.client, "start") as start:
+            start.return_value.pid = 123
+            restarted.take()
+        self.assertTrue(step.call_args.args[2]["resume"])
+        job = start.call_args.args[1]
+        self.assertEqual(job["session"], "a" * 32)
+        self.assertEqual(job["agent_tags"], ["work", "local"])
+        self.assertEqual(job["model_tag"], "high")
+
+    def test_only_the_declared_mechanical_tag_can_replace_a_model_step(self):
+        requested = {"model_tag": "high", "agent_tags": ["account"]}
+        chosen = {"mechanical": True, "agent_tags": ["script"]}
+        self.assertEqual(loop.prepared_filters(requested, chosen, "script"), {"agent_tags": ["script"]})
+        for wrong in (dict(chosen, model_tag="high"), dict(chosen, agent_tags=["other"])):
+            with self.assertRaisesRegex(loop.TaskError, "mechanical_tag"):
+                loop.prepared_filters(requested, wrong, "script")
 
     def test_retagged_tasks_get_full_input_after_a_limit_and_restart(self):
         r = self.runner()

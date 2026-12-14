@@ -13,9 +13,12 @@ import socket
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
 
 from .store import Store, now
 
+CLIENT_WAITS = ("no_candidate", "limited_wait")
+WAIT_PARAMS = ",".join("?" for _ in CLIENT_WAITS)
 DEAD_AFTER = 60  # seconds without a heartbeat: the runner is gone
 BEAT_SECONDS = 5
 DEFAULT_SLICE = 900  # ids per `IN (...)` when the connection does not say its variable limit
@@ -27,6 +30,11 @@ def ago(iso: str | None) -> float:
         return (datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds()
     except (TypeError, ValueError):
         return float("inf")
+
+
+class ClientWait(NamedTuple):
+    free_at: str | None
+    message: str
 
 
 class Runs:
@@ -104,13 +112,24 @@ class Runs:
         with self.db:
             return bool(self.db.execute("UPDATE runner SET stop=1 WHERE id=1 AND pid IS NOT NULL").rowcount)
 
+    def end_wait(self, rid: int, state: str, code: int, free_at: str | None, message: str, **cols) -> None:
+        """Commit the client session, refusal and retry data together."""
+        if state not in CLIENT_WAITS:
+            raise ValueError(f"not a client wait: {state}")
+        self.end_run(rid, state, code, json.dumps(ClientWait(free_at, message)._asdict()), **cols)
+
+    @staticmethod
+    def wait_info(run) -> ClientWait:
+        note = json.loads(run["note"])
+        return ClientWait(note["free_at"], note.get("message", ""))
+
     def waits(self) -> dict[str, str]:
         """Known future deadlines of tasks still waiting for a client retry."""
         rows = self.db.execute(
             "SELECT task, note FROM runs r JOIN tasks t ON t.id=r.task WHERE t.status='work' "
-            "AND r.state IN ('no_candidate','limited_wait') "
-            "AND r.id=(SELECT MAX(id) FROM runs WHERE task=r.task)")
-        return {str(tid): until for tid, note in rows if (until := json.loads(note)["free_at"]) and ago(until) < 0}
+            f"AND r.state IN ({WAIT_PARAMS}) "
+            "AND r.id=(SELECT MAX(id) FROM runs WHERE task=r.task)", CLIENT_WAITS)
+        return {str(row["task"]): until for row in rows if (until := self.wait_info(row).free_at) and ago(until) < 0}
 
     # --- runs ---
 
@@ -169,7 +188,7 @@ class Runs:
         """States of the task's last n ended runs, newest first."""
         return [r[0] for r in self.db.execute(
             "SELECT state FROM runs WHERE task=? AND ended IS NOT NULL "
-            "AND state NOT IN ('no_candidate','limited_wait') ORDER BY id DESC LIMIT ?", (task, n))]
+            f"AND state NOT IN ({WAIT_PARAMS}) ORDER BY id DESC LIMIT ?", (task, *CLIENT_WAITS, n))]
 
     def count(self, task: int, state: str) -> int:
         return self.db.execute("SELECT COUNT(*) FROM runs WHERE task=? AND state=?", (task, state)).fetchone()[0]

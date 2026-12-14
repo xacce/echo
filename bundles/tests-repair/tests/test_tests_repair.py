@@ -41,6 +41,8 @@ def load_repair():
 
 
 class TestsRepairTests(TestCase):
+    tags = ("cpu-low", "disk-low")
+
     def setUp(self):
         super().setUp()
         self.repair = load_repair()
@@ -98,9 +100,16 @@ class TestsRepairTests(TestCase):
 
     def test_the_work_model_tag_is_the_task_s_field(self):
         self.rows(("py:a.T.x", "tests/a.py"))
-        self.task["fields"]["work_model_tag"] = "high"
+        self.task["fields"].update(work_model_tag="high", work_agent_tags=["private"])
         self.repair.run(12)
         self.assertEqual(self.plans[0]["tasks"][0]["model_tag"], "high")
+        self.assertEqual(self.plans[0]["tasks"][0]["agent_tags"], ["private"])
+
+    def test_obsolete_work_tier_is_reported_before_booking_a_slot(self):
+        self.task["fields"]["work_tier"] = "senior"
+        with self.assertRaisesRegex(self.flow.FlowError, "work_model_tag"):
+            self.repair.prepare({"task": self.task})
+        self.assertEqual(self.calls, [])
 
     def test_nothing_to_take_no_chain_and_done(self):
         self.repair.run(12)

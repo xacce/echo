@@ -1,7 +1,9 @@
 """tasks' core:import: echo 1's task database into the clone's store with ids kept. a live echo 1 runner or an unfinished run refuses."""
+import io
 import json
 import runpy
 import sqlite3
+from contextlib import closing, redirect_stdout
 
 from echo.testkit import TestCase, module
 
@@ -34,6 +36,13 @@ def task_db(path, heartbeat="2026-01-01T00:00:00+00:00", ended="2026-01-01T00:00
     c.close()
 
 
+def repair_tasks(path):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE tasks SET type='tests-repair' WHERE id IN (7, 9)")
+        db.executemany("INSERT INTO fields VALUES (?, 'work_tier', ?)",
+                       [(7, '"middle"'), (9, '"senior"'), (12, '"custom"')])
+
+
 class Echo1Test(TestCase):
     tags = ("cpu-low", "disk-low")
 
@@ -63,22 +72,39 @@ class Echo1Test(TestCase):
         c.close()
         self.assertEqual(p.run("tasks", "show", "9").returncode, 0)
 
+    def test_import_names_unfinished_repairs_that_need_work_tags(self):
+        p, v1 = self.project_with()
+        repair_tasks(v1 / "tasks" / "tasks.db")
+        r = p.run("import", str(v1))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('tests-repair #9 had work_tier="senior"', r.stdout)
+        self.assertIn("work_model_tag", r.stdout)
+        self.assertIn("work_agent_tags", r.stdout)
+        self.assertNotIn("tests-repair #7", r.stdout)
+
     def test_format_one_archives_selectors_before_export_and_import(self):
         p = self.project(units=["tasks"])
         api = p.api("tasks")
         path = api.store("tasks").path
         task_db(path / "tasks.db", echo1=False)
         migration = runpy.run_path(str(api.unit.resource("migrate/tasks/1.py")))
-        migration["up"](path)
+        repair_tasks(path / "tasks.db")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            migration["up"](path)
+        self.assertIn('tests-repair #9 had work_tier="senior"', out.getvalue())
+        self.assertNotIn("tests-repair #7", out.getvalue())
         with store_.Store(api) as store:
             fresh = store.add("new", fields={"model_tag": "high", "agent_tags": ["local"]})
             records = store.export()
             restored = store.import_(records)
             self.assertEqual(store.get(restored[7])["status"], "done")
             self.assertEqual(store.get(restored[fresh])["fields"], store.get(fresh)["fields"])
-            for tid, keys in [(7, {"tier": "senior"}), (9, {"agent": "old", "model": "old-model"}),
+            for tid, keys in [(7, {"tier": "senior", "work_tier": "middle"}),
+                              (9, {"agent": "old", "model": "old-model", "work_tier": "senior"}),
                               (12, {"fallback": ["other"]})]:
-                self.assertEqual(store.get(restored[tid])["fields"], {})
+                fields = {"work_tier": "custom"} if tid == 12 else {}
+                self.assertEqual(store.get(restored[tid])["fields"], fields)
                 history = {e["key"]: e["value"] for e in store.log(restored[tid]) if e["event"] == "field_removed"}
                 self.assertEqual(history, keys)
             self.assertIsNone(store.db.execute("SELECT request FROM runs WHERE id=3").fetchone()[0])

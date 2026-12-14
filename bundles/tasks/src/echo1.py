@@ -21,11 +21,12 @@ def take(api, payload: dict) -> dict:
         counts = api.echo1_tables(src, store.db, drop=UNUSED)
         with store.db:
             store.db.execute("DELETE FROM runner")
-            runpy.run_path(str(api.unit.resource("migrate/tasks/1.py")))["archive"](store.db)
+            archived = runpy.run_path(str(api.unit.resource("migrate/tasks/1.py")))["archive"](store.db)
         wf = store.workflow
         notes = [", ".join(f"{t} {n}" for t, n in counts.items() if n and not t.startswith("-"))] if any(
             n for t, n in counts.items() if not t.startswith("-")) else []
         notes += [f"{n} rows of echo 1's unused table {t[1:]} not carried" for t, n in counts.items() if t.startswith("-")]
+        notes.extend(archived)
         if counts.get("tasks"):
             by = store.db.execute("SELECT status, COUNT(*) FROM tasks GROUP BY status ORDER BY status").fetchall()
             notes.append("tasks by status: " + ", ".join(f"{s} {n}" for s, n in by))

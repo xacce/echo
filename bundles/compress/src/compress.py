@@ -267,7 +267,7 @@ def prepare(api, task: dict) -> dict:
         else:
             cat = Catalog(api.of("catalog"))
             prompt = keys_head() + search.key_message(cat, f["area"], f["tag"], cat.text(f["area"], f["tag"]))
-    return {"input": prompt, "cwd": tempfile.gettempdir(), "job": "tool"}
+    return {"input": prompt, "cwd": tempfile.gettempdir(), "job": "tool", "tools": False}
 
 
 def _read(path: Path) -> str:

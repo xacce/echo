@@ -1,2 +1,2 @@
 bump: major
-Select compression and search-key workers by task type defaults and consume the client reply.
+Run compression and search-key tasks with tools disabled, default to the text model tag and consume the client reply.

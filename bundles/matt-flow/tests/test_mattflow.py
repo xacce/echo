@@ -1066,12 +1066,23 @@ class MattFlowLocalChainTests(TestCase):
 class MattFlowConflictedMergeTests(EndToEnd):
     """The chain into dev with conflicts: merge-dev hands the merge to a task it spawns; its slot is free after."""
 
+    tags = ("cpu-low", "disk-low")
+
     def test_a_conflicted_merge_is_resolved_by_the_spawned_task_and_the_merge_slot_is_freed(self):
+        # Both accounts support the merge model. Only one may resolve this conflict.
+        settings = self.p.home / "settings.json"
+        config = json.loads(settings.read_text(encoding="utf-8"))
+        instances = config["agents"]["instances"]
+        account = self.p.home / "private"
+        account.mkdir()
+        instances["allowed"] = dict(instances["stand"], home=str(account), tags=["private"], priority=200)
+        settings.write_text(json.dumps(config), encoding="utf-8")
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"name": "t", "unit": "u", "tasks": [{"key": "a", "title": "Merged", "model_tag": "medium",
                                                                     "body": "x"}]}), encoding="utf-8")
         made = json.loads(self.run_echo("matt-flow", "plan", str(plan)))
         self.assertEqual((made["merge"], made["post_merge"], made["land"]), (5, 6, 7))
+        self.run_echo("tasks", "field", "5", "agent_tags", '["private"]')
         self.run_echo("tasks", "release", "7")
         r = self.client("runner", "start", "--once", env={"FAKE_DEV_CONFLICT": "1"}, timeout=RUN_SECONDS)
         log = r.stdout + r.stderr
@@ -1080,6 +1091,11 @@ class MattFlowConflictedMergeTests(EndToEnd):
                  if c["type"] == "merge-dev"]
         self.assertEqual([c["task"] for c in calls], [8])  # spawned by merge-dev 5
         self.assertEqual(self.task(8)["fields"]["spawned_by"], 5)
+        self.assertEqual(self.task(8)["fields"]["agent_tags"], ["private"])
+        store, runs = self.runs()
+        with store:
+            self.assertEqual(runs.last_run(5)["backend"], "matt-flow")
+            self.assertEqual(runs.last_run(8)["backend"], "allowed")
         self.assertEqual(self.task(5)["fields"]["resolved_by"], 8)
         self.assertIn("Left to you:\n- chain/", calls[0]["prompt"])  # the merge plan
         self.assertIn("): task1.txt", calls[0]["prompt"])

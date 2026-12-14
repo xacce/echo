@@ -36,6 +36,8 @@ def branch(tid: int | str) -> str:
 
 def prepare(data: dict) -> dict:
     task = data["task"]
+    if "work_tier" in task["fields"]:
+        raise flow.FlowError("work_tier was removed. Use work_model_tag and optional work_agent_tags")
     cwd = flow.slot_for(f"repair{task['id']}", branch(task["id"]), flow.dev_branch())  # its own branch at dev
     if isinstance(cwd, str):
         return {"wait": cwd}

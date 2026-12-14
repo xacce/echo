@@ -153,6 +153,7 @@ class Workflow:
         self.known: dict[str, str] = {}  # every type a contribution names -> the contribution
         self.types: dict[str, str] = {}
         self.defaults: dict[str, dict] = {}
+        self.mechanical_tags: dict[str, str] = {}
         self.hand_in: set[str] = set()
         self.exclusive: dict[str, list[str]] = {}
         self.status_steps: dict[str, str] = {}
@@ -178,6 +179,8 @@ class Workflow:
             self.known[type_] = cid
             if d.get("command"):
                 self.types[type_] = f"{unit}:{d['command']}"
+                if d.get("mechanical_tag"):
+                    self.mechanical_tags[type_] = d["mechanical_tag"]
             self.defaults[type_] = selection(d, required=False)
             if d.get("hand_in"):
                 self.hand_in.add(type_)

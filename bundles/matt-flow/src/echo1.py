@@ -11,14 +11,24 @@ def take(api, payload: dict) -> dict:
     cfg = api.echo1_config(Path(payload["v1"])).get("mattflow")
     if cfg is None:
         return {}
+    notes = []
+
+    def converted(settings, prefix, replacements):
+        kept = dict(settings)
+        for key, new in replacements.items():
+            if key in kept:
+                del kept[key]
+                target = prefix.replace("mattflow", "matt-flow")
+                notes.append(f"{prefix}.{key} dropped. Configure {target}.{new} with tags.")
+        return kept
+
     if isinstance(cfg, dict):
-        cfg = {k: v for k, v in cfg.items() if k not in ("findings_agent", "findings_model")}
+        cfg = converted(cfg, "mattflow", {"findings_agent": "findings_agent_tags", "findings_model": "findings_model_tag"})
         if isinstance(cfg.get("merge"), dict):
-            cfg["merge"] = {k: v for k, v in cfg["merge"].items() if k not in ("tiers", "default")}
+            cfg["merge"] = converted(cfg["merge"], "mattflow.merge", {"tiers": "model_tags", "default": "default"})
     if not isinstance(cfg, dict) or set(cfg) - set(KEYS):
         raise api.EchoError(f"config.json: mattflow has {sorted(set(cfg) - set(KEYS)) if isinstance(cfg, dict) else cfg!r}"
                             f": not one of {', '.join(KEYS)}")
-    cfg, notes = dict(cfg), []
     regen = (cfg.get("merge") or {}).get("regenerate")
     if regen:
         own = [p for p in regen.get("paths", []) if p.replace("\\", "/").startswith("_echo/")]

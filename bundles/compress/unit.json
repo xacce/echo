@@ -7,7 +7,7 @@
  "contrib": {
   "core:import": [{"id": "import", "run": "echo1:take"}],
   "catalog:changed": [{"id": "queue", "run": "compress:changed"}],
-  "tasks:types": [{"id": "compress", "value": {"type": "compress", "command": "step", "model_tag": "low"}},
-                  {"id": "keys", "value": {"type": "keys", "command": "step", "model_tag": "low"}}]
+  "tasks:types": [{"id": "compress", "value": {"type": "compress", "command": "step", "model_tag": "text"}},
+                  {"id": "keys", "value": {"type": "keys", "command": "step", "model_tag": "text"}}]
  }
 }

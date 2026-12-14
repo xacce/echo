@@ -19,13 +19,12 @@ from echo_ext.agents import client
 from echo_ext.problems import problems
 from echo_ext.studio.beacon import Beacon
 from echo_ext.tasks.events import move
-from echo_ext.tasks.runs import Runs, ago
+from echo_ext.tasks.runs import CLIENT_WAITS, Runs, ago
 from echo_ext.tasks.store import (POOL, RUN_ENV, SCOPE_ENV, Store, TaskError, now, priority_of, priority_weight,
                                   selection)
 
 from .services import Services
 
-CLIENT_WAITS = ("no_candidate", "limited_wait")
 WAITS = "(the task waits"  # in the problem of a task that has no model: closed when it has one
 CLIENT = "python _echo/client/echo.py"
 MESSAGES = {
@@ -115,6 +114,19 @@ def same_filters(left: dict, right: dict) -> bool:
     """Instance tags are a conjunction, so reordering them keeps the session."""
     return (left.get("model_tag") == right.get("model_tag") and
             set(left.get("agent_tags", [])) == set(right.get("agent_tags", [])))
+
+
+def prepared_filters(requested: dict, chosen: dict, mechanical_tag: str | None) -> dict:
+    """A model step may only narrow the task's selection. A declared script has its own tag."""
+    extra = selection(chosen, required=False)
+    if chosen.get("mechanical") is True:
+        if not mechanical_tag or extra != {"agent_tags": [mechanical_tag]}:
+            raise TaskError("mechanical step must use only the type's declared mechanical_tag, without a model")
+        return extra
+    if "model_tag" in extra and extra["model_tag"] != requested.get("model_tag"):
+        raise TaskError("prepare cannot change the task's model_tag")
+    tags = list(dict.fromkeys([*requested["agent_tags"], *extra.get("agent_tags", [])]))
+    return selection({**requested, "agent_tags": tags})
 
 
 def read_client(path: Path) -> dict:
@@ -230,8 +242,10 @@ class Runner:
         last = self.runs.last_run(tid)
         previous = json.loads(last["request"] or "{}") if last else {}
         changed = "task_filters" in previous and not same_filters(previous["task_filters"], requested)
-        going_on = bool(resume and last and last["session"] and not changed and
-                        same_filters(previous.get("filters", {}), requested))
+        prior = previous.get("filters", {})
+        going_on = bool(resume and last and last["session"] and not changed and prior and
+                        prior.get("model_tag") == requested.get("model_tag") and
+                        set(requested["agent_tags"]).issubset(prior["agent_tags"]))
         if changed:
             self.event("selection-changed", tid, previous=previous["task_filters"], current=requested)
             self.prepared.pop(tid, None)
@@ -256,12 +270,16 @@ class Runner:
             self.block(tid, str(chosen["block"])[-500:])
             return True
         try:
-            filters = selection(selection(chosen, required=False) or requested)
+            # A resume may omit tags the initial prepare added. Keep those restrictions too.
+            base = prior if going_on else requested
+            filters = prepared_filters(base, chosen, self.store.workflow.mechanical_tags.get(task["type"]))
+            if chosen.get("mechanical") is True:
+                going_on = False
+            elif going_on and not same_filters(filters, prior):
+                raise TaskError("prepare cannot change the session's tags on resume. Set new tags on the task")
         except TaskError as e:
             self.block(tid, f"invalid prepare selection: {e}")
             return True
-        if not same_filters(filters, requested):
-            going_on = False  # a mechanical step of a model task has its own command
         self.prepared.pop(tid, None)
         self.waiting.pop(tid, None)
         if going_on and last["state"] != "no_candidate":
@@ -540,10 +558,7 @@ class Runner:
                 request = json.loads(run["request"] or "{}")
                 message = MESSAGES["limited"] if outcome == "limited_wait" else request.get("message", "")
                 until = result.get("free_at")
-                note = json.dumps({"free_at": until, "message": message})
-                # Session, final state and deadline form one SQLite transaction.
-                # A crash before it leaves an open run with a replayable result.
-                self.runs.end_run(rid, outcome, code, note, **cols)
+                self.runs.end_wait(rid, outcome, code, until, message, **cols)
                 self.event(outcome, tid, rid, free_at=until)
                 self.restore_wait(self.runs.run(rid), prepared)
                 return
@@ -570,7 +585,7 @@ class Runner:
 
     def restore_wait(self, run: dict, prepared: dict | None = None) -> None:
         tid = run["task"]
-        note = json.loads(run["note"])
+        wait = self.runs.wait_info(run)
         request = json.loads(run["request"] or "{}")
         if prepared is None and "prepared" in request and run["log"]:
             prompt = Path(run["log"]).with_suffix(".prompt.md")
@@ -581,7 +596,7 @@ class Runner:
                 prepared = dict(request["prepared"], input=text)
         if prepared is not None:
             self.prepared[tid] = prepared
-        self.defer(tid, run["state"], note["free_at"], note["message"])
+        self.defer(tid, run["state"], wait.free_at, wait.message)
 
     # --- finish: in the background, the loop goes on ---
 

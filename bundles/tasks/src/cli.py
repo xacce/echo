@@ -60,7 +60,7 @@ priority is taken more often, a lower one still gets its turn, equal priorities 
 Storage: the clone store `tasks` (sqlite, not in git), shared by every worktree and slot.
 Statuses and moves: the point `tasks:workflow`, {"statuses": [...], "moves": [[from, to], ...]}, `*` = any; task
 types: the point `tasks:types`, one entry per type: its `command` (the contributing unit's command that runs its
-steps, for the runner), `hand_in` (its finish knows the hand-in, below), `agent_tags`, `model_tag`, `exclusive`
+steps, for the runner), `hand_in` (its finish knows the hand-in, below), `agent_tags`, `model_tag`, `mechanical_tag`, `exclusive`
 and how the status view reads it. `python _echo/client/echo.py explain tasks:types` says it all.
 Chain build: a chain runs on the set it was released on (`chains` shows it as `build`); `chain ID build` moves it to
 the set the command runs on, on the user's word.

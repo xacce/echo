@@ -41,13 +41,14 @@ def read(runs: Runs, ids: list[int] | None) -> dict:
         if event != "waiting":
             continue
         try:
-            why = json.loads(data).get("why")
+            details = json.loads(data)
+            why = details.get("why")
         except (TypeError, ValueError, AttributeError):
             continue  # one bad event: skipped, the others still read
         if not isinstance(why, str) or not why.strip():
             continue
         why = why.strip().splitlines()[0]
-        if why.startswith(("no_candidate until ", "limited_wait until ")) and str(tid) not in out["limits"]:
+        if details.get("free_at") and str(tid) not in out["limits"]:
             continue
         out["waiting"][str(tid)] = why
     return out

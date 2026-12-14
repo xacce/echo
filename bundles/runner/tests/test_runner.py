@@ -111,8 +111,13 @@ class RunnerTests(RunnerProject, TestCase):
             self.tasks("release", str(tid))
             r.store.move(tid, "work")
             previous = {"session": sid, "model": "medium", "backend": "stand"} if state == "limited_wait" else {}
-            note = {"free_at": f"2030-01-01T00:00:0{tid}Z", "message": state, "prepared": {"input": "saved input"}}
-            r.runs.end_run(r.runs.add_run(tid, **previous), state, 1, json.dumps(note))
+            note = {"free_at": f"2030-01-01T00:00:0{tid}Z", "message": state}
+            filters = {"agent_tags": [], "model_tag": "medium"}
+            request = {"task_filters": filters, "filters": filters, "message": "", "prepared": {}}
+            log = r.logs / f"prior-{tid}.log"
+            log.with_suffix(".prompt.md").write_text("saved input", encoding="utf-8")
+            rid = r.runs.add_run(tid, log=str(log), request=json.dumps(request), **previous)
+            r.runs.end_run(rid, state, 1, json.dumps(note))
         with mock.patch.object(loop, "time") as clock, mock.patch.object(loop.client, "start") as start:
             start.return_value.pid = 123
             clock.time.return_value = reset
@@ -131,6 +136,75 @@ class RunnerTests(RunnerProject, TestCase):
             second = start.call_args.args[1]
             self.assertEqual((second["task"], second["session"], second["message"]), (2, sid, "limited_wait"))
             self.assertEqual(r.pending, [])
+
+    def pending_call(self, r, tid, outcome, until):
+        """A real run and prompt, with the client's last JSON line already on disk."""
+        self.add("A", "--agent-tag", "work", "--model-tag", "high")
+        self.tasks("release", str(tid))
+        r.store.move(tid, "work")
+        with mock.patch.object(loop.client, "start") as start:
+            start.return_value.pid = 123
+            r.launch(tid)
+        active = next(a for a in r.active.values() if a.task == tid)
+        result = {"instance": None, "session": None, "log": active.job["log"], "model": None}
+        lines = []
+        if outcome != "no_candidate":
+            result.update(instance="first", model="initial", session="a" * 32)
+            lines.append(json.dumps(result))
+        if outcome:
+            lines.append(json.dumps(dict(result, outcome=outcome, free_at=until, code=1)))
+        active.output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return active
+
+    def test_open_runs_recover_final_waits_but_a_start_record_is_interrupted(self):
+        r = self.runner()
+        until = "2099-01-01T00:00:00Z"
+        for tid, outcome in enumerate(("no_candidate", "limited_wait", None), 1):
+            self.pending_call(r, tid, outcome, until)
+        recovered = self.runner()
+        recovered.recover()
+        for tid, state in enumerate(("no_candidate", "limited_wait"), 1):
+            last = recovered.runs.last_run(tid)
+            self.assertEqual(last["state"], state)
+            self.assertEqual(json.loads(last["note"])["free_at"], until)
+            self.assertTrue(recovered.resting(tid))
+        self.assertEqual(recovered.runs.last_run(3)["state"], "interrupted")
+        self.assertFalse(recovered.resting(3))
+        self.assertEqual(dict(recovered.pending)[3], loop.MESSAGES["restarted"])
+
+    def test_stop_after_the_client_response_keeps_the_wait(self):
+        r = self.runner()
+        until = "2099-01-01T00:00:00Z"
+        for tid, outcome in enumerate(("no_candidate", "limited_wait"), 1):
+            active = self.pending_call(r, tid, outcome, until)
+            with mock.patch.object(loop.client, "cancel"):
+                r.stop(active, "interrupted", "stopping")
+            self.assertEqual(r.runs.last_run(tid)["state"], outcome)
+        restarted = self.runner()
+        restarted.recover()
+        self.assertEqual(restarted.runs.waits(), {"1": until, "2": until})
+        with mock.patch.object(loop.client, "start") as start:
+            restarted.take()
+            start.assert_not_called()
+
+    def test_retagged_tasks_get_full_input_after_a_limit_and_restart(self):
+        r = self.runner()
+        for tid, (key, value) in enumerate((("model_tag", "medium"), ("agent_tags", ["other"])), 1):
+            self.pending_call(r, tid, "limited_wait", "2000-01-01T00:00:00Z")
+            r.store.field(tid, key, value)
+        restarted = self.runner(threads=2)
+        restarted.recover()
+        with mock.patch.object(restarted, "step", return_value=(0, '{"input":"full task"}')) as step, \
+                mock.patch.object(loop.client, "start") as start:
+            start.return_value.pid = 123
+            restarted.take()
+        self.assertEqual([call.args[2]["resume"] for call in step.call_args_list], [False, False])
+        jobs = {call.args[1]["task"]: call.args[1] for call in start.call_args_list}
+        self.assertEqual(jobs[1]["model_tag"], "medium")
+        self.assertEqual(jobs[2]["agent_tags"], ["other"])
+        for job in jobs.values():
+            self.assertIsNone(job["session"])
+            self.assertIn("full task", Path(job["prompt_file"]).read_text(encoding="utf-8"))
 
     def test_a_missing_machine_registry_refuses_before_claiming_tasks(self):
         self.add("A")
@@ -790,7 +864,9 @@ class ServicesTests(RunnerProject, TestCase):
         s.check()
         self.assertEqual(sorted(events), [("service-started", name)
                                           for name in ("local:long", "local:short", "runner:broker")])
+        broker = s.items["runner:broker"].proc
         s.items["local:short"].proc.wait(RUN_SECONDS)
+        self.assertIsNone(broker.poll(), (logs / "service-runner-broker.log").read_text(encoding="utf-8"))
         events.clear()
         s.check()
         self.assertEqual(events, [("service-ended", "local:short")])  # not again within a minute
@@ -799,6 +875,7 @@ class ServicesTests(RunnerProject, TestCase):
         self.assertEqual(events[-1], ("service-started", "local:short"))
         s.items["local:short"].proc.wait(RUN_SECONDS)
         s.stop()
+        self.assertIsNotNone(broker.poll())
         self.assertIsNone(s.items["local:long"].proc)
         self.assertIn(("service-stopped", "local:long"), events)
         self.assertEqual((logs / "service-local-short.log").read_text(encoding="utf-8"), "up go\nup go\n")

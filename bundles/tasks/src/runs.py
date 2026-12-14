@@ -6,7 +6,7 @@ read-only store reads, never writes).
 
 A run: task, backend (the instance name), model (the registry key), session (the echo ID), chat, log, cwd, pid, build (the set it ran on), started, ended, code, state
 (running, ended, failed, stuck, limited_wait, no_candidate, interrupted, cancelled, unfinished), note, finish (running, ok, failed),
-finish_started, spend (JSON, what its agent spent)."""
+finish_started, spend (JSON, what its agent spent), request (JSON, client filters and retry data)."""
 import json
 import os
 import socket
@@ -117,10 +117,10 @@ class Runs:
     def add_run(self, task: int, **cols) -> int:
         with self.db:
             return self.db.execute(
-                "INSERT INTO runs (task, backend, model, session, chat, log, cwd, pid, build, started, state) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?, 'running')",
+                "INSERT INTO runs (task, backend, model, session, chat, log, cwd, pid, build, started, request, state) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?, 'running')",
                 (task, cols.get("backend"), cols.get("model"), cols.get("session"), cols.get("chat"),
-                 cols.get("log"), cols.get("cwd"), cols.get("pid"), cols.get("build"), now())).lastrowid
+                 cols.get("log"), cols.get("cwd"), cols.get("pid"), cols.get("build"), now(), cols.get("request"))).lastrowid
 
     def update_run(self, rid: int, **cols) -> None:
         with self.db:

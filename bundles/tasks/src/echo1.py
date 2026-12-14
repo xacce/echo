@@ -2,6 +2,7 @@
 clone's store, ids kept, without importing model settings. echo 1's runner must be stopped and no
 run unfinished: a live one would go on writing the old database. The runner's row is not carried (echo 2's runner
 takes its place anew); a chain started under echo 1 has no build (it runs on the project's pin)."""
+import runpy
 import sqlite3
 from pathlib import Path
 
@@ -20,6 +21,7 @@ def take(api, payload: dict) -> dict:
         counts = api.echo1_tables(src, store.db, drop=UNUSED)
         with store.db:
             store.db.execute("DELETE FROM runner")
+            runpy.run_path(str(api.unit.resource("migrate/tasks/1.py")))["archive"](store.db)
         wf = store.workflow
         notes = [", ".join(f"{t} {n}" for t, n in counts.items() if n and not t.startswith("-"))] if any(
             n for t, n in counts.items() if not t.startswith("-")) else []

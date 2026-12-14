@@ -297,19 +297,21 @@ def build_parser() -> argparse.ArgumentParser:
             s.add_argument(i, type=int)
         return s
 
-    s = cmd("add"); s.add_argument("title"); s.add_argument("--type", default="task")
-    s.add_argument("--agent-tag", dest="agent_tags", action="append")
-    s.add_argument("--model-tag")
-    for flag in ("--label", "--area", "--field"):
-        s.add_argument(flag, action="append", default=[])
-    s.add_argument("--dep", action="append", type=int, default=[]); s.add_argument("--body")
+    def creation(name, *ids):
+        s = cmd(name, *ids)
+        s.add_argument("title")
+        s.add_argument("--type", default="task")
+        s.add_argument("--agent-tag", dest="agent_tags", action="append")
+        s.add_argument("--model-tag")
+        for flag in ("--label", "--area", "--field"):
+            s.add_argument(flag, action="append", default=[])
+        s.add_argument("--body")
+        return s
+
+    s = creation("add")
+    s.add_argument("--dep", action="append", type=int, default=[])
     s.add_argument("--backlog", action="store_true", help="a backlog item: no chain, no dependencies")
-    s = cmd("spawn", "id"); s.add_argument("title"); s.add_argument("--type", default="task")
-    s.add_argument("--agent-tag", dest="agent_tags", action="append")
-    s.add_argument("--model-tag")
-    for flag in ("--label", "--area", "--field"):
-        s.add_argument(flag, action="append", default=[])
-    s.add_argument("--body")
+    creation("spawn", "id")
     b = sub.add_parser("backlog", description="Work found outside a task and ideas wait here until someone sorts "
                                                "them out. `backlog TITLE` is `backlog add TITLE`.")
     bs = b.add_subparsers(dest="action", required=True)

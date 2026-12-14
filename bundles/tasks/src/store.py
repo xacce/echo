@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS runner (id INTEGER PRIMARY KEY CHECK (id = 1), pid IN
     heartbeat TEXT, threads INTEGER, stop INTEGER NOT NULL DEFAULT 0, events INTEGER);
 CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, backend TEXT, model TEXT,
     session TEXT, chat TEXT, log TEXT, cwd TEXT, pid INTEGER, started TEXT NOT NULL, ended TEXT, code INTEGER,
-    state TEXT NOT NULL, note TEXT, finish TEXT, finish_started TEXT, spend TEXT, build TEXT);
+    state TEXT NOT NULL, note TEXT, finish TEXT, finish_started TEXT, spend TEXT, build TEXT, request TEXT);
 CREATE TABLE IF NOT EXISTS runner_events (id INTEGER PRIMARY KEY, time TEXT NOT NULL, task INTEGER, run INTEGER,
     event TEXT NOT NULL, data TEXT NOT NULL);
 """

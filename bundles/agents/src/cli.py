@@ -19,7 +19,7 @@ def call(api, argv) -> int:
         result = client.invoke(json.loads(text), api, "@cli", progress=progress)
     except (ValueError, OSError) as e:
         raise api.EchoError(str(e))
-    print(json.dumps(result))
+    print(json.dumps(result), flush=True)
     return result["code"]
 
 

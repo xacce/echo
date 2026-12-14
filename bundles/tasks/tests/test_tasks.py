@@ -50,7 +50,9 @@ class Tasks:
         if scope is not None:
             env[SCOPE] = str(scope)
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out), redirect_stderr(err):
+        # Replacing the mapping avoids rewriting unrelated environment entries.
+        # On Windows repopulating os.environ loses empty Git configuration values.
+        with mock.patch.object(os, "environ", env), redirect_stdout(out), redirect_stderr(err):
             try:
                 rc = cli.main(self.api, list(args))
             except SystemExit as e:  # argparse
@@ -83,6 +85,8 @@ def types(*entries) -> dict:
 
 
 class TasksTest(TestCase):
+    tags = ("cpu-low", "disk-low")
+
     def tasks(self, **kw) -> Tasks:
         return Tasks(self, self.project(units=["tasks"], **kw))
 

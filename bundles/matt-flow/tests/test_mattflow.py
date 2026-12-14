@@ -323,6 +323,24 @@ class EndToEnd(TestCase):
 
 class MattFlowTests(EndToEnd):
     DEV = "develop"
+    tags = ("cpu-low", "disk-low")
+
+    def test_untagged_work_waits_before_booking_a_slot_or_selecting_findings(self):
+        self.plan_one()
+        api = self.p.api("runner")
+        loop = module("runner.loop")
+        with loop.Store(api, scoped=False) as store:
+            store.finding(2, "Check the upstream change.")  # from another task of the chain
+            store.field(1, "model_tag", remove=True)
+            runner = loop.Runner(api, store, api.settings, out=io.StringIO())
+            with mock.patch.object(runner, "step", wraps=runner.step) as step:
+                runner.take()
+                step.assert_not_called()
+            task = store.get(1)
+            self.assertEqual(task["status"], "open")
+            self.assertNotIn("slot", task["fields"])
+            self.assertNotIn("findings_selected", task["fields"])
+            self.assertIn("--model-tag", runner.waiting[1][0])
 
     def test_chain_from_plan_to_dev(self):
         plan = self.tmp / "plan.json"

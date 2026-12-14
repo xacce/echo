@@ -23,8 +23,14 @@ that every required selection has a compatible instance, including each installe
 Remove `tasks.tiers` and `tasks.type_agents` from the project configuration. A type can supply defaults
 in `tasks:types` or in `tasks.type_tags`, for example `{"owner-check":{"model_tag":"review"}}`.
 Replace `own_model` on command types with the matching `agent_tags` and omit the model tag.
-Use `tasks field ID KEY --remove` for old tier, agent, model, effort and fallback fields on pending tasks.
-Set their tags explicitly, e.g. `tasks field ID model_tag high`. Type defaults apply to new tasks.
+Run `echo-install use` to upgrade the clone's tasks store from format 1 to 2. This archives the old
+tier, agent, model, effort and fallback values in each task's log, including completed tasks.
+Importing an echo 1 database does the same. Set pending tasks' tags explicitly before restarting,
+e.g. `tasks field ID model_tag high`. Type defaults apply to new tasks.
+
+Remove `runner.limit_minutes` from the project settings. For limits with an unknown reset time,
+set `agents.retry_seconds` on the machine to the desired number of minutes multiplied by 60
+(e.g. 15 minutes becomes 900 seconds).
 
 Update plans and analysis model entries to use `{"model_tag":"medium","agent_tags":["local"]}`.
 Each instance must carry every requested tag. Update merge rules to `model_tags` entries with

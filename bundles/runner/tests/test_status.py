@@ -78,9 +78,9 @@ class StatusTests(RunnerProject, TestCase):
         self.sql("INSERT INTO runs (task, backend, model, started, state) VALUES (?,?,?,?,'running')",
                  (task, backend, model, stamp(minutes)))
 
-    def waiting(self, task: int, why: str) -> None:
+    def waiting(self, task: int, why: str, **details) -> None:
         self.sql("INSERT INTO runner_events (time, task, event, data) VALUES (?,?, 'waiting', ?)",
-                 (stamp(), task, json.dumps({"why": why})))
+                 (stamp(), task, json.dumps({"why": why, **details})))
 
     def limit(self, tid: int, until: str) -> None:
         self.sql("UPDATE tasks SET status='work' WHERE id=?", (tid,))
@@ -142,22 +142,22 @@ class StatusTests(RunnerProject, TestCase):
     def test_a_usage_limit_is_the_reason_and_the_hold(self):
         until = "2999-01-01T00:00:00+00:00"
         self.limit(self.w, until)
-        self.waiting(self.w, f"limited_wait until {until}")
+        self.waiting(self.w, f"limited_wait until {until}", state="limited_wait", free_at=until)
         self.assertEqual(self.card()["detail"], f"#{self.w} ждёт: limited_wait until {until}")
         self.assertIn(f"#{self.w} waits: limited_wait until {until}", self.holds())
 
     def test_a_limit_belongs_to_its_own_task(self):
         until = "2999-01-01T00:00:00+00:00"
-        self.waiting(self.w, f"limited_wait until {until}")
+        self.waiting(self.w, f"limited_wait until {until}", state="limited_wait", free_at=until)
         self.limit(self.t, until)  # another task with the same reset time
         self.assertNotIn("limited_wait", self.card()["detail"])
         self.limit(self.w, until)
         self.assertIn(f"#{self.w} ждёт: limited_wait until {until}", self.card()["detail"])
 
     def test_an_extended_limit_keeps_the_wait(self):
-        self.waiting(self.w, "limited_wait until 2030-01-01T00:00:00+00:00")
+        self.waiting(self.w, "waiting for quota", state="limited_wait", free_at="2030-01-01T00:00:00+00:00")
         self.limit(self.w, "2999-01-01T00:00:00+00:00")  # extended since the event: still limited
-        self.assertIn("limited_wait", self.card()["detail"])
+        self.assertIn("waiting for quota", self.card()["detail"])
 
     def two_branches(self) -> tuple[int, int, int]:
         a = self.make_task("Branch a", "work", "beta")
@@ -321,7 +321,7 @@ class StatusTests(RunnerProject, TestCase):
         self.release(old)
         self.waiting(old, "all slots are taken")  # the previous runner's event
         self.runner()
-        self.waiting(self.w, "limited_wait until 2000-01-01T00:00:00+00:00")  # reset since
+        self.waiting(self.w, "waiting for quota", state="limited_wait", free_at="2000-01-01T00:00:00+00:00")  # reset since
         self.limit(self.w, "2000-01-01T00:00:00+00:00")
         started = self.make_task("Started", "work")
         self.release(started)
@@ -332,7 +332,7 @@ class StatusTests(RunnerProject, TestCase):
         self.waiting(dropped, "the dropped one's old wait")
         self.store.move(dropped, "dropped")
         text = json.dumps(self.stages(), ensure_ascii=False)
-        for stale in ("all slots are taken", "limited_wait", "the dropped one's old wait"):
+        for stale in ("all slots are taken", "waiting for quota", "the dropped one's old wait"):
             self.assertNotIn(stale, text)
         self.assertIn(f"#{started} идёт", self.card(started)["detail"])
 

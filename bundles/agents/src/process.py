@@ -196,14 +196,16 @@ def stop(proc):
     proc.wait()
 
 
-def guarded(argv, seconds):
+def guarded(argv, seconds=None, *, supervise_tree=False):
     """Run a probe or client under a watchdog tied to its parent."""
     pid = os.getpid()
-    return [sys.executable, "-I", str(Path(__file__)), str(pid), birth(pid) or "unknown", str(seconds), *argv]
+    mode = "tree" if supervise_tree else "probe"
+    timeout = seconds if seconds is not None else float("inf")
+    return [sys.executable, "-I", str(Path(__file__)), str(pid), birth(pid) or "unknown", mode, str(timeout), *argv]
 
 
-def watch(parent, seconds, argv):
-    if os.name == "nt" or seconds != float("inf"):
+def watch(parent, seconds, argv, *, supervise_tree):
+    if os.name == "nt" or not supervise_tree:
         return supervise(parent, seconds, argv)
 
     # A CLI may detach from both its process group and its immediate parent.
@@ -260,4 +262,5 @@ def supervise(parent, seconds, argv, cancelled=None):
 
 
 if __name__ == "__main__":
-    sys.exit(watch({"pid": int(sys.argv[1]), "birth": sys.argv[2]}, float(sys.argv[3]), sys.argv[4:]))
+    sys.exit(watch({"pid": int(sys.argv[1]), "birth": sys.argv[2]}, float(sys.argv[4]), sys.argv[5:],
+                   supervise_tree=sys.argv[3] == "tree"))

@@ -1,10 +1,12 @@
 """compress: hints and sets compressed and keyed, through the runner and through its steps called as the runner calls
 them; the binding to a slot's reservation and its guard."""
+import io
 import json
 import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest import mock
 
 from echo import api as echo_api
 from echo.testkit import stand_registry, STAND_COMMANDS, TestCase, module, stand_in
@@ -42,6 +44,8 @@ KEYS = "_echo/data/catalog/keys/billing/rules.json"
 
 
 class CompressTests(TestCase):
+    tags = ("cpu-low", "disk-low")
+
     def setUp(self):
         super().setUp()
         self.p = self.project(units=["compress", "runner"], files={
@@ -141,6 +145,52 @@ class CompressTests(TestCase):
         self.assertIn("[applied]", self.echo("catalog", "hint", "list", "--all"))
         self.assertEqual(json.loads(self.text(rel=KEYS))["keys"], ["money", "cents"])  # the set made a keys task
         self.assertEqual([(t["type"], t["status"]) for t in self.tasks()], [("compress", "done"), ("keys", "done")])
+
+    def resumed_answer(self, tid, original, reply):
+        """Continue a limited session, with the original input on the previous run only."""
+        loop = module("runner.loop")
+        api = self.p.api("runner")
+        with loop.Store(api, scoped=False) as store:
+            runner = loop.Runner(api, store, api.settings, out=io.StringIO())
+            log = runner.logs / f"prior-{tid}.log"
+            log.with_suffix(".prompt.md").write_text(original, encoding="utf-8")
+            prior = {"log": str(log), "session": "a" * 32, "backend": "stand", "model": "low", "cwd": str(self.tmp)}
+            with mock.patch.object(loop.client, "start") as start:
+                start.return_value.pid = 123
+                runner.start(store.get(tid), {"model_tag": "low"}, {"job": "tool"}, "continue", prior)
+            active, = runner.active.values()
+            self.assertEqual(active.job["message"], "continue")
+            self.assertEqual(Path(active.job["prompt_file"]).read_text(encoding="utf-8"), original)
+            result = dict(prior, instance="stand", outcome="done", code=0, reply=reply, log=active.job["log"])
+            active.output.write_text(json.dumps(result) + "\n", encoding="utf-8")
+            runner.finished(active, 0)
+            runner.drain()
+        self.assertEqual(self.task(tid)["status"], "done")
+
+    def test_resumed_compress_and_keys_apply_only_to_their_original_text(self):
+        self.set_in(self.p.root, "First text. Extra.")
+        tid = self.of_type("compress")[0]["id"]
+        self.resumed_answer(tid, self.prepare(tid), "<<<TEXT\nfirst text\nTEXT>>>")
+        self.assertIn("first text", self.text())
+        key_id = self.of_type("keys")[0]["id"]
+        self.resumed_answer(key_id, self.prepare(key_id), "<<<KEYS\nfirst\nKEYS>>>")
+        saved = self.text(rel=KEYS)
+        self.assertEqual(json.loads(saved)["keys"], ["first"])
+
+        self.set_in(self.p.root, "Second text. Extra.")
+        tid = next(t["id"] for t in self.of_type("compress") if t["status"] == "open")
+        original = self.prepare(tid)
+        self.set_in(self.p.root, "Third text. Extra.")
+        self.resumed_answer(tid, original, "<<<TEXT\nsecond text\nTEXT>>>")
+        self.assertIn("Third text. Extra.", self.text())
+
+        third = next(t["id"] for t in self.of_type("compress") if t["status"] == "open")
+        self.compressed(third, "third text")
+        keys = next(t["id"] for t in self.of_type("keys") if t["status"] == "open")
+        original = self.prepare(keys)
+        self.set_in(self.p.root, "Fourth text.")
+        self.resumed_answer(keys, original, "<<<KEYS\nstale\nKEYS>>>")
+        self.assertNotIn("stale", self.text(rel=KEYS))
 
     def test_a_set_in_a_slot_is_compressed_in_the_slot_never_in_main(self):
         """The runner runs the steps in its own checkout: they move to the slot the text is in."""
@@ -335,22 +385,27 @@ class CompressTests(TestCase):
                                         ["catalog", "set", "--tag", "rules", "--", "billing", "{text}"])
                           for a in ("--then", json.dumps(cmd))])
         log = self.tmp / "run.log"
-        log.write_text("<<<TEXT\nsome long text\nTEXT>>>\n", encoding="utf-8")
+        log.with_suffix(".reply").write_text("<<<TEXT\nsome long text\nTEXT>>>\n", encoding="utf-8")
         self.echo("tasks", "move", tid, "work")
         finish = subprocess.Popen([sys.executable, "_echo/client/echo.py", "compress", "step", "finish"],
                                   cwd=self.p.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True, encoding="utf-8", env=self.p.env())
         finish.stdin.write(json.dumps({"task": self.task(tid), "run": {"log": str(log)}}))
         finish.stdin.close()
-        end = time.time() + 60
-        while not paused.exists():
-            self.assertLess(time.time(), end, "the finish never ran its commands")
-            time.sleep(0.05)
-        with self.assertRaises(echo_api.Busy):
-            with self.holder().locked(wait=0):
-                pass
-        go.write_text("", encoding="utf-8")
-        _, err = finish.communicate(timeout=60)
+        finish.stdin = None
+        try:
+            end = time.time() + 60
+            while not paused.exists():
+                if finish.poll() is not None:
+                    self.fail(f"finish exited before taking the guard: {finish.communicate()}")
+                self.assertLess(time.time(), end, "the finish never ran its commands")
+                time.sleep(0.05)
+            with self.assertRaises(echo_api.Busy):
+                with self.holder().locked(wait=0):
+                    pass
+        finally:
+            go.write_text("", encoding="utf-8")
+            _, err = finish.communicate(timeout=60)
         self.assertEqual(finish.returncode, 0, err)
         self.assertEqual(self.task(tid)["status"], "done")
         self.assertIn("some long text\n", self.text(slot))

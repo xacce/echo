@@ -1,6 +1,7 @@
 """arc: the queue in the clone's store, serve's tick on the slots tagged ARC, a run of the tests unit in the borrowed
 slot's worktree and its results, a lost run, and the task type arc through its steps and through the runner."""
 import json
+import os
 from pathlib import Path
 from unittest import mock
 
@@ -39,6 +40,8 @@ def callback(api, argv):
 
 
 class ArcTests(TestCase):
+    tags = ("cpu-low", "disk-low")
+
     def setUp(self):
         super().setUp()
         self.p = self.project(units=["arc"], files={"_echo/local/src/tools.py": FAKE, "a.fake": "t1\nt2\nt3\n"},
@@ -102,8 +105,8 @@ class ArcTests(TestCase):
         self.assertEqual(two["state"], "queued")
         self.assertIn("all slots of the tag ARC are taken", two["waits"])
         self.assertEqual(self.started, [1])
-        with mock.patch.dict("os.environ", {"FAKE_WHERE": str(self.where), "FAKE_FAIL": "t2",
-                                            "ECHO_TESTS_NOT": "very-slow"}):
+        env = dict(os.environ, FAKE_WHERE=str(self.where), FAKE_FAIL="t2", ECHO_TESTS_NOT="very-slow")
+        with mock.patch.object(os, "environ", env):
             arc_.execute(self.api, 1)
         one = self.req(1)
         self.assertIsNone(one["error"], one["error"])

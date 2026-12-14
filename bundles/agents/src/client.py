@@ -331,7 +331,7 @@ def validate(api):
 def start(api, job, out):
     """Run the same CLI asynchronously. The job carries the chain build for its children."""
     argv = api.command("agents", "call", ["--config", "-", "--stream"])
-    return process.spawn(process.guarded(argv, float("inf")), api.project.root, out, api.env(), json.dumps(job))
+    return process.spawn(process.guarded(argv, supervise_tree=True), api.project.root, out, api.env(), json.dumps(job))
 
 
 def cancel(proc):

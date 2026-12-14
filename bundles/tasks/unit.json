@@ -71,6 +71,6 @@
              }}
  },
  "data": {
-  "tasks": {"scope": "clone", "format": 1}
+  "tasks": {"scope": "clone", "format": 2}
  }
 }

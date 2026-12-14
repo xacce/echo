@@ -1,8 +1,12 @@
-"""resources: the machine's collector — one per machine, elected by the machine store's lock, gone with its runner;
-the snapshot contract (unit, interval, source, quality: a gap is null, never zero); the CPU counters; the history
-writer off the reader's path."""
+"""resources: the machine's collector — one per machine, elected by the machine store's lock and gone with its
+runner; the snapshot's contract (a value with its unit, interval, source and quality, a gap null and never a zero);
+the CPU counters; the history writer off the reader's path.
+
+Everything is observed from outside: the document a reader gets, the message it gets when the machine has no
+collector or the answer is not one, the processes a runner starts and stops, and the machine's lock."""
 import json
 import os
+import socket
 import subprocess
 import threading
 import time
@@ -12,8 +16,34 @@ from echo.testkit import TestCase, module
 api_ = module("resources.api")
 cpu = module("resources.cpu")
 service = module("resources.service")
+transport = module("resources.transport")
+runner_services = module("runner.services")
 
 ACTIVE = {"poll_seconds": 0.05, "idle_seconds": 60, "idle_after": 60, "history_samples": 4, "history_bytes": 1 << 20}
+
+
+def stranger(answer) -> int:
+    """A port of a process that is not the collector: it answers one request with `answer`."""
+    listening = socket.socket()
+    listening.bind(("127.0.0.1", 0))
+    listening.listen(1)
+    port = listening.getsockname()[1]
+
+    def answer_once():
+        with listening, listening.accept()[0] as conn, conn.makefile("rwb") as stream:
+            stream.readline()
+            stream.write(json.dumps(answer).encode() + b"\n")
+            stream.flush()
+
+    threading.Thread(target=answer_once, daemon=True).start()
+    return port
+
+
+def unattended() -> socket.socket:
+    """A port nobody listens on: a socket bound but never listening. The caller closes it."""
+    idle = socket.socket()
+    idle.bind(("127.0.0.1", 0))
+    return idle
 
 
 class CpuTests(TestCase):
@@ -38,6 +68,21 @@ class CpuTests(TestCase):
         self.assertGreater(values["monitor.seconds"]["value"], first["monitor.seconds"]["value"])
         self.assertGreater(values["monitor.used"]["value"], 0, values["monitor.used"])
 
+    def test_a_counter_that_does_not_move_is_pending_never_a_zero(self):
+        readings = iter([{"source": "test", "own_source": "test", "idle": 1.0, "busy": 1.0, "total": 2.0, "own": 1.0},
+                         {"source": "test", "own_source": "test", "idle": 1.0, "busy": 1.0, "total": 2.0, "own": 1.0},
+                         {"source": "test", "own_source": "test", "idle": 2.0, "busy": 0.5, "total": 2.5, "own": 2.0}])
+        ticks = iter([0.0, 1.0, 2.0])
+        unit = cpu.CPU(read=lambda: next(readings), clock=lambda: next(ticks))
+        unit.sample()
+        still = unit.sample()["values"]
+        self.assertEqual((still["cpu.used"]["value"], still["cpu.used"]["quality"]), (None, "pending"))
+        self.assertIn("did not move", still["cpu.used"]["reason"])
+        self.assertEqual(still["cpu.seconds"]["value"], 1.0)  # a total since boot is still a measurement
+        backwards = unit.sample()["values"]
+        self.assertEqual((backwards["cpu.used"]["value"], backwards["cpu.used"]["quality"]), (None, "pending"))
+        self.assertIn("went backwards", backwards["cpu.used"]["reason"])  # a reset counter is no negative load
+
     def test_a_source_that_cannot_be_read_is_a_reason_not_a_zero(self):
         def broken():
             raise OSError(5, "access denied")
@@ -61,6 +106,62 @@ class CpuTests(TestCase):
         self.assertIsNone(got["values"]["monitor.seconds"]["value"])
         self.assertIn("this process", got["values"]["monitor.seconds"]["reason"])
         self.assertEqual(len(got["problems"]), 1)
+
+
+class ReaderTests(TestCase):
+    """What a reader gets when the machine has no collector, or when the answer on its port is not one."""
+
+    tags = ("cpu-low", "disk-low")
+
+    def setUp(self):
+        super().setUp()
+        self.p = self.project(units=["resources"])
+        self.api = self.p.api("resources")
+
+    def endpoint(self, **fields) -> None:
+        """The rendezvous written by hand: what the collector would write, or something else entirely."""
+        self.api.store("runtime").write(transport.ENDPOINT, json.dumps(
+            {"version": transport.VERSION, "pid": os.getpid(), "port": 0, "token": "secret", **fields}))
+
+    def assert_unavailable(self, pattern: str) -> None:
+        with self.assertRaisesRegex(self.api.EchoError, pattern):
+            api_.snapshot(self.api)
+
+    def test_no_collector_says_why_in_one_line(self):
+        result = self.p.run("resources", "snapshot")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("resources: the collector is not running", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assert_unavailable("collector is not running")
+
+    def test_an_endpoint_that_is_not_one_is_unreadable(self):
+        path = self.api.store("runtime").path / transport.ENDPOINT
+        for text in ("not an endpoint", "[1, 2]", '{"version": 1, "port": 1}'):
+            path.write_text(text, encoding="utf-8")
+            with self.subTest(endpoint=text), self.assertRaisesRegex(self.api.EchoError, "endpoint is unreadable"):
+                api_.snapshot(self.api)
+
+    def test_a_collector_of_another_echo_is_refused_with_its_protocol(self):
+        self.endpoint(version=9)
+        self.assert_unavailable(f"speaks protocol 9, this echo {transport.VERSION}")
+
+    def test_a_collector_that_stopped_does_not_answer(self):
+        nobody = unattended()
+        self.addCleanup(nobody.close)
+        self.endpoint(port=nobody.getsockname()[1])
+        self.assert_unavailable("collector did not answer")
+
+    def test_a_stranger_on_the_port_is_not_the_collector(self):
+        self.endpoint(port=stranger({"token": "someone-else", "snapshot": {"seq": 1}}))
+        self.assert_unavailable("another process answers")
+
+    def test_a_stranger_whose_answer_is_not_a_document_is_not_trusted(self):
+        self.endpoint(port=stranger(["not", "an", "answer"]))
+        self.assert_unavailable("another process answers")
+
+    def test_a_collector_without_a_sample_says_so(self):
+        self.endpoint(port=stranger({"token": "secret", "snapshot": None}))
+        self.assert_unavailable("no sample yet")
 
 
 class CollectorTests(TestCase):
@@ -124,6 +225,35 @@ class CollectorTests(TestCase):
         collector.stop()
         self.assertEqual(len(written) + sample["stats"]["lost"], 11)  # accounted for, never dropped in silence
 
+    def test_a_failed_write_is_counted_lost_and_the_collector_serves_on(self):
+        def sink(batch):
+            raise OSError(28, "no space left")
+
+        collector = self.collector(sink, poll_seconds=60, history_samples=600)  # only a failed write loses here
+        collector.start()
+        self.until(lambda: collector.poll()["stats"]["lost"] >= 1, "the failed writes to be counted")
+        sample = collector.snapshot()
+        self.assertEqual(sample["stats"]["written"], 0)
+        self.assertGreaterEqual(sample["stats"]["lost"], 1)
+        self.assertIn("cpu.seconds", sample["values"])  # the reader still gets its sample
+
+    def test_a_clean_stop_writes_what_is_buffered(self):
+        written = []
+        collector = self.collector(written.extend, poll_seconds=60)  # no threads: the buffer waits for the stop
+        collector.poll()
+        collector.poll()
+        collector.stop()
+        self.assertEqual([row["seq"] for row in written], [1, 2])
+
+    def test_the_history_keeps_one_previous_file(self):
+        sink = service.Sink(self.api.store("history"), 1024)
+        sink.write([{"seq": 1}] * 200)  # a batch past the limit
+        sink.write([{"seq": 2}])
+        history = self.api.store("history").path
+        self.assertEqual(len((history / "samples.1.jsonl").read_text(encoding="utf-8").splitlines()), 200)
+        self.assertEqual((history / "samples.jsonl").read_text(encoding="utf-8").strip(),
+                         json.dumps({"seq": 2}, separators=(",", ":")))
+
     def test_polling_falls_back_when_nobody_reads(self):
         now = [0.0]
         collector = self.collector(lambda batch: None, clock=lambda: now[0], poll_seconds=1, idle_seconds=10,
@@ -142,6 +272,8 @@ class CollectorTests(TestCase):
 
 
 class ServiceTests(TestCase):
+    """The machine's collector across projects: one serves, the next takes over, and a reader never waits for it."""
+
     tags = ("cpu-low", "disk-low")
 
     def setUp(self):
@@ -177,6 +309,9 @@ class ServiceTests(TestCase):
         except self.api.EchoError:
             return None
 
+    def pid(self):
+        return (self.current() or {}).get("collector", {}).get("pid")
+
     def until(self, condition, what, seconds=20):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
@@ -185,35 +320,48 @@ class ServiceTests(TestCase):
             time.sleep(0.05)
         self.fail(f"timed out waiting for {what}")
 
-    def assertHeld(self):  # noqa: N802 - an assertion helper
+    def assert_held(self):
+        """The machine's lock has exactly one holder: its collector."""
         with self.assertRaises(self.api.Busy):
             with self.api.store("runtime").lock(key="collector", wait=0):
                 self.fail("the machine's collector must hold the lock")
+
+    def assert_free(self):
+        with self.api.store("runtime").lock(key="collector", wait=0):
+            pass
 
     def history(self):
         path = self.api.store("history").path / service.Sink.FILE
         return len(path.read_text(encoding="utf-8").splitlines()) if path.exists() else 0
 
-    def test_two_projects_share_one_collector_then_one_successor_and_then_nothing(self):
+    def test_two_projects_share_one_collector_one_successor_then_nothing_and_again(self):
         first, second = self.service(self.p), self.service(self.peer)
         self.until(lambda: self.current() is not None, "the collector to answer")
-        sample = self.read()
-        leader = sample["collector"]["pid"]
+        leader = self.pid()
         self.assertIn(leader, (first.pid, second.pid))
-        self.assertHeld()
-        sequence = sample["seq"]
+        self.assert_held()  # exactly one collector, whichever project's runner started it
+        # Both projects read that one collector, and it keeps sampling.
+        sequence = self.read()["seq"]
         self.until(lambda: self.read()["seq"] > sequence, "a second sample")
+        self.assertEqual({self.pid() for _ in range(10)}, {leader})
         peer_view = self.peer.run("resources", "snapshot", "--json", env={"ECHO_HOME": str(self.p.home)})
         self.assertEqual(json.loads(peer_view.stdout)["collector"]["pid"], leader, peer_view.stderr)
-        survivor = second if leader == first.pid else first
-        self.stop(first if leader == first.pid else second)
-        self.until(lambda: (self.current() or {}).get("collector", {}).get("pid") == survivor.pid,
-                   "the standby to take over")
-        self.assertHeld()  # exactly one collector, after the owner is gone
+        # The owner dies: the one standby takes over, and nothing else serves.
+        dead, survivor = (first, second) if leader == first.pid else (second, first)
+        self.assertIsNone(survivor.poll(), "the standby lives to take over")
+        self.stop(dead)
+        self.until(lambda: self.pid() == survivor.pid, "the standby to take over")
+        self.assert_held()
+        # The last runner stops: the machine has no collector and its lock is free.
         self.stop(survivor)
         self.until(lambda: self.current() is None, "the machine to have no collector")
+        self.assert_free()
         with self.assertRaisesRegex(self.api.EchoError, "collector"):
             self.read()
+        # A runner starting again brings a collector back.
+        again = self.service(self.peer)
+        self.until(lambda: self.pid() == again.pid, "a collector to serve again")
+        self.assert_held()
 
     def test_a_reader_answers_while_a_history_write_is_stuck(self):
         self.service(self.p)
@@ -229,3 +377,63 @@ class ServiceTests(TestCase):
         self.assertLess(took, 0.5)
         self.assertGreaterEqual(sample["seq"], first + 2)
         self.until(lambda: self.history() > written, "the stuck batch to be written after the lock is free")
+
+
+class RunnerTests(TestCase):
+    """The runner's own lifecycle: `runner:services` gives it the collector, and it stops it when it stops."""
+
+    tags = ("cpu-low", "disk-low")
+
+    def setUp(self):
+        super().setUp()
+        self.p = self.project(units=["resources"],
+                              local={"requires": {"resources": ">=1"},
+                                     "configure": {"resources": {"poll_seconds": 0.1}}})
+        self.api = self.p.api("resources")
+        self.runner = self.p.api("runner")
+        self.events = []
+        self.logs = self.p.tmp / "logs"
+        self.logs.mkdir()
+
+    def event(self, kind, **fields):
+        self.events.append((kind, fields.get("name")))
+
+    def mine(self):
+        """What the runner did with this unit's service, out of every service it runs (its broker is one)."""
+        return [event for event in self.events if event[1] == "resources:collector"]
+
+    def until(self, condition, what, seconds=20):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if condition():
+                return
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {what}")
+
+    def test_the_runner_starts_the_collector_once_and_stops_it_with_itself(self):
+        declared = runner_services.declared(self.runner)
+        self.assertIn("resources:collector", declared)
+        self.assertEqual(declared["resources:collector"][-2:], ["resources", "serve"])
+        services = runner_services.Services(self.runner, self.logs, self.event)
+        self.addCleanup(services.stop)
+        services.check()
+        self.assertEqual(self.mine(), [("service-started", "resources:collector")])
+        self.until(self.reads, "the collector to answer")
+        pid = services.items["resources:collector"].proc.pid
+        self.assertEqual(api_.snapshot(self.api)["collector"]["pid"], pid)
+        services.check()  # a service that runs is not started a second time
+        self.assertEqual(self.mine(), [("service-started", "resources:collector")])
+        self.assertEqual(api_.snapshot(self.api)["collector"]["pid"], pid)
+        services.stop()
+        self.assertEqual(self.mine(), [("service-started", "resources:collector"),
+                                       ("service-stopped", "resources:collector")])
+        with self.assertRaisesRegex(self.api.EchoError, "collector"):
+            api_.snapshot(self.api)
+        with self.api.store("runtime").lock(key="collector", wait=0):  # the next runner may take the machine
+            pass
+
+    def reads(self):
+        try:
+            return api_.snapshot(self.api)["seq"] >= 1
+        except self.api.EchoError:
+            return False

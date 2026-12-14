@@ -125,7 +125,9 @@ class CPU:
         previous_at, previous = self.previous
         interval = now - previous_at
         grown = current[whole] - previous[whole] if whole else interval * logical
-        if interval <= 0 or grown <= 0:
-            return pending("fraction", source=source, reason="the counters did not move since the previous sample")
-        share = (current[field] - previous[field]) / grown
-        return measured(min(1.0, max(0.0, share)), "fraction", interval=interval, source=source)
+        moved = current[field] - previous[field]
+        if interval <= 0 or grown <= 0 or moved < 0:
+            reason = ("the counter went backwards since the previous sample" if moved < 0
+                      else "the counters did not move since the previous sample")
+            return pending("fraction", source=source, reason=reason)
+        return measured(min(1.0, max(0.0, moved / grown)), "fraction", interval=interval, source=source)

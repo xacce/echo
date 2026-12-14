@@ -35,16 +35,24 @@ def send(stream, **fields) -> None:
     stream.flush()
 
 
-def read(store, timeout: float = TIMEOUT) -> dict:
-    """The collector's current snapshot; `Unavailable` with the reason when there is none."""
+def discover(store) -> dict:
+    """The rendezvous of this machine's collector; `Unavailable` with the reason when there is none or it is not one."""
     try:
         address = json.loads((store.path / ENDPOINT).read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise Unavailable("the collector is not running (a runner on this machine starts it)") from None
     except (OSError, ValueError) as exc:
         raise Unavailable(f"the collector's endpoint is unreadable ({type(exc).__name__})") from None
-    if address.get("version") != VERSION:
-        raise Unavailable(f"the machine's collector speaks protocol {address.get('version')}, this echo {VERSION}: "
+    if not isinstance(address, dict) or not {"version", "port", "token"} <= set(address):
+        raise Unavailable("the collector's endpoint is unreadable (not an endpoint)")
+    return address
+
+
+def read(store, timeout: float = TIMEOUT) -> dict:
+    """The collector's current snapshot; `Unavailable` with the reason when there is none."""
+    address = discover(store)
+    if address["version"] != VERSION:
+        raise Unavailable(f"the machine's collector speaks protocol {address['version']}, this echo {VERSION}: "
                           f"stop the machine's runners and start them again")
     try:
         with socket.create_connection((LOCAL, address["port"]), timeout=timeout) as sock, \
@@ -53,7 +61,7 @@ def read(store, timeout: float = TIMEOUT) -> dict:
             answer = frame(stream)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise Unavailable(f"the collector did not answer ({type(exc).__name__})") from None
-    if answer.get("token") != address["token"]:
+    if not isinstance(answer, dict) or answer.get("token") != address["token"]:
         raise Unavailable("another process answers on the collector's port")
     snapshot = answer.get("snapshot")
     if not isinstance(snapshot, dict):
@@ -67,7 +75,7 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         try:
             request = frame(self.rfile)
-            if request.get("token") != self.server.token:
+            if not isinstance(request, dict) or request.get("token") != self.server.token:
                 return  # Not this collector's caller: say nothing.
             if request.get("op") != "snapshot":
                 send(self.wfile, error="unknown collector operation")

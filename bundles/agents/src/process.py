@@ -50,7 +50,10 @@ def spawn(argv, cwd, out, env, stdin, started=None, *, contained=False, stderr=s
         try:
             started(proc)
         except BaseException:
-            stop(proc)
+            # Registration failed before the caller or feeder took ownership
+            # of either pipe. Close both even if stopping the child fails.
+            with proc:
+                stop(proc)
             raise
     if stdin is not None:
         # A child which reads late or never must not delay its caller's timeout.

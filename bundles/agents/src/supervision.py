@@ -174,7 +174,7 @@ class Supervisor:
         self.note = note
         return True
 
-    def stop_at_boundary(self, proc, *, require_grant, host=None):
+    def stop_at_boundary(self, proc, *, require_grant, pending=None):
         # No tool may start between the adapter reading its transcript and the
         # stop. If even one descendant cannot be held, leave the CLI running.
         with freeze.tree(proc) as held:
@@ -182,11 +182,10 @@ class Supervisor:
                 self.event("safe_point_failed", reason="could not suspend agent tree")
                 return False
             try:
-                if host is not None:
+                if pending is not None:
                     # Before ready, only the supervisor and hook host can be
                     # stopped unconditionally. Any other child may be a tool.
-                    worker = int(host.read_text(encoding="ascii")) if host.exists() else None
-                    if held == {proc.pid} or held == {proc.pid, worker}:
+                    if held == {proc.pid} or held == {proc.pid, pending.host}:
                         process.stop(proc)
                         return True
                 limit = time.monotonic() + 10
@@ -199,7 +198,7 @@ class Supervisor:
             process.stop(proc)
             return True
 
-    def note_wait(self, proc, host=None):
+    def note_wait(self, proc, pending=None):
         if self.note.phase != Phase.TIMED_OUT:
             try:
                 if time.monotonic() >= self.note.deadline:
@@ -210,7 +209,7 @@ class Supervisor:
                 self.note.phase = Phase.TIMED_OUT
         # A note-only resume has the same file tools as a notified CLI.
         while proc.poll() is None and not self.call.expired():
-            if self.stop_at_boundary(proc, require_grant=False, host=host):
+            if self.stop_at_boundary(proc, require_grant=False, pending=pending):
                 break
             time.sleep(.25)
         if proc.poll() is None:
@@ -321,7 +320,7 @@ class Supervisor:
             self.inst["_call"] = job
             self.result["log"] = job["log"]
             if self.isolated or (resuming_note and "adapter" in self.inst):
-                proc, native = hooks.launch(self.inst, self.model, self.sid, self.call.transfer.path(".ready"),
+                proc, native = hooks.launch(self.inst, self.model, self.sid,
                                             self.note.deadline if resuming_note else self.call.deadline,
                                             self.note_wait if resuming_note else None)
             else:

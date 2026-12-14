@@ -3,7 +3,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from functools import partial
 from pathlib import Path
 
@@ -99,43 +101,64 @@ def invoke(adapter, inst, model, session):
     return adapter.start(inst, model, job)
 
 
-def launch_worker(inst, model, session, ready):
+def launch_worker(inst, model, session):
     """Stay in the client's process group or Windows job until the CLI exits."""
-    Path(ready).with_suffix(".host").write_text(str(os.getpid()), encoding="ascii")
-    adapter = adapters.load(inst)
-    events = []
-    inst.update(_started=lambda proc: None,
-                _event=lambda name, **fields: events.append([name, fields]))
-    proc, native = invoke(adapter, inst, model, session)
-    temp = Path(ready).with_suffix(".tmp")
-    temp.write_text(json.dumps({"native": native, "events": events}), encoding="utf-8")
-    temp.replace(ready)
+    # Reserve the pipe before loading any adapter code. Neither diagnostics
+    # nor a CLI inheriting stdout may write a launch acknowledgment.
+    with os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8") as control:
+        os.set_inheritable(control.fileno(), False)
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        print(os.getpid(), file=control, flush=True)
+        adapter = adapters.load(inst)
+        events = []
+        inst.update(_started=lambda proc: None,
+                    _event=lambda name, **fields: events.append([name, fields]))
+        proc, native = invoke(adapter, inst, model, session)
+        print(json.dumps({"native": native, "events": events}), file=control, flush=True)
     return proc.wait()
 
 
-def launch(inst, model, session, ready, deadline, on_timeout=None):
+class Launch:
+    """The host identifies itself before start/resume can block or spawn a tool."""
+    def __init__(self):
+        self.host = None
+        self.ready = Future()
+
+    def receive(self, pipe):
+        # Read exactly two lines. The Windows supervisor keeps its copy of
+        # the write end until the entire tree exits, so EOF is not readiness.
+        try:
+            with pipe:
+                self.host = int(pipe.readline())
+                reply = pipe.readline()
+                if not reply.endswith("\n"):
+                    raise ValueError("incomplete launch response")
+                result = json.loads(reply)
+        except (OSError, ValueError):
+            self.ready.set_exception(RuntimeError("adapter did not launch"))
+        else:
+            self.ready.set_result(result)
+
+
+def launch(inst, model, session, deadline, on_timeout=None):
     """Bound even the time before an adapter returns its first Popen."""
     api = inst["_api"]
-    payload = {"instance": context(inst), "args": [model, session, str(ready)]}
+    payload = {"instance": context(inst), "args": [model, session]}
     argv = api.command("agents", "hook", ["launch"])
-    proc = process.spawn(argv, api.project.root, subprocess.DEVNULL, api.env(), json.dumps(payload), inst["_started"])
+    pending = Launch()
+    proc = process.spawn(argv, api.project.root, subprocess.PIPE, api.env(), json.dumps(payload),
+                         inst["_started"], stderr=subprocess.DEVNULL)
     try:
-        while not ready.exists():
-            if time.monotonic() >= deadline:
-                if on_timeout:
-                    on_timeout(proc, ready.with_suffix(".host"))
-                raise TimeoutError("agent launch timed out")
-            if proc.poll() is not None and not ready.exists():
-                raise RuntimeError("adapter did not launch")
-            time.sleep(.01)
-        result = json.loads(ready.read_bytes())
+        threading.Thread(target=pending.receive, args=(proc.stdout,), daemon=True).start()
+        try:
+            result = pending.ready.result(timeout=max(0, deadline - time.monotonic()))
+        except FutureTimeout:
+            if on_timeout:
+                on_timeout(proc, pending)
+            raise TimeoutError("agent launch timed out") from None
         for event, fields in result["events"]:
             inst["_event"](event, **fields)
         return proc, result["native"]
     except BaseException:
         process.stop(proc)
         raise
-    finally:
-        ready.with_suffix(".host").unlink(missing_ok=True)
-        ready.unlink(missing_ok=True)
-        ready.with_suffix(".tmp").unlink(missing_ok=True)

@@ -1569,6 +1569,29 @@ def export(inst, session):
         self.assertEqual([r[0] for r in self.rows if r[1] == "import"], ["z"])
         self.assertEqual([e["instance"] for e in self.events if e["event"] == "reserved"], ["y", "z"])
 
+    def test_launch_reports_native_id_and_events_without_session_marker_files(self):
+        self.configure({"x": {}}, extra="""
+import os
+original = start
+def start(inst, model, call):
+    # Neither a diagnostic written directly to the descriptor nor an event
+    # larger than a pipe buffer may corrupt or stall the launch response.
+    os.write(1, b'private diagnostic\\n')
+    print("private warning", file=sys.stderr, flush=True)
+    root = inst["_api"].store("logs").path / "sessions"
+    markers = [p.suffix for p in root.glob("*/*") if p.suffix in (".host", ".ready", ".tmp")]
+    inst["_event"]("starting_cli", markers=markers, detail="a" * 70000)
+    return original(inst, model, call)
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]), result)
+        self.assertEqual([row[:3] for row in self.rows], [["x", "start", "x-id"]])
+        report, = [e for e in self.events if e["event"] == "starting_cli"]
+        self.assertEqual(report["markers"], [])
+        self.assertEqual(report["detail"], "a" * 70000)
+        started, = [e for e in self.events if e["event"] == "start"]
+        self.assertEqual(started["native"], "x-id")
+
     def test_confirmed_progress_on_y_allows_recovered_x_to_take_over_once(self):
         self.configure({"x": {"classification": "limit"}, "y": {"classification": "limit", "clean": True}}, extra="""
 real_export = export
@@ -1601,7 +1624,9 @@ if name == "y":
         time.sleep(.025)
 """)
         result = self.invoke()
-        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "x"]))
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "x"]), result)
+        self.assertEqual([(e["instance"], e["native"]) for e in self.events if e["event"] == "start"],
+                         [("x", "x-id"), ("y", "y-id"), ("x", "x-import")])
         saved = self.machine.session(result["session"], {})
         self.assertEqual([r["text"] for r in history.read(saved["archive"]["latest"]) if "text" in r],
                          ["old task", "Y changed the file"])

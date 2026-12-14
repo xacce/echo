@@ -141,6 +141,14 @@ class Slots:
             raise SlotError(f"slot {n} at {at}: sync failed: {(r.stderr or r.stdout).strip()}")
         self.settle(n)
 
+    def tidy(self, n: int) -> None:
+        """A free slot carries nobody's work (release refuses uncommitted files without --force, which drops them):
+        same-blob rewrites are settled and untracked files git does not ignore go, so a slot left by another echo or
+        checkout is taken again. Ignored files stay: the preparation's caches (slots:created). Modified tracked files
+        stay too: the slot is then refused as dirty."""
+        self.settle(n)
+        self.git("clean", "-q", "-f", "-d", cwd=self.path(n))
+
     def settle(self, n: int) -> None:
         """sync rewrites the tracked agent files of the checkout with the text they hold, but with LF: under
         core.autocrlf git, which checked them out with CRLF, calls them modified though their blob is the index's.
@@ -356,6 +364,7 @@ def reserve(s: Slots, task: str, branch: str | None, base_branch: str | None = N
             continue
         try:  # outside the guard: a handler that writes the slot takes the guard itself with this id
             path = s.make(n, base)
+            s.tidy(n)
             if s.dirty(n):
                 raise Unprepared(f"slot {n} has uncommitted changes")
             if remote:
@@ -366,6 +375,7 @@ def reserve(s: Slots, task: str, branch: str | None, base_branch: str | None = N
                 s.git("switch", "-q", "-c", branch, base, cwd=path)
             if base_branch:
                 s.git("config", prmod.BASE_KEY.format(branch), base_branch, cwd=path)
+            s.tidy(n)  # what the last checkout ignored and this one does not (echo 1's _echo/ files)
             s.sync(n, branch)  # the agent files of the checkout the task gets, by its own client
             if not s.ready(n).exists():
                 s.prepare(n)

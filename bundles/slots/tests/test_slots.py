@@ -336,6 +336,24 @@ class SlotsTest(TestCase):
         self.assertTrue((slot1 / "_echo" / "client" / "echo.py").is_file())
         self.assertTrue((slot1 / ".claude" / "settings.local.json").is_file())  # synced on the task's checkout
 
+    def test_a_free_slot_drops_the_untracked_leftovers_of_its_last_checkout(self):
+        """What the last checkout ignored and the task's branch does not is nobody's work: it goes; caches stay."""
+        p = self.proj(slots={"count": 1})
+        self.assertEqual(self.slots_cmd(p, "init").returncode, 0)
+        slot = self.slots / "1"
+        (slot / ".gitignore").write_text("left/\ncache/\n", encoding="utf-8")
+        out(slot, "add", ".gitignore")
+        out(slot, "commit", "-q", "--no-verify", "-m", "an older checkout ignores left/")
+        (slot / "left").mkdir()
+        (slot / "left" / "base.json").write_text("{}", encoding="utf-8")
+        (slot / "stray.txt").write_text("x", encoding="utf-8")  # untracked in a free slot: nobody's
+        out(slot, "update-index", "--refresh")
+        r = self.slots_cmd(p, "reserve", "t1")
+        self.assertIn("reserved slot 1 for t1", r.stdout, r.stderr)
+        self.assertFalse((slot / "left").exists())
+        self.assertFalse((slot / "stray.txt").exists())
+        self.assertEqual(out(slot, "status", "--porcelain"), "")
+
     def test_a_branch_without_echo_is_refused_as_such(self):
         p = self.proj(slots={"count": 1})
         commit = self.park_without_echo(p, 1)

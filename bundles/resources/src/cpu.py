@@ -1,9 +1,10 @@
 """CPU time of the machine and of this collector, from the kernel's own counters — never an external utility.
 
 One object per collector, shared by every reader: it samples once for all of them and reports totals since boot, so
-two snapshots of any interval give that interval's load by subtraction; from the second sample on it also reports the
-rate over the interval between them. A counter that cannot be read is a null with its reason, and a platform without
-machine-wide counters still reports this process's own time.
+two snapshots of any interval give that interval's load by subtraction; from the second measuring sample of a counter
+on it also reports the rate over the interval between them. Every counter keeps its own baseline, so a sample that
+could not read one leaves the other's rate intact, a counter that reset is a gap and never a negative load, and a
+platform without machine-wide counters still reports this process's own time.
 """
 import ctypes
 import os
@@ -13,9 +14,17 @@ from pathlib import Path
 from .api import measured, missing, pending
 
 WINDOWS = os.name == "nt"
-TICKS = 100  # /proc/stat counts in hundredths of a second
 NO_COUNTERS = "this platform exposes no machine-wide CPU counters"
 NO_BASELINE = "the first sample of a counter is its baseline: the rate comes with the next one"
+
+
+def _ticks() -> int:
+    """/proc/stat's ticks a second (USER_HZ): this machine's, or the usual 100 when it does not say."""
+    try:
+        return int(os.sysconf("SC_CLK_TCK"))
+    except (AttributeError, ValueError, OSError):
+        return 100
+
 
 if WINDOWS:
     from ctypes import wintypes
@@ -52,13 +61,18 @@ if WINDOWS:
         return reading
 
 elif Path("/proc/stat").is_file():
+    TICKS = _ticks()
+
     def read() -> dict:
         """`/proc/stat` (the kernel's ticks) and `os.times()`: the machine's CPU time and this process's."""
         line = next((x for x in Path("/proc/stat").read_text(encoding="ascii").splitlines() if x.startswith("cpu ")),
                     None)
         if line is None:
-            raise OSError(0, "no cpu line in /proc/stat")
-        ticks = [int(x) for x in line.split()[1:9]]  # user nice system idle iowait irq softirq steal
+            raise ValueError("no cpu line in /proc/stat")
+        fields = line.split()[1:9]  # user nice system idle iowait irq softirq steal
+        if len(fields) < 5:
+            raise ValueError("the cpu line of /proc/stat is too short")
+        ticks = [int(x) for x in fields]
         idle = ticks[3] + ticks[4]
         own = os.times()
         return {"source": "/proc/stat", "idle": idle / TICKS, "total": sum(ticks) / TICKS,
@@ -75,22 +89,26 @@ else:
 class CPU:
     """One sample of the machine's CPU and of this collector's own: totals since boot, and the interval's rates."""
 
+    name = "cpu"
+    metrics = {"cpu.seconds": "s", "cpu.used": "fraction", "monitor.seconds": "s", "monitor.used": "fraction"}
+
     def __init__(self, read=read, clock=time.monotonic):
         """`read`: where the counters come from (a test gives its own); `clock`: the monotonic seconds of an interval."""
         self.read, self.clock = read, clock
-        self.previous = None  # (monotonic, reading) of the last successful sample
+        self.baseline = {}  # field -> (monotonic, its value, the whole it is a share of or None)
 
     def sample(self) -> dict:
         """{"values", "resources", "problems"}: a counter that cannot be read never loses the others."""
         values = {}
-        resources = {"cpu": {"logical": os.cpu_count() or 1}}
         now = self.clock()
+        logical = os.cpu_count()
+        resources = {"cpu.logical": measured(logical, "count", source="os.cpu_count") if logical else
+                     missing("count", source="os.cpu_count", reason="the OS does not say how many processors it has")}
         try:
             current = self.read()
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, IndexError) as exc:
             why = f"the CPU counters could not be read ({type(exc).__name__})"
-            for name, unit in (("cpu.used", "fraction"), ("cpu.seconds", "s"),
-                               ("monitor.used", "fraction"), ("monitor.seconds", "s")):
+            for name, unit in self.metrics.items():
                 values[name] = missing(unit, reason=why)
             return {"values": values, "resources": resources, "problems": [why]}
         problems = []
@@ -101,8 +119,7 @@ class CPU:
             problems.append(NO_COUNTERS)
         else:
             values["cpu.seconds"] = measured(current["busy"], "s", source=source)
-            values["cpu.used"] = (self.rate("busy", current, now, source=source, whole="total") if self.previous
-                                  else pending("fraction", source=source, reason=NO_BASELINE))
+            values["cpu.used"] = self.share("busy", current["busy"], current["total"], now, source=source)
         if current["own"] is None:
             why = f"{own_source} does not report this process's CPU time"
             values["monitor.seconds"] = missing("s", source=own_source, reason=why)
@@ -110,22 +127,28 @@ class CPU:
             problems.append(why)
         else:
             values["monitor.seconds"] = measured(current["own"], "s", source=own_source)
-            values["monitor.used"] = (self.rate("own", current, now, source=own_source,
-                                                logical=resources["cpu"]["logical"]) if self.previous
-                                      else pending("fraction", source=own_source, reason=NO_BASELINE))
-        self.previous = (now, current)
+            if logical:
+                values["monitor.used"] = self.share("own", current["own"], None, now, source=own_source,
+                                                    logical=logical)
+            else:  # a share of a capacity nobody told us is no share at all
+                values["monitor.used"] = missing("fraction", source=own_source,
+                                                 reason="the OS does not say how many processors it has")
         return {"values": values, "resources": resources, "problems": problems}
 
-    def rate(self, field: str, current: dict, now: float, *, source: str, whole=None, logical: int = 1) -> dict:
-        """The growth of `field` since the previous sample as a share: of `whole`'s growth, or of what the machine
-        could have done in the interval (`logical` processors busy the whole time) when `whole` is None.
+    def share(self, field: str, value: float, whole, now: float, *, source: str, logical: int = 1) -> dict:
+        """The growth of `field` since its last measured sample as a share: of `whole`'s growth, or of what the
+        machine could have done in the interval (`logical` processors busy the whole time) when `whole` is None.
 
-        A share stays within 0..1: counter granularity moves a sum by a tick, not the load by more than itself.
+        A field's baseline advances only when it was measured; a share stays within 0..1, and a counter that went
+        backwards starts a new baseline instead of a negative load.
         """
-        previous_at, previous = self.previous
+        prior, self.baseline[field] = self.baseline.get(field), (now, value, whole)
+        if prior is None:
+            return pending("fraction", source=source, reason=NO_BASELINE)
+        previous_at, previous, previous_whole = prior
         interval = now - previous_at
-        grown = current[whole] - previous[whole] if whole else interval * logical
-        moved = current[field] - previous[field]
+        grown = whole - previous_whole if whole is not None else interval * logical
+        moved = value - previous
         if interval <= 0 or grown <= 0 or moved < 0:
             reason = ("the counter went backwards since the previous sample" if moved < 0
                       else "the counters did not move since the previous sample")

@@ -1,9 +1,14 @@
 """The collector's rendezvous: the machine store's endpoint file and one JSON request and reply per TCP connection.
 
 The store is the machine's (`resources:runtime`), so every project, runner and slot on the machine finds the same
-endpoint: `{"version": 1, "pid": ..., "port": ..., "token": ...}`. The token is the point: a stale endpoint whose port
-another process took gets no answer it can use, because only the collector can echo the token. The lock, not the file,
-decides who serves (spec: the collector takes it before writing anything).
+endpoint:
+
+    {"protocol": 1, "pid": 1234, "birth": "1337...", "epoch": "9f3a...", "port": 50123, "token": "..."}
+
+The token is the point: a stale endpoint whose port another process took gets no answer it can use, because only the
+collector can echo the token. The endpoint names the collector's process (pid and birth): an endpoint left by a
+collector that is gone — a hard stop leaves one — is "not running", never a dead or spoofed port on a reused pid. The
+lock, not the file, decides who serves: a stale endpoint never grants leadership.
 """
 import json
 import os
@@ -11,11 +16,14 @@ import secrets
 import socket
 import socketserver
 
+from . import proc
+
 ENDPOINT = "collector.json"
-VERSION = 1
+PROTOCOL = 1
 LOCAL = "127.0.0.1"
 TIMEOUT = 5.0
 MAX_FRAME = 4 * 1024 * 1024
+NOT_RUNNING = "the collector is not running (a runner on this machine starts it)"
 
 
 class Unavailable(Exception):
@@ -36,24 +44,29 @@ def send(stream, **fields) -> None:
 
 
 def discover(store) -> dict:
-    """The rendezvous of this machine's collector; `Unavailable` with the reason when there is none or it is not one."""
+    """The rendezvous of this machine's collector; `Unavailable` with the reason when there is none, it is not one, or
+    the process it names is gone."""
     try:
         address = json.loads((store.path / ENDPOINT).read_text(encoding="utf-8"))
     except FileNotFoundError:
-        raise Unavailable("the collector is not running (a runner on this machine starts it)") from None
+        raise Unavailable(NOT_RUNNING) from None
     except (OSError, ValueError) as exc:
         raise Unavailable(f"the collector's endpoint is unreadable ({type(exc).__name__})") from None
-    if not isinstance(address, dict) or not {"version", "port", "token"} <= set(address):
+    if not isinstance(address, dict) or "protocol" not in address:
         raise Unavailable("the collector's endpoint is unreadable (not an endpoint)")
+    if address["protocol"] != PROTOCOL:
+        raise Unavailable(f"the machine's collector speaks protocol {address['protocol']}, this echo {PROTOCOL}: "
+                          f"stop the machine's runners and start them again")
+    if not {"pid", "birth", "epoch", "port", "token"} <= set(address):
+        raise Unavailable("the collector's endpoint is unreadable (not an endpoint)")
+    if not proc.running(address):
+        raise Unavailable(NOT_RUNNING)
     return address
 
 
 def read(store, timeout: float = TIMEOUT) -> dict:
     """The collector's current snapshot; `Unavailable` with the reason when there is none."""
     address = discover(store)
-    if address["version"] != VERSION:
-        raise Unavailable(f"the machine's collector speaks protocol {address['version']}, this echo {VERSION}: "
-                          f"stop the machine's runners and start them again")
     try:
         with socket.create_connection((LOCAL, address["port"]), timeout=timeout) as sock, \
                 sock.makefile("rwb") as stream:
@@ -95,5 +108,6 @@ class Server(socketserver.ThreadingTCPServer):
         self.token = secrets.token_hex(16)
         super().__init__((LOCAL, 0), Handler)
         self.timeout = .5  # the leader looks at its runner this often
-        store.write(ENDPOINT, json.dumps({"version": VERSION, "pid": os.getpid(), "port": self.server_address[1],
-                                          "token": self.token}))
+        store.write(ENDPOINT, json.dumps({"protocol": PROTOCOL, "pid": os.getpid(),
+                                          "birth": proc.birth(os.getpid()), "epoch": collector.epoch,
+                                          "port": self.server_address[1], "token": self.token}))

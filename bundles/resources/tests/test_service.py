@@ -1,0 +1,349 @@
+"""resources: the machine-wide service — one collector for every project, runner and slot, its successor, the runner's
+own lifecycle, a parent that dies, the machine's settings, and a consumer unit reading through `api.of("resources")`."""
+import importlib
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from echo.host import remove_tree
+from echo.testkit import TestCase, module
+
+api_ = module("resources.api")
+service = module("resources.service")
+transport = module("resources.transport")
+runner_services = module("runner.services")
+
+CONSUMER = {"name": "consumer", "description": "A fixture unit: reads the machine's snapshot through resources' api.",
+            "api": 1, "requires": {"resources": ">=1"}, "exports": {"modules": ["consumer"]}}
+CONSUMER_PY = """from echo_ext.resources.api import snapshot
+
+
+def read(api):
+    return snapshot(api)
+"""
+
+
+def unit_dir(root: Path, doc: dict, files: dict) -> Path:
+    d = root / doc["name"]
+    for rel, text in {"unit.json": json.dumps(doc), **files}.items():
+        (d / rel).parent.mkdir(parents=True, exist_ok=True)
+        (d / rel).write_text(text, encoding="utf-8")
+    return d
+
+
+class ServiceTests(TestCase):
+    """The machine's collector across projects: one serves, the next takes over, and a reader never waits for it."""
+
+    tags = ("cpu-low", "disk-low")
+
+    def setUp(self):
+        super().setUp()
+        self.p = self.project(units=["resources"], local={"requires": {"resources": ">=1"}})
+        self.peer = self.project(units=["resources"])  # another project on the same machine: its own client and set
+        self.api = self.p.api("resources")
+        (self.p.home / "settings.json").write_text(json.dumps({"resources": {"poll_seconds": 0.1}}), encoding="utf-8")
+
+    def service(self, project):
+        """A `resources serve` of `project` on this test's machine, started as a runner starts it."""
+        api = project.api("resources")
+        log = (self.p.tmp / f"collector-{project.tmp.name}.log").open("w", encoding="utf-8")
+        self.addCleanup(log.close)
+        proc = subprocess.Popen(api.command("resources", "serve"), cwd=project.root,
+                                env={**api.env(), "ECHO_HOME": str(self.p.home)},
+                                stdout=log, stderr=subprocess.STDOUT)
+        self.addCleanup(self.stop, proc)
+        return proc
+
+    def stop(self, proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=20)
+
+    def read(self):
+        return api_.snapshot(self.api)
+
+    def current(self):
+        try:
+            return self.read()
+        except self.api.EchoError:
+            return None
+
+    def pid(self):
+        return (self.current() or {}).get("collector", {}).get("pid")
+
+    def until(self, condition, what, seconds=20):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if condition():
+                return
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {what}")
+
+    def assert_held(self):
+        """The machine's lock has exactly one holder: its collector."""
+        with self.assertRaises(self.api.Busy):
+            with self.api.store("runtime").lock(key="collector", wait=0):
+                self.fail("the machine's collector must hold the lock")
+
+    def assert_free(self):
+        with self.api.store("runtime").lock(key="collector", wait=0):
+            pass
+
+    def history(self):
+        path = self.api.store("history").path / service.Sink.FILE
+        return len(path.read_text(encoding="utf-8").splitlines()) if path.exists() else 0
+
+    def test_two_projects_share_one_collector_one_successor_then_nothing_and_again(self):
+        first, second = self.service(self.p), self.service(self.peer)
+        self.until(lambda: self.current() is not None, "the collector to answer")
+        leader = self.pid()
+        self.assertIn(leader, (first.pid, second.pid))
+        self.assert_held()  # exactly one collector, whichever project's runner started it
+        # Both projects read that one collector, and it keeps sampling.
+        sequence = self.read()["seq"]
+        self.until(lambda: self.read()["seq"] > sequence, "a second sample")
+        self.assertEqual({self.pid() for _ in range(10)}, {leader})
+        peer_view = self.peer.run("resources", "snapshot", "--json", env={"ECHO_HOME": str(self.p.home)})
+        self.assertEqual(json.loads(peer_view.stdout)["collector"]["pid"], leader, peer_view.stderr)
+        # The owner dies: the one standby takes over, and nothing else serves.
+        dead, survivor = (first, second) if leader == first.pid else (second, first)
+        self.assertIsNone(survivor.poll(), "the standby lives to take over")
+        self.stop(dead)
+        self.until(lambda: self.pid() == survivor.pid, "the standby to take over")
+        self.assert_held()
+        # The last runner stops: the machine has no collector and its lock is free.
+        self.stop(survivor)
+        self.until(lambda: self.current() is None, "the machine to have no collector")
+        self.assert_free()
+        with self.assertRaisesRegex(self.api.EchoError, "collector is not running"):
+            self.read()
+        # A runner starting again brings a collector back.
+        again = self.service(self.peer)
+        self.until(lambda: self.pid() == again.pid, "a collector to serve again")
+        self.assert_held()
+
+    def test_a_reader_answers_while_a_history_write_is_stuck(self):
+        self.service(self.p)
+        self.until(lambda: self.current() is not None, "the collector to answer")
+        with self.api.store("history").lock():  # the writer cannot get a batch in
+            written = self.history()
+            first = self.read()["seq"]
+            self.until(lambda: self.read()["seq"] >= first + 2, "samples while the history store is locked")
+            began = time.monotonic()
+            sample = self.read()
+            took = time.monotonic() - began
+            self.assertEqual(self.history(), written, "the history must be stuck")
+        self.assertLess(took, 0.5)
+        self.assertGreaterEqual(sample["seq"], first + 2)
+        self.until(lambda: self.history() > written, "the stuck batch to be written after the lock is free")
+
+
+class ParentTests(TestCase):
+    """The collector lives as long as the runner that started it: the runner here is a process that starts it and
+    waits, and is killed without touching its collector."""
+
+    tags = ("cpu-low", "disk-low")
+
+    def setUp(self):
+        super().setUp()
+        self.p = self.project(units=["resources"], local={"requires": {"resources": ">=1"}})
+        self.api = self.p.api("resources")
+        (self.p.home / "settings.json").write_text(json.dumps({"resources": {"poll_seconds": 0.1}}), encoding="utf-8")
+
+    def current(self):
+        try:
+            return api_.snapshot(self.api)
+        except self.api.EchoError:
+            return None
+
+    def until(self, condition, what, seconds=20):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if condition():
+                return
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {what}")
+
+    def test_the_collector_ends_cleanly_with_the_runner_that_started_it(self):
+        runner = self.p.write("runner.py", """
+import subprocess, sys, time
+child = subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(child.pid, flush=True)
+time.sleep(600)
+""")
+        parent = subprocess.Popen([sys.executable, str(runner), *self.api.command("resources", "serve")],
+                                  cwd=self.p.root, env=self.p.env(), stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: parent.poll() is None and (parent.kill(), parent.wait()))
+        collector_pid = int(parent.stdout.readline())
+        self.until(lambda: self.current() is not None, "the collector to answer")
+        sample = self.read()
+        self.assertEqual(sample["collector"]["pid"], collector_pid)
+        parent.kill()  # the runner dies; its collector is not touched
+        parent.wait(timeout=20)
+
+        def cleaned():
+            try:
+                with self.api.store("runtime").lock(key="collector", wait=0):
+                    return not (self.api.store("runtime").path / transport.ENDPOINT).exists()
+            except self.api.Busy:
+                return False
+
+        self.until(cleaned, "the collector to notice its runner is gone and stop")
+        with self.assertRaisesRegex(self.api.EchoError, "collector is not running"):
+            self.read()
+        lines = (self.api.store("history").path / service.Sink.FILE).read_text(encoding="utf-8").splitlines()
+        records = [json.loads(line) for line in lines]
+        epoch = sample["collector"]["epoch"]
+        self.assertIn("end", [record.get("event") for record in records if record.get("epoch") == epoch])
+
+
+class RunnerTests(TestCase):
+    """The runner's own lifecycle: `runner:services` gives it the collector, and it stops it when it stops."""
+
+    tags = ("cpu-low", "disk-low")
+
+    def setUp(self):
+        super().setUp()
+        self.p = self.project(units=["resources"], local={"requires": {"resources": ">=1"}})
+        self.api = self.p.api("resources")
+        self.runner = self.p.api("runner")
+        self.events = []
+        self.logs = self.p.tmp / "logs"
+        self.logs.mkdir()
+
+    def event(self, kind, **fields):
+        self.events.append((kind, fields.get("name")))
+
+    def mine(self):
+        """What the runner did with this unit's service, out of every service it runs (its broker is one)."""
+        return [event for event in self.events if event[1] == "resources:collector"]
+
+    def until(self, condition, what, seconds=20):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if condition():
+                return
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {what}")
+
+    def test_the_runner_starts_the_collector_once_and_stops_it_with_itself(self):
+        declared = runner_services.declared(self.runner)
+        self.assertIn("resources:collector", declared)
+        self.assertEqual(declared["resources:collector"][-2:], ["resources", "serve"])
+        services = runner_services.Services(self.runner, self.logs, self.event)
+        self.addCleanup(services.stop)
+        services.check()
+        self.assertEqual(self.mine(), [("service-started", "resources:collector")])
+        self.until(self.reads, "the collector to answer")
+        pid = services.items["resources:collector"].proc.pid
+        self.assertEqual(api_.snapshot(self.api)["collector"]["pid"], pid)
+        services.check()  # a service that runs is not started a second time
+        self.assertEqual(self.mine(), [("service-started", "resources:collector")])
+        self.assertEqual(api_.snapshot(self.api)["collector"]["pid"], pid)
+        services.stop()
+        self.assertEqual(self.mine(), [("service-started", "resources:collector"),
+                                       ("service-stopped", "resources:collector")])
+        # After the runner's normal stop a reader is told the collector is not running, never a dead port.
+        with self.assertRaisesRegex(self.api.EchoError, "collector is not running"):
+            api_.snapshot(self.api)
+        with self.api.store("runtime").lock(key="collector", wait=0):  # the next runner may take the machine
+            pass
+
+    def reads(self):
+        try:
+            return api_.snapshot(self.api)["seq"] >= 1
+        except self.api.EchoError:
+            return False
+
+
+class ConsumerTests(TestCase):
+    """The exported contract from another unit's side: `snapshot(api)` reaches resources' own stores itself."""
+
+    tags = ("cpu-low", "disk-low")
+
+    def setUp(self):
+        super().setUp()
+        tmp = Path(tempfile.mkdtemp(prefix="echo-consumer-"))
+        self.addCleanup(remove_tree, tmp)
+        extra = unit_dir(tmp, CONSUMER, {"src/consumer.py": CONSUMER_PY})
+        self.p = self.project(units=["resources"], local={"requires": {"resources": ">=1"}}, extra=[extra])
+
+    def stop(self, proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=20)
+
+    def test_another_unit_reads_the_snapshot_through_its_own_api(self):
+        api = self.p.api("consumer")
+        consumer = importlib.import_module("echo_ext.consumer.consumer")
+        resources = self.p.api("resources")
+        log = (self.p.tmp / "collector.log").open("w", encoding="utf-8")
+        self.addCleanup(log.close)
+        proc = subprocess.Popen(resources.command("resources", "serve"), cwd=self.p.root,
+                                env={**resources.env(), "ECHO_HOME": str(self.p.home)},
+                                stdout=log, stderr=subprocess.STDOUT)
+        self.addCleanup(self.stop, proc)
+        document = None
+        for _ in range(300):
+            try:
+                document = consumer.read(api)
+                break
+            except api.EchoError:
+                time.sleep(0.05)
+        self.assertIsNotNone(document, "the collector never answered a consumer unit's api")
+        self.assertEqual(document["collector"]["pid"], proc.pid)
+        self.assertEqual(document["snapshot"], api_.SNAPSHOT)
+
+    def test_a_unit_that_does_not_require_resources_is_refused_by_name(self):
+        runner = self.p.api("runner")
+        with self.assertRaisesRegex(runner.EchoError, "runner does not require resources"):
+            api_.snapshot(runner)
+
+
+class SettingsTests(TestCase):
+    """The collector's settings are the machine's: a project's local configure cannot change how the machine is
+    sampled, `ECHO_HOME/settings.json` can, and the collector says what it ignored."""
+
+    tags = ("cpu-low", "disk-low")
+
+    def setUp(self):
+        super().setUp()
+        self.p = self.project(units=["resources"],
+                              local={"requires": {"resources": ">=1"},
+                                     "configure": {"resources": {"poll_seconds": 60}}})
+        self.api = self.p.api("resources")
+        (self.p.home / "settings.json").write_text(json.dumps({"resources": {"poll_seconds": 0.05}}), encoding="utf-8")
+
+    def stop(self, proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=20)
+
+    def test_the_machine_s_settings_not_the_starter_project_s(self):
+        log = self.p.tmp / "collector.log"
+        with log.open("w", encoding="utf-8") as out:
+            proc = subprocess.Popen(self.api.command("resources", "serve"), cwd=self.p.root,
+                                    env={**self.api.env(), "ECHO_HOME": str(self.p.home)},
+                                    stdout=out, stderr=subprocess.STDOUT)
+        self.addCleanup(self.stop, proc)
+
+        def read():
+            try:
+                return api_.snapshot(self.api)
+            except self.api.EchoError:
+                return None
+
+        end = time.monotonic() + 20
+        while time.monotonic() < end and read() is None:
+            time.sleep(0.05)
+        first = read()
+        self.assertIsNotNone(first, "the collector never answered")
+        end = time.monotonic() + 10
+        while time.monotonic() < end and read()["seq"] < first["seq"] + 3:
+            time.sleep(0.05)
+        self.assertGreaterEqual(read()["seq"], first["seq"] + 3,
+                                "the collector polls at the machine's 0.05 s, not the project's 60 s")
+        self.assertIn("ignores the local configure of poll_seconds", log.read_text(encoding="utf-8"))

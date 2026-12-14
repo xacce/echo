@@ -1,9 +1,14 @@
 bump: minor
 A new unit: the machine's collector (`resources serve`), one per machine for every project, runner and slot. The first
 to take the machine store's lock serves, the others stand by and take over when it ends; the collector ends with the
-runner that started it. It publishes a snapshot of the machine — the CPU's time since boot and its rate over the
-sample interval, the collector's own cost, the processors the machine has — as values with their unit, interval,
-source and quality; a source that cannot be read is a null with its reason, never a zero, and a counter that reset is
-a gap, not a negative load. `resources snapshot` prints it, `--json` the whole document; the exported `api` module
-reads it, and reads never wait for a poll or a write. A rendezvous that is not the collector's — another echo's
-protocol, a reused port, a broken file — is refused with its reason.
+runner that started it, and a reader told an endpoint whose process is gone knows it is not running. Its settings are
+the machine's (`ECHO_HOME/settings.json`), never a project's local configure. It publishes a snapshot of the machine —
+the CPU's time since boot and its rate over the sample interval, the collector's own cost, the processors the machine
+has — as values with their unit, interval, source and quality; a source that cannot be read is a null with its
+reason, never a zero, a counter that reset is a gap, not a negative load, and a source that breaks leaves its last
+values marked `stale` while the others go on. Each collector run is an epoch that opens and closes its history in
+`ECHO_HOME/state/resources/history/` (scratch, a bounded buffer written in batches and rotated to one previous file):
+what overflowed or failed to write is counted as lost in every sample. `resources snapshot` prints the snapshot,
+`--json` the whole document; the exported `api` module reads it from any unit that requires resources, and reads
+never wait for a poll or a write. Another echo's protocol or snapshot version, a reused port, a broken endpoint — each
+is refused with its reason.

@@ -1,6 +1,6 @@
 ---
 name: plan-tasks
-description: Turn an agreed spec into a chain of draft tasks (a unit of work, selection tags, test wishes) for the runner.
+description: Use before showing any task breakdown, including drafts. Agree on one unit, merge overlapping work, then split into independently verifiable vertical slices.
 ---
 
 # Plan tasks
@@ -9,8 +9,10 @@ Turns a spec or plan the user agreed on into a chain of tasks in echo's task sys
 agent, gets its test wishes after hand-in, goes through an owner check and its tests, then a PR into the chain's branch; the
 last task brings the chain to the dev branch. All of that is done by the workflow; you only shape the tasks.
 
-Never run `matt-flow plan` before the user has said yes to the table of step 4. The tasks it makes are drafts, but
-they are real tasks in the user's system.
+Apply steps 2 through 4 before showing ANY breakdown, including a rough list, diagram, revised plan or table in chat.
+Until the user agrees to the unit, show only the example from step 2. A request to continue or explain the
+process does not by itself approve the unit. Once agreed, reuse it while the scope holds.
+Never run `matt-flow plan` before the user approves the table in step 6. Draft tasks are real tasks.
 
 ## 1. What a task costs
 
@@ -35,32 +37,55 @@ before any slicing. Slice only after the user agrees with it.
 
 ## 3. Slice
 
-Every task is exactly one unit. **Merge before you split.**
+Every task is exactly one agreed unit. **Merge before you split.** Perform these checks in order.
 
-- Each task is a **vertical slice**: a narrow but complete path through every layer it needs, working and
-  checkable on its own. Not one layer of many features.
-- Smaller than a unit (no result of its own, nothing to check by itself): merge it into the task it serves.
-- Two tasks that change the same code path (the same functions, the same files for the same result): merge them,
-  never two tasks fighting over one place.
-- Bigger than a unit (two results, "and ... and ..." in it, more reach than the unit): split it, but only after
-  merging was tried and the pieces still have a result and a check of their own.
-- Prefactoring that makes the rest easy comes first, when it is a unit of its own.
-- **after**: the tasks that must be merged before this one can start. Only for tasks that touch the same
-  functions. Tasks without a path between them run at the same time, so an `after` for "it feels like the order"
-  is a defect.
-- A wide mechanical change (a rename across the codebase) goes expand, migrate in batches, contract.
+1. Trace each observable result through the code to its acceptance check. Identify the files and functions
+   that must change together. Never derive task boundaries from a list of components, layers, files or agents.
+2. Merge work on the same path for the same result. Fold setup, storage, wiring and tests into the result
+   they serve whenever they have no independently useful outcome. An `after` edge cannot justify keeping
+   such fragments separate. Repeat until no such pair remains.
+3. Split a merged candidate only if it exceeds the agreed unit. For each proposed boundary, identify the
+   distinct result and check on each side. Each side must work through all needed layers when its predecessors
+   have landed, without waiting for a later task to make it usable. If either side fails, redraw the boundary.
+   Prefactoring comes first only if it passes the same check. For a wide mechanical migration use expand,
+   migrate in batches, contract, verifying compatibility at each step.
+4. Compare the remaining tasks pairwise. For each `after`, name the function both tasks change or the
+   concrete contract one delivers and the other needs. Explain why the second cannot proceed without it.
+   A shared file, model level or preferred order alone is insufficient. Check that tasks left
+   parallel can safely change their respective paths. Revisit merges before adding an ordering edge.
+5. Before showing the split, verify that every agreed outcome is covered and every row has one result,
+   one independent acceptance check and concrete reach. If evidence is missing, inspect the code or ask
+   the specific unresolved question. **Do not show a partial or provisional split that fails these checks.**
 
 ## 4. Pick the tags of each task
 
-Use the project's model tags. The supplied names are:
+Choose the lowest capable model for each result. Judge the work left once its predecessors have landed.
+The complexity of a feature or its first task never determines the level of the whole chain.
 
 - **low** for mechanical, well specified work such as a rename or a small config change.
 - **medium** for a field, command or check built along existing patterns.
-- **high** for design, widely shared code, an unexplained bug or a risky migration.
+- **high** for an unresolved design decision, a risky shared invariant, an unexplained bug or a risky migration.
+
+Before assigning **high**, look for work to give **low** and **medium**:
+
+1. Read a nearby implementation and its checks. If a concrete example and a precise acceptance check
+   remove the uncertainty, put them in the task and assign the lower level to the whole result.
+2. Identify the smallest complete result that resolves the hard part. Look for requested extensions that
+   become routine once that result works. Also look for independent work that can proceed in parallel.
+3. Give each viable extension to the lowest capable model. Specify its input contract, a pattern to follow,
+   its scope and check. Keep these changes out of the high task's body. Add `after` only as step 3 requires.
+4. Reapply step 3 to the revised boundaries. Keep essential wiring and acceptance tests with the result
+   they prove. Never invent work or split a single result just to fill a model quota.
+
+Example: a high task makes a new estimator usable for one test, including its checks. If requested, a
+medium task can then report estimates for a suite using the established single-test query. A low task
+can add a requested preset using the now-supported configuration format and verify its classification.
+The first task must already deliver a usable estimate without either extension.
 
 Use `agent_tags` only to restrict which instances can run the work. Every listed tag must match.
 The work type may supply defaults. The owner check uses its own type defaults, including `review` for its model.
-When unsure, choose the higher model tag and explain why in the table.
+If uncertainty remains, identify the specific risk that rules out a lower level. Resolve missing facts
+from the code before escalating. Do not assign high merely because the scope is still vague.
 
 ## 5. Write each task
 
@@ -77,8 +102,13 @@ When unsure, choose the higher model tag and explain why in the table.
 
 ## 6. Show the user
 
-A table, one row per task: title, tags, after, its result, how it is checked, files it touches (real paths from the
-code you read). A row that is not one unit gets merged or split before you show it. Ask whether the tags fit,
+Briefly explain which overlapping work you combined and which results you delegated to lower levels.
+For every high row, name the remaining risk and what was extracted or why no independent part remains.
+If all rows are high, revisit step 4 before presenting the plan. Explain why the concrete lower-level
+candidates failed the result, cost or safety checks.
+Show one row per task with title, tags, `after` and its reason, observable result, acceptance check and
+the paths and functions that task touches. Mark proposed new paths explicitly. A shared file list below
+the table cannot replace per-row reach. Repeat steps 3 and 4 after each revision. Ask whether the tags fit,
 whether the `after` edges are real, and what to merge or split. Iterate until the user says yes. Nothing is made
 before that.
 
@@ -87,9 +117,10 @@ before that.
 Only after the user's yes. Write the plan to a temporary file and run it. `unit` is the text you showed in step 2
 and the user agreed with; each work item here specifies a `model_tag`.
 
-    {"name": "login", "title": "Login", "unit": "One result: ... One check: ... Reach: ...", "tasks": [
-      {"key": "api", "title": "Login API", "model_tag": "medium", "body": "...", "test_wishes": "..."},
-      {"key": "form", "title": "Login form", "model_tag": "low", "body": "...", "test_wishes": "...", "after": ["api"]}
+Example: the login form and its API deliver one result. Keep them together.
+
+    {"name": "login", "title": "Login", "unit": "One sign-in method. Verify access in a browser. Reach spans the form, endpoint and session store.", "tasks": [
+      {"key": "password", "title": "Sign in with a password", "model_tag": "medium", "body": "Connect the form to password verification and session creation. A registered user can open a protected page after signing in.", "test_wishes": "Wrong password leaves the page protected. Valid credentials grant access after refresh."}
     ]}
 
     python _echo/client/echo.py matt-flow plan plan.json

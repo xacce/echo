@@ -740,6 +740,27 @@ def start(inst, model, call):
             self.assertNotIn("target", state["reservations"])
             self.assertEqual(state["active"][key]["session"], info["session"])
 
+    def test_clock_rollback_cannot_extend_a_reservation_across_broker_replacement(self):
+        api = self.configure({"y": self.instance("y", .9)})
+        job = dict(client.normalize(self.config, self.p.root), log=str(self.p.root / "agent.log"))
+        info = {"call": "a", "task": 7, "unit": None, "session": "a", "project": str(api.project.common_dir)}
+        channel = client.Channel(api, info)
+        interrupted(channel.local, info, "x", job)
+        with mock.patch.object(channel.local, "dispatch", wraps=channel.local.dispatch) as dispatch:
+            grant = client.decide(channel, job, source="x")[1]["reservation"]
+            request = dispatch.call_args.args[0]
+        earlier = selection.now() - timedelta(hours=1)
+        with mock.patch.object(selection, "now", return_value=earlier):
+            replacement = client.Channel(api, info)
+            self.assertIn("expired", replacement.local.dispatch(request)["error"])
+            with self.assertRaisesRegex(ValueError, "reservation"):
+                client.decide(replacement, job, reservation=grant["token"])
+            other = dict(info, session="b", task=8, call="b")
+            interrupted(replacement.local, other, "x", job)
+            fresh = client.reserve(api, job, other, "x")["reservation"]
+            self.assertNotEqual(fresh["token"], grant["token"])
+            self.assertTrue(replacement.local.release(other, fresh["token"]))
+
     def test_lost_and_late_reservation_replies_cannot_confirm_a_reassigned_target(self):
         api = self.configure({"y": self.instance("y", .8)})
         machine = client.Machine(api)
@@ -1301,6 +1322,33 @@ class Handoffs(TestCase):
         self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))
         self.assertNotIn("note_requested", [e["event"] for e in self.machine.journal(None, None, 1)])
 
+    def test_limit_before_reservation_transfers_history_without_restarting_source(self):
+        self.configure({"x": {"classification": "limit"}, "y": {}})
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertEqual([r[1] for r in self.rows], ["start", "export", "import", "resume"])
+        self.assertIn("interrupted", self.rows[-1][-1])
+        events = [e["event"] for e in self.events]
+        self.assertLess(events.index("classification"), events.index("reserved"))
+        self.assertNotIn("note_requested", events)
+
+    def test_source_hits_limit_after_reservation_while_a_tool_is_running(self):
+        self.configure({"x": {"live": True, "classification": "limit"}, "y": {}}, extra="""
+def safe_point(inst, session):
+    log_event(inst, "tool_running")
+    Path(inst["home"]).with_name("stop").touch()
+    return False
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertIn("tool_running", [r[1] for r in self.rows])
+        events = [e["event"] for e in self.events]
+        self.assertLess(events.index("reserved"), events.index("exit"))
+        self.assertEqual(events.count("reserved"), 1)
+        self.assertNotIn("note_requested", events)
+        self.assertEqual(next(e["kind"] for e in self.events if e["event"] == "classification"), "limit")
+        self.assertIn("interrupted", self.rows[-1][-1])
+
     def test_live_reservation_precedes_safe_stop_and_note_only_resume(self):
         self.configure({"x": {"live": True}, "wrong": {}, "y": {}})
         self.p.write("x.busy", "")
@@ -1420,6 +1468,159 @@ def observed_limits(inst, log):
 """, active_poll_seconds=1)
         result = self.invoke()
         self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertIn("private progress", self.rows[-1][-1])
+
+    def test_source_can_no_longer_export_after_writing_its_note(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def export(inst, session):
+    raise RuntimeError("private quota error")
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertEqual(self.rows[-1][:2], ["y", "start"])
+        for text in ("private progress", "private prompt", "initial input", "+work in progress"):
+            self.assertIn(text, self.rows[-1][-1])
+        self.assertIn("export_failed", [e["event"] for e in self.events])
+        self.assertNotIn("import", [r[1] for r in self.rows])
+
+    def test_recipient_loses_quota_during_export_and_reselection_respects_both_tags(self):
+        self.configure({"x": {"live": True}, "wrong": {}, "low": {}, "y": {}, "z": {}}, extra="""
+original_export = export
+def export(inst, session):
+    Path(inst["home"]).with_name("y.json").write_text('{"limits":{"remaining":0}}')
+    return original_export(inst, session)
+""")
+        settings = self.p.home / "settings.json"
+        doc = json.loads(settings.read_text())
+        models = doc["agents"]["models"]
+        models["small"] = {"tags": ["low"], "priority": 1, "runs_on": {"low": models["m"]["runs_on"].pop("low")}}
+        settings.write_text(json.dumps(doc))
+        self.api = self.p.api("agents")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"], result["model"]), ("done", ["x", "z"], "m"))
+        self.assertEqual([e["instance"] for e in self.events if e["event"] == "reserved"], ["y", "z"])
+        for event in self.events:
+            if event["event"] == "selection":
+                for row in event["candidates"]:
+                    self.assertIn(row["instance"], ("x", "y", "z"))
+                    self.assertEqual(row["model"], "m")
+        self.assertEqual([r[0] for r in self.rows if r[1] in ("start", "resume")], ["x", "z"])
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+        self.assertIn("private progress", self.rows[-1][-1])
+
+    def test_recipient_hits_limit_at_start_and_next_recipient_gets_the_same_note(self):
+        self.configure({"x": {"live": True}, "y": {"classification": "limit"}, "z": {}}, extra="""
+def opened(inst, session, log):
+    return inst["name"] != "y"
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "z"]))
+        self.assertEqual([r[0] for r in self.rows if r[1] == "export"], ["x"])
+        self.assertEqual([r[0] for r in self.rows if r[1] == "resume"], ["y", "z"])
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+        self.assertIn("private progress", self.rows[-1][-1])
+        self.assertTrue(self.machine.snapshot()["limits"]["y"]["exhausted"])
+        session = self.machine.session(result["session"], {})
+        self.assertEqual([(h["from"], h["to"]) for h in session["history"]], [("x", "z")])
+
+    def test_exactly_one_active_owner_through_note_export_import_and_start(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def pause(inst, stage):
+    root = Path(inst["home"]).parent
+    (root / stage).touch()
+    deadline = time.monotonic() + 10
+    while not (root / (stage + ".go")).exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError(stage)
+        time.sleep(.025)
+
+
+real_resume, real_export, real_import = resume, export, import_
+
+
+def safe_point(inst, session):
+    pause(inst, "reserved")
+    return True
+
+
+def resume(inst, model, session, message):
+    pause(inst, "note" if inst["name"] == "x" else "starting")
+    return real_resume(inst, model, session, message)
+
+
+def export(inst, session):
+    pause(inst, "exporting")
+    return real_export(inst, session)
+
+
+def import_(inst, history):
+    pause(inst, "importing")
+    return real_import(inst, history)
+""")
+        self.p.write("worker.py", WORKER + """
+if name == "y":
+    Path("running").touch()
+    while not Path("running.go").exists():
+        time.sleep(.025)
+""")
+        stages = ["reserved", "note", "exporting", "importing", "starting", "running"]
+        sid = None
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            call = pool.submit(client.call, dict(self.job, timeout=30), api=self.api)
+            try:
+                for stage in stages:
+                    deadline = time.monotonic() + 8
+                    while not (self.p.root / stage).exists():
+                        if call.done() or time.monotonic() >= deadline:
+                            self.fail(f"handoff did not reach {stage}")
+                        time.sleep(.025)
+                    state = self.machine.snapshot()
+                    owner, = state["active"].values()
+                    sid = sid or owner["session"]
+                    self.assertEqual(owner["session"], sid)
+                    pending = stage not in ("starting", "running")
+                    self.assertEqual(owner["instance"], "x" if pending else "y", stage)
+                    self.assertEqual(list(state["reservations"]), ["y"] if pending else [], stage)
+                    if pending:
+                        self.assertEqual(state["reservations"]["y"]["session"], sid)
+                        self.assertEqual(self.machine.session(sid, {})["instance"], "x")
+                    if stage in ("exporting", "running"):
+                        rival = client.call(dict(self.job, session=sid, message="concurrent resume"), api=self.api)
+                        self.assertEqual((rival["outcome"], rival["hops"]), ("no_candidate", []))
+                        self.assertEqual(list(self.machine.snapshot()["active"]), list(state["active"]))
+                    (self.p.root / (stage + ".go")).touch()
+            finally:
+                for stage in stages:
+                    (self.p.root / (stage + ".go")).touch()
+                (self.p.root / "stop").touch()
+            result = call.result()
+        self.assertEqual((result["outcome"], result["session"], result["hops"]), ("done", sid, ["x", "y"]))
+        self.assertEqual(self.machine.session(sid, {})["instance"], "y")
+        self.assertFalse(self.machine.snapshot()["active"])
+        self.assertFalse(self.machine.snapshot()["reservations"])
+
+    def test_clock_rollback_during_import_requires_fresh_authority_without_a_second_note(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+real_import = import_
+def import_(inst, history):
+    Path(inst["home"]).with_name("rollback").touch()
+    return real_import(inst, history)
+""")
+        marker = self.p.root / "rollback"
+        now = selection.now
+
+        def clock():
+            return now() - timedelta(hours=1) if marker.exists() else now()
+
+        with mock.patch.object(selection, "now", side_effect=clock):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        first, second = [e for e in self.events if e["event"] == "reserved"]
+        self.assertNotEqual(first["token"], second["token"])
+        self.assertLess(selection.timestamp(second["at"]), selection.timestamp(first["at"]))
+        self.assertEqual([e["token"] for e in self.events if e["event"] == "reservation_expired"], [first["token"]])
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+        self.assertEqual(sum(r[1] == "resume" for r in self.rows), 1)
         self.assertIn("private progress", self.rows[-1][-1])
 
     def test_expired_reservation_during_export_cannot_authorize_launch(self):

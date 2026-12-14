@@ -99,8 +99,7 @@ class Invocation:
             self.grant = self.target = None
 
     def grant_expired(self):
-        return (selection.timestamp(self.grant["expires_at"]) <= selection.now()
-                or time.monotonic() >= self.grant_deadline)
+        return selection.reservation_expired(self.grant, selection.now())
 
     def reserve(self, source, key):
         try:
@@ -112,7 +111,6 @@ class Invocation:
         self.grant = answer.get("reservation")
         if self.grant:
             self.target = choice
-            self.grant_deadline = time.monotonic() + choice.registry.reserve_seconds
         return answer.get("free_at")
 
     def claim(self, source, key, free):

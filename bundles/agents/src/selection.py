@@ -1,6 +1,7 @@
 """One selection policy for clients and the machine broker. All times are UTC."""
 import json
 import os
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -14,6 +15,18 @@ def timestamp(value):
     if dt.tzinfo is None:
         raise ValueError("expected an ISO timestamp with time zone")
     return dt.astimezone(timezone.utc)
+
+
+def reservation_expired(grant, when):
+    """Bound a local grant across leader changes, clock corrections and machine restarts."""
+    end = timestamp(grant["expires_at"])
+    if when >= end:
+        return True
+    if "issued_at" not in grant:
+        return False  # Existing grants only carry their UTC deadline.
+    start = timestamp(grant["issued_at"])
+    elapsed = time.monotonic() - grant["issued_monotonic"]
+    return when < start or not 0 <= elapsed < (end - start).total_seconds()
 
 
 def binding(inst):

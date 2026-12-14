@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import time
 import uuid
 from collections import deque
 from pathlib import Path
@@ -168,7 +169,7 @@ class Machine:
                 del state["pending"][key]
                 changed = True
         for name, item in list(state["reservations"].items()):
-            if selection.timestamp(item["expires_at"]) <= when:
+            if selection.reservation_expired(item, when):
                 del state["reservations"][name]
                 changed = True
                 self.record(state, "reservation_expired", **{**item, "instance": name})
@@ -248,7 +249,7 @@ class Machine:
             if op == "note":
                 grant = state["reservations"].get(request["target"])
                 valid = (grant and grant["token"] == request["token"] and same_call(grant, info)
-                         and selection.timestamp(grant["expires_at"]) > selection.now() and self.current_source(grant))
+                         and not selection.reservation_expired(grant, selection.now()) and self.current_source(grant))
                 if valid and item.get("note") != request["path"]:
                     item["note"] = request["path"]
                     self.record(state, "note_requested", **info, instance=item["instance"], target=request["target"],
@@ -378,7 +379,7 @@ class Machine:
             return {"error": "broker request id reused"}
         answer = saved["answer"]
         grant = answer.get("reservation")
-        if grant and (selection.timestamp(grant["expires_at"]) <= when
+        if grant and (selection.reservation_expired(grant, when)
                       or state["reservations"].get(grant["instance"]) != grant or not self.current_source(grant)):
             return {"error": "reservation expired or superseded"}
         if answer.get("key") and answer["key"] not in state["active"]:
@@ -563,6 +564,7 @@ class Machine:
                     prior = self.session(info["session"], owner_of(info), required=False)
                     item["before_start"] = prior["call"] if prior else None
             item.update(candidate.reservation(request["filters"]), token=uuid.uuid4().hex,
+                        issued_at=when.isoformat(), issued_monotonic=time.monotonic(),
                         expires_at=selection.retry_time(when, registry.reserve_seconds))
             state["reservations"][name] = item
             self.record(state, "reserved", **item)

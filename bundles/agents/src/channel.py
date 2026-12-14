@@ -104,7 +104,7 @@ class Channel:
                            resume=session["call"] if session else None, redirect=redirect,
                            log=job.get("log"), prompt_file=job.get("prompt_file"))
         grant = answer.get("reservation")
-        if grant and selection.timestamp(grant["expires_at"]) <= selection.now():
+        if grant and selection.reservation_expired(grant, selection.now()):
             raise Rejected("reservation expired before delivery")
         return answer
 

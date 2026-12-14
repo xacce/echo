@@ -2965,15 +2965,25 @@ def limits(inst):
     def test_parallel_clients_share_one_refresh_of_a_stale_quota(self):
         from threading import Barrier
         self.settings["instances"]["x"]["max_parallel"] = 2
+        # Count only the refresh needed for admission. A separate test checks
+        # the periodic active poll, which can run while the CLI is finishing.
+        self.settings["active_poll_seconds"] = self.settings["poll_seconds"]
         (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
         proc = self.service(self.p)
         self.until(lambda: self.holder() == proc.pid and len(self.state()["limits"]) == 2)
         self.gate.touch()
-        with self.machine.store.lock():
-            state = self.machine.read()
-            state["limits"]["x"]["checked_at"] = "2001-01-01T00:00:00Z"
-            self.machine.save(state)
-        barrier = Barrier(2, timeout=10)
+
+        def expire():
+            # Invalidate only once both clients are ready to send. Otherwise
+            # maintenance can finish the refresh during client preparation.
+            with self.machine.store.lock():
+                state = self.machine.read()
+                self.assertEqual(state["limits"]["x"]["remaining"], .9)
+                self.p.write("x.json", json.dumps({"limits": {"remaining": .8}}))
+                state["limits"]["x"]["checked_at"] = "2001-01-01T00:00:00Z"
+                self.machine.save(state)
+
+        barrier = Barrier(2, action=expire, timeout=10)
         exchange = transport.exchange
 
         def together(address, request):
@@ -2985,6 +2995,12 @@ def limits(inst):
             calls = [pool.submit(client.call, dict(self.job, task=i), api=self.api) for i in (1, 2)]
             results = [f.result() for f in calls]
         self.assertEqual([(r["outcome"], r["instance"]) for r in results], [("done", "x")] * 2)
+        for task in (1, 2):
+            events = self.machine.journal(str(self.api.project.common_dir), task, 1)
+            decision, = [e for e in events if e["event"] == "selection"]
+            self.assertEqual(decision["broker"], proc.pid)
+            x, = [row for row in decision["candidates"] if row["instance"] == "x"]
+            self.assertEqual(x["remaining"], .8)
         self.assertEqual((self.p.root / "x.poll").read_text().splitlines(), ["poll", "poll"])
         self.assertEqual((self.p.root / "y.poll").read_text().splitlines(), ["poll"])
 

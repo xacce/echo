@@ -98,6 +98,7 @@ class CPU:
 
     name = "cpu"
     metrics = {"cpu.seconds": "s", "cpu.used": "fraction", "monitor.seconds": "s", "monitor.used": "fraction"}
+    resources = {"cpu.logical": "count"}
 
     def __init__(self, read=read, clock=time.monotonic):
         """`read`: where the counters come from (a test gives its own); `clock`: the monotonic seconds of an interval."""
@@ -156,20 +157,29 @@ class CPU:
         """The growth of `field` since its last measured sample as a share: of `whole`'s growth, or of what the
         machine could have done in the interval (`logical` processors busy the whole time) when `whole` is None.
 
-        A field's baseline advances only when it was measured. Zero growth of the field over a growing whole is a
-        measured 0.0 (a machine that was idle); a share that cannot be computed — no baseline, no time passed, the
-        counters did not move at all, a counter that went backwards — is `pending`, never a zero."""
+        A field's baseline advances only when a real interval was measured: not when time did not pass (a clock that
+        went back keeps the baseline), not when the counters did not move at all, and it starts over when a counter
+        reset. Zero growth of the field over a growing whole is a measured 0.0 (a machine that was idle); a share that
+        cannot be computed — no baseline, no time passed, the counters did not move, a counter that went backwards —
+        is `pending`, never a zero."""
         if not _usable(value, now) or (whole is not None and not _usable(whole)):
             return missing("fraction", source=source, reason="not a finite number")
-        prior, self.baseline[field] = self.baseline.get(field), (now, value, whole)
+        prior = self.baseline.get(field)
         if prior is None:
+            self.baseline[field] = (now, value, whole)
             return pending("fraction", source=source, reason=NO_BASELINE)
         previous_at, previous, previous_whole = prior
         interval = now - previous_at
+        if interval <= 0:
+            return pending("fraction", source=source, reason="no time passed since the previous sample")
         grown = whole - previous_whole if whole is not None else interval * logical
-        moved = value - previous
-        if interval <= 0 or grown <= 0:
+        if grown < 0:  # the whole counter went backwards: a reset, not a negative interval
+            self.baseline[field] = (now, value, whole)
+            return pending("fraction", source=source, reason="the counters went backwards since the previous sample")
+        if grown == 0:
             return pending("fraction", source=source, reason="the counters did not move since the previous sample")
+        moved = value - previous
+        self.baseline[field] = (now, value, whole)
         if moved < 0:
             return pending("fraction", source=source, reason="the counter went backwards since the previous sample")
         return measured(min(1.0, max(0.0, moved / grown)), "fraction", interval=interval, source=source)

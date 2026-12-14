@@ -46,17 +46,28 @@ if os.name == "nt":
             KERNEL32.CloseHandle(handle)
 else:
     def birth(pid: int):
-        """The token of this run of `pid`: its start time; None when it is gone, "unknown" when that cannot be told."""
+        """The token of this run of `pid`: its start time where /proc gives it (Linux); elsewhere "unknown" while the
+        process lives — no start token is readable without a utility there — and None when it is gone."""
+        if pid <= 0:
+            return None
+        if Path("/proc").is_dir():
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_bytes()
+            except FileNotFoundError:
+                return None
+            except OSError:
+                return "unknown"
+            fields = stat.rsplit(b") ", 1)[-1].split()
+            if not fields or fields[0] in (b"Z", b"X"):
+                return None
+            return fields[19].decode() if len(fields) > 19 else "unknown"
         try:
-            stat = Path(f"/proc/{pid}/stat").read_bytes()
-        except FileNotFoundError:
+            os.kill(pid, 0)
+        except ProcessLookupError:
             return None
         except OSError:
             return "unknown"
-        fields = stat.rsplit(b") ", 1)[-1].split()
-        if not fields or fields[0] in (b"Z", b"X"):
-            return None
-        return fields[19].decode() if len(fields) > 19 else "unknown"
+        return "unknown"
 
 
 def running(record: dict) -> bool:

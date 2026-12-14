@@ -930,7 +930,9 @@ class ServicesTests(RunnerProject, TestCase):
     tags = ("cpu-low", "disk-low")
 
     def test_started_restarted_after_a_minute_and_stopped(self):
-        self.services = {"long": {"command": "svc", "args": ["wait"]}, "short": {"command": "svc", "args": ["go"]}}
+        self.services = {"long": {"command": "svc", "args": ["wait"]},
+                         "gentle": {"command": "svc", "args": ["gentle"], "stop": "stdin"},
+                         "short": {"command": "svc", "args": ["go"]}}
         self.write_local()
         services = module("runner.services")
         logs = self.tmp / "logs"
@@ -939,8 +941,8 @@ class ServicesTests(RunnerProject, TestCase):
         s = services.Services(self.p.api("runner"), logs, lambda kind, **f: events.append((kind, f.get("name"))))
         self.addCleanup(s.stop)
         s.check()
-        self.assertEqual(sorted(events), [("service-started", name)
-                                          for name in ("local:long", "local:short", "runner:broker")])
+        self.assertEqual(sorted(events), [("service-started", name) for name in
+                                          ("local:gentle", "local:long", "local:short", "runner:broker")])
         broker = s.items["runner:broker"].proc
         s.items["local:short"].proc.wait(RUN_SECONDS)
         self.assertIsNone(broker.poll(), (logs / "service-runner-broker.log").read_text(encoding="utf-8"))
@@ -953,8 +955,13 @@ class ServicesTests(RunnerProject, TestCase):
         s.items["local:short"].proc.wait(RUN_SECONDS)
         began = time.monotonic()
         s.stop()
-        self.assertLess(time.monotonic() - began, services.GRACE_SECONDS)  # stopped by its stdin, not waited out
+        self.assertLess(time.monotonic() - began, services.GRACE_SECONDS)  # no waiting out the grace
         self.assertIsNotNone(broker.poll())
         self.assertIsNone(s.items["local:long"].proc)
+        self.assertIsNone(s.items["local:gentle"].proc)
         self.assertIn(("service-stopped", "local:long"), events)
+        self.assertIn(("service-stopped", "local:gentle"), events)
+        # only the service that opted in got the stdin stop, and it answered it
+        self.assertIn("stdin none", (logs / "service-local-long.log").read_text(encoding="utf-8"))
+        self.assertIn("bye", (logs / "service-local-gentle.log").read_text(encoding="utf-8"))
         self.assertEqual((logs / "service-local-short.log").read_text(encoding="utf-8"), "up go\nup go\n")

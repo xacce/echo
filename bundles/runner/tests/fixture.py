@@ -81,10 +81,11 @@ def svc(api, argv):
     import os, sys, time
     print("up", argv[0], flush=True)
     if argv[0] == "wait":
-        if os.environ.get("ECHO_STOP_ON_STDIN"):
-            sys.stdin.read()  # the runner closes the pipe: the stop request, answered cleanly
-            return 0
+        print("stdin", "stop" if os.environ.get("ECHO_STOP_ON_STDIN") else "none", flush=True)
         time.sleep(60)
+    elif argv[0] == "gentle":
+        sys.stdin.read()  # the runner closes the pipe: the stop request, answered cleanly
+        print("bye", flush=True)
     return 0
 """
 

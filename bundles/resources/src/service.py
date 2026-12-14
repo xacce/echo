@@ -3,25 +3,27 @@
 `resources serve` takes the machine store's `collector` lock: the first to take it serves, the others stand by and
 take over when the holder ends (the OS releases the lock with the process). Its runner is its parent, so a runner
 that died without stopping its services takes its collector with it; a runner's normal stop closes the pipe it gave
-the service (`ECHO_STOP_ON_STDIN`), and POSIX's SIGTERM does the same: either ends it through its clean path — the
-history buffered is written and closed, the endpoint removed. The lock decides who serves, never the endpoint file: a
-stale one never grants leadership, and a reader told an endpoint whose process is gone knows the collector is not
-running.
+the service (`ECHO_STOP_ON_STDIN`, opting in through `runner:services`), and POSIX's SIGTERM does the same: either
+ends it through its clean path — the history buffered is written and closed, the endpoint removed. The lock decides
+who serves, never the endpoint file: a stale one never grants leadership, and a reader told an endpoint whose process
+is gone knows the collector is not running.
 
-The collector's settings are the machine's: the unit's defaults and `ECHO_HOME/settings.json`, never the local
-`configure` of the project whose runner started it — it serves every project on the machine, and which runner won the
-lock must not change how the machine is sampled. A project's local configure for these keys is ignored and the
-service says so once, reading the local unit as raw data (a broken local configure cannot stop the service).
+The collector's settings are the machine's: the unit's schema defaults and `ECHO_HOME/settings.json` (checked against
+that schema: an unknown key or a bad value is refused, as the runtime refuses it), never the local `configure` of the
+project whose runner started it — it serves every project on the machine, and which runner won the lock must not
+change how the machine is sampled. A project's local configure for a setting of this unit is ignored and the service
+says so once, reading the local unit as raw data (a broken local configure cannot stop the service).
 
 The sampling thread polls once for every reader, at `poll_seconds` while someone reads and at `idle_seconds` when
 nobody has for `idle_after` seconds, and publishes every sample whole; a reader that returns to an idle collector wakes
-it to sample at once. A source that breaks loses only its own values: they stay as the last ones it measured, marked
-`stale` with the reason, and the other sources are sampled as usual. A reader gets the last published sample as it
-is: it never waits for the next poll, and never for the history write. The writer drains a bounded buffer of samples
-into the machine's history store in batches of its own, between a `start` record that opens the collector's epoch and
-an `end` record that closes it on a clean stop; a buffer that overflows or a write that fails counts what it lost, and
-every sample says how much was lost and how much was written. The history is scratch; the rendezvous store (`runtime`)
-is not, so a format change never removes a live collector's lock or endpoint.
+it (its own read still returns the last sample; the next one is fresh). A source that breaks loses only its own
+records: its values and what it says the machine has stay as the last ones it measured, marked `stale` with the
+reason, and the other sources are sampled as usual. A reader gets the last published sample as it is: it never waits
+for the next poll, and never for the history write. The writer owns the history: it opens the collector's epoch
+(`start`), drains the bounded buffer in batches, and as it ends — after the last batch it was let into — writes what
+is left and closes the epoch (`end`) once. A buffer that overflows or a write that fails counts what it lost, and
+every sample says how much was lost and how much was written. The history is scratch; the rendezvous store
+(`runtime`) is not, so a format change never removes a live collector's lock or endpoint.
 """
 import collections
 import json
@@ -43,18 +45,57 @@ SLICE_SECONDS = 0.1  # the poller looks at a reader that came back this often wh
 BATCH = 256  # samples in one history write
 JOIN_SECONDS = 2  # the whole budget a stop gives its threads, not each of them
 
-DEFAULTS = {"poll_seconds": 1, "idle_seconds": 10, "idle_after": 60, "history_samples": 600, "history_bytes": 8388608}
-
 
 def now_iso() -> str:
     """The wall clock of a record, in UTC to the millisecond."""
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def unit_schema(api) -> dict:
+    """The settings schema of this unit's own unit.json: the defaults and the bounds the collector validates with."""
+    try:
+        unit = json.loads(api.unit.resource("unit.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise api.EchoError(f"resources: unit.json unreadable ({type(exc).__name__})") from None
+    return ((unit.get("settings") or {}).get("schema") or {}) if isinstance(unit, dict) else {}
+
+
+def default_settings(api) -> dict:
+    """The collector's settings as the unit declares them: every property's default in its schema."""
+    properties = unit_schema(api).get("properties") or {}
+    return {key: spec["default"] for key, spec in properties.items() if isinstance(spec, dict) and "default" in spec}
+
+
+def _valid(spec: dict, value) -> bool:
+    """A machine value checked against its property's kind and bounds from the unit's schema."""
+    kind = spec.get("type")
+    if kind == "number":
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    elif kind == "integer":
+        ok = isinstance(value, int) and not isinstance(value, bool)
+    elif kind == "string":
+        ok = isinstance(value, str)
+    else:
+        ok = True
+    if not ok:
+        return False
+    if "minimum" in spec and value < spec["minimum"]:
+        return False
+    if "exclusiveMinimum" in spec and value <= spec["exclusiveMinimum"]:
+        return False
+    if "maximum" in spec and value > spec["maximum"]:
+        return False
+    return True
+
+
 def settings_of(api) -> dict:
-    """The collector's settings: the unit's defaults and the machine's `ECHO_HOME/settings.json`. A project's local
-    `configure` is not the machine's to change: the collector serves every project on the machine."""
-    settings = dict(DEFAULTS)
+    """The collector's settings: the unit's defaults and the machine's `ECHO_HOME/settings.json`, checked against the
+    unit's own schema — an unknown key, a table that is not one, or a value outside its kind and bounds is refused, as
+    the runtime refuses it. A project's local `configure` is not the machine's to change: the collector serves every
+    project on the machine."""
+    schema = unit_schema(api)
+    properties = schema.get("properties") or {}
+    settings = default_settings(api)
     path = api.machine / "settings.json"
     try:
         stored = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -62,39 +103,30 @@ def settings_of(api) -> dict:
         return settings
     except (OSError, ValueError) as exc:
         raise api.EchoError(f"{path}: {type(exc).__name__}") from None
-    table = stored.get("resources") if isinstance(stored, dict) else None
+    if not isinstance(stored, dict):
+        raise api.EchoError(f"{path}: not a table of settings")
+    table = stored.get("resources")
     if table is None:
         return settings
     if not isinstance(table, dict):
         raise api.EchoError(f"{path}: resources: not a table of settings")
+    unknown = sorted(set(table) - set(properties))
+    if unknown:
+        raise api.EchoError(f"{path}: resources: {', '.join(unknown)} may not be set by a machine")
     for key, value in table.items():
-        if key in DEFAULTS:
-            settings[key] = _setting(api, path, key, value)
+        if not _valid(properties[key], value):
+            raise api.EchoError(f"{path}: resources: bad {key}: {value!r}")
+        settings[key] = value
     return settings
 
 
-def _setting(api, path, key: str, value):
-    """One machine setting checked against what the unit's schema allows."""
-    number = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-    if key in ("poll_seconds", "idle_seconds"):
-        ok = number and value > 0
-    elif key == "idle_after":
-        ok = number and value >= 0
-    elif key == "history_samples":
-        ok = number and isinstance(value, int) and value >= 1
-    else:  # history_bytes
-        ok = number and isinstance(value, int) and value >= 1024
-    if not ok:
-        raise api.EchoError(f"{path}: resources: bad {key}: {value!r}")
-    return value
-
-
 def local_configure(api) -> dict:
-    """The project's local `configure` for this unit, read as raw data: the collector ignores it, and reading it
-    without the runtime's merging means a broken local configure of these keys can never stop the service."""
+    """The project's local `configure` for this unit, read as raw data the way the runtime reads the local unit
+    (UTF-8, BOM allowed): the collector ignores it, and reading it without the runtime's merging means a broken local
+    configure of these keys can never stop the service."""
     path = api.project.root / "_echo" / "local" / "unit.json"
     try:
-        local = json.loads(path.read_text(encoding="utf-8"))
+        local = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
     table = local.get("configure") if isinstance(local, dict) else None
@@ -119,6 +151,21 @@ def watch_stdin(stopping: threading.Event) -> None:
     threading.Thread(target=watch, name="resources-stop", daemon=True).start()
 
 
+def remove_endpoint(store) -> None:
+    """Take the rendezvous file away when the collector ends; on Windows a reader holding it open refuses for a
+    moment (the store's own atomic write retries for the same reason), and a file left behind is still harmless: a
+    reader checks the process it names."""
+    path = store.path / transport.ENDPOINT
+    for attempt in range(10):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except OSError:
+            if attempt == 9:
+                return
+            time.sleep(0.05)
+
+
 def serve(api) -> None:
     """Serve this machine or stand by; ends when the runner that started this process ends or asks it to stop."""
     store = api.store("runtime")
@@ -127,7 +174,7 @@ def serve(api) -> None:
         return
     parent["birth"] = proc.birth(parent["pid"])
     stopping = threading.Event()
-    ignored = sorted(key for key in local_configure(api) if key in DEFAULTS)
+    ignored = sorted(key for key in local_configure(api) if key in (unit_schema(api).get("properties") or {}))
     if ignored:
         print(f"resources: the machine's collector ignores the local configure of {', '.join(ignored)}: its settings "
               f"are the machine's ({api.machine / 'settings.json'})", file=sys.stderr, flush=True)
@@ -157,7 +204,7 @@ def leader(api, parent, stopping=None) -> None:
                 while proc.running(parent) and not (stopping is not None and stopping.is_set()):
                     server.handle_request()
             finally:
-                (server.store.path / transport.ENDPOINT).unlink(missing_ok=True)
+                remove_endpoint(server.store)
     finally:
         collector.stop()
 
@@ -166,9 +213,10 @@ class Collector:
     """The sample the machine reads, the poller that takes it and the writer that keeps its history."""
 
     def __init__(self, api, sources=None, settings=None, sink=None, clock=time.monotonic):
-        """`sources`: objects with `sample()`, and `name` and `metrics` (name -> unit) for a source that may break;
-        `sink`: a callable taking a batch of history records (the machine's history store by default);
-        `settings`: over the machine's, for a test; `clock`: monotonic seconds."""
+        """`sources`: objects with `sample()`, and `name`, `metrics` (value name -> unit) and `resources`
+        (resource name -> unit) for a source that may break; `sink`: a callable taking a batch of history records
+        (the machine's history store by default); `settings`: over the machine's, for a test; `clock`: monotonic
+        seconds."""
         self.api, self.clock = api, clock
         self.settings = {**settings_of(api), **(settings or {})}
         self.store = api.store("history")
@@ -185,9 +233,10 @@ class Collector:
         self.lost = 0
         self.last = None
         self.last_read = clock()
-        self.known = {}  # name -> the last record a source measured: what a source that breaks keeps as `stale`
+        self.known = {"values": {}, "resources": {}}  # the last record a source measured, per section: `stale` later
         self.started = False
         self.opened = False  # the writer wrote this epoch's `start` record
+        self.closed = False  # the writer (or a stop without one) drained the buffer and closed the epoch
         self.stopped = False
         self.stopping = threading.Event()
         self.wake = threading.Event()  # a reader came back to an idle collector
@@ -198,7 +247,8 @@ class Collector:
 
     def snapshot(self) -> dict:
         """The last published sample as it is: no wait for the next poll or for the history write. A reader that
-        comes back after the collector went idle wakes it to sample at once."""
+        comes back after the collector went idle wakes it: this read still returns the last sample, the next one is
+        fresh."""
         now = self.clock()
         if now - self.last_read > self.settings["idle_after"]:
             self.wake.set()
@@ -213,24 +263,25 @@ class Collector:
     # The sample --------------------------------------------------------------------------------------------
 
     def poll(self) -> dict:
-        """Take one sample of every source, publish it and buffer it for the history."""
+        """Take one sample of every source, publish it and buffer it for the history. A collector that is stopping
+        publishes nothing more, even a sample whose source returned after the stop."""
         if self.stopping.is_set():
-            return self.published or {}  # a stopping collector publishes nothing more
+            return self.published or {}
         began = self.clock()
         values, resources, problems = {}, {}, []
         for source in self.sources:
             name = getattr(source, "name", type(source).__name__)
-            metrics = getattr(source, "metrics", {}) or {}
+            metrics = {"values": getattr(source, "metrics", {}) or {}, "resources": getattr(source, "resources", {}) or {}}
             try:
                 got = source.sample()
             except Exception as exc:  # noqa: BLE001 - one source's fault never takes the others' measurements
                 why = f"the source failed ({type(exc).__name__})"
                 problems.append(f"{name}: {why}")
-                values.update(self.broken(metrics, why))
+                self.broken(values, resources, metrics, why)
                 continue
             if not isinstance(got, dict):
                 problems.append(f"{name}: the source gave no sample")
-                values.update(self.broken(metrics, "the source gave no sample"))
+                self.broken(values, resources, metrics, "the source gave no sample")
                 continue
             for section, target in (("values", values), ("resources", resources)):
                 found = got.get(section)
@@ -239,13 +290,15 @@ class Collector:
                 if isinstance(found, dict):
                     target.update(found)
                 else:
-                    problems.append(f"{name}: its {section} are not a table of records")
-                    if section == "values":
-                        values.update(self.broken(metrics, f"the source's {section} are not a table of records"))
+                    why = f"the source's {section} are not a table of records"
+                    problems.append(f"{name}: {why}")
+                    self.broken(values, resources, {section: metrics[section]}, why)
             if isinstance(got.get("problems"), list):
                 problems += [str(problem) for problem in got["problems"]]
         interval = None if self.last is None else began - self.last
         with self.lock:
+            if self.stopping.is_set():
+                return self.published or {}  # a stop came while the sources were being read
             if len(self.pending) == self.pending.maxlen:
                 self.lost += 1  # this sample's append drops the oldest one
             self.seq += 1
@@ -256,22 +309,23 @@ class Collector:
                                        problems)
             self.published = sample
             self.pending.append(sample)
-        for name, record in sample["values"].items():
-            if record["quality"] in contract.MEASURED:
-                self.known[name] = record
+        for section in ("values", "resources"):
+            for name, record in sample[section].items():
+                if record["quality"] in contract.MEASURED:
+                    self.known[section][name] = record
         return sample
 
-    def broken(self, metrics: dict, why: str) -> dict:
-        """A source's values when it did not answer: the last ones it measured, marked `stale`, or missing."""
-        out = {}
-        for name, unit in (metrics or {}).items():
-            known = self.known.get(name)
-            if known is not None and known.get("value") is not None:
-                out[name] = contract.stale(known["value"], known.get("unit", unit), source=known.get("source", ""),
-                                           reason=why)
-            else:
-                out[name] = contract.missing(unit, reason=why)
-        return out
+    def broken(self, values: dict, resources: dict, metrics: dict, why: str) -> None:
+        """A source's records when it did not answer: the last ones it measured, marked `stale`, or missing, for
+        both what it measures by time (`values`) and what it says the machine has (`resources`)."""
+        for section, target in (("values", values), ("resources", resources)):
+            for name, unit in (metrics.get(section) or {}).items():
+                known = self.known[section].get(name)
+                if known is not None and known.get("value") is not None:
+                    target[name] = contract.stale(known["value"], known.get("unit", unit),
+                                                  source=known.get("source", ""), reason=why)
+                else:
+                    target[name] = contract.missing(unit, reason=why)
 
     def start(self) -> None:
         """Take the first sample, then poll and write in threads of their own."""
@@ -290,22 +344,33 @@ class Collector:
             print(f"resources: sampling failed ({type(exc).__name__})", file=sys.stderr, flush=True)
 
     def stop(self) -> None:
-        """End both threads within one budget, once; what is still buffered goes to the history and the epoch is
-        closed, unless a thread is still stuck in the store it writes to."""
-        if self.stopped:
-            return
-        self.stopped = True
-        self.stopping.set()
+        """End both threads within one budget, once. The writer owns the last drain and the epoch's close, so a
+        writer that unblocks after the budget still writes what is buffered and closes the epoch once; a collector
+        that never got a writer drains here. Concurrent stops do nothing twice."""
+        with self.lock:
+            if self.stopped:
+                return
+            self.stopped = True
+            self.stopping.set()
         deadline = time.monotonic() + JOIN_SECONDS
         for thread in (self.poller, self.writer):
-            if thread is not None:
+            if thread is not None and thread.is_alive():
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        if any(thread is not None and thread.is_alive() for thread in (self.poller, self.writer)):
-            return  # a thread is still inside the sink: it owns the buffer and the epoch's end
+        if self.writer is None:
+            self.close_history()
+
+    def close_history(self) -> None:
+        """Write what is buffered and close the epoch, once: the writer does this as it ends, or a collector that
+        was never started does it on stop. An epoch that was never opened writes nothing and closes nothing."""
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+        if not self.opened:
+            return
         while batch := self.take():
             self.write(batch)
-        if self.opened:
-            self.write([self.marker("end")])
+        self.write([self.marker("end")])
 
     def poll_loop(self) -> None:
         due = self.clock() + self.delay()
@@ -339,16 +404,23 @@ class Collector:
             return batch
 
     def write_loop(self) -> None:
-        self.opened = self.write([self.marker("start")])
-        while not self.stopping.is_set():
+        """Open the epoch, write its samples in batches, and on exit drain and close it — the writer alone ends the
+        epoch, so a stop that ran out of its budget leaves a writer that still closes it when it unblocks."""
+        while not self.opened and not self.stopping.is_set():
+            self.opened = self.write([self.marker("start")])
+            if not self.opened:
+                self.stopping.wait(DRAIN_SECONDS)  # the history store is not writable yet: keep the samples buffered
+        while self.opened and not self.stopping.is_set():
             batch = self.take()
             if batch:
                 self.write(batch)
             else:
                 self.stopping.wait(DRAIN_SECONDS)
+        self.close_history()
 
     def write(self, batch: list) -> bool:
-        """One batch into the history; samples that cannot be written are counted lost, never dropped in silence."""
+        """One batch into the history, all or nothing; samples that cannot be written are counted lost, never
+        dropped in silence."""
         samples = sum(1 for record in batch if "seq" in record)
         try:
             self.sink(batch)
@@ -363,8 +435,9 @@ class Collector:
 
 
 class Sink:
-    """History records into the machine's scratch store, one JSON line each: a batch takes the store lock once, and the
-    file rotates to one previous as it reaches `limit` bytes, so it never grows past it by more than one record."""
+    """History records into the machine's scratch store, one JSON line each: a batch takes the store lock once and is
+    written as one chunk — it lands whole or not at all, never with half a line — turning the file to its previous
+    one before a batch that would pass `limit` (so a file is past the limit by one batch at most)."""
 
     FILE = "samples.jsonl"
     PREVIOUS = "samples.1.jsonl"
@@ -373,15 +446,22 @@ class Sink:
         self.store, self.limit = store, limit
 
     def write(self, batch: list) -> None:
+        chunk = b"".join((json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+                         for record in batch)
         with self.store.lock():
             path, previous = self.store.path / self.FILE, self.store.path / self.PREVIOUS
-            out = path.open("a", encoding="utf-8")
-            try:
-                for record in batch:
-                    if out.tell() >= self.limit:
-                        out.close()
-                        path.replace(previous)
-                        out = path.open("a", encoding="utf-8")
-                    out.write(json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n")
-            finally:
-                out.close()
+            size = path.stat().st_size if path.exists() else 0
+            if size and size + len(chunk) > self.limit:
+                path.replace(previous)
+                size = 0
+            with path.open("ab") as out:
+                out.seek(size)
+                try:
+                    out.write(chunk)
+                    out.flush()
+                except BaseException:
+                    try:
+                        out.truncate(size)  # no half a record stays behind
+                    except OSError:
+                        pass
+                    raise

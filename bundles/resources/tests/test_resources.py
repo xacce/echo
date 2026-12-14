@@ -47,6 +47,13 @@ def unattended() -> socket.socket:
     return idle
 
 
+def unit_settings() -> tuple[dict, set]:
+    """(the settings defaults, the setting names) the unit declares in its own unit.json schema."""
+    unit = json.loads((Path(__file__).resolve().parents[1] / "unit.json").read_text(encoding="utf-8"))
+    properties = unit["settings"]["schema"]["properties"]
+    return {key: spec["default"] for key, spec in properties.items()}, set(properties)
+
+
 class Good:
     """A stand-in source that answers the same values every sample."""
 
@@ -94,6 +101,25 @@ class Partial:
         raise RuntimeError("the driver exploded")
 
 
+class Device:
+    """A stand-in source with what the machine has as well as what it measures: answers once, then breaks."""
+
+    name = "gpu"
+    metrics = {"gpu.used": "fraction"}
+    resources = {"gpu.count": "count"}
+
+    def __init__(self, calls_before_breaking=1):
+        self.calls = 0
+        self.calls_before_breaking = calls_before_breaking
+
+    def sample(self):
+        self.calls += 1
+        if self.calls <= self.calls_before_breaking:
+            return {"values": {"gpu.used": api_.measured(0.5, "fraction", source="test")},
+                    "resources": {"gpu.count": api_.measured(2, "count", source="test")}, "problems": []}
+        raise RuntimeError("no driver")
+
+
 class CpuTests(TestCase):
     tags = ("cpu-low", "disk-low")
 
@@ -130,6 +156,35 @@ class CpuTests(TestCase):
         backwards = unit.sample()["values"]
         self.assertEqual((backwards["cpu.used"]["value"], backwards["cpu.used"]["quality"]), (None, "pending"))
         self.assertIn("went backwards", backwards["cpu.used"]["reason"])  # a reset counter is no negative load
+
+    def test_a_clock_that_went_back_keeps_the_baseline(self):
+        readings = iter([{"source": "test", "own_source": "test", "idle": 1.0, "busy": 1.0, "total": 2.0, "own": 1.0},
+                         {"source": "test", "own_source": "test", "idle": 1.5, "busy": 1.5, "total": 3.0, "own": 1.0},
+                         {"source": "test", "own_source": "test", "idle": 1.75, "busy": 1.75, "total": 3.5, "own": 1.0},
+                         {"source": "test", "own_source": "test", "idle": 2.5, "busy": 3.5, "total": 5.0, "own": 1.0}])
+        ticks = iter([0.0, 1.0, 0.5, 2.0])
+        unit = cpu.CPU(read=lambda: next(readings), clock=lambda: next(ticks))
+        unit.sample()
+        unit.sample()
+        late = unit.sample()["values"]  # the clock went back: nothing is measured and the baseline stays
+        self.assertEqual(late["cpu.used"]["quality"], "pending")
+        self.assertIn("no time passed", late["cpu.used"]["reason"])
+        caught_up = unit.sample()["values"]  # measured from the sample before the clock went back, not from it
+        self.assertEqual((caught_up["cpu.used"]["value"], caught_up["cpu.used"]["interval"]), (1.0, 1.0))
+
+    def test_a_reset_counter_is_a_gap_and_starts_a_new_baseline(self):
+        readings = iter([{"source": "test", "own_source": "test", "idle": 10.0, "busy": 10.0, "total": 20.0,
+                          "own": 1.0},
+                         {"source": "test", "own_source": "test", "idle": 1.0, "busy": 1.0, "total": 2.0, "own": 1.0},
+                         {"source": "test", "own_source": "test", "idle": 1.5, "busy": 1.5, "total": 3.0, "own": 1.0}])
+        ticks = iter([0.0, 1.0, 2.0])
+        unit = cpu.CPU(read=lambda: next(readings), clock=lambda: next(ticks))
+        unit.sample()
+        reset = unit.sample()["values"]  # the whole counter went backwards: a reboot, not a negative interval
+        self.assertEqual((reset["cpu.used"]["value"], reset["cpu.used"]["quality"]), (None, "pending"))
+        self.assertIn("went backwards", reset["cpu.used"]["reason"])
+        after = unit.sample()["values"]  # measured from the reset sample
+        self.assertEqual((after["cpu.used"]["value"], after["cpu.used"]["interval"]), (0.5, 1.0))
 
     def test_an_idle_machine_is_a_measured_zero_not_a_gap(self):
         readings = iter([{"source": "test", "own_source": "test", "idle": 1.0, "busy": 1.0, "total": 2.0, "own": 1.0},
@@ -293,6 +348,22 @@ class ContractTests(TestCase):
         self.assertEqual((record["value"], record["quality"]), (None, "missing"))
         self.assertIn("finite", record["reason"])
 
+    def test_measured_enforces_the_record_contract_too(self):
+        weird = api_.measured(3.0, "s", source="test", quality="fine")
+        self.assertEqual((weird["value"], weird["quality"]), (None, "missing"))
+        self.assertIn("unknown quality", weird["reason"])
+        gap_value = api_.measured(3.0, "s", source="test", quality="missing", reason="x")
+        self.assertEqual((gap_value["value"], gap_value["quality"]), (None, "missing"))
+        self.assertIn("carried a value", gap_value["reason"])
+        no_reason = api_.measured(None, "s", source="test", quality="missing")
+        self.assertIn("without a reason", no_reason["reason"])
+        no_value = api_.measured(None, "s", source="test", quality="ok")
+        self.assertEqual(no_value["quality"], "missing")
+        self.assertIn("without a value", no_value["reason"])
+        bad_unit = api_.measured(1.0, 5, source="test")
+        self.assertEqual(bad_unit["quality"], "missing")
+        self.assertIn("unit", bad_unit["reason"])
+
     def test_checked_enforces_the_quality_and_the_value_agreeing(self):
         bad = [
             {"value": None, "unit": "s", "interval": None, "source": "test", "quality": "ok"},
@@ -301,6 +372,10 @@ class ContractTests(TestCase):
             {"value": None, "unit": "s", "interval": None, "source": "test", "quality": "stale", "reason": "x"},
             {"value": 3.0, "unit": "s", "interval": -1.0, "source": "test", "quality": "ok"},
             {"value": 3.0, "unit": "s", "interval": None, "source": "test", "quality": "fine"},
+            {"value": None, "unit": "s", "interval": None, "source": "test", "quality": "missing"},
+            {"value": None, "unit": "s", "interval": None, "source": "test", "quality": "pending"},
+            {"value": 3.0, "unit": 5, "interval": None, "source": "test", "quality": "ok"},
+            {"value": 3.0, "unit": "s", "interval": None, "source": 5, "quality": "ok"},
         ]
         for record in bad:
             fixed, problem = api_.checked(record)
@@ -310,6 +385,18 @@ class ContractTests(TestCase):
         good, problem = api_.checked({"value": 0.0, "unit": "fraction", "interval": 1.0, "source": "t", "quality": "ok"})
         self.assertIsNone(problem)
         self.assertEqual((good["value"], good["quality"]), (0.0, "ok"))
+        gap, problem = api_.checked({"value": None, "unit": "s", "interval": None, "source": "t", "quality": "missing",
+                                     "reason": "no rights"})
+        self.assertIsNone(problem)
+        self.assertEqual((gap["value"], gap["quality"], gap["reason"]), (None, "missing", "no rights"))
+
+    def test_the_document_checks_its_own_interval(self):
+        for interval in (-1.0, float("nan")):
+            sample = api_.document(1, "now", interval, {}, {}, {}, {}, [])
+            self.assertIsNone(sample["interval"])
+            self.assertIn("interval: not seconds", sample["problems"])
+        good = api_.document(1, "now", 1.5, {}, {}, {}, {}, [])
+        self.assertEqual((good["interval"], good["problems"]), (1.5, []))
 
 
 class CollectorTests(TestCase):
@@ -378,7 +465,8 @@ class CollectorTests(TestCase):
 
     def test_a_failed_write_is_counted_lost_and_the_collector_serves_on(self):
         def sink(batch):
-            raise OSError(28, "no space left")
+            if any("seq" in record for record in batch):  # the epoch opens, then the samples cannot be written
+                raise OSError(28, "no space left")
 
         collector = self.collector(sink, poll_seconds=60, history_samples=600)  # only a failed write loses here
         collector.start()
@@ -388,13 +476,29 @@ class CollectorTests(TestCase):
         self.assertGreaterEqual(sample["stats"]["lost"], 1)
         self.assertIn("cpu.seconds", sample["values"])  # the reader still gets its sample
 
-    def test_a_clean_stop_writes_what_is_buffered(self):
-        written = []
-        collector = self.collector(written.extend, poll_seconds=60)  # no threads: the buffer waits for the stop
-        collector.poll()
-        collector.poll()
+    def test_a_stuck_writer_released_after_the_stop_budget_drains_and_closes_the_epoch(self):
+        started, release, written = threading.Event(), threading.Event(), []
+
+        def sink(batch):
+            started.set()
+            release.wait(10)
+            written.extend(batch)
+
+        collector = self.collector(sink, poll_seconds=60, history_samples=8)
+        collector.start()  # sample 1 buffered; the writer is stuck on the epoch's start record
+        self.assertTrue(started.wait(5), "the writer never took a batch")
+        for _ in range(3):
+            collector.poll()  # samples 2..4 wait in the buffer
+        began = time.monotonic()
         collector.stop()
-        self.assertEqual([row["seq"] for row in written], [1, 2])
+        self.assertLess(time.monotonic() - began, service.JOIN_SECONDS + 1.0)  # one budget for the stop
+        self.assertFalse(collector.closed)  # the writer still owns the buffer and the epoch's end
+        release.set()  # it unblocks after stop returned: it writes what was buffered and closes the epoch once
+        self.until(lambda: collector.closed, "the writer to drain and close the epoch")
+        events = [record for record in written if "event" in record]
+        self.assertEqual([record["event"] for record in events], ["start", "end"])
+        self.assertEqual([record["seq"] for record in written if "seq" in record], [1, 2, 3, 4])
+        self.assertEqual((events[1]["samples"], events[1]["stats"]), (4, {"written": 4, "lost": 0}))
 
     def test_a_collector_run_opens_and_closes_its_history(self):
         records = []
@@ -425,12 +529,66 @@ class CollectorTests(TestCase):
         self.assertEqual([record["event"] for record in records if "event" in record], ["start", "end"])
         self.assertEqual([record["seq"] for record in records if "seq" in record], [1, 2])
 
+    def test_two_concurrent_stops_drain_and_close_once(self):
+        records = []
+        collector = self.collector(records.extend, poll_seconds=60)
+        collector.start()
+        self.until(lambda: any("seq" in record for record in records), "the first sample to be written")
+        collector.poll()
+        errors = []
+
+        def stop():
+            try:
+                collector.stop()
+            except Exception as exc:  # noqa: BLE001 - the test reports it
+                errors.append(exc)
+
+        stoppers = [threading.Thread(target=stop) for _ in range(2)]
+        for stopper in stoppers:
+            stopper.start()
+        for stopper in stoppers:
+            stopper.join(timeout=10)
+        self.assertEqual(errors, [])
+        self.assertTrue(collector.closed)
+        self.assertEqual([record["event"] for record in records if "event" in record], ["start", "end"])
+        self.assertEqual([record["seq"] for record in records if "seq" in record], [1, 2])
+
+    def test_a_poll_that_returns_after_stop_publishes_nothing(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class Slow:
+            name = "slow"
+            metrics = {"slow.used": "s"}
+
+            def __init__(self):
+                self.calls = 0
+
+            def sample(self):
+                self.calls += 1
+                if self.calls > 1:
+                    entered.set()
+                    release.wait(10)
+                return {"values": {"slow.used": api_.measured(1, "s", source="test")}, "resources": {},
+                        "problems": []}
+
+        collector = self.collector(sources=[Slow()], poll_seconds=0.05)
+        collector.start()
+        self.assertTrue(entered.wait(5), "the poller never took a second sample")
+        collector.stop()  # the poller is inside its source: the stop budget ends with it still alive
+        self.assertEqual(collector.snapshot()["seq"], 1)
+        release.set()  # it comes back from sample(): a stopping collector takes nothing from it
+        time.sleep(0.3)
+        self.assertEqual(collector.snapshot()["seq"], 1)
+        self.assertEqual(collector.snapshot()["values"]["slow.used"]["quality"], "ok")
+
     def test_a_reader_back_after_idle_wakes_the_collector(self):
         collector = self.collector(None, poll_seconds=0.05, idle_seconds=60, idle_after=0.2)
         collector.start()
         time.sleep(0.35)  # nobody reads: the collector is idle and would sleep 60 s
-        before = collector.snapshot()["seq"]  # the reader is back: it wakes the collector
-        self.until(lambda: collector.snapshot()["seq"] > before, "a fresh sample right after the reader returned",
+        last = collector.published["seq"]
+        waking = collector.snapshot()  # the reader is back: this read gets the last sample, up to idle_seconds old
+        self.assertEqual(waking["seq"], last)
+        self.until(lambda: collector.snapshot()["seq"] > last, "a fresh sample right after the reader returned",
                    seconds=5)
         self.assertLess(collector.delay(), 60)
 
@@ -479,51 +637,96 @@ class CollectorTests(TestCase):
         self.assertIn("ram: the source failed (RuntimeError)", second["problems"])
 
     def test_a_source_that_never_answered_is_missing_not_absent(self):
-        class Dead:
-            name = "gpu"
-            metrics = {"gpu.used": "fraction"}
+        sample = self.collector(sources=[Device(calls_before_breaking=0)]).poll()
+        for section, name in (("values", "gpu.used"), ("resources", "gpu.count")):
+            self.assertEqual((sample[section][name]["quality"], sample[section][name]["value"]), ("missing", None))
+            self.assertIn("RuntimeError", sample[section][name]["reason"])
+        self.assertIn("gpu: the source failed (RuntimeError)", sample["problems"])
 
-            def sample(self):
-                raise OSError("no driver")
-
-        sample = self.collector(sources=[Dead()]).poll()
-        self.assertEqual((sample["values"]["gpu.used"]["quality"], sample["values"]["gpu.used"]["value"]),
-                         ("missing", None))
-        self.assertIn("OSError", sample["values"]["gpu.used"]["reason"])
-        self.assertIn("gpu: the source failed (OSError)", sample["problems"])
+    def test_a_source_that_breaks_keeps_its_resources_as_stale_too(self):
+        collector = self.collector(sources=[Device()])
+        first = collector.poll()
+        self.assertEqual((first["values"]["gpu.used"]["quality"], first["values"]["gpu.used"]["value"]), ("ok", 0.5))
+        self.assertEqual((first["resources"]["gpu.count"]["quality"], first["resources"]["gpu.count"]["value"]),
+                         ("ok", 2.0))
+        second = collector.poll()
+        self.assertEqual((second["values"]["gpu.used"]["quality"], second["values"]["gpu.used"]["value"]),
+                         ("stale", 0.5))
+        self.assertEqual((second["resources"]["gpu.count"]["quality"], second["resources"]["gpu.count"]["value"]),
+                         ("stale", 2.0))
+        self.assertIn("RuntimeError", second["resources"]["gpu.count"]["reason"])
 
     def test_the_history_keeps_one_previous_file(self):
         limit = 1024
         sink = service.Sink(self.api.store("history"), limit)
-        sink.write([{"seq": 1}] * 200)  # a batch past the limit
+        sink.write([{"seq": 1}] * 50)  # 500-odd bytes: opens the file
+        sink.write([{"seq": 3}] * 60)  # would pass the limit: the file turns before this batch
         sink.write([{"seq": 2}])
         history = self.api.store("history").path
         previous = (history / "samples.1.jsonl").read_text(encoding="utf-8").splitlines()
         current = (history / "samples.jsonl").read_text(encoding="utf-8").splitlines()
-        self.assertTrue(previous, "the file turned once it reached the limit")
-        self.assertLessEqual((history / "samples.1.jsonl").stat().st_size, limit + 16)  # one record past at most
-        self.assertLessEqual((history / "samples.jsonl").stat().st_size, limit + 16)
+        self.assertEqual(previous, [json.dumps({"seq": 1}, separators=(",", ":"))] * 50)
+        self.assertEqual(current[:60], [json.dumps({"seq": 3}, separators=(",", ":"))] * 60)
         self.assertEqual(current[-1], json.dumps({"seq": 2}, separators=(",", ":")))
-        self.assertLess(len(previous) + len(current), 201)  # what fell off the previous file is gone
+        self.assertEqual(len(current), 61)
 
-    def test_the_collector_s_settings_are_the_machine_s_not_a_project_s(self):
+    def test_a_batch_larger_than_the_limit_is_written_whole_and_the_next_one_turns_the_file(self):
+        limit = 512
+        sink = service.Sink(self.api.store("history"), limit)
+        sink.write([{"seq": i} for i in range(100)])  # one batch past the limit: written whole, never split
+        history = self.api.store("history").path
+        self.assertEqual(len((history / "samples.jsonl").read_text(encoding="utf-8").splitlines()), 100)
+        self.assertFalse((history / "samples.1.jsonl").exists())
+        sink.write([{"seq": 100}])
+        self.assertEqual(len((history / "samples.1.jsonl").read_text(encoding="utf-8").splitlines()), 100)
+        self.assertEqual((history / "samples.jsonl").read_text(encoding="utf-8").splitlines(), ['{"seq":100}'])
+
+    def test_a_batch_that_cannot_be_written_leaves_no_partial_line(self):
+        sink = service.Sink(self.api.store("history"), 1024)
+        sink.write([{"seq": 1}])
+        history = self.api.store("history").path / "samples.jsonl"
+        before = history.read_bytes()
+        with self.assertRaises(TypeError):
+            sink.write([{"seq": 2}, {"seq": {1, 2}}])  # not JSON at all: fails before a byte is written
+        self.assertEqual(history.read_bytes(), before)
+        sink.write([{"seq": 3}])
+        self.assertEqual([line["seq"] for line in (json.loads(x) for x in
+                                                   history.read_text(encoding="utf-8").splitlines())], [1, 3])
+
+    def test_the_collector_s_settings_are_the_unit_schema_defaults_and_the_machine_s(self):
+        defaults, properties = unit_settings()
         self.p.local({"requires": {"resources": ">=1"}, "configure": {"resources": {"poll_seconds": 0.05}}})
         api = self.p.api("resources")
-        self.assertEqual(service.Collector(api).settings, service.DEFAULTS)  # the local configure is not the machine's
+        self.assertEqual(service.Collector(api).settings, defaults)  # the local configure is not the machine's
+        self.assertEqual(service.settings_of(api), defaults)  # read from the unit's own schema, no second table
         (self.p.home / "settings.json").write_text(
             json.dumps({"resources": {"poll_seconds": 0.25, "history_samples": 50}}), encoding="utf-8")
         settings = service.Collector(api).settings
         self.assertEqual((settings["poll_seconds"], settings["history_samples"]), (0.25, 50))
-        self.assertEqual(settings["idle_seconds"], service.DEFAULTS["idle_seconds"])
-        (self.p.home / "settings.json").write_text(json.dumps({"resources": {"poll_seconds": 0}}), encoding="utf-8")
-        with self.assertRaisesRegex(api.EchoError, "bad poll_seconds"):
+        self.assertEqual(settings["idle_seconds"], defaults["idle_seconds"])
+        for table, pattern in (({"poll_seconds": 0}, "bad poll_seconds"),
+                               ({"poll_seconds": "fast"}, "bad poll_seconds"),
+                               ({"history_samples": 1.5}, "bad history_samples"),
+                               ({"nonsense": 1}, "nonsense may not be set by a machine"),
+                               ({"poll_seconds": 1, "nonsense": 1}, "nonsense may not be set by a machine")):
+            (self.p.home / "settings.json").write_text(json.dumps({"resources": table}), encoding="utf-8")
+            with self.subTest(table=table), self.assertRaisesRegex(api.EchoError, pattern):
+                service.Collector(api)
+        (self.p.home / "settings.json").write_text(json.dumps({"resources": ["not", "a", "table"]}), encoding="utf-8")
+        with self.assertRaisesRegex(api.EchoError, "not a table of settings"):
             service.Collector(api)
+        (self.p.home / "settings.json").write_text(json.dumps([]), encoding="utf-8")
+        with self.assertRaisesRegex(api.EchoError, "not a table of settings"):
+            service.Collector(api)
+        (self.p.home / "settings.json").write_text(json.dumps({"resources": None, "other": {"x": 1}}), encoding="utf-8")
+        self.assertEqual(service.Collector(api).settings, defaults)  # another unit's table is not ours to judge
+        self.assertEqual(properties, {"poll_seconds", "idle_seconds", "idle_after", "history_samples", "history_bytes"})
 
-    def test_the_defaults_are_the_unit_json_defaults(self):
+    def test_the_machine_may_set_exactly_what_the_unit_declares(self):
+        defaults, properties = unit_settings()
         unit = json.loads((Path(__file__).resolve().parents[1] / "unit.json").read_text(encoding="utf-8"))
-        declared = {key: spec["default"] for key, spec in unit["settings"]["schema"]["properties"].items()}
-        self.assertEqual(declared, service.DEFAULTS)
-        self.assertEqual(sorted(unit["settings"]["machine"]), sorted(service.DEFAULTS))
+        self.assertEqual(sorted(unit["settings"]["machine"]), sorted(properties))
+        self.assertEqual(service.default_settings(self.api), defaults)
 
     def test_polling_falls_back_when_nobody_reads(self):
         now = [0.0]
@@ -595,6 +798,12 @@ class ReaderTests(TestCase):
     def test_a_reused_pid_is_not_the_collector_that_wrote_the_endpoint(self):
         self.endpoint(pid=os.getpid(), birth="an-earlier-run")  # this pid is alive: another process now
         self.assert_unavailable("collector is not running")
+
+    def test_a_birth_token_the_os_cannot_give_is_taken_for_alive(self):
+        nobody = unattended()
+        self.addCleanup(nobody.close)
+        self.endpoint(birth="unknown", port=nobody.getsockname()[1])  # a platform without a start token: ask the port
+        self.assert_unavailable("collector did not answer")
 
     def test_a_collector_that_stopped_does_not_answer(self):
         nobody = unattended()

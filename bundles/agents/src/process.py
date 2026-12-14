@@ -194,3 +194,39 @@ def stop(proc):
         except ProcessLookupError:
             pass
     proc.wait()
+
+
+def guarded(argv, seconds):
+    """Run a probe under a watchdog outside the process that requested the measurement."""
+    pid = os.getpid()
+    return [sys.executable, "-I", str(Path(__file__)), str(pid), birth(pid) or "unknown", str(seconds), *argv]
+
+
+def watch(parent, seconds, argv):
+    # Do not import adapter code here. The guard must survive a blocked Python
+    # interpreter as well as an abrupt exit of the runner or offline client.
+    deadline = time.monotonic() + seconds
+    if os.name == "nt":
+        argv = [sys.executable, "-I", str(Path(__file__).with_name("windows_job.py")), *argv]
+    with subprocess.Popen(argv, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
+                          start_new_session=os.name != "nt") as child:
+        while running(parent) and time.monotonic() < deadline:
+            try:
+                code = child.wait(timeout=.2)
+            except subprocess.TimeoutExpired:
+                continue
+            if os.name == "nt" or not group_alive(child.pid):
+                return code
+            time.sleep(.1)
+        if os.name == "nt":
+            child.kill()  # Closing the supervisor's last job handle kills the tree.
+        else:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        return TIMEOUT_CODE
+
+
+if __name__ == "__main__":
+    sys.exit(watch({"pid": int(sys.argv[1]), "birth": sys.argv[2]}, float(sys.argv[3]), sys.argv[4:]))

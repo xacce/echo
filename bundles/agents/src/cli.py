@@ -66,6 +66,34 @@ def journal(api, argv):
         print(json.dumps(event))
 
 
+def upgrade(api, argv):
+    """Upgrade the machine store once, after all old runners and clients have stopped."""
+    import runpy
+    parser = argparse.ArgumentParser(prog="agents upgrade")
+    parser.add_argument("--stopped", required=True, action="store_true",
+                        help="confirm all runners and agent clients sharing ECHO_HOME have stopped")
+    parser.parse_args(argv)
+    root = api.machine / "state" / "agents" / "calls"
+    if not (root / ".format").exists():
+        api.store("calls")
+        return
+    try:
+        migration = runpy.run_path(str(api.unit.resource("migrate/calls/1.py")))
+        migration["upgrade"](root)
+    except (OSError, ValueError) as exc:
+        raise api.EchoError(f"cannot upgrade agent calls: {exc}") from exc
+
+
+def registry(api, argv):
+    """Read the machine settings with schema validation and defaults in a fresh runtime."""
+    from .registry import settings
+    argparse.ArgumentParser(prog="agents registry").parse_args(argv)
+    try:
+        print(json.dumps(settings(api, allow_empty=True)))
+    except (ValueError, OSError) as exc:
+        raise api.EchoError(str(exc)) from exc
+
+
 def status(api, argv):
     """Machine limits, occupancy and reservations, without polling."""
     from .machine import Machine
@@ -78,10 +106,11 @@ def status(api, argv):
     except (ValueError, OSError) as e:
         raise api.EchoError(str(e))
     with machine.store.lock():
-        state = machine.read()
+        state = machine.load()
         machine.prune(state, now())
         machine.save(state)
     print(json.dumps({name: {"limits": effective(state["limits"].get(name), inst, now()) or None,
+                             "quota_problem": registry.quota_problem(name),
                              "provider_limits": {p: effective(record, inst, now()) or None
                                                  for p, record in state.get("providers", {}).get(name, {}).items()},
                              "max_parallel": inst["max_parallel"],

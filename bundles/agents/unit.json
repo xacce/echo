@@ -1,13 +1,15 @@
 {
  "name": "agents",
  "description": "Runs claude, codex or opencode agents by model and effort, or a unit's command as a script agent; the agent's session context, hook and skills.",
- "api": 2,
- "exports": {"modules": ["run", "session", "client"]},
+ "api": 3,
+ "exports": {"modules": ["run", "session", "client", "broker"]},
  "commands": {"call": "cli:call", "batch": "cli:batch", "session": "session:session",
-              "journal": "cli:journal", "status": "cli:status", "recover": "cli:recover"},
- "data": {"calls": {"scope": "machine", "kind": "data", "format": 1}},
+              "journal": "cli:journal", "status": "cli:status", "recover": "cli:recover",
+              "registry": "cli:registry", "probe": "polling:worker", "upgrade": "cli:upgrade"},
+ "data": {"calls": {"scope": "machine", "kind": "data", "format": 2},
+          "logs": {"scope": "clone", "kind": "data", "format": 1}},
  "settings": {
-  "machine": ["instances", "models", "poll_seconds", "retry_seconds"],
+  "machine": ["instances", "models", "poll_seconds", "active_poll_seconds", "reserve_seconds", "retry_seconds"],
   "schema": {
    "type": "object", "additionalProperties": false,
    "$defs": {
@@ -38,6 +40,8 @@
    "properties": {
     "retry_seconds": {"type": "integer", "minimum": 1, "default": 900},
     "poll_seconds": {"type": "integer", "minimum": 1, "default": 300},
+    "active_poll_seconds": {"type": "integer", "minimum": 1, "default": 60},
+    "reserve_seconds": {"type": "integer", "minimum": 1, "default": 600},
     "instances": {"type": "object", "default": {}, "propertyNames": {"$ref": "#/$defs/word"},
                   "additionalProperties": {"$ref": "#/$defs/instance"}},
     "models": {"type": "object", "propertyNames": {"$ref": "#/$defs/word"},

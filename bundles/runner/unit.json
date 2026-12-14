@@ -1,9 +1,10 @@
 {
  "name": "runner",
  "description": "Runs the released tasks with agents: one runner per clone, long sessions, each step of a task type through its unit's command on the chain's set; keeps the units' services running beside it.",
- "api": 1,
- "requires": {"tasks": ">=1", "agents": ">=1", "studio": ">=1", "problems": ">=1", "slots": ">=1", "catalog": ">=1"},
- "commands": {"start": "cli:start", "stop": "cli:stop", "status": "cli:status", "log": "cli:log", "spend": "cli:spend"},
+ "api": 2,
+ "requires": {"tasks": ">=1", "agents": ">=3", "studio": ">=1", "problems": ">=1", "slots": ">=1", "catalog": ">=1"},
+ "commands": {"start": "cli:start", "stop": "cli:stop", "status": "cli:status", "log": "cli:log", "spend": "cli:spend",
+              "broker": "services:broker"},
  "points": {
   "services": {"mode": "data",
                "description": "A long process a unit keeps running beside the runner (ARC's system), one entry each: the runner calls `<unit> <command> [args]` of the contributing unit on its own set when it starts, again a minute after one ended, and stops it when it stops (what it started finishes on its own); its output goes to the runner's logs, service-<unit>-<id>.log.",
@@ -12,6 +13,7 @@
                                          "args": {"type": "array", "items": {"type": "string"}}}}}
  },
  "contrib": {
+  "runner:services": [{"id": "broker", "value": {"command": "broker"}}],
   "core:import": [{"id": "import", "run": "echo1:take"}],
   "tasks:live": [{"id": "live", "run": "live:snapshot"}],
   "slots:note": [{"id": "suspended", "run": "live:slot_note"}]

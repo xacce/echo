@@ -808,6 +808,27 @@ class TasksTest(TestCase):
         with store_.Store(t.api, scoped=False) as store:
             self.assertEqual(store.work_context(1)["roots"], [2])
 
+    def test_a_failing_handed_in_handler_is_a_warning_and_the_hand_in_stands(self):
+        """A handler of `tasks:handed-in` that fails is reported as a warning (the ones before it ran); the task is
+        handed in all the same."""
+        failing = HOOKS + "\ndef boom(api, payload): raise RuntimeError('boom')\n"
+        t = self.tasks(local={"requires": {"tasks": ">=1"},
+                              "contrib": {"tasks:types": [{"id": "work", "value": {"type": "work", "hand_in": True}}],
+                                          "tasks:handed-in": [{"id": "log-hand-in", "run": "hooks:handed_in"},
+                                                              {"id": "z-boom", "run": "hooks:boom"}]}},
+                       files={"_echo/local/src/hooks.py": failing})
+        t.out("add", "Work", "--type", "work")
+        t.out("release", "1")
+        t.out("move", "1", "work")
+        run = t.open_run(1)
+        r = t.run("move", "1", "done", scope=1, run=run)
+        self.assertIn("warning: tasks:handed-in: boom", r.stderr)
+        self.assertIn("handed in", r.stdout)
+        shown = t.js("show", "1")
+        self.assertEqual((shown["status"], shown["handed_in"]["run"]), ("work", run))
+        log = [json.loads(x) for x in (t.p.root / "hooks.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([e["point"] for e in log if e["point"] == "handed-in"], ["handed-in"])  # it ran first
+
     def test_lifting_the_scope_leaves_an_empty_variable_for_what_runs_after(self):
         """An agent's session sets GIT_CONFIG_VALUE_0 to the empty string; putting the scope back must keep it for
         what the same process starts after (Windows drops an empty variable from a refilled environment, and git

@@ -1876,20 +1876,21 @@ def cmd_owners_record(tests: list[Test], task: int, context: dict | None = None,
     """The listed tests in no catalog file whose file the branch's own work changed since it left the task's base are
     the task's: into its file with its creator, the roots of its chains (a closed chain's too), its areas and HEAD's
     commit, committed on the current branch. The base is --base, else the branch the task's workflow names in its field
-    `chain` (a task's branch starts from its chain's: origin's ref when the clone has one, else the local branch;
-    --chain names it for a task the store does not hold), else the dev branch. `context`: the task's work context (the
-    hand-in, `tasks`' `handed-in` point, gives what tasks told it);
-    None: read it - a person's call. Ids in the task's file no longer listed (the task deleted them) leave it; the
-    task's tests, and those it deleted, leave perma red (the branch carries that into the dev branch only with its
-    merge)."""
+    `chain` (a task's branch starts from its chain's: origin's ref when the clone has one, else the local branch), else
+    the branch --chain names (a task the store does not hold), else the dev branch. `chain`: the branch of a record
+    written before roots (kept for that record and for the base; a new record has roots only). `context`: the task's
+    work context (the hand-in, `tasks`' `handed-in` point, gives what tasks told it); None: read it - a person's call.
+    Ids in the task's file no longer listed (the task deleted them) leave it; the task's tests, and those it deleted,
+    leave perma red (the branch carries that into the dev branch only with its merge)."""
     cat = catalog()
     if BASE not in cat:
         raise TestsError(f"no {rel(owners_dir())}/{BASE}.json: every test would be new; run `{CMD} owners base` on "
                          "the dev branch and commit it first")
     context = (work_context(task) or {}) if context is None else context
     fields = context.get("fields") or {}
-    chain = fields.get("chain") if isinstance(fields.get("chain"), str) else chain
-    base = chain_ref(chain) if chain else None  # a chain branch this clone has not: the dev branch
+    field_chain = fields.get("chain") if isinstance(fields.get("chain"), str) else None
+    started = field_chain or chain
+    base = chain_ref(started) if started else None  # a branch this clone has not: the dev branch
     if not fork_point(base):
         raise TestsError("no base to compare the branch with (--base, the task's chain branch or the dev branch): "
                          "without it no new test can be told from an unowned one")

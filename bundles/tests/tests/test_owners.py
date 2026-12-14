@@ -236,6 +236,21 @@ class OwnersCatalogTests(TestsProject, TestCase):
         self.assertEqual(made, {"id": "fake:t1", "task": 7, "author": 7, "chain": "chain/x", "roots": [],
                                 "areas": ["api"], "commit": first})
 
+    def test_a_record_from_before_roots_reads_with_its_branch_and_no_maker(self):
+        """A file written before roots and created: its chain's branch stands for the roots, its tests have no maker,
+        and no root filter finds it - nothing is guessed."""
+        self.seed_owners()
+        self.write(f"{OWNERS}/14.json", json.dumps({"task": 14, "chain": "chain/old", "areas": ["ui"],
+                                                    "tests": ["fake:t1"]}, indent=1) + "\n")
+        out = self.run_tests("owners", "--task", "14").stdout.splitlines()
+        self.assertEqual(out, ["fake:t1  #14  chain/old  ui", "1 test"])
+        (row,) = json.loads(self.run_tests("owners", "--json", "--task", "14").stdout)
+        self.assertEqual(row, {"id": "fake:t1", "task": 14, "author": None, "chain": "chain/old", "roots": [],
+                               "areas": ["ui"], "commit": None})
+        self.assertEqual([r["id"] for r in json.loads(self.run_tests("owners", "--json", "--chain", "old").stdout)],
+                         ["fake:t1"])
+        self.assertEqual(self.run_tests("owners", "--root", "14").stdout.splitlines(), ["0 tests"])
+
     def test_a_torn_catalog_file_is_named(self):
         self.seed_owners()
         self.write(f"{OWNERS}/9.json", "<<<<<<< HEAD\n")
@@ -361,16 +376,50 @@ class HandInLinkTests(TestsProject, TestCase):
             self.tasks("release", str(root))
         self.tasks("move", str(work), "work")
         made = git(self.repo, "rev-parse", "HEAD")
-        self.hand_in(work)
+        r = self.hand_in(work)
+        self.assertIn(f"owners: 1 new test(s) of #{work} in {OWNERS}/{work}.json, committed: fake:t1", r.stdout)
+        self.assertNotIn("unowned", r.stdout)
         self.assertEqual(self.owners_file(str(work)), {"task": work, "roots": roots, "areas": ["api"],
                                                        "tests": ["fake:t1"], "created": {"fake:t1": made}})
         self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), f"#{work} tests: owner of 1 new test(s)")
+        self.assertEqual(git(self.repo, "show", "--name-only", "--format=").split(), [f"{OWNERS}/{work}.json"])
+        shown = json.loads(self.tasks("show", str(work), "--json"))
+        self.assertEqual((shown["status"], shown["handed_in"]["run"] is not None), ("work", True))
         for root in roots:  # both chains are over; the root finds the test still
             for status in ("work", "done"):
                 self.tasks("move", str(root), status)
+            out = self.run_tests("owners", "--root", str(root)).stdout.splitlines()
+            self.assertEqual(out, [f"fake:t1  #{work}  roots {roots[0]}, {roots[1]}  api  {made[:10]}", "1 test"])
             rows = json.loads(self.run_tests("owners", "--json", "--root", str(root)).stdout)
             self.assertEqual(rows, [{"id": "fake:t1", "task": work, "author": work, "chain": None,
                                      "roots": roots, "areas": ["api"], "commit": made}])
+        # every --root asked for must hold the record
+        both = json.loads(self.run_tests("owners", "--json", "--root", str(roots[0]), "--root", str(roots[1])).stdout)
+        self.assertEqual([x["id"] for x in both], ["fake:t1"])
+        self.assertEqual(self.run_tests("owners", "--root", str(roots[0]), "--root", "99").stdout.splitlines(),
+                         ["0 tests"])
+
+    def test_a_chain_root_finds_every_task_s_new_test_with_its_own_author(self):
+        first = self.add("Work 1", "--type", "work", "--model-tag", "low", "--area", "api")
+        second = self.add("Work 2", "--type", "work", "--model-tag", "low", "--area", "ui")
+        root = self.add("Land it", "--type", "work", "--model-tag", "low", "--dep", str(first), "--dep", str(second))
+        self.tasks("release", str(root))
+        self.commit("one.fake", "a1\n")
+        made_first = git(self.repo, "rev-parse", "HEAD")
+        self.tasks("move", str(first), "work")
+        self.hand_in(first)
+        self.commit("two.fake", "a2\n")
+        made_second = git(self.repo, "rev-parse", "HEAD")
+        self.tasks("move", str(second), "work")
+        self.hand_in(second)
+        for status in ("work", "done"):  # the chain is over
+            self.tasks("move", str(root), status)
+        out = self.run_tests("owners", "--root", str(root)).stdout.splitlines()
+        self.assertEqual(out, [f"fake:a1  #{first}  root {root}  api  {made_first[:10]}",
+                               f"fake:a2  #{second}  root {root}  ui  {made_second[:10]}", "2 tests"])
+        rows = json.loads(self.run_tests("owners", "--json", "--root", str(root)).stdout)
+        self.assertEqual([(r["id"], r["author"], r["areas"], r["commit"]) for r in rows],
+                         [("fake:a1", first, ["api"], made_first), ("fake:a2", second, ["ui"], made_second)])
 
     def test_a_second_hand_in_adds_its_new_test_and_moves_no_author(self):
         self.commit("more.fake", "t1\n")
@@ -387,6 +436,80 @@ class HandInLinkTests(TestsProject, TestCase):
         self.assertEqual(self.owners_file(str(work)),
                          {"task": work, "roots": [work], "areas": ["api"], "tests": ["fake:t1", "fake:t2"],
                           "created": {"fake:t1": first, "fake:t2": second}})
+        self.tasks("area", str(work), "ui")  # an area added later grows the record with the next change
+        self.commit("more.fake", "t1\n")  # t2 is gone: it leaves the record, its author does not move
+        r = self.hand_in(work, run)
+        self.assertIn(f"owners: 1 deleted test(s) out of {OWNERS}/{work}.json, committed: fake:t2", r.stdout)
+        self.assertEqual(self.owners_file(str(work)),
+                         {"task": work, "roots": [work], "areas": ["api", "ui"], "tests": ["fake:t1"],
+                          "created": {"fake:t1": first}})
+        self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), f"#{work} tests: 1 deleted test(s) out")
+        r = self.hand_in(work, run)  # a hand-in that adds nothing says nothing and commits nothing
+        self.assertNotIn("owners:", r.stdout)
+        self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), f"#{work} tests: 1 deleted test(s) out")
+        self.assertEqual(self.owners_file(str(work))["created"], {"fake:t1": first})
+
+    def test_a_task_branch_off_its_chain_takes_no_test_the_chain_made_before(self):
+        """The base is the chain's branch: a test an earlier task of the chain left unowned (its record failed) is
+        not this task's new test, though the branch's history holds it."""
+        git(self.repo, "switch", "-q", "-c", "chain/x", "main")
+        self.commit("old.fake", "o1\n")
+        git(self.repo, "switch", "-q", "-c", "work", "chain/x")
+        self.commit("more.fake", "t1\n")
+        work = self.add("Dress it", "--type", "work", "--model-tag", "low", "--field", "chain=chain/x")
+        self.tasks("release", str(work))
+        self.tasks("move", str(work), "work")
+        made = git(self.repo, "rev-parse", "HEAD")
+        r = self.hand_in(work)
+        self.assertEqual(self.owners_file(str(work)), {"task": work, "roots": [work], "areas": [],
+                                                       "tests": ["fake:t1"], "created": {"fake:t1": made}})
+        self.assertIn("owners: unowned 1 test(s)", r.stdout)
+        self.assertIn("fake:o1", r.stdout)
+
+    def test_a_hand_in_that_cannot_read_the_catalog_warns_and_still_hands_in(self):
+        self.commit("more.fake", "t1\n")
+        work = self.add("Dress it", "--type", "work", "--model-tag", "low")
+        self.tasks("release", str(work))
+        self.tasks("move", str(work), "work")
+        self.write(f"{OWNERS}/9.json", "<<<<<<< HEAD\n")  # conflict markers a merge left in a record
+        git(self.repo, "add", f"{OWNERS}/9.json")
+        git(self.repo, "commit", "-q", "-m", "torn record")
+        run = self.open_run(work)
+        r = self.echo("tasks", "move", str(work), "done", ECHO_TASK_SCOPE=str(work), ECHO_TASK_RUN=str(run))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("warning: tasks:handed-in: tests:", r.stderr)
+        self.assertIn(f"{OWNERS}/9.json: not JSON", r.stderr)
+        self.assertFalse((self.repo / OWNERS / f"{work}.json").exists())
+        shown = json.loads(self.tasks("show", str(work), "--json"))
+        self.assertEqual((shown["status"], shown["handed_in"]["run"]), ("work", run))
+
+    def test_a_hand_in_without_a_catalog_links_nothing_and_says_nothing(self):
+        git(self.repo, "rm", "-q", f"{OWNERS}/base.json")
+        git(self.repo, "commit", "-q", "-m", "no catalog")
+        self.commit("more.fake", "t1\n")
+        work = self.add("Dress it", "--type", "work", "--model-tag", "low")
+        self.tasks("release", str(work))
+        self.tasks("move", str(work), "work")
+        r = self.hand_in(work)
+        self.assertNotIn("owners:", r.stdout)
+        self.assertFalse((self.repo / OWNERS / f"{work}.json").exists())
+        self.assertEqual(json.loads(self.tasks("show", str(work), "--json"))["status"], "work")
+
+    def test_a_move_to_done_that_is_no_hand_in_links_nothing(self):
+        self.commit("more.fake", "t1\n")
+        plain = self.add("A plain task", "--type", "task", "--model-tag", "low")  # its type has no hand_in
+        for status in ("open", "work"):
+            self.tasks("move", str(plain), status)
+        r = self.echo("tasks", "move", str(plain), "done", ECHO_TASK_SCOPE=str(plain),
+                      ECHO_TASK_RUN=str(self.open_run(plain)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(self.tasks("show", str(plain), "--json"))["status"], "done")
+        self.assertNotIn("owners:", r.stdout)
+        self.assertFalse((self.repo / OWNERS / f"{plain}.json").exists())
+        work = self.add("Work", "--type", "work", "--model-tag", "low")
+        for status in ("open", "work", "done"):  # a person's move, no run: no hand-in
+            self.tasks("move", str(work), status)
+        self.assertFalse((self.repo / OWNERS / f"{work}.json").exists())
 
     def test_outside_a_chain_the_link_is_found_by_its_task(self):
         self.commit("lone.fake", "l1\n")
@@ -397,9 +520,12 @@ class HandInLinkTests(TestsProject, TestCase):
         self.hand_in(lone)
         self.assertEqual(self.owners_file(str(lone)), {"task": lone, "roots": [], "areas": [], "tests": ["fake:l1"],
                                                        "created": {"fake:l1": made}})
+        out = self.run_tests("owners", "--task", str(lone)).stdout.splitlines()
+        self.assertEqual(out, [f"fake:l1  #{lone}  -  -  {made[:10]}", "1 test"])
         rows = json.loads(self.run_tests("owners", "--json", "--task", str(lone)).stdout)
         self.assertEqual([(r["id"], r["author"], r["roots"], r["commit"]) for r in rows],
                          [("fake:l1", lone, [], made)])
+        self.assertEqual(self.run_tests("owners", "--json", "--root", str(lone)).stdout.strip(), "[]")
 
     def test_binding_a_test_for_a_repair_leaves_its_author_alone(self):
         self.commit("more.fake", "t1\n")
@@ -420,6 +546,16 @@ class HandInLinkTests(TestsProject, TestCase):
         self.hand_in(repair)
         self.assertEqual(self.owners_file(str(repair)), {"task": repair, "roots": [], "areas": [],
                                                          "tests": ["fake:b1"]})
+        # a test bound to the task that made t1 joins its tests but not its created ones
+        r = self.run_tests("owners", "bind", "--task", str(work), "--id", "fake:b1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file(str(work)), {"task": work, "roots": [work], "areas": [],
+                                                       "tests": ["fake:b1", "fake:t1"],
+                                                       "created": {"fake:t1": made}})
+        rows = json.loads(self.run_tests("owners", "--json", "--task", str(work)).stdout)
+        self.assertEqual([(r["id"], r["author"], r["commit"]) for r in rows],
+                         [("fake:b1", None, None), ("fake:t1", work, made)])
+        self.hand_in(work)  # a later hand-in keeps the author and the binding
         self.assertEqual(self.owners_file(str(work))["created"], {"fake:t1": made})
 
     def test_a_test_a_merge_brought_in_is_named_unowned_not_the_task_s(self):

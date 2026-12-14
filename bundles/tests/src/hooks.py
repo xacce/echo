@@ -46,7 +46,10 @@ def report(api, payload) -> list[dict]:
 def hand_in(api, payload) -> None:
     """tasks:handed-in: the tests the task made are its own links from now on - its creator, the roots of its chains (a
     closed one's too), its areas and the commit (`owners record`, in the folder the hand-in runs in: the work's
-    branch). A failure is a warning of tasks': the hand-in goes on, and the next hand-in records what this one could
-    not."""
+    branch). A failure is a warning of tasks' saying `tests: ...`: the hand-in goes on, and the next hand-in records
+    what this one could not."""
     engine.bind(api)
-    engine.record_hand_in(payload)
+    try:
+        engine.record_hand_in(payload)
+    except engine.TestsError as e:
+        raise api.EchoError(f"tests: {e}")

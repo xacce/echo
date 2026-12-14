@@ -25,15 +25,15 @@ Every record of `values` and `resources` has one shape:
     "cpu.used": {"value": 0.42, "unit": "fraction", "interval": 1.002, "source": "GetSystemTimes", "quality": "ok"}
 
 `value` is a finite number or null; null is a gap with its `reason`, never a zero. `interval` is the seconds the value
-covers when it is a rate, and null for a total since boot (a counter: two snapshots subtracted give the load of any
-interval), for what the machine has (`resources`), or for a value that is not measured. `source` names where the
-number came from. `quality` says how far it can be trusted:
+covers when it is a rate (null or not below zero), and null for a total since boot (a counter: two snapshots subtracted
+give the load of any interval), for what the machine has (`resources`), or for a value that is not measured. `source`
+names where the number came from. `quality` says how far it can be trusted, and whether the record carries a number:
 
-    ok        measured this sample
-    partial   measured, but a part of it is not (a device that did not answer)
-    pending   no baseline yet: the rate of a counter comes with the next measuring sample
-    stale     the source did not answer this sample: the value is the last one it measured, `reason` says why
-    missing   the source is unavailable or not permitted, or gave no usable record; `reason` says why
+    ok        measured this sample: a value
+    partial   measured, but a part of it is not (a device that did not answer): a value
+    stale     the source did not answer this sample: the last value it measured, `reason` says why
+    pending   no baseline yet: the rate of a counter comes with the next measuring sample; no value, a `reason`
+    missing   the source is unavailable or not permitted, or gave no usable record; no value, a `reason`
 
 A source that cannot be read leaves the other measurements of the same snapshot in place.
 
@@ -42,19 +42,21 @@ The document grows by addition: `snapshot` 1 names this shape, and a new measure
 document of a snapshot version it does not read.
 
 The collector keeps what it serves in the machine's scratch history store (`ECHO_HOME/state/resources/history/`,
-`samples.jsonl`, rotated to one previous file): a `{"event": "start", "epoch": ...}` record opens each collector
-epoch, then its samples as they were served, and a `{"event": "end", "epoch": ..., "samples": N, "stats": ...}`
-record closes it when the collector stops cleanly. An epoch with a start and no end was cut off; the samples it says
-it took and did not write are the gap between that `end` and the last sample written.
+`samples.jsonl`, rotated to one previous file): a `{"event": "start", "epoch": ...}` record opens each collector epoch,
+then its samples as they were served, and a `{"event": "end", "epoch": ..., "samples": N, "stats": ...}` record
+closes it when the collector stops cleanly. What the history shows of an epoch: a start with no end was cut off (the
+runner was killed, the machine went down); a `seq` missing between two of its samples was dropped from the buffer or
+failed to be written, and `stats.lost` of its later samples counts those; a clean `end` carries the epoch's totals.
 
     from echo_ext.resources.api import snapshot
     document = snapshot(api)
 
 `api` may be any unit's api that requires `resources` (or resources' own): the reader reaches resources' stores
-itself. A snapshot is the collector's last sample, so it is as old as the machine's poll interval at most; reading
-never waits for the next poll or for the history write. The collector is a service of the machine, not of a project:
-one per machine serves every project, runner and slot, and its `protocol` and `snapshot` versions must be the ones
-this echo reads — a mismatch says so with both numbers.
+itself. A snapshot is the collector's last sample: at most `poll_seconds` old while someone reads, at most
+`idle_seconds` old when nobody has for a while — a reader that wakes an idle collector gets a fresh sample at once —
+and reading never waits for the next poll or for the history write. The collector is a service of the machine, not of
+a project: one per machine serves every project, runner and slot, and its `protocol` and `snapshot` versions must be
+the ones this echo reads — a mismatch says so with both numbers.
 """
 import math
 
@@ -62,6 +64,8 @@ from . import transport
 
 SNAPSHOT = 1
 QUALITIES = ("ok", "partial", "pending", "stale", "missing")
+MEASURED = ("ok", "partial", "stale")  # a record that carries a number
+GAPS = ("pending", "missing")  # a record that carries a reason instead
 
 
 def _number(value):
@@ -75,8 +79,14 @@ def _number(value):
 def measured(value, unit: str, *, interval=None, source: str = "", quality: str = "ok", reason=None) -> dict:
     """One record: its value with the unit it is in, the interval it covers, its source and its quality.
 
-    A value that is not a finite number is not a measurement: it becomes a missing record with its reason."""
-    if value is not None:
+    The quality and the value agree: a gap (`pending`, `missing`) carries no number and a measured quality carries a
+    finite one; a record that cannot satisfy that becomes a `missing` one with its reason."""
+    if quality in GAPS:
+        if value is not None:
+            return missing(unit, source=source, reason=f"a {quality} record carried a value")
+    elif value is None:
+        return missing(unit, source=source, reason=reason or "a measured quality without a value")
+    else:
         number = _number(value)
         if number is None:
             return missing(unit, source=source, reason=f"not a finite number ({value!r})")
@@ -105,32 +115,40 @@ def stale(value, unit: str, *, source: str = "", reason: str) -> dict:
 def checked(record) -> tuple[dict, str | None]:
     """(the record as the contract promises it, the problem when the given one was not one).
 
-    A record is a table: a finite number or null for `value`; strings `unit` and `source`; `interval` null or a finite
-    number; `quality` of QUALITIES; for a gap its `reason`. Anything else is a gap too, and says what was wrong."""
+    A record is a table: `unit` and `source` strings; `interval` null or a number of seconds not below zero;
+    `quality` of QUALITIES; and the quality agrees with the value — `ok`, `partial` and `stale` carry a finite number,
+    `pending` and `missing` carry null and a `reason`. A record that breaks any of that becomes a missing record and
+    says what was wrong."""
     if not isinstance(record, dict):
         return missing("", reason="not a measurement record"), "not a measurement record"
     unit = record.get("unit") if isinstance(record.get("unit"), str) else ""
     source = record.get("source") if isinstance(record.get("source"), str) else ""
     quality = record.get("quality")
-    reason = record.get("reason") if isinstance(record.get("reason"), str) else None
+    reason = record.get("reason") if isinstance(record.get("reason"), str) and record.get("reason") else None
     if quality not in QUALITIES:
         return missing(unit, source=source, reason=f"unknown quality {quality!r}"), f"unknown quality {quality!r}"
     interval = record.get("interval")
     if interval is not None:
         interval = _number(interval)
-        if interval is None:
-            return missing(unit, source=source, reason="the interval is not a finite number"), "bad interval"
-    if quality == "missing" or record.get("value") is None:
-        return (measured(None, unit, interval=interval, source=source, quality=quality,
-                         reason=reason or ("not measured" if quality == "missing" else None)), None)
-    number = _number(record["value"])
-    if number is None:
-        return missing(unit, source=source, reason=f"not a finite number ({record['value']!r})"), "bad value"
-    return measured(number, unit, interval=interval, source=source, quality=quality, reason=reason), None
+        if interval is None or interval < 0:
+            return missing(unit, source=source, reason="the interval is not seconds"), "bad interval"
+    value = record.get("value")
+    if quality in GAPS:
+        if value is not None:
+            return missing(unit, source=source, reason=f"a {quality} record carried a value"), "a gap with a value"
+        return measured(None, unit, interval=interval, source=source, quality=quality,
+                        reason=reason or ("not measured" if quality == "missing" else "no baseline")), None
+    if value is None:
+        return (missing(unit, source=source, reason=reason or "a measured quality without a value"),
+                "a measured quality without a value")
+    amount = _number(value)
+    if amount is None:
+        return missing(unit, source=source, reason=f"not a finite number ({value!r})"), "not a finite number"
+    return measured(amount, unit, interval=interval, source=source, quality=quality, reason=reason), None
 
 
 def document(seq: int, at: str, interval, collector: dict, values, resources, stats: dict, problems) -> dict:
-    """The snapshot as its readers get it: `contract` for the shape, the sample's number and time, the collector that
+    """The snapshot as its readers get it: `snapshot` for the shape, the sample's number and time, the collector that
     serves it, the records, what the history kept, and what the collector could not do.
 
     A record that is not one never reaches a reader as such: it becomes a missing record and a problem."""

@@ -78,9 +78,12 @@ def step(api, argv):
 
 
 def svc(api, argv):
-    import time
+    import os, sys, time
     print("up", argv[0], flush=True)
     if argv[0] == "wait":
+        if os.environ.get("ECHO_STOP_ON_STDIN"):
+            sys.stdin.read()  # the runner closes the pipe: the stop request, answered cleanly
+            return 0
         time.sleep(60)
     return 0
 """

@@ -76,6 +76,24 @@ class Broken:
         raise RuntimeError("the driver exploded")
 
 
+class Partial:
+    """A stand-in source that answers a partly measured value once and then breaks."""
+
+    name = "ram"
+    metrics = {"ram.used": "bytes"}
+
+    def __init__(self):
+        self.calls = 0
+
+    def sample(self):
+        self.calls += 1
+        if self.calls == 1:
+            return {"values": {"ram.used": api_.measured(100, "bytes", source="test", quality="partial",
+                                                         reason="one device did not answer")},
+                    "resources": {}, "problems": []}
+        raise RuntimeError("the driver exploded")
+
+
 class CpuTests(TestCase):
     tags = ("cpu-low", "disk-low")
 
@@ -98,20 +116,49 @@ class CpuTests(TestCase):
         self.assertGreater(values["monitor.seconds"]["value"], first["monitor.seconds"]["value"])
         self.assertGreater(values["monitor.used"]["value"], 0, values["monitor.used"])
 
-    def test_a_counter_that_does_not_move_is_pending_never_a_zero(self):
+    def test_a_counter_that_did_not_move_at_all_is_pending(self):
         readings = iter([{"source": "test", "own_source": "test", "idle": 1.0, "busy": 1.0, "total": 2.0, "own": 1.0},
                          {"source": "test", "own_source": "test", "idle": 1.0, "busy": 1.0, "total": 2.0, "own": 1.0},
                          {"source": "test", "own_source": "test", "idle": 2.0, "busy": 0.5, "total": 2.5, "own": 2.0}])
         ticks = iter([0.0, 1.0, 2.0])
         unit = cpu.CPU(read=lambda: next(readings), clock=lambda: next(ticks))
         unit.sample()
-        still = unit.sample()["values"]
+        still = unit.sample()["values"]  # the counter did not advance: no interval passed for it
         self.assertEqual((still["cpu.used"]["value"], still["cpu.used"]["quality"]), (None, "pending"))
         self.assertIn("did not move", still["cpu.used"]["reason"])
         self.assertEqual(still["cpu.seconds"]["value"], 1.0)  # a total since boot is still a measurement
         backwards = unit.sample()["values"]
         self.assertEqual((backwards["cpu.used"]["value"], backwards["cpu.used"]["quality"]), (None, "pending"))
         self.assertIn("went backwards", backwards["cpu.used"]["reason"])  # a reset counter is no negative load
+
+    def test_an_idle_machine_is_a_measured_zero_not_a_gap(self):
+        readings = iter([{"source": "test", "own_source": "test", "idle": 1.0, "busy": 1.0, "total": 2.0, "own": 1.0},
+                         {"source": "test", "own_source": "test", "idle": 2.0, "busy": 1.0, "total": 3.0, "own": 1.0}])
+        ticks = iter([0.0, 1.0])
+        unit = cpu.CPU(read=lambda: next(readings), clock=lambda: next(ticks))
+        unit.sample()
+        idle = unit.sample()["values"]  # the whole grew (idle time) and the busy time did not move at all
+        self.assertEqual((idle["cpu.used"]["value"], idle["cpu.used"]["quality"], idle["cpu.used"]["interval"]),
+                         (0.0, "ok", 1.0))
+        self.assertEqual((idle["monitor.used"]["value"], idle["monitor.used"]["quality"]), (0.0, "ok"))
+
+    def test_a_non_finite_reading_is_missing_not_a_zero(self):
+        readings = iter([{"source": "test", "own_source": "test", "idle": 1.0, "busy": float("nan"), "total": 2.0,
+                          "own": 1.0},
+                         {"source": "test", "own_source": "test", "idle": 1.0, "busy": 1.0, "total": float("inf"),
+                          "own": float("inf")}])
+        ticks = iter([0.0, 1.0])
+        unit = cpu.CPU(read=lambda: next(readings), clock=lambda: next(ticks))
+        first = unit.sample()
+        for name in ("cpu.used", "cpu.seconds"):
+            self.assertEqual((first["values"][name]["value"], first["values"][name]["quality"]), (None, "missing"))
+        self.assertIn("not finite", first["values"]["cpu.used"]["reason"])
+        self.assertIn("not finite", first["problems"][0])
+        second = unit.sample()
+        for name in ("cpu.used", "cpu.seconds", "monitor.used", "monitor.seconds"):
+            self.assertEqual((second["values"][name]["value"], second["values"][name]["quality"]),
+                             (None, "missing"), name)
+        self.assertIn("not finite", second["values"]["monitor.used"]["reason"])
 
     def test_a_partial_sample_keeps_the_baselines_of_the_other_counters(self):
         readings = iter([{"source": "test", "own_source": "test", "idle": 1.0, "busy": 1.0, "total": 2.0, "own": 1.0},
@@ -246,6 +293,24 @@ class ContractTests(TestCase):
         self.assertEqual((record["value"], record["quality"]), (None, "missing"))
         self.assertIn("finite", record["reason"])
 
+    def test_checked_enforces_the_quality_and_the_value_agreeing(self):
+        bad = [
+            {"value": None, "unit": "s", "interval": None, "source": "test", "quality": "ok"},
+            {"value": 3.0, "unit": "s", "interval": None, "source": "test", "quality": "missing", "reason": "x"},
+            {"value": 3.0, "unit": "s", "interval": None, "source": "test", "quality": "pending", "reason": "x"},
+            {"value": None, "unit": "s", "interval": None, "source": "test", "quality": "stale", "reason": "x"},
+            {"value": 3.0, "unit": "s", "interval": -1.0, "source": "test", "quality": "ok"},
+            {"value": 3.0, "unit": "s", "interval": None, "source": "test", "quality": "fine"},
+        ]
+        for record in bad:
+            fixed, problem = api_.checked(record)
+            self.assertEqual((fixed["value"], fixed["quality"]), (None, "missing"), record)
+            self.assertIsNotNone(problem, record)
+            self.assertTrue(fixed.get("reason"), record)
+        good, problem = api_.checked({"value": 0.0, "unit": "fraction", "interval": 1.0, "source": "t", "quality": "ok"})
+        self.assertIsNone(problem)
+        self.assertEqual((good["value"], good["quality"]), (0.0, "ok"))
+
 
 class CollectorTests(TestCase):
     tags = ("cpu-low", "disk-low")
@@ -349,6 +414,35 @@ class CollectorTests(TestCase):
         self.assertEqual([record["seq"] for record in samples], [1, 2])
         self.assertTrue(all(record["collector"]["epoch"] == collector.epoch for record in samples))
 
+    def test_a_stop_is_idempotent_and_closes_the_epoch_once(self):
+        records = []
+        collector = self.collector(records.extend, poll_seconds=60)
+        collector.start()
+        self.until(lambda: any("seq" in record for record in records), "the first sample to be written")
+        collector.poll()
+        collector.stop()
+        collector.stop()  # a second stop does nothing: no second end, no more records
+        self.assertEqual([record["event"] for record in records if "event" in record], ["start", "end"])
+        self.assertEqual([record["seq"] for record in records if "seq" in record], [1, 2])
+
+    def test_a_reader_back_after_idle_wakes_the_collector(self):
+        collector = self.collector(None, poll_seconds=0.05, idle_seconds=60, idle_after=0.2)
+        collector.start()
+        time.sleep(0.35)  # nobody reads: the collector is idle and would sleep 60 s
+        before = collector.snapshot()["seq"]  # the reader is back: it wakes the collector
+        self.until(lambda: collector.snapshot()["seq"] > before, "a fresh sample right after the reader returned",
+                   seconds=5)
+        self.assertLess(collector.delay(), 60)
+
+    def test_a_partial_value_is_remembered_for_a_later_failure(self):
+        collector = self.collector(sources=[Partial()])
+        first = collector.poll()
+        self.assertEqual((first["values"]["ram.used"]["quality"], first["values"]["ram.used"]["value"]),
+                         ("partial", 100.0))
+        second = collector.poll()
+        self.assertEqual((second["values"]["ram.used"]["quality"], second["values"]["ram.used"]["value"]),
+                         ("stale", 100.0))
+
     def test_every_collector_run_has_its_own_epoch_and_identity(self):
         first = service.Collector(self.api, settings=ACTIVE)
         second = service.Collector(self.api, settings=ACTIVE)
@@ -399,13 +493,18 @@ class CollectorTests(TestCase):
         self.assertIn("gpu: the source failed (OSError)", sample["problems"])
 
     def test_the_history_keeps_one_previous_file(self):
-        sink = service.Sink(self.api.store("history"), 1024)
+        limit = 1024
+        sink = service.Sink(self.api.store("history"), limit)
         sink.write([{"seq": 1}] * 200)  # a batch past the limit
         sink.write([{"seq": 2}])
         history = self.api.store("history").path
-        self.assertEqual(len((history / "samples.1.jsonl").read_text(encoding="utf-8").splitlines()), 200)
-        self.assertEqual((history / "samples.jsonl").read_text(encoding="utf-8").strip(),
-                         json.dumps({"seq": 2}, separators=(",", ":")))
+        previous = (history / "samples.1.jsonl").read_text(encoding="utf-8").splitlines()
+        current = (history / "samples.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(previous, "the file turned once it reached the limit")
+        self.assertLessEqual((history / "samples.1.jsonl").stat().st_size, limit + 16)  # one record past at most
+        self.assertLessEqual((history / "samples.jsonl").stat().st_size, limit + 16)
+        self.assertEqual(current[-1], json.dumps({"seq": 2}, separators=(",", ":")))
+        self.assertLess(len(previous) + len(current), 201)  # what fell off the previous file is gone
 
     def test_the_collector_s_settings_are_the_machine_s_not_a_project_s(self):
         self.p.local({"requires": {"resources": ">=1"}, "configure": {"resources": {"poll_seconds": 0.05}}})
@@ -457,7 +556,7 @@ class ReaderTests(TestCase):
         """The rendezvous written by hand: what the collector would write, or something else entirely."""
         self.api.store("runtime").write(transport.ENDPOINT, json.dumps(
             {"protocol": transport.PROTOCOL, "pid": os.getpid(), "birth": proc.birth(os.getpid()), "epoch": "an-epoch",
-             "port": 0, "token": "secret", **fields}))
+             "port": 1, "token": "secret", **fields}))
 
     def assert_unavailable(self, pattern: str) -> None:
         with self.assertRaisesRegex(self.api.EchoError, pattern):
@@ -517,4 +616,11 @@ class ReaderTests(TestCase):
 
     def test_a_collector_of_another_snapshot_shape_is_refused(self):
         self.endpoint(port=stranger({"token": "secret", "snapshot": {"snapshot": 9, "seq": 1}}))
-        self.assert_unavailable(f"serves snapshot 9, this echo {api_.SNAPSHOT}")
+        self.assert_unavailable(f"serves snapshot 9, this echo reads {api_.SNAPSHOT}")
+
+    def test_an_endpoint_with_the_wrong_field_types_is_unreadable(self):
+        for fields in ({"pid": "x"}, {"pid": True}, {"port": "x"}, {"port": 0}, {"port": 70000}, {"token": 5},
+                       {"birth": 5}, {"epoch": None}):
+            self.endpoint(**fields)
+            with self.subTest(endpoint=fields), self.assertRaisesRegex(self.api.EchoError, "endpoint is unreadable"):
+                api_.snapshot(self.api)

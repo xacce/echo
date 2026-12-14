@@ -951,7 +951,9 @@ class ServicesTests(RunnerProject, TestCase):
         s.check()
         self.assertEqual(events[-1], ("service-started", "local:short"))
         s.items["local:short"].proc.wait(RUN_SECONDS)
+        began = time.monotonic()
         s.stop()
+        self.assertLess(time.monotonic() - began, services.GRACE_SECONDS)  # stopped by its stdin, not waited out
         self.assertIsNotNone(broker.poll())
         self.assertIsNone(s.items["local:long"].proc)
         self.assertIn(("service-stopped", "local:long"), events)

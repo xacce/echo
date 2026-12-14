@@ -2,23 +2,26 @@
 
 `resources serve` takes the machine store's `collector` lock: the first to take it serves, the others stand by and
 take over when the holder ends (the OS releases the lock with the process). Its runner is its parent, so a runner
-that died without stopping its services takes its collector with it; a SIGTERM (the runner's normal stop on POSIX)
-ends it cleanly too. The lock decides who serves, never the endpoint file: a stale one never grants leadership, and a
-reader told an endpoint whose process is gone knows the collector is not running.
+that died without stopping its services takes its collector with it; a runner's normal stop closes the pipe it gave
+the service (`ECHO_STOP_ON_STDIN`), and POSIX's SIGTERM does the same: either ends it through its clean path — the
+history buffered is written and closed, the endpoint removed. The lock decides who serves, never the endpoint file: a
+stale one never grants leadership, and a reader told an endpoint whose process is gone knows the collector is not
+running.
 
 The collector's settings are the machine's: the unit's defaults and `ECHO_HOME/settings.json`, never the local
 `configure` of the project whose runner started it — it serves every project on the machine, and which runner won the
-lock must not change how the machine is sampled.
+lock must not change how the machine is sampled. A project's local configure for these keys is ignored and the
+service says so once, reading the local unit as raw data (a broken local configure cannot stop the service).
 
 The sampling thread polls once for every reader, at `poll_seconds` while someone reads and at `idle_seconds` when
-nobody has for `idle_after` seconds, and publishes every sample whole. A source that breaks loses only its own
-values: they stay as the last ones it measured, marked `stale` with the reason, and the other sources are sampled as
-usual. A reader gets the last published sample as it is: it never waits for the next poll, and never for the history
-write. The writer drains a bounded buffer of samples into the machine's history store in batches of its own, between
-a `start` record that opens the collector's epoch and an `end` record that closes it on a clean stop; a buffer that
-overflows or a write that fails counts what it lost, and every sample says how much was lost and how much was
-written. The history is scratch; the rendezvous store (`runtime`) is not, so a format change never removes a live
-collector's lock or endpoint.
+nobody has for `idle_after` seconds, and publishes every sample whole; a reader that returns to an idle collector wakes
+it to sample at once. A source that breaks loses only its own values: they stay as the last ones it measured, marked
+`stale` with the reason, and the other sources are sampled as usual. A reader gets the last published sample as it
+is: it never waits for the next poll, and never for the history write. The writer drains a bounded buffer of samples
+into the machine's history store in batches of its own, between a `start` record that opens the collector's epoch and
+an `end` record that closes it on a clean stop; a buffer that overflows or a write that fails counts what it lost, and
+every sample says how much was lost and how much was written. The history is scratch; the rendezvous store (`runtime`)
+is not, so a format change never removes a live collector's lock or endpoint.
 """
 import collections
 import json
@@ -36,6 +39,7 @@ from . import cpu, proc, transport
 
 STANDBY_SECONDS = 0.5  # a collector without the lock tries it this often
 DRAIN_SECONDS = 0.25  # the writer looks for a batch this often while there is none
+SLICE_SECONDS = 0.1  # the poller looks at a reader that came back this often while it waits
 BATCH = 256  # samples in one history write
 JOIN_SECONDS = 2  # the whole budget a stop gives its threads, not each of them
 
@@ -85,44 +89,72 @@ def _setting(api, path, key: str, value):
     return value
 
 
-def _terminate(signum, frame) -> None:
-    """SIGTERM: end through the same finally that ends the collector when its runner is gone (POSIX)."""
-    raise SystemExit(0)
+def local_configure(api) -> dict:
+    """The project's local `configure` for this unit, read as raw data: the collector ignores it, and reading it
+    without the runtime's merging means a broken local configure of these keys can never stop the service."""
+    path = api.project.root / "_echo" / "local" / "unit.json"
+    try:
+        local = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    table = local.get("configure") if isinstance(local, dict) else None
+    table = table.get("resources") if isinstance(table, dict) else None
+    return table if isinstance(table, dict) else {}
+
+
+def watch_stdin(stopping: threading.Event) -> None:
+    """A runner that starts a service hands it a pipe (`ECHO_STOP_ON_STDIN`): closing it — the runner's normal stop,
+    or the runner dying — is the stop request, and it reaches the service on every OS."""
+    if sys.stdin is None:
+        return
+
+    def watch() -> None:
+        try:
+            while sys.stdin.buffer.read(1):
+                pass
+        except (OSError, ValueError, AttributeError):
+            pass
+        stopping.set()
+
+    threading.Thread(target=watch, name="resources-stop", daemon=True).start()
 
 
 def serve(api) -> None:
-    """Serve this machine or stand by; ends when the runner that started this process ends."""
+    """Serve this machine or stand by; ends when the runner that started this process ends or asks it to stop."""
     store = api.store("runtime")
     parent = {"pid": os.getppid()}
     if parent["pid"] <= 1:  # POSIX hands an orphan to init: no runner started this process
         return
     parent["birth"] = proc.birth(parent["pid"])
-    mine = settings_of(api)
-    local = sorted(key for key in DEFAULTS if api.settings.get(key) != mine[key])
-    if local:
-        print(f"resources: the machine's collector ignores the local configure of {', '.join(local)}: its settings "
+    stopping = threading.Event()
+    ignored = sorted(key for key in local_configure(api) if key in DEFAULTS)
+    if ignored:
+        print(f"resources: the machine's collector ignores the local configure of {', '.join(ignored)}: its settings "
               f"are the machine's ({api.machine / 'settings.json'})", file=sys.stderr, flush=True)
+    if os.environ.get("ECHO_STOP_ON_STDIN") == "1":
+        watch_stdin(stopping)
     if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGTERM, _terminate)
-    while proc.running(parent):
+        signal.signal(signal.SIGTERM, lambda signum, frame: stopping.set())
+    while proc.running(parent) and not stopping.is_set():
         try:
             with store.lock(key="collector", wait=0):
-                leader(api, parent)
+                leader(api, parent, stopping)
                 return
         except api.Busy:
             pass  # Another runner's collector serves this machine.
-        if proc.running(parent):
-            time.sleep(STANDBY_SECONDS)
+        if proc.running(parent) and not stopping.is_set():
+            stopping.wait(STANDBY_SECONDS)
 
 
-def leader(api, parent) -> None:
-    """Serve while the parent lives: the sampling thread, the endpoint and the history writer of this machine."""
+def leader(api, parent, stopping=None) -> None:
+    """Serve while the parent lives and nobody asks this collector to stop: the sampling thread, the endpoint and the
+    history writer of this machine."""
     collector = Collector(api)
-    collector.start()  # the first sample is taken before the endpoint tells anyone about it
     try:
+        collector.start()  # the first sample is taken before the endpoint tells anyone about it
         with transport.Server(api.store("runtime"), collector) as server:
             try:
-                while proc.running(parent):
+                while proc.running(parent) and not (stopping is not None and stopping.is_set()):
                     server.handle_request()
             finally:
                 (server.store.path / transport.ENDPOINT).unlink(missing_ok=True)
@@ -153,17 +185,24 @@ class Collector:
         self.lost = 0
         self.last = None
         self.last_read = clock()
-        self.known = {}  # name -> the last record a source measured ok: what a source that breaks keeps as `stale`
+        self.known = {}  # name -> the last record a source measured: what a source that breaks keeps as `stale`
         self.started = False
+        self.opened = False  # the writer wrote this epoch's `start` record
+        self.stopped = False
         self.stopping = threading.Event()
+        self.wake = threading.Event()  # a reader came back to an idle collector
         self.poller = None
         self.writer = None
 
     # The reader's side: a published sample, never a lock held by the poller or the writer -------------------
 
     def snapshot(self) -> dict:
-        """The last published sample as it is: no wait for the next poll or for the history write."""
-        self.last_read = self.clock()
+        """The last published sample as it is: no wait for the next poll or for the history write. A reader that
+        comes back after the collector went idle wakes it to sample at once."""
+        now = self.clock()
+        if now - self.last_read > self.settings["idle_after"]:
+            self.wake.set()
+        self.last_read = now
         return self.published
 
     def delay(self) -> float:
@@ -175,6 +214,8 @@ class Collector:
 
     def poll(self) -> dict:
         """Take one sample of every source, publish it and buffer it for the history."""
+        if self.stopping.is_set():
+            return self.published or {}  # a stopping collector publishes nothing more
         began = self.clock()
         values, resources, problems = {}, {}, []
         for source in self.sources:
@@ -216,7 +257,7 @@ class Collector:
             self.published = sample
             self.pending.append(sample)
         for name, record in sample["values"].items():
-            if record["quality"] == "ok":
+            if record["quality"] in contract.MEASURED:
                 self.known[name] = record
         return sample
 
@@ -249,22 +290,35 @@ class Collector:
             print(f"resources: sampling failed ({type(exc).__name__})", file=sys.stderr, flush=True)
 
     def stop(self) -> None:
-        """End both threads within one budget; what is still buffered goes to the history once and the epoch is
-        closed, unless the writer is stuck in it."""
+        """End both threads within one budget, once; what is still buffered goes to the history and the epoch is
+        closed, unless a thread is still stuck in the store it writes to."""
+        if self.stopped:
+            return
+        self.stopped = True
         self.stopping.set()
         deadline = time.monotonic() + JOIN_SECONDS
         for thread in (self.poller, self.writer):
             if thread is not None:
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        if self.writer is None or not self.writer.is_alive():
-            while batch := self.take():
-                self.write(batch)
-            if self.started:
-                self.write([self.marker("end")])
+        if any(thread is not None and thread.is_alive() for thread in (self.poller, self.writer)):
+            return  # a thread is still inside the sink: it owns the buffer and the epoch's end
+        while batch := self.take():
+            self.write(batch)
+        if self.opened:
+            self.write([self.marker("end")])
 
     def poll_loop(self) -> None:
-        while not self.stopping.wait(self.delay()):
+        due = self.clock() + self.delay()
+        while not self.stopping.is_set():
+            if self.wake.is_set():
+                self.wake.clear()
+                due = min(due, self.clock())  # a reader came back: sample now, not after the idle wait
+            left = due - self.clock()
+            if left > 0:
+                self.stopping.wait(min(left, SLICE_SECONDS))
+                continue
             self.safe_poll()
+            due = self.clock() + self.delay()
 
     # The history -------------------------------------------------------------------------------------------
 
@@ -285,7 +339,7 @@ class Collector:
             return batch
 
     def write_loop(self) -> None:
-        self.write([self.marker("start")])
+        self.opened = self.write([self.marker("start")])
         while not self.stopping.is_set():
             batch = self.take()
             if batch:
@@ -293,7 +347,7 @@ class Collector:
             else:
                 self.stopping.wait(DRAIN_SECONDS)
 
-    def write(self, batch: list) -> None:
+    def write(self, batch: list) -> bool:
         """One batch into the history; samples that cannot be written are counted lost, never dropped in silence."""
         samples = sum(1 for record in batch if "seq" in record)
         try:
@@ -302,14 +356,15 @@ class Collector:
             with self.lock:
                 self.lost += samples
             print(f"resources: history write failed ({type(exc).__name__})", file=sys.stderr, flush=True)
-            return
+            return False
         with self.lock:
             self.written += samples
+        return True
 
 
 class Sink:
-    """History records into the machine's scratch store, one JSON line each: a batch takes the store lock once, and
-    the file rotates to one previous at `limit` bytes, so a machine's history never grows without bound."""
+    """History records into the machine's scratch store, one JSON line each: a batch takes the store lock once, and the
+    file rotates to one previous as it reaches `limit` bytes, so it never grows past it by more than one record."""
 
     FILE = "samples.jsonl"
     PREVIOUS = "samples.1.jsonl"
@@ -319,9 +374,14 @@ class Sink:
 
     def write(self, batch: list) -> None:
         with self.store.lock():
-            path = self.store.path / self.FILE
-            if path.exists() and path.stat().st_size >= self.limit:
-                path.replace(self.store.path / self.PREVIOUS)
-            with path.open("a", encoding="utf-8") as out:
+            path, previous = self.store.path / self.FILE, self.store.path / self.PREVIOUS
+            out = path.open("a", encoding="utf-8")
+            try:
                 for record in batch:
+                    if out.tell() >= self.limit:
+                        out.close()
+                        path.replace(previous)
+                        out = path.open("a", encoding="utf-8")
                     out.write(json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n")
+            finally:
+                out.close()

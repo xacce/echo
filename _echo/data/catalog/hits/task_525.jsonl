@@ -3,3 +3,4 @@
 {"time": "2026-12-14T14:05:04.686462+00:00", "sha": "fa34ace06e37b53067f36b6ae48f9f48e56b0d0e", "areas": ["knowledge"], "tags": [], "served": [["knowledge", null]], "missing": []}
 {"time": "2026-12-14T14:35:32.640404+00:00", "sha": "80521dbadab72a5f01978acfa4095f7a702f026d", "areas": ["tasks"], "tags": [], "served": [["tasks", null]], "missing": []}
 {"time": "2026-12-14T14:35:32.690578+00:00", "sha": "80521dbadab72a5f01978acfa4095f7a702f026d", "query": ["wishes", "test"], "found": []}
+{"time": "2026-12-14T15:24:53.178401+00:00", "sha": "2a4209cd384780122567751bcc71644125b80e2f", "areas": ["tasks"], "tags": ["code", "feature"], "served": [["*", "code"], ["tasks", null]], "missing": [["tasks", "feature"]]}

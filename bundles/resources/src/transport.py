@@ -52,13 +52,21 @@ def discover(store) -> dict:
         raise Unavailable(NOT_RUNNING) from None
     except (OSError, ValueError) as exc:
         raise Unavailable(f"the collector's endpoint is unreadable ({type(exc).__name__})") from None
-    if not isinstance(address, dict) or "protocol" not in address:
-        raise Unavailable("the collector's endpoint is unreadable (not an endpoint)")
-    if address["protocol"] != PROTOCOL:
-        raise Unavailable(f"the machine's collector speaks protocol {address['protocol']}, this echo {PROTOCOL}: "
+    unreadable = Unavailable("the collector's endpoint is unreadable (not an endpoint)")
+    if not isinstance(address, dict):
+        raise unreadable
+    protocol = address.get("protocol")
+    if not isinstance(protocol, int) or isinstance(protocol, bool):
+        raise unreadable
+    if protocol != PROTOCOL:
+        raise Unavailable(f"the machine's collector speaks protocol {protocol}, this echo {PROTOCOL}: "
                           f"stop the machine's runners and start them again")
-    if not {"pid", "birth", "epoch", "port", "token"} <= set(address):
-        raise Unavailable("the collector's endpoint is unreadable (not an endpoint)")
+    pid, port, token = address.get("pid"), address.get("port"), address.get("token")
+    birth, epoch = address.get("birth"), address.get("epoch")
+    if (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
+            or not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536
+            or not isinstance(token, str) or not isinstance(birth, str) or not isinstance(epoch, str)):
+        raise unreadable
     if not proc.running(address):
         raise Unavailable(NOT_RUNNING)
     return address

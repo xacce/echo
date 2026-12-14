@@ -7,6 +7,7 @@ could not read one leaves the other's rate intact, a counter that reset is a gap
 platform without machine-wide counters still reports this process's own time.
 """
 import ctypes
+import math
 import os
 import time
 from pathlib import Path
@@ -16,6 +17,12 @@ from .api import measured, missing, pending
 WINDOWS = os.name == "nt"
 NO_COUNTERS = "this platform exposes no machine-wide CPU counters"
 NO_BASELINE = "the first sample of a counter is its baseline: the rate comes with the next one"
+
+
+def _usable(*numbers) -> bool:
+    """Every one is a number and finite: a reading a share can be computed from."""
+    return all(isinstance(number, (int, float)) and not isinstance(number, bool) and math.isfinite(number)
+               for number in numbers)
 
 
 def _ticks() -> int:
@@ -113,15 +120,25 @@ class CPU:
             return {"values": values, "resources": resources, "problems": [why]}
         problems = []
         source, own_source = current["source"], current["own_source"]
-        if current["busy"] is None:
+        if current["busy"] is None or current["total"] is None:
             values["cpu.seconds"] = missing("s", source=source, reason=NO_COUNTERS)
             values["cpu.used"] = missing("fraction", source=source, reason=NO_COUNTERS)
             problems.append(NO_COUNTERS)
+        elif not _usable(current["busy"], current["total"]):
+            why = "the machine's CPU counters gave a number that is not finite"
+            values["cpu.seconds"] = missing("s", source=source, reason=why)
+            values["cpu.used"] = missing("fraction", source=source, reason=why)
+            problems.append(why)
         else:
             values["cpu.seconds"] = measured(current["busy"], "s", source=source)
             values["cpu.used"] = self.share("busy", current["busy"], current["total"], now, source=source)
         if current["own"] is None:
             why = f"{own_source} does not report this process's CPU time"
+            values["monitor.seconds"] = missing("s", source=own_source, reason=why)
+            values["monitor.used"] = missing("fraction", source=own_source, reason=why)
+            problems.append(why)
+        elif not _usable(current["own"]):
+            why = "this process's CPU time is not finite"
             values["monitor.seconds"] = missing("s", source=own_source, reason=why)
             values["monitor.used"] = missing("fraction", source=own_source, reason=why)
             problems.append(why)
@@ -139,9 +156,11 @@ class CPU:
         """The growth of `field` since its last measured sample as a share: of `whole`'s growth, or of what the
         machine could have done in the interval (`logical` processors busy the whole time) when `whole` is None.
 
-        A field's baseline advances only when it was measured; a share stays within 0..1, and a counter that went
-        backwards starts a new baseline instead of a negative load.
-        """
+        A field's baseline advances only when it was measured. Zero growth of the field over a growing whole is a
+        measured 0.0 (a machine that was idle); a share that cannot be computed — no baseline, no time passed, the
+        counters did not move at all, a counter that went backwards — is `pending`, never a zero."""
+        if not _usable(value, now) or (whole is not None and not _usable(whole)):
+            return missing("fraction", source=source, reason="not a finite number")
         prior, self.baseline[field] = self.baseline.get(field), (now, value, whole)
         if prior is None:
             return pending("fraction", source=source, reason=NO_BASELINE)
@@ -149,8 +168,8 @@ class CPU:
         interval = now - previous_at
         grown = whole - previous_whole if whole is not None else interval * logical
         moved = value - previous
-        if interval <= 0 or grown <= 0 or moved < 0:
-            reason = ("the counter went backwards since the previous sample" if moved < 0
-                      else "the counters did not move since the previous sample")
-            return pending("fraction", source=source, reason=reason)
+        if interval <= 0 or grown <= 0:
+            return pending("fraction", source=source, reason="the counters did not move since the previous sample")
+        if moved < 0:
+            return pending("fraction", source=source, reason="the counter went backwards since the previous sample")
         return measured(min(1.0, max(0.0, moved / grown)), "fraction", interval=interval, source=source)

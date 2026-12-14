@@ -159,6 +159,9 @@ class ParentTests(TestCase):
         except self.api.EchoError:
             return None
 
+    def read(self):
+        return api_.snapshot(self.api)
+
     def until(self, condition, what, seconds=20):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
@@ -176,28 +179,37 @@ time.sleep(600)
 """)
         parent = subprocess.Popen([sys.executable, str(runner), *self.api.command("resources", "serve")],
                                   cwd=self.p.root, env=self.p.env(), stdout=subprocess.PIPE, text=True)
-        self.addCleanup(lambda: parent.poll() is None and (parent.kill(), parent.wait()))
+        self.addCleanup(self.clean, parent)
         collector_pid = int(parent.stdout.readline())
         self.until(lambda: self.current() is not None, "the collector to answer")
         sample = self.read()
         self.assertEqual(sample["collector"]["pid"], collector_pid)
         parent.kill()  # the runner dies; its collector is not touched
         parent.wait(timeout=20)
-
-        def cleaned():
-            try:
-                with self.api.store("runtime").lock(key="collector", wait=0):
-                    return not (self.api.store("runtime").path / transport.ENDPOINT).exists()
-            except self.api.Busy:
-                return False
-
-        self.until(cleaned, "the collector to notice its runner is gone and stop")
+        self.until(self.cleaned, "the collector to notice its runner is gone and stop")
         with self.assertRaisesRegex(self.api.EchoError, "collector is not running"):
             self.read()
         lines = (self.api.store("history").path / service.Sink.FILE).read_text(encoding="utf-8").splitlines()
         records = [json.loads(line) for line in lines]
         epoch = sample["collector"]["epoch"]
         self.assertIn("end", [record.get("event") for record in records if record.get("epoch") == epoch])
+
+    def cleaned(self):
+        """The collector released the machine's lock and removed its endpoint."""
+        try:
+            with self.api.store("runtime").lock(key="collector", wait=0):
+                return not (self.api.store("runtime").path / transport.ENDPOINT).exists()
+        except self.api.Busy:
+            return False
+
+    def clean(self, parent):
+        """Whatever the test did, the runner and the collector it started are gone before the temp folders go."""
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=20)
+        end = time.monotonic() + 15
+        while time.monotonic() < end and not self.cleaned():
+            time.sleep(0.05)
 
 
 class RunnerTests(TestCase):
@@ -242,10 +254,18 @@ class RunnerTests(TestCase):
         self.assertEqual(api_.snapshot(self.api)["collector"]["pid"], pid)
         services.check()  # a service that runs is not started a second time
         self.assertEqual(self.mine(), [("service-started", "resources:collector")])
-        self.assertEqual(api_.snapshot(self.api)["collector"]["pid"], pid)
-        services.stop()
+        sample = api_.snapshot(self.api)
+        self.assertEqual(sample["collector"]["pid"], pid)
+        services.stop()  # asked to stop through its stdin: it ends cleanly within the grace
         self.assertEqual(self.mine(), [("service-started", "resources:collector"),
                                        ("service-stopped", "resources:collector")])
+        epoch = sample["collector"]["epoch"]
+        records = [json.loads(line) for line in
+                   (self.api.store("history").path / service.Sink.FILE).read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([record.get("event") for record in records if record.get("epoch") == epoch
+                          and "event" in record], ["start", "end"], "a clean stop closes the collector's epoch")
+        self.assertFalse((self.api.store("runtime").path / transport.ENDPOINT).exists(),
+                         "a clean stop removes the endpoint")
         # After the runner's normal stop a reader is told the collector is not running, never a dead port.
         with self.assertRaisesRegex(self.api.EchoError, "collector is not running"):
             api_.snapshot(self.api)
@@ -305,7 +325,8 @@ class ConsumerTests(TestCase):
 
 class SettingsTests(TestCase):
     """The collector's settings are the machine's: a project's local configure cannot change how the machine is
-    sampled, `ECHO_HOME/settings.json` can, and the collector says what it ignored."""
+    sampled, `ECHO_HOME/settings.json` can, the collector says what it ignored, and a broken local configure neither
+    applies nor stops it."""
 
     tags = ("cpu-low", "disk-low")
 
@@ -315,20 +336,24 @@ class SettingsTests(TestCase):
                               local={"requires": {"resources": ">=1"},
                                      "configure": {"resources": {"poll_seconds": 60}}})
         self.api = self.p.api("resources")
-        (self.p.home / "settings.json").write_text(json.dumps({"resources": {"poll_seconds": 0.05}}), encoding="utf-8")
+        self.log = self.p.tmp / "collector.log"
 
     def stop(self, proc):
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=20)
 
-    def test_the_machine_s_settings_not_the_starter_project_s(self):
-        log = self.p.tmp / "collector.log"
-        with log.open("w", encoding="utf-8") as out:
+    def machine(self, **settings):
+        (self.p.home / "settings.json").write_text(json.dumps({"resources": settings}), encoding="utf-8")
+
+    def start(self):
+        """The collector as a runner starts it, its output in self.log; waits until it answers."""
+        with self.log.open("w", encoding="utf-8") as out:
             proc = subprocess.Popen(self.api.command("resources", "serve"), cwd=self.p.root,
                                     env={**self.api.env(), "ECHO_HOME": str(self.p.home)},
                                     stdout=out, stderr=subprocess.STDOUT)
         self.addCleanup(self.stop, proc)
+        end = time.monotonic() + 20
 
         def read():
             try:
@@ -336,14 +361,38 @@ class SettingsTests(TestCase):
             except self.api.EchoError:
                 return None
 
-        end = time.monotonic() + 20
         while time.monotonic() < end and read() is None:
             time.sleep(0.05)
+        self.assertIsNotNone(read(), f"the collector never answered; its output: {self.log.read_text(encoding='utf-8')}")
+        return read
+
+    def test_local_configure_alone_is_ignored_and_said_so(self):
+        self.assertEqual(service.Collector(self.api).settings, service.DEFAULTS)
+        read = self.start()
+        self.assertIn("ignores the local configure of poll_seconds", self.log.read_text(encoding="utf-8"))
+        self.assertEqual(set(read()["collector"]), {"pid", "birth", "epoch", "unit_api"})
+
+    def test_the_machine_s_settings_win_over_local_and_the_service_says_so(self):
+        self.machine(poll_seconds=0.05)
+        read = self.start()
         first = read()
-        self.assertIsNotNone(first, "the collector never answered")
         end = time.monotonic() + 10
         while time.monotonic() < end and read()["seq"] < first["seq"] + 3:
             time.sleep(0.05)
         self.assertGreaterEqual(read()["seq"], first["seq"] + 3,
                                 "the collector polls at the machine's 0.05 s, not the project's 60 s")
-        self.assertIn("ignores the local configure of poll_seconds", log.read_text(encoding="utf-8"))
+        self.assertIn("ignores the local configure of poll_seconds", self.log.read_text(encoding="utf-8"))
+
+    def test_a_broken_local_configure_neither_applies_nor_stops_the_service(self):
+        self.p.local({"requires": {"resources": ">=1"}, "configure": {"resources": {"poll_seconds": "fast"}}})
+        api = self.p.api("resources")
+        self.machine(poll_seconds=0.05)
+        self.api = api
+        self.assertEqual(service.Collector(api).settings["poll_seconds"], 0.05)
+        read = self.start()
+        first = read()
+        end = time.monotonic() + 10
+        while time.monotonic() < end and read()["seq"] < first["seq"] + 3:
+            time.sleep(0.05)
+        self.assertGreaterEqual(read()["seq"], first["seq"] + 3, "the machine's 0.05 s, not the broken local 60")
+        self.assertIn("ignores the local configure of poll_seconds", self.log.read_text(encoding="utf-8"))

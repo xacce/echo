@@ -1,16 +1,18 @@
 {
  "name": "runner",
  "description": "Runs the released tasks with agents: one runner per clone, long sessions, each step of a task type through its unit's command on the chain's set; keeps the units' services running beside it.",
- "api": 3,
+ "api": 4,
  "requires": {"tasks": ">=2", "agents": ">=5", "studio": ">=1", "problems": ">=1", "slots": ">=1", "catalog": ">=1"},
  "commands": {"start": "cli:start", "stop": "cli:stop", "status": "cli:status", "log": "cli:log", "spend": "cli:spend",
               "broker": "services:broker"},
  "points": {
   "services": {"mode": "data",
-               "description": "A long process a unit keeps running beside the runner (ARC's system), one entry each: the runner calls `<unit> <command> [args]` of the contributing unit on its own set when it starts, again a minute after one ended, and stops it when it stops (what it started finishes on its own); its output goes to the runner's logs, service-<unit>-<id>.log.",
+               "description": "A long process a unit keeps running beside the runner (ARC's system), one entry each: the runner calls `<unit> <command> [args]` of the contributing unit on its own set when it starts, again a minute after one ended, and stops it when it stops (what it started finishes on its own); its output goes to the runner's logs, service-<unit>-<id>.log. A service gets an empty stdin; one that reads its stdin opts in with `stop: stdin`: the runner sets ECHO_STOP_ON_STDIN=1 and closes that pipe when it stops it, giving the service a few seconds to end cleanly before it is terminated. Every stop shares one budget, after which whatever still runs is killed.",
                "schema": {"type": "object", "additionalProperties": false, "required": ["command"],
                           "properties": {"command": {"type": "string", "minLength": 1},
-                                         "args": {"type": "array", "items": {"type": "string"}}}}}
+                                         "args": {"type": "array", "items": {"type": "string"}},
+                                         "stop": {"enum": ["stdin"],
+                                                  "description": "stdin: the service reads its stdin and ends cleanly when the runner closes it on stop"}}}}
  },
  "contrib": {
   "runner:services": [{"id": "broker", "value": {"command": "broker"}}],

@@ -1,7 +1,8 @@
 """Execute potentially blocking adapter hooks in a supervised child of the call."""
 import json
 import sys
-import tempfile
+import subprocess
+from functools import partial
 import time
 from pathlib import Path
 
@@ -15,11 +16,28 @@ def context(inst):
 
 def worker(api, argv):
     method, = argv
-    if method not in ("safe_point", "notify", "export", "import_", "migrate"):
+    if method not in ("safe_point", "notify", "export", "import_", "migrate", "launch", "inspect", "report", "reply"):
         raise ValueError("unknown agent hook")
     request = json.load(sys.stdin)
     inst, args = request["instance"], request["args"]
     inst.update(_api=api, _spawn=process.spawn)
+    if method == "launch":
+        return launch_worker(inst, *args)
+    if method in ("inspect", "report"):
+        adapter = adapters.load(inst)
+        sid, log, code = args
+        result = {}
+        if hasattr(adapter, "session_id"):
+            result["native"] = adapter.session_id(inst, log)
+            sid = sid or result["native"]
+        if sid and hasattr(adapter, "opened"):
+            result["opened"] = adapter.opened(inst, sid, log) is True
+        if hasattr(adapter, "observed_limits"):
+            result["observed"] = adapter.observed_limits(inst, log)
+        if method == "report":
+            result["outcome"] = adapter.classify(inst, log, code)
+        print(json.dumps({"value": result}))
+        return
     skipped = 0
 
     def invalid():
@@ -46,19 +64,50 @@ def run(inst, method, *args, deadline=None):
     """The guard kills descendants even if the Python hook never returns or the caller dies."""
     api = inst["_api"]
     argv = api.command("agents", "hook", [method])
-    payload = json.dumps({"instance": context(inst), "args": args})
-    seconds = min(60, deadline - time.monotonic()) if deadline is not None else 60
-    if seconds <= 0:
-        raise TimeoutError(method)
-    with tempfile.TemporaryFile() as output:
-        child = process.spawn(process.guarded(argv, seconds), api.project.root, output, api.env(), payload)
-        code = child.wait()
-        if code == process.TIMEOUT_CODE or (deadline is not None and time.monotonic() >= deadline):
-            raise TimeoutError(method)
-        if code:
-            raise RuntimeError("agent hook failed")
-        output.seek(0)
-        reply = json.load(output)
+    payload = {"instance": context(inst), "args": args}
+    reply = process.guarded_json(api, argv, payload, 60, deadline)
     if "error" in reply:
         raise RuntimeError(reply["error"])
     return reply
+
+
+def launch_worker(inst, model, session, ready):
+    """Stay in the client's process group or Windows job until the CLI exits."""
+    adapter = adapters.load(inst)
+    events = []
+    inst.update(_spawn=partial(process.spawn, contained=True), _started=lambda proc: None,
+                _event=lambda name, **fields: events.append([name, fields]))
+    job = inst["_call"]
+    if session:
+        proc, native = adapter.resume(inst, model, session, job.get("message") or "")
+    else:
+        proc, native = adapter.start(inst, model, job)
+    temp = Path(ready).with_suffix(".tmp")
+    temp.write_text(json.dumps({"native": native, "events": events}), encoding="utf-8")
+    temp.replace(ready)
+    return proc.wait()
+
+
+def launch(inst, model, session, ready, deadline):
+    """Bound even the time before an adapter returns its first Popen."""
+    api = inst["_api"]
+    payload = {"instance": context(inst), "args": [model, session, str(ready)]}
+    argv = api.command("agents", "hook", ["launch"])
+    proc = process.spawn(argv, api.project.root, subprocess.DEVNULL, api.env(), json.dumps(payload), inst["_started"])
+    try:
+        while not ready.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("agent launch timed out")
+            if proc.poll() is not None and not ready.exists():
+                raise RuntimeError("adapter did not launch")
+            time.sleep(.01)
+        result = json.loads(ready.read_bytes())
+        for event, fields in result["events"]:
+            inst["_event"](event, **fields)
+        return proc, result["native"]
+    except BaseException:
+        process.stop(proc)
+        raise
+    finally:
+        ready.unlink(missing_ok=True)
+        ready.with_suffix(".tmp").unlink(missing_ok=True)

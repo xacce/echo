@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -90,6 +91,10 @@ class Admission:
     native: str | None
     incoming: bool = False
 
+    @property
+    def candidate(self):
+        return self.choice.candidates[tuple(self.answer["chosen"])]
+
 
 def earliest(*times):
     return min((value for value in times if value), key=selection.timestamp, default=None)
@@ -100,8 +105,29 @@ class Invocation:
     def __init__(self, channel, job, session, result):
         self.channel, self.job, self.session, self.result = channel, job, session, result
         self.skipped = set()
+        self.network_until = {}
+        self.leases = ExitStack()
+        self.active = None
         self.redirect = self.grant = self.target = self.transfer = self.wait_until = None
-        channel.deadline = self.deadline = time.monotonic() + job["timeout"] if job.get("timeout") else None
+        self.deadline = channel.deadline
+
+    def own(self, answer):
+        # Admission has already swapped leases in the store. Start protecting
+        # the new key before publication, cleanup or any other fallible work.
+        previous, self.leases = self.leases, ExitStack()
+        self.active = answer["key"]
+        try:
+            self.leases.enter_context(self.channel.lease(self.active))
+        except BaseException:
+            self.channel.send("close", key=self.active)
+            raise
+        finally:
+            previous.close()
+
+    def accepted(self, name):
+        self.transfer.commit()
+        self.skipped = {name}
+        self.wait_until = None
 
     def earliest_wait(self, available):
         return earliest(self.wait_until, available)
@@ -119,7 +145,11 @@ class Invocation:
 
     def reserve(self, source, key):
         try:
-            choice, answer = decide(self.channel, self.job, source=source, key=key, exclude=self.skipped,
+            now = selection.now()
+            self.network_until = {name: end for name, end in self.network_until.items()
+                                  if selection.timestamp(end) > now}
+            choice, answer = decide(self.channel, self.job, source=source, key=key,
+                                    exclude=self.skipped | self.network_until.keys(),
                                     redirect=None if key else self.redirect, refresh=bool(key and len(self.result["hops"]) > 1))
         except Rejected as exc:
             self.channel.event("reservation_failed", instance=source, reason=str(exc))
@@ -127,7 +157,7 @@ class Invocation:
         self.grant = answer.get("reservation")
         if self.grant:
             self.target = choice
-        return answer.get("free_at")
+        return earliest(answer.get("free_at"), *self.network_until.values())
 
     def recipient(self, key, directory):
         grant = self.grant
@@ -154,13 +184,9 @@ class Invocation:
         else:
             job = self.transfer.clean(job)
         choice, answer = decide(self.channel, job, **claim)
+        self.own(answer)
         if publication and not self.expired():
-            try:
-                self.transfer.publish(directory, choice.candidates[name, model].inst, publication)
-            except OSError as exc:
-                self.transfer.discard()
-                self.channel.event("publication_failed", instance=name, reason=type(exc).__name__)
-                job, sid = self.transfer.clean(job), None
+            self.transfer.publish(directory, choice.candidates[name, model].inst, publication)
         return Admission(choice, answer, job, sid, incoming=True)
 
     def claim(self, source, key):
@@ -176,13 +202,22 @@ class Invocation:
             try:
                 with TemporaryDirectory(dir=self.transfer.root) as directory:
                     admission = self.recipient(key, directory)
-            except Rejected as exc:
-                self.channel.event("target_lost", instance=name, reason=str(exc))
-                self.wait_until = self.earliest_wait(exc.free_at)
-                if name in expired or not self.grant_expired():
+            except (OSError, ValueError, RuntimeError) as exc:
+                reason = str(exc) if isinstance(exc, Rejected) else type(exc).__name__
+                self.channel.event("target_lost", instance=name, reason=reason)
+                self.wait_until = self.earliest_wait(getattr(exc, "free_at", None))
+                if self.active != key:
+                    # Y was admitted but never started. Its incoming lease
+                    # authorizes reselection with the untouched X packet.
+                    source, key = name, self.active
                     self.skipped.add(name)
-                expired.add(name)
-                self.release()
+                    self.transfer.discard()
+                    self.grant = self.target = None
+                else:
+                    if name in expired or not self.grant_expired():
+                        self.skipped.add(name)
+                    expired.add(name)
+                    self.release()
                 continue
             self.grant = self.target = None
             return admission
@@ -192,6 +227,7 @@ class Invocation:
         job, session = self.job, self.session
         choice, answer = decide(self.channel, job, session=session)
         if answer["chosen"]:
+            self.own(answer)
             return Admission(choice, answer, job, session.get("native") if session else None)
         self.wait_until = answer["free_at"]
         if session and job.get("model_tag") and session.get("filters") == selection.filters(job):
@@ -223,7 +259,7 @@ class Invocation:
         choice, answer = item.choice, item.answer
         key = answer["key"]
         name, model = answer["chosen"]
-        inst = choice.candidates[name, model].inst
+        inst = item.candidate.inst
         self.skipped.add(name)
         self.result.update(instance=name, type=inst["type"], model=model, stage="baseline")
         if not self.transfer:
@@ -239,6 +275,9 @@ class Invocation:
                 item.job = dict(item.job, message="Continue the interrupted task from where you left off.")
         run = Supervisor(self, item)
         kind = run.run()
+        if kind == "network":
+            # A CLI init alone cannot reset another instance's retry budget.
+            self.network_until[name] = selection.retry_time(selection.now(), choice.registry.retry_seconds)
         if kind in ("done", "timeout") or not model or (kind == "other" and not self.grant):
             return None
         self.result["stage"] = "handoff"
@@ -264,22 +303,21 @@ class Invocation:
         try:
             item = self.initial()
             while item:
-                with self.channel.lease(item.answer["key"]):
-                    try:
-                        item = self.step(item)
-                    except (Exception, SystemExit) as exc:
-                        result = self.result
-                        result.update(code=result["code"] or 1, error=type(exc).__name__)
-                        failure = item.choice.candidates[tuple(item.answer["chosen"])].inst.get("_failure")
-                        if isinstance(failure, Failure):
-                            result["reason"] = failure.value
-                        elif isinstance(exc, FileNotFoundError):
-                            result["reason"] = "required file or executable unavailable"
-                        elif isinstance(exc, PermissionError):
-                            result["reason"] = "permission denied"
-                        else:
-                            result["reason"] = f"agent {result['stage']} failed"
-                        return
+                try:
+                    item = self.step(item)
+                except (Exception, SystemExit) as exc:
+                    result = self.result
+                    result.update(code=result["code"] or 1, error=type(exc).__name__)
+                    failure = item.candidate.inst.get("_failure")
+                    if isinstance(failure, Failure):
+                        result["reason"] = failure.value
+                    elif isinstance(exc, FileNotFoundError):
+                        result["reason"] = "required file or executable unavailable"
+                    elif isinstance(exc, PermissionError):
+                        result["reason"] = "permission denied"
+                    else:
+                        result["reason"] = f"agent {result['stage']} failed"
+                    return
             if self.result["outcome"] != "done" and not self.result["code"]:
                 self.result["code"] = 1
             self.result.pop("stage", None)
@@ -291,9 +329,14 @@ class Invocation:
                 self.result.update(code=process.TIMEOUT_CODE, outcome="failed", reason="call deadline exceeded")
                 self.result.pop("free_at", None)
                 self.result.pop("reply", None)
-            if self.transfer:
-                self.transfer.discard()
-            self.release()
+            try:
+                self.leases.close()
+            finally:
+                try:
+                    self.release()
+                finally:
+                    if self.transfer:
+                        self.transfer.discard()
 
 
 def call(config, *, api=None):
@@ -318,18 +361,20 @@ def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=F
             pairs = []
             break
         inst.update(_api=api, _call=job, _spawn=process.spawn, _handler=handler, _deadline=deadline)
-    if previous is not None:
-        if session and session.get("account") is not None and session["instance"] in names:
-            refresh |= "adapter" in registry.instances[session["instance"]]
-        interval = registry.poll_seconds
-        if refresh:
-            registry.poll_seconds = 0
-        try:
-            prepared = polling.offline(api, registry, pairs, previous, session, deadline=deadline)
-        finally:
-            registry.poll_seconds = interval
-    else:
-        prepared = polling.prepare(registry, pairs, None, session)
+    if session and session.get("account") is not None and session["instance"] in names:
+        refresh |= "adapter" in registry.instances[session["instance"]]
+    interval = registry.poll_seconds
+    if refresh:
+        registry.poll_seconds = 0
+    try:
+        if deadline is not None:
+            prepared = polling.bounded(api, registry, pairs, previous, session, deadline)
+        elif previous is not None:
+            prepared = polling.offline(api, registry, pairs, previous, session)
+        else:
+            prepared = polling.prepare(registry, pairs, None, session)
+    finally:
+        registry.poll_seconds = interval
     prepared.choice.binding_error = binding_error
     return prepared
 
@@ -370,6 +415,8 @@ def invoke(config, api, caller):
              "unit": caller if job.get("task") is None else None}
     info = {**owner, "call": uuid.uuid4().hex, "session": job.get("session") or uuid.uuid4().hex}
     channel = Channel(api, info)
+    if job.get("timeout"):
+        channel.deadline = time.monotonic() + job["timeout"]
     job["log"] = job.get("log") or str(api.store("logs").path / (info["call"] + ".log"))
     result = {"code": 1, "instance": None, "type": None, "model": None, "session": job.get("session"),
               "log": job["log"], "outcome": "failed", "hops": [], "stage": "registry"}

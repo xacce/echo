@@ -1,7 +1,6 @@
 """Account and quota checks shared by the client and the machine service."""
 import json
 import sys
-import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -81,6 +80,34 @@ def prepare(registry, pairs, previous, session=None):
     return Prepared(choice, previous, updates)
 
 
+def bounded(api, registry, pairs, previous, session, deadline):
+    """Run custom health, account and any due quota check in a single guarded process."""
+    local = [pair for pair in pairs if "adapter" not in registry.instances[pair[0]]]
+    prepared = prepare(registry, local, previous, session)
+    groups = {}
+    for name, model in pairs:
+        if "adapter" in registry.instances[name]:
+            groups.setdefault(name, []).append(model)
+    if not groups:
+        return prepared
+    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        probes = {name: pool.submit(isolated, api, registry, name, registry.poll_seconds, previous,
+                                    models=models, call=registry.instances[name]["_call"], deadline=deadline,
+                                    session=session, identity_only=previous is None, reuse=True)
+                  for name, models in groups.items()}
+        for name, probe in probes.items():
+            try:
+                result = probe.result()
+            except (Exception, SystemExit) as exc:
+                for model in groups[name]:
+                    prepared.choice.candidates[name, model] = selection.Candidate(
+                        name, model, registry.instances[name], f"health failed ({type(exc).__name__})")
+                continue
+            prepared.updates.update(result.updates)
+            prepared.choice.candidates.update(result.choice.candidates)
+    return prepared
+
+
 def offline(api, registry, pairs, previous, session, *, deadline=None):
     """Keep launch context in the caller. Run arbitrary limits hooks in bounded children.
 
@@ -143,34 +170,24 @@ def worker(api, argv):
     request = json.load(sys.stdin)
     registry.instances[name].update(_api=api, _call=request["call"], _spawn=process.spawn)
     pairs = [(name, key) for key in request["models"]]
-    prepared = prepare(registry, pairs or [(name, None)], request["snapshot"])
+    prepared = prepare(registry, pairs or [(name, None)], request["snapshot"], request.get("session"))
     unavailable = [c.model for c in prepared.choice.candidates.values() if c.connection_unavailable]
     print(json.dumps({"facts": prepared.facts(), "updates": list(prepared.updates.items()),
                       "unavailable": unavailable}, allow_nan=False))
 
 
-def isolated(api, registry, name, interval, previous, *, models=None, call=None, deadline=None):
+def isolated(api, registry, name, interval, previous, *, models=None, call=None, deadline=None,
+             session=None, identity_only=False, reuse=False):
     """Bound even non-cooperative adapters, including their child processes."""
     argv = api.command("agents", "probe", [name, registry.version, interval])
     # Offline callers already selected exactly the stale models. Carry the job
     # only on stdin to a local child, never in the command line or broker RPC.
-    snapshot = {k: {name: previous[k][name]} if call is None and name in previous.get(k, {}) else {}
+    snapshot = {k: {name: previous[k][name]} if (call is None or reuse) and name in (previous or {}).get(k, {}) else {}
                 for k in ("limits", "providers")}
-    payload = {"snapshot": snapshot, "call": call or {"tools": True},
+    payload = {"snapshot": None if identity_only else snapshot, "call": call or {"tools": True},
+               "session": session,
                "models": models if models is not None else registry.quota_models(name)}
-    timeout = min(PROBE_TIMEOUT, deadline - time.monotonic()) if deadline is not None else PROBE_TIMEOUT
-    if timeout <= 0:
-        raise TimeoutError("quota probe deadline exceeded")
-    with tempfile.TemporaryFile() as output:
-        proc = process.spawn(process.guarded(argv, timeout), api.project.root, output, api.env(),
-                             json.dumps(payload))
-        code = proc.wait()
-        if code == process.TIMEOUT_CODE:
-            raise TimeoutError("quota probe timed out") from None
-        if code:
-            raise RuntimeError("quota probe failed")
-        output.seek(0)
-        response = json.load(output)
+    response = process.guarded_json(api, argv, payload, PROBE_TIMEOUT, deadline)
     choice = selection.Selection(registry, [], {})
     for row in response["facts"]:
         inst = dict(registry.instances[name], **row["identity"])

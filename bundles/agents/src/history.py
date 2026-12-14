@@ -1,7 +1,8 @@
 """Portable visible turns. Only allow-listed fields cross an adapter boundary."""
 import json
 import uuid
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
+from itertools import islice
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -84,6 +85,26 @@ def export(inst, rows):
     directory.mkdir(parents=True, exist_ok=True)
     return write(directory / (uuid.uuid4().hex + ".jsonl"), rows, inst.get("_output_chars", 16000),
                  inst.get("_invalid"))
+
+
+def signature(row):
+    # Timestamps can be supplied by the normalizer when a CLI omits them.
+    return json.dumps({k: v for k, v in row.items() if k != "at"}, sort_keys=True)
+
+
+def actions(rows):
+    return Counter(signature(row) for row in rows if row.get("role") in ("assistant", "tool_call"))
+
+
+def extends(part, latest, skip):
+    """The same native session must still contain the previously exported turns."""
+    with Path(part).open(encoding="utf-8") as stream:
+        for prior in islice(read(latest), skip, None):
+            if prior["role"] != "note":
+                line = stream.readline()
+                if not line or signature(json.loads(line)) != signature(prior):
+                    return False
+    return True
 
 
 def native_rows(path):

@@ -6,7 +6,7 @@
  "commands": {"call": "cli:call", "batch": "cli:batch", "session": "session:session",
               "journal": "cli:journal", "status": "cli:status", "recover": "cli:recover",
               "registry": "cli:registry", "probe": "polling:worker", "hook": "hooks:worker", "upgrade": "cli:upgrade"},
- "data": {"calls": {"scope": "machine", "kind": "data", "format": 2},
+ "data": {"calls": {"scope": "machine", "kind": "data", "format": 3},
           "logs": {"scope": "clone", "kind": "data", "format": 1}},
  "settings": {
   "machine": ["instances", "models", "poll_seconds", "active_poll_seconds", "reserve_seconds", "retry_seconds",

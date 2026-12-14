@@ -8,6 +8,7 @@ import json
 import secrets
 import socket
 import socketserver
+import time
 
 from . import process
 from .machine import DECISIONS, Rejected
@@ -53,6 +54,15 @@ def discover(root):
 
 
 def exchange(address, request):
+    def remaining(timeout):
+        deadline = request.get("deadline")
+        if deadline is None:
+            return timeout
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise Unavailable("broker request deadline exceeded")
+        return min(timeout, seconds)
+
     try:
         if not isinstance(address, dict):
             address = discover(address)
@@ -63,17 +73,18 @@ def exchange(address, request):
         if not process.running(address):
             raise Unavailable("broker stopped")
         secret = address["secret"]
-        with socket.create_connection((LOCAL, address["port"]), timeout=TIMEOUT) as sock, sock.makefile("rwb") as stream:
+        with socket.create_connection((LOCAL, address["port"]), timeout=remaining(TIMEOUT)) as sock, sock.makefile("rwb") as stream:
             nonce = secrets.token_hex(32)
             send(stream, version=2, nonce=nonce, contract=CONTRACT)
+            sock.settimeout(remaining(TIMEOUT))
             hello = read(stream)
             if not hmac.compare_digest(hello["proof"], proof(secret, "server", nonce)):
                 raise Unavailable("broker authentication failed")
             if hello.get("contract", 2) != CONTRACT:
                 raise Incompatible("incompatible agent broker, update all runners and clients together")
+            sock.settimeout(remaining(TIMEOUT))
             send(stream, proof=proof(secret, "client", hello["nonce"]), request=request)
-            if request["op"] in DECISIONS:
-                sock.settimeout(35)  # Account probes may need a full CLI timeout.
+            sock.settimeout(remaining(35 if request["op"] in DECISIONS else TIMEOUT))
             return read(stream)["answer"]
     except Incompatible:
         raise
@@ -92,13 +103,15 @@ class Handler(socketserver.StreamRequestHandler):
             nonce = secrets.token_hex(32)
             secret = self.server.secret
             send(self.wfile, nonce=nonce, proof=proof(secret, "server", hello["nonce"]), contract=CONTRACT)
-            if hello.get("contract") != CONTRACT:
-                return
             message = read(self.rfile)
             if not hmac.compare_digest(message["proof"], proof(secret, "client", nonce)):
                 return
             request = message["request"]
-            if request["op"] == "ping":
+            # V2 treats EOF as permission to fall back to a local writer.
+            # Authenticate and return its normal error envelope instead.
+            if hello.get("contract", 2) != CONTRACT:
+                answer = {"error": "incompatible agents contracts, update all runners and clients together"}
+            elif request["op"] == "ping":
                 answer = {"pid": self.server.pid}
             else:
                 try:

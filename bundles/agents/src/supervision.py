@@ -14,7 +14,7 @@ class Supervisor:
         self.call, self.channel = call, call.channel
         self.key = answer["key"]
         self.name, model = answer["chosen"]
-        self.candidate = choice.candidates[self.name, model]
+        self.candidate = item.candidate
         self.inst = self.candidate.inst
         self.inst.setdefault("_account", answer["account"])
         self.registry = choice.registry
@@ -24,6 +24,9 @@ class Supervisor:
         self.incoming = item.incoming
         self.confirmed = not item.incoming
         self.expected = item.native if item.incoming else None
+        self.isolated = "adapter" in self.inst and call.deadline is not None
+        self.retry_resume = self.acknowledged = False
+        self.marker = None
         self.reported = self.note_deadline = None
         self.failed_note = False
         self.registered = None
@@ -42,11 +45,32 @@ class Supervisor:
         self.child = proc
         self.channel.send("started", key=self.key, pid=proc.pid, birth=process.birth(proc.pid), pgid=process.group(proc))
 
-    def observe(self):
-        if hasattr(self.adapter, "observed_limits"):
-            return self.adapter.observed_limits(self.inst, self.job["log"])
+    def inspect(self, code=None):
+        log = self.job["log"]
+        adapter = self.adapter
+        if code is None and not any(hasattr(adapter, fn) for fn in ("session_id", "opened", "observed_limits")):
+            return {}
+        if self.isolated:
+            method = "inspect" if code is None else "report"
+            return hooks.run(self.inst, method, self.sid, log, code, deadline=self.call.deadline)["value"]
+        data = {}
+        if code is not None:
+            data["outcome"] = adapter.classify(self.inst, log, code)
+        if hasattr(adapter, "session_id"):
+            data["native"] = adapter.session_id(self.inst, log)
+        sid = self.sid or data.get("native")
+        if sid and hasattr(adapter, "opened"):
+            data["opened"] = adapter.opened(self.inst, sid, log) is True
+        if hasattr(adapter, "observed_limits"):
+            data["observed"] = adapter.observed_limits(self.inst, log)
+        return data
 
-    def due(self):
+    def reply(self):
+        if self.isolated:
+            return hooks.run(self.inst, "reply", self.job["log"], deadline=self.call.deadline)["value"]
+        return self.adapter.reply(self.inst, self.job["log"])
+
+    def due(self, evidence):
         """A connected client reads the broker's decision. Offline it supplies fresh evidence."""
         fields = {}
         snapshot = self.channel.snapshot()
@@ -72,7 +96,7 @@ class Supervisor:
                 size = Path(self.job["log"]).stat().st_size
                 if size != self.last_stream:
                     self.last_stream = size
-                    live = self.observe()
+                    live = evidence.get("observed")
                     if live and live.get("remaining") is not None:
                         fields = {"observed": live}
             except (Exception, SystemExit) as exc:
@@ -94,7 +118,11 @@ class Supervisor:
             self.call.release()
             return False
         path = self.call.transfer.path(".note.md")
-        destination = f"to this file: {path}" if self.job["tools"] else "as your only reply"
+        if self.job["tools"]:
+            destination = f"to this file: {path}"
+        else:
+            self.marker = "HANDOFF-" + uuid.uuid4().hex
+            destination = f"as your only reply. Start with this exact line:\n{self.marker}"
         command = ("Handoff confirmed. Write a handoff note describing progress, next steps and important details "
                    f"{destination}\nThen exit. Do no other work.")
         if not self.notify_unavailable and hasattr(self.adapter, "notify"):
@@ -153,41 +181,45 @@ class Supervisor:
             except subprocess.TimeoutExpired:
                 self.event("note_timeout")
                 self.failed_note = True
-        # A live agent may have ignored notify and continued using tools.
-        # The note is lost, but its timeout does not authorize a torn edit.
-        if self.note_turn:
-            process.stop(proc)
-        else:
-            while proc.poll() is None and not self.call.expired():
-                if self.stop_at_boundary(proc, require_grant=False):
-                    break
-                time.sleep(.25)
-            if proc.poll() is None:
-                process.stop(proc)  # The caller's explicit hard timeout.
+        # A note-only resume has the same file tools as a notified CLI.
+        while proc.poll() is None and not self.call.expired():
+            if self.stop_at_boundary(proc, require_grant=False):
+                break
+            time.sleep(.25)
+        if proc.poll() is None:
+            process.stop(proc)  # Only the caller's hard deadline overrides the boundary.
         return process.TIMEOUT_CODE
 
-    def opened(self, *, completed=False):
+    def opened(self, evidence, *, success=False, inspect_history=False):
+        self.sid = self.sid or evidence.get("native")
         if not self.sid or (self.expected and self.sid != self.expected):
             return False
-        check = getattr(self.adapter, "opened", None)
-        if check is None:
-            # Successful completion is the only evidence for an opaque adapter.
-            return completed and self.reported == self.sid
-        return check(self.inst, self.sid, self.job["log"]) is True
+        if evidence.get("native") and evidence["native"] != self.sid:
+            return False
+        if "opened" in evidence:
+            return evidence["opened"]
+        if self.reported != self.sid:
+            return False
+        return success or (inspect_history and self.call.transfer.progressed(
+            self.inst, self.sid, self.registry.output_chars))
 
     def accept(self):
+        self.acknowledged = True
+        if not self.confirmed:
+            self.call.accepted(self.name)
         self.confirmed = True
         self.registered = self.sid
-        self.call.transfer.published = None
         self.result["session"] = self.channel.info["session"]
-        if self.incoming:
-            self.call.skipped = {self.name}
-            self.call.wait_until = None
 
     def finish_note(self, success):
         if success and not self.failed_note and not self.job["tools"]:
             try:
-                self.note.write_text(self.adapter.reply(self.inst, self.job["log"]), encoding="utf-8")
+                first, _, body = self.reply().partition("\n")
+                if first.strip() == self.marker and body.strip():
+                    self.note.write_text(body.strip(), encoding="utf-8")
+                else:
+                    self.event("note_unacknowledged")
+                    self.failed_note = True
             except (Exception, SystemExit) as exc:
                 self.event("note_failed", reason=type(exc).__name__)
                 success = False
@@ -211,14 +243,15 @@ class Supervisor:
                 break
             except subprocess.TimeoutExpired:
                 pass
-            if not self.sid and hasattr(self.adapter, "session_id"):
-                self.sid = self.adapter.session_id(self.inst, self.job["log"])
-            if self.sid and self.registered != self.sid and self.opened():
-                self.channel.send("confirm", key=self.key, native=self.sid, baseline=self.call.transfer.base,
-                                  archive=self.call.transfer.archive)
-                self.accept()
-            if self.confirmed and not self.call.grant and time.monotonic() >= next_check:
-                if self.due() and proc.poll() is None:
+            if time.monotonic() >= next_check:
+                evidence = self.inspect()
+                due = self.due(evidence) if not self.call.grant else True
+                if not self.acknowledged and self.opened(evidence, inspect_history=due and not self.confirmed):
+                    if self.registered != self.sid:
+                        self.channel.send("confirm", key=self.key, native=self.sid, baseline=self.call.transfer.base,
+                                          archive=self.call.transfer.archive)
+                    self.accept()
+                if due and self.confirmed and not self.call.grant and proc.poll() is None:
                     self.call.reserve(self.name, self.key)
                 next_check = time.monotonic() + min(2, self.registry.active_poll_seconds)
             if self.call.grant and self.request_note(proc):
@@ -229,6 +262,8 @@ class Supervisor:
 
     def launch(self):
         self.child = None
+        self.acknowledged = False
+        self.resuming = self.sid
         job, adapter = self.job, self.adapter
         self.inst["_call"] = job
         self.result.update(log=job["log"], stage="resume" if self.sid else "start")
@@ -239,7 +274,10 @@ class Supervisor:
                 if not self.authorized("resume"):
                     raise ValueError("reservation lost before note resume")
                 self.begin_note()
-            if self.sid:
+            if self.isolated:
+                proc, native = hooks.launch(self.inst, self.model, self.sid, self.call.transfer.path(".ready"),
+                                            self.note_deadline or self.call.deadline)
+            elif self.sid:
                 proc, native = adapter.resume(self.inst, self.model, self.sid, job.get("message") or "")
             else:
                 proc, native = adapter.start(self.inst, self.model, job)
@@ -266,19 +304,19 @@ class Supervisor:
             if attachment := self.inst.pop("_attachment", None):
                 attachment.unlink(missing_ok=True)
         self.result.update(code=code, stage="session")
-        if not self.sid and hasattr(adapter, "session_id"):
-            self.sid = adapter.session_id(self.inst, job["log"])
         return code
 
     def classify(self, code):
         self.result["stage"] = "classify"
+        evidence = {}
         try:
-            outcome = self.adapter.classify(self.inst, self.job["log"], code)
+            evidence = self.inspect(code)
+            outcome = evidence["outcome"]
             if isinstance(outcome, str):
                 outcome = {"kind": outcome}
             if outcome["kind"] not in ("other", "network", "limit"):
                 raise ValueError("invalid adapter classification")
-            observed = self.observe()
+            observed = evidence.get("observed")
         except (Exception, SystemExit) as exc:
             if not self.note:
                 raise
@@ -289,12 +327,23 @@ class Supervisor:
             observed = {**(observed or {}), "remaining": 0, "source": "exit",
                         "resets_at": (observed or {}).get("resets_at") or outcome.get("resets_at")}
         success = code == 0 and kind == "other" and not outcome.get("failed")
-        if not self.confirmed and success:
-            if self.opened(completed=True):
+        if not self.note and not self.acknowledged:
+            if self.opened(evidence, success=success, inspect_history=(
+                    not self.confirmed or kind == "network" or self.retry_resume)):
                 self.accept()
-            else:
+            elif not self.confirmed and success:
                 success = False
                 self.event("unconfirmed_session", reason="missing or mismatched native session")
+        if kind == "network" and not self.acknowledged and not self.resuming:
+            self.sid = None  # The locally allocated id may not exist at all.
+        if self.note and (self.note_turn or not self.note_command):
+            self.finish_note(success)
+            if success and not self.note and not self.note_turn:
+                # A normal answer racing a live notification still completes the task.
+                self.call.release()
+            else:
+                self.failed_note = not self.note
+                success = False
         transfer = self.call.transfer
         self.channel.send("exit", key=self.key, code=code, native=self.sid, baseline=transfer.base,
                           provisional=not self.confirmed, interrupted=kind in ("network", "limit"),
@@ -302,10 +351,11 @@ class Supervisor:
         if self.confirmed and (self.sid or kind in ("network", "limit")):
             self.result["session"] = self.channel.info["session"]
         done = success and not self.note
-        if done and self.model and self.sid:
+        checkpoint = done or (kind == "other" and self.incoming and self.acknowledged and not self.note)
+        if checkpoint and self.model and self.sid:
             transfer.capture(self.inst, self.adapter, self.sid, None, self.registry.output_chars)
         answer = self.channel.send("finish", key=self.key, kind=kind, observed=observed, success=done,
-                                   archive=transfer.archive if done else None)
+                                   archive=transfer.archive if checkpoint else None)
         if self.confirmed:
             self.call.wait_until = answer["source_free_at"]
         else:
@@ -332,7 +382,7 @@ class Supervisor:
                     self.event("note_failed", reason=type(exc).__name__)
                     self.finish_note(False)
                     return "handoff"
-                if self.confirmed or self.result["stage"] not in ("start", "resume"):
+                if (self.confirmed and not self.retry_resume) or self.result["stage"] not in ("start", "resume"):
                     raise
                 self.event("launch_failed", reason=type(exc).__name__)
                 kind, success, code = "other", False, 1
@@ -340,13 +390,14 @@ class Supervisor:
                 self.note_turn = True
                 self.restart(dict(self.job, message=self.note_command), "handoff note")
                 continue
-            if self.note:
-                self.finish_note(success)
+            if self.note_turn or self.note or (self.failed_note and not success):
+                if self.note_command and not self.note_turn:
+                    self.finish_note(False)
                 return "handoff"
             if success:
                 if not self.job["tools"]:
                     self.result["stage"] = "reply"
-                    self.result["reply"] = self.adapter.reply(self.inst, self.job["log"])
+                    self.result["reply"] = self.reply()
                 self.result.update(outcome="done", code=0)
                 return "done"
             if code == process.TIMEOUT_CODE:
@@ -355,7 +406,19 @@ class Supervisor:
                 kind = "other"  # Never retry a resume on a different native session.
             if kind == "network" and retries and self.model:
                 retries -= 1
-                self.restart(self.job, "network")
+                job = self.job
+                if self.acknowledged:
+                    self.retry_resume = True
+                    job = dict(job, message="The connection was interrupted. Inspect the session and working copy, "
+                               "then continue the accepted request without repeating completed steps.")
+                self.restart(job, "network")
+                continue
+            if kind == "other" and self.retry_resume and not self.acknowledged:
+                self.retry_resume = False
+                packet = self.call.transfer
+                packet.capture(self.inst, self.adapter, self.resuming, None, self.registry.output_chars)
+                self.sid = self.expected = None
+                self.restart(packet.clean(self.job), "network continuation refused")
                 continue
             if not self.confirmed:
                 self.call.transfer.discard()

@@ -21,7 +21,8 @@ class Channel:
         self.local = None
         self.address = None
         self.failure = self.deadline = None
-        self.leased = self.incompatible = False
+        self.leased = 0
+        self.incompatible = False
         try:
             self.address = transport.discover(self.root)
         except transport.Unavailable as exc:
@@ -42,7 +43,7 @@ class Channel:
             address = transport.discover(self.root)
             if not isinstance(address, dict) or not address.get("pid"):
                 return
-            pong = transport.exchange(address, {"op": "ping"})
+            pong = transport.exchange(address, {"op": "ping", "deadline": self.deadline})
         except transport.Incompatible as exc:
             self.drain(exc)
             return
@@ -67,7 +68,7 @@ class Channel:
             return self.local.snapshot() if self.local else None
 
     def send(self, op, *, prepared=None, **fields):
-        request = {"op": op, "info": self.info, "contract": CONTRACT, **fields}
+        request = {"op": op, "info": self.info, "contract": CONTRACT, "deadline": self.deadline, **fields}
         # A renewal must not switch transports under another message.
         with self.lock:
             self.reconnect()
@@ -121,7 +122,7 @@ class Channel:
         answer = self.send(op, prepared=prepared, id=uuid.uuid4().hex,
                            until=selection.retry_time(selection.now(), 60),
                            client={"pid": pid, "birth": process.birth(pid)}, key=key,
-                           checking=checking, deadline=self.deadline, settings=prepared.registry.settings_id,
+                           checking=checking, settings=prepared.registry.settings_id,
                            version=prepared.registry.version, facts=prepared.facts(),
                            filters=selection.filters(job), source=source, reservation=reservation,
                            resume=session["call"] if session else None, redirect=redirect,
@@ -140,7 +141,7 @@ class Channel:
 
     @contextmanager
     def lease(self, key):
-        self.leased = True
+        self.leased += 1
         stop = threading.Event()
         worker = threading.Thread(target=self.renew, args=(key, stop), daemon=True)
         worker.start()
@@ -150,4 +151,4 @@ class Channel:
             stop.set()
             worker.join()
             self.send("close", key=key)
-            self.leased = False
+            self.leased -= 1

@@ -61,7 +61,7 @@ class Machine:
         try:
             self.store = api.store("calls")
         except api.EchoError as exc:
-            if "is format 1," in str(exc):
+            if any(f"is format {version}," in str(exc) for version in (1, 2)):
                 raise api.EchoError(
                     "finish or recover outstanding calls with the old set and let reservations expire, "
                     "then stop all runners and clients sharing ECHO_HOME, upgrade every project and "
@@ -146,6 +146,8 @@ class Machine:
         record = json.loads(path.read_text(encoding="utf-8"))
         if any(record.get(k) != v for k, v in owner.items()):
             raise Rejected("session belongs to a different project, task or unit")
+        # Format 1 only supported local sessions and did not store host.
+        record.setdefault("host", "local")
         return record
 
     def save_session(self, info, inst, sid, base, *, filters=None, interrupted=False, state=None, archive=None):

@@ -1,5 +1,7 @@
 """Starting, identifying and stopping local child processes without a daemon."""
+import json
 import os
+import tempfile
 import signal
 import subprocess
 import sys
@@ -32,13 +34,13 @@ def worktree(api, cwd, *, strict=True):
     return None
 
 
-def spawn(argv, cwd, out, env, stdin, started=None):
-    if started and os.name == "nt":
+def spawn(argv, cwd, out, env, stdin, started=None, *, contained=False):
+    if started and not contained and os.name == "nt":
         argv = [sys.executable, "-I", str(Path(__file__).with_name("windows_job.py")), *argv]
     proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
                             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,
-                            encoding="utf-8", errors="replace", start_new_session=os.name != "nt")
-    if os.name != "nt":
+                            encoding="utf-8", errors="replace", start_new_session=not contained and os.name != "nt")
+    if not contained and os.name != "nt":
         proc.echo_group = proc.pid
     if started:
         try:
@@ -194,6 +196,25 @@ def stop(proc):
         except ProcessLookupError:
             pass
     proc.wait()
+
+
+def guarded_json(api, argv, payload, timeout, deadline):
+    """Run a bounded request and refuse results delivered after the caller's deadline."""
+    end = time.monotonic() + timeout
+    if deadline is not None:
+        end = min(end, deadline)
+    with tempfile.TemporaryFile() as output:
+        seconds = end - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError("agent operation expired")
+        proc = spawn(guarded(argv, seconds), api.project.root, output, api.env(), json.dumps(payload))
+        code = proc.wait()
+        if code == TIMEOUT_CODE or time.monotonic() >= end:
+            raise TimeoutError("agent operation timed out")
+        if code:
+            raise RuntimeError("agent operation failed")
+        output.seek(0)
+        return json.load(output)
 
 
 def guarded(argv, seconds):

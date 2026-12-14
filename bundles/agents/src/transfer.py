@@ -1,5 +1,6 @@
 """Clone-private recovery files. The broker only needs their names."""
 import shutil
+from collections import Counter
 import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -38,6 +39,21 @@ class Transfer:
     def path(self, suffix):
         return self.root / (uuid.uuid4().hex + suffix)
 
+    def progressed(self, inst, sid, limit):
+        """For adapters without opened, require new work in the exported native transcript."""
+        with TemporaryDirectory(dir=self.root) as directory:
+            try:
+                reply = hooks.run(dict(inst, _history_dir=directory, _output_chars=limit),
+                                  "export", sid, deadline=self.deadline)
+                current = history.actions(history.read(reply["value"]))
+                prior = self.archive.get("latest")
+                if prior and not self.archive.get("prefix"):
+                    current -= history.actions(history.read(prior))
+                return bool(current)
+            except (Exception, SystemExit) as exc:
+                self.channel.event("progress_unavailable", instance=inst["name"], reason=type(exc).__name__)
+                return False
+
     def capture(self, inst, adapter, sid, note, limit):
         """Keep a checkpoint of this native session plus any prefix outside it."""
         self.source, self.native = (inst, sid) if adapter else (None, None)
@@ -62,33 +78,50 @@ class Transfer:
                 history.write(part, history.read(reply["value"], invalid=invalid), limit, invalid)
                 if not part.stat().st_size:
                     raise ValueError("empty transcript")
-                fresh = True
-                complete = not prefix or self.archive.get("prefix_complete", True)
+                fresh = not bad
+                if fresh and latest and self.archive.get("native") == sid:
+                    fresh = history.extends(part, latest, self.archive.get("prefix_rows", 0))
+                complete = fresh and (not prefix or self.archive.get("prefix_complete", True))
             except (Exception, SystemExit) as exc:
+                fresh = False
                 self.channel.event("export_failed", instance=inst["name"], reason=type(exc).__name__)
 
+            prefix_rows = 0
+
             def rows():
-                nonlocal complete
+                nonlocal complete, prefix_rows
                 prior = prefix if fresh else latest or prefix
+                previous = Counter()
                 if prior:
                     try:
-                        yield from history.read(prior, invalid=invalid)
+                        for row in history.read(prior, invalid=invalid):
+                            if not fresh:
+                                previous[history.signature(row)] += 1
+                            prefix_rows += 1
+                            yield row
                     except OSError:
                         complete = False
                         self.channel.event("history_unavailable", instance=inst["name"], reason="checkpoint lost")
                 if part.exists():
-                    yield from history.read(part)
+                    for row in history.read(part):
+                        key = history.signature(row)
+                        if previous[key]:
+                            previous[key] -= 1
+                        else:
+                            yield row
                 if content := read(note):
                     yield {"role": "note", "text": content}
 
             history.write(output, rows(), limit, invalid)
+            complete = complete and not bad
         self.files = {"history": str(output), "note": str(note) if read(note) else None, "complete": complete}
         if not complete:
             self.channel.event("history_unavailable", instance=inst["name"], reason="incomplete source export",
                                checkpoint=latest or prefix)
         self.channel.event("export", instance=inst["name"], path=str(output), skipped=bad,
                            note=bool(self.files["note"]), complete=complete)
-        self.archive.update(latest=str(output), complete=complete)
+        self.archive.update(latest=str(output), complete=complete, native=sid,
+                            prefix_rows=prefix_rows if fresh else self.archive.get("prefix_rows", 0))
 
     def receiving(self, imported):
         # A native reader already contains the transferred turns. A clean session
@@ -136,6 +169,10 @@ class Transfer:
         with (Path(directory) / "native.jsonl").open("rb") as source, path.open("xb") as target:
             self.published = path
             shutil.copyfileobj(source, target)
+
+    def commit(self):
+        """The confirmed session now owns the published file."""
+        self.published = None
 
     def discard(self):
         if self.published:

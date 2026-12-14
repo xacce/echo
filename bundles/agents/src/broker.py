@@ -109,7 +109,8 @@ class Poller:
                 continue
             if hasattr(adapter, "model_account"):
                 with self.lock:
-                    providers = self.providers.get((registry.version, name))
+                    key = registry.version, name
+                    providers = None if key in self.failures else self.providers.get(key)
             else:
                 providers = {None}
             if not providers or any(selection.due(selection.Candidate(name, None, inst, "", provider).current(state),

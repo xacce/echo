@@ -7,7 +7,7 @@ from collections import deque
 from pathlib import Path
 
 from . import process, selection
-from .registry import CONTRACT, revision
+from .registry import CONTRACT, digest, revision
 
 LEASE_SECONDS = 90
 
@@ -251,7 +251,7 @@ class Machine:
         saved = state["pending"].get(key)
         if not saved:
             return None
-        if saved["info"] != request["info"] or saved["op"] != request["op"]:
+        if saved.get("fingerprint") != digest(request):
             return {"error": "broker request id reused"}
         answer = saved["answer"]
         grant = answer.get("reservation")
@@ -291,6 +291,7 @@ class Machine:
             changed = self.prune(state, when)
             answer = self.receipt(state, request, when)
             if answer is None:
+                fingerprint = digest(request)
                 if not registry or registry.version != revision(self.api):
                     answer = {"retry": True}
                 elif registry.version != request["version"]:
@@ -301,10 +302,10 @@ class Machine:
                 else:
                     if prepared:
                         prepared.merge(state, when)
-                        request["facts"] = prepared.facts()
+                        request = dict(request, facts=prepared.facts())
                     answer = self._decide(state, request, registry, problems, when, broker)
                 state["pending"][request["id"]] = {"until": request["until"], "answer": answer,
-                                                  "info": request["info"], "op": request["op"]}
+                                                  "fingerprint": fingerprint}
                 changed = True
             if changed:
                 self.save(state)
@@ -369,7 +370,7 @@ class Machine:
     def _decide(self, state, request, registry, problems, when, broker):
         info, key = request["info"], request["id"]
         reserve = request["op"] != "admit"
-        request["filters"] = selection.filters(request["filters"])
+        request = dict(request, filters=selection.filters(request["filters"]))
         if request["op"] == "reserve":
             if any(a["session"] == info["session"] for a in state["active"].values()):
                 raise Rejected("a live session must request handoff through its lease")

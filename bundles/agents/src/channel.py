@@ -55,6 +55,10 @@ class Channel:
         # A renewal must not switch transports under another message.
         with self.lock:
             self.reconnect()
+            if not self.local and prepared and prepared.previous is not None:
+                # The leader appeared during offline preparation. Drop local quota
+                # observations (including failures) and send only fresh identity checks.
+                return {"retry": True}
             answer = self.exchange(request, prepared)
         if "error" in answer:
             raise Rejected(answer["error"])

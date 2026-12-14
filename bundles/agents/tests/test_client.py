@@ -642,6 +642,8 @@ def start(inst, model, call):
 
                 def delayed(address, request):
                     reply = machine.decide(request, broker=123)
+                    altered = dict(request, filters=dict(request["filters"], tools=True))
+                    self.assertIn("id reused", machine.decide(altered)["error"])
                     grants.append(reply["reservation"])
                     clock.return_value += timedelta(seconds=3)
                     grants.append(client.decide(rival, job, source="x")[1]["reservation"])
@@ -1155,6 +1157,24 @@ def start(inst, model, call):
         decisions = [e["broker"] for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
         self.assertEqual(decisions, [first.pid, second.pid])
         self.assertFalse(self.state()["active"])
+
+    def test_broker_appearing_during_local_preparation_discards_failed_local_poll(self):
+        job = dict(client.normalize(self.job, self.p.root), log=str(self.p.root / "agent.log"))
+        info = {"call": "a", "task": 7, "unit": None, "session": "a", "project": str(self.api.project.common_dir)}
+        channel = client.Channel(self.api, info)
+        registry = client.Registry(self.api)
+        with mock.patch.object(registry.adapters["x"], "limits", side_effect=RuntimeError):
+            stale = client.prepare(self.api, registry, job, channel.snapshot())
+        self.assertIn("limits failed", stale.choice.candidates["x", "m"].problem)
+        first = self.service(self.p)
+        self.until(lambda: self.holder() == first.pid and len(self.state()["limits"]) == 2
+                   and time.monotonic() >= channel.discover_after)
+        self.assertTrue(channel.decide("admit", stale, job)["retry"])
+        self.assertFalse(self.state()["active"])
+        _, admitted = client.decide(channel, job)
+        with channel.lease(admitted["key"]):
+            self.assertEqual(admitted["chosen"], ["x", "m"])
+            self.assertIsNone(channel.local)
 
     def test_new_leader_schedules_from_original_measurement_for_active_and_idle_instances(self):
         self.settings["active_poll_seconds"] = 60

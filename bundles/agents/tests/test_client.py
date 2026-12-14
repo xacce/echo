@@ -1407,13 +1407,17 @@ def resume(inst, model, session, message):
 
 
 def opened(inst, session, log):
-    return session != "z-import"
+    # Confirm the mismatched id, but neither a failed clean start on Y
+    # nor the zero-exit resume without evidence on Z.
+    return session in {"x-id", "wrong", "z-id"}
 """)
         result = self.invoke()
         self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "z"]))
         self.assertEqual([r[0] for r in self.rows if r[1] == "start"], ["x", "y", "z"])
         self.assertEqual([e["instance"] for e in self.events if e["event"] == "unconfirmed_session"], ["y", "z"])
-        self.assertEqual(self.machine.session(result["session"], {})["native"], "z-id")
+        saved = self.machine.session(result["session"], {})
+        self.assertEqual(saved["native"], "z-id")
+        self.assertEqual([(h["from"], h["to"]) for h in saved["history"]], [("x", "z")])
 
     def test_rebound_source_uses_last_checkpoint_and_never_reads_new_home(self):
         self.configure({"x": {}, "y": {}})
@@ -1506,6 +1510,26 @@ def export(inst, session):
             self.assertEqual(message.count(text), 1)
         self.assertFalse(self.machine.session(first["session"], {})["archive"]["complete"])
 
+    def test_session_binding_during_reservation_shares_the_live_source_deadline(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+import os
+def session_binding(inst):
+    assert "_call" not in inst
+    root = Path(inst["home"]).parent
+    if inst["name"] == "y" and (root / "source.pid").exists():
+        (root / "binding.pid").write_text(str(os.getpid()))
+        time.sleep(20)
+        (root / "escaped").touch()
+    return inst["name"]
+""")
+        self.p.write("worker.py", "import os\nfrom pathlib import Path\n"
+                     'Path("source.pid").write_text(str(os.getpid()))\n' + WORKER)
+        result = self.invoke(timeout=4)
+        self.assertEqual((result["code"], result["outcome"]), (client.process.TIMEOUT_CODE, "failed"))
+        self.assertFalse((self.p.root / "escaped").exists())
+        for path in ("binding.pid", "source.pid"):
+            self.assertIsNone(client.process.birth(int((self.p.root / path).read_text())))
+
     def test_blocking_health_during_reservation_does_not_leave_the_source_running(self):
         self.configure({"x": {"live": True}, "y": {}}, extra="""
 import os
@@ -1578,6 +1602,67 @@ def import_(inst, history):
         self.assertEqual(self.machine.session(first["session"], {})["instance"], "x")
         self.assertNotIn("free_at", result)
 
+    def test_note_deadline_stops_a_stuck_resume_before_launch_without_a_call_timeout(self):
+        self.check_stuck_note_launch(None)
+
+    def test_note_deadline_precedes_a_long_call_timeout_during_resume(self):
+        self.check_stuck_note_launch(30)
+
+    def check_stuck_note_launch(self, timeout):
+        self.configure({"x": {"live": True}, "y": {}}, note_seconds=2, extra="""
+import os
+original = resume
+def resume(inst, model, session, message):
+    if inst["name"] == "x":
+        root = Path(inst["home"]).parent
+        (root / "host.pid").write_text(str(os.getpid()))
+        Path(message.split("file: ")[1].splitlines()[0]).write_text("partial note")
+        time.sleep(15)
+        (root / "late").touch()
+    return original(inst, model, session, message)
+""")
+        result = self.invoke(timeout=timeout)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertFalse((self.p.root / "late").exists())
+        self.assertIsNone(client.process.birth(int((self.p.root / "host.pid").read_text())))
+        self.assertIn("interrupted", self.rows[-1][-1])
+        self.assertIn("note_timeout", [e["event"] for e in self.events])
+        self.assert_partial_note_discarded()
+
+    def test_resume_hung_after_spawn_waits_for_the_running_tool(self):
+        self.configure({"x": {"live": True, "note_limit": True}, "y": {}}, note_seconds=2, extra="""
+original = resume
+def resume(inst, model, session, message):
+    child = original(inst, model, session, message)
+    if inst["name"] == "x":
+        time.sleep(20)
+    return child
+
+
+def safe_point(inst, session):
+    root = Path(inst["home"]).parent
+    if (root / "editing").exists():
+        (root / "observed_busy").touch()
+        return False
+    return True
+""")
+        self.p.write("worker.py", WORKER + """
+if mode == "note":
+    Path("editing").touch()
+    with Path("tracked").open("w") as out:
+        out.write("start")
+        out.flush()
+        while not Path("observed_busy").exists():
+            time.sleep(.025)
+        out.write(" finish")
+    Path("editing").unlink()
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertIn("note_timeout", [e["event"] for e in self.events])
+        self.assertEqual((self.p.root / "tracked").read_text(), "start finish")
+        self.assert_partial_note_discarded()
+
     def test_note_resume_finishes_a_busy_tool_even_after_the_note_deadline(self):
         self.configure({"x": {"live": True, "note_limit": True}, "y": {}}, note_seconds=2, extra="""
 real_safe = safe_point
@@ -1617,6 +1702,43 @@ def notify(inst, session, command):
         self.assertIn("HANDOFF-", self.rows[-1][-1])
         self.assertIn("note_unacknowledged", [e["event"] for e in self.events])
         self.assertFalse(any(row[0] == "y" for row in self.rows))
+
+    def test_transient_opened_error_does_not_cut_a_tool_write_or_hide_final_progress(self):
+        self.configure({"x": {"classification": "limit"}, "y": {"classification": "limit"}, "z": {}}, extra="""
+def opened(inst, session, log):
+    if inst["name"] == "y":
+        root = Path(inst["home"]).parent
+        if not (root / "observed").exists():
+            (root / "observed").touch()
+            raise OSError("transient read failure")
+        return (root / "saved").exists()
+    return True
+
+
+original = export
+def export(inst, session):
+    path = original(inst, session)
+    if inst["name"] == "y":
+        with path.open("a") as out:
+            print(json.dumps({"role": "assistant", "text": path.with_name("tracked").read_text()}), file=out)
+    return path
+""")
+        self.p.write("worker.py", WORKER + """
+if name == "y":
+    Path("x.json").write_text('{"limits":{"remaining":0}}')
+    with Path("tracked").open("w") as out:
+        out.write("start")
+        out.flush()
+        while not Path("observed").exists():
+            time.sleep(.025)
+        out.write(" finish")
+    Path("saved").touch()
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "z"]))
+        self.assertEqual([e["instance"] for e in self.events if e["event"] == "observation_failed"], ["y"])
+        self.assertEqual(self.rows[-2][:2], ["z", "import"])
+        self.assertEqual(self.rows[-2][-1][-1]["text"], "start finish")
 
     def test_fast_opened_limit_exports_the_recipient_work_to_the_next_agent(self):
         self.check_opened_failure("limit", False)
@@ -1855,6 +1977,32 @@ def safe_point(inst, session):
         self.assertEqual(saved["native"], "y-import")
         self.assertEqual(Path(result["log"]).read_text().strip(), "resume")
 
+    def test_clean_recovery_shows_a_preexisting_edit_reverted_by_x(self):
+        self.configure({"x": {"classification": "limit"}, "y": {"clean": True}})
+        self.p.write("tracked", "preexisting")
+        self.p.write("worker.py", WORKER.replace("work in progress", "baseline"))
+        result = self.invoke()
+        self.assertEqual(result["outcome"], "done")
+        initial, current = self.rows[-1][-1].split("Git diff from initial HEAD:")
+        self.assertIn("+preexisting", initial)
+        self.assertIn("-baseline", initial)
+        self.assertEqual(current.strip(), "(no tracked changes)")
+
+    def test_clean_recovery_does_not_apply_the_old_head_to_another_worktree(self):
+        self.configure({"x": {}, "y": {"clean": True}})
+        first = self.invoke()
+        other = self.p.tmp / "other-tree"
+        self.p.git("init", str(other))
+        (other / "worker.py").write_text(WORKER)
+        for name in ("x", "y"):
+            (other / (name + ".json")).write_text("{}")
+        self.p.write("x.json", '{"classification":"limit","limits":{"remaining":0.9}}')
+        result = self.invoke(session=first["session"], cwd=str(other))
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertIn("Different working copy", self.rows[-1][-1])
+        self.assertNotIn("Git diff from initial HEAD", self.rows[-1][-1])
+        self.assertIn("worktree_changed", [e["event"] for e in self.events])
+
     def test_live_notify_and_failed_import_recover_original_input_history_and_diff(self):
         self.configure({"x": {"live": True}, "y": {"reject": True}}, extra="""
 def notify(inst, session, text):
@@ -1930,7 +2078,12 @@ def opened(inst, session, log):
         self.configure({"x": {"live": True}, "y": {"lost_quota": True}}, poll_seconds=1)
         first = self.invoke()
         self.assertEqual((first["outcome"], first["hops"]), ("limited_wait", ["x"]))
-        self.assertEqual(self.machine.session(first["session"], {})["instance"], "x")
+        saved = self.machine.session(first["session"], {})
+        self.assertEqual(saved["instance"], "x")
+        self.assertEqual(Path(saved["transfer"]["note"]).read_text(), "private progress")
+        self.assertEqual(self.machine.snapshot()["limits"]["y"]["remaining"], 0)
+        polls = self.p.root / "y.poll"
+        previous = polls.read_text().splitlines()
         self.p.write("y.json", '{"limits":{"remaining":1}}')
         with mock.patch.object(selection, "now", return_value=selection.now() + timedelta(seconds=2)):
             self.p.write("x.json", '{"limits":{"remaining":0}}')
@@ -1938,6 +2091,7 @@ def opened(inst, session, log):
         self.assertEqual((result["outcome"], result["session"], result["hops"]), ("done", first["session"], ["y"]))
         self.assertIn("private progress", self.rows[-1][-1])
         self.assertIn("next request", self.rows[-1][-1])
+        self.assertGreater(len(polls.read_text().splitlines()), len(previous))
         self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
 
     def test_same_type_migration_keeps_the_native_session_and_skips_import(self):
@@ -2014,6 +2168,71 @@ def export(inst, session):
         self.assertEqual([r[0] for r in self.rows if r[1] == "import"], ["z"])
         self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
         self.assertIn("private progress", self.rows[-1][-1])
+
+    def test_init_then_limit_without_the_command_preserves_the_pending_note(self):
+        self.check_init_then_limit(False)
+
+    def test_short_first_export_after_init_recovers_the_full_packet_with_a_clean_start(self):
+        self.check_init_then_limit(True)
+
+    def check_init_then_limit(self, truncate):
+        self.configure({"x": {"live": True}, "y": {"classification": "limit", "truncate": truncate},
+                        "z": {}}, extra="""
+def opened(inst, session, log):
+    if inst["name"] == "y":
+        Path(inst["home"]).with_name("x.json").write_text('{"limits":{"remaining":0}}')
+    return True
+
+
+original = export
+def export(inst, session):
+    path = original(inst, session)
+    if data(inst).get("truncate"):
+        path.write_text(path.read_text().splitlines()[0])
+    return path
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "z"]))
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+        self.assertIn("private progress", self.rows[-1][-1])
+        exported, = [e for e in self.events if e["event"] == "export" and e["instance"] == "y"]
+        self.assertEqual(exported["complete"], not truncate)
+        self.assertTrue(exported["note"])
+        turns = list(history.read(exported["path"]))
+        self.assertEqual([r["role"] for r in turns], ["user", "tool_result", "note"])
+        self.assertEqual(turns[-1]["text"], "private progress")
+        if truncate:
+            self.assertEqual([r[1] for r in self.rows if r[0] == "z"], ["start"])
+            for text in ("initial input", "+work in progress", exported["path"]):
+                self.assertIn(text, self.rows[-1][-1])
+        else:
+            self.assertEqual(self.rows[-2], ["z", "import", turns])
+            self.assertEqual(self.rows[-1][:3], ["z", "resume", "z-import"])
+        saved = self.machine.session(result["session"], {})
+        self.assertEqual([h["to"] for h in saved["history"]], ["y", "z"])
+
+    def test_persisted_user_command_acknowledges_delivery_of_the_note(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+real_resume = resume
+def resume(inst, model, session, message):
+    if inst["name"] == "y":
+        Path(inst["home"]).with_suffix(".command").write_text(message)
+    return real_resume(inst, model, session, message)
+
+
+real_export = export
+def export(inst, session):
+    path = real_export(inst, session)
+    if inst["name"] == "y":
+        with path.open("a") as out:
+            print(json.dumps({"role": "user", "text": path.with_suffix(".command").read_text()}), file=out)
+    return path
+""")
+        result = self.invoke()
+        self.assertEqual(result["outcome"], "done")
+        archive = self.machine.session(result["session"], {})["archive"]
+        self.assertIsNone(archive["pending_note"])
+        self.assertEqual(Path(archive["latest"]).read_text().count("private progress"), 1)
 
     def test_recipient_hits_limit_at_start_and_next_recipient_gets_the_same_note(self):
         self.configure({"x": {"live": True}, "y": {"classification": "limit"}, "z": {}}, extra="""
@@ -2321,17 +2540,17 @@ def start(inst, model, call):
                 self.until(lambda: self.holder() == second.pid)
                 self.assertFalse(call.done())
                 # The adapter host is a child of this client, never of the broker.
-                owner = self.state()["active"][key]
-                self.assertEqual(owner["client"]["pid"], os.getpid())
-                self.assertEqual(owner["pid"], active["pid"])
-                self.assertTrue(client.process.running(owner))
+                lease = self.state()["active"][key]
+                self.assertEqual(lease["client"]["pid"], os.getpid())
+                self.assertEqual(lease["pid"], active["pid"])
+                self.assertTrue(client.process.running(lease))
                 parent = int((self.p.root / "running").read_text())
                 if os.name == "nt":
                     freeze = module("agents.freeze")
-                    self.assertIn(owner["pid"], freeze.windows_children(os.getpid()))
-                    self.assertIn(parent, freeze.windows_children(owner["pid"]))
+                    self.assertIn(lease["pid"], freeze.windows_children(os.getpid()))
+                    self.assertIn(parent, freeze.windows_children(lease["pid"]))
                 else:
-                    self.assertEqual(os.getpgid(parent), owner["pid"])
+                    self.assertEqual(os.getpgid(parent), lease["pid"])
                 self.assertEqual(self.state()["reservations"]["y"], target)
                 self.until(lambda: self.state()["limits"]["x"]["remaining"] == .9)
                 with self.machine.store.lock(shared=True):
@@ -3027,6 +3246,22 @@ class FakeCLI(TestCase):
         self.assertEqual([first["id"], second["id"]], [one["id"], two["id"]])
         self.assertNotEqual(first["id"], second["id"])
 
+    def test_claude_refuses_interleaved_results_before_publishing_a_native_session(self):
+        rows = [{"role": "user", "text": "read three files"}]
+        for op, key in [("call", "a"), ("call", "b"), ("result", "a"),
+                        ("call", "c"), ("result", "b"), ("result", "c")]:
+            if op == "call":
+                rows.append({"role": "tool_call", "id": key, "tool": "Read", "input": "{}"})
+            else:
+                rows.append({"role": "tool_result", "id": key, "output": key})
+        path = self.p.write("interleaved.jsonl", "".join(json.dumps(row) + "\n" for row in rows))
+        stage = self.p.tmp / "stage"
+        inst = {"home": str(self.p.root), "_call": {"cwd": str(self.p.root)}, "_stage_dir": str(stage)}
+        with self.assertRaisesRegex(ValueError, "immediately follow"):
+            adapters.claude.import_(inst, path)
+        self.assertFalse((stage / "native.jsonl").exists())
+        self.assertFalse((self.p.root / inst["_publication"]).exists())
+
     def test_parallel_native_tool_transcripts_keep_both_results_and_truncation(self):
         # Independent excerpts in CLI record layouts, including reversed completion order.
         claude = """{"type":"user","message":{"role":"user","content":"read two files"}}
@@ -3061,6 +3296,8 @@ class FakeCLI(TestCase):
                 if target is adapters.claude:
                     self.assertEqual([r["type"] for r in records], ["user", "assistant", "user"])
                     self.assertEqual([len(r["message"]["content"]) for r in records], [1, 2, 2])
+                    self.assertEqual([block["id"] for block in records[1]["message"]["content"]], ["a", "b"])
+                    self.assertEqual([block["tool_use_id"] for block in records[2]["message"]["content"]], ["b", "a"])
                 expected.parent.mkdir(parents=True, exist_ok=True)
                 (stage / "native.jsonl").replace(expected)
                 self.assertTrue(target.safe_point(dest, native))

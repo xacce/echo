@@ -39,8 +39,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--staged", action="store_true")
     sub.add_parser("adapter", help="run the adapter's `list` and one `run`; says what breaks the contract").add_argument(
         "name", help="an adapter's name, as tests:adapters gives it")
-    s = sub.add_parser("owners", help="the owner catalog: read it (no ACTION), base, record, bind")
-    s.add_argument("action", nargs="?", choices=("base", "record", "bind"))
+    s = sub.add_parser("owners", help="the owner catalog: read it (no ACTION), base, record, bind, migrate")
+    s.add_argument("action", nargs="?", choices=("base", "record", "bind", "migrate"))
     s.add_argument("--task", type=int)
     s.add_argument("--chain", help="the chain's branch: the base of a record, and the branch of a record from before "
                                    "roots (--root reads records with roots)")
@@ -89,6 +89,8 @@ def run(args, argv: list[str]) -> int:
         return e.cmd_adapter_check(args.name)
     if args.cmd == "owners" and not args.action:
         return e.cmd_owners(args.task, args.chain, args.areas, args.json, roots=args.roots)
+    if args.cmd == "owners" and args.action == "migrate":
+        return e.cmd_owners_migrate()
     if args.cmd == "perma" and args.action == "clear":
         return e.cmd_perma(None, args.action, args.ids, None, False)
     if args.cmd in ("perma", "owners", "lint"):

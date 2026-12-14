@@ -228,6 +228,16 @@ class FlowError(Exception):
     pass
 
 
+def slot_env(cwd: Path) -> dict:
+    """The agent's env of a step run in `cwd`: its slot stays, and the branch the tree is on is named for the
+    hand-in's links (BRANCH_ENV: the work's branch, checked when the hand-in writes its link)."""
+    try:
+        branch = git("branch", "--show-current", cwd=cwd)
+    except (OSError, RuntimeError):  # a folder that is no git tree (a stand-in slot of a unit test)
+        branch = ""
+    return {**KEEP, **({BRANCH_ENV: branch} if branch else {})}
+
+
 def bind(api) -> None:
     """The unit's api for this process: every entry calls it first."""
     global API
@@ -574,7 +584,7 @@ def prepare_work(data: dict) -> dict:
     if isinstance(cwd, str):
         return {"wait": cwd}
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
-    env = {**KEEP, BRANCH_ENV: branch}  # the hand-in's links check the folder and the branch they are written from
+    env = slot_env(cwd)  # the hand-in's links check the folder and the branch they are written from
     if data.get("resume"):
         return {"cwd": str(cwd), "env": env}
     bind_tests(task, cwd)
@@ -1090,7 +1100,8 @@ def prepare_check(data: dict) -> dict:
     cwd = work_folder(work) if work["fields"].get("chain") else None
     if isinstance(cwd, str):
         return {"wait": cwd}
-    return {"input": check_input(task, work), "ttl": SHORT_TTL, **({"cwd": str(cwd)} if cwd else {})}
+    return {"input": check_input(task, work), "ttl": SHORT_TTL,
+            **({"cwd": str(cwd), "env": slot_env(cwd)} if cwd else {})}
 
 
 def accept(work: dict) -> None:
@@ -1154,7 +1165,7 @@ def prepare_end(data: dict) -> dict:
         return {"wait": cwd}
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
     if data.get("resume"):
-        return {"cwd": str(cwd), "env": KEEP}
+        return {"cwd": str(cwd), "env": slot_env(cwd)}
     tid, run = task["id"], f"{CLIENT} tasks"
     budget = float(settings().get("budget_end", BUDGET_END))
     text = (f"Every task of this feature is merged into {chain}. Work only in the folder {cwd} (branch {chain}).\n"
@@ -1169,7 +1180,7 @@ def prepare_end(data: dict) -> dict:
     for s in task["sections"]:
         if s["name"] != "description":
             text += f"\n## {s['name']}\n{s['text'].rstrip()}\n"
-    return {"cwd": str(cwd), "env": KEEP, "input": text}
+    return {"cwd": str(cwd), "env": slot_env(cwd), "input": text}
 
 
 def finish_end(data: dict) -> None:
@@ -1698,8 +1709,8 @@ def prepare_merge(data: dict) -> dict:
     if scripted(task):
         return by_script(task, cwd, lambda cfg: merge_dev_merges(task, cwd, files, cfg))
     if data.get("resume"):
-        return {"cwd": str(cwd), "env": KEEP}
-    return {"cwd": str(cwd), "env": KEEP, "input": merge_input(task, cwd, url, files) + notes(task)}
+        return {"cwd": str(cwd), "env": slot_env(cwd)}
+    return {"cwd": str(cwd), "env": slot_env(cwd), "input": merge_input(task, cwd, url, files) + notes(task)}
 
 
 def retry_merge(tid: int) -> None:
@@ -2517,7 +2528,7 @@ def prepare_release(data: dict) -> dict:
     if retry:  # `matt-flow finish-release`: the finish again, no agent
         return script_session(task, cwd, retry.get("why", "by hand"), 0)
     if data.get("resume"):
-        return {"cwd": str(cwd), "env": KEEP}
+        return {"cwd": str(cwd), "env": slot_env(cwd)}
     conflicts = heal(cwd, dev, staging_branch())
     set_field(task, "start", git("rev-parse", "HEAD", cwd=cwd))
     count = count_tests(cwd)
@@ -2527,7 +2538,7 @@ def prepare_release(data: dict) -> dict:
     for s in task["sections"]:
         if s["name"] != "description":
             text += f"\n## {s['name']}\n{s['text'].rstrip()}\n"
-    return {"cwd": str(cwd), "env": KEEP, "input": text}
+    return {"cwd": str(cwd), "env": slot_env(cwd), "input": text}
 
 
 def finish_release_again(tid: str) -> None:
@@ -3028,7 +3039,7 @@ def prepare_sync(data: dict) -> dict:
     if pending:
         return pending
     if data.get("resume"):
-        return {"cwd": str(cwd), "env": KEEP}
+        return {"cwd": str(cwd), "env": slot_env(cwd)}
     if f.get("dev") is None:  # the first turn: what to merge, and what was red before it (a spawned task has it)
         if has_origin(cwd):
             git("pull", "-q", "--ff-only", "origin", branch, cwd=cwd)  # the merged PRs live on origin
@@ -3042,7 +3053,7 @@ def prepare_sync(data: dict) -> dict:
     if scripted(task):
         folders = [(branch, cwd)] + [(b["branch"], Path(b["folder"])) for b in merge]
         return by_script(task, cwd, lambda cfg: sync_merges(folders, dev, cfg))
-    return {"cwd": str(cwd), "env": KEEP, "input": sync_input(task, root_id, cwd, branch, dev, merge, skip) + notes(task)}
+    return {"cwd": str(cwd), "env": slot_env(cwd), "input": sync_input(task, root_id, cwd, branch, dev, merge, skip) + notes(task)}
 
 
 def sync_input(task: dict, root_id: int, cwd: Path, branch: str, dev: str, merge: list[dict],

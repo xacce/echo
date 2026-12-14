@@ -362,10 +362,17 @@ class Store:
             "SELECT c.root FROM chains c JOIN tasks t ON t.id = c.root "
             f"WHERE t.status NOT IN ({','.join('?' * len(FINISHED))}) ORDER BY c.root", FINISHED)]
 
-    def chain_roots(self, tid: int) -> list[int]:
-        """The chains going that `tid` belongs to: the one it heads and every other one that holds it."""
+    def chain_roots(self, tid: int, live: bool = True) -> list[int]:
+        """The chains `tid` belongs to: the one it heads and every other one that holds it - those going, or with
+        live=False every chain released with a root, closed ones too (the chains table, deps and joined stay
+        recorded, so which released chain a task was in is a fact, not a guess)."""
         self._get(tid)
-        return sorted(root for root in self.live_chains() if tid in self.members(root))
+        roots = self.live_chains() if live else [r[0] for r in self.db.execute("SELECT root FROM chains ORDER BY root")]
+        return sorted(root for root in roots if tid in self.members(root))
+
+    def knows(self, tid: int) -> bool:
+        """Whether this clone's store holds a task of this id (whatever the caller may read)."""
+        return self.db.execute("SELECT 1 FROM tasks WHERE id=?", (tid,)).fetchone() is not None
 
     def chain_branches(self, tid: int) -> list[str]:
         """The branches of the chains the task is labelled for: the label `chain:<name>` names the branch
@@ -376,8 +383,8 @@ class Store:
 
     def work_context(self, tid: int) -> dict:
         """The task as a unit that links something to it at a hand-in reads it, and the payload of `tasks:handed-in`:
-        its id, type, title and status, its areas, the roots of the chains going that hold it (the fact at this moment:
-        a closed chain's membership would be a guess), the branches its `chain:<name>` labels name, its hand-in, and
+        its id, type, title and status, its areas, the roots of every released chain that holds it (closed ones too:
+        the chains table, deps and joined stay recorded), the branches its `chain:<name>` labels name, its hand-in, and
         where the work was: `folder` (the cwd the run was started in, when a run is asking) and `branch` (the branch a
         workflow's prepare env named, BRANCH_ENV). No task field is read: a broken one breaks nothing here."""
         row = self._get(tid)
@@ -386,7 +393,7 @@ class Store:
         folder = run["cwd"] if run is not None and run["task"] == tid and run["cwd"] else None
         return {"id": tid, "type": row["type"], "title": row["title"], "status": row["status"],
                 "areas": q("SELECT area FROM areas WHERE task=? ORDER BY area"),
-                "roots": self.chain_roots(tid),
+                "roots": self.chain_roots(tid, live=False),
                 "chain_branches": self.chain_branches(tid),
                 "folder": folder, "branch": os.environ.get(BRANCH_ENV) or None,
                 "handed_in": self.handed_in(tid)}

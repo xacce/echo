@@ -33,6 +33,11 @@
                             `basis`, `roots` and `commit`
   owners base               every listed test in no catalog file goes into base.json (once, on the dev branch, when
                             the catalog ships; again only for tests that came in without an owner)
+  owners migrate            records from before roots get the roots of every released chain the tasks store says their
+                            task was in (closed ones too) and its areas; `created` stays out (an old test's author is
+                            unknown), a file from before roots keeps its `chain`. A record whose task this clone's
+                            store does not hold is left as it is (named). Not committed: run it once on the dev branch
+                            after the upgrade
   owners record --task N [--area A ...] [--base REF] [--chain C]
                             the tests listed now that are in no catalog file, in a file the branch's own work changed
                             since it left the task's base, and not already in that file at the base (method and class
@@ -185,20 +190,24 @@ agent picked it; nothing writes it yet); `tests` is every id linked, the bases' 
 whose record `created` the id, any record's (a task given a test another made shows that one as its author). A
 hand-in tells the point tasks:handed-in (tasks) the task's work context; the tests unit's handler runs the link with
 it: the tests the adapters list on the task's branch in no catalog file, in a file the branch's own work changed
-since it left its base (--base when given, else the latest merge-base with the task's chain branches - the
-`chain:<name>` labels name `chain/<name>` -, else --chain's branch, else the dev branch; first-parent commits, not
+since it left its base (--base when given, else --chain's branch, else the latest merge-base with the task's chain
+branches - the `chain:<name>` labels name `chain/<name>` -, else the dev branch; a task this clone's store does not
+hold says so on stderr, and a store that cannot be read refuses rather than take the chain for none; first-parent
+commits, not
 what a merge brought in), and not already in that file at the base (its method and, when the id names one, its class
 are looked up as words in the file as it was there: a file absent at the base holds no old test, an old unowned test
 in a file the task edited is not its; nothing of test code is parsed, so a name only in an old comment reads as old)
-are the task's new ones; they go into its file with the creator, the roots of the chains going that held it at that
-hand-in (a closed chain's root stays: the link outlives the chain), its areas and HEAD's commit, which echo commits
-there; it travels with the branch into dev like any change; a new record has roots only (no `chain`). The link is
-written in the work's folder and on its branch only (the context's `folder` and `branch`: its run's cwd, and the
-branch a workflow's prepare env named): a hand-in run elsewhere or on another branch is refused and warns, and the
+are the task's new ones; they go into its file with the creator, the roots of every released chain that held it at
+that hand-in (a closed chain's root stays: the chains table, deps and joined keep it, so a closed chain is found
+too), its areas and HEAD's commit, which echo commits there; it travels with the branch into dev like any change; a
+new record has roots only (no `chain`). The link is written in the work's folder and on its branch only (the context's
+`folder` and `branch`: its run's cwd, and the branch a workflow's prepare env named - both must be there): a hand-in
+run elsewhere, a run that names no folder, a tree on no branch or on another one is refused and warns, and the
 workflow's finish runs the record again in the work's folder (idempotent: a link already made says nothing). A record
-from before roots or areas gains them when a hand-in of that task has them; an old record whose task never hands in
-again (a closed chain or finished task) keeps no roots and is not found by `owners --root` - which chain a closed
-chain's task worked in cannot be told afterwards; its old tests keep no `created` and no author. A hand-in again (the
+from before roots or areas gains them when a hand-in of that task has them; `owners migrate`, run once on the dev
+branch after the upgrade, gives every other old record the roots and areas the tasks store knows (a record whose task
+the clone's store does not hold is left as it is; `created` cannot be restored: an old test's author stays null). A
+hand-in again (the
 finish sent the task back) adds the ids the work made since; the commit and the creator already written stay, so a
 test's author never moves. Any other id in no catalog file (a record that failed, a branch from before the catalog) is
 not this task's: it stays unowned, named in the output (`owners: unowned ...`), until `owners base` takes it. A bound
@@ -231,6 +240,7 @@ import random
 import re
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -599,13 +609,19 @@ def existed_at_base(tests: list[Test], ids: set[str], mb: str) -> set[str]:
 def task_base() -> str | None:
     """Where `--task`'s own tests start: --base when given (BASE_REF; fork_point takes it first); else the chain
     branches of the task this run works on (`ECHO_TASK_SCOPE`'s work context: the branches its `chain:<name>` labels
-    name); else None (the dev branch)."""
+    name - a task this clone's store does not hold says so on stderr and falls back to the dev branch); else None (the
+    dev branch). TestsError when the store cannot be read at all: the base is not guessed then."""
     if BASE_REF:
         return None
     scope = os.environ.get(SCOPE_ENV, "")
     if not scope.isdigit():
         return None
-    started = list((work_context(int(scope)) or {}).get("chain_branches") or [])
+    context = work_context(int(scope))
+    if context is None:
+        print(f"tests: --task: task #{scope} is not in this clone's tasks store: its chain branch is unknown, the base "
+              "is the dev branch (--base names it)", file=sys.stderr)
+        return None
+    started = list(context.get("chain_branches") or [])
     return chain_base(started) if started else None
 
 
@@ -1931,14 +1947,22 @@ def cmd_owners_bind(tests: list[Test], task: int, chain: str | None, ids: list[s
 
 
 def work_context(task: int) -> dict | None:
-    """The task's work context as tasks reads it (its areas, the roots of the chains going that hold it, the branches
-    its `chain:<name>` labels name, where the work is); None when this clone's store does not hold the task (a record
-    written for one it never had) or cannot be read."""
+    """The task's work context as tasks reads it (its areas, the roots of every released chain that holds it, the
+    branches its `chain:<name>` labels name, where the work is). None: this clone's store reads but holds no such task
+    (a record written for one it never had). TestsError: the store cannot be read at all - the task's chain would be
+    unknown then and is never taken for none."""
     try:
-        with Store(API.of("tasks")) as store:
-            return store.work_context(task)
-    except (TaskError, echo_api.EchoError, OSError, ValueError):
-        return None
+        store = Store(API.of("tasks"))
+    except (echo_api.EchoError, OSError, ValueError, sqlite3.Error) as e:
+        raise TestsError(f"the tasks store cannot be read: {e}") from None
+    try:
+        if not store.knows(task):
+            return None
+        return store.work_context(task)
+    except (TaskError, echo_api.EchoError, OSError, ValueError, sqlite3.Error) as e:
+        raise TestsError(f"the tasks store cannot be read: {e}") from None
+    finally:
+        store.close()
 
 
 def cmd_owners(task: int | None, chain: str | None, areas: list[str], as_json: bool, roots=()) -> int:
@@ -1973,27 +1997,66 @@ def cmd_owners_base(tests: list[Test]) -> int:
     return 0
 
 
+def cmd_owners_migrate() -> int:
+    """Records from before roots get the roots of every released chain the tasks store says their task was in (closed
+    ones too) and the task's areas; `created` stays out (who made an old test is not known: its author stays unknown)
+    and a file from before roots keeps its `chain`. A record whose task this clone's store does not hold is left as it
+    is (named); one already holding `roots` is not touched again. Not committed: run on the dev branch once after the
+    upgrade (`owners --root` reads the migrated roots). TestsError when the store cannot be read."""
+    cat = catalog()
+    migrated, left = [], []
+    for stem, rec in sorted(cat.items()):
+        if stem == BASE or "roots" in rec:
+            continue
+        task = rec.get("task")
+        context = work_context(task) if isinstance(task, int) else None
+        if context is None:
+            left.append(stem)
+            continue
+        fixed = links.record(task, rec["tests"], rec.get("created"), rec.get("required") or [],
+                             rec.get("selected") or [], set(rec.get("areas") or []) | set(context.get("areas") or []),
+                             context.get("roots") or [], rec.get("chain"))
+        if fixed != rec:
+            write_owners(stem, fixed)
+            migrated.append(stem)
+    if migrated:
+        print(f"owners: {len(migrated)} record(s) got their roots and areas in {rel(owners_dir())}/; commit it: "
+              + ", ".join(migrated))
+    else:
+        print("owners: nothing to migrate")
+    if left:
+        print(f"owners: {len(left)} record(s) left as they are (their task is not in this clone's tasks store): "
+              + ", ".join(left))
+    return 0
+
+
 def link_owners(tests: list[Test], task: int, context: dict | None = None, areas=(), chain: str | None = None) -> dict:
     """The task's link after this call (a hand-in's, or `owners record`): the tests in no catalog file whose file the
     branch's own work changed since it left the task's base, and that were not already in that file at the base, are
-    the task's new ones (`created` at HEAD's commit); its file gains the roots of the chains going that hold it (a
-    closed chain's root stays: the link outlives it) and its areas. The base is --base when given (nothing else is
-    consulted), else the latest merge-base of HEAD with the task's chain branches (the branches its `chain:<name>`
-    labels name, a task's branch being cut from its chain's), else `chain`'s branch, else the dev branch; one commit,
-    `mb`, is computed once and every rule below measures from it. `context`: the task's work context (the hand-in,
-    `tasks`' `handed-in` point, gives what tasks told it); None: read it - a person's call. Ids in the task's file no
-    longer listed leave it and its bases; the task's tests, and those deleted, leave perma red (the branch carries
-    that into the dev branch only with its merge). Returns {"new", "gone", "cleared", "unowned", "roots", "areas",
-    "written"}: sorted ids, the roots and areas the record gained, whether anything was committed."""
+    the task's new ones (`created` at HEAD's commit); its file gains the roots of every released chain that holds it
+    (closed ones too: the link outlives the chain) and its areas. The base is --base when given (nothing else is
+    consulted), else `chain`'s branch, else the latest merge-base of HEAD with the task's chain branches (the
+    branches its `chain:<name>` labels name, a task's branch being cut from its chain's), else the dev branch; one
+    commit, `mb`, is computed once and every rule below measures from it, and a task this clone's store does not hold
+    says so on stderr. `context`: the task's work context (the hand-in, `tasks`' `handed-in` point, gives what tasks
+    told it); None: read it - a person's call; a store that cannot be read refuses (TestsError) rather than take the
+    chain for none. Ids in the task's file no longer listed leave it and its bases; the task's tests, and those
+    deleted, leave perma red (the branch carries that into the dev branch only with its merge). Returns {"new", "gone",
+    "cleared", "unowned", "roots", "areas", "written"}: sorted ids, the roots and areas the record gained, whether
+    anything was committed."""
     cat = catalog()
     if BASE not in cat:
         raise TestsError(f"no {rel(owners_dir())}/{BASE}.json: every test would be new; run `{CMD} owners base` on "
                          "the dev branch and commit it first")
-    context = (work_context(task) or {}) if context is None else context
-    if BASE_REF:
+    context = work_context(task) if context is None else context
+    if context is None:  # this clone's store holds no such task: its chain is unknown, never taken for none
+        print(f"tests: task #{task} is not in this clone's tasks store: its chain is unknown, the base is the dev "
+              "branch (--base or --chain names it)", file=sys.stderr)
+        context = {}
+    if BASE_REF:  # --base is the base: no chain branch is consulted
         mb = fork_point()
-    else:
-        started = [*(context.get("chain_branches") or []), *([chain] if chain else [])]
+    else:  # --chain names the base; else the branches the task's `chain:<name>` labels name; else the dev branch
+        started = [chain] if chain else list(context.get("chain_branches") or [])
         mb = fork_point(chain_base(started) if started else None)
     if not mb:
         raise TestsError("no base to compare the branch with (--base, the task's chain branch or the dev branch): "
@@ -2068,25 +2131,26 @@ def same_folder(a, b) -> bool:
 
 
 def record_hand_in(context: dict) -> None:
-    """`tasks:handed-in`: the task's work context says who made the tests this hand-in found, the roots of the chains
-    going that hold it, its areas, the branches it is cut from and where the work was (`folder`, `branch`); the owner
-    catalog keeps the link (the branch echoes it into). The link is written in the work's folder and on its branch
-    only: a hand-in run elsewhere (the main checkout, another slot) or on another branch says so and writes nothing -
-    the finish's retry records it in the work's folder. What was linked or left unowned is said in the agent's output;
-    a hand-in that changed nothing says nothing. A set with no test adapter, or a project without the catalog (no
-    base.json: nothing tells a new test from an old one), has nothing to link."""
+    """`tasks:handed-in`: the task's work context says who made the tests this hand-in found, the roots of the
+    released chains that hold it, its areas, the branches it is cut from and where the work was (`folder`, `branch`);
+    the owner catalog keeps the link (the branch echoes it into). The context must name both: a hand-in whose run names
+    no work folder, whose tree is on no branch (a detached HEAD) or on another one, or that runs in a folder other than
+    the work's (the main checkout, another slot) says so and writes nothing - the finish's retry records it in the
+    work's folder. What was linked or left unowned is said in the agent's output; a hand-in that changed nothing says
+    nothing. A set with no test adapter, or a project without the catalog (no base.json: nothing tells a new test from
+    an old one), has nothing to link."""
     tid = int(context["id"])
     if not (owners_dir() / f"{BASE}.json").is_file():
         return
     folder = context.get("folder")
-    if isinstance(folder, str) and folder and not same_folder(folder, ROOT):
-        raise TestsError(f"the hand-in ran in {ROOT}, not in the task's work folder {folder}: nothing is written (it "
-                         "would go to another branch)")
+    if not isinstance(folder, str) or not folder or not same_folder(folder, ROOT):
+        raise TestsError(f"the hand-in ran in {ROOT}, not in the work folder its run started in "
+                         f"({folder or 'not named'}): nothing is written (it would go to another branch)")
     branch = context.get("branch")
-    if isinstance(branch, str) and branch:
-        at = git("rev-parse", "--abbrev-ref", "HEAD", check=False) or "no branch (detached HEAD)"
-        if at != branch:
-            raise TestsError(f"the work folder is on {at}, not on the task's branch {branch}: nothing is written")
+    at = git("rev-parse", "--abbrev-ref", "HEAD", check=False)
+    if not isinstance(branch, str) or not branch or at != branch:
+        raise TestsError(f"the hand-in's tree is on {at or 'no branch (detached HEAD)'}, the task's work branch is "
+                         f"{branch or 'not named'}: nothing is written")
     tests = discover()
     if not tests:
         return

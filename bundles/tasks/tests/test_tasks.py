@@ -811,10 +811,11 @@ class TasksTest(TestCase):
         with store_.Store(t.api, scoped=False) as store:
             self.assertEqual(store.work_context(1)["roots"], [1, 2])  # its own and the one that holds it
             self.assertEqual(store.work_context(1)["chain_branches"], ["chain/login"])
-        for status in ("work", "done"):  # over: the context is the fact at the hand-in, not a guess
+        for status in ("work", "done"):  # its head chain goes on; the closed one's root stays in the context
             t.out("move", "2", status)
         with store_.Store(t.api, scoped=False) as store:
-            self.assertEqual(store.work_context(1)["roots"], [1])  # its own chain is still going
+            self.assertEqual(store.work_context(1)["roots"], [1, 2])
+            self.assertEqual(store.chain_roots(1), [1])  # the chains going
 
     def test_a_failing_handed_in_handler_is_a_warning_and_the_hand_in_stands(self):
         """A handler of `tasks:handed-in` that fails is reported as a warning (the ones before it ran); the task is

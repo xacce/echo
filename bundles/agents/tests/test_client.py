@@ -1411,8 +1411,15 @@ class Handoffs(TestCase):
 
     def invoke(self, **fields):
         result = client.call(dict(self.job, **fields), api=self.api)
-        self.rows = [json.loads(line) for line in (self.p.root / "trace").read_text().splitlines()]
         self.events = self.machine.journal(str(self.api.project.common_dir), 7, 1)
+        trace = self.p.root / "trace"
+        if not trace.is_file():
+            # A failure before the first launch must not become a missing-file error.
+            status = {k: result.get(k) for k in ("outcome", "stage", "error", "reason", "code")}
+            reasons = [(c["instance"], c["reasons"], c.get("detail"))
+                       for e in self.events for c in e.get("candidates", [])]
+            self.fail(f"No adapter trace. Call returned {status}, candidate reasons {reasons}")
+        self.rows = [json.loads(line) for line in trace.read_text().splitlines()]
         if result["outcome"] == "done":
             # The last export is the durable checkpoint, separate from the transfer.
             saved = self.machine.session(result["session"], {})
@@ -2152,20 +2159,33 @@ def notify(inst, session, text):
     def test_network_retries_then_proceeds_without_a_note_across_a_second_limit(self):
         self.configure({"x": {"classification": "network"}, "y": {"classification": "limit"},
                         "z": {"clean": True}}, network_retries=2, extra="""
+def health(inst):
+    print("private probe warning", file=sys.stderr, flush=True)
+    return data(inst).get("healthy", True)
+
+
 def opened(inst, session, log):
-    return inst["name"] != "y"
+    print("private hook warning", file=sys.stderr, flush=True)
+    return inst["name"] != "y" and Path(log).read_text().strip() in ("start", "resume")
 """)
         result = self.invoke(tools=False)
-        self.assertEqual((result["hops"], result["reply"], result["outcome"]), (["x", "y", "z"], "start", "done"))
+        self.assertEqual(result["outcome"], "done", result)
+        self.assertEqual((result["hops"], result["reply"]), (["x", "y", "z"], "start"))
         self.assertEqual(result["network_retries"], 2)
         self.assertNotIn("reason", result)
         self.assertEqual([r[1] for r in self.rows[:3]], ["start", "resume", "resume"])
+        launches = [row[:3] for row in self.rows if row[1] in ("start", "resume")]
+        self.assertEqual(launches, [["x", "start", "x-id"], ["x", "resume", "x-id"], ["x", "resume", "x-id"],
+                                    ["y", "resume", "y-import"], ["z", "start", "z-id"]])
+        self.assertEqual([e["reason"] for e in self.events if e["event"] == "restart"], ["network", "network"])
         for retry in self.rows[1:3]:
             self.assertIn("continue the accepted request", retry[-1])
             self.assertNotIn("initial input", retry[-1])
         self.assertEqual([e["kind"] for e in self.events if e["event"] == "classification"],
                          ["network", "network", "network", "limit", "other"])
         self.assertFalse(any(r[1] == "note" for r in self.rows))
+        self.assertFalse(any(e["event"] == "note_requested" for e in self.events))
+        self.assertIn("old task", self.rows[-1][-1])
         self.assertIn("interrupted", self.rows[-1][-1])
         self.assertIn("initial input", self.rows[-1][-1])
 

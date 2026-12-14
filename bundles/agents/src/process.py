@@ -38,10 +38,10 @@ def windows_supervisor():
     return [sys.executable, "-I", "-S", str(Path(__file__).with_name("windows_job.py"))]
 
 
-def spawn(argv, cwd, out, env, stdin, started=None, *, contained=False):
+def spawn(argv, cwd, out, env, stdin, started=None, *, contained=False, stderr=subprocess.STDOUT):
     if started and not contained and os.name == "nt":
         argv = [*windows_supervisor(), *argv]
-    proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+    proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=stderr,
                             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,
                             encoding="utf-8", errors="replace", start_new_session=not contained and os.name != "nt")
     if not contained and os.name != "nt":
@@ -190,7 +190,10 @@ def guarded_json(api, argv, payload, timeout, deadline):
     with tempfile.TemporaryFile() as output:
         if time.monotonic() >= end:
             raise TimeoutError("agent operation expired")
-        proc = spawn(guarded(argv, end), api.project.root, output, api.env(), json.dumps(payload))
+        # Only stdout carries the JSON response. A probe or hook may write
+        # private diagnostics to stderr even when it succeeds.
+        proc = spawn(guarded(argv, end), api.project.root, output, api.env(), json.dumps(payload),
+                     stderr=subprocess.DEVNULL)
         code = proc.wait()
         if code == TIMEOUT_CODE or time.monotonic() >= end:
             raise TimeoutError("agent operation timed out")

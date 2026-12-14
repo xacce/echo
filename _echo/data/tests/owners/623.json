@@ -1,0 +1,29 @@
+{
+ "task": 623,
+ "chain": "chain/agent-rails",
+ "areas": [],
+ "tests": [
+  "echo:agents/test_client.Broker.test_new_leader_completes_the_reserved_handoff_during_a_live_note",
+  "echo:agents/test_client.Calls.test_clock_rollback_cannot_extend_a_reservation_across_broker_replacement",
+  "echo:agents/test_client.FakeCLI.test_native_history_round_trip_retains_visible_turns_only",
+  "echo:agents/test_client.Handoffs.test_clock_rollback_during_import_requires_fresh_authority_without_a_second_note",
+  "echo:agents/test_client.Handoffs.test_exactly_one_active_owner_through_note_export_import_and_start",
+  "echo:agents/test_client.Handoffs.test_expired_reservation_during_export_cannot_authorize_launch",
+  "echo:agents/test_client.Handoffs.test_ignored_note_times_out_and_target_recovers",
+  "echo:agents/test_client.Handoffs.test_limit_before_reservation_transfers_history_without_restarting_source",
+  "echo:agents/test_client.Handoffs.test_limit_during_note_recovers_on_target",
+  "echo:agents/test_client.Handoffs.test_limit_with_no_eligible_target_never_requests_a_note_and_resumes_after_reset",
+  "echo:agents/test_client.Handoffs.test_live_notify_and_failed_import_recover_original_input_history_and_diff",
+  "echo:agents/test_client.Handoffs.test_live_reservation_precedes_safe_stop_and_note_only_resume",
+  "echo:agents/test_client.Handoffs.test_lone_live_agent_can_finish_below_threshold_without_a_note",
+  "echo:agents/test_client.Handoffs.test_loss_of_quota_during_import_preserves_note_across_a_wait",
+  "echo:agents/test_client.Handoffs.test_network_retries_then_proceeds_without_a_note_across_a_second_limit",
+  "echo:agents/test_client.Handoffs.test_offline_active_poll_reserves_before_interrupting_a_live_source",
+  "echo:agents/test_client.Handoffs.test_recipient_hits_limit_at_start_and_next_recipient_gets_the_same_note",
+  "echo:agents/test_client.Handoffs.test_recipient_loses_quota_during_export_and_reselection_respects_both_tags",
+  "echo:agents/test_client.Handoffs.test_same_type_migration_keeps_the_native_session_and_skips_import",
+  "echo:agents/test_client.Handoffs.test_source_can_no_longer_export_after_writing_its_note",
+  "echo:agents/test_client.Handoffs.test_source_hits_limit_after_reservation_while_a_tool_is_running",
+  "echo:agents/test_client.Handoffs.test_target_disappears_or_cannot_launch_and_selection_reuses_the_note"
+ ]
+}

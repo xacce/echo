@@ -1,4 +1,6 @@
 """agents: the CLI each backend gets, sessions, spend, usage limits, the job's environment, the task context."""
+import ast
+import importlib.util
 import json
 import os
 import sys
@@ -40,6 +42,30 @@ class Tmp(TestCase):
 
 
 class AgentsTest(Tmp):
+    tags = ("cpu-low", "disk-low")
+
+    def test_no_unit_imports_the_removed_agent_runner(self):
+        old = "echo_ext.agents.run"
+        self.assertIsNone(importlib.util.find_spec(old))
+        api = self.project().api("agents")
+        manifest = json.loads(api.unit.resource("unit.json").read_text(encoding="utf-8"))
+        self.assertNotIn("run", manifest["exports"]["modules"])
+        # Inspect the shipped code, including imports inside rarely used commands.
+        for unit in api.units():
+            root = unit.path / "py"
+            for path in root.rglob("*.py"):
+                package = ".".join(path.parent.relative_to(root).parts)
+                for node in ast.walk(ast.parse(path.read_bytes(), str(path))):
+                    if isinstance(node, ast.Import):
+                        names = [entry.name for entry in node.names]
+                    elif isinstance(node, ast.ImportFrom):
+                        base = importlib.util.resolve_name("." * node.level + (node.module or ""), package)
+                        names = [base, *(base + "." + entry.name for entry in node.names)]
+                    else:
+                        continue
+                    for name in names:
+                        self.assertFalse(name == old or name.startswith(old + "."), f"{path}:{node.lineno}")
+
     def test_reply_is_the_answer_only(self):
         # 2026-12-11: the findings filter got opencode's banner ("> build · model") as its answer when it said nothing
         log = self.tmpdir() / "out.log"

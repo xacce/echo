@@ -7,6 +7,7 @@ import random
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +20,8 @@ store_ = module("tasks.store")
 
 
 class RunnerTests(RunnerProject, TestCase):
+    tags = ("cpu-low", "disk-low")
+
     def runner(self, **cfg):
         """The runner's loop in this process, on the project's store."""
         api = self.p.api("runner")
@@ -100,19 +103,34 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertEqual([x["task"] for x in self.calls()], [2, 1])
 
     def test_recovery_respects_each_client_deadline_and_preserves_preparation(self):
-        r = self.runner(wait_seconds=1)
+        r = self.runner(threads=2, wait_seconds=60)
+        reset = datetime(2030, 1, 1, tzinfo=timezone.utc).timestamp()
+        sid = "a" * 32
         for tid, state in enumerate(("no_candidate", "limited_wait"), 1):
             self.add(state)
             self.tasks("release", str(tid))
             r.store.move(tid, "work")
-            note = {"free_at": f"2030-01-01T00:00:0{tid}Z", "message": state, "prepared": {"input": state}}
-            r.runs.end_run(r.runs.add_run(tid), state, 1, json.dumps(note))
-        r.recover()
-        self.assertEqual(dict(r.pending), {1: "no_candidate", 2: "limited_wait"})
-        self.assertEqual(r.prepared[1], {"input": "no_candidate"})
-        with mock.patch.object(loop.time, "time", return_value=1893456001):
-            self.assertFalse(r.resting(1))
-            self.assertTrue(r.resting(2))
+            previous = {"session": sid, "model": "medium", "backend": "stand"} if state == "limited_wait" else {}
+            note = {"free_at": f"2030-01-01T00:00:0{tid}Z", "message": state, "prepared": {"input": "saved input"}}
+            r.runs.end_run(r.runs.add_run(tid, **previous), state, 1, json.dumps(note))
+        with mock.patch.object(loop, "time") as clock, mock.patch.object(loop.client, "start") as start:
+            start.return_value.pid = 123
+            clock.time.return_value = reset
+            r.recover()
+            r.take()
+            start.assert_not_called()
+            clock.time.return_value = reset + 1
+            r.take()
+            self.assertEqual(start.call_count, 1)
+            first = start.call_args.args[1]
+            self.assertEqual((first["task"], first["session"], first["model_tag"]), (1, None, "medium"))
+            self.assertIn("saved input", Path(first["prompt_file"]).read_text(encoding="utf-8"))
+            clock.time.return_value = reset + 2
+            r.take()
+            self.assertEqual(start.call_count, 2)
+            second = start.call_args.args[1]
+            self.assertEqual((second["task"], second["session"], second["message"]), (2, sid, "limited_wait"))
+            self.assertEqual(r.pending, [])
 
     def test_a_missing_machine_registry_refuses_before_claiming_tasks(self):
         self.add("A")
@@ -121,19 +139,23 @@ class RunnerTests(RunnerProject, TestCase):
         r = self.echo("runner", "start", "--once", check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("agents.instances", r.stderr)
-        self.assertIn("home", r.stderr)
+        self.assertIn("settings.json", r.stderr)
+        self.assertIn("example", r.stderr)
+        self.assertIn("runs_on", r.stderr)
         self.assertEqual(self.task(1)["status"], "open")
 
-    def test_a_task_without_a_model_waits_open_with_a_problem_until_it_has_one(self):
+    def test_a_task_without_tags_or_type_defaults_waits_open_until_corrected(self):
         self.add("A")
         self.tasks("release", "1")
-        self.tasks("field", "1", "model_tag", "--remove")  # the model tag taken away after the release
+        for key in ("model_tag", "agent_tags"):
+            self.tasks("field", "1", key, "--remove")
         log = self.run_once()
         self.assertEqual((self.calls(), self.task(1)["status"]), ([], "open"))  # waiting, not blocked
         self.assertIn("waiting #1", log)
         texts = [x["text"] for x in self.problems()]
         self.assertEqual(len(texts), 1)
         self.assertIn("task #1: give --model-tag", texts[0])
+        self.assertIn("--agent-tag", texts[0])
         self.run_once()  # a restart: the same problem is not added again
         self.assertEqual(len(self.problems()), 1)
         self.tasks("field", "1", "model_tag", "low")

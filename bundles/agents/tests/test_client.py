@@ -128,6 +128,18 @@ class Calls(TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return [json.loads(line) for line in r.stdout.splitlines()]
 
+    def test_missing_machine_registry_prints_a_usable_example(self):
+        result = self.p.run("agents", "call", "--config", "-", input=json.dumps(self.config))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("settings.json", result.stderr)
+        self.assertIn("agents.instances", result.stderr)
+        self.assertIn("example", result.stderr)
+        example, _ = json.JSONDecoder().raw_decode(result.stderr[result.stderr.index("{"):])
+        self.settings.write_text(json.dumps(example), encoding="utf-8")
+        # Validate the example through the registry without probing a real CLI.
+        supplied = registry.Registry(self.p.api("agents"))
+        self.assertTrue(list(supplied.candidates({"model_tag": "high"})))
+
     def test_machine_can_use_default_model_tags_and_empty_models_explain_the_fix(self):
         instance = {"type": "claude", "home": str(self.p.home)}
         self.settings.write_text(json.dumps({"agents": {"instances": {"a": instance}}}), encoding="utf-8")

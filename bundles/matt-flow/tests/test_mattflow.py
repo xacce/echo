@@ -2758,6 +2758,8 @@ class TestsRefreshTests(TestCase):
 class PlanModelTests(TestCase):
     """Planning validates every task before making drafts, independently of machine availability."""
 
+    tags = ("cpu-low", "disk-low")
+
     def setUp(self):
         self.p = self.project(units=["matt-flow"])
 
@@ -2798,6 +2800,22 @@ class PlanModelTests(TestCase):
     def test_old_fields_are_refused_even_with_a_model_tag(self):
         for key in ("tier", "agent", "model", "effort", "fallback"):
             self.refused(self.plan(tasks=[{"key": "a", "title": "A", "model_tag": "low", key: "x"}]), "removed")
+
+    def test_old_tier_plan_names_the_new_fields_before_creating_drafts(self):
+        result = self.plan(tasks=[{"key": "a", "title": "A", "model_tag": "low"},
+                                  {"key": "b", "title": "B", "tier": "senior"}])
+        self.refused(result, "task 'b'", "tier", "agent_tags", "model_tag")
+
+    def test_owner_check_uses_both_tags_from_its_own_type(self):
+        reviewer = {"agent_tags": ["private", "audit"], "model_tag": "independent"}
+        self.p.local({"requires": {"tasks": ">=2"},
+                      "configure": {"tasks": {"type_tags": {"owner-check": reviewer}}}})
+        result = self.plan(tasks=[{"key": "a", "title": "A", "model_tag": "high", "agent_tags": ["work"]}])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tasks = {t["type"]: t["fields"] for t in self.tasks()}
+        self.assertEqual({key: tasks["owner-check"][key] for key in reviewer}, reviewer)
+        self.assertEqual(tasks["work"]["agent_tags"], ["work"])
+        self.assertEqual(tasks["work"]["model_tag"], "high")
 
     def test_custom_model_and_agent_tags_apply_to_work_only(self):
         r = self.plan(tasks=[{"key": "a", "title": "A", "model_tag": "bespoke", "agent_tags": ["a", "b"]}])

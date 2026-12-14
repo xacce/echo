@@ -173,7 +173,9 @@ def prepare(api, registry, job, previous, session=None, *, exclude=()):
         if session and handler != session.get("handler"):
             raise Rejected("session handler changed or cannot be verified")
         inst.update(_api=api, _call=job, _spawn=process.spawn, _handler=handler)
-    return polling.prepare(registry, pairs, previous, session)
+    if previous is not None:
+        return polling.offline(api, registry, pairs, previous, session)
+    return polling.prepare(registry, pairs, None, session)
 
 
 def decide(channel, job, *, source=None, key=None, session=None, reservation=None):

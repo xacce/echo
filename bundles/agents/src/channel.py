@@ -40,9 +40,12 @@ class Channel:
         self.discover_after = time.monotonic() + DISCOVERY_INTERVAL
         try:
             address = transport.discover(self.root)
+            if not address or not address.get("pid"):
+                return
+            pong = transport.exchange(address, {"op": "ping"})
         except transport.Unavailable:
             return
-        if address and (address != self.address or process.running(address)):
+        if pong.get("pid") == address["pid"]:
             self.address, self.local = address, None
 
     def snapshot(self):
@@ -86,15 +89,16 @@ class Channel:
         return answer
 
     def event(self, event, **fields):
-        self.send("event", event=event, id=uuid.uuid4().hex, fields=fields)
+        self.send("event", event=event, id=uuid.uuid4().hex, fields=fields,
+                  until=selection.retry_time(selection.now(), 60))
 
     def decide(self, op, prepared, job, *, source=None, key=None, reservation=None, session=None):
         pid = os.getpid()
         answer = self.send(op, prepared=prepared, id=uuid.uuid4().hex,
                            until=selection.retry_time(selection.now(), 60),
                            client={"pid": pid, "birth": process.birth(pid)}, key=key,
-                           contract=CONTRACT, settings=prepared.choice.registry.settings_id,
-                           version=prepared.choice.registry.version, facts=prepared.facts(),
+                           contract=CONTRACT, settings=prepared.registry.settings_id,
+                           version=prepared.registry.version, facts=prepared.facts(),
                            filters=selection.filters(job), source=source, reservation=reservation,
                            resume=session["call"] if session else None,
                            log=job.get("log"), prompt_file=job.get("prompt_file"))

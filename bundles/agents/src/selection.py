@@ -150,6 +150,7 @@ class Candidate:
     problem: str
     provider: str | None = None
     model_priority: int = 0
+    connection_unavailable: bool = False
 
     def facts(self):
         """Only client observations travel over the socket. Policy comes from the registry."""
@@ -217,8 +218,10 @@ class Selection:
             adapter = registry.adapters[name]
             problem = health[name]
             provider = None
+            unavailable = False
             if not problem and key and hasattr(adapter, "model_account"):
                 account, problem = adapter.model_account(inst, registry.models[key]["runs_on"][inst["type"]])
+                unavailable = bool(problem)
                 if account:
                     provider = account["provider"]
                     inst = dict(inst, _account=account)
@@ -227,7 +230,7 @@ class Selection:
             if session and not problem and "_account" in inst and session.get("account") != inst["_account"]:
                 problem = "session account changed or unavailable"
             priority = registry.models[key].get("priority", 100) if key else 0
-            self.candidates[name, key] = Candidate(name, key, inst, problem, provider, priority)
+            self.candidates[name, key] = Candidate(name, key, inst, problem, provider, priority, unavailable)
 
     def poll_providers(self, previous, updates):
         """Resolve per-model quota outside the store lock, once per provider."""

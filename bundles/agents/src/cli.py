@@ -106,7 +106,7 @@ def status(api, argv):
     except (ValueError, OSError) as e:
         raise api.EchoError(str(e))
     with machine.store.lock():
-        state = machine.read()
+        state = machine.load()
         machine.prune(state, now())
         machine.save(state)
     print(json.dumps({name: {"limits": effective(state["limits"].get(name), inst, now()) or None,

@@ -10,7 +10,7 @@ import socket
 import socketserver
 
 from . import process
-from .machine import Rejected
+from .machine import DECISIONS, Rejected
 
 ENDPOINT = "broker.json"
 LOCAL = "127.0.0.1"
@@ -65,7 +65,7 @@ def exchange(address, request):
             if not hmac.compare_digest(hello["proof"], proof(secret, "server", nonce)):
                 raise Unavailable("broker authentication failed")
             send(stream, proof=proof(secret, "client", hello["nonce"]), request=request)
-            if request["op"] in ("admit", "reserve", "handoff"):
+            if request["op"] in DECISIONS:
                 sock.settimeout(35)  # Account probes may need a full CLI timeout.
             return read(stream)["answer"]
     except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:

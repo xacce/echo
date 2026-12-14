@@ -1,9 +1,8 @@
 """Account and quota checks shared by the client and the machine service."""
 import json
-import subprocess
 import sys
 import tempfile
-import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from . import process, selection
@@ -57,6 +56,10 @@ class Prepared:
     previous: dict
     updates: dict
 
+    @property
+    def registry(self):
+        return self.choice.registry
+
     def facts(self):
         return [c.facts() for c in self.choice.candidates.values()]
 
@@ -75,6 +78,57 @@ def prepare(registry, pairs, previous, session=None):
     return Prepared(choice, previous, updates)
 
 
+def offline(api, registry, pairs, previous, session):
+    """Keep launch context in the caller. Run arbitrary limits hooks in bounded children.
+
+    Built-in limits read identity and windows collected by their time-limited health checks.
+    """
+    custom = {name for name, model in pairs if model and "adapter" in registry.instances[name]}
+    if not custom:
+        return prepare(registry, pairs, previous, session)
+    local = [pair for pair in pairs if pair[0] in custom]
+    prepared = prepare(registry, [pair for pair in pairs if pair[0] not in custom], previous, session)
+    candidates = prepare(registry, local, None, session).choice.candidates
+    prepared.choice.candidates.update(candidates)
+    due = {}
+    for candidate in candidates.values():
+        if candidate.problem:
+            continue
+        old = candidate.current(previous)
+        if selection.due(old, candidate.inst, selection.now(), registry.poll_seconds):
+            due.setdefault(candidate.name, []).append(candidate)
+        else:
+            candidate.inst.setdefault("_account", old["account"])
+    if not due:
+        return prepared
+    with ThreadPoolExecutor(max_workers=len(due)) as pool:
+        probes = {name: pool.submit(isolated, api, registry, name, registry.poll_seconds, previous,
+                                    models=[c.model for c in group], call=registry.instances[name]["_call"])
+                  for name, group in due.items()}
+        for name, group in due.items():
+            try:
+                result = probes[name].result()
+            except (Exception, SystemExit) as exc:
+                for candidate in group:
+                    candidate.problem = f"limits failed ({type(exc).__name__})"
+                continue
+            prepared.updates.update(result.updates)
+            for candidate in group:
+                checked = result.choice.candidates[name, candidate.model]
+                candidate.problem = checked.problem
+                account = checked.inst.get("_account")
+                old = candidate.current(previous)
+                if not candidate.problem:
+                    if candidate.provider != checked.provider or candidate.inst.get("_account", account) != account:
+                        candidate.problem = "account changed while polling"
+                    elif (old and old.get("binding") == selection.binding(candidate.inst)
+                          and old.get("account") is not None and account is None):
+                        candidate.problem = "previous account could not be verified"
+                    else:
+                        candidate.inst["_account"] = account
+    return prepared
+
+
 def worker(api, argv):
     """Measure one instance for the broker. Only the parent can publish a snapshot."""
     name, version, interval = argv
@@ -82,23 +136,29 @@ def worker(api, argv):
     if version != registry.version:
         raise api.EchoError("registry changed before probe")
     registry.poll_seconds = int(interval)
-    registry.instances[name].update(_api=api, _call={"tools": True})
-    pairs = [(name, key) for key in registry.quota_models(name)]
-    prepared = prepare(registry, pairs or [(name, None)], json.load(sys.stdin))
-    print(json.dumps({"facts": prepared.facts(), "updates": list(prepared.updates.items())}, allow_nan=False))
+    request = json.load(sys.stdin)
+    registry.instances[name].update(_api=api, _call=request["call"], _spawn=process.spawn)
+    pairs = [(name, key) for key in request["models"]]
+    prepared = prepare(registry, pairs or [(name, None)], request["snapshot"])
+    unavailable = [c.model for c in prepared.choice.candidates.values() if c.connection_unavailable]
+    print(json.dumps({"facts": prepared.facts(), "updates": list(prepared.updates.items()),
+                      "unavailable": unavailable}, allow_nan=False))
 
 
-def isolated(api, registry, name, interval, previous):
+def isolated(api, registry, name, interval, previous, *, models=None, call=None):
     """Bound even non-cooperative adapters, including their child processes."""
     argv = api.command("agents", "probe", [name, registry.version, interval])
-    snapshot = {k: {name: previous[k][name]} if name in previous.get(k, {}) else {}
+    # Offline callers already selected exactly the stale models. Carry the job
+    # only on stdin to a local child, never in the command line or broker RPC.
+    snapshot = {k: {name: previous[k][name]} if call is None and name in previous.get(k, {}) else {}
                 for k in ("limits", "providers")}
+    payload = {"snapshot": snapshot, "call": call or {"tools": True},
+               "models": models if models is not None else registry.quota_models(name)}
     with tempfile.TemporaryFile() as output:
-        proc = process.spawn(argv, api.project.root, output, api.env(), json.dumps(snapshot), supervise=True)
-        try:
-            code = process.wait(proc, time.monotonic() + PROBE_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            process.stop(proc)
+        proc = process.spawn(process.guarded(argv, PROBE_TIMEOUT), api.project.root, output, api.env(),
+                             json.dumps(payload))
+        code = proc.wait()
+        if code == process.TIMEOUT_CODE:
             raise TimeoutError("quota probe timed out") from None
         if code:
             raise RuntimeError("quota probe failed")
@@ -108,6 +168,7 @@ def isolated(api, registry, name, interval, previous):
     for row in response["facts"]:
         inst = dict(registry.instances[name], **row["identity"])
         choice.candidates[name, row["model"]] = selection.Candidate(
-            name, row["model"], inst, row["problem"], row["provider"])
+            name, row["model"], inst, row["problem"], row["provider"],
+            connection_unavailable=row["model"] in response["unavailable"])
     updates = {tuple(k) if isinstance(k, list) else k: v for k, v in response["updates"]}
     return Prepared(choice, previous, updates)

@@ -90,14 +90,17 @@ class Poller:
         with self.machine.store.lock():
             if self.stop.is_set() or revision(self.api) != registry.version:
                 return {None: "registry changed during probe"}
-            state = self.machine.read()
+            state = self.machine.load()
             prepared.merge(state, selection.now())
             if prepared.updates:
                 self.machine.save(state)
         candidates = prepared.choice.candidates.values()
+        # A missing model connection is a normal inventory observation. Only
+        # failed measurements need the short retry cycle.
+        missing_at = selection.now() if any(c.connection_unavailable for c in candidates) else None
         with self.lock:
-            self.providers[registry.version, name] = {c.provider for c in candidates if not c.problem}
-        return {c.model: c.problem for c in candidates if c.problem}
+            self.providers[registry.version, name] = ({c.provider for c in candidates if not c.problem}, missing_at)
+        return {c.model: c.problem for c in candidates if c.problem and not c.connection_unavailable}
 
     def schedule_due(self, registry, state, when):
         """Use actual observations across elections, even if a probe reused a fresh record."""
@@ -110,11 +113,13 @@ class Poller:
             if hasattr(adapter, "model_account"):
                 with self.lock:
                     key = registry.version, name
-                    providers = None if key in self.failures else self.providers.get(key)
+                    providers, missing_at = self.providers.get(key, (None, None))
+                    if key in self.failures or (missing_at and (when - missing_at).total_seconds() >= interval):
+                        providers = None
             else:
                 providers = {None}
-            if not providers or any(selection.due(selection.Candidate(name, None, inst, "", provider).current(state),
-                                                  inst, when, interval) for provider in providers):
+            if providers is None or any(selection.due(selection.Candidate(name, None, inst, "", p).current(state),
+                                                      inst, when, interval) for p in providers):
                 self.schedule(registry, name, interval)
 
     def maintain(self):
@@ -122,7 +127,7 @@ class Poller:
         while not self.stop.is_set():
             try:
                 with self.machine.store.lock():
-                    state = self.machine.read()
+                    state = self.machine.load()
                     when = selection.now()
                     if self.machine.prune(state, when):
                         self.machine.save(state)

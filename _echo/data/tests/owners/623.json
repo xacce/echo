@@ -4,6 +4,7 @@
  "areas": [],
  "tests": [
   "echo:agents/test_client.Broker.test_broker_confirms_limits_only_identity_for_export_on_redirect",
+  "echo:agents/test_client.Broker.test_identity_checks_during_an_active_poll_share_only_the_next_measurement",
   "echo:agents/test_client.Broker.test_incompatible_leader_never_receives_provisional_lifecycle_messages",
   "echo:agents/test_client.Broker.test_new_leader_completes_the_reserved_handoff_during_a_live_note",
   "echo:agents/test_client.Broker.test_probe_deadline_covers_descendants_after_the_adapter_returns",

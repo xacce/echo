@@ -558,9 +558,12 @@ def start(inst, model, call):
                     self.assertIn("broker_unavailable", [e["event"] for e in events])
 
     def test_resume_on_source_invalidates_old_reservation_and_its_receipt(self):
-        api = self.configure({"x": self.instance("x", .9, classification="network"), "y": self.instance("y", .6)})
+        # No live successor until the explicit reservation below.
+        api = self.configure({"x": self.instance("x", .9, classification="network"),
+                              "y": self.instance("y", .6, healthy=False)})
         first = client.call(self.config, api=api)
         sid = first["session"]
+        self.p.write("y.json", json.dumps({"limits": {"remaining": .6}}))
         info = {"call": "takeover", "session": sid, "project": str(api.project.common_dir), "task": 7, "unit": None}
         job = dict(client.normalize(self.config, self.p.root), log=str(self.p.root / "agent.log"))
         channel = client.Channel(api, info)
@@ -655,8 +658,10 @@ def start(inst, model, call):
         with self.assertRaisesRegex(ValueError, "interrupted"):
             client.reserve(api, job, info, "x")
         self.p.write("x.json", json.dumps({"classification": "limit"}))
+        self.p.write("y.json", json.dumps({"healthy": False}))
         limited = client.call(dict(job, session=result["session"]), api=api)
         self.assertEqual(limited["outcome"], "limited_wait")
+        self.p.write("y.json", json.dumps({"limits": {"remaining": .6}}))
         for changed, source in [(dict(job, tools=True), "x"), (dict(job, agent_tags=[]), "x"), (job, "y")]:
             with self.assertRaisesRegex(ValueError, "original filters"):
                 client.reserve(api, changed, info, source)
@@ -1136,6 +1141,228 @@ while not Path('release').exists():
             self.assertEqual(first.result().returncode, 0)
 
 
+HANDOFF = CUSTOM + r'''
+def log_event(inst, *args):
+    with (Path(inst["home"]).parent / "trace").open("a") as out:
+        print(json.dumps([inst["name"], *args]), file=out)
+
+
+def launch(inst, mode, native, message):
+    call = inst["_call"]
+    log_event(inst, mode, native, message)
+    if data(inst).get("broken"):
+        raise OSError("private failure")
+    with open(call["log"], "w") as stream:
+        return subprocess.Popen([sys.executable, "worker.py", inst["name"], mode],
+                                cwd=call["cwd"], stdout=stream), native
+
+
+def start(inst, model, call):
+    return launch(inst, "start", inst["name"] + "-id", Path(call["prompt_file"]).read_text() + call["message"])
+
+
+def resume(inst, model, session, message):
+    if message.startswith("Handoff confirmed"):
+        if not data(inst).get("ignore") and not data(inst).get("note_limit"):
+            Path(message.split("file: ")[1].splitlines()[0]).write_text("private progress")
+        return launch(inst, "note", session, message)
+    if data(inst).get("reject"):
+        raise ValueError("native session refused")
+    return launch(inst, "resume", session, message)
+
+
+def observed_limits(inst, log):
+    if data(inst).get("live"):
+        return {"remaining": .02}
+
+
+def classify(inst, log, code):
+    options = data(inst)
+    if options.get("note_limit") and Path(log).read_text().strip() == "note":
+        return "limit"
+    return options.get("classification", "other")
+
+
+def safe_point(inst, session):
+    marker = Path(inst["home"]).with_suffix(".busy")
+    if marker.exists():
+        log_event(inst, "busy")
+        marker.unlink()
+        return False
+    log_event(inst, "safe")
+    return True
+
+
+def export(inst, session):
+    log_event(inst, "export", session)
+    path = Path(inst["home"]).with_suffix(".jsonl")
+    path.write_text('{"role":"user","text":"old task"}\n{"role":"reasoning","text":"hidden"}\n'
+                    '{"role":"tool_result","id":"a","output":"123456789"}\n{broken\n')
+    if data(inst).get("slow_export"):
+        time.sleep(1.2)
+    return path
+
+
+def import_(inst, history):
+    turns = [json.loads(line) for line in Path(history).read_text().splitlines()]
+    log_event(inst, "import", turns)
+    options = data(inst)
+    if options.get("disappear"):
+        Path(inst["home"]).write_text('{"healthy":false}')
+    if options.get("clean"):
+        raise NotImplementedError()
+    return inst["name"] + "-import"
+'''
+
+WORKER = """
+import json, sys, time
+from pathlib import Path
+name, mode = sys.argv[1:]
+config = json.loads(Path(name + ".json").read_text())
+print(mode, flush=True)
+if mode == "start" and name == "x":
+    Path("tracked").write_text("work in progress")
+    if config.get("live"):
+        while not Path("stop").exists():
+            time.sleep(.025)
+if mode == "note" and config.get("ignore"):
+    time.sleep(30)
+"""
+
+
+class Handoffs(TestCase):
+    tags = ("cpu-low", "disk-low")
+
+    def setUp(self):
+        self.p = self.project(units=["agents"])
+        self.p.write("worker.py", WORKER)
+        self.p.write("tracked", "baseline")
+        self.p.git("add", "tracked")
+        self.p.git("commit", "-qm", "baseline")
+        self.job = {"task": 7, "tools": True, "message": "initial input", "agent_tags": ["local", "work"],
+                    "model_tag": "high", "prompt_file": str(self.p.write("task", "private prompt")), "timeout": 14}
+
+    def configure(self, entries, extra="", **settings):
+        adapter = self.p.write("agent.py", HANDOFF + extra)
+        agents = {}
+        for i, (name, options) in enumerate(entries.items()):
+            home = self.p.write(name + ".json", json.dumps({"limits": {"remaining": .9 - .1 * i}, **options}))
+            agents[name] = {"type": name, "home": str(home), "adapter": str(adapter),
+                            "tags": ["local", "work"] if name != "wrong" else ["local"]}
+        models = {"m": {"tags": ["high"], "runs_on": {name: {"model": "fake"} for name in agents}}}
+        config = {"instances": agents, "models": models, "output_chars": 4, **settings}
+        (self.p.home / "settings.json").write_text(json.dumps({"agents": config}), encoding="utf-8")
+        self.api = self.p.api("agents")
+        self.machine = client.Machine(self.api)
+
+    def invoke(self, **fields):
+        result = client.call(dict(self.job, **fields), api=self.api)
+        self.rows = [json.loads(line) for line in (self.p.root / "trace").read_text().splitlines()]
+        self.events = self.machine.journal(str(self.api.project.common_dir), 7, 1)
+        self.assertNotIn("private", json.dumps(self.events))
+        self.assertNotIn("initial input", json.dumps(self.events))
+        state = self.machine.snapshot()
+        self.assertFalse(state["active"])
+        self.assertFalse(state["reservations"])
+        return result
+
+    def test_limit_with_no_eligible_target_never_requests_a_note_and_resumes_after_reset(self):
+        reset = (selection.now() + timedelta(hours=1)).isoformat()
+        self.configure({"x": {"classification": {"kind": "limit", "resets_at": reset}}, "wrong": {}})
+        first = self.invoke()
+        self.assertEqual((first["outcome"], first["free_at"], first["hops"]), ("limited_wait", reset, ["x"]))
+        self.assertEqual([r[1] for r in self.rows], ["start"])
+        self.assertNotIn("note_requested", [e["event"] for e in self.events])
+        self.p.write("x.json", '{"limits":{"remaining":1}}')
+        with mock.patch.object(selection, "now", return_value=selection.now() + timedelta(hours=2)):
+            again = self.invoke(session=first["session"], message="continue")
+        self.assertEqual((again["outcome"], again["session"]), ("done", first["session"]))
+        self.assertEqual(self.rows[-1], ["x", "resume", "x-id", "continue"])
+
+    def test_live_reservation_precedes_safe_stop_and_note_only_resume(self):
+        self.configure({"x": {"live": True}, "wrong": {}, "y": {}})
+        self.p.write("x.busy", "")
+        result = self.invoke()
+        self.assertEqual((result["hops"], result["outcome"]), (["x", "y"], "done"))
+        self.assertEqual([r[1] for r in self.rows], ["start", "busy", "safe", "note", "export", "import", "resume"])
+        self.assertNotIn("initial input", self.rows[3][-1])
+        self.assertEqual(self.rows[3][2], "x-id")
+        self.assertEqual(self.rows[-1][2], "y-import")
+        self.assertIn("private progress", self.rows[-1][-1])
+        turns = self.rows[-2][2]
+        self.assertEqual([t["role"] for t in turns], ["user", "tool_result", "note"])
+        self.assertEqual((turns[1]["output"], turns[1]["cut"]), ("1234", True))
+        events = [e["event"] for e in self.events]
+        self.assertLess(events.index("reserved"), events.index("note_requested"))
+        self.assertLess(events.index("note_requested"), events.index("reservation_consumed"))
+        saved = self.machine.session(result["session"], {})
+        self.assertEqual([(h["from"], h["to"]) for h in saved["history"]], [("x", "y")])
+        self.assertEqual(saved["native"], "y-import")
+        self.assertEqual(Path(result["log"]).read_text().strip(), "resume")
+
+    def test_live_notify_and_failed_import_recover_original_input_history_and_diff(self):
+        self.configure({"x": {"live": True}, "y": {"reject": True}}, extra="""
+def notify(inst, session, text):
+    log_event(inst, "notify", session)
+    Path(text.split("file: ")[1].splitlines()[0]).write_text("private progress")
+    (Path(inst["home"]).parent / "stop").touch()
+""")
+        result = self.invoke()
+        self.assertEqual((result["hops"], result["outcome"]), (["x", "y"], "done"))
+        self.assertEqual([r[1] for r in self.rows], ["start", "notify", "export", "import", "start"])
+        message = self.rows[-1][-1]
+        for text in ("private progress", "private prompt", "initial input", "+work in progress", "git status"):
+            self.assertIn(text, message)
+        saved = next(e["path"] for e in self.events if e["event"] == "export")
+        self.assertIn(saved, message)
+        self.assertNotIn("hidden", Path(saved).read_text())
+
+    def test_network_retries_then_proceeds_without_a_note_across_a_second_limit(self):
+        self.configure({"x": {"classification": "network"}, "y": {"classification": "limit"},
+                        "z": {"clean": True}}, network_retries=2)
+        result = self.invoke(tools=False)
+        self.assertEqual((result["hops"], result["reply"], result["outcome"]), (["x", "y", "z"], "start", "done"))
+        self.assertEqual([r[1] for r in self.rows[:3]], ["start", "resume", "resume"])
+        self.assertEqual([e["kind"] for e in self.events if e["event"] == "classification"],
+                         ["network", "network", "network", "limit", "other"])
+        self.assertFalse(any(r[1] == "note" for r in self.rows))
+        self.assertIn("interrupted", self.rows[-1][-1])
+        self.assertIn("initial input", self.rows[-1][-1])
+
+    def test_ignored_note_times_out_and_target_recovers(self):
+        self.configure({"x": {"live": True, "ignore": True}, "y": {}}, note_seconds=1)
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "y"))
+        self.assertIn("interrupted", self.rows[-1][-1])
+        self.assertIn("note_timeout", [e["event"] for e in self.events])
+
+    def test_limit_during_note_recovers_on_target(self):
+        self.configure({"x": {"live": True, "note_limit": True}, "y": {}})
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "y"))
+        self.assertIn("interrupted", self.rows[-1][-1])
+        self.assertTrue(self.machine.snapshot()["limits"]["x"]["exhausted"])
+
+    def test_target_disappears_or_cannot_launch_and_selection_reuses_the_note(self):
+        self.configure({"x": {"live": True}, "y": {"disappear": True},
+                        "z": {"broken": True}, "last": {}})
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "last"))
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+        self.assertIn("private progress", self.rows[-1][-1])
+        self.assertEqual([e["instance"] for e in self.events if e["event"] == "reserved"], ["y", "z", "last"])
+        self.assertEqual(self.machine.session(result["session"], {})["history"][0]["to"], "last")
+
+    def test_expired_reservation_during_export_cannot_authorize_launch(self):
+        self.configure({"x": {"live": True, "slow_export": True}, "y": {}, "z": {}}, reserve_seconds=1)
+        result = self.invoke()
+        self.assertEqual(result["outcome"], "done")
+        self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
+        self.assertIn("private progress", self.rows[-1][-1])
+        self.assertIn("reservation_expired", [e["event"] for e in self.events])
+        self.assertGreaterEqual(sum(e["event"] == "reserved" for e in self.events), 2)
+
+
 class Broker(TestCase):
     tags = ("cpu-low", "disk-low")
 
@@ -1156,6 +1383,9 @@ while not Path('release').exists():
 print('done')
 """)
         adapter = self.p.write("adapter.py", CUSTOM + f"""
+def safe_point(inst, session):
+    return False  # The worker is waiting for its tool.
+
 def start(inst, model, call):
     with open(call["log"], "w") as stream:
         return subprocess.Popen([sys.executable, {str(worker)!r}], cwd=call["cwd"], stdout=stream), 'agent-session'
@@ -1215,7 +1445,8 @@ def start(inst, model, call):
                     client.reserve(self.api, job, info, "x")
                 self.p.write("x.json", json.dumps({"limits": {"remaining": .01}}))
                 self.until(lambda: self.state()["limits"]["x"]["remaining"] == .01)
-                target = client.handoff(client.Channel(self.api, info), job, key, "x")["reservation"]
+                self.until(lambda: "y" in self.state()["reservations"])
+                target = self.state()["reservations"]["y"]
                 self.assertEqual(target["instance"], "y")
                 self.p.write("x.json", json.dumps({"limits": {"remaining": .9}}))
                 self.assertIsNone(second.poll())
@@ -1900,7 +2131,8 @@ class FakeCLI(TestCase):
         journal = self.p.run("agents", "journal", "--last", "1")
         self.assertEqual(journal.returncode, 0, journal.stderr)
         events = [json.loads(line) for line in journal.stdout.splitlines()]
-        self.assertEqual([e["kind"] for e in events if e["event"] == "classification"], [expected])
+        attempts = 1 + api.settings["network_retries"] if expected == "network" else 1
+        self.assertEqual([e["kind"] for e in events if e["event"] == "classification"], [expected] * attempts)
         return result
 
     def test_auth_overrides_from_both_parent_and_call_are_removed(self):

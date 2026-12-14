@@ -93,7 +93,7 @@ class Channel:
         self.send("event", event=event, id=uuid.uuid4().hex, fields=fields,
                   until=selection.retry_time(selection.now(), 60))
 
-    def decide(self, op, prepared, job, *, source=None, key=None, reservation=None, session=None):
+    def decide(self, op, prepared, job, *, source=None, key=None, reservation=None, session=None, redirect=None):
         pid = os.getpid()
         answer = self.send(op, prepared=prepared, id=uuid.uuid4().hex,
                            until=selection.retry_time(selection.now(), 60),
@@ -101,7 +101,7 @@ class Channel:
                            contract=CONTRACT, settings=prepared.registry.settings_id,
                            version=prepared.registry.version, facts=prepared.facts(),
                            filters=selection.filters(job), source=source, reservation=reservation,
-                           resume=session["call"] if session else None,
+                           resume=session["call"] if session else None, redirect=redirect,
                            log=job.get("log"), prompt_file=job.get("prompt_file"))
         grant = answer.get("reservation")
         if grant and selection.timestamp(grant["expires_at"]) <= selection.now():

@@ -29,7 +29,9 @@ import time
 import uuid
 from pathlib import Path
 
-from . import adapters, process, polling
+from . import adapters, process, polling, selection
+from .supervision import Supervisor
+from .transfer import Transfer
 from .adapters.common import Failure
 from .machine import Machine, Rejected, baseline, same_file
 from .channel import Channel
@@ -78,82 +80,154 @@ def normalize(config, root):
     return job
 
 
-def execute(channel, key, choice, job, session, result):
-    registry = choice.registry
-    inst = choice.candidates[result["instance"], result["model"]].inst
-    adapter = registry.adapters[result["instance"]]
-    model = registry.models[result["model"]]["runs_on"][inst["type"]] if result["model"] else None
-    log = job["log"]
-    result["stage"] = "baseline"
-    base = session["baseline"] if session else baseline(inst["_api"], Path(job["cwd"]))
+class Invocation:
+    """One echo call. Every change of instance goes through the broker's selection policy."""
+    def __init__(self, channel, job, session, result):
+        self.channel, self.job, self.session, self.result = channel, job, session, result
+        self.skipped = set()
+        self.grant = self.target = self.deadline = None
+        self.transfer = None
 
-    inst.update(_baseline=dict(base), _event=channel.event)
-    result["stage"] = "resume" if session else "start"
-    Path(log).parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + job["timeout"] if job.get("timeout") else None
-    child = None
+    def expired(self):
+        return self.deadline is not None and time.monotonic() >= self.deadline
 
-    def started(proc):
-        nonlocal child
-        child = proc
-        channel.send("started", key=key, pid=proc.pid, birth=process.birth(proc.pid), pgid=process.group(proc))
+    def release(self):
+        if self.grant:
+            self.channel.send("release", token=self.grant["token"])
+            self.grant = self.target = None
 
-    inst["_started"] = started
-    channel.send("launching", key=key)
-    try:
-        if session:
-            proc, sid = adapter.resume(inst, model, session["native"], job.get("message") or "")
-        else:
-            proc, sid = adapter.start(inst, model, job)
-        if child is None:
-            started(proc)
-        channel.send("start", key=key, native=sid, baseline=base)
-        result["hops"].append(inst["name"])
-        result["stage"] = "wait"
+    def reserve(self, source, key):
         try:
-            code = process.wait(proc, deadline)
-        except subprocess.TimeoutExpired:
-            process.stop(proc)
-            code = process.TIMEOUT_CODE
-    finally:
-        if child is not None and child.poll() is None:
-            process.stop(child)
-        if inst.get("_attachment"):
-            inst["_attachment"].unlink(missing_ok=True)
-    result["code"] = code
-    result["stage"] = "session"
-    sid = sid or (session and session["native"])
-    if not sid and hasattr(adapter, "session_id"):
-        sid = adapter.session_id(inst, log)
-    channel.send("exit", key=key, code=code, native=sid, baseline=base)
-    if sid:
-        result["session"] = channel.info["session"]
+            choice, answer = decide(self.channel, self.job, source=source, key=key, exclude=self.skipped,
+                                    redirect=None if key else self.session["call"])
+        except Rejected as exc:
+            self.channel.event("reservation_failed", instance=source, reason=str(exc))
+            return None
+        self.grant = answer.get("reservation")
+        if self.grant:
+            self.target = choice
+        return answer.get("free_at")
 
-    result["stage"] = "classify"
-    classification = adapter.classify(inst, log, code)
-    if isinstance(classification, str):
-        classification = {"kind": classification}
-    kind = classification["kind"]
-    if kind not in ("other", "network", "limit"):
-        raise ValueError("invalid adapter classification")
-    observed = adapter.observed_limits(inst, log) if hasattr(adapter, "observed_limits") else None
-    if kind == "limit":
-        observed = {**(observed or {}), "remaining": 0, "source": "exit",
-                    "resets_at": (observed or {}).get("resets_at") or classification.get("resets_at")}
-    success = code == 0 and kind == "other" and not classification.get("failed")
-    if classification.get("failed"):
-        result["reason"] = "CLI reported failure or an incomplete result"
-    free = channel.send("finish", key=key, kind=kind, observed=observed, success=success)["free_at"]
-    if kind == "limit":
-        result.update(outcome="limited_wait", free_at=free)
-    elif success:
-        if not job["tools"]:
-            result["stage"] = "reply"
-            result["reply"] = adapter.reply(inst, log)
-        result["outcome"] = "done"
-    if result["outcome"] != "done" and code == 0:
-        result["code"] = 1
-    del result["stage"]
+    def claim(self, source, key, free):
+        """Keep X's lease until the broker atomically swaps it for a freshly checked Y."""
+        while not self.expired():
+            if not self.grant:
+                available = self.reserve(source, key)
+                if not self.grant:
+                    return None, free or available
+            grant = self.grant
+            name, model = grant["instance"], grant["model"]
+            target = self.target.candidates[name, model].inst
+            target.setdefault("_account", grant["account"])
+            job = dict(self.job, log=str(self.transfer.path(".log")), session=None)
+            target.update(_call=job, _event=self.channel.event, _baseline=dict(self.transfer.base))
+            sid = self.transfer.restore(target, self.target.registry.adapters[name])
+            if sid:
+                job.update(message=self.transfer.message())
+            else:
+                job = self.transfer.clean(job)
+            if self.expired():
+                break
+            try:
+                choice, answer = decide(self.channel, job, key=key, reservation=grant["token"],
+                                        exclude=set(self.target.registry.instances) - {name})
+            except Rejected as exc:
+                self.channel.event("target_lost", instance=name, reason=str(exc))
+                self.skipped.add(name)
+                self.release()
+                continue
+            self.grant = self.target = None
+            return (choice, answer, job, sid, True), free
+        self.result["code"] = process.TIMEOUT_CODE
+        return None, free
+
+    def initial(self):
+        job, session = self.job, self.session
+        choice, answer = decide(self.channel, job, session=session)
+        if not answer["chosen"]:
+            if (session and job.get("model_tag") and session.get("filters") == selection.filters(job)):
+                self.skipped.add(session["instance"])
+                self.reserve(session["instance"], None)
+            if not self.grant:
+                self.result.update(outcome="no_candidate", free_at=answer["free_at"])
+                return None
+            self.transfer = Transfer(self.channel, job, session["baseline"])
+            self.transfer.files = session.get("transfer") or {}
+            if not self.transfer.files:
+                candidate = next(iter(choice.candidates.values()), None)
+                inst = candidate.inst if candidate else {"name": session["instance"]}
+                adapter = choice.registry.adapters.get(session["instance"]) if candidate else None
+                self.transfer.capture(inst, adapter, session["native"], None, choice.registry.output_chars)
+            item, free = self.claim(session["instance"], None, answer["free_at"])
+            if not item:
+                self.result.update(outcome="limited_wait", free_at=free)
+            return item
+        return choice, answer, job, session.get("native") if session else None, False
+
+    def step(self, item):
+        choice, answer, job, sid, incoming = item
+        key = answer["key"]
+        name, model = answer["chosen"]
+        inst = choice.candidates[name, model].inst
+        self.skipped.add(name)
+        self.result.update(instance=name, type=inst["type"], model=model, stage="baseline")
+        if not self.transfer:
+            base = self.session["baseline"] if self.session else baseline(self.channel.api, Path(job["cwd"]))
+            self.transfer = Transfer(self.channel, job, base)
+            if self.session and self.session.get("transfer"):
+                self.transfer.files = self.session["transfer"]
+                job = dict(job, message=self.transfer.message())
+        run = Supervisor(self, choice, answer, job, sid, incoming)
+        kind, free = run.run()
+        if kind == "done" or kind == "timeout" or not model:
+            return None
+        if kind == "other" and not self.grant:
+            return None
+        self.result["stage"] = "handoff"
+        if not self.grant:
+            available = self.reserve(name, key)
+            if not free:
+                free = available
+        if self.grant:
+            if run.confirmed:
+                self.transfer.capture(inst, run.adapter, run.sid, run.note, choice.registry.output_chars)
+                self.channel.send("transfer", key=key, files=self.transfer.files)
+            next_item, free = self.claim(name, key, free)
+            if next_item or self.expired():
+                return next_item
+        if kind != "network":
+            self.result.update(outcome="limited_wait", free_at=free)
+        self.channel.event("handoff_wait", instance=name, reason=kind, free_at=free)
+        return None
+
+    def run(self):
+        try:
+            item = self.initial()
+            if self.job.get("timeout"):
+                self.deadline = time.monotonic() + self.job["timeout"]
+            while item:
+                choice, answer, *_ = item
+                with self.channel.lease(answer["key"]):
+                    try:
+                        item = self.step(item)
+                    except (Exception, SystemExit) as exc:
+                        result = self.result
+                        result.update(code=result["code"] or 1, error=type(exc).__name__)
+                        failure = choice.candidates[tuple(answer["chosen"])].inst.get("_failure")
+                        if isinstance(failure, Failure):
+                            result["reason"] = failure.value
+                        elif isinstance(exc, FileNotFoundError):
+                            result["reason"] = "required file or executable unavailable"
+                        elif isinstance(exc, PermissionError):
+                            result["reason"] = "permission denied"
+                        else:
+                            result["reason"] = f"agent {result['stage']} failed"
+                        return
+            if self.result["outcome"] != "done" and not self.result["code"]:
+                self.result["code"] = 1
+            self.result.pop("stage", None)
+        finally:
+            self.release()
 
 
 def call(config, *, api=None):
@@ -178,14 +252,15 @@ def prepare(api, registry, job, previous, session=None, *, exclude=()):
     return polling.prepare(registry, pairs, None, session)
 
 
-def decide(channel, job, *, source=None, key=None, session=None, reservation=None):
+def decide(channel, job, *, source=None, key=None, session=None, reservation=None, exclude=(), redirect=None):
     """Retry preparation only after an explicit refusal to commit stale policy."""
-    op = "handoff" if key else "reserve" if source else "admit"
+    op = "handoff" if key and source else "reserve" if source else "admit"
     for _ in range(3):
         registry = Registry(channel.api)
         prepared = prepare(channel.api, registry, job, channel.snapshot(), session,
-                           exclude={source} if op == "reserve" else ())
-        answer = channel.decide(op, prepared, job, source=source, key=key, session=session, reservation=reservation)
+                           exclude=set(exclude) | ({source} if source else set()))
+        answer = channel.decide(op, prepared, job, source=source, key=key, session=session, reservation=reservation,
+                                redirect=redirect)
         if not answer.get("retry"):
             return prepared.choice, answer
         channel.event("prepare_retry", reason="registry or broker changed")
@@ -216,30 +291,7 @@ def invoke(config, api, caller):
     try:
         result["stage"] = "session"
         session = channel.send("session")["session"] if job.get("session") else None
-        choice, answer = decide(channel, job, session=session)
-        if not answer["chosen"]:
-            result.update(outcome="no_candidate", free_at=answer["free_at"])
-            del result["stage"]
-        else:
-            chosen = tuple(answer["chosen"])
-            name, model = chosen
-            inst = choice.candidates[chosen].inst
-            inst.setdefault("_account", answer["account"])
-            result.update(instance=name, type=inst["type"], model=model)
-            with channel.lease(answer["key"]):
-                try:
-                    execute(channel, answer["key"], choice, job, session, result)
-                except (Exception, SystemExit) as e:
-                    result.update(code=result["code"] or 1, error=type(e).__name__)
-                    failure = choice.candidates[chosen].inst.get("_failure")
-                    if isinstance(failure, Failure):
-                        result["reason"] = failure.value
-                    elif isinstance(e, FileNotFoundError):
-                        result["reason"] = "required file or executable unavailable"
-                    elif isinstance(e, PermissionError):
-                        result["reason"] = "permission denied"
-                    else:
-                        result["reason"] = f"agent {result['stage']} failed"
+        Invocation(channel, job, session, result).run()
         return result
     except (Exception, SystemExit) as exc:
         # Only known client rejections are safe to quote. Adapter messages can contain input.

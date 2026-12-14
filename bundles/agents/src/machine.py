@@ -243,7 +243,39 @@ class Machine:
                 return {}
             if not item or not same_call(item, info):
                 raise Rejected("unknown or expired agent lease")
-            if op == "close":
+            if op == "watch":
+                return self.watch(state, item, request)
+            if op == "note":
+                grant = state["reservations"].get(request["target"])
+                valid = (grant and grant["token"] == request["token"] and same_call(grant, info)
+                         and selection.timestamp(grant["expires_at"]) > selection.now() and self.current_source(grant))
+                if valid and item.get("note") != request["path"]:
+                    item["note"] = request["path"]
+                    self.record(state, "note_requested", **info, instance=item["instance"], target=request["target"],
+                                path=item["note"], method=request["method"])
+                    self.save(state)
+                return {"valid": bool(valid)}
+            if op == "transfer":
+                if process.running(item):
+                    raise Rejected("source still running")
+                item["transfer"] = request["files"]
+                if item.get("native"):
+                    session = self.session(info["session"], owner_of(info))
+                    session["transfer"] = item["transfer"]
+                    state.setdefault("outbox", {})["session"] = session
+                self.save(state)
+                return {}
+            if op == "restart":
+                if item.get("attempt") == request["attempt"]:
+                    return {}
+                if process.running(item):
+                    raise Rejected("agent still running")
+                self.check_log(request["log"])
+                for field in ("pid", "pgid", "birth", "recorded", "classification", "launching", "unconfirmed"):
+                    item.pop(field, None)
+                item.update(log=request["log"], attempt=request["attempt"])
+                self.record(state, "restart", **info, instance=item["instance"], reason=request["reason"], log=item["log"])
+            elif op == "close":
                 if process.running(item):
                     item.pop("client", None)
                 else:
@@ -258,18 +290,19 @@ class Machine:
             elif op == "started":
                 item.pop("unconfirmed", None)
                 item.update(pid=request["pid"], birth=request["birth"], pgid=request["pgid"], launching=False)
-            elif op in ("start", "exit"):
+            elif op in ("start", "confirm", "exit"):
                 # Repeated delivery of a lifecycle message must not rewrite a newer session.
                 if op in item.get("recorded", []):
                     return {}
                 sid = request["native"]
                 fields = ({"log": item["log"], "account": item["account"]} if op == "start"
-                          else {"code": request["code"]})
-                if sid:
+                          else {"code": request["code"]} if op == "exit" else {})
+                if sid and not request.get("provisional"):
                     inst = self.admitted(item).inst
                     self.save_session(info, inst, sid, request["baseline"], filters=item["filters"],
                                       interrupted=True, state=state)
                     item["native"] = sid
+                    item.pop("incoming", None)
                 self.record(state, op, **info, instance=item["instance"], native=sid, **fields)
                 item.setdefault("recorded", []).append(op)
             elif op == "finish":
@@ -285,6 +318,28 @@ class Machine:
                 raise Rejected("unknown broker operation")
             self.save(state)
             return {}
+
+    def watch(self, state, item, request):
+        """A live stream or an offline measurement can trigger the same decision as a poll."""
+        source = self.admitted(item)
+        inst = source.inst
+        when = selection.now()
+        current = source.read(state)
+        observed = request.get("observed")
+        poll = "previous" in request
+        if observed and (not poll or current == request["previous"]):
+            update = selection.snapshot(observed, when, inst)
+            if selection.matches(current, inst) and update["account"] == current["account"]:
+                record = selection.merge(current, update, inst, when, poll=poll)
+                source.write_exit(state, selection.schedule_trial(record, inst, when, item["retry_seconds"]))
+                self.save(state)
+        return {"due": self.below_threshold(source, state, when)}
+
+    @staticmethod
+    def below_threshold(source, state, when):
+        limits = selection.effective(source.read(state), source.inst, when)
+        return bool(limits.get("exhausted") or limits.get("resets_at")
+                    or selection.low(limits.get("remaining"), source.inst["handoff_at"]))
 
     def release(self, info, token):
         with self.store.lock():
@@ -421,15 +476,15 @@ class Machine:
         source = self.admitted(item)
         if not source.model:
             return False
-        if item.get("classification", {}).get("kind") == "limit":
+        if item.get("transfer") or item.get("incoming") and not process.running(item):
+            return True
+        if item.get("classification", {}).get("kind") in ("limit", "network"):
             return True
         current = registry.instances.get(source.name)
         if not current or selection.binding(current) != selection.binding(source.inst):
             return False
         source.inst["handoff_at"] = current["handoff_at"]
-        limits = selection.effective(source.read(state), source.inst, when)
-        return bool(limits.get("exhausted") or limits.get("resets_at")
-                    or selection.low(limits.get("remaining"), current["handoff_at"]))
+        return self.below_threshold(source, state, when)
 
     def _decide(self, state, request, registry, problems, when, broker):
         info, key = request["info"], request["id"]
@@ -439,7 +494,10 @@ class Machine:
             if any(a["session"] == info["session"] for a in state["active"].values()):
                 raise Rejected("a live session must request handoff through its lease")
             session = self.session(info["session"], owner_of(info))
-            if (not session.get("interrupted") or session["instance"] != request["source"]
+            generation = request.get("redirect")
+            if generation and session["call"] != generation:
+                raise Rejected("session changed during redirection")
+            if (not (session.get("interrupted") or generation) or session["instance"] != request["source"]
                     or session.get("filters") != request["filters"]):
                 raise Rejected("reservation requires an interrupted session and its original filters")
         if request["op"] == "handoff" and not self.handoff_due(state, request, registry, when):
@@ -453,6 +511,12 @@ class Machine:
         chosen = options[0] if options else None
         log, prompt = request["log"], request["prompt_file"]
         reason = None
+        replacing = request.get("key") if token else None
+        if replacing:
+            old = state["active"].get(replacing)
+            if (not old or not same_call(old, info) or old["filters"] != request["filters"]
+                    or process.running(old) or not (old.get("transfer") or old.get("incoming"))):
+                raise Rejected("cannot replace active source")
         if chosen and not reserve:
             self.check_log(log)
             if any(same_file(log, a.get("log")) or same_file(log, a.get("prompt_file"))
@@ -463,7 +527,8 @@ class Machine:
                         row["reasons"].append("log")
         if token and not chosen:
             reason = "reservation expired or target unavailable"
-        if chosen and not reserve and any(a["session"] == info["session"] for a in state["active"].values()):
+        if chosen and not reserve and any(a["session"] == info["session"] and k != replacing
+                                          for k, a in state["active"].items()):
             reason = "session is still active on another instance"
         if reserve and any(selection.owns(r, info) for r in state["reservations"].values()):
             reason = "session already has a reservation"
@@ -495,6 +560,9 @@ class Machine:
             answer["reservation"] = item
         else:
             if token:
+                if replacing:
+                    del state["active"][replacing]
+                item["incoming"] = state["reservations"][name]["source_call"] or True
                 del state["reservations"][name]
                 self.record(state, "reservation_consumed", **info, instance=name)
             else:
@@ -544,7 +612,8 @@ class Machine:
                                                 state, info, when)
             if options:
                 free = when.isoformat()
-        self.record(state, "classification", **info, kind=kind, resets_at=(observed or {}).get("resets_at"), free_at=free)
+        self.record(state, "classification", **info, instance=name, kind=kind,
+                    resets_at=(observed or {}).get("resets_at"), free_at=free)
         state["active"][key] = active
         return {"free_at": free, "kind": kind}
 

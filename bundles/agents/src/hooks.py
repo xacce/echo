@@ -1,9 +1,9 @@
 """Execute potentially blocking adapter hooks in a supervised child of the call."""
 import json
-import sys
 import subprocess
-from functools import partial
+import sys
 import time
+from functools import partial
 from pathlib import Path
 
 from . import adapters, process
@@ -14,28 +14,32 @@ def context(inst):
             ("_call", "_account", "_baseline", "_handler", "_output_chars", "_history_dir", "_stage_dir")}
 
 
+def inspect(adapter, inst, sid, log, code):
+    """Use the same CLI evidence at a poll and after a fast exit."""
+    result = {}
+    if hasattr(adapter, "session_id"):
+        result["native"] = adapter.session_id(inst, log)
+        sid = sid or result["native"]
+    if sid and hasattr(adapter, "opened"):
+        result["opened"] = adapter.opened(inst, sid, log) is True
+    if hasattr(adapter, "observed_limits"):
+        result["observed"] = adapter.observed_limits(inst, log)
+    if code is not None:
+        result["outcome"] = adapter.classify(inst, log, code)
+    return result
+
+
 def worker(api, argv):
     method, = argv
     if method not in ("safe_point", "notify", "export", "import_", "migrate", "launch", "inspect", "report", "reply"):
         raise ValueError("unknown agent hook")
     request = json.load(sys.stdin)
     inst, args = request["instance"], request["args"]
-    inst.update(_api=api, _spawn=process.spawn)
+    inst.update(_api=api, _spawn=partial(process.spawn, contained=True))
     if method == "launch":
         return launch_worker(inst, *args)
     if method in ("inspect", "report"):
-        adapter = adapters.load(inst)
-        sid, log, code = args
-        result = {}
-        if hasattr(adapter, "session_id"):
-            result["native"] = adapter.session_id(inst, log)
-            sid = sid or result["native"]
-        if sid and hasattr(adapter, "opened"):
-            result["opened"] = adapter.opened(inst, sid, log) is True
-        if hasattr(adapter, "observed_limits"):
-            result["observed"] = adapter.observed_limits(inst, log)
-        if method == "report":
-            result["outcome"] = adapter.classify(inst, log, code)
+        result = inspect(adapters.load(inst), inst, *args)
         print(json.dumps({"value": result}))
         return
     skipped = 0
@@ -49,7 +53,7 @@ def worker(api, argv):
         fn = getattr(adapters.load(inst), method)
         if method == "migrate":
             source, sid = args
-            source.update(_api=api, _spawn=process.spawn)
+            source.update(_api=api, _spawn=inst["_spawn"])
             value = fn(source, inst, sid)
         else:
             value = fn(inst, *args)
@@ -75,7 +79,7 @@ def launch_worker(inst, model, session, ready):
     """Stay in the client's process group or Windows job until the CLI exits."""
     adapter = adapters.load(inst)
     events = []
-    inst.update(_spawn=partial(process.spawn, contained=True), _started=lambda proc: None,
+    inst.update(_started=lambda proc: None,
                 _event=lambda name, **fields: events.append([name, fields]))
     job = inst["_call"]
     if session:

@@ -4,6 +4,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 
 from . import process, selection
 from .registry import Registry
@@ -168,7 +169,7 @@ def worker(api, argv):
         raise api.EchoError("registry changed before probe")
     registry.poll_seconds = int(interval)
     request = json.load(sys.stdin)
-    registry.instances[name].update(_api=api, _call=request["call"], _spawn=process.spawn)
+    registry.instances[name].update(_api=api, _call=request["call"], _spawn=partial(process.spawn, contained=True))
     pairs = [(name, key) for key in request["models"]]
     prepared = prepare(registry, pairs or [(name, None)], request["snapshot"], request.get("session"))
     unavailable = [c.model for c in prepared.choice.candidates.values() if c.connection_unavailable]

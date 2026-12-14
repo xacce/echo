@@ -53,17 +53,7 @@ class Supervisor:
         if self.isolated:
             method = "inspect" if code is None else "report"
             return hooks.run(self.inst, method, self.sid, log, code, deadline=self.call.deadline)["value"]
-        data = {}
-        if code is not None:
-            data["outcome"] = adapter.classify(self.inst, log, code)
-        if hasattr(adapter, "session_id"):
-            data["native"] = adapter.session_id(self.inst, log)
-        sid = self.sid or data.get("native")
-        if sid and hasattr(adapter, "opened"):
-            data["opened"] = adapter.opened(self.inst, sid, log) is True
-        if hasattr(adapter, "observed_limits"):
-            data["observed"] = adapter.observed_limits(self.inst, log)
-        return data
+        return hooks.inspect(adapter, self.inst, self.sid, log, code)
 
     def reply(self):
         if self.isolated:
@@ -177,6 +167,8 @@ class Supervisor:
     def note_wait(self, proc):
         if not self.failed_note:
             try:
+                if time.monotonic() >= self.note_deadline:
+                    raise subprocess.TimeoutExpired(proc.args, self.registry.note_seconds)
                 return process.wait(proc, self.note_deadline)
             except subprocess.TimeoutExpired:
                 self.event("note_timeout")
@@ -276,7 +268,7 @@ class Supervisor:
                 self.begin_note()
             if self.isolated:
                 proc, native = hooks.launch(self.inst, self.model, self.sid, self.call.transfer.path(".ready"),
-                                            self.note_deadline or self.call.deadline)
+                                            self.call.deadline)
             elif self.sid:
                 proc, native = adapter.resume(self.inst, self.model, self.sid, job.get("message") or "")
             else:

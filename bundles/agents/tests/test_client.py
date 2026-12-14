@@ -1246,7 +1246,7 @@ def safe_point(inst, session):
 def export(inst, session):
     log_event(inst, "export", session)
     path = Path(inst["home"]).with_suffix(".jsonl")
-    path.write_text('{"role":"user","text":"old task"}\n'
+    path.write_text('{"role":"user","text":"old task","reasoning":"hidden"}\n'
                     '{"role":"tool_result","id":"a","output":"123456789"}\n')
     return path
 
@@ -1713,6 +1713,26 @@ def launch(inst, mode, native, message):
         self.assertEqual((result["outcome"], result["hops"]), ("limited_wait", ["x", "y"]))
         self.assertGreater(selection.timestamp(result["free_at"]), selection.now())
         self.assertEqual([e["instance"] for e in self.events if e["event"] == "classification"], ["x", "x", "y", "y"])
+
+    def test_network_source_becomes_eligible_after_real_progress_on_y(self):
+        self.configure({"x": {"classification": "network"}, "y": {"classification": "limit"}},
+                       network_retries=0, extra="""
+def opened(inst, session, log):
+    return True
+
+
+original = export
+def export(inst, session):
+    path = original(inst, session)
+    if inst["name"] == "y":
+        Path(inst["home"]).with_name("x.json").write_text('{"limits":{"remaining":1}}')
+        with path.open("a") as out:
+            print(json.dumps({"role":"assistant","text":"completed a step"}), file=out)
+    return path
+""")
+        result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y", "x"]))
+        self.assertEqual(self.rows[-2][2][-1]["text"], "completed a step")
 
     def test_partial_history_keeps_checkpoint_and_new_turns_but_requires_clean_start(self):
         self.configure({"x": {}, "y": {}}, extra=r"""

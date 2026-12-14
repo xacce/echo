@@ -275,6 +275,9 @@ class Invocation:
                 item.job = dict(item.job, message="Continue the interrupted task from where you left off.")
         run = Supervisor(self, item)
         kind = run.run()
+        if (self.network_until and run.confirmed and kind in ("limit", "network") and run.sid
+                and self.transfer.progressed(inst, run.sid, choice.registry.output_chars)):
+            self.network_until.clear()
         if kind == "network":
             # A CLI init alone cannot reset another instance's retry budget.
             self.network_until[name] = selection.retry_time(selection.now(), choice.registry.retry_seconds)

@@ -108,7 +108,6 @@ def launch(inst, model, session, ready, deadline, on_timeout=None):
             if time.monotonic() >= deadline:
                 if on_timeout:
                     on_timeout(proc, ready.with_suffix(".host"))
-                    return proc, session
                 raise TimeoutError("agent launch timed out")
             if proc.poll() is not None and not ready.exists():
                 raise RuntimeError("adapter did not launch")

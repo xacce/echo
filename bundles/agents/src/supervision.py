@@ -180,7 +180,7 @@ class Supervisor:
                     # Before ready, only the supervisor and hook host can be
                     # stopped unconditionally. Any other child may be a tool.
                     worker = int(host.read_text(encoding="ascii")) if host.exists() else None
-                    if worker is None or held == {proc.pid, worker}:
+                    if held == {proc.pid} or held == {proc.pid, worker}:
                         process.stop(proc)
                         return True
                 limit = time.monotonic() + 10

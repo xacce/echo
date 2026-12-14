@@ -1625,6 +1625,7 @@ def resume(inst, model, session, message):
         self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
         self.assertFalse((self.p.root / "late").exists())
         self.assertIsNone(client.process.birth(int((self.p.root / "host.pid").read_text())))
+        self.assertEqual([e["instance"] for e in self.events if e["event"] == "start"], ["x", "y"])
         self.assertIn("interrupted", self.rows[-1][-1])
         self.assertIn("note_timeout", [e["event"] for e in self.events])
         self.assert_partial_note_discarded()

@@ -68,6 +68,7 @@
   "echo:agents/test_client.Handoffs.test_slow_resume_refusal_then_failed_clean_start_preserves_source_for_z",
   "echo:agents/test_client.Handoffs.test_source_can_no_longer_export_after_writing_its_note",
   "echo:agents/test_client.Handoffs.test_source_hits_limit_after_reservation_while_a_tool_is_running",
+  "echo:agents/test_client.Handoffs.test_stream_keeps_one_echo_session_and_reports_spend_and_reply_across_hops",
   "echo:agents/test_client.Handoffs.test_target_disappears_or_cannot_launch_and_selection_reuses_the_note",
   "echo:agents/test_client.Handoffs.test_tool_starts_during_reservation_check_and_cannot_start_during_stop",
   "echo:agents/test_client.Handoffs.test_transient_opened_error_does_not_cut_a_tool_write_or_hide_final_progress",

@@ -1,0 +1,28 @@
+{
+ "task": 525,
+ "chain": "chain/resources-and-test-impact",
+ "areas": [],
+ "tests": [
+  "echo:resources/alone",
+  "echo:resources/test_resources.CollectorTests.test_a_clean_stop_writes_what_is_buffered",
+  "echo:resources/test_resources.CollectorTests.test_a_failed_write_is_counted_lost_and_the_collector_serves_on",
+  "echo:resources/test_resources.CollectorTests.test_a_full_buffer_marks_the_samples_it_lost",
+  "echo:resources/test_resources.CollectorTests.test_a_reader_never_waits_for_the_history_writer",
+  "echo:resources/test_resources.CollectorTests.test_polling_falls_back_when_nobody_reads",
+  "echo:resources/test_resources.CollectorTests.test_the_history_keeps_one_previous_file",
+  "echo:resources/test_resources.CpuTests.test_a_counter_reads_totals_and_a_rate_over_the_interval",
+  "echo:resources/test_resources.CpuTests.test_a_counter_that_does_not_move_is_pending_never_a_zero",
+  "echo:resources/test_resources.CpuTests.test_a_counter_without_a_source_keeps_the_others",
+  "echo:resources/test_resources.CpuTests.test_a_source_that_cannot_be_read_is_a_reason_not_a_zero",
+  "echo:resources/test_resources.ReaderTests.test_a_collector_of_another_echo_is_refused_with_its_protocol",
+  "echo:resources/test_resources.ReaderTests.test_a_collector_that_stopped_does_not_answer",
+  "echo:resources/test_resources.ReaderTests.test_a_collector_without_a_sample_says_so",
+  "echo:resources/test_resources.ReaderTests.test_a_stranger_on_the_port_is_not_the_collector",
+  "echo:resources/test_resources.ReaderTests.test_a_stranger_whose_answer_is_not_a_document_is_not_trusted",
+  "echo:resources/test_resources.ReaderTests.test_an_endpoint_that_is_not_one_is_unreadable",
+  "echo:resources/test_resources.ReaderTests.test_no_collector_says_why_in_one_line",
+  "echo:resources/test_resources.RunnerTests.test_the_runner_starts_the_collector_once_and_stops_it_with_itself",
+  "echo:resources/test_resources.ServiceTests.test_a_reader_answers_while_a_history_write_is_stuck",
+  "echo:resources/test_resources.ServiceTests.test_two_projects_share_one_collector_one_successor_then_nothing_and_again"
+ ]
+}

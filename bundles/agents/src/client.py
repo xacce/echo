@@ -317,7 +317,7 @@ def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=F
             binding_error = "session handler changed or cannot be verified"
             pairs = []
             break
-        inst.update(_api=api, _call=job, _spawn=process.spawn, _handler=handler)
+        inst.update(_api=api, _call=job, _spawn=process.spawn, _handler=handler, _deadline=deadline)
     if previous is not None:
         if session and session.get("account") is not None and session["instance"] in names:
             refresh |= "adapter" in registry.instances[session["instance"]]
@@ -339,6 +339,8 @@ def decide(channel, job, *, source=None, key=None, session=None, reservation=Non
     """Retry preparation only after an explicit refusal to commit stale policy."""
     op = "handoff" if key and source else "reserve" if source else "admit"
     for _ in range(3):
+        if channel.deadline is not None and time.monotonic() >= channel.deadline:
+            raise TimeoutError("call deadline exceeded")
         registry = Registry(channel.api)
         prepared = prepare(channel.api, registry, job, channel.snapshot(), session,
                            exclude=set(exclude) | ({source} if source else set()), refresh=bool(reservation) or refresh,

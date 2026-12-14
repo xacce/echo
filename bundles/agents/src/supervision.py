@@ -110,14 +110,21 @@ class Supervisor:
             except TimeoutError:
                 self.event("note_timeout", method="notify")
                 self.failed_note = True
-                process.stop(proc)
             except (Exception, SystemExit) as exc:
                 self.event("notify_failed", reason=type(exc).__name__)
                 self.notify_unavailable = True
+                path.unlink(missing_ok=True)
                 self.note = None
                 return False
             return True
 
+        if not self.stop_at_boundary(proc, require_grant=True):
+            return False
+        self.note_command = command
+        self.note = path
+        return True
+
+    def stop_at_boundary(self, proc, *, require_grant):
         # No tool may start between the adapter reading its transcript and the
         # stop. If even one descendant cannot be held, leave the CLI running.
         with freeze.tree(proc) as held:
@@ -130,25 +137,34 @@ class Supervisor:
             except (Exception, SystemExit) as exc:
                 self.event("safe_point_failed", reason=type(exc).__name__)
                 return False
-            if reply["value"] is not True or not self.authorized() or proc.poll() is not None:
+            if reply["value"] is not True or (require_grant and not self.authorized()) or proc.poll() is not None:
                 return False
             process.stop(proc)
-        self.note_command = command
-        self.note = path
-        return True
+            return True
 
     def begin_note(self):
         end = time.monotonic() + self.registry.note_seconds
         self.note_deadline = min(end, self.call.deadline or end)
 
     def note_wait(self, proc):
-        try:
-            return process.wait(proc, self.note_deadline)
-        except subprocess.TimeoutExpired:
-            self.event("note_timeout")
-            self.failed_note = True
+        if not self.failed_note:
+            try:
+                return process.wait(proc, self.note_deadline)
+            except subprocess.TimeoutExpired:
+                self.event("note_timeout")
+                self.failed_note = True
+        # A live agent may have ignored notify and continued using tools.
+        # The note is lost, but its timeout does not authorize a torn edit.
+        if self.note_turn:
             process.stop(proc)
-            return process.TIMEOUT_CODE
+        else:
+            while proc.poll() is None and not self.call.expired():
+                if self.stop_at_boundary(proc, require_grant=False):
+                    break
+                time.sleep(.25)
+            if proc.poll() is None:
+                process.stop(proc)  # The caller's explicit hard timeout.
+        return process.TIMEOUT_CODE
 
     def opened(self, *, completed=False):
         if not self.sid or (self.expected and self.sid != self.expected):

@@ -1222,8 +1222,6 @@ def export(inst, session):
     path = Path(inst["home"]).with_suffix(".jsonl")
     path.write_text('{"role":"user","text":"old task"}\n{"role":"reasoning","text":"hidden"}\n'
                     '{"role":"tool_result","id":"a","output":"123456789"}\n{broken\n')
-    if data(inst).get("slow_export"):
-        time.sleep(1.2)
     return path
 
 
@@ -1491,6 +1489,7 @@ def notify(inst, session, command):
         self.assertIn("interrupted", self.rows[-1][-1])
         self.assertIsNone(client.process.birth(int((self.p.root / "x.pid").read_text())))
         self.assert_partial_note_discarded()
+        self.assertIn(["x", "safe"], self.rows)
 
     def test_blocking_export_expires_the_call_and_releases_the_reservation(self):
         self.configure({"x": {"classification": "limit"}, "y": {}}, extra="""
@@ -1871,13 +1870,28 @@ def import_(inst, history):
         self.assertIn("private progress", self.rows[-1][-1])
 
     def test_expired_reservation_during_export_cannot_authorize_launch(self):
-        self.configure({"x": {"live": True, "slow_export": True}, "y": {}, "z": {}}, reserve_seconds=1)
-        result = self.invoke()
+        self.configure({"x": {"live": True}, "y": {}, "z": {}}, extra="""
+real_export = export
+def export(inst, session):
+    path = real_export(inst, session)
+    Path(inst["home"]).with_name("exported").touch()
+    return path
+""", reserve_seconds=30)
+        now = selection.now
+
+        def clock():
+            return now() + timedelta(seconds=40) if (self.p.root / "exported").exists() else now()
+
+        with mock.patch.object(selection, "now", side_effect=clock):
+            result = self.invoke()
         self.assertEqual(result["outcome"], "done")
         self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
         self.assertIn("private progress", self.rows[-1][-1])
         self.assertIn("reservation_expired", [e["event"] for e in self.events])
-        self.assertGreaterEqual(sum(e["event"] == "reserved" for e in self.events), 2)
+        first, second = [e for e in self.events if e["event"] == "reserved"]
+        self.assertNotEqual(first["token"], second["token"])
+        self.assertEqual([e["token"] for e in self.events if e["event"] == "reservation_expired"], [first["token"]])
+        self.assertEqual(sum(r[1] == "import" for r in self.rows), 1)
 
 
 class Broker(TestCase):

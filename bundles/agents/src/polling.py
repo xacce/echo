@@ -17,6 +17,8 @@ def probe(registry, names, previous, *, quotas):
     health, updates = {}, {}
     for name in names:
         inst, adapter = registry.instances[name], registry.adapters[name]
+        if inst.get("_deadline") is not None and time.monotonic() >= inst["_deadline"]:
+            raise TimeoutError("call deadline exceeded")
         health[name] = ""
         if inst["host"] != "local":
             health[name] = "remote host unavailable"

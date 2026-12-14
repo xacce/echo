@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import time
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -46,12 +47,17 @@ def environment(inst, overrides, *, protected=(), prefixes=(), provider_keys=Fal
     return child
 
 
+def budget(inst, maximum):
+    deadline = inst.get("_deadline")
+    return maximum if deadline is None else min(maximum, max(0, deadline - time.monotonic()))
+
+
 def probe(inst, env, *args):
     exe = tools.find_exe(inst["type"])
     if not exe:
         return None
     result = subprocess.run([exe, *args], env=env, cwd=inst.get("_call", {}).get("cwd"),
-                            stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=budget(inst, 10),
                             encoding="utf-8", errors="replace")
     return result.stdout if result.returncode == 0 else None
 

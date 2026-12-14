@@ -80,7 +80,7 @@ def account_limits(exe, inst):
     with subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, env=env(inst), cwd=inst.get("_call", {}).get("cwd"), encoding="utf-8",
                           start_new_session=os.name != "nt") as proc:
-        timer = threading.Timer(15, process.stop, (proc,))
+        timer = threading.Timer(common.budget(inst, 15), process.stop, (proc,))
         timer.start()
         try:
             request(proc, "initialize", 0, clientInfo={"name": "echo", "title": "echo", "version": "1"})
@@ -127,7 +127,7 @@ def start(inst, model, call, session=None):
     if session:
         return proc, session
     # A slow launch or early failure may have no thread yet. Recheck on exit in that case.
-    deadline = time.monotonic() + min(5, call.get("timeout") or 5)
+    deadline = time.monotonic() + common.budget(inst, min(5, call.get("timeout") or 5))
     while proc.poll() is None and time.monotonic() < deadline:
         sid = session_id(inst, call["log"])
         if sid:

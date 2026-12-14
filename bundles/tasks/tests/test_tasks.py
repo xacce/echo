@@ -432,6 +432,10 @@ class TasksTest(TestCase):
 
     def test_a_chain_suspended_by_hand_stays_suspended_after_its_sync(self):
         t = self.synced()
+        # Keep a runner's connection across the commands. Each command still
+        # commits independently, without tearing down the WAL between moves.
+        runner = store_.Store(t.api, scoped=False)
+        self.addCleanup(runner.close)
         t.out("add", "API")
         t.out("release", "1")
         t.out("chain", "1", "suspend")
@@ -440,6 +444,7 @@ class TasksTest(TestCase):
         self.assertEqual(t.out("chain", "1", "synced"),
                          "chain #1: synced, stays suspended (`chain 1 resume` continues it)")
         self.assertEqual(t.js("chains")[0]["suspended"], True)
+        self.assertIn(1, runner.suspended())
         t.out("chain", "1", "resume")
         # changed during the sync: resume lets it go on after it, suspend keeps it out
         t.out("chain", "1", "sync")
@@ -448,8 +453,11 @@ class TasksTest(TestCase):
         self.assertEqual(t.out("chain", "1", "resume"),
                          "chain #1: suspended for sync #3; it resumes when the sync is done")
         self.assertEqual(t.js("chains")[0]["suspended"], True)  # still out until it is synced
+        self.assertEqual(runner.syncs(), {1: 3})
         t.done("3")
         self.assertEqual(t.out("chain", "1", "synced"), "chain #1: synced, resumed")
+        self.assertNotIn(1, runner.suspended())
+        self.assertEqual(runner.syncs(), {})
 
     def test_a_dropped_sync_leaves_the_chain_suspended(self):
         t = self.synced()

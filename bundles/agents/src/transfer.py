@@ -5,9 +5,10 @@ import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import history, hooks
+from . import history, hooks, process
 
 
+NOTE_HEADER = "Continue the original task using this handoff note:\n"
 RECOVER = ("The previous agent was interrupted without a handoff note. "
            "Recover progress from the history and working copy and continue the original task.")
 
@@ -21,6 +22,10 @@ def read(path):
     return ""
 
 
+def tracked_changes(base):
+    return any(line.startswith(("1 ", "2 ", "u ")) for line in (base.get("status") or "").splitlines())
+
+
 class Transfer:
     def __init__(self, channel, job, base, deadline, session):
         self.channel, self.job, self.base = channel, job, base
@@ -31,6 +36,14 @@ class Transfer:
         if not self.prompt.exists() and job.get("prompt_file"):
             self.prompt.write_bytes(Path(job["prompt_file"]).read_bytes())
             self.initial.write_text(job.get("message") or "", encoding="utf-8")
+        self.path_before = self.root / "initial.diff"
+        if not session and tracked_changes(base):
+            # Keep the initial contents private, including changes X may later revert.
+            try:
+                patch = self.diff()
+                self.path_before.write_text(patch, encoding="utf-8")
+            except (OSError, channel.api.EchoError) as exc:
+                channel.event("baseline_diff_failed", reason=type(exc).__name__)
         self.files = {}
         self.source = self.native = self.published = None
         self.deadline = deadline
@@ -86,17 +99,29 @@ class Transfer:
                 fresh = False
                 self.channel.event("export_failed", instance=inst["name"], reason=type(exc).__name__)
 
+            # Opening the imported session does not prove that the CLI has
+            # appended the separate handoff command to its transcript.
+            pending = self.archive.get("pending_note")
+            content = read(pending)
+            if content and part.exists() and any(
+                    row["role"] == "user" and NOTE_HEADER + content in row["text"] for row in history.read(part)):
+                pending = None
+            note = note or pending
             prefix_rows = 0
 
             def rows():
                 nonlocal complete, prefix_rows
                 prior = prefix if fresh else latest or prefix
                 previous = Counter()
+                content = read(note)
+                included = False
                 if prior:
                     try:
                         for row in history.read(prior, invalid=invalid):
                             if not fresh:
                                 previous[history.signature(row)] += 1
+                            if row["role"] == "note" and row["text"] == content:
+                                included = True
                             prefix_rows += 1
                             yield row
                     except OSError:
@@ -109,7 +134,9 @@ class Transfer:
                             previous[key] -= 1
                         else:
                             yield row
-                if content := read(note):
+                            if row["role"] == "note" and row["text"] == content:
+                                included = True
+                if content and not included:
                     yield {"role": "note", "text": content}
 
             history.write(output, rows(), limit, invalid)
@@ -120,20 +147,21 @@ class Transfer:
                                checkpoint=latest or prefix)
         self.channel.event("export", instance=inst["name"], path=str(output), skipped=bad,
                            note=bool(self.files["note"]), complete=complete)
-        self.archive.update(latest=str(output), complete=complete, native=sid,
+        self.archive.update(latest=str(output), complete=complete, native=sid, pending_note=self.files["note"],
                             prefix_rows=prefix_rows if fresh else self.archive.get("prefix_rows", 0))
 
-    def receiving(self, imported):
+    def receiving(self, native=None):
         # A native reader already contains the transferred turns. A clean session
         # only knows the new segment, so its next export needs the old prefix.
         path = self.files["history"]
         complete = self.files.get("complete", False)
-        self.archive = {"prefix": None if imported else path, "prefix_complete": complete,
+        self.archive = {"prefix": None if native else path, "prefix_complete": complete,
+                        "native": native, "pending_note": self.files.get("note"),
                         "latest": path, "complete": complete}
 
     def message(self):
-        note = read(self.files.get("note"))
-        instruction = ("Continue the original task using this handoff note:\n" + note) if note else RECOVER
+        note = read(self.files.get("note") or self.archive.get("pending_note"))
+        instruction = NOTE_HEADER + note if note else RECOVER
         if self.job.get("session") and self.job.get("message"):
             instruction += "\n\nCurrent request:\n" + self.job["message"]
         return instruction
@@ -179,29 +207,46 @@ class Transfer:
             self.published.unlink(missing_ok=True)
             self.published = None
 
+    def diff(self):
+        api, base = self.channel.api, self.base
+        args = ["diff", "--no-ext-diff", "--no-textconv"]
+        root = Path(base["root"])
+        if base.get("head"):
+            return api.git(*args, base["head"], "--", cwd=root)
+        return (api.git(*args, "--cached", cwd=root) + "\n" + api.git(*args, cwd=root)).strip()
+
+    def show_patch(self, patch):
+        if self.job["tools"] and len(patch) > 32000:
+            path = self.path(".diff")
+            path.write_text(patch, encoding="utf-8")
+            return "Full diff in " + str(path)
+        return patch or "(no tracked changes)"
+
     def worktree(self):
         api, base = self.channel.api, self.base
-        if not base.get("root"):
-            return "No Git working copy."
         cwd = Path(self.job["cwd"])
+        initial = (f"Initial working copy: {base.get('root')}\nInitial HEAD: {base.get('head')}\n"
+                   f"Initial git status:\n{base.get('status')}\n")
+        if tracked_changes(base):
+            initial += ("Tracked changes already present before the task (compare with the current patch "
+                        "to identify reversions):\n" + self.show_patch(read(self.path_before) or "(patch unavailable)") + "\n")
         try:
-            status = api.git("status", "--porcelain=v2", "--untracked-files=all", cwd=cwd)
-            args = [base["head"]] if base.get("head") else []
-            diff = api.git("diff", "--no-ext-diff", "--no-textconv", *args, "--", cwd=cwd)
-            if not args:
-                diff = api.git("diff", "--cached", cwd=cwd) + "\n" + diff
-            if self.job["tools"] and len(diff) > 32000:
-                path = self.path(".diff")
-                path.write_text(diff, encoding="utf-8")
-                diff = "Full diff in " + str(path)
-            return (f"Initial HEAD: {base.get('head')}\nInitial git status:\n{base.get('status')}\n"
-                    f"Current git status:\n{status}\nGit diff from initial HEAD:\n{diff}")
+            root = process.worktree(api, cwd)
+            status = (api.git("status", "--porcelain=v2", "--untracked-files=all", cwd=cwd)
+                      if root else "No Git working copy.")
+            current = f"Current working copy: {root}\nCurrent git status:\n{status}\n"
+            if not root and not base.get("root"):
+                return status
+            if not root or not base.get("root") or Path(root).resolve() != Path(base["root"]).resolve():
+                self.channel.event("worktree_changed")
+                return initial + current + "Different working copy. No comparison to the initial HEAD is possible."
+            return initial + current + "Git diff from initial HEAD:\n" + self.show_patch(self.diff())
         except (OSError, api.EchoError) as exc:
             self.channel.event("diff_failed", reason=type(exc).__name__)
-            return f"Inspect the working copy from initial HEAD {base.get('head')}."
+            return initial + "Working copy comparison unavailable."
 
     def clean(self, job):
-        self.receiving(False)
+        self.receiving()
         path = self.files["history"]
         self.channel.event("clean_start", history=path)
         pointer = "Searchable JSONL history: " + path

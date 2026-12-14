@@ -223,12 +223,11 @@ class Machine:
 
     def dispatch(self, request, *, broker=None, prepared=None):
         """The only write interface used by clients, over TCP or in process."""
-        contract = request.get("contract", 2)
-        if contract != CONTRACT:
-            raise Rejected(f"incompatible agents contracts (client {contract}, broker {CONTRACT})")
-        op, info = request["op"], request["info"]
+        op = request["op"]
         if op in DECISIONS:
             return self.decide(request, broker=broker, prepared=prepared)
+        self.check_contract(request)
+        info = request["info"]
         if op == "release":
             return {"released": self.release(info, request["token"])}
         with self.store.lock():
@@ -398,11 +397,15 @@ class Machine:
             return {"error": "agent lease already closed"}
         return answer
 
-    def decide(self, request, *, broker=None, prepared=None):
-        """Probe outside the transaction. Recheck both the receipt and registry under lock."""
-        contract = request.get("contract", 1)
+    @staticmethod
+    def check_contract(request):
+        contract = request.get("contract", 2)
         if contract != CONTRACT:
             raise Rejected(f"incompatible agents contracts (client {contract}, broker {CONTRACT})")
+
+    def decide(self, request, *, broker=None, prepared=None):
+        """Probe outside the transaction. Recheck both the receipt and registry under lock."""
+        self.check_contract(request)
         with self.store.lock():
             state = self.load()
             when = selection.now()
@@ -471,6 +474,8 @@ class Machine:
             inst.update({k: v for k, v in row["identity"].items() if k in ("_account", "_handler")})
             failure = problems.get(name, {})
             problem = row["problem"] or failure.get(model) or failure.get(None, "")
+            if session and inst.get("_handler") != session.get("handler"):
+                problem = "session handler changed or cannot be verified"
             if inst["host"] != "local":
                 problem = "remote host unavailable"
             priority = registry.models[model].get("priority", 100) if model else 0

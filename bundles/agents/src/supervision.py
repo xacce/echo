@@ -2,10 +2,40 @@
 import subprocess
 import time
 import uuid
+from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 
 from . import freeze, hooks, polling, process, selection
 from .transfer import read
+
+
+class Phase(Enum):
+    IDLE = auto()
+    STOPPED = auto()
+    NOTIFIED = auto()
+    RESUMING = auto()
+    TIMED_OUT = auto()
+    WRITTEN = auto()
+    LOST = auto()
+
+
+@dataclass
+class Note:
+    phase: Phase = Phase.IDLE
+    path: Path | None = None
+    command: str = ""
+    marker: str | None = None
+    deadline: float | None = None
+
+    def begin(self, phase, seconds, deadline):
+        self.phase = phase
+        end = time.monotonic() + seconds
+        self.deadline = min(end, deadline or end)
+
+    @property
+    def written(self):
+        return self.path if self.phase == Phase.WRITTEN else None
 
 
 class Supervisor:
@@ -26,13 +56,9 @@ class Supervisor:
         self.expected = item.native if item.incoming else None
         self.isolated = "adapter" in self.inst and call.deadline is not None
         self.retry_resume = self.acknowledged = False
-        self.marker = None
-        self.reported = self.note_deadline = None
-        self.failed_note = False
-        self.registered = None
+        self.reported = self.registered = None
         self.notify_unavailable = False
-        self.note = self.note_command = None
-        self.note_turn = False
+        self.note = Note()
         self.result = call.result
         self.inst.update(_baseline=dict(call.transfer.base), _event=self.channel.event, _started=self.started)
         self.next_poll = time.monotonic() + self.registry.active_poll_seconds
@@ -98,7 +124,7 @@ class Supervisor:
         if not grant or self.call.grant_expired():
             return False
         reply = self.channel.send("note" if method else "note_check", key=self.key, target=grant["instance"],
-                                  token=grant["token"], path=str(self.note), method=method)
+                                  token=grant["token"], path=str(self.note.path), method=method)
         return reply["valid"] and not self.call.grant_expired() and not self.call.expired()
 
     def request_note(self, proc):
@@ -107,42 +133,42 @@ class Supervisor:
         if not self.authorized():
             self.call.release()
             return False
-        path = self.call.transfer.path(".note.md")
+        note = Note(path=self.call.transfer.path(".note.md"))
         if self.job["tools"]:
-            destination = f"to this file: {path}"
+            destination = f"to this file: {note.path}"
         else:
-            self.marker = "HANDOFF-" + uuid.uuid4().hex
-            destination = f"as your only reply. Start with this exact line:\n{self.marker}"
-        command = ("Handoff confirmed. Write a handoff note describing progress, next steps and important details "
-                   f"{destination}\nThen exit. Do no other work.")
+            note.marker = "HANDOFF-" + uuid.uuid4().hex
+            destination = f"as your only reply. Start with this exact line:\n{note.marker}"
+        note.command = ("Handoff confirmed. Write a handoff note describing progress, next steps and important details "
+                        f"{destination}\nThen exit. Do no other work.")
         if not self.notify_unavailable and hasattr(self.adapter, "notify"):
-            self.note = path
+            self.note = note
             if not self.authorized("notify") or proc.poll() is not None:
-                self.note = None
+                self.note = Note()
                 return False
-            self.begin_note()
+            note.begin(Phase.NOTIFIED, self.registry.note_seconds, self.call.deadline)
             try:
-                reply = hooks.run(self.inst, "notify", self.sid, command, deadline=self.note_deadline)
+                reply = hooks.run(self.inst, "notify", self.sid, note.command, deadline=note.deadline)
                 if reply["value"] is False:
                     raise NotImplementedError()
             except TimeoutError:
                 self.event("note_timeout", method="notify")
-                self.failed_note = True
+                note.phase = Phase.TIMED_OUT
             except (Exception, SystemExit) as exc:
                 self.event("notify_failed", reason=type(exc).__name__)
                 self.notify_unavailable = True
-                path.unlink(missing_ok=True)
-                self.note = None
+                note.path.unlink(missing_ok=True)
+                self.note = Note()
                 return False
             return True
 
         if not self.stop_at_boundary(proc, require_grant=True):
             return False
-        self.note_command = command
-        self.note = path
+        note.phase = Phase.STOPPED
+        self.note = note
         return True
 
-    def stop_at_boundary(self, proc, *, require_grant):
+    def stop_at_boundary(self, proc, *, require_grant, host=None):
         # No tool may start between the adapter reading its transcript and the
         # stop. If even one descendant cannot be held, leave the CLI running.
         with freeze.tree(proc) as held:
@@ -150,6 +176,13 @@ class Supervisor:
                 self.event("safe_point_failed", reason="could not suspend agent tree")
                 return False
             try:
+                if host is not None:
+                    # Before ready, only the supervisor and hook host can be
+                    # stopped unconditionally. Any other child may be a tool.
+                    worker = int(host.read_text(encoding="ascii")) if host.exists() else None
+                    if worker is None or held == {proc.pid, worker}:
+                        process.stop(proc)
+                        return True
                 limit = time.monotonic() + 10
                 reply = hooks.run(self.inst, "safe_point", self.sid, deadline=min(limit, self.call.deadline or limit))
             except (Exception, SystemExit) as exc:
@@ -160,22 +193,18 @@ class Supervisor:
             process.stop(proc)
             return True
 
-    def begin_note(self):
-        end = time.monotonic() + self.registry.note_seconds
-        self.note_deadline = min(end, self.call.deadline or end)
-
-    def note_wait(self, proc):
-        if not self.failed_note:
+    def note_wait(self, proc, host=None):
+        if self.note.phase != Phase.TIMED_OUT:
             try:
-                if time.monotonic() >= self.note_deadline:
+                if time.monotonic() >= self.note.deadline:
                     raise subprocess.TimeoutExpired(proc.args, self.registry.note_seconds)
-                return process.wait(proc, self.note_deadline)
+                return process.wait(proc, self.note.deadline)
             except subprocess.TimeoutExpired:
                 self.event("note_timeout")
-                self.failed_note = True
+                self.note.phase = Phase.TIMED_OUT
         # A note-only resume has the same file tools as a notified CLI.
         while proc.poll() is None and not self.call.expired():
-            if self.stop_at_boundary(proc, require_grant=False):
+            if self.stop_at_boundary(proc, require_grant=False, host=host):
                 break
             time.sleep(.25)
         if proc.poll() is None:
@@ -204,24 +233,32 @@ class Supervisor:
         self.result["session"] = self.channel.info["session"]
 
     def finish_note(self, success):
-        if success and not self.failed_note and not self.job["tools"]:
+        note = self.note
+        notified = note.phase == Phase.NOTIFIED
+        success = success and note.phase != Phase.TIMED_OUT
+        if success and not self.job["tools"]:
             try:
                 first, _, body = self.reply().partition("\n")
-                if first.strip() == self.marker and body.strip():
-                    self.note.write_text(body.strip(), encoding="utf-8")
+                if first.strip() == note.marker and body.strip():
+                    note.path.write_text(body.strip(), encoding="utf-8")
                 else:
                     self.event("note_unacknowledged")
-                    self.failed_note = True
             except (Exception, SystemExit) as exc:
                 self.event("note_failed", reason=type(exc).__name__)
                 success = False
-        if not success or self.failed_note or not read(self.note):
-            self.note.unlink(missing_ok=True)
-            self.note = None
-        self.event("note_finished", written=bool(self.note))
+        if success and read(note.path):
+            note.phase = Phase.WRITTEN
+        else:
+            note.path.unlink(missing_ok=True)
+            note.phase = Phase.LOST
+            if notified and success:
+                # The original task completed before the live command took effect.
+                self.call.release()
+                self.note = Note()
+        self.event("note_finished", written=bool(note.written))
 
     def wait(self, proc):
-        if self.note_turn:
+        if self.note.phase in (Phase.RESUMING, Phase.TIMED_OUT):
             return self.note_wait(proc)
         deadline = self.call.deadline
         if not self.model:
@@ -236,8 +273,14 @@ class Supervisor:
             except subprocess.TimeoutExpired:
                 pass
             if time.monotonic() >= next_check:
-                evidence = self.inspect()
-                due = self.due(evidence) if not self.call.grant else True
+                next_check = time.monotonic() + min(2, self.registry.active_poll_seconds)
+                try:
+                    evidence = self.inspect()
+                    due = self.due(evidence) if not self.call.grant else True
+                except (Exception, SystemExit) as exc:
+                    # A transient log or probe failure says nothing about tool safety.
+                    self.event("observation_failed", reason=type(exc).__name__)
+                    continue
                 if not self.acknowledged and self.opened(evidence, inspect_history=due and not self.confirmed):
                     if self.registered != self.sid:
                         self.channel.send("confirm", key=self.key, native=self.sid, baseline=self.call.transfer.base,
@@ -245,9 +288,8 @@ class Supervisor:
                     self.accept()
                 if due and self.confirmed and not self.call.grant and proc.poll() is None:
                     self.call.reserve(self.name, self.key)
-                next_check = time.monotonic() + min(2, self.registry.active_poll_seconds)
             if self.call.grant and self.request_note(proc):
-                if self.note_command:
+                if self.note.phase == Phase.STOPPED:
                     return proc.returncode
                 return self.note_wait(proc)
         return process.wait(proc, deadline)
@@ -262,17 +304,17 @@ class Supervisor:
         Path(job["log"]).parent.mkdir(parents=True, exist_ok=True)
         self.channel.send("launching", key=self.key)
         try:
-            if self.note_turn:
+            resuming_note = self.note.phase == Phase.STOPPED
+            if resuming_note:
                 if not self.authorized("resume"):
                     raise ValueError("reservation lost before note resume")
-                self.begin_note()
-            if self.isolated:
+                self.note.begin(Phase.RESUMING, self.registry.note_seconds, self.call.deadline)
+            if self.isolated or (resuming_note and "adapter" in self.inst):
                 proc, native = hooks.launch(self.inst, self.model, self.sid, self.call.transfer.path(".ready"),
-                                            self.call.deadline)
-            elif self.sid:
-                proc, native = adapter.resume(self.inst, self.model, self.sid, job.get("message") or "")
+                                            self.note.deadline if resuming_note else self.call.deadline,
+                                            self.note_wait if resuming_note else None)
             else:
-                proc, native = adapter.start(self.inst, self.model, job)
+                proc, native = hooks.invoke(adapter, self.inst, self.model, self.sid)
             if self.child is None:
                 self.started(proc)
             self.reported = native
@@ -310,7 +352,7 @@ class Supervisor:
                 raise ValueError("invalid adapter classification")
             observed = evidence.get("observed")
         except (Exception, SystemExit) as exc:
-            if not self.note:
+            if self.note.phase == Phase.IDLE:
                 raise
             self.event("note_failed", reason=type(exc).__name__)
             outcome, observed = {"kind": "other", "failed": True}, None
@@ -319,7 +361,7 @@ class Supervisor:
             observed = {**(observed or {}), "remaining": 0, "source": "exit",
                         "resets_at": (observed or {}).get("resets_at") or outcome.get("resets_at")}
         success = code == 0 and kind == "other" and not outcome.get("failed")
-        if not self.note and not self.acknowledged:
+        if self.note.phase == Phase.IDLE and not self.acknowledged:
             if self.opened(evidence, success=success, inspect_history=(
                     not self.confirmed or kind == "network" or self.retry_resume)):
                 self.accept()
@@ -328,22 +370,17 @@ class Supervisor:
                 self.event("unconfirmed_session", reason="missing or mismatched native session")
         if kind == "network" and not self.acknowledged and not self.resuming:
             self.sid = None  # The locally allocated id may not exist at all.
-        if self.note and (self.note_turn or not self.note_command):
+        if self.note.phase in (Phase.NOTIFIED, Phase.RESUMING, Phase.TIMED_OUT):
             self.finish_note(success)
-            if success and not self.note and not self.note_turn:
-                # A normal answer racing a live notification still completes the task.
-                self.call.release()
-            else:
-                self.failed_note = not self.note
-                success = False
+            success = success and self.note.phase == Phase.IDLE
         transfer = self.call.transfer
         self.channel.send("exit", key=self.key, code=code, native=self.sid, baseline=transfer.base,
                           provisional=not self.confirmed, interrupted=kind in ("network", "limit"),
                           archive=transfer.archive)
         if self.confirmed and (self.sid or kind in ("network", "limit")):
             self.result["session"] = self.channel.info["session"]
-        done = success and not self.note
-        checkpoint = done or (kind == "other" and self.incoming and self.acknowledged and not self.note)
+        done = success and self.note.phase == Phase.IDLE
+        checkpoint = done or (kind == "other" and self.incoming and self.acknowledged and self.note.phase == Phase.IDLE)
         if checkpoint and self.model and self.sid:
             transfer.capture(self.inst, self.adapter, self.sid, None, self.registry.output_chars)
         answer = self.channel.send("finish", key=self.key, kind=kind, observed=observed, success=done,
@@ -370,7 +407,7 @@ class Supervisor:
                 code = self.launch()
                 kind, success = self.classify(code)
             except (Exception, SystemExit) as exc:
-                if self.note:
+                if self.note.phase != Phase.IDLE:
                     self.event("note_failed", reason=type(exc).__name__)
                     self.finish_note(False)
                     return "handoff"
@@ -378,13 +415,12 @@ class Supervisor:
                     raise
                 self.event("launch_failed", reason=type(exc).__name__)
                 kind, success, code = "other", False, 1
-            if self.note_command and not self.note_turn and kind != "limit":
-                self.note_turn = True
-                self.restart(dict(self.job, message=self.note_command), "handoff note")
-                continue
-            if self.note_turn or self.note or (self.failed_note and not success):
-                if self.note_command and not self.note_turn:
-                    self.finish_note(False)
+            if self.note.phase == Phase.STOPPED:
+                if kind != "limit":
+                    self.restart(dict(self.job, message=self.note.command), "handoff note")
+                    continue
+                self.finish_note(False)
+            if self.note.phase in (Phase.WRITTEN, Phase.LOST):
                 return "handoff"
             if success:
                 if not self.job["tools"]:

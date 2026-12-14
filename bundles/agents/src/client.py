@@ -179,7 +179,7 @@ class Invocation:
         if self.grant_expired():
             raise Rejected("reservation expired during import")
         if sid:
-            self.transfer.receiving(True)
+            self.transfer.receiving(sid)
             job.update(message=self.transfer.message())
         else:
             job = self.transfer.clean(job)
@@ -269,6 +269,8 @@ class Invocation:
                 self.transfer.files = self.session["transfer"]
                 item.job = (dict(item.job, message=self.transfer.message()) if item.native
                             else self.transfer.clean(item.job))
+            elif self.session and self.session.get("interrupted") and self.transfer.archive.get("pending_note"):
+                item.job = dict(item.job, message=self.transfer.message())
             elif self.session and not item.native:
                 item.job = self.transfer.recover_input(item.job)
             elif self.session and self.session.get("interrupted") and not item.job.get("message"):
@@ -287,10 +289,10 @@ class Invocation:
         if not self.grant:
             self.wait_until = self.earliest_wait(self.reserve(name, key))
         if run.confirmed and not self.expired():
-            self.transfer.capture(inst, run.adapter, run.sid, run.note, choice.registry.output_chars)
+            self.transfer.capture(inst, run.adapter, run.sid, run.note.written, choice.registry.output_chars)
             # If nobody can take over, checkpoint X without changing the next
             # ordinary resume on X into a recovery instruction.
-            files = self.transfer.files if self.grant or run.note else None
+            files = self.transfer.files if self.grant or self.transfer.files["note"] else None
             self.channel.send("transfer", key=key, files=files, archive=self.transfer.archive)
         if self.grant:
             next_item = self.claim(name, key)
@@ -358,6 +360,9 @@ def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=F
             binding_error = "session instance changed type, home or host"
             pairs = []
             break
+        if deadline is not None and "adapter" in inst:
+            inst.update(_api=api, _call=job, _spawn=process.spawn, _deadline=deadline)
+            continue  # The bounded probe must verify the handler before health.
         handler = adapters.session_binding(registry.adapters[name], inst)
         if session and handler != session.get("handler"):
             binding_error = "session handler changed or cannot be verified"
@@ -378,7 +383,7 @@ def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=F
             prepared = polling.prepare(registry, pairs, None, session)
     finally:
         registry.poll_seconds = interval
-    prepared.choice.binding_error = binding_error
+    prepared.choice.binding_error = binding_error or prepared.binding_error
     return prepared
 
 

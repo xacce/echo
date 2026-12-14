@@ -19,7 +19,8 @@ notify(inst, session, text) delivers one live instruction. Return False if unava
 safe_point, notify, export, import_ and migrate run in bounded child processes. They receive
 JSON call data and fresh _api and _spawn helpers. Importers can use history.stage with _stage_dir
 to defer publication in the target home until admission. The adapter owns any direct writes.
-With a call deadline, custom launch and inspection also run in supervised processes. Do not rely
+With a call deadline, custom binding, launch and inspection also run in supervised processes.
+A note-only resume always runs under supervision, even without a call deadline. Do not rely
 on module globals or instance mutations to communicate between hooks. Return a native session
 id and write evidence to the log or transcript. Optional opened(inst, session, log) must confirm
 this exact session from CLI evidence, even on failure. Without it, a matching native id plus a

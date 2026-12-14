@@ -89,4 +89,4 @@ def tree(proc):
         except (OSError, AttributeError, ValueError, subprocess.SubprocessError):
             stack.close()
             held = False
-        yield held
+        yield frozenset(seen) if held else frozenset()

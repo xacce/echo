@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 
-from . import process, selection
+from . import adapters, process, selection
 from .registry import Registry
 
 # Leave room for the broker to commit and reply before the transport deadline.
@@ -58,6 +58,7 @@ class Prepared:
     choice: selection.Selection
     previous: dict
     updates: dict
+    binding_error: str | None = None
 
     @property
     def registry(self):
@@ -103,6 +104,9 @@ def bounded(api, registry, pairs, previous, session, deadline):
                 for model in groups[name]:
                     prepared.choice.candidates[name, model] = selection.Candidate(
                         name, model, registry.instances[name], f"health failed ({type(exc).__name__})")
+                continue
+            if result.binding_error:
+                prepared.binding_error = result.binding_error
                 continue
             prepared.updates.update(result.updates)
             prepared.choice.candidates.update(result.choice.candidates)
@@ -169,7 +173,14 @@ def worker(api, argv):
         raise api.EchoError("registry changed before probe")
     registry.poll_seconds = int(interval)
     request = json.load(sys.stdin)
-    registry.instances[name].update(_api=api, _call=request["call"], _spawn=partial(process.spawn, contained=True))
+    inst = registry.instances[name]
+    if request.get("verify_handler"):
+        handler = adapters.session_binding(registry.adapters[name], inst)
+        if request.get("session") and handler != request["session"].get("handler"):
+            print(json.dumps({"binding_error": "session handler changed or cannot be verified"}))
+            return
+        inst["_handler"] = handler
+    inst.update(_api=api, _call=request["call"], _spawn=partial(process.spawn, contained=True))
     pairs = [(name, key) for key in request["models"]]
     prepared = prepare(registry, pairs or [(name, None)], request["snapshot"], request.get("session"))
     unavailable = [c.model for c in prepared.choice.candidates.values() if c.connection_unavailable]
@@ -180,16 +191,27 @@ def worker(api, argv):
 def isolated(api, registry, name, interval, previous, *, models=None, call=None, deadline=None,
              session=None, identity_only=False, reuse=False):
     """Bound even non-cooperative adapters, including their child processes."""
+    if reuse and previous is not None:
+        # A child clock reading must not undo the caller's decision that a
+        # cached quota already expired, even across a backwards adjustment.
+        records = previous.get("providers", {}).get(name, {}).values()
+        if not records:
+            records = [previous["limits"].get(name)]
+        when = selection.now()
+        if any(selection.due(old, registry.instances[name], when, interval) for old in records):
+            interval = 0
     argv = api.command("agents", "probe", [name, registry.version, interval])
     # Offline callers already selected exactly the stale models. Carry the job
     # only on stdin to a local child, never in the command line or broker RPC.
     snapshot = {k: {name: previous[k][name]} if (call is None or reuse) and name in (previous or {}).get(k, {}) else {}
                 for k in ("limits", "providers")}
     payload = {"snapshot": None if identity_only else snapshot, "call": call or {"tools": True},
-               "session": session,
+               "session": session, "verify_handler": reuse,
                "models": models if models is not None else registry.quota_models(name)}
     response = process.guarded_json(api, argv, payload, PROBE_TIMEOUT, deadline)
     choice = selection.Selection(registry, [], {})
+    if "binding_error" in response:
+        return Prepared(choice, previous, {}, response["binding_error"])
     for row in response["facts"]:
         inst = dict(registry.instances[name], **row["identity"])
         choice.candidates[name, row["model"]] = selection.Candidate(

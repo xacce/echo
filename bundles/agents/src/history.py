@@ -98,12 +98,12 @@ def actions(rows):
 
 def extends(part, latest, skip):
     """The same native session must still contain the previously exported turns."""
-    with Path(part).open(encoding="utf-8") as stream:
-        for prior in islice(read(latest), skip, None):
-            if prior["role"] != "note":
-                line = stream.readline()
-                if not line or signature(json.loads(line)) != signature(prior):
-                    return False
+    current = (row for row in read(part) if row["role"] != "note")
+    for prior in islice(read(latest), skip, None):
+        if prior["role"] != "note":
+            row = next(current, None)
+            if row is None or signature(row) != signature(prior):
+                return False
     return True
 
 

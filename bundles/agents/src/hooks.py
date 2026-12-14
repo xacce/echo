@@ -1,5 +1,6 @@
 """Execute potentially blocking adapter hooks in a supervised child of the call."""
 import json
+import os
 import subprocess
 import sys
 import time
@@ -75,24 +76,28 @@ def run(inst, method, *args, deadline=None):
     return reply
 
 
+def invoke(adapter, inst, model, session):
+    job = inst["_call"]
+    if session:
+        return adapter.resume(inst, model, session, job.get("message") or "")
+    return adapter.start(inst, model, job)
+
+
 def launch_worker(inst, model, session, ready):
     """Stay in the client's process group or Windows job until the CLI exits."""
+    Path(ready).with_suffix(".host").write_text(str(os.getpid()), encoding="ascii")
     adapter = adapters.load(inst)
     events = []
     inst.update(_started=lambda proc: None,
                 _event=lambda name, **fields: events.append([name, fields]))
-    job = inst["_call"]
-    if session:
-        proc, native = adapter.resume(inst, model, session, job.get("message") or "")
-    else:
-        proc, native = adapter.start(inst, model, job)
+    proc, native = invoke(adapter, inst, model, session)
     temp = Path(ready).with_suffix(".tmp")
     temp.write_text(json.dumps({"native": native, "events": events}), encoding="utf-8")
     temp.replace(ready)
     return proc.wait()
 
 
-def launch(inst, model, session, ready, deadline):
+def launch(inst, model, session, ready, deadline, on_timeout=None):
     """Bound even the time before an adapter returns its first Popen."""
     api = inst["_api"]
     payload = {"instance": context(inst), "args": [model, session, str(ready)]}
@@ -101,6 +106,9 @@ def launch(inst, model, session, ready, deadline):
     try:
         while not ready.exists():
             if time.monotonic() >= deadline:
+                if on_timeout:
+                    on_timeout(proc, ready.with_suffix(".host"))
+                    return proc, session
                 raise TimeoutError("agent launch timed out")
             if proc.poll() is not None and not ready.exists():
                 raise RuntimeError("adapter did not launch")
@@ -113,5 +121,6 @@ def launch(inst, model, session, ready, deadline):
         process.stop(proc)
         raise
     finally:
+        ready.with_suffix(".host").unlink(missing_ok=True)
         ready.unlink(missing_ok=True)
         ready.with_suffix(".tmp").unlink(missing_ok=True)

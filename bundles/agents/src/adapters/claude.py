@@ -182,8 +182,16 @@ def imported(path, sid, cwd):
     # Group concurrent calls and all their results before emitting the next turn.
     from itertools import groupby
     parent = None
+    pending = set()
     for role, group in groupby(blocks(path), key=lambda block: block[0]):
         parts = list(group)
+        if role == "assistant":
+            pending = {r["id"] for _, _, r in parts if r["role"] == "tool_call"}
+        else:
+            results = [i for i, (_, _, r) in enumerate(parts) if r["role"] == "tool_result"]
+            if results != list(range(len(pending))) or {parts[i][2]["id"] for i in results} != pending:
+                raise ValueError("tool results must immediately follow their Claude assistant group")
+            pending.clear()
         row = parts[0][2]
         cuts = [r["id"] for _, _, r in parts if r.get("cut")]
         uid = str(uuid.uuid4())
@@ -191,6 +199,8 @@ def imported(path, sid, cwd):
                "timestamp": row.get("at") or history.now(), "isSidechain": False, "userType": "external",
                "message": {"role": role, "content": [part for _, part, _ in parts]}}
         parent = uid
+    if pending:
+        raise ValueError("missing Claude tool results")
 
 
 def import_(inst, path):

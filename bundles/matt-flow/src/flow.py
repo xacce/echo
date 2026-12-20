@@ -172,10 +172,10 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
 The dev branch is pr's setting `dev` (default: the main branch): chains start from it and their
 last PR goes into it; a sync pulls it.
 Settings include findings_agent_tags, findings_model_tag, budget (300 seconds), budget_pick (180 seconds), budget_end (600 seconds),
-merge_retry_seconds (60), budget_release (1800 seconds); refresh.py has its own (budget_refresh, release_parallel, draft_pause_hours). A budget is wall seconds by default; with the tests
-unit's setting `load_cap` > 1 it is clean seconds (a wall second costs 1 / the load's multiplier), so a run is never
-killed for the time the load took; one budget over several runs (the hand-in and its reruns alone, the release's
-three runs) spends what each run's `budget:` line says.
+merge_retry_seconds (60), budget_release (1800 seconds); refresh.py has its own (budget_refresh, release_parallel, draft_pause_hours). A budget counts wall seconds by default; with the tests
+unit's setting `load_cap` > 1, measured CPU load by other processes discounts it up to `load_cap` (disk contention
+does not; without a load sample the wall time counts in full); one budget over several runs (the hand-in and its
+reruns alone, the release's three runs) spends what each run's `budget:` line says.
 """
 import fnmatch
 import json
@@ -205,8 +205,10 @@ RERUN_FLOOR = 15.0  # seconds: less left in budget_end and a too-slow test is no
 TAIL = 3000  # of a tests run's output, what goes back to an agent
 NEVER = "very-slow"  # tests of this speed run here only as a work task's own tests
 UNOWNED = "owners: unowned "  # `tests owners record`'s line naming ids in no catalog file that are not the task's
-BUDGET, BUDGET_PICK, BUDGET_END = 300, 180, 600  # seconds (wall by default; clean with tests load_cap > 1): a run over it is killed
+BUDGET, BUDGET_PICK, BUDGET_END = 300, 180, 600  # seconds (wall by default; CPU load discounted with tests load_cap > 1): a run over it is killed
 BUDGET_RELEASE = 1800  # seconds: the release's tests together
+BUDGET_RULE = ("wall seconds by default; with the tests setting load_cap > 1, measured CPU load from other processes "
+               "discounts it up to load_cap")
 RELEASE_SELECT = (("--unmeasured",), ("--not", "very-slow"), ("--tag", "staging"))  # 3 runs, 1 budget: no union
 FAST = ("--not", "slow", "--not", "very-slow")  # after a work's own tests: the project's fast and medium ones
 NOTHING = 3  # `versions next|make` exit code: nothing to release
@@ -635,8 +637,9 @@ def spent(out: str, wall: float) -> float:
 
 
 class Clean:
-    """One budget over several `tests run` calls (tests.py: wall seconds by default; with `load_cap` > 1 clean
-    seconds, a wall second costing 1 / the load's multiplier): each call gets what is left and spends what it says."""
+    """One budget over several `tests run` calls (tests.py: wall seconds by default; with `load_cap` > 1, measured
+    CPU load by other processes discounts the time up to `load_cap`): each call gets what is left and spends what it
+    says."""
 
     def __init__(self, seconds: float):
         self.seconds, self.spent = float(seconds), 0.0
@@ -828,10 +831,9 @@ def tests_failed(work: dict, cwd: Path) -> str | Arc:
     base = chain_base(cwd, work["fields"]["chain"])
     rc, out = suite(cwd, "--task", base=base, budget=budget, never=())
     if rc == OVER:  # killed: no new numbers for the note
-        return (f"The tests of your task took over {budget:g}s of budget together (wall time by default; with the "
-                "tests setting load_cap > 1, the time the machine's load took is not counted) and were killed. Make "
-                "them faster (each test also stays within the limit of its measured speed), commit, then move the "
-                "task to done again:\n" + out)
+        return (f"The tests of your task took over {budget:g}s of budget together ({BUDGET_RULE}) and were killed. "
+                "Make them faster (each test also stays within the limit of its measured speed), commit, then move "
+                "the task to done again:\n" + out)
     group_note(work, cwd, base)
     if rc:
         return "The tests of your task fail. " + FIX + out
@@ -1206,9 +1208,8 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = No
         rc, out, slow_only = alone(cwd, base, rc, out, clock)
     if rc == OVER:
         give_back(to, "tests", f"The chain's tests (fast and medium) took over {budget:g}s of budget together "
-                  "(wall time by default; with the tests setting load_cap > 1, the time the machine's load took is "
-                  "not counted) and were killed. The chain owns its tests: make them (or the code they run) faster, "
-                  "never skip or loosen one, commit, then move the task to done again:\n" + out[-TAIL:])
+                  f"({BUDGET_RULE}) and were killed. The chain owns its tests: make them (or the code they run) "
+                  "faster, never skip or loosen one, commit, then move the task to done again:\n" + out[-TAIL:])
         return False
     if rc and slow_only:  # the machine's load can do this as well as the test
         give_back(to, "tests", "The chain's tests are too-slow, also when run again alone (what each run "
@@ -2727,8 +2728,7 @@ def release_tests(task: dict, cwd: Path) -> bool:
         new = (f"{fresh} test(s) had never run in this clone; they may have filled the budget (each runs with the "
                "very-slow limit). " if fresh else "")
         send_back(task["id"], "tests", f"The release's tests (unmeasured, fast, medium, slow and `staging`) took "
-                  f"over {budget:g}s of budget together (wall time by default; with the tests setting load_cap > 1, "
-                  f"the time the machine's load took is not counted) and were killed. {new}Other tasks run on this "
+                  f"over {budget:g}s of budget together ({BUDGET_RULE}) and were killed. {new}Other tasks run on this "
                   f"machine beside the release, so this can be load. Make the "
                   "tests (or the code they run) faster in this folder, never skip, loosen or move one; commit, then "
                   "move the task to done again.\n"

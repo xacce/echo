@@ -157,14 +157,12 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(t1["multiplier"], 1.0)
 
     def test_psutil_missing_is_reported_only_with_load_accounting_on(self):
-        rc, out, record = self.null_load_diagnostics(None, 1)  # default: off
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn("unscaled", out)
-        record.assert_not_called()
-        rc, out, record = self.null_load_diagnostics({"tests": {"load_cap": 1}}, 1)  # explicit off
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn("unscaled", out)
-        record.assert_not_called()
+        for configure, cap in ((None, 1), ({"tests": {"load_cap": 1}}, 1)):  # default and explicit off
+            with self.subTest(configure=configure):
+                rc, out, record = self.null_load_diagnostics(configure, cap)
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn("unscaled", out)
+                record.assert_not_called()
         rc, out, record = self.null_load_diagnostics({"tests": {"load_cap": 5}}, 5)  # on: warning and record
         self.assertEqual(rc, 0, out)
         self.assertIn("limits unscaled for 1 test(s): psutil is missing for", out)
@@ -183,7 +181,7 @@ class RunTests(TestsProject, TestCase):
         r = self.run_tests("run", "--budget", "2", FAKE_SLEEP="t1=60")
         self.assertLess(time.monotonic() - start, 40)
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("over budget: the run spent its 2s of clean time and was killed", r.stdout)
+        self.assertIn("over budget: the run spent its 2s of budget and was killed", r.stdout)
         verdict = re.search(r"^budget: ([\d.]+)s clean of 2s spent in ([\d.]+)s wall; ", r.stdout, re.M)
         self.assertIsNotNone(verdict, r.stdout)
         self.assertGreaterEqual(float(verdict[1]), 2.0)  # spent: killed only then

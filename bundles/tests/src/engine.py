@@ -91,16 +91,16 @@ borrows free prepared slots (unit slots, detached at HEAD) at the same commit, s
 folder and gives the slots back after. Setting `parallel` caps the slots (default 4, 0: off). A killed run (budget)
 kills the adapters' whole process trees.
 
-Budget: wall seconds by default; with load accounting on (`load_cap` > 1) it is clean seconds, never for the time
-the machine's load took. With it on the run's process samples the load by others (machine_load Budget: every
+Budget: counts wall seconds by default; with load accounting on (`load_cap` > 1), measured CPU load by other
+processes discounts it up to `load_cap` (disk contention does not; without a load sample, e.g. psutil missing, the
+wall time counts in full). With it on the run's process samples the load by others (machine_load Budget: every
 second, CPU of everything but the run's own process tree, ended processes included; not disk, which has no
 per-process split) and each wall second spends 1 / min(cap, 1 / (1 - u)) of the budget, the multiplier the limits
 use: an idle machine spends it at wall speed, a loaded one up to cap times slower. The run is killed only when the
-budget is spent. Without psutil clean seconds are wall seconds. A run with a
-budget ends with its verdict, one line: `budget: Cs clean of Bs spent in Ws wall; load by others: cpu (mean and
-peak), the multiplier`; with --fill it comes after the filler and counts its window too, and the time between (the
-report, the filler's pick) spends the run's budget before the filler takes what is left; a window grown for the
-filler's minimum shows in it: `of Bs + Gs for the filler`.
+budget is spent. A run with a budget ends with its verdict, one line: `budget: Cs clean of Bs spent in Ws wall;
+load by others: cpu (mean and peak), the multiplier`; with --fill it comes after the filler and counts its window
+too, and the time between (the report, the filler's pick) spends the run's budget before the filler takes what is
+left; a window grown for the filler's minimum shows in it: `of Bs + Gs for the filler`.
 
 Groups: tests that share their preparation (a unittest class, a .NET fixture) are one group. A parallel run gives
 whole groups to the parts, never part of one (exclusive tests are the exception: each runs alone). A test without a
@@ -848,9 +848,9 @@ def kill_tree(p: subprocess.Popen) -> None:
 
 
 class Run:
-    """One `run`: its budget (machine_load.Budget: wall seconds by default; with load accounting on, clean seconds
-    spent at the machine's load, sampled while the run goes) and the limits; when the budget is spent every adapter
-    still running is killed."""
+    """One `run`: its budget (machine_load.Budget: wall seconds by default; with load accounting on, discounted for
+    measured CPU load by other processes up to `load_cap`, sampled while the run goes) and the limits; when the
+    budget is spent every adapter still running is killed."""
 
     def __init__(self, budget: float | None, limits: dict[str, float], cap: float = machine_load.CAP,
                  clock: "machine_load.Budget | None" = None, tick: float = machine_load.TICK):
@@ -1419,7 +1419,7 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
     for line in unscaled(todo, results) if run.cap > 1 else ():  # load accounting off: nothing was to be scaled
         print(line)
     if run.over.is_set():
-        print(f"over budget: the run spent its {run.budget:g}s of clean time and was killed")
+        print(f"over budget: the run spent its {run.budget:g}s of budget and was killed")
         slowest = sorted(((r["seconds"], tid) for tid, r in results.items()
                           if isinstance(r.get("seconds"), (int, float))), reverse=True)[:10]
         if slowest:

@@ -1,5 +1,6 @@
-"""The tests-repair task: its reds (the given tests, else the perma red ones) run through ARC at the dev branch's head;
-those that pass are flaky, the rest become a matt-flow chain, one work task per test file with its tests, released."""
+"""The tests-repair task: its reds (the given tests, else the perma red ones) run through ARC at the dev branch's head
+commit; those that pass are flaky, the rest become a matt-flow chain, one work task per test file with its tests,
+released."""
 import importlib.util
 import json
 import os
@@ -41,7 +42,10 @@ def load_repair():
 
 
 HEAD = "d" * 40  # the dev branch's head
+NEW = "f" * 40  # a dev branch that moved ahead
 RED_AT = "e" * 40  # where a source saw the tests red
+PERMA = "_echo/data/tests/perma/red.json"
+PERMA_STAMP = "_echo/data/tests/perma/.format"
 
 
 class TestsRepairTests(TestCase):
@@ -51,22 +55,31 @@ class TestsRepairTests(TestCase):
         super().setUp()
         self.repair = load_repair()
         self.flow = f = self.repair.flow
-        self.calls, self.plans, self.gits, self.echoed, self.order = [], [], [], [], []
+        self.calls, self.plans, self.gits, self.echoed, self.raw_echoed, self.order = [], [], [], [], [], []
         self.marks, self.files, self.works = [], {}, []  # `tests perma --json`, {id: file} of `tests list`
         self.perma_file = "{}"  # the perma red map at the dev branch's head
+        self.perma_present = True
+        self.perma_bad_ref = False
         self.perma_rc = 0
+        self.head = HEAD  # the dev branch's head now
         self.dirty = " M perma"  # what `git status` says of the perma file after a clear
         self.req = None  # the ARC request `arc show` answers
+        self.next_req = 5  # the next request number `arc request` makes
+        self.release_calls, self.fail_release = 0, 0
+        self.fail_plan = False
+        self.fail_merge = 0
+        self.merged = []
+        self.repair.merge_pr = self.merge_pr
         self.task = {"id": 12, "type": "tests-repair", "fields": {"slot": "slot12", "request": 5}, "sections": []}
         f.tasks = self.tasks
         f.echo = self.echo
         f.git = self.git
-        f.chain_base = lambda cwd, branch: f"origin/{branch}"
+        f.chain_base = lambda cwd, b: f"origin/{b}"
         f.dev_branch = lambda: "develop"
-        f.worktree_of = lambda branch: None
+        f.worktree_of = lambda b: None
         f.root = lambda: Path("main")
         f.has_origin = lambda cwd: True
-        f.tests_info = lambda: {"unit": "tests", "perma": "_echo/data/tests/perma/red.json"}
+        f.tests_info = lambda: {"unit": "tests", "perma": PERMA}
         f.ensure_chain = lambda chain: self.order.append(("ensure", chain))
         f.plan = self.plan
 
@@ -76,42 +89,107 @@ class TestsRepairTests(TestCase):
             return self.task
         if a[0] == "list":
             return self.works
+        if a[0] == "field":
+            key = a[2]
+            if "--remove" in a:
+                self.task["fields"].pop(key, None)
+            else:
+                try:
+                    value = json.loads(a[3])
+                except ValueError:
+                    value = a[3]
+                self.task["fields"][key] = value
+        if a[0] == "release":
+            self.release_calls += 1
+            if self.fail_release:
+                self.fail_release -= 1
+                raise self.flow.FlowError("release failed")
         return None
 
+    def expand(self, a):
+        """The command with a --ids-file path read now and its ids put where the flags put them (the file is gone
+        when the test checks)."""
+        a = list(a)
+        if "--ids-file" in a:
+            i = a.index("--ids-file")
+            ids = [x.strip() for x in Path(a[i + 1]).read_text(encoding="utf-8").splitlines() if x.strip()]
+            positional = a[:3] in (("tests", "flaky", "add"), ("tests", "perma", "clear"))
+            repl = ids if positional else [x for tid in ids for x in ("--id", tid)]
+            a = a[:i] + repl + a[i + 2:]
+        return tuple(a)
+
     def echo(self, *a, **k):
+        self.raw_echoed.append(a)
+        a = self.expand(a)
         self.echoed.append(a)
         out = lambda text="", rc=0, err="": types.SimpleNamespace(returncode=rc, stdout=text, stderr=err)
         if a[:3] == ("tests", "perma", "--json"):
             return out(json.dumps(self.marks)) if not self.perma_rc else out("", self.perma_rc, "invalid choice: 'perma'")
         if a[:2] == ("tests", "list"):
             ids = [a[n + 1] for n, x in enumerate(a) if x == "--id"]
+            unknown = [i for i in ids if i not in self.files]
+            if unknown and "--allow-missing" not in a:
+                return out("", 1, f"no such tests: {', '.join(unknown)}")
             self.assertEqual(k["env"], {"ECHO_TESTS_NOT": ""})  # the ids are the selection
             return out(json.dumps([{"id": i, "file": self.files[i]} for i in ids if i in self.files]))
         if a[:2] == ("arc", "request"):
-            self.req = {"id": 5, "state": "queued", "commit": a[3], "tests": [a[n + 1] for n, x in enumerate(a)
-                                                                               if x == "--id"], "results": {},
-                        "error": None, "waits": None}
+            commit = a[a.index("--commit") + 1]
+            n = max(self.next_req, (self.req.get("id", 0) + 1) if self.req else 0)
+            self.req = {"id": n, "state": "queued", "commit": commit,
+                        "tests": [a[i + 1] for i, x in enumerate(a) if x == "--id"], "results": {},
+                        "error": None, "waits": None, "explicit": "--explicit" in a}
+            self.next_req = n + 1
             return out(json.dumps(self.req))
         if a[:2] == ("arc", "show"):
             return out(json.dumps(self.req)) if self.req else out("", 1, "no such request")
+        if a[:3] == ("tests", "perma", "clear"):
+            self.marks = [r for r in self.marks if r["id"] not in a[3:]]
+            return out("perma red: cleared")
+        if a[:2] == ("pr", "open"):
+            return out("https://example.test/pr/1\n")
         return out()
 
     def git(self, *a, **k):
         self.gits.append(a)
-        return {"rev-parse": HEAD, "show": self.perma_file, "status": self.dirty}.get(a[0], "")
+        if a[0] == "rev-parse":
+            return self.head
+        if a[0] == "show":
+            return self.perma_file
+        if a[0] == "ls-tree":
+            if self.perma_bad_ref:
+                raise self.flow.FlowError("git ls-tree: bad ref")
+            return f"100644 blob x\t{a[-1]}" if self.perma_present else ""
+        if a[0] == "status":
+            return self.dirty
+        if a[0] == "commit":
+            self.dirty = ""  # the store paths are committed now: a retry finds nothing to commit
+            return ""
+        return ""
 
     def plan(self, path: Path) -> dict:
         self.order.append(("plan",))
+        if self.fail_plan:
+            raise self.flow.FlowError("a task has no model_tag")
         self.plans.append(json.loads(path.read_text(encoding="utf-8")))
         return {"chain": "chain/repair-12", "land": 40}
+
+    def merge_pr(self, cwd, url):
+        self.merged.append((str(cwd), url))
+        if self.fail_merge:
+            self.fail_merge -= 1
+            raise self.flow.FlowError("gh pr merge failed")
 
     def arc(self, **results):
         """The request of the task: done, at the dev branch's head, with these results."""
         self.req = {"id": 5, "state": "done", "commit": HEAD, "tests": list(results), "results": results,
-                    "error": None, "waits": None}
+                    "error": None, "waits": None, "explicit": True}
 
     def mark(self, *ids):
         self.marks = [{"id": i, "file": "x", "since": "abc1234567890", "why": "failed in a filler"} for i in ids]
+
+    def result(self) -> str:
+        (result,) = [c[3] for c in self.calls if c[:3] == ("section", "12", "result")]
+        return result
 
     # --- the session: what the request says of each red ---
 
@@ -129,7 +207,7 @@ class TestsRepairTests(TestCase):
                       "failed in a filler", plan["tasks"][0]["body"])
         self.assertIn(f"- py:b.T.y: too-slow at the dev branch's head {HEAD[:10]}\n", plan["tasks"][1]["body"] + "\n")
         self.assertIn(("release", "40"), self.calls)
-        self.assertIn(("merge", "-q", "--ff-only", "origin/develop"), self.gits)
+        self.assertIn(("merge", "-q", "--ff-only", HEAD), self.gits)  # pinned to the request's commit
         self.assertIn(("branch", "-D", "repair/12"), self.gits)
         self.assertIn(("section", "12", "result", "chain/repair-12: 2 work task(s) for 3 red test(s), released "
                                                   "(#40)."), self.calls)
@@ -145,7 +223,7 @@ class TestsRepairTests(TestCase):
         self.assertIn(("tests", "flaky", "add", "py:f1", "py:f2", "--passed", HEAD, "--source",
                        "tests-repair #12: a given list", "--red", RED_AT), self.echoed)
         self.assertIn(f"they were red at {RED_AT[:10]}", self.plans[0]["tasks"][0]["body"])
-        (result,) = [c[3] for c in self.calls if c[:3] == ("section", "12", "result")]
+        result = self.result()
         self.assertIn(f"Flaky (passed at {HEAD[:10]}; recorded in the tests journal): py:f1, py:f2.", result)
         self.assertNotIn(("tests", "perma", "clear"), [e[:3] for e in self.echoed])  # none of them was perma red
 
@@ -157,17 +235,18 @@ class TestsRepairTests(TestCase):
         self.assertIn(("tests", "flaky", "add", "py:f1", "--passed", HEAD, "--source", "tests-repair #12: perma red"),
                       self.echoed)
         self.assertIn(("tests", "perma", "clear", "py:f1"), self.echoed)
-        perma = "_echo/data/tests/perma/red.json"
-        self.assertIn(("add", "--", perma), self.gits)
+        add = next(g for g in self.gits if g[:2] == ("add", "--"))
         commit = next(g for g in self.gits if g[:2] == ("commit", "-q"))
+        self.assertEqual(add[2:], (PERMA_STAMP, PERMA))  # the store's paths and its format stamp, nothing else
+        self.assertEqual(commit[4:], ("--", PERMA_STAMP, PERMA))
         self.assertIn("#12 tests: 1 flaky test(s) off perma red", commit[3])
         self.assertIn(("push", "-q", "origin", "HEAD:refs/heads/chain/repair-12"), self.gits)
         self.assertIn(("merge", "-q", "--ff-only", "origin/chain/repair-12"), self.gits)
-        self.assertEqual([o[0] for o in self.order], ["ensure", "plan"])  # the chain starts with the change in it
-        (result,) = [c[3] for c in self.calls if c[:3] == ("section", "12", "result")]
+        self.assertEqual([o[0] for o in self.order], ["plan", "ensure"])  # validated first, then the branch is made
+        result = self.result()
         self.assertIn("Off perma red with the chain's merge: py:f1.", result)
 
-    def test_all_passed_no_chain_and_the_task_is_done_naming_the_flaky_ones(self):
+    def test_all_passed_no_chain_off_perma_red_through_a_metadata_pr_and_named_flaky(self):
         self.arc(**{"py:f1": "passed", "py:f2": "passed"})
         self.mark("py:f1")
         self.repair.run(12)
@@ -175,22 +254,68 @@ class TestsRepairTests(TestCase):
         self.assertNotIn("release", [c[0] for c in self.calls])
         self.assertIn(("tests", "flaky", "add", "py:f1", "py:f2", "--passed", HEAD, "--source",
                        "tests-repair #12: perma red"), self.echoed)
-        (result,) = [c[3] for c in self.calls if c[:3] == ("section", "12", "result")]
-        self.assertIn(f"No red test left at the dev branch's head {HEAD[:10]}: no chain.", result)
-        self.assertIn("recorded in the tests journal): py:f1, py:f2.", result)
-        # no chain carries the change into the dev branch: the mark stays, and the result says so
-        self.assertIn("Still perma red", result)
-        self.assertNotIn(("tests", "perma", "clear", "py:f1"), self.echoed)
+        self.assertIn(("tests", "perma", "clear", "py:f1"), self.echoed)
+        self.assertEqual(self.marks, [])  # the next perma selection here finds no mark
+        add = next(g for g in self.gits if g[:2] == ("add", "--"))
+        self.assertEqual(add[2:], (PERMA_STAMP, PERMA))
+        self.assertIn(("pr", "open", "--title", "#12 tests: flaky tests off perma red", "--body",
+                       "Flaky tests passed at the dev branch's head dddddddddd; no repair work was needed, so this "
+                       "only takes them off perma red: py:f1."), self.echoed)
+        self.assertEqual(self.merged, [("slot12", "https://example.test/pr/1")])
+        result = self.result()
+        self.assertIn(f"No red test left at the dev branch's head {HEAD[:10]}: no chain; off perma red via PR "
+                      "https://example.test/pr/1.", result)
+        self.assertIn("Flaky (passed at dddddddddd; recorded in the tests journal): py:f1, py:f2.", result)
+        self.assertIn("Off perma red via PR https://example.test/pr/1: py:f1.", result)
+        self.assertNotIn(("tests", "perma", "clear", "py:f2"), self.echoed)  # not marked: only the marked one
+        self.assertEqual(self.calls[-1], ("move", "12", "done"))
+
+    def test_passed_plus_missing_also_off_perma_red_with_no_chain(self):
+        self.arc(**{"py:f1": "passed", "py:gone": "missing"})
+        self.mark("py:f1")
+        self.repair.run(12)
+        self.assertEqual(self.plans, [])
+        self.assertIn(("tests", "perma", "clear", "py:f1"), self.echoed)
+        self.assertEqual(len(self.merged), 1)
+        result = self.result()
+        self.assertIn("Gone at the dev branch's head (left out): py:gone.", result)
+
+    def test_a_skipped_red_is_not_flaky_not_cleared_and_not_planned(self):
+        self.arc(**{"py:s": "skipped", "py:u": "unknown"})
+        self.mark("py:s", "py:u")
+        self.repair.run(12)
+        self.assertEqual(self.plans, [])
+        self.assertFalse([e for e in self.echoed if e[:3] == ("tests", "flaky", "add")])
+        self.assertFalse([e for e in self.echoed if e[:3] == ("tests", "perma", "clear")])
+        self.assertEqual(self.marks, [{"id": "py:s", "file": "x", "since": "abc1234567890", "why": "failed in a "
+                                       "filler"}, {"id": "py:u", "file": "x", "since": "abc1234567890",
+                                                   "why": "failed in a filler"}])
+        result = self.result()
+        self.assertIn(f"No still red test at the dev branch's head {HEAD[:10]}: no chain.", result)
+        self.assertIn("Not confirmed (left as they are): py:s (skipped), py:u (unknown).", result)
         self.assertEqual(self.calls[-1], ("move", "12", "done"))
 
     def test_a_missing_test_and_one_no_longer_listed_leave(self):
         self.arc(**{"py:a.T.x": "failed", "py:gone": "missing", "py:moved": "failed"})
-        self.files = {"py:a.T.x": "tests/a.py"}  # py:moved is no longer listed at the head the session starts from
+        self.files = {"py:a.T.x": "tests/a.py"}  # py:moved is no longer listed at the commit the session starts from
         self.repair.run(12)
         self.assertEqual([t["tests"] for t in self.plans[0]["tasks"]], [["py:a.T.x"]])
         self.assertFalse([e for e in self.echoed if e[:2] == ("tests", "flaky")])  # no flaky record
-        (result,) = [c[3] for c in self.calls if c[:3] == ("section", "12", "result")]
+        listed = next(e for e in self.echoed if e[:2] == ("tests", "list"))
+        self.assertIn("--allow-missing", listed)
+        result = self.result()
         self.assertIn("Gone at the dev branch's head (left out): py:gone, py:moved.", result)
+
+    def test_a_red_a_work_task_still_going_was_given_is_deferred_not_planned(self):
+        self.arc(**{"py:a": "failed"})
+        self.files = {"py:a": "tests/a.py"}
+        self.works = [{"status": "work", "fields": {"repair_tests": ["py:a"]}}]
+        self.repair.run(12)
+        self.assertEqual(self.plans, [])
+        result = self.result()
+        self.assertIn("No new chain: the still red test(s) are already given to a work task: py:a.", result)
+        self.assertIn("Already given to a work task (left out): py:a (failed).", result)
+        self.assertNotIn("No red test left", result)  # distinguished from nothing to take
 
     def test_a_test_a_work_task_still_going_got_since_the_request_is_left_out(self):
         self.arc(**{"py:a.T.x": "failed", "py:busy": "failed", "py:old": "failed"})
@@ -199,6 +324,19 @@ class TestsRepairTests(TestCase):
                       {"status": "done", "fields": {"repair_tests": ["py:old"]}}]  # done: given back
         self.repair.run(12)
         self.assertEqual([t["tests"] for t in self.plans[0]["tasks"]], [["py:a.T.x", "py:old"]])
+
+    def test_a_busy_red_that_passed_is_not_journaled_and_its_perma_mark_is_not_cleared(self):
+        self.arc(**{"py:j": "failed", "py:busy": "passed"})
+        self.files = {"py:j": "tests/j.py"}
+        self.mark("py:busy")
+        self.works = [{"status": "work", "fields": {"repair_tests": ["py:busy"]}}]
+        self.repair.run(12)
+        self.assertEqual([t["tests"] for t in self.plans[0]["tasks"]], [["py:j"]])
+        self.assertFalse([e for e in self.echoed if e[:3] == ("tests", "flaky", "add")])
+        self.assertEqual(self.marks[0]["id"], "py:busy")  # not cleared
+        result = self.result()
+        self.assertIn("Already given to a work task (left out): py:busy (passed).", result)
+        self.assertNotIn("Flaky", result)
 
     def test_the_work_model_tag_is_the_task_s_field(self):
         self.arc(**{"py:a.T.x": "failed"})
@@ -224,18 +362,101 @@ class TestsRepairTests(TestCase):
         self.assertEqual(self.calls[-1][:3], ("move", "12", "blocked"))
         self.assertIn("`tests perma --json` failed: invalid choice", self.calls[-1][4])
 
+    # --- revision consistency and retry safety ---
+
+    def test_dev_moving_while_the_request_waits_restarts_actualization_at_the_new_head(self):
+        self.task["fields"].update(tests=["py:a"], request=5)
+        self.req = {"id": 5, "state": "done", "commit": HEAD, "tests": ["py:a"], "results": {"py:a": "passed"},
+                    "error": None, "waits": None, "explicit": True}
+        self.head = NEW  # dev advanced while ARC ran
+        self.assertEqual(self.repair.prepare({"task": self.task}), {"wait": "ARC request 6 queued"})
+        self.assertIn(("field", "12", "request", "--remove"), self.calls)
+        self.assertIn(("arc", "request", "--commit", NEW, "--id", "py:a", "--explicit", "--json"), self.echoed)
+        self.assertEqual(self.task["fields"]["request"], 6)
+        self.assertNotIn(("field", "12", "slot", self.task["fields"].get("slot")), self.calls)
+
+    def test_a_dev_that_moved_before_the_session_restarts_actualization(self):
+        self.arc(**{"py:a": "failed"})
+        self.files = {"py:a": "tests/a.py"}
+        self.head = NEW
+        self.repair.run(12)
+        self.assertIn(("field", "12", "request", "--remove"), self.calls)
+        self.assertIn(("field", "12", "slot", "--remove"), self.calls)
+        self.assertIn(("move", "12", "open"), self.calls)
+        self.assertFalse([e for e in self.echoed if e[:3] == ("tests", "flaky", "add")])
+        self.assertEqual(self.plans, [])
+        result = self.result()
+        self.assertIn(f"The dev branch moved from {HEAD[:10]} to {NEW[:10]}", result)
+
+    def test_a_failure_between_publication_and_release_resumes_the_plan_and_branch(self):
+        self.arc(**{"py:a": "failed", "py:f1": "passed"})
+        self.files = {"py:a": "tests/a.py"}
+        self.mark("py:a", "py:f1")
+        self.fail_release = 1
+        self.flow.run_as_agent(12, {self.repair.TYPE: self.repair.run})
+        self.assertEqual(self.calls[-1][:3], ("move", "12", "blocked"))
+        self.assertEqual(len(self.plans), 1)
+        state = self.task["fields"]["repair_state"]
+        self.assertEqual((state["kind"], state["chain"], state["land"], state["off"]),
+                         ("chain", "chain/repair-12", 40, ["py:f1"]))
+        self.assertEqual(self.release_calls, 1)
+        self.head = NEW  # dev advances while the task waits to be opened again
+        self.flow.slot_for = lambda *a: Path("slot12")
+        self.assertEqual(self.prepare(), {"cwd": "slot12", "input": "tests-repair"})  # the published plan resumes
+        self.assertFalse([e for e in self.echoed if e[:2] == ("arc", "request")])  # no new request
+        self.repair.run(12)  # opened again: the same plan and branch at its commit, then released
+        self.assertEqual(len(self.plans), 1)  # not planned twice
+        self.assertEqual(self.release_calls, 2)
+        self.assertEqual(len([g for g in self.gits if g[:2] == ("commit", "-q")]), 1)  # the clear committed once
+        self.assertIn(("merge", "-q", "--ff-only", HEAD), self.gits)  # the pinned commit, never the newer dev
+        self.assertNotIn(("merge", "-q", "--ff-only", NEW), self.gits)
+        self.assertEqual(self.gits.count(("merge", "-q", "--ff-only", "origin/chain/repair-12")), 2)  # idempotent
+        self.assertIn(("move", "12", "done"), self.calls)
+
+    def test_a_plan_refused_before_publication_leaves_no_branch_and_no_state(self):
+        self.arc(**{"py:a": "failed"})
+        self.files = {"py:a": "tests/a.py"}
+        self.mark("py:a")
+        self.fail_plan = True
+        self.flow.run_as_agent(12, {self.repair.TYPE: self.repair.run})
+        self.assertEqual(self.calls[-1][:3], ("move", "12", "blocked"))
+        self.assertNotIn("repair_state", self.task["fields"])
+        self.assertFalse([e for e in self.echoed if e[:3] == ("tests", "perma", "clear")])
+        self.assertFalse([e for e in self.echoed if e[:2] == ("pr", "open")])
+        self.assertFalse([g for g in self.gits if g[0] in ("push", "commit", "add")])
+
+    def test_a_failed_metadata_merge_resumes_without_committing_or_opening_again(self):
+        self.arc(**{"py:f1": "passed"})
+        self.mark("py:f1")
+        self.fail_merge = 1
+        self.flow.run_as_agent(12, {self.repair.TYPE: self.repair.run})
+        self.assertEqual(self.calls[-1][:3], ("move", "12", "blocked"))
+        state = self.task["fields"]["repair_state"]
+        self.assertEqual((state["kind"], state["pr"], state["off"]),
+                         ("metadata", "https://example.test/pr/1", ["py:f1"]))
+        self.assertEqual(len([e for e in self.echoed if e[:2] == ("pr", "open")]), 1)
+        self.repair.run(12)
+        self.assertEqual(len([e for e in self.echoed if e[:2] == ("pr", "open")]), 1)  # not opened twice
+        self.assertEqual(len([g for g in self.gits if g[:2] == ("commit", "-q")]), 1)  # committed once
+        self.assertEqual(len(self.merged), 2)  # tried again, merged
+        self.assertEqual(self.calls[-1], ("move", "12", "done"))
+        result = self.result()
+        self.assertIn("Off perma red via PR https://example.test/pr/1: py:f1.", result)
+
     # --- prepare: the reds through ARC, then the slot ---
 
     def prepare(self):
         return self.repair.prepare({"task": self.task})
 
-    def test_prepare_asks_arc_to_run_the_perma_red_tests_at_the_dev_head_and_waits(self):
+    def test_prepare_asks_arc_explicitly_to_run_the_perma_red_tests_at_the_dev_head_and_waits(self):
         del self.task["fields"]["request"]
-        self.perma_file = json.dumps({"py:a": {}, "py:busy": {}, "py:b": {}})
+        self.perma_file = "\ufeff" + json.dumps({"py:a": {}, "py:busy": {}, "py:b": {}})  # BOM allowed; busy left out
         self.works = [{"status": "work", "fields": {"repair_tests": ["py:busy"]}}]
         self.assertEqual(self.prepare(), {"wait": "ARC request 5 queued"})
-        self.assertIn(("show", "origin/develop:_echo/data/tests/perma/red.json"), self.gits)
-        self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:a", "--id", "py:b", "--json"), self.echoed)
+        self.assertIn(("ls-tree", HEAD, "--", PERMA), self.gits)
+        self.assertIn(("show", f"{HEAD}:{PERMA}"), self.gits)
+        self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:a", "--id", "py:b", "--explicit", "--json"),
+                      self.echoed)
         self.assertIn(("field", "12", "request", "5"), self.calls)
         self.assertNotIn("slot", [c[1] for c in self.calls if c[0] == "field"])  # no slot is held while it waits
 
@@ -244,15 +465,27 @@ class TestsRepairTests(TestCase):
         self.perma_file = json.dumps({"py:perma": {}})  # the field tests are the reds: perma red is not read
         self.task["fields"]["tests"] = ["py:x", "py:y", "py:x"]
         self.prepare()
-        self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:x", "--id", "py:y", "--json"), self.echoed)
+        self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:x", "--id", "py:y", "--explicit", "--json"),
+                      self.echoed)
         self.assertNotIn("show", [g[0] for g in self.gits])  # the perma red file is not read
+        self.assertNotIn("ls-tree", [g[0] for g in self.gits])
 
     def test_a_given_red_a_work_task_still_going_got_is_not_requested(self):
         del self.task["fields"]["request"]
         self.works = [{"status": "work", "fields": {"repair_tests": ["py:x"]}}]
         self.task["fields"]["tests"] = ["py:x", "py:y"]
         self.prepare()
-        self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:y", "--json"), self.echoed)
+        self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:y", "--explicit", "--json"), self.echoed)
+
+    def test_a_large_given_batch_travels_in_a_file_not_on_the_command_line(self):
+        del self.task["fields"]["request"]
+        ids = [f"py:long_{i}_" + "x" * 50 for i in range(300)]
+        self.task["fields"]["tests"] = ids
+        self.prepare()
+        request = next(e for e in self.raw_echoed if e[:2] == ("arc", "request"))
+        self.assertIn("--ids-file", request)
+        self.assertNotIn(ids[0], request)
+        self.assertLess(len(" ".join(request)), 500)
 
     def test_prepare_refuses_a_field_tests_that_is_no_list_of_ids(self):
         del self.task["fields"]["request"]
@@ -272,10 +505,9 @@ class TestsRepairTests(TestCase):
                     "error": "the run was lost 3 times"}
         self.assertEqual(self.prepare(), {"block": f"ARC request 5 at {HEAD[:10]}: the run was lost 3 times"})
         self.assertIn(("field", "12", "request", "--remove"), self.calls)
-        del self.task["fields"]["request"]  # the field the block removed; the task is opened again
-        self.assertEqual(self.prepare(), {"wait": "ARC request 5 queued"})
-        self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:a", "--json"), self.echoed)
-        self.assertIn(("field", "12", "request", "5"), self.calls)
+        self.assertEqual(self.prepare(), {"wait": "ARC request 6 queued"})  # the stored field went; a new request
+        self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:a", "--explicit", "--json"), self.echoed)
+        self.assertIn(("field", "12", "request", "6"), self.calls)
 
     def test_no_red_to_run_goes_on_without_a_request(self):
         del self.task["fields"]["request"]
@@ -288,6 +520,23 @@ class TestsRepairTests(TestCase):
         del self.task["fields"]["request"]
         self.perma_file = "[1]"
         with self.assertRaisesRegex(self.flow.FlowError, "no perma red map"):
+            self.prepare()
+
+    def test_a_perma_red_map_with_a_bad_value_is_reported(self):
+        del self.task["fields"]["request"]
+        self.perma_file = json.dumps({"py:a": "why"})
+        with self.assertRaisesRegex(self.flow.FlowError, "no perma red map"):
+            self.prepare()
+
+    def test_an_absent_perma_file_is_no_marks_and_an_unreadable_ref_is_an_error(self):
+        del self.task["fields"]["request"]
+        self.perma_present = False
+        self.flow.slot_for = lambda *a: Path("slot12")
+        self.assertEqual(self.prepare(), {"cwd": "slot12", "input": "tests-repair"})
+        self.assertNotIn("show", [g[0] for g in self.gits])  # absent: never read
+        self.perma_bad_ref = True
+        self.perma_present = True
+        with self.assertRaisesRegex(self.flow.FlowError, "bad ref"):
             self.prepare()
 
     def test_obsolete_work_tier_is_reported_before_anything_is_asked(self):
@@ -328,7 +577,7 @@ class StepTests(TestCase):
         self.assertIn("tests-repair", r.stdout)
 
     def test_a_prepare_that_cannot_go_on_answers_block(self):
-        r = self.step("prepare")  # no dev branch: pr refuses to start the slot
+        r = self.step("prepare")  # no test adapter: there are no reds to run
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("block", json.loads(r.stdout))
 

@@ -3,6 +3,7 @@ budget, slots, groups, lint, the slower-test task, the PR's check, actuality and
 import json
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -219,6 +220,81 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(self.run_tests("flaky", "add", "fake:b1", "--source", "x").returncode, 2)  # --passed missing
         self.assertEqual(self.run_tests("flaky", "add", "--passed", head, "--source", "x").returncode, 2)  # no ids
         self.assertEqual(self.run_tests("flaky").stdout, "0 flaky tests\n")
+
+    def test_allow_missing_returns_missing_ids_runs_the_rest_and_writes_the_report(self):
+        """--ids-file keeps a large selection off the command line; --allow-missing returns an unknown id as missing
+        instead of refusing the batch, runs the rest, and --report writes every test\'s own outcome."""
+        self.commit("more.fake", "t1\nt2\n")
+        ids = self.tmp / "ids.txt"
+        ids.write_text("fake:t1\nfake:gone\nfake:t2\n", encoding="utf-8")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--force", "--allow-missing", "--ids-file", str(ids), "--report", str(report),
+                           FAKE_FAIL="t2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("failed: fake:t2", r.stdout)
+        self.assertIn("missing: fake:gone", r.stdout)
+        self.assertEqual(self.ran(), ["t1 t2"])
+        got = {k: v["result"] for k, v in json.loads(report.read_text(encoding="utf-8")).items()}
+        self.assertEqual(got, {"fake:t1": "passed", "fake:gone": "missing", "fake:t2": "failed"})
+        strict = self.run_tests("run", "--ids-file", str(ids))
+        self.assertEqual(strict.returncode, 1)
+        self.assertIn("no such tests: fake:gone", strict.stderr)
+        listed = json.loads(self.run_tests("list", "--json", "--allow-missing", "--ids-file", str(ids)).stdout)
+        self.assertEqual([t["id"] for t in listed], ["fake:t1", "fake:t2"])
+
+    def test_an_all_missing_bound_never_runs_an_adapter_and_reports_each_missing(self):
+        ids = self.tmp / "gone.txt"
+        ids.write_text("fake:gone1\nfake:gone2\n", encoding="utf-8")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--force", "--allow-missing", "--ids-file", str(ids), "--report", str(report))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.ran(), [])  # no adapter was called
+        self.assertIn("missing: fake:gone1", r.stdout)
+        self.assertIn("missing: fake:gone2", r.stdout)
+        got = {k: v["result"] for k, v in json.loads(report.read_text(encoding="utf-8")).items()}
+        self.assertEqual(got, {"fake:gone1": "missing", "fake:gone2": "missing"})
+
+    def test_a_large_selection_of_long_ids_travels_in_a_file_and_is_reported_whole(self):
+        names = [f"long_test_name_{i:03d}_" + "x" * 40 for i in range(240)]
+        self.commit("more.fake", "".join(n + "\n" for n in names))
+        ids = self.tmp / "ids.txt"
+        ids.write_text("".join(f"fake:{n}\n" for n in names), encoding="utf-8")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--force", "--allow-missing", "--ids-file", str(ids), "--report", str(report))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(len(got), 240)
+        self.assertTrue(all(v["result"] == "passed" for v in got.values()))
+        listed = json.loads(self.run_tests("list", "--json", "--ids-file", str(ids)).stdout)
+        self.assertEqual(len(listed), 240)
+
+    def test_a_cached_and_a_fresh_skip_are_not_passes(self):
+        """A skipped run counts as proven (not red), so a second run without --force skips it; --force runs it fresh
+        and --report says skipped, never passing it off as passed."""
+        self.commit("more.fake", "t1\nt2\n")
+        self.assertEqual(self.run_tests("run", FAKE_SKIP="t1").returncode, 0)
+        r = self.run_tests("run")
+        self.assertIn("already passed on this code", r.stdout)
+        self.assertEqual(len(self.ran()), 1)  # cached: nothing ran
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--force", "--id", "fake:t1", "--report", str(report), FAKE_SKIP="t1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.ran()), 2)  # fresh: it ran
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["fake:t1"]["result"], "skipped")
+
+    def test_two_identical_flaky_adds_under_the_journal_lock_make_one_record(self):
+        head = git(self.repo, "rev-parse", "HEAD")
+        cmd = [sys.executable, str(self.repo / "_echo" / "client" / "echo.py"), "tests", "flaky", "add", "fake:b1",
+               "--passed", head, "--source", "sweep #1"]
+        procs = [subprocess.Popen(cmd, cwd=self.repo, env=self.p.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True) for _ in range(2)]
+        outs = [p.communicate(timeout=60) for p in procs]
+        self.assertEqual([p.returncode for p in procs], [0, 0])
+        lines = (self.journal() / "flaky.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        said = sorted(o[0].strip() for o in outs)
+        self.assertIn("flaky: 1 of 1 test(s) recorded in the journal", said)
+        self.assertIn("flaky: 0 of 1 test(s) recorded in the journal, 1 were there", said)
 
     def test_unclassified_tests_block_commit_and_run(self):
         r = self.commit("bad.fake", "t1 fast cpu-high cpu-low\n", hook=True)

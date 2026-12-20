@@ -1,8 +1,18 @@
 """The tests unit's commands: `python _echo/client/echo.py tests <command>` (the engine's docstring says them all)."""
 import argparse
 import sys
+from pathlib import Path
 
 from . import engine
+
+
+def ids_file(path: str) -> list[str]:
+    """The ids in FILE, one a line (blank lines skipped): for a selection too long for a command line."""
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except OSError as e:
+        raise argparse.ArgumentTypeError(f"--ids-file: {e}") from None
+    return [line.strip() for line in text.splitlines() if line.strip()]
 
 
 def _selection(s: argparse.ArgumentParser) -> None:
@@ -10,6 +20,9 @@ def _selection(s: argparse.ArgumentParser) -> None:
     s.add_argument("--not", dest="nots", action="append", default=[])
     s.add_argument("--task", action="store_true")
     s.add_argument("--id", dest="ids", action="append", default=[])
+    s.add_argument("--ids-file", help="a file of test ids, one a line (with --id)")
+    s.add_argument("--allow-missing", action="store_true",
+                   help="ids not listed are left out instead of an error (run reports them missing)")
     s.add_argument("--unmeasured", action="store_true")
     s.add_argument("--base", help="where the branch's own changes start (a PR's base); default: the dev branch")
 
@@ -30,6 +43,7 @@ def parser() -> argparse.ArgumentParser:
             s.add_argument("--force", action="store_true")
             s.add_argument("--budget", type=float)
             s.add_argument("--fill", action="store_true")
+            s.add_argument("--report", help="write the selected tests' results as JSON {ID: {result, seconds}}")
     s = sub.add_parser("merged")
     s.add_argument("branch")
     s.add_argument("--into", required=True)
@@ -50,11 +64,13 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("perma", help="the perma red tests: list (no ACTION), add, clear")
     s.add_argument("action", nargs="?", choices=("add", "clear"))
     s.add_argument("ids", nargs="*")
+    s.add_argument("--ids-file", help="a file of test ids, one a line (with the positional ids)")
     s.add_argument("--why")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("flaky", help="the flaky tests: list (no ACTION), add")
     s.add_argument("action", nargs="?", choices=("add",))
     s.add_argument("ids", nargs="*")
+    s.add_argument("--ids-file", help="a file of test ids, one a line (with the positional ids)")
     s.add_argument("--passed", help="the commit where it passed")
     s.add_argument("--red", help="the commit where it was red, when the source knows it")
     s.add_argument("--source", help="who found it flaky")
@@ -65,6 +81,11 @@ def parser() -> argparse.ArgumentParser:
 def main(api, argv: list[str]) -> int:
     p = parser()
     args = p.parse_args(argv)
+    if getattr(args, "ids_file", None):
+        try:
+            args.ids = [*(args.ids or []), *ids_file(args.ids_file)]
+        except argparse.ArgumentTypeError as e:
+            p.error(str(e))
     if args.cmd == "owners" and args.action in ("record", "bind") and args.task is None:
         p.error(f"owners {args.action} needs --task: the task the tests belong to")
     if args.cmd == "owners" and args.action == "bind" and not args.ids:
@@ -112,14 +133,16 @@ def run(args, argv: list[str]) -> int:
         if args.action == "record":
             return e.cmd_owners_record(tests, args.task, args.chain, args.areas)
         return e.cmd_owners_base(tests)
-    c = e.chosen(args.cmd, args.tag, args.nots, args.task, args.ids, args.unmeasured)
+    c = e.chosen(args.cmd, args.tag, args.nots, args.task, args.ids, args.unmeasured,
+                 allow_missing=args.allow_missing)
     if args.cmd == "list":
         return e.cmd_list(c.tests, c.runs, args.json, args.branch)
     if args.cmd == "groups":
         return e.cmd_groups(c.tests, c.runs, args.all)
     if args.cmd == "run":
         return e.cmd_run(c.tests, c.runs, args.force, args.budget,
-                         e.filler_pool(c.everything, c.tests, c.perma) if args.fill else None)
+                         e.filler_pool(c.everything, c.tests, c.perma) if args.fill else None,
+                         missing_ids=c.missing, report=args.report)
     return e.cmd_check(c.tests, c.runs, argv[1:])
 
 

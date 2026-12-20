@@ -4,7 +4,9 @@ passed. It knows nothing of who asks or why.
 Requests: the clone's store arc:requests (every worktree sees them), N.json {id, commit, tests, build, state
 (queued, starting, running, done), made, tries, slot, path, started, ended, results {ID: passed | failed | too-slow |
 timeout | missing}, error, waits, log}; N.log the run's output. `build`: the set the requester ran on (a chain's):
-the tests run on it.
+the tests run on it. `explicit` (a repair request): the run is fresh (`tests run --force --allow-missing --report
+FILE`) and every test's outcome comes from the run's report (passed, failed, too-slow, timeout, missing, skipped;
+`unknown` when the report has no valid outcome for it), never assumed passed from silence.
 
 serve (a runner service, runner:services) holds the store's key `serve` while it runs: one at a time. Each round
 (`tick`): a request whose run is gone is freed and queued again, TRIES times at most, then an error; then the queued
@@ -27,6 +29,7 @@ import io
 import json
 import os
 import re
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -88,8 +91,8 @@ def numbers(api) -> list[int]:
     return sorted(int(p.stem) for p in store(api).path.glob("*.json") if p.stem.isdigit())
 
 
-def request(api, commit: str, tests: list[str]) -> int:
-    """Queues a run of `tests` at `commit` on this set; its number."""
+def request(api, commit: str, tests: list[str], explicit: bool = False) -> int:
+    """Queues a run of `tests` at `commit` on this set; its number. explicit: a fresh run, outcomes from its report."""
     tests = list(dict.fromkeys(t for t in tests if t))
     if not tests:
         raise ArcError("a request needs at least one test id")
@@ -100,7 +103,7 @@ def request(api, commit: str, tests: list[str]) -> int:
         n = max(numbers(api), default=0) + 1
         save(api, {"id": n, "commit": sha, "tests": tests, "build": str(api.set.path), "state": "queued",
                    "made": now(), "tries": 0, "slot": None, "path": None, "started": None, "ended": None,
-                   "results": {}, "error": None, "waits": None, "log": None})
+                   "results": {}, "error": None, "waits": None, "log": None, "explicit": bool(explicit)})
     return n
 
 
@@ -211,6 +214,26 @@ def results_of(tests: list[str], code: int, out: str) -> dict:
     return {t: bad.get(t, "passed") for t in tests}
 
 
+OUTCOMES = ("passed", "failed", "too-slow", "timeout", "missing", "skipped")
+
+
+def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dict:
+    """{ID: result} from the run's JSON report: each requested test's own result (passed, failed, too-slow, timeout,
+    missing, skipped), `unknown` when the report has no valid outcome for it; no report: ArcError."""
+    try:
+        data = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        raise ArcError(f"the tests run wrote no report (exit {code}): {out[-TAIL:].strip()}")
+    out_map = {}
+    for t in tests:
+        r = data.get(t)
+        res = r.get("result") if isinstance(r, dict) else None
+        out_map[t] = res if res in OUTCOMES else "unknown"
+    return out_map
+
+
 def execute(api, n: int) -> int:
     """`arc exec N`: the request's run in its slot, holding the key run-N; the slot freed at the end."""
     with store(api).lock(key=f"run-{n}", wait=0):
@@ -222,12 +245,20 @@ def execute(api, n: int) -> int:
         error, results = None, {}
         try:
             env = {k: v for k, v in api.env(req["build"]).items() if k not in (SCOPE_ENV, RUN_ENV, NOT_ENV)}
-            r = api.run("tests", "run", [a for t in req["tests"] for a in ("--id", t)], build=req["build"], root=req["path"],
-                        env={**env, "ECHO_SLOT_TAG": TAG}, capture_output=True, text=True, encoding="utf-8",
-                        errors="replace")
-            out = r.stdout + r.stderr
-            log.write_text(out, encoding="utf-8")
-            results = results_of(req["tests"], r.returncode, out)
+            explicit = bool(req.get("explicit"))
+            with tempfile.TemporaryDirectory(prefix=f"arc-{n}-") as d:
+                ids_file, report = Path(d) / "ids.txt", Path(d) / "report.json"
+                ids_file.write_text("".join(t + "\n" for t in req["tests"]), encoding="utf-8")
+                argv = ["--ids-file", str(ids_file)]
+                if explicit:
+                    argv += ["--force", "--allow-missing", "--report", str(report)]
+                r = api.run("tests", "run", argv, build=req["build"], root=req["path"],
+                            env={**env, "ECHO_SLOT_TAG": TAG}, capture_output=True, text=True, encoding="utf-8",
+                            errors="replace")
+                out = r.stdout + r.stderr
+                log.write_text(out, encoding="utf-8")
+                results = (explicit_results(req["tests"], r.returncode, out, report) if explicit
+                           else results_of(req["tests"], r.returncode, out))
         except echo_api.EchoError as e:
             error = str(e)
         finally:

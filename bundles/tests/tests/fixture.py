@@ -13,7 +13,7 @@ from pathlib import Path
 
 from echo.testkit import Project
 
-# The stand-in adapter: tests are lines `ID TAG ...` in *.fake files (own: *.own) of FOLDER; FAKE_FAIL fails ids,
+# The stand-in adapter: tests are lines `ID TAG ...` in *.fake files (own: *.own) of FOLDER; FAKE_SKIP skips ids, FAKE_FAIL fails ids,
 # FAKE_FAIL_SHARED fails ids only in a call with other tests (a test whose result depends on the order), FAKE_DROP
 # leaves one out of the report, FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on
 # them, FAKE_LOAD=id=U,... reports that CPU load by others over them, the test using the rest of the cores (else an
@@ -60,10 +60,12 @@ def _adapter(argv, glob):
             time.sleep(float(sec))
     fail, seconds, load = os.environ.get("FAKE_FAIL", "").split(","), pairs("FAKE_SECONDS"), pairs("FAKE_LOAD")
     fail += os.environ.get("FAKE_FAIL_SHARED", "").split(",") if len(ids) > 1 else []
+    skip = os.environ.get("FAKE_SKIP", "").split(",")
     group_of = {tid: next((w[6:] for w in words if w.startswith("group=")), None)
                 for _, tid, words in _lines(folder, files)}
     walls = pairs("FAKE_GROUP_SECONDS")
-    report = {i: {"result": "failed" if i in fail else "passed", "seconds": float(seconds.get(i, 0.1)),
+    report = {i: {"result": "failed" if i in fail else "skipped" if i in skip else "passed",
+                  "seconds": float(seconds.get(i, 0.1)),
                   **({} if os.environ.get("FAKE_NO_LOAD") else {"load": {"cpu": float(load.get(i, 0)),
                                                                    "own": 1 - float(load.get(i, 0)), "disk": 0.0}})}
               for i in ids if i != os.environ.get("FAKE_DROP")}

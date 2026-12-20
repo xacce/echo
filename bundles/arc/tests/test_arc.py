@@ -25,9 +25,10 @@ def fake(api, argv):
     with open(os.environ["FAKE_WHERE"], "w") as w:
         w.write(folder)
     fail = os.environ.get("FAKE_FAIL", "").split(",")
+    skip = os.environ.get("FAKE_SKIP", "").split(",")
     ids = Path(argv[2]).read_text().split()
-    Path(argv[3]).write_text(json.dumps({i: {"result": "failed" if i in fail else "passed", "seconds": 0.1}
-                                         for i in ids}))
+    Path(argv[3]).write_text(json.dumps({i: {"result": "failed" if i in fail else "skipped" if i in skip else "passed",
+                                             "seconds": 0.1} for i in ids}))
     return 0
 
 
@@ -118,6 +119,35 @@ class ArcTests(TestCase):
         self.assertIn("slot 2 [ARC Work]: free", self.echo("slots", "status"))
         arc_.tick(self.api)
         self.assertEqual((self.req(2)["state"], self.req(2)["slot"]), ("starting", 2))
+
+    def test_a_large_request_takes_its_ids_from_a_file(self):
+        names = [f"long-{i:03d}-" + "x" * 50 for i in range(300)]
+        ids = self.p.tmp / "ids.txt"
+        ids.write_text("".join("fake:" + n + "\n" for n in names), encoding="utf-8")
+        got = json.loads(self.echo("arc", "request", "--commit", self.head, "--ids-file", str(ids), "--json"))
+        self.assertEqual((len(got["tests"]), got["explicit"]), (300, False))
+        self.assertEqual(got["tests"][0], "fake:" + names[0])
+
+    def test_an_explicit_request_runs_fresh_and_reports_a_skip_as_skipped_not_passed(self):
+        self.init_slots()
+        self.echo("tests", "run", "--id", "fake:t1", "--id", "fake:t2")  # cached as passed on this code
+        arc_.request(self.api, self.head, ["fake:t1", "fake:t2"], explicit=True)
+        arc_.tick(self.api)
+        env = dict(os.environ, FAKE_WHERE=str(self.where), FAKE_SKIP="t2")
+        with mock.patch.object(os, "environ", env):
+            arc_.execute(self.api, 1)
+        one = self.req(1)
+        self.assertIsNone(one["error"], one["error"])
+        self.assertEqual(one["results"], {"fake:t1": "passed", "fake:t2": "skipped"})
+
+    def test_explicit_results_never_assume_a_pass_from_silence(self):
+        report = self.p.tmp / "report.json"
+        report.write_text(json.dumps({"fake:t1": {"result": "passed"}, "fake:t2": {"result": "weird"}}),
+                          encoding="utf-8")
+        got = arc_.explicit_results(["fake:t1", "fake:t2", "fake:t3"], 0, "", report)
+        self.assertEqual(got, {"fake:t1": "passed", "fake:t2": "unknown", "fake:t3": "unknown"})
+        with self.assertRaisesRegex(arc_.ArcError, "wrote no report"):
+            arc_.explicit_results(["fake:t1"], 2, "tests: broke", self.p.tmp / "missing.json")
 
     def test_only_a_result_line_naming_a_test_of_the_request_names_it(self):
         got = arc_.results_of(["fake:t1"], 1, "too-slow: over the limit\ntoo-slow: fake:t1 (9s > 5s)\nfailed: x:y\n")

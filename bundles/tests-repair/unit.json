@@ -1,6 +1,6 @@
 {
  "name": "tests-repair",
- "description": "Red tests fixed by a chain: a tests-repair task runs its reds through ARC at the dev head, records the flaky ones and plans the still red ones as a matt-flow chain, one work task per test file.",
+ "description": "Red tests fixed by a chain: a tests-repair task actualizes its reds through ARC at the dev head, records the flaky ones off perma red and plans the still red ones as a matt-flow chain.",
  "api": 1,
  "requires": {"arc": ">=2", "matt-flow": ">=2", "tests": ">=2", "tasks": ">=2", "catalog": ">=1"},
  "commands": {"step": "cli:step_", "session": "cli:session_"},

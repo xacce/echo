@@ -6,11 +6,13 @@
                             (NAME:GROUP, the test's own id when it has none) and its size, and its last run (result,
                             commit, time) in the journal: any commit, any branch of the clone
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
-  run   [SELECT] [--force] [--budget SECONDS] [--fill]
+  run   [SELECT] [--force] [--budget SECONDS] [--fill] [--report FILE]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
                             --budget: the whole run's clean seconds (below); spent, the run is killed (exit
                             code 3).
                             --fill (needs --budget): the time the budget has left after them goes to the filler
+                            --report: write every selected test's outcome as JSON {ID: {result, seconds}} (a
+                            missing or skipped test is its own outcome, never passed)
   check [SELECT]            every selected test is classified and passed on HEAD (pr:before runs `check --task`)
   lint  [--staged]          every test is classified and has no speed tag (only tests in staged files with --staged;
                             the git pre-commit runs it)
@@ -49,7 +51,9 @@
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (the task's tests by the owner catalog
 below: its chain's and its new ones not recorded yet; a test it only edited that another task or base.json owns is
-not the task's; without base.json it says so on stderr), --id ID (only these tests, NAME:ID as `list` prints them),
+not the task's; without base.json it says so on stderr), --id ID (only these tests, NAME:ID as `list` prints them;
+--ids-file FILE reads a long selection off the command line, one id a line; --allow-missing leaves ids discovery does
+not list out and `run` reports them `missing` instead of refusing the batch; an unknown id is an error otherwise),
 --base REF (where the branch's own changes start, for --task: the PR's base; default the dev branch),
 ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs some speed, e.g. very-slow, sets it for the PR
 check; it holds for --id too). A speed selects by the measured speed below. --unmeasured: only the tests without a
@@ -208,7 +212,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from echo import api as echo_api
@@ -580,6 +584,11 @@ class CodeCache:
                 replace_json(self.store, self.path.name, self.codes)
             except OSError:  # a read-only clone keeps hashing old commits
                 pass
+
+
+def flaky_view(rec: dict) -> dict:
+    """One flaky record as the journal and `list --json` show it: {red, passed, source, at}."""
+    return {"red": rec.get("red"), "passed": rec["passed"], "source": rec["source"], "at": rec.get("at")}
 
 
 def flaky_records(path: Path) -> dict[str, list[dict]]:
@@ -1295,8 +1304,7 @@ def last_run(recs: list[dict]) -> dict | None:
 
 def flaky_of(runs: "Runs", test_id: str) -> list[dict]:
     """The test's flaky records as `list --json` shows them: {red, passed, source, at}, oldest first."""
-    return [{"red": r.get("red"), "passed": r["passed"], "source": r["source"], "at": r.get("at")}
-            for r in runs.flaky.get(test_id, [])]
+    return [flaky_view(r) for r in runs.flaky.get(test_id, [])]
 
 
 def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str | None = None) -> int:
@@ -1395,9 +1403,21 @@ def keep_run(runs: Runs, tests: list[Test], results: dict[str, dict], costs: lis
     runs.actuality.finished(current_branch(), [tid for tid, r in results.items() if r["result"] in FINISHED])
 
 
+def write_report(path: str | Path | None, results: dict[str, dict]) -> None:
+    """The selected tests' outcomes in JSON ({ID: {result, seconds}}), when --report names a file."""
+    if not path:
+        return
+    data = {tid: {"result": r["result"],
+                  **({"seconds": r["seconds"]} if isinstance(r.get("seconds"), (int, float)) else {})}
+            for tid, r in results.items()}
+    Path(path).write_text(json.dumps(data), encoding="utf-8")
+
+
 def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = None,
-            pool: list[Test] | None = None, rng: random.Random | None = None) -> int:
-    """pool: the tests the filler picks from (--fill), None: no filler."""
+            pool: list[Test] | None = None, rng: random.Random | None = None,
+            missing_ids: list[str] | tuple[str, ...] = (), report: str | Path | None = None) -> int:
+    """pool: the tests the filler picks from (--fill), None: no filler. missing_ids: the ids discovery did not list
+    (--allow-missing); they are results `missing` in the report and the exit code, never run."""
     if importlib.util.find_spec("psutil") is not None:
         close(NO_PSUTIL)  # psutil is importable again: an open "psutil is missing" problem is stale
     bad = unclassified(tests)
@@ -1406,13 +1426,18 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     todo = [t for t in tests if force or not runs.proven(t.id)]
     if len(todo) < len(tests):
         print(f"{len(tests) - len(todo)} test(s) already passed on this code; not run again (--force runs them)")
-    if not todo and pool is None:
+    if not todo and pool is None and not missing_ids:
+        write_report(report, {})
         return 0
     changed = dirty(runs.globs)
     cfg = settings()
     run = Run(budget, limits_of(cfg), float(cfg["load_cap"]))
     try:
-        code = run_selected(todo, runs, run, changed, verdict=pool is None) if todo else 0
+        if todo or missing_ids:
+            code = run_selected(todo, runs, run, changed, verdict=pool is None, missing_ids=missing_ids,
+                                report=report if pool is None else None)
+        else:
+            code = 0
     finally:
         run.finish()  # the filler takes the clean seconds left
     if pool is None:
@@ -1431,10 +1456,14 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     return code
 
 
-def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], verdict: bool = True) -> int:
+def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], verdict: bool = True,
+                 missing_ids: list[str] | tuple[str, ...] = (), report: str | Path | None = None) -> int:
     """The selected tests run, reported and recorded: the exit code. verdict: the budget's line ends the report
-    (False: the caller prints it after the filler)."""
-    results, walls = execute(todo, runs, run, clean=not changed)
+    (False: the caller prints it after the filler). missing_ids: ids discovery did not list, reported missing."""
+    executed, walls = execute(todo, runs, run, clean=not changed)
+    results = {tid: {"result": "missing"} for tid in missing_ids}
+    results.update(executed)
+    write_report(report, results)
     run.finish()
     moved = settle(todo, runs, run.limits, results)
     bad = {tid: r for tid, r in results.items() if r["result"] not in OK}
@@ -1776,18 +1805,27 @@ def write_owners(name: str, data: dict) -> Path:
     return path
 
 
+def parse_perma(text: str, where: str) -> dict[str, dict]:
+    """A perma red map from its JSON text (a BOM is allowed; every value is an object): {id: {"since", "why"}}."""
+    try:
+        data = json.loads(text.lstrip("\ufeff"))
+    except ValueError as e:
+        raise TestsError(f"{where}: not JSON ({e}); fix the file")
+    if not (isinstance(data, dict) and all(isinstance(v, dict) for v in data.values())):
+        raise TestsError(f"{where}: no perma red map ({{ID: {{\"since\", \"why\"}}}}); fix the file")
+    return data
+
+
 def perma_red() -> dict[str, dict]:
     """The perma red tests: {id: {"since", "why"}}; none without the file. A file that is no such map is an error."""
     path = perma_path()
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except ValueError as e:
-        raise TestsError(f"{rel(path)}: not JSON ({e}); fix the file")
-    if not (isinstance(data, dict) and all(isinstance(v, dict) for v in data.values())):
-        raise TestsError(f"{rel(path)}: no perma red map ({{ID: {{\"since\", \"why\"}}}}); fix the file")
-    return data
+        text = path.read_text(encoding="utf-8")
+    except OSError as e:
+        raise TestsError(f"{rel(path)}: {e}")
+    return parse_perma(text, rel(path))
 
 
 def committed(paths: list[Path], message: str) -> None:
@@ -1832,11 +1870,11 @@ def cmd_perma(tests: list[Test] | None, action: str | None, ids: list[str], why:
 
 def cmd_flaky(tests: list[Test] | None, ids: list[str], passed: str | None, red: str | None, source: str | None,
               as_json: bool) -> int:
-    """The flaky tests: list them, or record ids as flaky (`add`: ids given). Only the journal changes."""
-    known = flaky_records(journal().path / FLAKY)
+    """The flaky tests: list them, or record ids as flaky (`add`: ids given). Only the journal changes; an add holds
+    the journal's `flaky` lock from its deduplication read to its append, so two identical adds make one record."""
     if not ids:
-        rows = [{"id": i, "records": [{k: r.get(k) for k in ("red", "passed", "source", "at")} for r in recs]}
-                for i, recs in sorted(known.items())]
+        known = flaky_records(journal().path / FLAKY)
+        rows = [{"id": i, "records": [flaky_view(r) for r in recs]} for i, recs in sorted(known.items())]
         if as_json:
             print(json.dumps(rows))
             return 0
@@ -1859,13 +1897,17 @@ def cmd_flaky(tests: list[Test] | None, ids: list[str], passed: str | None, red:
         commits[what] = sha
     at = time.strftime("%Y-%m-%dT%H:%M:%S")
     made = 0
-    for i in dict.fromkeys(ids):
-        rec = {"test": i, "red": commits.get("red"), "passed": commits["passed"], "source": source, "at": at}
-        if any((r.get("red"), r["passed"], r["source"]) == (rec["red"], rec["passed"], source)
-               for r in known.get(i, [])):
-            continue  # the same finding again (a task run twice): once
-        journal().append(FLAKY, json.dumps(rec))
-        made += 1
+    store = journal()
+    with store.lock(key="flaky", wait=60):
+        known = flaky_records(store.path / FLAKY)
+        for i in dict.fromkeys(ids):
+            rec = {"test": i, "red": commits.get("red"), "passed": commits["passed"], "source": source, "at": at}
+            if any((r.get("red"), r["passed"], r["source"]) == (rec["red"], rec["passed"], source)
+                   for r in known.get(i, [])):
+                continue  # the same finding again (a task run twice): once
+            store.append(FLAKY, json.dumps(rec))
+            known.setdefault(i, []).append(rec)
+            made += 1
     print(f"flaky: {made} of {len(set(ids))} test(s) recorded in the journal"
           + (f", {len(set(ids)) - made} were there" if made != len(set(ids)) else ""))
     return 0
@@ -1971,16 +2013,29 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
 @dataclass
 class Chosen:
     """The tests a command works on: `tests` the selection, `everything` all measured (the filler's pool), their
-    journal, the perma red ids."""
+    journal, the perma red ids, and the given ids discovery did not list (only with allow_missing)."""
     tests: list[Test]
     everything: list[Test]
     runs: Runs
     perma: set[str]
+    missing: list[str] = field(default_factory=list)
 
 
-def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str], unmeasured: bool) -> Chosen:
-    """The selection of list, groups, run and check: tags, --not (and ECHO_TESTS_NOT), --task, --id, --unmeasured.
-    A new test a selection hides is said, never silent: a fresh clone would otherwise select nothing and pass."""
+def resolve_ids(tests: list[Test], ids: list[str], allow_missing: bool = False) -> tuple[list[str], list[str]]:
+    """The given ids discovery lists and the ones it does not; ordinary selections refuse an unknown id."""
+    known = {t.id for t in tests}
+    wanted = list(dict.fromkeys(ids))
+    missing = [i for i in wanted if i not in known]
+    if missing and not allow_missing:
+        raise TestsError(f"no such tests: {', '.join(sorted(missing))} (`{CMD} list` shows the ids)")
+    return [i for i in wanted if i in known], missing
+
+
+def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str], unmeasured: bool,
+           allow_missing: bool = False) -> Chosen:
+    """The selection of list, groups, run and check: tags, --not (and ECHO_TESTS_NOT), --task, --id (--allow-missing:
+    ids discovery does not list are left out and returned as missing), --unmeasured. A new test a selection hides is
+    said, never silent: a fresh clone would otherwise select nothing and pass."""
     tests = discover()
     if not KNOWN:
         print(NO_ADAPTERS, file=sys.stderr)
@@ -1996,8 +2051,9 @@ def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str
         print(NO_CATALOG.format(rel(base)), file=sys.stderr)
     mine = task_tests(tests) if task else None
     perma = set(perma_red())
-    picked = select(tests, tags, nots, mine, ids, new_free=unmeasured, perma=perma)
-    hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, ids, perma)
+    known_ids, missing = resolve_ids(tests, ids, allow_missing)
+    picked = select(tests, tags, nots, mine, known_ids, new_free=unmeasured, perma=perma)
+    hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, known_ids, perma)
     if hidden:
         print(hidden, file=sys.stderr if cmd == "list" else sys.stdout)
-    return Chosen(picked, everything, runs, perma)
+    return Chosen(picked, everything, runs, perma, missing)

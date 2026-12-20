@@ -1,2 +1,2 @@
 bump: minor
-tests flaky: the journal records a test found red that passes as flaky (the commits it was red and passed at, the source); tests list --json shows each test's flaky records.
+tests flaky: the journal records a test found red that passes as flaky (the commits it was red and passed at, the source; an add holds the journal's flaky lock, so an identical retry makes one record); tests flaky and tests list --json (field flaky) show them. Selection and per-test inputs take --ids-file (bulk ids off the command line); --allow-missing leaves unlisted ids out and run reports them missing; run --report writes every test's outcome (skipped included) as JSON; perma red maps share one BOM-aware decoder.

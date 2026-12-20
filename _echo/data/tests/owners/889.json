@@ -1,0 +1,26 @@
+{
+ "task": 889,
+ "chain": "chain/test-sweep",
+ "areas": [],
+ "tests": [
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_a_flaky_perma_red_test_leaves_perma_red_on_the_chains_branch_before_its_tasks_exist",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_a_given_red_a_work_task_still_going_got_is_not_requested",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_a_missing_test_and_one_no_longer_listed_leave",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_a_perma_red_map_that_is_no_map_is_reported",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_a_red_goes_into_the_chain_one_work_task_per_file_and_the_chain_is_released",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_a_red_that_passes_is_flaky_recorded_and_left_out_of_the_chain",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_a_request_error_blocks_and_opened_again_the_task_asks_anew",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_a_test_a_work_task_still_going_got_since_the_request_is_left_out",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_all_passed_no_chain_and_the_task_is_done_naming_the_flaky_ones",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_no_red_to_run_goes_on_without_a_request",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_nothing_was_requested_nothing_to_take_and_done",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_obsolete_work_tier_is_reported_before_anything_is_asked",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_prepare_asks_arc_to_run_the_perma_red_tests_at_the_dev_head_and_waits",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_prepare_refuses_a_field_tests_that_is_no_list_of_ids",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_prepare_takes_its_own_branch_at_dev_and_a_script_session_once_the_request_is_done",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_prepare_takes_the_given_tests_as_the_reds",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_prepare_waits_while_the_request_is_not_done_and_says_why",
+  "echo:tests/test_runs.RunTests.test_a_flaky_test_is_recorded_once_and_shown_by_list",
+  "echo:tests/test_runs.RunTests.test_flaky_add_refuses_what_is_no_test_or_no_commit"
+ ]
+}

@@ -172,10 +172,10 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
 The dev branch is pr's setting `dev` (default: the main branch): chains start from it and their
 last PR goes into it; a sync pulls it.
 Settings include findings_agent_tags, findings_model_tag, budget (300 seconds), budget_pick (180 seconds), budget_end (600 seconds),
-merge_retry_seconds (60), budget_release (1800 seconds); refresh.py has its own (budget_refresh, release_parallel, draft_pause_hours). A budget is clean seconds: the
-tests unit spends it at the machine's load (a wall second costs 1 / the load's multiplier), so a run is never killed
-for the time the load took; one budget over several runs (the hand-in and its reruns alone, the release's three runs)
-spends what each run's `budget:` line says.
+merge_retry_seconds (60), budget_release (1800 seconds); refresh.py has its own (budget_refresh, release_parallel, draft_pause_hours). A budget counts wall seconds by default; with the tests
+unit's setting `load_cap` > 1, measured CPU load by other processes discounts it up to `load_cap` (disk contention
+does not; without a load sample the wall time counts in full); one budget over several runs (the hand-in and its
+reruns alone, the release's three runs) spends what each run's `budget:` line says.
 """
 import fnmatch
 import json
@@ -205,8 +205,10 @@ RERUN_FLOOR = 15.0  # seconds: less left in budget_end and a too-slow test is no
 TAIL = 3000  # of a tests run's output, what goes back to an agent
 NEVER = "very-slow"  # tests of this speed run here only as a work task's own tests
 UNOWNED = "owners: unowned "  # `tests owners record`'s line naming ids in no catalog file that are not the task's
-BUDGET, BUDGET_PICK, BUDGET_END = 300, 180, 600  # clean seconds (spent at the machine's load): a run over it is killed
+BUDGET, BUDGET_PICK, BUDGET_END = 300, 180, 600  # seconds (wall by default; CPU load discounted with tests load_cap > 1): a run over it is killed
 BUDGET_RELEASE = 1800  # seconds: the release's tests together
+BUDGET_RULE = ("wall seconds by default; with the tests setting load_cap > 1, measured CPU load from other processes "
+               "discounts it up to load_cap")
 RELEASE_SELECT = (("--unmeasured",), ("--not", "very-slow"), ("--tag", "staging"))  # 3 runs, 1 budget: no union
 FAST = ("--not", "slow", "--not", "very-slow")  # after a work's own tests: the project's fast and medium ones
 NOTHING = 3  # `versions next|make` exit code: nothing to release
@@ -298,6 +300,14 @@ def tasks(*args: str):
     return json.loads(out) if out.strip() else None
 
 
+def temp_text(text: str) -> Path:
+    """A temporary UTF-8 file holding `text`, for a command that takes bulk data with a file option."""
+    fd, path = tempfile.mkstemp(prefix="echo-", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    return Path(path)
+
+
 def git(*args: str, cwd: Path, check: bool = True, env: dict | None = None) -> str:
     r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
                        env={**os.environ, **(env or {})})
@@ -380,27 +390,44 @@ def plan(path: Path) -> dict:
     chain = f"chain/{name}"
     label = f"chain:{name}"
     made: dict[str, dict] = {}
+    bulk_tasks = API.of("tasks").unit.contract >= 3  # --body-file and --field-file keep bulk data off argv
+    token_args = ["--field", f"plan_token={json.dumps(p['token'])}"] if p.get("token") else []
     for k in order:
         t = next(x for x in items if x["key"] == k)
         prio = plan_priority(t, f"task {k!r}", default)
         extra = ["--field", f"priority={prio}"] if prio else []
         args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra,
-                "--body", t.get("body") or t["title"]]
-        for d in t.get("after", []):
-            args += ["--dep", str(made[d]["tests"])]
-        for key, value in selection(t, required=False).items():
-            args += ["--field", f"{key}={json.dumps(value)}"]
-        if t.get("tests"):
-            args += ["--field", "repair_tests=" + json.dumps(list(t["tests"]))]
-        w = tasks(*args)["id"]
+                *token_args]
+        temp = []
+        try:
+            body = t.get("body") or t["title"]
+            if bulk_tasks:
+                temp.append(temp_text(body))
+                args += ["--body-file", str(temp[-1])]
+            else:
+                args += ["--body", body]
+            for d in t.get("after", []):
+                args += ["--dep", str(made[d]["tests"])]
+            for key, value in selection(t, required=False).items():
+                args += ["--field", f"{key}={json.dumps(value)}"]
+            if t.get("tests"):
+                if bulk_tasks:
+                    temp.append(temp_text(json.dumps(list(t["tests"]))))
+                    args += ["--field-file", f"repair_tests={temp[-1]}"]
+                else:
+                    args += ["--field", "repair_tests=" + json.dumps(list(t["tests"]))]
+            w = tasks(*args)["id"]
+        finally:
+            for path in temp:
+                path.unlink(missing_ok=True)
         tasks("section", str(w), "unit", unit)
         if t.get("test_wishes"):
             tasks("section", str(w), "test wishes", t["test_wishes"], "--opens-at", "done")
         h = tasks("add", f"Owner check: {t['title']}", "--type", "owner-check", "--label", label,
                   "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
-                  *extra, "--dep", str(w))["id"]
+                  *extra, *token_args, "--dep", str(w))["id"]
         ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", "--label", label, "--field", f"chain={chain}",
-                   "--field", f"work={w}", "--field", f"check={h}", *extra, "--dep", str(h))["id"]
+                   "--field", f"work={w}", "--field", f"check={h}", *extra, *token_args, "--dep", str(h))["id"]
         tasks("field", str(w), "check", str(h))
         tasks("field", str(w), "tests", str(ts))
         made[k] = {"work": w, "check": h, "tests": ts}
@@ -408,7 +435,7 @@ def plan(path: Path) -> dict:
     last = max([plan_priority(t, "", default) for t in items] + ([default] if "priority" in p else []), default=default)
     extra = ["--field", f"priority={last}"] if last else []
     end_args = ["add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
-                "--field", f"chain={chain}", *extra, "--body", f"Bring {chain} to the dev branch."]
+                "--field", f"chain={chain}", *extra, *token_args, "--body", f"Bring {chain} to the dev branch."]
     for m in made.values():
         end_args += ["--dep", str(m["tests"])]
     end = tasks(*end_args)["id"]
@@ -416,13 +443,13 @@ def plan(path: Path) -> dict:
     # into dev: three tasks holding the key `dev` (their types' exclusive), handed along with no gap from the merge to the landing
     title = p.get("title") or name
     merge = tasks("add", f"Merge into dev: {title}", "--type", "merge-dev", "--label", label,
-                  "--field", f"chain={chain}", *extra, "--dep", str(end),
+                  "--field", f"chain={chain}", *extra, *token_args, "--dep", str(end),
                   "--body", f"Merge the dev branch into {chain} for its PR into the dev branch.")["id"]
     tested = tasks("add", f"Tests after the merge: {title}", "--type", "post-merge-tests", "--label", label,
-                   "--field", f"chain={chain}", "--field", f"merge={merge}", *extra, "--dep", str(merge),
-                   "--body", f"The chain's tests on {chain} with the dev branch merged in.")["id"]
+                   "--field", f"chain={chain}", "--field", f"merge={merge}", *extra, *token_args, "--dep",
+                   str(merge), "--body", f"The chain's tests on {chain} with the dev branch merged in.")["id"]
     land = tasks("add", f"Land: {title}", "--type", "land", "--label", label, "--field", f"chain={chain}",
-                 "--field", f"merge={merge}", *extra, "--dep", str(tested),
+                 "--field", f"merge={merge}", *extra, *token_args, "--dep", str(tested),
                  "--body", LAND_BODY.format(chain=chain))["id"]
     tasks("field", str(merge), "post_merge", str(tested))  # the new shape: its tests and its landing are tasks of their
     tasks("field", str(merge), "land", str(land))  # own; `land` last, the mark of that shape (split)
@@ -588,8 +615,16 @@ def bind_tests(task: dict, cwd: Path, chain: str) -> None:
     ids = task["fields"].get("repair_tests") or []
     if not ids:
         return
-    r = tests_cli("owners", "bind", "--task", str(task["id"]), "--chain", chain,
-             *(a for i in ids for a in ("--id", i)), cwd=cwd, check=False)
+    if API.of("tests").unit.contract >= 3:  # bulk ids by file, never on argv
+        path = temp_text("".join(i + "\n" for i in ids))
+        try:
+            r = tests_cli("owners", "bind", "--task", str(task["id"]), "--chain", chain, "--ids-file", str(path),
+                          cwd=cwd, check=False)
+        finally:
+            path.unlink(missing_ok=True)
+    else:
+        r = tests_cli("owners", "bind", "--task", str(task["id"]), "--chain", chain,
+                      *(a for i in ids for a in ("--id", i)), cwd=cwd, check=False)
     if r.returncode:
         raise FlowError(f"the task's tests could not be bound to it (`tests owners bind`):\n"
                         + (r.stdout + r.stderr).strip()[-TAIL:])
@@ -635,8 +670,9 @@ def spent(out: str, wall: float) -> float:
 
 
 class Clean:
-    """One budget of clean seconds over several `tests run` calls (tests.py spends a run's budget at the machine's
-    load: a wall second costs 1 / the load's multiplier): each call gets what is left and spends what it says."""
+    """One budget over several `tests run` calls (tests.py: wall seconds by default; with `load_cap` > 1, measured
+    CPU load by other processes discounts the time up to `load_cap`): each call gets what is left and spends what it
+    says."""
 
     def __init__(self, seconds: float):
         self.seconds, self.spent = float(seconds), 0.0
@@ -828,9 +864,9 @@ def tests_failed(work: dict, cwd: Path) -> str | Arc:
     base = chain_base(cwd, work["fields"]["chain"])
     rc, out = suite(cwd, "--task", base=base, budget=budget, never=())
     if rc == OVER:  # killed: no new numbers for the note
-        return (f"The tests of your task took over {budget:g}s of clean time together (wall time less what the "
-                "machine's load took) and were killed. Make them faster (each test also stays within the limit of its "
-                "measured speed), commit, then move the task to done again:\n" + out)
+        return (f"The tests of your task took over {budget:g}s of budget together ({BUDGET_RULE}) and were killed. "
+                "Make them faster (each test also stays within the limit of its measured speed), commit, then move "
+                "the task to done again:\n" + out)
     group_note(work, cwd, base)
     if rc:
         return "The tests of your task fail. " + FIX + out
@@ -848,8 +884,8 @@ def tests_failed(work: dict, cwd: Path) -> str | Arc:
     failed = sorted(bad)
     out = out[-TAIL:]
     if rc == OVER:
-        return ((f"The tests you chose took over {budget_pick:g}s of clean time and were killed: choose fewer"
-                 if picked else f"The project's tests (but slow and very-slow) took over {budget:g}s of clean time and "
+        return ((f"The tests you chose took over {budget_pick:g}s of budget and were killed: choose fewer"
+                 if picked else f"The project's tests (but slow and very-slow) took over {budget:g}s of budget and "
                  "were killed; "
                  "that is not your fault. Choose the tests that matter for your change (from now on only your choice "
                  "runs here)") +
@@ -1204,10 +1240,9 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = No
     if rc and rc != OVER:
         rc, out, slow_only = alone(cwd, base, rc, out, clock)
     if rc == OVER:
-        give_back(to, "tests", f"The chain's tests (fast and medium) took over {budget:g}s of clean time "
-                  "together (wall time less what the machine's load took) and were killed. The chain owns its "
-                  "tests: make them (or the code they run) faster, never skip or "
-                  "loosen one, commit, then move the task to done again:\n" + out[-TAIL:])
+        give_back(to, "tests", f"The chain's tests (fast and medium) took over {budget:g}s of budget together "
+                  f"({BUDGET_RULE}) and were killed. The chain owns its tests: make them (or the code they run) "
+                  "faster, never skip or loosen one, commit, then move the task to done again:\n" + out[-TAIL:])
         return False
     if rc and slow_only:  # the machine's load can do this as well as the test
         give_back(to, "tests", "The chain's tests are too-slow, also when run again alone (what each run "
@@ -1234,7 +1269,7 @@ BAD_COUNT = re.compile(r"^\d+ passed or skipped, (\d+) failed or not run$", re.M
 
 def alone(cwd: Path, base: str, rc: int, out: str, clock: "Clean",
           never: tuple[str, ...] = END_NOT, budget_is_over: bool = False) -> tuple[int, str, bool]:
-    """A run whose only failures are too-slow: each of those runs again alone, one by one, in the clean seconds
+    """A run whose only failures are too-slow: each of those runs again alone, one by one, in the budget seconds
     budget_end has left (clock: that budget). The hand-in runs while the runner runs other tasks, so a
     time in the parallel run says more about the load
     than about the test. -> (exit code, output, only too-slow). All pass alone: green (their passed runs are recorded
@@ -2726,8 +2761,8 @@ def release_tests(task: dict, cwd: Path) -> bool:
         new = (f"{fresh} test(s) had never run in this clone; they may have filled the budget (each runs with the "
                "very-slow limit). " if fresh else "")
         send_back(task["id"], "tests", f"The release's tests (unmeasured, fast, medium, slow and `staging`) took "
-                  f"over {budget:g}s of clean time together (wall time less what the machine's load took) and were "
-                  f"killed. {new}Other tasks run on this machine beside the release, so this can be load. Make the "
+                  f"over {budget:g}s of budget together ({BUDGET_RULE}) and were killed. {new}Other tasks run on this "
+                  f"machine beside the release, so this can be load. Make the "
                   "tests (or the code they run) faster in this folder, never skip, loosen or move one; commit, then "
                   "move the task to done again.\n"
                   + (f"The costliest groups of tests:\n{groups[-1500:]}\n" if groups else "")

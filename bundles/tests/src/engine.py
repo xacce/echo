@@ -6,11 +6,17 @@
                             (NAME:GROUP, the test's own id when it has none) and its size, and its last run (result,
                             commit, time) in the journal: any commit, any branch of the clone
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
-  run   [SELECT] [--force] [--budget SECONDS] [--fill]
+  run   [SELECT] [--force] [--budget SECONDS] [--fill] [--report FILE] [--parallel N]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
-                            --budget: the whole run's clean seconds (below); spent, the run is killed (exit
-                            code 3).
+                            --parallel: the most slots it borrows (below), lower than the setting `parallel`; 0: none,
+                            the run stays in this folder
+                            --budget: the whole run's budget seconds (below; wall seconds by default); spent, the
+                            run is killed (exit code 3). `--budget auto`: sized by the tests it runs, each one's
+                            too-slow bound, each group's preparation once and a minute (a caller that cannot know
+                            the tests at the commit, e.g. ARC's explicit runs)
                             --fill (needs --budget): the time the budget has left after them goes to the filler
+                            --report: write every selected test's outcome as JSON {ID: {result, seconds}} (a
+                            missing or skipped test is its own outcome, never passed)
   check [SELECT]            every selected test is classified and passed on HEAD (pr:before runs `check --task`)
   lint  [--staged]          every test is classified and has no speed tag (only tests in staged files with --staged;
                             the git pre-commit runs it)
@@ -41,10 +47,17 @@
   perma add ID ... --why TEXT
                             mark them perma red (store tests:perma, _echo/data/tests/perma/, in git; not committed)
   perma clear ID ...        take the mark off (not committed)
+  flaky [--json]            the flaky tests: each with the records the journal keeps of it
+  flaky add ID ... --passed COMMIT [--red COMMIT] --source TEXT
+                            record these tests as flaky: red once (at --red, when the source knows the commit), passed
+                            at --passed, no code between that explains it; --source says who found it. A record
+                            already there (same test, commits and source) is not made twice
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (the task's tests by the owner catalog
 below: its chain's and its new ones not recorded yet; a test it only edited that another task or base.json owns is
-not the task's; without base.json it says so on stderr), --id ID (only these tests, NAME:ID as `list` prints them),
+not the task's; without base.json it says so on stderr), --id ID (only these tests, NAME:ID as `list` prints them;
+--ids-file FILE reads a long selection off the command line, one id a line; --allow-missing leaves ids discovery does
+not list out and `run` reports them `missing` instead of refusing the batch; an unknown id is an error otherwise),
 --base REF (where the branch's own changes start, for --task: the PR's base; default the dev branch),
 ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs some speed, e.g. very-slow, sets it for the PR
 check; it holds for --id too). A speed selects by the measured speed below. --unmeasured: only the tests without a
@@ -66,13 +79,15 @@ limit of the next slower speed, at most 4 x its own (slow: 60s): headroom, so a 
 red (very-slow and new tests: 150s); every run counts in the median. When the median with this run puts it in a
 slower speed it passes and moves there, and on a recorded run echo makes a draft task "make test ID faster" with the
 commit (unit tasks; one while it is not finished, under the journal's lock `faster`; when it cannot be made the
-output says to add it by hand). `check` lists the tests that moved in runs of the branch's commits. The limit grows
-with the machine's load by others while the test ran, when its adapter reports that load (machine_load: CPU and disk
-busy share u, from psutil counters read when the test starts and ends, its own CPU time left out): too-slow only over
-limit x min(cap, 1 / (1 - u)), cap 5 (setting `load_cap`, 1: off); a run keeping every core busy gets the cap. The
-output names a test that passed only thanks to that, and the tests whose limits were not scaled (psutil missing, or
-an adapter that reports no load, e.g. dotnet). On a quiet machine the multiplier is 1, so a test really over its
-limit fails there; a test that is too slow but always runs under load is not caught (the journal keeps the data).
+output says to add it by hand). `check` lists the tests that moved in runs of the branch's commits. Load accounting
+is a project's choice, off by default: setting `load_cap` is 1, limits and the budget are not scaled by the machine's
+load. A project that needs it sets `load_cap` to the most a limit may grow, e.g. 5. With it on, the limit grows with
+the machine's load by others while the test ran, when its adapter reports that load (machine_load: CPU and disk busy
+share u, from psutil counters read when the test starts and ends, its own CPU time left out): too-slow only over
+limit x min(cap, 1 / (1 - u)); a run keeping every core busy gets the cap. The output names a test that passed only
+thanks to that, and the tests whose limits were not scaled (psutil missing, or an adapter that reports no load, e.g.
+dotnet). On a quiet machine the multiplier is 1, so a test really over its limit fails there; a test that is too
+slow but always runs under load is not caught (the journal keeps the data).
 Load tags, at most one level per resource: cpu-, gpu-, disk- low|mid|high; none means low. perf: the test proves
 performance. exclusive: the test runs alone. staging: the test must pass before the dev branch goes into the staging
 branch (matt-flow's release task runs it whatever its speed, very-slow too). Other categories are allowed and
@@ -86,18 +101,21 @@ with its seconds, the load ({"cpu": u, "disk": u}) and the limit's multiplier.
 
 Parallel: on a clean working tree, a run that would take over 30s (by the tests' last times, else their limits)
 borrows free prepared slots (unit slots, detached at HEAD) at the same commit, splits the tests between them and this
-folder and gives the slots back after. Setting `parallel` caps the slots (default 4, 0: off). A killed run (budget)
+folder and gives the slots back after. Setting `parallel` caps the slots (default 4, 0: off); `run --parallel N`
+lowers this run's cap (0: none): it borrows the smaller of N and the setting, so it never raises the machine's limit.
+A killed run (budget)
 kills the adapters' whole process trees.
 
-Budget: in clean seconds, never for the time the machine's load took. While the run goes its process samples the
-load by others (machine_load Budget: every second, CPU of everything but the run's own process tree, ended processes
-included; not disk, which has no per-process split) and each wall second spends 1 / min(cap, 1 / (1 - u)) of the
-budget, the multiplier the limits use: an idle machine spends it at wall speed, a loaded one up to cap times slower.
-The run is killed only when the clean seconds are spent. Without psutil clean seconds are wall seconds. A run with a
-budget ends with its verdict, one line: `budget: Cs clean of Bs spent in Ws wall; load by others: cpu (mean and
-peak), the multiplier`; with --fill it comes after the filler and counts its window too, and the time between (the
-report, the filler's pick) spends the run's budget before the filler takes what is left; a window grown for the
-filler's minimum shows in it: `of Bs + Gs for the filler`.
+Budget: counts wall seconds by default; with load accounting on (`load_cap` > 1), measured CPU load by other
+processes discounts it up to `load_cap` (disk contention does not; without a load sample, e.g. psutil missing, the
+wall time counts in full). With it on the run's process samples the load by others (machine_load Budget: every
+second, CPU of everything but the run's own process tree, ended processes included; not disk, which has no
+per-process split) and each wall second spends 1 / min(cap, 1 / (1 - u)) of the budget, the multiplier the limits
+use: an idle machine spends it at wall speed, a loaded one up to cap times slower. The run is killed only when the
+budget is spent. A run with a budget ends with its verdict, one line: `budget: Cs clean of Bs spent in Ws wall;
+load by others: cpu (mean and peak), the multiplier`; with --fill it comes after the filler and counts its window
+too, and the time between (the report, the filler's pick) spends the run's budget before the filler takes what is
+left; a window grown for the filler's minimum shows in it: `of Bs + Gs for the filler`.
 
 Groups: tests that share their preparation (a unittest class, a .NET fixture) are one group. A parallel run gives
 whole groups to the parts, never part of one (exclusive tests are the exception: each runs alone). A test without a
@@ -105,7 +123,8 @@ group is its own. After a run the costliest groups that reported their wall time
 wall time against the sum of their tests' times; a group that also reports its setup (what its fixtures take once for
 all its tests) is judged by that, else by the difference. Only a group whose tests all passed has a cost. `groups`
 shows the last numbers, one per group, kept in the journal (groups.json); a rerun of fewer tests than the group has
-updates only the setup.
+updates only the setup. `list --json` gives each test its group's preparation as `setup` (seconds, once for the
+group however many of its tests run; 0 when unknown), for a caller that sizes a run's budget.
 
 Actuality: a number 0..1 per test and branch, kept in the journal (actuality.json). A recorded run that finished a
 test (passed, failed or too-slow) sets it to 1 on the current branch; a test killed by the budget, skipped or missing,
@@ -181,6 +200,11 @@ versions:report: the journal's verdict at the dev and staging heads for `version
 last discovery listed passed on that code, red when some failed, stale when a test has no run at it; holds the
 release when the dev branch has work to move into staging and its tests are red (failed or over the limit); stale
 stays in the card and holds nothing.
+
+Flaky: the journal also keeps flaky.jsonl: one line {"test", "red", "passed", "source", "at"} for each test found red
+that then passed at a commit with no change to explain it (`flaky add`; tests-repair makes them from the reds it runs
+again at the dev branch's head). It changes nothing a run proved (state, speed, actuality); `list --json` gives each
+test's records as `flaky` (the filler's own flaky runs stay in runs.jsonl, `flaky: true`).
 """
 import contextlib
 import fnmatch
@@ -198,7 +222,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from echo import api as echo_api
@@ -215,6 +239,7 @@ BASE_REF: str | None = None  # --base, a PR's base: where the branch's own chang
 CMD = "python _echo/client/echo.py tests"
 LIST_TIMEOUT = 15.0  # `adapter`: seconds its `list` gets; the one test gets the very-slow limit plus a minute
 BASE = "base"  # owners/base.json: the tests there before the catalog, no owner
+FLAKY = "flaky.jsonl"  # in the journal: {"test", "red", "passed", "source", "at"} per line
 PERMA = "red.json"  # in the store tests:perma: {ID: {"since": COMMIT, "why": TEXT}}, in git
 UNOWNED = "owners: unowned "  # the line of `owners record` naming listed ids in no catalog file that are not the task's
 NO_CATALOG = ("no owner catalog ({}): --task takes the tests in the files the branch changed, the old rule; "
@@ -571,6 +596,29 @@ class CodeCache:
                 pass
 
 
+def flaky_view(rec: dict) -> dict:
+    """One flaky record as the journal and `list --json` show it: {red, passed, source, at}."""
+    return {"red": rec.get("red"), "passed": rec["passed"], "source": rec["source"], "at": rec.get("at")}
+
+
+def flaky_records(path: Path) -> dict[str, list[dict]]:
+    """{test: its flaky records, oldest first} from flaky.jsonl; a line that is no record (a torn last line, another
+    version's) is skipped, like the runs'."""
+    out: dict[str, list[dict]] = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and all(isinstance(rec.get(k), str) for k in ("test", "passed", "source")):
+            out.setdefault(rec["test"], []).append(rec)
+    return out
+
+
 class Runs:
     """The run journal and what it proves about HEAD."""
 
@@ -594,6 +642,7 @@ class Runs:
                 if rec:
                     self.by_test.setdefault(rec["test"], []).append(rec)
         self.by_group = self.read_groups()
+        self.flaky = flaky_records(self.store.path / FLAKY)
 
     def same_code(self, commit: str) -> bool:
         return same_code(commit, self.head, self.globs, self._same)
@@ -800,25 +849,38 @@ def dev_branch(which: str = "dev") -> str:
     return branches.role(API, which)
 
 
-def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] | None, ids: list[str] = (),
-           new_free: bool = False, perma: set[str] = frozenset()) -> list[Test]:
-    """mine: only the task's tests (--task: task_tests), None: no such filter. new_free: an unmeasured test has no
-    speed (as the task's own tests), so no speed selection hides it. perma: perma red tests, left out unless the
-    task's own or named with --id."""
-    unknown = set(ids) - {t.id for t in tests}
+def unlisted_ids(tests: list[Test], ids: list[str]) -> list[str]:
+    """The given ids discovery does not list (order kept)."""
+    known = {t.id for t in tests}
+    return [i for i in dict.fromkeys(ids) if i not in known]
+
+
+def require_known(tests: list[Test], ids: list[str]) -> None:
+    """Refuse ids discovery does not list (the one message selections, perma/flaky adds and bind share)."""
+    unknown = unlisted_ids(tests, ids)
     if unknown:
         raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`{CMD} list` shows the ids)")
+
+
+def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
+           ids: list[str] | None = None, new_free: bool = False, perma: set[str] = frozenset()) -> list[Test]:
+    """mine: only the task's tests (--task: task_tests), None: no such filter. ids None: no id filter; an explicit
+    empty list selects nothing. new_free: an unmeasured test has no speed (as the task's own tests), so no speed
+    selection hides it. perma: perma red tests, left out unless the task's own or named with --id."""
+    if ids is not None:
+        require_known(tests, ids)
     out = []
     for t in tests:
         eff = t.effective_tags(own=new_free or (mine is not None and t.id in mine))
+        named = ids is not None and t.id in ids
         if all(x in eff for x in tags) and not any(x in eff for x in nots) and (mine is None or t.id in mine) \
-                and (not ids or t.id in ids) and (t.id not in perma or t.id in (mine or ()) or t.id in ids):
+                and (ids is None or named) and (t.id not in perma or t.id in (mine or ()) or named):
             out.append(t)
     return out
 
 
 def hidden_new(tests: list[Test], chosen: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
-               ids: list[str], perma: set[str] = frozenset()) -> str:
+               ids: list[str] | None, perma: set[str] = frozenset()) -> str:
     """The line for unmeasured tests the selection left out only for counting as very-slow; empty when none."""
     picked = {t.id for t in chosen}
     new = [t for t in select(tests, tags, nots, mine, ids, new_free=True, perma=perma)  # --id may name measured ones
@@ -845,14 +907,18 @@ def kill_tree(p: subprocess.Popen) -> None:
 
 
 class Run:
-    """One `run`: its budget of clean seconds (machine_load.Budget: spent at the machine's load, sampled while the run
-    goes) and the limits; when the budget is spent every adapter still running is killed."""
+    """One `run`: its budget (machine_load.Budget: wall seconds by default; with load accounting on, discounted for
+    measured CPU load by other processes up to `load_cap`, sampled while the run goes) and the limits; when the
+    budget is spent every adapter still running is killed. parallel: the most slots it borrows (None: the setting
+    `parallel`); the setting still caps it."""
 
     def __init__(self, budget: float | None, limits: dict[str, float], cap: float = machine_load.CAP,
-                 clock: "machine_load.Budget | None" = None, tick: float = machine_load.TICK):
+                 clock: "machine_load.Budget | None" = None, tick: float = machine_load.TICK,
+                 parallel: int | None = None):
         self.budget = budget
         self.limits = limits
         self.cap = cap
+        self.parallel = parallel
         self.over = threading.Event()
         self.unordered: set[str] = set()  # adapters whose report did not say the order of the ids was kept
         self.clock = None if budget is None else clock or machine_load.Budget(budget, cap)
@@ -903,7 +969,7 @@ class Run:
     def call(self, folder: Path, adapter: str, tests: list[Test]) -> tuple[dict[str, dict], dict[str, dict]]:
         """The adapter of `folder` on the tests: (the tests' results, the groups' times by group id). Over the budget:
         killed, the tests it did not report time out."""
-        got = {}
+        got, started = {}, False
         if not self.over.is_set():
             with tempfile.TemporaryDirectory() as d:
                 ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
@@ -911,6 +977,7 @@ class Run:
                 extra = {} if os.name == "nt" else {"start_new_session": True}
                 p = self.start(KNOWN[adapter].argv("run", folder, ids, report), folder, env=API.env(), **extra)
                 if p is not None:
+                    started = True
                     p.wait()  # the clock kills it when the budget is spent
                     with self.lock:
                         self.procs.discard(p)
@@ -930,7 +997,10 @@ class Run:
         for t in tests:
             r = got.get(t.local_id)
             if not (isinstance(r, dict) and r.get("result") in ("passed", "failed", "skipped")):
-                out[t.id] = {"result": TIMEOUT if self.over.is_set() else "missing"}
+                res = {"result": TIMEOUT if self.over.is_set() else "missing"}
+                if res["result"] == TIMEOUT:
+                    res["started"] = started  # False: the adapter never started for this call
+                out[t.id] = res
                 continue
             out[t.id] = self.judge(t, r)
         return out, walls
@@ -1060,7 +1130,9 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
     cost = lambda g: sum(estimate(t, runs, run.limits) for t in g) + overhead(g[0], runs)  # noqa: E731
     groups = by_group(shared)
     total, longest = sum(map(cost, groups)), max(map(cost, groups), default=0.0)
-    want = int(settings()["parallel"]) if clean and total > PARALLEL_FROM else 0
+    setting = int(settings()["parallel"])
+    cap = setting if run.parallel is None else min(setting, run.parallel)
+    want = cap if clean and total > PARALLEL_FROM else 0
     # a part is worth a slot only while the longest group leaves room for it
     extra = borrow(min(want, len(groups) - 1, math.ceil(total / longest) - 1 if longest else 0))
     results: dict[str, dict] = {}
@@ -1147,7 +1219,7 @@ def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> Run | 
         run.clock.tick()
         left = run.left() or 0.0
         run.clock.grow(max(0.0, need - left))  # the verdict names it: "of Bs + Gs for the filler"
-    window = Run(max(left, need), run.limits, run.cap)
+    window = Run(max(left, need), run.limits, run.cap, parallel=run.parallel)
     grown = f"; the window grows by {need - left:.1f}s for {FILL_MIN} tests" if need > left else ""
     rng.shuffle(picked)
     print(f"filler: {len(picked)} test(s) by the lowest actuality on {dev}, shuffled{grown}", flush=True)
@@ -1263,16 +1335,23 @@ def last_run(recs: list[dict]) -> dict | None:
     return {"result": r["result"], "commit": r["commit"], "at": r.get("at"), "seconds": r.get("seconds")}
 
 
+def flaky_of(runs: "Runs", test_id: str) -> list[dict]:
+    """The test's flaky records as `list --json` shows them: {red, passed, source, at}, oldest first."""
+    return [flaky_view(r) for r in runs.flaky.get(test_id, [])]
+
+
 def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str | None = None) -> int:
     """branch: whose actuality is shown (default: the dev branch)."""
     branch = branch or dev_branch()
     actual = runs.actuality.of(branch)
     if as_json:
         print(json.dumps([{"id": t.id, "file": t.file, "tags": sorted(t.tags), "group": t.group_id,
-                           "group_size": t.group_size, "speed": t.speed.name, "median": t.speed.median,
+                           "group_size": t.group_size, "setup": round(overhead(t, runs), 3),
+                           "speed": t.speed.name, "median": t.speed.median,
                            "measured": t.speed.runs,
                            "state": runs.state(t.id), "runs": len(runs.by_test.get(t.id, [])),
-                           "last": last_run(runs.by_test.get(t.id, [])), "problems": t.lint(),
+                           "last": last_run(runs.by_test.get(t.id, [])), "flaky": flaky_of(runs, t.id),
+                           "problems": t.lint(),
                            "actuality": actual.get(t.id, 0.0), "branch": branch} for t in tests]))
         return 0
     for t in tests:
@@ -1280,8 +1359,10 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str |
         problems = t.lint()  # once per test: it sorts and joins
         mark = f"  UNCLASSIFIED: {'; '.join(problems)}" if problems else ""
         group = f"group {t.group}  " if t.group else ""
+        flaky = len(runs.flaky.get(t.id, []))
+        seen = f", flaky {flaky}x" if flaky else ""
         print(f"{t.id}  {t.speed.text()}  [{' '.join(sorted(t.tags))}]  {group}{runs.state(t.id)}, "
-              f"{n} run{'s' * (n != 1)}, actuality {actual.get(t.id, 0.0):g} on {branch}{mark}")
+              f"{n} run{'s' * (n != 1)}, actuality {actual.get(t.id, 0.0):g} on {branch}{seen}{mark}")
     print(f"{len(tests)} test{'s' * (len(tests) != 1)}")
     return 0
 
@@ -1356,24 +1437,74 @@ def keep_run(runs: Runs, tests: list[Test], results: dict[str, dict], costs: lis
     runs.actuality.finished(current_branch(), [tid for tid, r in results.items() if r["result"] in FINISHED])
 
 
-def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = None,
-            pool: list[Test] | None = None, rng: random.Random | None = None) -> int:
-    """pool: the tests the filler picks from (--fill), None: no filler."""
+def write_report(path: str | Path | None, results: dict[str, dict]) -> None:
+    """The selected tests' final outcomes in JSON ({ID: {result, seconds, cached, listed}}), when --report names a
+    file: cached outcomes say `cached`, discovery misses say `listed: false`."""
+    if not path:
+        return
+    data = {}
+    for tid, r in results.items():
+        entry = {"result": r["result"]}
+        if isinstance(r.get("seconds"), (int, float)):
+            entry["seconds"] = r["seconds"]
+        if r.get("cached"):
+            entry["cached"] = True
+        if r.get("listed") is False:
+            entry["listed"] = False
+        if r["result"] == TIMEOUT and "started" in r:
+            entry["started"] = bool(r["started"])
+        data[tid] = entry
+    Path(path).write_text(json.dumps(data), encoding="utf-8")
+
+
+AUTO = "auto"  # run --budget auto: sized by the tests the run takes
+RUN_MARGIN = 60.0  # seconds an auto budget has beyond the tests' bounds and preparation: adapters' start, discovery
+
+
+def sized(tests: list[Test], runs: "Runs", limits: dict[str, float]) -> float:
+    """An auto budget: each test's too-slow bound (a new test: very-slow's limit), each group's preparation once (its
+    last run's) and RUN_MARGIN, so only a run past all of them is killed."""
+    setups = {t.group_id: overhead(t, runs) for t in tests}
+    return round(sum(t.allowed(limits) for t in tests) + sum(setups.values()) + RUN_MARGIN, 1)
+
+
+def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | str | None = None,
+            pool: list[Test] | None = None, rng: random.Random | None = None, parallel: int | None = None,
+            missing_ids: list[str] | tuple[str, ...] = (), report: str | Path | None = None) -> int:
+    """budget: seconds, AUTO (sized() of the tests it runs) or None. pool: the tests the filler picks from (--fill),
+    None: no filler. parallel: the most slots it borrows (--parallel), None: the setting; the smaller of the two is
+    used. missing_ids: the ids discovery did not list (--allow-missing);
+    they are results `missing` in the report and the exit code, never run. The report carries every selected test:
+    cached ones explicitly, then the run's final outcomes after settle and the journal write."""
+    if pool is not None and report is not None:
+        raise TestsError("--report cannot be combined with --fill: the filler's tests are not the selection")
     if importlib.util.find_spec("psutil") is not None:
         close(NO_PSUTIL)  # psutil is importable again: an open "psutil is missing" problem is stale
     bad = unclassified(tests)
     if bad:
         raise TestsError("tests without classification; tag them first:\n  " + "\n  ".join(bad))
     todo = [t for t in tests if force or not runs.proven(t.id)]
+    todo_ids = {t.id for t in todo}
+    cached = {} if force else {t.id: {"result": runs.state(t.id), "cached": True}
+                               for t in tests if t.id not in todo_ids}
     if len(todo) < len(tests):
         print(f"{len(tests) - len(todo)} test(s) already passed on this code; not run again (--force runs them)")
-    if not todo and pool is None:
+    if not todo and pool is None and not missing_ids:
+        write_report(report, cached)
         return 0
     changed = dirty(runs.globs)
     cfg = settings()
-    run = Run(budget, limits_of(cfg), float(cfg["load_cap"]))
+    if budget == AUTO:
+        budget = sized(todo, runs, limits_of(cfg))
+        print(f"budget auto: {budget:g}s, the {len(todo)} test(s)' too-slow bounds, their groups' preparation and "
+              f"{RUN_MARGIN:g}s")
+    run = Run(budget, limits_of(cfg), float(cfg["load_cap"]), parallel=parallel)
     try:
-        code = run_selected(todo, runs, run, changed, verdict=pool is None) if todo else 0
+        if todo or missing_ids:
+            code = run_selected(todo, runs, run, changed, verdict=pool is None, missing_ids=missing_ids,
+                                cached=cached, report=report if pool is None else None)
+        else:
+            code = 0
     finally:
         run.finish()  # the filler takes the clean seconds left
     if pool is None:
@@ -1392,10 +1523,17 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     return code
 
 
-def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], verdict: bool = True) -> int:
+def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], verdict: bool = True,
+                 missing_ids: list[str] | tuple[str, ...] = (), cached: dict[str, dict] | None = None,
+                 report: str | Path | None = None) -> int:
     """The selected tests run, reported and recorded: the exit code. verdict: the budget's line ends the report
-    (False: the caller prints it after the filler)."""
-    results, walls = execute(todo, runs, run, clean=not changed)
+    (False: the caller prints it after the filler). missing_ids: ids discovery did not list, reported missing with
+    `listed: false`; cached: already proven outcomes, reported with `cached: true`. The report is written last, after
+    settle and the journal write succeeded."""
+    executed, walls = execute(todo, runs, run, clean=not changed)
+    results = {tid: {"result": "missing", "listed": False} for tid in missing_ids}
+    results.update(cached or {})
+    results.update(executed)
     run.finish()
     moved = settle(todo, runs, run.limits, results)
     bad = {tid: r for tid, r in results.items() if r["result"] not in OK}
@@ -1412,10 +1550,10 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
     print(f"{len(results) - len(bad)} passed or skipped, {len(bad)} failed or not run")
     costs = group_costs(results, todo, walls)
     print_costs(costs)
-    for line in unscaled(todo, results):
+    for line in unscaled(todo, results) if run.cap > 1 else ():  # load accounting off: nothing was to be scaled
         print(line)
     if run.over.is_set():
-        print(f"over budget: the run spent its {run.budget:g}s of clean time and was killed")
+        print(f"over budget: the run spent its {run.budget:g}s of budget and was killed")
         slowest = sorted(((r["seconds"], tid) for tid, r in results.items()
                           if isinstance(r.get("seconds"), (int, float))), reverse=True)[:10]
         if slowest:
@@ -1426,7 +1564,8 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
         print(f"not recorded: uncommitted changes ({', '.join(changed[:5])}{', ...' if len(changed) > 5 else ''}); "
               "commit and run again to prove these tests")
     else:
-        keep_run(runs, todo, results, costs)
+        keep_run(runs, todo, executed, costs)
+    write_report(report, results)
     return 3 if run.over.is_set() else 1 if bad else 0
 
 
@@ -1737,18 +1876,27 @@ def write_owners(name: str, data: dict) -> Path:
     return path
 
 
+def parse_perma(text: str, where: str) -> dict[str, dict]:
+    """A perma red map from its JSON text (a BOM is allowed; every value is an object): {id: {"since", "why"}}."""
+    try:
+        data = json.loads(text.lstrip("\ufeff"))
+    except ValueError as e:
+        raise TestsError(f"{where}: not JSON ({e}); fix the file")
+    if not (isinstance(data, dict) and all(isinstance(v, dict) for v in data.values())):
+        raise TestsError(f"{where}: no perma red map ({{ID: {{\"since\", \"why\"}}}}); fix the file")
+    return data
+
+
 def perma_red() -> dict[str, dict]:
     """The perma red tests: {id: {"since", "why"}}; none without the file. A file that is no such map is an error."""
     path = perma_path()
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except ValueError as e:
-        raise TestsError(f"{rel(path)}: not JSON ({e}); fix the file")
-    if not (isinstance(data, dict) and all(isinstance(v, dict) for v in data.values())):
-        raise TestsError(f"{rel(path)}: no perma red map ({{ID: {{\"since\", \"why\"}}}}); fix the file")
-    return data
+        text = path.read_text(encoding="utf-8")
+    except OSError as e:
+        raise TestsError(f"{rel(path)}: {e}")
+    return parse_perma(text, rel(path))
 
 
 def committed(paths: list[Path], message: str) -> None:
@@ -1788,6 +1936,49 @@ def cmd_perma(tests: list[Test] | None, action: str | None, ids: list[str], why:
     for r in rows:
         print(f"{r['id']}  {r['file'] or '(not listed)'}  since {(r['since'] or '-')[:10]}  {r['why'] or ''}")
     print(f"{len(rows)} perma red test{'s' * (len(rows) != 1)}")
+    return 0
+
+
+def cmd_flaky(tests: list[Test] | None, ids: list[str], passed: str | None, red: str | None, source: str | None,
+              as_json: bool) -> int:
+    """The flaky tests: list them, or record ids as flaky (`add`: ids given). Only the journal changes; an add holds
+    the journal's `flaky` lock from its deduplication read to its append, so two identical adds make one record."""
+    if not ids:
+        known = flaky_records(journal().path / FLAKY)
+        rows = [{"id": i, "records": [flaky_view(r) for r in recs]} for i, recs in sorted(known.items())]
+        if as_json:
+            print(json.dumps(rows))
+            return 0
+        for row in rows:
+            last = row["records"][-1]
+            print(f"{row['id']}  {len(row['records'])}x  last: " + (f"red at {last['red'][:10]}, " if last["red"] else "")
+                  + f"passed at {last['passed'][:10]}  {last['source']}")
+        print(f"{len(rows)} flaky test{'s' * (len(rows) != 1)}")
+        return 0
+    require_known(tests, ids)
+    commits = {}
+    for what, value in (("passed", passed), ("red", red)):
+        if value is None:
+            continue
+        sha = git("rev-parse", "--verify", "--quiet", f"{value}^{{commit}}", check=False)
+        if not sha:
+            raise TestsError(f"--{what}: no such commit: {value}")
+        commits[what] = sha
+    at = time.strftime("%Y-%m-%dT%H:%M:%S")
+    made = 0
+    store = journal()
+    with store.lock(key="flaky", wait=60):
+        known = flaky_records(store.path / FLAKY)
+        for i in dict.fromkeys(ids):
+            rec = {"test": i, "red": commits.get("red"), "passed": commits["passed"], "source": source, "at": at}
+            if any((r.get("red"), r["passed"], r["source"]) == (rec["red"], rec["passed"], source)
+                   for r in known.get(i, [])):
+                continue  # the same finding again (a task run twice): once
+            store.append(FLAKY, json.dumps(rec))
+            known.setdefault(i, []).append(rec)
+            made += 1
+    print(f"flaky: {made} of {len(set(ids))} test(s) recorded in the journal"
+          + (f", {len(set(ids)) - made} were there" if made != len(set(ids)) else ""))
     return 0
 
 
@@ -1891,16 +2082,29 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
 @dataclass
 class Chosen:
     """The tests a command works on: `tests` the selection, `everything` all measured (the filler's pool), their
-    journal, the perma red ids."""
+    journal, the perma red ids, and the given ids discovery did not list (only with allow_missing)."""
     tests: list[Test]
     everything: list[Test]
     runs: Runs
     perma: set[str]
+    missing: list[str] = field(default_factory=list)
 
 
-def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str], unmeasured: bool) -> Chosen:
-    """The selection of list, groups, run and check: tags, --not (and ECHO_TESTS_NOT), --task, --id, --unmeasured.
-    A new test a selection hides is said, never silent: a fresh clone would otherwise select nothing and pass."""
+def resolve_ids(tests: list[Test], ids: list[str], allow_missing: bool = False) -> tuple[list[str], list[str]]:
+    """The given ids discovery lists and the ones it does not; ordinary selections refuse an unknown id."""
+    missing = unlisted_ids(tests, ids)
+    if missing and not allow_missing:
+        require_known(tests, ids)
+    absent = set(missing)
+    return [i for i in dict.fromkeys(ids) if i not in absent], missing
+
+
+def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str] | None, unmeasured: bool,
+           allow_missing: bool = False) -> Chosen:
+    """The selection of list, groups, run and check: tags, --not (and ECHO_TESTS_NOT), --task, --id (None: no id
+    filter; an explicit empty selection selects nothing; --allow-missing: ids discovery does not list are left out and
+    returned as missing), --unmeasured. A new test a selection hides is said, never silent: a fresh clone would
+    otherwise select nothing and pass."""
     tests = discover()
     if not KNOWN:
         print(NO_ADAPTERS, file=sys.stderr)
@@ -1909,6 +2113,7 @@ def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str
     runs = Runs(ignore_globs())
     runs.keep_known([t.id for t in tests])
     tests = everything = runs.measure(tests, limits_of(settings()))
+    known_ids, missing = resolve_ids(tests, ids or [], allow_missing)  # against discovery, before --unmeasured
     if unmeasured:  # each once, with the very-slow limit, whatever a speed selection says
         tests = [t for t in tests if t.speed.name is None]
     base = owners_dir() / f"{BASE}.json"
@@ -1916,8 +2121,10 @@ def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str
         print(NO_CATALOG.format(rel(base)), file=sys.stderr)
     mine = task_tests(tests) if task else None
     perma = set(perma_red())
-    picked = select(tests, tags, nots, mine, ids, new_free=unmeasured, perma=perma)
-    hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, ids, perma)
+    present = {t.id for t in tests}
+    wanted = None if ids is None else [i for i in known_ids if i in present]
+    picked = select(tests, tags, nots, mine, wanted, new_free=unmeasured, perma=perma)
+    hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, wanted, perma)
     if hidden:
         print(hidden, file=sys.stderr if cmd == "list" else sys.stdout)
-    return Chosen(picked, everything, runs, perma)
+    return Chosen(picked, everything, runs, perma, missing)

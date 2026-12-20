@@ -1,8 +1,18 @@
 """arc commands: python _echo/client/echo.py arc <command> [args].
 
-  request --commit C --id ID [--id ID ...] [--json]   queue a run; prints its number
-  show N                                             a request as JSON: state, slot, results
-  list [--json]                                      the requests, newest first
+  request --commit C (--id ID [--id ID ...] | --list) [--background] [--explicit [--budget S|auto]] [--key K] [--json]
+                                                     queue a run; prints its number. --background: it yields to every
+                                                     other request (started only when no foreground one is queued,
+                                                     never preempted, one slot only). --budget: the explicit run's
+                                                     wall seconds (default: the setting explicit_budget; auto: sized
+                                                     by the run from its tests). --list: no tests, the run lists the
+                                                     commit's tests (`arc rows N`). --key: the caller's idempotency
+                                                     key: the request made with it is printed, never a second one
+  show N | --key K                                   a request as JSON: state, slot, background, results; --key:
+                                                     the one made with that key (never makes one)
+  rows N [--drop]                                    a finished listing request's rows (`tests list --json`);
+                                                     --drop: they were taken, remove them
+  list [--json]                                      the requests, newest first (background ones say so)
   serve                                              the ARC system (runner:services keeps it running)
   tick                                               one round of serve
   exec N                                             a request's run (serve starts it)
@@ -12,8 +22,18 @@ import argparse
 import os
 import json
 import sys
+from pathlib import Path
 
 from . import arc
+
+
+def _budget(text: str):
+    if text == arc.AUTO:
+        return text
+    try:
+        return float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"seconds or {arc.AUTO}, not {text!r}") from None
 
 
 def _parser(cmd: str) -> argparse.ArgumentParser:
@@ -24,10 +44,28 @@ def _parser(cmd: str) -> argparse.ArgumentParser:
 def request(api, argv) -> int:
     ap = _parser("request")
     ap.add_argument("--commit", required=True)
-    ap.add_argument("--id", dest="ids", action="append", required=True)
+    ap.add_argument("--id", dest="ids", action="append", default=[])
+    ap.add_argument("--list", action="store_true", help="no tests: the run lists the commit's tests (arc rows N)")
+    ap.add_argument("--ids-file", help="a file of test ids, one a line (with --id)")
+    ap.add_argument("--explicit", action="store_true",
+                    help="fresh run; every outcome from the run's report, never assumed passed")
+    ap.add_argument("--background", action="store_true",
+                    help="yield to every other request: started only when no foreground one is queued")
+    ap.add_argument("--budget", type=_budget,
+                    help="with --explicit: the run's wall seconds, or auto: sized by the run from its tests "
+                         "(default: the setting explicit_budget)")
+    ap.add_argument("--key", help="an idempotency key: the request made with it is the answer, never a second one")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
-    n = arc.request(api, a.commit, a.ids)
+    ids = list(a.ids or [])
+    if a.ids_file:
+        try:
+            ids += [line.strip() for line in Path(a.ids_file).read_text(encoding="utf-8-sig").splitlines()
+                    if line.strip()]
+        except OSError as e:
+            raise arc.ArcError(f"--ids-file: {e}") from None
+    n = arc.request(api, a.commit, ids, explicit=a.explicit, background=a.background, budget=a.budget,
+                    key=a.key, listing=a.list)
     print(json.dumps(arc.load(api, n), ensure_ascii=False) if a.json else n)
     return 0
 
@@ -39,11 +77,28 @@ def session(api, argv):
 
 def show(api, argv) -> int:
     ap = _parser("show")
-    ap.add_argument("n", type=int)
-    req = arc.load(api, ap.parse_args(argv).n)
+    ap.add_argument("n", type=int, nargs="?")
+    ap.add_argument("--key", help="the request made with this idempotency key, instead of N")
+    a = ap.parse_args(argv)
+    if (a.n is None) == (a.key is None):
+        ap.error("give N or --key")
+    req = arc.load(api, a.n) if a.key is None else arc.by_key(api, a.key)
     if req is None:
         raise arc.ArcError("no such request")
-    print(json.dumps(req, indent=1, ensure_ascii=False))
+    print(json.dumps(arc.shown(api, req), indent=1, ensure_ascii=False))
+    return 0
+
+
+def rows(api, argv) -> int:
+    ap = _parser("rows")
+    ap.add_argument("n", type=int)
+    ap.add_argument("--drop", action="store_true", help="the rows were taken: remove them (arc rows N is refused then)")
+    a = ap.parse_args(argv)
+    if a.drop:
+        arc.drop_rows(api, a.n)
+        print(json.dumps({"id": a.n, "dropped": True}))
+        return 0
+    print(json.dumps(arc.rows(api, a.n), ensure_ascii=False))
     return 0
 
 
@@ -51,13 +106,15 @@ def list_(api, argv) -> int:
     ap = _parser("list")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
-    reqs = [r for n in reversed(arc.numbers(api)) if (r := arc.load(api, n))]
+    reqs = [arc.shown(api, r) for n in reversed(arc.numbers(api)) if (r := arc.load(api, n))]
     if a.json:
         print(json.dumps(reqs, ensure_ascii=False))
         return 0
     for r in reqs:
         where = f" slot {r['slot']}" if r["slot"] else ""
-        print(f"{r['id']}  {r['state']}{where}  {r['commit'][:10]}  {len(r['tests'])} tests  "
+        kind = "  background" if arc.is_background(r) else ""
+        what = "listing" if r.get("list") else f"{len(r['tests'])} tests"
+        print(f"{r['id']}  {r['state']}{where}{kind}  {r['commit'][:10]}  {what}  "
               + (arc.summary(r) if r["state"] == "done" else (r.get("waits") or "")))
     return 0
 

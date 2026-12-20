@@ -222,8 +222,8 @@ def reconcile_drop(state: dict, tid: int | str) -> None:
     conflict = [t for t in tasks if not (token and t["fields"].get("plan_token") == token
                                          and t["status"] in ("draft", "open"))]
     if conflict:
-        raise flow.FlowError(f"the chain {label} has a live task #{conflict[0]['id']} ({conflict[0]['title']}) not of "
-                             "this repair plan; refusing to reconcile")
+        raise flow.FlowError(f"the chain {label} has a live task #{conflict[0]['id']} "
+                             f"({conflict[0].get('title') or 'untitled'}) not of this repair plan; refusing to reconcile")
     for t in tasks:
         flow.tasks("move", str(t["id"]), "dropped", "--reason", "repair plan reconciled")
 

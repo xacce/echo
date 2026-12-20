@@ -112,6 +112,20 @@ class TasksTest(TestCase):
         self.assertEqual([e["event"] for e in t.js("log", "2")], ["created", "moved", "moved", "moved"])
         self.assertEqual(set(t.js("show", "2")["times"]), {"draft", "open", "work", "done"})
 
+    def test_bulk_body_field_and_section_travel_in_files(self):
+        t = self.tasks()
+        body, field, other, section = (t.p.write(n, text) for n, text in (
+            ("body.txt", "a long description"), ("ids.json", json.dumps(["fake:a", "fake:b"])),
+            ("other.json", json.dumps({"x": 1})), ("section.txt", "the long result")))
+        tid = t.out("add", "Bulk", "--body-file", str(body), "--field-file", f"repair_tests={field}")
+        t.out("field", tid, "other", "--from-file", str(other))
+        t.out("section", tid, "result", "--from-file", str(section))
+        got = t.js("show", tid)
+        self.assertEqual(got["fields"]["repair_tests"], ["fake:a", "fake:b"])
+        self.assertEqual(got["fields"]["other"], {"x": 1})
+        sections = {s["name"]: s["text"] for s in got["sections"]}
+        self.assertEqual((sections["description"], sections["result"]), ("a long description", "the long result"))
+
     def test_a_task_needs_tags_and_backlog_does_not(self):
         t = self.tasks()
         self.assertIn("--model-tag", t.err("add", "No model", model=False))

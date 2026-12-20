@@ -2869,6 +2869,16 @@ class PlanModelTests(TestCase):
         self.assertEqual([s["text"] for s in self.show(work["id"])["sections"] if s["name"] == "unit"],
                          ["one result, one check"])
 
+    def test_a_large_body_and_tests_field_travel_in_files(self):
+        ids = [f"fake:long_{i}_" + "x" * 50 for i in range(300)]
+        body = "\n".join(f"- {t}: a long line of context " + "y" * 40 for t in ids)
+        r = self.plan(tasks=[{"key": "a", "title": "A", "model_tag": "low", "body": body, "tests": ids}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        work = next(t for t in self.tasks() if t["type"] == "work")
+        self.assertEqual(work["fields"]["repair_tests"], ids)
+        self.assertEqual(next(s["text"] for s in self.show(work["id"])["sections"] if s["name"] == "description"),
+                         body)
+
     def show(self, tid) -> dict:
         return json.loads(self.echo("tasks", "show", str(tid), "--json").stdout)
 

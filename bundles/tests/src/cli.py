@@ -19,7 +19,7 @@ def _selection(s: argparse.ArgumentParser) -> None:
     s.add_argument("--tag", action="append", default=[])
     s.add_argument("--not", dest="nots", action="append", default=[])
     s.add_argument("--task", action="store_true")
-    s.add_argument("--id", dest="ids", action="append", default=[])
+    s.add_argument("--id", dest="ids", action="append", default=None)
     s.add_argument("--ids-file", help="a file of test ids, one a line (with --id)")
     s.add_argument("--allow-missing", action="store_true",
                    help="ids not listed are left out instead of an error (run reports them missing)")
@@ -59,6 +59,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--chain")
     s.add_argument("--area", dest="areas", action="append", default=[])
     s.add_argument("--id", dest="ids", action="append", default=[])
+    s.add_argument("--ids-file", help="a file of test ids, one a line (with --id)")
     s.add_argument("--base", help="where the branch's own changes start; default: the dev branch")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("perma", help="the perma red tests: list (no ACTION), add, clear")
@@ -81,7 +82,7 @@ def parser() -> argparse.ArgumentParser:
 def main(api, argv: list[str]) -> int:
     p = parser()
     args = p.parse_args(argv)
-    if getattr(args, "ids_file", None):
+    if getattr(args, "ids_file", None) is not None:
         try:
             args.ids = [*(args.ids or []), *ids_file(args.ids_file)]
         except argparse.ArgumentTypeError as e:
@@ -100,6 +101,8 @@ def main(api, argv: list[str]) -> int:
         p.error("flaky add needs --passed (the commit where it passed) and --source (who found it flaky)")
     if args.cmd == "run" and args.fill and args.budget is None:
         p.error("--fill needs --budget: the filler fills the time the budget has left")
+    if args.cmd == "run" and args.report and args.fill:
+        p.error("--report cannot be combined with --fill: the filler's tests are not the selection")
     engine.bind(api)
     engine.BASE_REF = getattr(args, "base", None)
     try:

@@ -3,6 +3,7 @@ slot's worktree and its results, a lost run, and the task type arc through its s
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from echo.testkit import stand_registry, TestCase, module
@@ -142,12 +143,42 @@ class ArcTests(TestCase):
 
     def test_explicit_results_never_assume_a_pass_from_silence(self):
         report = self.p.tmp / "report.json"
-        report.write_text(json.dumps({"fake:t1": {"result": "passed"}, "fake:t2": {"result": "weird"}}),
-                          encoding="utf-8")
-        got = arc_.explicit_results(["fake:t1", "fake:t2", "fake:t3"], 0, "", report)
-        self.assertEqual(got, {"fake:t1": "passed", "fake:t2": "unknown", "fake:t3": "unknown"})
+        report.write_text(json.dumps({"fake:t1": {"result": "passed"}, "fake:t2": {"result": "weird"},
+                                      "fake:t3": {"result": "missing"},
+                                      "fake:t4": {"result": "missing", "listed": False}}), encoding="utf-8")
+        got = arc_.explicit_results(["fake:t1", "fake:t2", "fake:t3", "fake:t4", "fake:t5"], 1, "", report)
+        self.assertEqual(got, {"fake:t1": "passed", "fake:t2": "unknown", "fake:t3": "incomplete",
+                               "fake:t4": "missing", "fake:t5": "unknown"})
+        with self.assertRaisesRegex(arc_.ArcError, "exited 2"):
+            arc_.explicit_results(["fake:t1"], 2, "tests: broke", report)  # unexpected exit: never a verdict
         with self.assertRaisesRegex(arc_.ArcError, "wrote no report"):
-            arc_.explicit_results(["fake:t1"], 2, "tests: broke", self.p.tmp / "missing.json")
+            arc_.explicit_results(["fake:t1"], 1, "tests: broke", self.p.tmp / "missing.json")
+
+    def test_an_explicit_request_is_refused_on_an_older_tests_unit(self):
+        old = SimpleNamespace(unit=SimpleNamespace(contract=2))
+        with mock.patch.object(self.api, "of", return_value=old):
+            with self.assertRaisesRegex(arc_.ArcError, "tests unit api 3"):
+                arc_.request(self.api, self.head, ["fake:t1"], explicit=True)
+        self.assertEqual(arc_.numbers(self.api), [])
+
+    def test_a_legacy_request_without_tests_api_uses_the_old_id_invocation(self):
+        self.init_slots()
+        arc_.request(self.api, self.head, ["fake:t1"])
+        arc_.tick(self.api)
+        with arc_.changing(self.api, 1) as r:
+            r.pop("tests_api", None)  # a request queued by the previous ARC version
+        seen, orig = [], self.api.run
+
+        def run(*a, **k):
+            seen.append(a)
+            return orig(*a, **k)
+        env = dict(os.environ, FAKE_WHERE=str(self.where))
+        with mock.patch.object(self.api, "run", run), mock.patch.object(os, "environ", env):
+            arc_.execute(self.api, 1)
+        argv = seen[0][2]
+        self.assertIn("--id", argv)
+        self.assertNotIn("--ids-file", argv)
+        self.assertEqual(self.req(1)["results"], {"fake:t1": "passed"})
 
     def test_only_a_result_line_naming_a_test_of_the_request_names_it(self):
         got = arc_.results_of(["fake:t1"], 1, "too-slow: over the limit\ntoo-slow: fake:t1 (9s > 5s)\nfailed: x:y\n")

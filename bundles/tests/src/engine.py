@@ -839,25 +839,27 @@ def dev_branch(which: str = "dev") -> str:
     return branches.role(API, which)
 
 
-def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] | None, ids: list[str] = (),
-           new_free: bool = False, perma: set[str] = frozenset()) -> list[Test]:
-    """mine: only the task's tests (--task: task_tests), None: no such filter. new_free: an unmeasured test has no
-    speed (as the task's own tests), so no speed selection hides it. perma: perma red tests, left out unless the
-    task's own or named with --id."""
-    unknown = set(ids) - {t.id for t in tests}
-    if unknown:
-        raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`{CMD} list` shows the ids)")
+def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
+           ids: list[str] | None = None, new_free: bool = False, perma: set[str] = frozenset()) -> list[Test]:
+    """mine: only the task's tests (--task: task_tests), None: no such filter. ids None: no id filter; an explicit
+    empty list selects nothing. new_free: an unmeasured test has no speed (as the task's own tests), so no speed
+    selection hides it. perma: perma red tests, left out unless the task's own or named with --id."""
+    if ids is not None:
+        unknown = set(ids) - {t.id for t in tests}
+        if unknown:
+            raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`{CMD} list` shows the ids)")
     out = []
     for t in tests:
         eff = t.effective_tags(own=new_free or (mine is not None and t.id in mine))
+        named = ids is not None and t.id in ids
         if all(x in eff for x in tags) and not any(x in eff for x in nots) and (mine is None or t.id in mine) \
-                and (not ids or t.id in ids) and (t.id not in perma or t.id in (mine or ()) or t.id in ids):
+                and (ids is None or named) and (t.id not in perma or t.id in (mine or ()) or named):
             out.append(t)
     return out
 
 
 def hidden_new(tests: list[Test], chosen: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
-               ids: list[str], perma: set[str] = frozenset()) -> str:
+               ids: list[str] | None, perma: set[str] = frozenset()) -> str:
     """The line for unmeasured tests the selection left out only for counting as very-slow; empty when none."""
     picked = {t.id for t in chosen}
     new = [t for t in select(tests, tags, nots, mine, ids, new_free=True, perma=perma)  # --id may name measured ones
@@ -1404,12 +1406,20 @@ def keep_run(runs: Runs, tests: list[Test], results: dict[str, dict], costs: lis
 
 
 def write_report(path: str | Path | None, results: dict[str, dict]) -> None:
-    """The selected tests' outcomes in JSON ({ID: {result, seconds}}), when --report names a file."""
+    """The selected tests' final outcomes in JSON ({ID: {result, seconds, cached, listed}}), when --report names a
+    file: cached outcomes say `cached`, discovery misses say `listed: false`."""
     if not path:
         return
-    data = {tid: {"result": r["result"],
-                  **({"seconds": r["seconds"]} if isinstance(r.get("seconds"), (int, float)) else {})}
-            for tid, r in results.items()}
+    data = {}
+    for tid, r in results.items():
+        entry = {"result": r["result"]}
+        if isinstance(r.get("seconds"), (int, float)):
+            entry["seconds"] = r["seconds"]
+        if r.get("cached"):
+            entry["cached"] = True
+        if r.get("listed") is False:
+            entry["listed"] = False
+        data[tid] = entry
     Path(path).write_text(json.dumps(data), encoding="utf-8")
 
 
@@ -1417,17 +1427,23 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
             pool: list[Test] | None = None, rng: random.Random | None = None,
             missing_ids: list[str] | tuple[str, ...] = (), report: str | Path | None = None) -> int:
     """pool: the tests the filler picks from (--fill), None: no filler. missing_ids: the ids discovery did not list
-    (--allow-missing); they are results `missing` in the report and the exit code, never run."""
+    (--allow-missing); they are results `missing` in the report and the exit code, never run. The report carries every
+    selected test: cached ones explicitly, then the run's final outcomes after settle and the journal write."""
+    if pool is not None and report is not None:
+        raise TestsError("--report cannot be combined with --fill: the filler's tests are not the selection")
     if importlib.util.find_spec("psutil") is not None:
         close(NO_PSUTIL)  # psutil is importable again: an open "psutil is missing" problem is stale
     bad = unclassified(tests)
     if bad:
         raise TestsError("tests without classification; tag them first:\n  " + "\n  ".join(bad))
     todo = [t for t in tests if force or not runs.proven(t.id)]
+    todo_ids = {t.id for t in todo}
+    cached = {} if force else {t.id: {"result": runs.state(t.id), "cached": True}
+                               for t in tests if t.id not in todo_ids}
     if len(todo) < len(tests):
         print(f"{len(tests) - len(todo)} test(s) already passed on this code; not run again (--force runs them)")
     if not todo and pool is None and not missing_ids:
-        write_report(report, {})
+        write_report(report, cached)
         return 0
     changed = dirty(runs.globs)
     cfg = settings()
@@ -1435,7 +1451,7 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
     try:
         if todo or missing_ids:
             code = run_selected(todo, runs, run, changed, verdict=pool is None, missing_ids=missing_ids,
-                                report=report if pool is None else None)
+                                cached=cached, report=report if pool is None else None)
         else:
             code = 0
     finally:
@@ -1457,13 +1473,16 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
 
 
 def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], verdict: bool = True,
-                 missing_ids: list[str] | tuple[str, ...] = (), report: str | Path | None = None) -> int:
+                 missing_ids: list[str] | tuple[str, ...] = (), cached: dict[str, dict] | None = None,
+                 report: str | Path | None = None) -> int:
     """The selected tests run, reported and recorded: the exit code. verdict: the budget's line ends the report
-    (False: the caller prints it after the filler). missing_ids: ids discovery did not list, reported missing."""
+    (False: the caller prints it after the filler). missing_ids: ids discovery did not list, reported missing with
+    `listed: false`; cached: already proven outcomes, reported with `cached: true`. The report is written last, after
+    settle and the journal write succeeded."""
     executed, walls = execute(todo, runs, run, clean=not changed)
-    results = {tid: {"result": "missing"} for tid in missing_ids}
+    results = {tid: {"result": "missing", "listed": False} for tid in missing_ids}
+    results.update(cached or {})
     results.update(executed)
-    write_report(report, results)
     run.finish()
     moved = settle(todo, runs, run.limits, results)
     bad = {tid: r for tid, r in results.items() if r["result"] not in OK}
@@ -1494,7 +1513,8 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
         print(f"not recorded: uncommitted changes ({', '.join(changed[:5])}{', ...' if len(changed) > 5 else ''}); "
               "commit and run again to prove these tests")
     else:
-        keep_run(runs, todo, results, costs)
+        keep_run(runs, todo, executed, costs)
+    write_report(report, results)
     return 3 if run.over.is_set() else 1 if bad else 0
 
 
@@ -2031,11 +2051,12 @@ def resolve_ids(tests: list[Test], ids: list[str], allow_missing: bool = False) 
     return [i for i in wanted if i in known], missing
 
 
-def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str], unmeasured: bool,
+def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str] | None, unmeasured: bool,
            allow_missing: bool = False) -> Chosen:
-    """The selection of list, groups, run and check: tags, --not (and ECHO_TESTS_NOT), --task, --id (--allow-missing:
-    ids discovery does not list are left out and returned as missing), --unmeasured. A new test a selection hides is
-    said, never silent: a fresh clone would otherwise select nothing and pass."""
+    """The selection of list, groups, run and check: tags, --not (and ECHO_TESTS_NOT), --task, --id (None: no id
+    filter; an explicit empty selection selects nothing; --allow-missing: ids discovery does not list are left out and
+    returned as missing), --unmeasured. A new test a selection hides is said, never silent: a fresh clone would
+    otherwise select nothing and pass."""
     tests = discover()
     if not KNOWN:
         print(NO_ADAPTERS, file=sys.stderr)
@@ -2051,9 +2072,10 @@ def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str
         print(NO_CATALOG.format(rel(base)), file=sys.stderr)
     mine = task_tests(tests) if task else None
     perma = set(perma_red())
-    known_ids, missing = resolve_ids(tests, ids, allow_missing)
-    picked = select(tests, tags, nots, mine, known_ids, new_free=unmeasured, perma=perma)
-    hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, known_ids, perma)
+    known_ids, missing = resolve_ids(tests, ids or [], allow_missing)
+    wanted = None if ids is None else known_ids
+    picked = select(tests, tags, nots, mine, wanted, new_free=unmeasured, perma=perma)
+    hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, wanted, perma)
     if hidden:
         print(hidden, file=sys.stderr if cmd == "list" else sys.stdout)
     return Chosen(picked, everything, runs, perma, missing)

@@ -92,10 +92,14 @@ def numbers(api) -> list[int]:
 
 
 def request(api, commit: str, tests: list[str], explicit: bool = False) -> int:
-    """Queues a run of `tests` at `commit` on this set; its number. explicit: a fresh run, outcomes from its report."""
+    """Queues a run of `tests` at `commit` on this set; its number. explicit: a fresh run, outcomes from its report
+    (needs the tests unit api 3)."""
     tests = list(dict.fromkeys(t for t in tests if t))
     if not tests:
         raise ArcError("a request needs at least one test id")
+    tests_api = api.of("tests").unit.contract
+    if explicit and tests_api < 3:
+        raise ArcError("an explicit request needs the tests unit api 3 (fresh runs with explicit per-test reports)")
     sha = api.git("rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", check=False)
     if not sha:
         raise ArcError(f"no such commit: {commit}")
@@ -103,7 +107,8 @@ def request(api, commit: str, tests: list[str], explicit: bool = False) -> int:
         n = max(numbers(api), default=0) + 1
         save(api, {"id": n, "commit": sha, "tests": tests, "build": str(api.set.path), "state": "queued",
                    "made": now(), "tries": 0, "slot": None, "path": None, "started": None, "ended": None,
-                   "results": {}, "error": None, "waits": None, "log": None, "explicit": bool(explicit)})
+                   "results": {}, "error": None, "waits": None, "log": None, "explicit": bool(explicit),
+                   "tests_api": tests_api})
     return n
 
 
@@ -214,12 +219,16 @@ def results_of(tests: list[str], code: int, out: str) -> dict:
     return {t: bad.get(t, "passed") for t in tests}
 
 
-OUTCOMES = ("passed", "failed", "too-slow", "timeout", "missing", "skipped")
+OUTCOMES = ("passed", "failed", "too-slow", "timeout", "skipped")
+EXPECTED_EXITS = (0, 1)  # tests run: 0 green, 1 some failed or not run
 
 
 def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dict:
-    """{ID: result} from the run's JSON report: each requested test's own result (passed, failed, too-slow, timeout,
-    missing, skipped), `unknown` when the report has no valid outcome for it; no report: ArcError."""
+    """{ID: result} from the run's JSON report: each requested test's own result. `missing` only for a discovery miss
+    (`listed: false`); a listed test the adapter omitted is `incomplete`, an unknown value `unknown`. An unexpected
+    exit code or no report is ArcError (an unsuccessful run is never a verdict)."""
+    if code not in EXPECTED_EXITS:
+        raise ArcError(f"the tests run exited {code}, not 0 or 1: {out[-TAIL:].strip()}")
     try:
         data = json.loads(report.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -230,7 +239,14 @@ def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dic
     for t in tests:
         r = data.get(t)
         res = r.get("result") if isinstance(r, dict) else None
-        out_map[t] = res if res in OUTCOMES else "unknown"
+        if res in OUTCOMES:
+            out_map[t] = res
+        elif res == "missing" and isinstance(r, dict) and r.get("listed") is False:
+            out_map[t] = "missing"
+        elif res == "missing":
+            out_map[t] = "incomplete"  # listed, but the adapter did not report it
+        else:
+            out_map[t] = "unknown"
     return out_map
 
 
@@ -246,10 +262,14 @@ def execute(api, n: int) -> int:
         try:
             env = {k: v for k, v in api.env(req["build"]).items() if k not in (SCOPE_ENV, RUN_ENV, NOT_ENV)}
             explicit = bool(req.get("explicit"))
+            new_tests = int(req.get("tests_api") or 0) >= 3
+            if explicit and not new_tests:
+                raise ArcError("an explicit request needs a tests unit api 3 build (this request is pinned to an older one)")
             with tempfile.TemporaryDirectory(prefix=f"arc-{n}-") as d:
                 ids_file, report = Path(d) / "ids.txt", Path(d) / "report.json"
                 ids_file.write_text("".join(t + "\n" for t in req["tests"]), encoding="utf-8")
-                argv = ["--ids-file", str(ids_file)]
+                argv = (["--ids-file", str(ids_file)] if new_tests
+                        else [a for t in req["tests"] for a in ("--id", t)])  # legacy build: the old invocation
                 if explicit:
                     argv += ["--force", "--allow-missing", "--report", str(report)]
                 r = api.run("tests", "run", argv, build=req["build"], root=req["path"],

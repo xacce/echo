@@ -298,6 +298,14 @@ def tasks(*args: str):
     return json.loads(out) if out.strip() else None
 
 
+def temp_text(text: str) -> Path:
+    """A temporary UTF-8 file holding `text`, for a command that takes bulk data with a file option."""
+    fd, path = tempfile.mkstemp(prefix="echo-", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    return Path(path)
+
+
 def git(*args: str, cwd: Path, check: bool = True, env: dict | None = None) -> str:
     r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
                        env={**os.environ, **(env or {})})
@@ -380,19 +388,34 @@ def plan(path: Path) -> dict:
     chain = f"chain/{name}"
     label = f"chain:{name}"
     made: dict[str, dict] = {}
+    bulk_tasks = API.of("tasks").unit.contract >= 3  # --body-file and --field-file keep bulk data off argv
     for k in order:
         t = next(x for x in items if x["key"] == k)
         prio = plan_priority(t, f"task {k!r}", default)
         extra = ["--field", f"priority={prio}"] if prio else []
-        args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra,
-                "--body", t.get("body") or t["title"]]
-        for d in t.get("after", []):
-            args += ["--dep", str(made[d]["tests"])]
-        for key, value in selection(t, required=False).items():
-            args += ["--field", f"{key}={json.dumps(value)}"]
-        if t.get("tests"):
-            args += ["--field", "repair_tests=" + json.dumps(list(t["tests"]))]
-        w = tasks(*args)["id"]
+        args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra]
+        temp = []
+        try:
+            body = t.get("body") or t["title"]
+            if bulk_tasks:
+                temp.append(temp_text(body))
+                args += ["--body-file", str(temp[-1])]
+            else:
+                args += ["--body", body]
+            for d in t.get("after", []):
+                args += ["--dep", str(made[d]["tests"])]
+            for key, value in selection(t, required=False).items():
+                args += ["--field", f"{key}={json.dumps(value)}"]
+            if t.get("tests"):
+                if bulk_tasks:
+                    temp.append(temp_text(json.dumps(list(t["tests"]))))
+                    args += ["--field-file", f"repair_tests={temp[-1]}"]
+                else:
+                    args += ["--field", "repair_tests=" + json.dumps(list(t["tests"]))]
+            w = tasks(*args)["id"]
+        finally:
+            for path in temp:
+                path.unlink(missing_ok=True)
         tasks("section", str(w), "unit", unit)
         if t.get("test_wishes"):
             tasks("section", str(w), "test wishes", t["test_wishes"], "--opens-at", "done")
@@ -588,8 +611,16 @@ def bind_tests(task: dict, cwd: Path, chain: str) -> None:
     ids = task["fields"].get("repair_tests") or []
     if not ids:
         return
-    r = tests_cli("owners", "bind", "--task", str(task["id"]), "--chain", chain,
-             *(a for i in ids for a in ("--id", i)), cwd=cwd, check=False)
+    if API.of("tests").unit.contract >= 3:  # bulk ids by file, never on argv
+        path = temp_text("".join(i + "\n" for i in ids))
+        try:
+            r = tests_cli("owners", "bind", "--task", str(task["id"]), "--chain", chain, "--ids-file", str(path),
+                          cwd=cwd, check=False)
+        finally:
+            path.unlink(missing_ok=True)
+    else:
+        r = tests_cli("owners", "bind", "--task", str(task["id"]), "--chain", chain,
+                      *(a for i in ids for a in ("--id", i)), cwd=cwd, check=False)
     if r.returncode:
         raise FlowError(f"the task's tests could not be bound to it (`tests owners bind`):\n"
                         + (r.stdout + r.stderr).strip()[-TAIL:])

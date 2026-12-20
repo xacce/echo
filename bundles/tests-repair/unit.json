@@ -2,7 +2,7 @@
  "name": "tests-repair",
  "description": "Red tests fixed by a chain: a tests-repair task actualizes its reds through ARC at the dev head, records the flaky ones off perma red and plans the still red ones as a matt-flow chain.",
  "api": 1,
- "requires": {"arc": ">=2", "matt-flow": ">=2", "tests": ">=2", "tasks": ">=2", "catalog": ">=1"},
+ "requires": {"arc": ">=3", "matt-flow": ">=3", "tests": ">=3", "tasks": ">=3", "catalog": ">=1"},
  "commands": {"step": "cli:step_", "session": "cli:session_"},
  "contrib": {
   "tasks:types": [{"id": "tests-repair", "value": {"type": "tests-repair", "command": "step", "agent_tags": ["tests-repair"]}}]

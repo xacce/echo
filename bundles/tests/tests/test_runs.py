@@ -1,7 +1,9 @@
 """tests: runs through the commands on a project with a stand-in adapter: proof per code, selection, speed, load,
 budget, slots, groups, lint, the slower-test task, the PR's check, actuality and the filler."""
 import json
+import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -267,6 +269,76 @@ class RunTests(TestsProject, TestCase):
         self.assertTrue(all(v["result"] == "passed" for v in got.values()))
         listed = json.loads(self.run_tests("list", "--json", "--ids-file", str(ids)).stdout)
         self.assertEqual(len(listed), 240)
+
+    def test_an_empty_id_selection_selects_nothing_for_list_and_run(self):
+        """An explicit empty selection (an empty --ids-file) is not the absent filter: it selects no test at all."""
+        self.commit("more.fake", "t1\nt2\n")
+        ids = self.tmp / "empty.txt"
+        ids.write_text("", encoding="utf-8")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--ids-file", str(ids), "--report", str(report))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8")), {})
+        self.assertEqual(json.loads(self.run_tests("list", "--json", "--ids-file", str(ids)).stdout), [])
+
+    def test_a_dropped_adapter_result_is_not_a_discovery_miss_in_the_report(self):
+        self.commit("more.fake", "t1\nt2\n")
+        ids = self.tmp / "ids.txt"
+        ids.write_text("fake:t1\nfake:gone\nfake:t2\n", encoding="utf-8")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--force", "--allow-missing", "--ids-file", str(ids), "--report", str(report),
+                           FAKE_DROP="t2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        got = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(got["fake:t1"]["result"], "passed")
+        self.assertEqual(got["fake:gone"], {"result": "missing", "listed": False})
+        self.assertEqual(got["fake:t2"], {"result": "missing"})  # listed, the adapter omitted it
+
+    def test_the_report_has_the_final_result_after_settle_moves_the_speed(self):
+        self.commit("more.fake", "t1\n")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)  # measured fast
+        self.commit("code.txt")
+        first = self.tmp / "first.json"
+        r = self.run_tests("run", "--id", "fake:t1", "--report", str(first), FAKE_SECONDS="t1=6")
+        self.assertEqual(r.returncode, 1)  # too-slow while it stays fast
+        self.assertEqual(json.loads(first.read_text(encoding="utf-8"))["fake:t1"]["result"], "too-slow")
+        second = self.tmp / "second.json"
+        r = self.run_tests("run", "--id", "fake:t1", "--report", str(second), FAKE_SECONDS="t1=6")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # the median moved it to slow: passed
+        self.assertEqual(json.loads(second.read_text(encoding="utf-8"))["fake:t1"]["result"], "passed")
+        self.assertNotIn("too-slow: fake:t1", r.stdout)
+
+    def test_the_report_represents_cached_tests_explicitly(self):
+        self.commit("more.fake", "t1\n")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--id", "fake:t1", "--report", str(report))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.ran()), 1)  # cached: nothing ran again
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8")),
+                         {"fake:t1": {"result": "passed", "cached": True}})
+
+    def test_report_with_the_filler_is_rejected(self):
+        self.commit("more.fake", "t1\n")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--fill", "--budget", "5", "--report", str(report))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--report cannot be combined with --fill", r.stderr)
+        self.assertFalse(report.exists())
+
+    def test_a_journal_write_failure_leaves_no_report(self):
+        self.commit("more.fake", "t1\n")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)
+        runs = self.journal() / "runs.jsonl"
+        report = self.tmp / "report.json"
+        os.chmod(runs, stat.S_IREAD)
+        try:
+            r = self.run_tests("run", "--force", "--id", "fake:t1", "--report", str(report))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertFalse(report.exists())
+        finally:
+            os.chmod(runs, stat.S_IWRITE | stat.S_IREAD)
 
     def test_a_cached_and_a_fresh_skip_are_not_passes(self):
         """A skipped run counts as proven (not red), so a second run without --force skips it; --force runs it fresh

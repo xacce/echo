@@ -35,7 +35,7 @@ class GroupTests(unittest.TestCase):
         runs = types.SimpleNamespace(by_test={}, by_group={}, head="HEAD",
                                      actuality=types.SimpleNamespace(of=lambda branch: {}))
         run = types.SimpleNamespace(limits=engine.LIMITS, over=threading.Event(), parallel=parallel, clock=None,
-                                    cap=1.0, left=lambda: None,
+                                    cap=1.0, left=lambda: None, finish=lambda: None,
                                     call=lambda folder, adapter, ts: ({t.id: {"result": "passed"} for t in ts}, {}))
         return runs, run
 
@@ -205,13 +205,18 @@ class GroupTests(unittest.TestCase):
 
     def test_the_filler_window_also_keeps_the_smaller_parallel_cap(self):
         todo = [make(f"s{i}", f"G{i}") for i in range(40)]
+
+        def window_factory(_budget, limits, cap=1.0, clock=None, parallel=None):
+            _, window = self.fake_run(parallel)
+            window.limits, window.cap = limits, cap
+            return window
         for setting, parallel, asked in ((4, 0, [0]), (0, 4, [0]), (4, 2, [2])):
             got: list[int] = []
             runs, run = self.fake_run(parallel)
             with mock.patch.multiple(engine, borrow=lambda n: got.append(n) or [],
                                      settings=lambda: {"parallel": setting},
-                                     dev_branch=lambda: "main",
-                                     pick=lambda *a: todo, settle=lambda *a: [], report_moved=lambda *a: None,
+                                     dev_branch=lambda: "main", pick=lambda *a: todo,
+                                     Run=window_factory, settle=lambda *a: [], report_moved=lambda *a: None,
                                      keep_run=lambda *a: None, filler_lines=lambda *a: []):
                 engine.fill(todo, runs, run, random.Random(0))
             self.assertEqual(got, asked, (setting, parallel))

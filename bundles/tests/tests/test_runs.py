@@ -14,11 +14,9 @@ from fixture import (ADAPTERS, GOOD_LIST, GOOD_REPORT, TestsProject, adapter_pri
 class RunTests(TestsProject, TestCase):
     tags = ("cpu-low", "disk-low")
 
-    def slots_and_six_tests(self, reserve: bool = False, parallel: int | None = None) -> None:
-        """Two slots initialized and six tests in two groups of three; RESERVE: one slot is taken by a task;
-        PARALLEL: the machine setting `tests.parallel`."""
-        configure = {"slots": {"count": 2}, **({"tests": {"parallel": parallel}} if parallel is not None else {})}
-        self.local(configure=configure)
+    def slots_and_six_tests(self, reserve: bool = False) -> None:
+        """Two slots initialized and six tests in two groups of three; RESERVE: one slot is taken by a task."""
+        self.local(configure={"slots": {"count": 2}})
         self.commit("more.fake", "".join(f"t{i} group={'AB'[i // 3]}\n" for i in range(6)))
         r = self.echo("slots", "init")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

@@ -1,0 +1,2 @@
+bump: patch
+tests-repair api 3. Sweep limits, settings: `sweep_pause` (seconds from a sweep's end to the next one's start, default 600), `sweep_per_day` (sweeps started in any 24 hours, default 4), `sweep_tasks_per_day` (repair tasks made in any 24 hours, default 2: a sweep whose reds would make one more waits, ended but held, until the quota frees; no new sweep starts meanwhile). 0 lifts a count limit. `tests-repair sweep` and the pipeline card say when the next sweep or the held task comes and why.

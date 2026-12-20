@@ -85,7 +85,8 @@ class SweepTests(TestCase):
         api = shared_api()
         for name in ("sweep.json", "give-up.json"):
             (api.store("sweep").path / name).unlink(missing_ok=True)
-        self.api = Configured(api, sweep=True, sweep_size=300)
+        self.api = Configured(api, sweep=True, sweep_size=300, sweep_pause=0,  # no limits here: LimitTests has them
+                              sweep_per_day=0, sweep_tasks_per_day=0)
         self.head = HEAD
         self.rows, self.works, self.made, self.reqs, self.listings = [], [], [], {}, {}
         self.keys, self.task_keys = {}, {}  # ARC's and the tasks store's: key -> the request / (the task, its payload)
@@ -759,11 +760,73 @@ class SweepTests(TestCase):
         self.assertEqual(rep["detail"], "1 of 2 tests ran, 1 red (py:a), 1 to run")
         self.finish(3, **{"py:b": "passed"})
         self.rounds(2)
-        ((last,),) = [r["items"] for r in self.sweep.report(self.api)]
+        ((nxt, last),) = [r["items"] for r in self.sweep.report(self.api)]
+        self.assertEqual(nxt["state"], "starting at the service's next round")
         self.assertEqual((last["title"], last["state"], last["detail"]),
                          (f"last test sweep at {HEAD[:10]}", f"ended, repair task #{self.made[0]['id']}",
                           "2 of 2 tests ran, 1 red (py:a)"))
 
+
+    # --- the limits: sweep_pause, sweep_per_day, sweep_tasks_per_day ---
+
+    def sweep_red(self, n: int) -> None:
+        """One whole sweep whose one test py:tN is red: listed, its batch run, handed over."""
+        self.rows = [row(f"py:t{n}")]
+        self.assertEqual(self.sweep.round_(self.api), self.sweep.POLL)
+        self.list_done(max(self.reqs))
+        self.rounds(2)
+        self.finish(max(self.reqs), **{f"py:t{n}": "failed"})
+
+    def test_the_next_sweep_waits_for_the_pause_after_the_last_one_ended(self):
+        self.api.settings["sweep_pause"] = 900
+        self.sweep_red(1)
+        self.rounds(2)  # read, handed over
+        self.assertIsNone(self.state()["current"])
+        wait = self.sweep.round_(self.api)
+        self.assertGreater(wait, 890)
+        self.assertLessEqual(wait, 900)
+        self.assertIsNone(self.state()["current"])  # no sweep started meanwhile
+        self.assertIn("the pause (sweep_pause 900s)", self.text())
+        ((nxt, _last),) = [r["items"] for r in self.sweep.report(self.api)]
+        self.assertIn("next at ", nxt["state"])
+
+    def test_at_most_sweep_per_day_sweeps_start_in_24_hours(self):
+        self.api.settings["sweep_per_day"] = 2
+        old = "2026-01-01T00:00:00+00:00"  # long ago: not counted
+        recent = self.sweep.iso(self.sweep.now() - self.sweep.timedelta(hours=23))
+        self.save({"next": 3, "current": None, "last": None, "started_at": [old, recent]})
+        self.rows = [row("py:a")]
+        self.assertEqual(self.sweep.round_(self.api), self.sweep.POLL)  # one of two in 24 hours: it starts
+        self.assertEqual(self.state()["started_at"], [recent, self.state()["current"]["started"]])  # old dropped
+        state = self.state()
+        state["current"] = None
+        self.save(state)
+        wait = self.sweep.round_(self.api)  # two in 24 hours: the next waits for the older to leave the day
+        self.assertGreater(wait, 3500)
+        self.assertLessEqual(wait, 3600)
+        self.assertIsNone(self.state()["current"])
+        self.assertIn("2 sweeps in 24 hours (sweep_per_day)", self.text())
+
+    def test_reds_beyond_sweep_tasks_per_day_wait_held_and_no_new_sweep_starts(self):
+        self.api.settings["sweep_tasks_per_day"] = 1
+        self.sweep_red(1)
+        self.rounds(2)
+        self.assertEqual(len(self.made), 1)
+        self.sweep_red(2)
+        wait = self.rounds(2)  # read; the second task would be one too many: held
+        self.assertEqual(len(self.made), 1)
+        self.assertGreater(wait, 3500)
+        cur = self.state()["current"]
+        self.assertEqual((cur["held"], cur["task"]), ("1 repair tasks in 24 hours (sweep_tasks_per_day)", None))
+        self.assertIn("its reds wait: 1 repair tasks in 24 hours", self.text())
+        ((card, _last),) = [r["items"] for r in self.sweep.report(self.api)]
+        self.assertIn("its reds wait: 1 repair tasks in 24 hours (sweep_tasks_per_day), next at ", card["state"])
+        state = self.state()
+        state["tasks_at"] = ["2026-01-01T00:00:00+00:00"]  # the day went by
+        self.save(state)
+        self.sweep.round_(self.api)
+        self.assertEqual(len(self.made), 2)
+        self.assertIsNone(self.state()["current"])
 
 # A list-only test adapter: the tests named in the listed folder's t.txt.
 LISTING = """import json
@@ -836,7 +899,7 @@ class CommandTests(TestCase):
         self.assertIn("no sweep yet", r.stdout)
         r = p.run("tests-repair", "sweep", "--json")
         self.assertEqual(json.loads(r.stdout), {"on": False, "current": None, "waiting": None, "blocked": [],
-                                                "last": None})
+                                                "last": None, "next": None, "held": None})
         r = p.run("tests-repair", "sweep", "--give-up")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("nothing is blocked", r.stdout + r.stderr)

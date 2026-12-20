@@ -36,7 +36,10 @@ While the project setting `sweep` is off the service does nothing. On, it runs o
 - end, when every batch is done: the reds (failed, too-slow, timeout; missing, skipped and unresolved are not) go to
   one tests-repair task, fields `tests` (the reds), `commit` (the sweep's), `work_model_tag` high, released at once:
   the runner takes it, and it runs the reds again at the dev branch's head before it plans anything. No red: no task.
-  Then the next sweep, at the dev branch's head then; a sweep that ran nothing waits IDLE seconds first. The tests
+  Then the next sweep, at the dev branch's head then, once the limits let it: `sweep_pause` seconds after the last
+  one ended (default 600), at most `sweep_per_day` sweeps started in any 24 hours (default 4), at most
+  `sweep_tasks_per_day` repair tasks made in any 24 hours (default 2: a sweep whose reds would make one more waits,
+  ended but held, until the quota frees; 0 lifts a limit). A sweep that ran nothing waits IDLE seconds first. The tests
   a sweep left unresolved (`skip`) are left out of the next selection only: a later one takes them again, so a test
   that could not be run at one commit is not shut out for good.
 
@@ -76,6 +79,10 @@ SIZE = 300  # the setting sweep_size's default
 POLL = 30.0  # seconds: the request in flight is not done yet, or a round failed
 WAKE = 5.0  # seconds: how often a waiting service looks for a give-up intent
 IDLE = 600.0  # seconds: nothing to sweep, the last sweep ran nothing, or the handover is refused
+PAUSE = 600.0  # the setting sweep_pause's default: seconds from a sweep's end to the next one's start
+PER_DAY = 4  # the setting sweep_per_day's default: sweeps started in any 24 hours (0: no limit)
+TASKS_PER_DAY = 2  # the setting sweep_tasks_per_day's default: repair tasks made in any 24 hours (0: no limit)
+DAY = timedelta(hours=24)
 OFF = 3600.0  # seconds: the setting sweep is off
 BATCH = 180.0  # seconds of the tests' measured time a batch holds (whole groups; at least one)
 TRIES = 3  # a job that failed this many times is blocked (it is still tried, after its backoff)
@@ -168,6 +175,45 @@ def blocked(sweep: dict) -> list[dict]:
     return [j for j in jobs(sweep) if not j["done"] and j["attempt"] >= TRIES]
 
 
+# --- the limits ---
+
+def setting(api, name: str, default: float) -> float:
+    v = api.settings.get(name)
+    return float(default if v is None else v)
+
+
+def within_day(stamps, at: datetime) -> list[str]:
+    """The stamps of the last 24 hours before AT, oldest first."""
+    return sorted(t for t in (stamps or []) if (d := stamp(t)) and at - d < DAY)
+
+
+def quota_wait(stamps, limit: float, at: datetime) -> float:
+    """Seconds until fewer than LIMIT of STAMPS fall in the last 24 hours (0: now; no limit when LIMIT is 0)."""
+    held = within_day(stamps, at)
+    if not limit or len(held) < limit:
+        return 0.0
+    return max((stamp(held[-int(limit)]) + DAY - at).total_seconds(), 1.0)
+
+
+def start_wait(api, state: dict, at: datetime) -> tuple[float, str]:
+    """Seconds before a new sweep may start, and why: sweep_pause from the last sweep's end, sweep_per_day sweeps
+    started in the last 24 hours. (0, "") when it may start now."""
+    last = state.get("last")
+    ended = stamp(last.get("ended")) if last else None
+    pause_ = setting(api, "sweep_pause", PAUSE)
+    waits = [(quota_wait(state.get("started_at"), setting(api, "sweep_per_day", PER_DAY), at),
+              f"{int(setting(api, 'sweep_per_day', PER_DAY))} sweeps in 24 hours (sweep_per_day)")]
+    if ended:
+        waits.append(((ended + timedelta(seconds=pause_) - at).total_seconds(), f"the pause (sweep_pause {pause_:g}s)"))
+    wait, why = max(waits)
+    return (wait, why) if wait > 0 else (0.0, "")
+
+
+def task_wait(api, state: dict, at: datetime) -> float:
+    """Seconds before the sweep may make a repair task: sweep_tasks_per_day tasks in the last 24 hours."""
+    return quota_wait(state.get("tasks_at"), setting(api, "sweep_tasks_per_day", TASKS_PER_DAY), at)
+
+
 # --- a new sweep ---
 
 def start(api, state: dict) -> dict:
@@ -176,7 +222,7 @@ def start(api, state: dict) -> dict:
     sweep = {"id": n, "token": f"sweep-{n}-{os.urandom(8).hex()}", "commit": repair.dev_commit(),
              "started": iso(now()), "ended": None, "listing": job(), "tests": None, "batches": [], "results": {},
              "unresolved": {}, "gave_up": None, "reds": None, "task": None, "task_state": None, "task_error": None}
-    state.update(current=sweep, next=n + 1)
+    state.update(current=sweep, next=n + 1, started_at=within_day(state.get("started_at"), now()) + [sweep["started"]])
     write(api, state)
     return sweep
 
@@ -487,13 +533,22 @@ def release(sweep: dict) -> str:
 def hand_over(api, state: dict, sweep: dict) -> bool:
     """Every job is done: the reds to one released tests-repair task, then the sweep is the last one and there is no
     current. False when tasks refuses (a conflict under the token, a release refused): said in task_error, the sweep
-    stays current and the handover is tried again later."""
+    stays current and the handover is tried again later; False too while sweep_tasks_per_day tasks were made in the
+    last 24 hours: said in `held`, the sweep (and so the next one) waits for the quota."""
     red = reds(sweep)
     sweep["reds"] = red
     if red:
         try:
             if sweep["task"] is None:
+                at = now()
+                if task_wait(api, state, at):
+                    sweep["held"] = (f"{int(setting(api, 'sweep_tasks_per_day', TASKS_PER_DAY))} repair tasks in 24 "
+                                     "hours (sweep_tasks_per_day)")
+                    write(api, state)
+                    return False
                 sweep["task"] = make_task(sweep, red)
+                sweep["held"] = None
+                state["tasks_at"] = within_day(state.get("tasks_at"), at) + [iso(at)]
                 write(api, state)
             sweep["task_state"] = release(sweep)
         except repair.flow.FlowError as e:
@@ -513,6 +568,10 @@ def round_(api) -> float:
     """One step of the sweep (the caller holds `serve`): the seconds to wait before the next."""
     state = read(api)
     give_up(api, state)
+    if not state.get("current"):
+        wait, _ = start_wait(api, state, now())
+        if wait:
+            return min(wait, OFF)
     sweep = state.get("current") or start(api, state)
     wait = step(api, state, sweep)
     if wait is not None:
@@ -522,8 +581,8 @@ def round_(api) -> float:
         write(api, state)
         return IDLE
     if not hand_over(api, state, sweep):
-        return IDLE
-    return 0.0 if tally(sweep)["ran"] else IDLE
+        return min(task_wait(api, state, now()), OFF) if sweep.get("held") else IDLE
+    return 0.0 if tally(sweep)["ran"] else IDLE  # the next round waits for sweep_pause (start_wait)
 
 
 def pause(api, wait: float) -> None:
@@ -584,8 +643,13 @@ def view(api) -> dict:
     stuck = [{"job": name_of(cur, b), "tries": b["attempt"], "retry": b["retry"],
               "error": b["errors"][-1] if b["errors"] else None, "giving_up": bool(b.get("give_up"))}
              for b in (blocked(cur) if cur else [])]
+    at = now()
+    wait, why = (0.0, "") if cur else start_wait(api, state, at)
+    held = cur.get("held") if cur else None
     return {"on": bool(api.settings.get("sweep")), "current": cur, "waiting": waiting, "blocked": stuck,
-            "last": state.get("last")}
+            "last": state.get("last"),
+            "next": {"at": iso(at + timedelta(seconds=wait)), "why": why} if wait else None,
+            "held": {"why": held, "at": iso(at + timedelta(seconds=task_wait(api, state, at)))} if held else None}
 
 
 def report(api) -> list[dict]:
@@ -600,8 +664,10 @@ def report(api) -> list[dict]:
         if cur["tests"] is None:
             now = "listing its tests" + (f" (ARC request {j['request']})" if j and j["request"] is not None else "")
         elif all(b["done"] for b in cur["batches"]):
-            now = "every batch done: its reds go to a tests-repair task" + (
-                f"; refused: {cur['task_error']}" if cur.get("task_error") else "")
+            held = cur.get("held")
+            now = (f"its reds wait: {held}, next at {iso(datetime.now(timezone.utc) + timedelta(seconds=task_wait(api, state, datetime.now(timezone.utc))))}"
+                   if held else "every batch done: its reds go to a tests-repair task" + (
+                       f"; refused: {cur['task_error']}" if cur.get("task_error") else ""))
         elif j and j["request"] is not None:
             now = f"running: ARC request {j['request']}"
         else:
@@ -618,8 +684,12 @@ def report(api) -> list[dict]:
                       "state": f"ended, repair task #{task}" if task else "ended, no reds: no task",
                       "detail": f"its listing given up ({last['gave_up']})" if last.get("gave_up") else counts(last),
                       "since": last["ended"]})
-    if not items and api.settings.get("sweep"):
-        items.append({"id": "sweep", "title": "test sweep", "state": "starting at the service's next round"})
+    if not cur and api.settings.get("sweep"):
+        at = datetime.now(timezone.utc)
+        wait, why = start_wait(api, state, at)
+        items.insert(0, {"id": "sweep", "title": "test sweep",
+                         "state": f"next at {iso(at + timedelta(seconds=wait))}: {why}" if wait
+                         else "starting at the service's next round"})
     return [{"stage": "dev", "items": items}] if items else []
 
 
@@ -645,6 +715,8 @@ def text(v: dict) -> str:
         w = v["waiting"]
         if w:
             lines.append(f"  waiting: ARC request {w['id']} {w['state']}" + (f": {w['waits']}" if w["waits"] else ""))
+        elif cur["tests"] is not None and all(j["done"] for j in cur["batches"]) and v.get("held"):
+            lines.append(f"  every batch is done; its reds wait: {v['held']['why']}, next at {v['held']['at']}")
         elif cur["tests"] is not None and all(j["done"] for j in cur["batches"]):
             lines.append("  every batch is done: the reds go to a tests-repair task"
                          + (f"; refused: {cur['task_error']}" if cur.get("task_error") else ""))
@@ -662,6 +734,8 @@ def text(v: dict) -> str:
                              + f": {j['errors'][-1]}")
         if stuck:
             lines.append("  `tests-repair sweep --give-up` gives the blocked ones up (their tests unresolved)")
+    elif v["on"] and v.get("next"):
+        lines.append(f"no sweep running: the next one starts at {v['next']['at']} ({v['next']['why']})")
     elif v["on"]:
         lines.append("no sweep running: the next one starts at the service's next round")
     if last:

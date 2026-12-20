@@ -1,7 +1,7 @@
 {
  "name": "tests-repair",
  "description": "Red tests fixed by a chain: a tests-repair task reruns its reds through ARC at the dev head and plans the still red ones; the test sweep service feeds it the reds of the stalest tests.",
- "api": 2,
+ "api": 3,
  "requires": {"arc": ">=5", "matt-flow": ">=3", "tests": ">=4", "tasks": ">=4", "catalog": ">=1", "runner": ">=3", "versions": ">=1"},
  "commands": {"step": "cli:step_", "session": "cli:session_", "serve": "cli:serve", "sweep": "cli:sweep_"},
  "contrib": {
@@ -18,7 +18,13 @@
               "sweep": {"type": "boolean", "default": false,
                         "description": "the test sweep runs (its runner service): the stalest tests through ARC in the background, their reds to a tests-repair task"},
               "sweep_size": {"type": "integer", "minimum": 1, "default": 300,
-                             "description": "the tests a sweep takes: those with the oldest last run"}
+                             "description": "the tests a sweep takes: those with the oldest last run"},
+              "sweep_pause": {"type": "number", "minimum": 0, "default": 600,
+                              "description": "seconds from a sweep's end to the next sweep's start"},
+              "sweep_per_day": {"type": "integer", "minimum": 0, "default": 4,
+                                "description": "sweeps started in any 24 hours at most (0: no limit)"},
+              "sweep_tasks_per_day": {"type": "integer", "minimum": 0, "default": 2,
+                                      "description": "repair tasks the sweep makes in any 24 hours at most; a sweep whose reds would make one more waits for the quota (0: no limit)"}
              }}
  }
 }

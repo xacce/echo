@@ -128,12 +128,12 @@ class TasksTest(TestCase):
         self.assertIn("an add key is", t.err("add", "Bad", "--key", "a b"))
         st = store_.Store(t.api)
         self.addCleanup(st.close)
-        real, asked = st.added, []
+        real, asked = st.key_record, []
 
         def late(key):  # its check ran before the first one committed
             asked.append(key)
             return None if len(asked) == 1 else real(key)
-        with mock.patch.object(st, "added", side_effect=late):
+        with mock.patch.object(st, "key_record", side_effect=late):
             with self.assertRaises(store_.KeyTaken) as caught:
                 st.add("Repair", fields=one["fields"], key="sweep-1-ab", description="first")
         self.assertEqual(caught.exception.tid, 1)
@@ -154,6 +154,74 @@ class TasksTest(TestCase):
         self.assertEqual(t.js("release", "1", "--key", "k1"), [1])
         self.assertEqual(t.js("show", "1")["status"], "open")
         self.assertEqual(sorted(x["id"] for x in t.js("list")), [1, 2])
+
+    def test_a_release_writes_all_in_one_transaction_or_nothing_and_drafts_changed_meanwhile_release_none(self):
+        """The checks, the priority, the chain and the moves commit together: a stop inside leaves the drafts as they
+        were (never open without their chain); a writer that changes the drafts after the vetoes were asked (a new
+        draft dependency, a keyed draft edited) makes the release refuse, nothing opened."""
+        t = self.tasks()
+        t.out("add", "API")  # 1
+        self.assertEqual(t.js("add", "Repair", "--dep", "1", "--key", "k1", "--field", "x=1"), {"id": 2, "new": True})
+        real = store_.Store._moved
+
+        def stopped(st, tid, *rest):  # the runner killed the maker between the first move and the second
+            if tid == 2:
+                raise KeyboardInterrupt
+            real(st, tid, *rest)
+        with mock.patch.object(store_.Store, "_moved", stopped), self.assertRaises(KeyboardInterrupt):
+            t.run("release", "2", "--key", "k1", "--priority", "3", "--exclusive", "db")
+        self.assertEqual([(t.js("show", n)["status"], t.js("show", n)["priority"]) for n in ("1", "2")],
+                         [("draft", 0), ("draft", 0)])
+        self.assertEqual((t.js("chains"), t.js("chain", "2", "exclusive")["keys"]), ([], []))
+        other = store_.Store(t.api)  # another process's connection
+        self.addCleanup(other.close)
+        veto = cli.check_move
+
+        def meanwhile(change):
+            def asked(st, tid, old, new):
+                if tid == 1:  # after the plan, before the transaction
+                    change()
+                return veto(st, tid, old, new)
+            return mock.patch.object(cli, "check_move", asked)
+        with meanwhile(lambda: other.field(2, "x", 2)):
+            self.assertIn("task 2 changed since it was made with the add key k1", t.err("release", "2", "--key", "k1"))
+        other.field(2, "x", 1)
+
+        def new_dependency():
+            other.add("Schema", fields={"model_tag": "medium"})  # 3
+            other.dep(1, 3, True)
+        with meanwhile(new_dependency):
+            self.assertIn("its drafts changed while it was released (checked: #1 #2; now: #3 #1 #2)",
+                          t.err("release", "2"))
+        self.assertEqual([t.js("show", n)["status"] for n in ("1", "2", "3")], ["draft"] * 3)
+        self.assertEqual(t.js("chains"), [])
+        self.assertEqual(t.js("release", "2", "--key", "k1", "--priority", "3"), [3, 1, 2])
+        self.assertEqual([(t.js("show", n)["status"], t.js("show", n)["priority"]) for n in ("1", "2", "3")],
+                         [("open", 3)] * 3)
+        self.assertEqual([c["root"] for c in t.js("chains")], [2])
+
+    def test_a_keyed_add_into_a_dynamic_chain_opens_its_draft_once_whoever_gets_there_first(self):
+        """A fresh add and a retried one (its maker stopped before the draft joined) take the same step; a draft
+        another caller opened meanwhile is left as it is, no error and no second move."""
+        t = self.tasks()
+        t.out("add", "API")  # 1
+        t.out("release", "1", "--dynamic")
+        self.assertEqual(t.js("add", "B", "--dep", "1", "--key", "j1"), {"id": 2, "new": True})
+        st = store_.Store(t.api)
+        self.addCleanup(st.close)
+        for key in ("j2", "j3"):  # a maker stopped between its add and the join: drafts 3 and 4
+            st.add("C", deps=[1], fields={"model_tag": "medium", "agent_tags": []}, key=key)  # as `add` makes it
+        self.assertEqual(t.js("add", "C", "--dep", "1", "--key", "j2"), {"id": 3, "new": False})
+        veto = cli.check_move
+
+        def raced(store, tid, old, new):  # another retry of j3 opens it while this one asks before-move
+            st.move_from(tid, old, new, "joined the dynamic chain 1")
+            return veto(store, tid, old, new)
+        with mock.patch.object(cli, "check_move", raced):
+            self.assertEqual(t.js("add", "C", "--dep", "1", "--key", "j3"), {"id": 4, "new": False})
+        for n in ("2", "3", "4"):
+            self.assertEqual(t.js("show", n)["status"], "open")
+            self.assertEqual([e["event"] for e in t.js("log", n)].count("moved"), 1, n)
 
     def test_a_body_file_holding_a_dash_is_literal_and_a_missing_file_spawns_nothing(self):
         t = self.tasks()

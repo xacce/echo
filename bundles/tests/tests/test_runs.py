@@ -246,10 +246,10 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead", r.stdout)
         self.assertNotIn("fake:H", r.stdout)  # prepared in under a second: not worth a line
-        last = {t["id"]: t for t in json.loads(self.run_tests("list", "--json").stdout)}["fake:t3"]["last"]
+        rows = {t["id"]: t for t in json.loads(self.run_tests("list", "--json").stdout)}
+        last = rows["fake:t3"]["last"]
         self.assertEqual((last["result"], last["commit"], last["seconds"] is not None, bool(last["at"])),
                          ("passed", git(self.repo, "rev-parse", "HEAD"), True, True))
-        rows = {t["id"]: t for t in json.loads(self.run_tests("list", "--json").stdout)}
         self.assertEqual([rows[i]["setup"] for i in ("fake:t1", "fake:t2", "fake:t4")], [3.0, 3.0, 0.0])  # G's, once
         r = self.run_tests("run", "--force", "--id", "fake:t1", "--id", "fake:t2", "--budget", "auto",
                            FAKE_GROUP_SECONDS="G=4", FAKE_SECONDS="t1=0.5,t2=0.5")

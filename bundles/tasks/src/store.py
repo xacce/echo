@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass, field as _field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -290,6 +291,14 @@ class Store:
     def __exit__(self, *exc) -> None:
         self.close()
 
+    @contextmanager
+    def _writing(self):
+        """One write transaction taken at its start (BEGIN IMMEDIATE): what it reads stays as read until it commits,
+        so its checks hold for its writes; any failure inside writes nothing."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            yield
+
     # --- scope: an agent run on one task changes only that task and the tasks it made; it reads those, what they
     # depend on, what those made in turn, and any backlog item by id or through `list --backlog` ---
 
@@ -516,24 +525,31 @@ class Store:
         the keys go (all when none named). `root`: the chain's root, given (`release ID --exclusive`). Returns what
         the chain declares then. Tasks in a row holding a key together need no chain: each task's own keys are handed
         over to the next one with the same key."""
+        self._check_chain_keys(keys)
+        root = self.exclusive_root(tid) if root is None else root
+        self._get(root)
+        if not remove and not keys:
+            raise TaskError("name the keys: `chain ID exclusive KEY...`")
+        with self.db:
+            self._chain_keys(root, keys, remove)
+        return self.exclusive_of(root)
+
+    def _check_chain_keys(self, keys) -> None:
         if self.scope is not None:
             raise TaskError("a chain's exclusion keys are the user's call, not set from a task run")
         for k in keys:
             if excl.key_problem(k):
                 raise TaskError(excl.key_problem(k))
-        root = self.exclusive_root(tid) if root is None else root
-        self._get(root)
-        with self.db:
-            if not remove:
-                if not keys:
-                    raise TaskError("name the keys: `chain ID exclusive KEY...`")
-                self.db.executemany("INSERT OR IGNORE INTO chain_keys VALUES (?,?)", [(root, k) for k in keys])
-            else:
-                self.db.executemany("DELETE FROM chain_keys WHERE root=? AND key=?", [(root, k) for k in keys])
-                if not keys:
-                    self.db.execute("DELETE FROM chain_keys WHERE root=?", (root,))
-            self._log(root, "chain_exclusive", keys=keys, remove=remove)
-        return self.exclusive_of(root)
+
+    def _chain_keys(self, root: int, keys, remove: bool = False) -> None:
+        """exclusive's rows, inside the caller's transaction."""
+        if not remove:
+            self.db.executemany("INSERT OR IGNORE INTO chain_keys VALUES (?,?)", [(root, k) for k in keys])
+        else:
+            self.db.executemany("DELETE FROM chain_keys WHERE root=? AND key=?", [(root, k) for k in keys])
+            if not keys:
+                self.db.execute("DELETE FROM chain_keys WHERE root=?", (root,))
+        self._log(root, "chain_exclusive", keys=list(keys), remove=remove)
 
     def exclusive_root(self, tid: int) -> int:
         """The root of the chain whose keys `chain ID exclusive` reads or sets for `tid`: the chain going it heads or
@@ -650,9 +666,13 @@ class Store:
         `suspended`: it starts out suspended, in the same transaction. The chain's build is the set it was released
         on (`api.set.path`): its steps keep it (`ECHO_BUILD`) until the chain is over, whatever the pin becomes."""
         with self.db:
-            self.db.execute("INSERT OR IGNORE INTO chains VALUES (?,?,?,?)", (root, mode, now(), str(self.api.set.path)))
-            if suspended:
-                self._set_suspended(root, True)
+            self._register(root, mode, suspended)
+
+    def _register(self, root: int, mode: str, suspended: bool = False) -> None:
+        """released's rows, inside the caller's transaction."""
+        self.db.execute("INSERT OR IGNORE INTO chains VALUES (?,?,?,?)", (root, mode, now(), str(self.api.set.path)))
+        if suspended:
+            self._set_suspended(root, True)
 
     def joins(self, linked) -> int | None:
         """A new task or link touching `linked`: refused when one of them is in a static chain still going; else
@@ -690,14 +710,14 @@ class Store:
 
     # --- changes ---
 
-    def added(self, key: str) -> tuple[int, str] | None:
+    def key_record(self, key: str) -> tuple[int, str] | None:
         """(the task `add` made with the idempotency key KEY, the digest of what it was made as); None when there
         is none."""
         row = self.db.execute("SELECT k.task, k.digest FROM task_keys k JOIN tasks t ON t.id = k.task WHERE k.key=?",
                               (key,)).fetchone()
         return (int(row[0]), row[1]) if row else None
 
-    def made(self, tid: int) -> NewTask:
+    def as_made(self, tid: int) -> NewTask:
         """Task TID as `add` would make it now (its title, type, origin, labels, areas, dependencies, fields and
         description): its digest is its add key's while nothing of it changed."""
         row = self._get(tid)
@@ -709,11 +729,11 @@ class Store:
                                                                        (tid,))},
                        desc[0] if desc else None)
 
-    def keyed(self, key: str, new: NewTask) -> int | None:
+    def retried(self, key: str, new: NewTask) -> int | None:
         """The task made with KEY as NEW: its id (KeyTaken's answer); None when the key made none. A task made with
         it as anything else (another maker, payload or description), or one the caller cannot see, is a conflict:
         a key is never an answer for another task."""
-        had = self.added(key)
+        had = self.key_record(key)
         if had is None:
             return None
         tid, digest = had
@@ -729,10 +749,10 @@ class Store:
     def check_key(self, tid: int, key: str) -> None:
         """Refuses unless task TID is the one made with KEY and is still what it was made as."""
         check_add_key(key)
-        had = self.added(key)
+        had = self.key_record(key)
         if had is None or had[0] != tid:
             raise TaskError(f"task {tid} is not the one made with the add key {key}")
-        if self.made(tid).digest() != had[1]:
+        if self.as_made(tid).digest() != had[1]:
             raise TaskError(f"task {tid} changed since it was made with the add key {key}")
 
     def add(self, title: str, type_: str = "task", labels=(), areas=(), deps=(), fields=None,
@@ -760,15 +780,15 @@ class Store:
             roots = self._joining({*deps, *([self.scope] if self.scope is not None else [])})
         new = NewTask(title, type_, self.scope, labels, list(dict.fromkeys(areas)), list(dict.fromkeys(deps)),
                       json.loads(json.dumps(fields or {}, ensure_ascii=False)), description)
-        if key is not None and (had := self.keyed(key, new)) is not None:
+        if key is not None and (had := self.retried(key, new)) is not None:
             raise KeyTaken(had)
         try:
             with self.db:
                 tid = self._insert(new, roots, key)
         except sqlite3.IntegrityError:
-            if key is None or self.added(key) is None:
+            if key is None or self.key_record(key) is None:
                 raise
-            had = self.keyed(key, new)  # another process made it between the check and this transaction
+            had = self.retried(key, new)  # another process made it between the check and this transaction
             raise KeyTaken(had) from None
         return tid
 
@@ -864,20 +884,34 @@ class Store:
     def move(self, tid: int, status: str, reason: str = "") -> str:
         old = self.check_move(tid, status)
         with self.db:
-            self.db.execute("UPDATE tasks SET status=? WHERE id=?", (status, tid))
-            if old == CLOSED and status != CLOSED:  # reopened: the link to the chain goes
-                self.db.execute("DELETE FROM fields WHERE task=? AND key=?", (tid, CLOSED_BY))
-            self._log(tid, "moved", old=old, new=status, reason=reason)
-            if status != old:  # a hand-in waits in work only: any move settles it
-                self.db.execute("DELETE FROM handins WHERE task=?", (tid,))
-            if status in FINISHED:  # a chain that is over is not suspended; a reopened root does not come back so
-                self.db.execute("DELETE FROM suspended WHERE root=?", (tid,))
-                self.db.execute("DELETE FROM syncs WHERE root=?", (tid,))
-            if status == "dropped":  # a sync given up: its chain stays suspended, by hand from now on
-                for (root,) in self.db.execute("SELECT root FROM syncs WHERE task=?", (tid,)).fetchall():
-                    self.db.execute("DELETE FROM syncs WHERE root=?", (root,))
-                    self._log(root, "chain_sync_dropped", task=tid)
+            self._moved(tid, old, status, reason)
         return old
+
+    def move_from(self, tid: int, old: str, status: str, reason: str = "") -> bool:
+        """Moves TID from OLD to STATUS in one write transaction, only while it is still OLD; whether it moved (a
+        caller that lost a race to another mover changes nothing)."""
+        with self._writing():
+            if self._writable(tid)["status"] != old:
+                return False
+            self.check_move(tid, status)
+            self._moved(tid, old, status, reason)
+        return True
+
+    def _moved(self, tid: int, old: str, status: str, reason: str) -> None:
+        """move's rows, inside the caller's transaction."""
+        self.db.execute("UPDATE tasks SET status=? WHERE id=?", (status, tid))
+        if old == CLOSED and status != CLOSED:  # reopened: the link to the chain goes
+            self.db.execute("DELETE FROM fields WHERE task=? AND key=?", (tid, CLOSED_BY))
+        self._log(tid, "moved", old=old, new=status, reason=reason)
+        if status != old:  # a hand-in waits in work only: any move settles it
+            self.db.execute("DELETE FROM handins WHERE task=?", (tid,))
+        if status in FINISHED:  # a chain that is over is not suspended; a reopened root does not come back so
+            self.db.execute("DELETE FROM suspended WHERE root=?", (tid,))
+            self.db.execute("DELETE FROM syncs WHERE root=?", (tid,))
+        if status == "dropped":  # a sync given up: its chain stays suspended, by hand from now on
+            for (root,) in self.db.execute("SELECT root FROM syncs WHERE task=?", (tid,)).fetchall():
+                self.db.execute("DELETE FROM syncs WHERE root=?", (root,))
+                self._log(root, "chain_sync_dropped", task=tid)
 
     def claim(self, tid: int) -> bool:
         """Moves an open task to work unless someone else did first; True when this caller got it."""
@@ -906,6 +940,56 @@ class Store:
                 raise TaskError(f"task {t} is a backlog item: it is not runnable as it is. Plan it into a chain "
                                 "(plan-tasks), then release the chain")
         return [t for t in order if self._get(t)["status"] == START]
+
+    def release_plan(self, root: int, key: str | None = None, suspended: bool = False, priority: int | None = None,
+                     keys=()) -> list[int]:
+        """The drafts `release ROOT` moves to open (ROOT and the drafts it depends on, dependencies first), after
+        every check of the release: KEY (ROOT is the task made with it, unchanged), each draft's selection and move,
+        a suspended release of a finished chain, the priority, the chain's keys. `release` checks it all again in its
+        transaction; this is what the caller asks the before-move vetoes about."""
+        if key is not None:
+            self.check_key(root, key)
+        ids = self.release_order(root)
+        for tid in ids:
+            try:
+                selection(self.as_made(tid).fields)
+            except TaskError as e:
+                raise TaskError(f"task #{tid} cannot be released: {e}") from None
+            self.check_move(tid, POOL)
+        status = self._get(root)["status"]
+        if suspended and status in FINISHED:
+            raise TaskError(f"#{root} is {status}: its chain is finished, nothing to release or suspend")
+        if priority is not None:
+            check_field("priority", priority)
+        if keys:
+            self._check_chain_keys(keys)
+        return ids
+
+    def release(self, root: int, mode: str, ids: list[int], key: str | None = None, suspended: bool = False,
+                priority: int | None = None, keys=()) -> list[int]:
+        """Releases ROOT in one write transaction: the checks of `release_plan`, the priority of the chain's
+        unfinished tasks, its keys, its chain (MODE, this set's build; SUSPENDED: held from the start) and the moves
+        of IDS to open, all or none: a stop in between leaves the drafts as they were, never open without their
+        chain. IDS are the drafts the before-move vetoes passed (`release_plan` before): drafts that are no longer
+        those (another writer added a dependency, released or changed one since) release nothing. Notifying is the
+        caller's, after this returns."""
+        with self._writing():
+            now_ids = self.release_plan(root, key, suspended, priority, keys)
+            if now_ids != list(ids):
+                raise TaskError(f"#{root}: its drafts changed while it was released (checked: "
+                                f"{' '.join('#' + str(t) for t in ids) or 'none'}; now: "
+                                f"{' '.join('#' + str(t) for t in now_ids) or 'none'}): release it again")
+            if priority is not None:
+                for tid in sorted(self.members(root) | set(ids)):
+                    if self._get(tid)["status"] not in FINISHED:
+                        self._writable(tid)
+                        self._set_field(tid, "priority", priority, remove=priority == 0)
+            if keys:
+                self._chain_keys(root, keys)
+            self._register(root, mode, suspended)
+            for tid in ids:
+                self._moved(tid, START, POOL, f"released with #{root}")
+        return list(ids)
 
     def _set_member(self, table: str, col: str, event: str, tid: int, value, on: bool) -> None:
         self._writable(tid)

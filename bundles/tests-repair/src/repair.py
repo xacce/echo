@@ -269,9 +269,8 @@ def cleanup(tid: int | str, fields: dict, cwd: Path | None = None) -> None:
     repair<ID> --expect-branch repair/<ID>`), then drop the persisted state, the slot field and the repair branch
     when no worktree holds it. A release failure retains the state and slot field for the retry and raises."""
     slot = fields.get("slot") or (str(cwd) if cwd else None)
-    if slot:
-        r = flow.echo("slots", "release", "--force", "--expect-task", f"repair{tid}", "--expect-branch", branch(tid),
-                      cwd=Path(slot), check=False)
+    if slot:  # by its number: a slot whose folder is gone is released all the same
+        r = flow.release_slot(slot, "--expect-task", f"repair{tid}", "--expect-branch", branch(tid))
         if r.returncode not in (0, 3):
             raise flow.FlowError(f"the repair slot {slot} could not be released (exit {r.returncode}): "
                                  + (r.stdout + r.stderr).strip()[-flow.TAIL:])
@@ -567,18 +566,34 @@ def verify_pr(cwd: Path, url: str, branch_name: str, base: str, expected_head: s
 
 def merge_pr(cwd: Path, url: str, branch_name: str, base: str, expected_head: str) -> str:
     """Merge the verified PR of a metadata-only clear into dev at the persisted head, confirm MERGED (a zero exit is
-    not assumed), and return its merge commit. Already merged is verified and returned too."""
+    not assumed), and return its merge commit. Already merged is verified and returned too. Never `--delete-branch`
+    (a newer gh removes the slot's worktree holding the branch): origin's branch is deleted here while it still points
+    at the merged head, the local one by `cleanup` once the slot is released."""
     info = verify_pr(cwd, url, branch_name, base, expected_head)
     if info.get("state") == "MERGED":
+        delete_remote(cwd, branch_name, expected_head)
         return merge_commit_of(info)
     head = flow.git("rev-parse", "HEAD", cwd=cwd)
     if head != expected_head:
         raise flow.FlowError(f"the worktree is at {head[:10]}, not the published PR head {expected_head[:10]}")
-    r = flow.prgh.run(flow.API, "pr", "merge", url, "--merge", "--match-head-commit", head, "--delete-branch")
+    r = flow.prgh.run(flow.API, "pr", "merge", url, "--merge", "--match-head-commit", head)
     landed = pr_info(url)
     if landed.get("state") != "MERGED":
         raise flow.FlowError(f"`gh pr merge {url}` did not merge the PR: {(r.stderr or r.stdout).strip()[-flow.TAIL:]}")
+    delete_remote(cwd, branch_name, expected_head)
     return merge_commit_of(landed)
+
+
+def delete_remote(cwd: Path, name: str, head: str) -> None:
+    """origin's branch `name` deleted while it is still at `head` (a lease); gone already, moved on or a failed push:
+    left, the merge stands (as gh's own cleanup did)."""
+    if not flow.has_origin(cwd):
+        return
+    at, failed = flow.remote_ref(name, cwd)
+    if failed or at != head:
+        return
+    flow.git_code("push", "-q", f"--force-with-lease=refs/heads/{name}:{head}", "origin", f":refs/heads/{name}",
+                  cwd=cwd)
 
 
 def notify_merged(tid: int, cwd: Path, commit: str) -> None:

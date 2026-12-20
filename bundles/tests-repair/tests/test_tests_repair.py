@@ -632,6 +632,13 @@ class TestsRepairTests(TestCase):
                 return out("merged")
             return out("", 1, "no")
         self.flow.prgh = types.SimpleNamespace(run=gh)
+        pushed = []
+        def git_code(*a, cwd):
+            if a[:1] == ("ls-remote",):
+                return (0, f"{HEAD}\trefs/heads/repair/12", "") if not pushed else (0, "", "")
+            pushed.append(a)
+            return 0, "", ""
+        self.flow.git_code = git_code
         self.perma_verify_rc = 1
         with self.assertRaisesRegex(self.flow.FlowError, "pr verify"):
             self.repair.merge_pr(Path("slot12"), "https://example.test/pr/1", "repair/12", "develop", HEAD)
@@ -648,6 +655,11 @@ class TestsRepairTests(TestCase):
                                               HEAD), "b" * 40)  # already merged, still verified
         self.assertEqual([c[:2] for c in calls].count(("pr", "merge")), 1)
         self.assertIn(("pr", "verify", "https://example.test/pr/1"), self.echoed)
+        merge = next(c for c in calls if c[:2] == ("pr", "merge"))
+        self.assertNotIn("--delete-branch", merge)  # a newer gh would remove the slot's worktree holding the branch
+        # origin's branch goes here, once, only while it is still at the merged head
+        self.assertEqual(pushed, [("push", "-q", f"--force-with-lease=refs/heads/repair/12:{HEAD}", "origin",
+                                   ":refs/heads/repair/12")])
 
     def test_slot_release_is_guarded_by_reservation_and_a_failure_retains_recovery_state(self):
         self.arc(**{"py:f1": "passed"})
@@ -660,6 +672,7 @@ class TestsRepairTests(TestCase):
         self.assertIn("slot", self.task["fields"])
         release = next(e for e in self.raw_echoed if e[:2] == ("slots", "release"))
         self.assertEqual(release[release.index("--expect-task") + 1:], ("repair12", "--expect-branch", "repair/12"))
+        self.assertEqual(release[2:4], ("--slot", "slot12"))  # by its number, whether its folder is there or not
         self.slot_release_rc = 0
         self.repair.run(12)
         self.assertNotIn("repair_state", self.task["fields"])

@@ -3,10 +3,14 @@ passed. It knows nothing of who asks or why.
 
 Requests: the clone's store arc:requests (every worktree sees them), foreground N.json, background v2/N.json and
 v3/N.json (budgeted and listing ones) {id, key, commit, tests, list, build, background, explicit, budget, tests_api,
-state (queued, starting, running, done), made, tries, slot, path, reservation, cleanup, started, ended, results {ID:
-passed | failed | too-slow | timeout | missing}, listed, error, waits, log}; N.log the run's output. `reservation` is the borrow's id: releasing the slot (completion, lost recovery, or
-rollback) checks it and never frees a holder that is another reservation or unreadable; a failed cleanup stays in
-`cleanup` and is retried before the request borrows again.
+state (queued, starting, running, done), made, tries, slot, path, claiming, reservation, cleanup, started, ended,
+results {ID: passed | failed | too-slow | timeout | missing}, listed, error, waits, log}; N.log the run's output.
+`reservation` is the borrow's id: releasing the slot (completion, lost recovery, or rollback) checks it and never
+frees a holder that is another reservation or unreadable; a failed cleanup stays in `cleanup` and is retried before
+the request borrows again. `claiming` is that id saved before the borrow (a new uuid, kept while the request waits):
+a dispatcher stopped between the borrow and saving the request starting leaves a slot held under it, which the next
+claim of the request finds among the ARC slots and gives back (under the slot's guard, only while it still holds that
+id) before borrowing again.
 `build`: the set the requester ran on (a chain's): the tests run on it. `background` (a request without the key is
 not): a sweep's tests, which yield to every other request. A background request also has a top-level N.json
 reservation in state done saying it is queued for v2: older dispatchers read only top-level files, so they cannot
@@ -19,7 +23,8 @@ run sizes it from the tests it takes, at the request's commit (`tests run --budg
 groups' preparation once and a margin), so a long group or a never-measured test is not killed as a timeout.
 `list` (a listing request, no tests, tests unit api 4): the run is `tests list --json` in the slot at the commit (every
 test but the perma red ones, its journal the clone's), its rows kept in N.rows.json (`arc rows N`) and their count in
-`listed`: a caller learns the tests of a commit through ARC's slots and admission, as a run does. A request with a
+`listed`: a caller learns the tests of a commit through ARC's slots and admission, as a run does; once it has them
+saved, `arc rows N --drop` removes the rows (`dropped`: when). A request with a
 budget or a listing one, foreground or background, lives in v3/ (and leaves the same done top-level reservation): a
 dispatcher older than them reads v2/ and would run it wrongly, so it never sees one; the others stay where older
 dispatchers run them. While such a request is queued and no dispatcher of this api serves (serve.json names the live
@@ -63,6 +68,7 @@ import os
 import re
 import tempfile
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -186,6 +192,12 @@ def keyed(api, key: str) -> dict | None:
     return req if req is not None and req.get("key") == key else None
 
 
+def by_key(api, key: str) -> dict | None:
+    """The request made with KEY, None when there is none; never makes one."""
+    with store(api).lock():
+        return keyed(api, key)
+
+
 def checked_budget(budget):
     """BUDGET as stored: None, AUTO, or a finite float over 0; anything else is an ArcError."""
     if budget is None or budget == AUTO:
@@ -281,9 +293,43 @@ def borrow(api, n: int, commit: str) -> Path:
     return borrow_reserved(api, n, commit)[0]
 
 
-def borrow_reserved(api, n: int, commit: str) -> tuple[Path, str]:
+def borrow_reserved(api, n: int, commit: str, reservation: str | None = None) -> tuple[Path, str]:
     with contextlib.redirect_stdout(io.StringIO()):
-        return slots_.borrow_reserved(slots_.Slots(api), f"arc-{n}", commit, TAG)
+        return slots_.borrow_reserved(slots_.Slots(api), f"arc-{n}", commit, TAG, reservation=reservation)
+
+
+def held_by(api, reservation: str) -> list[int]:
+    """The ARC slots whose holder is RESERVATION; an unreadable holder proves nothing and is left out."""
+    slots = slots_.Slots(api)
+    out = []
+    for slot in slots.tag_slots.get(TAG, []):
+        try:
+            info = slots.slot(slot).read()
+        except (echo_api.EchoError, OSError):
+            continue
+        if info is not None and info.get("id") == reservation:
+            out.append(slot)
+    return out
+
+
+def claim_id(api, req: dict) -> str | Outcome:
+    """The reservation id REQ's borrow takes, saved on the request before it borrows. A saved one (an earlier claim
+    was stopped, or found no slot) is kept once no ARC slot holds it any more: a slot still holding it is given back
+    first, and 'no-slot' while that fails. 'gone': the request is not queued any more."""
+    saved = req.get("claiming")
+    if saved:
+        for slot in held_by(api, saved):
+            if not release_owned(api, slot, saved):
+                set_wait(api, req, f"slot {slot} of an interrupted borrow not given back yet")
+                return "no-slot"
+        return saved
+    fresh = uuid.uuid4().hex
+    with changing(api, req["id"]) as cur:
+        if cur is None or cur["state"] != "queued":
+            return "gone"
+        cur["claiming"] = fresh
+    req["claiming"] = fresh
+    return fresh
 
 
 def free(api, slot: int | None, expected: str | None = None) -> None:
@@ -414,8 +460,8 @@ def persisted(api, n: int, slot: int, path: Path, reservation: str, guard=None) 
         with changing(api, n) as cur:
             if cur is None or cur["state"] != "queued":
                 return "gone"
-            cur.update(state="starting", slot=slot, path=str(path), reservation=reservation, cleanup=None,
-                       started=now(), waits=None)
+            cur.update(state="starting", slot=slot, path=str(path), reservation=reservation, claiming=None,
+                       cleanup=None, started=now(), waits=None)
             return "started"
     if guard is None:
         return attempt()
@@ -426,17 +472,21 @@ def persisted(api, n: int, slot: int, path: Path, reservation: str, guard=None) 
 def claim(api, req: dict, guard=None) -> Outcome:
     """Borrow a slot for request REQ and persist it starting, launching its run: 'started'; 'foreground' when GUARD
     refuses before or after the borrow (the slot is given back); 'no-slot' when borrowing failed or a pending slot
-    cleanup could not be verified (the request waits); 'gone' when it is no longer queued. A reservation whose
-    starting state was not saved is freed only if it still holds the id this borrow got; a cleanup that cannot be
-    verified is kept on the request for a later retry before another borrow."""
+    cleanup could not be verified (the request waits); 'gone' when it is no longer queued. The borrow's id is saved
+    on the request first (claim_id), so a stop between the borrow and saving the request starting is undone by its
+    next claim. A reservation whose starting state was not saved is freed only if it still holds the id this borrow
+    got; a cleanup that cannot be verified is kept on the request for a later retry before another borrow."""
     n = req["id"]
     if req.get("cleanup") and not clear_cleanup(api, req):
         set_wait(api, req, f"slot {req['cleanup']['slot']} not given back yet")
         return "no-slot"
     if guard is not None and not guard():
         return "foreground"
+    ident = claim_id(api, req)
+    if ident in ("no-slot", "gone"):
+        return ident
     try:
-        path, reservation = borrow_reserved(api, n, req["commit"])
+        path, reservation = borrow_reserved(api, n, req["commit"], ident)
     except echo_api.EchoError as e:
         if guard is not None and not guard():
             return "foreground"
@@ -551,9 +601,9 @@ def dispatcher_alive(api) -> bool:
 
 
 def shown(api, req: dict) -> dict:
-    """REQ as `show` and `list` print it: a queued v3 request no dispatcher of this api serves says why it waits."""
-    if req.get("state") == "queued" and queue_of(req) == BUDGETED and not req.get("waits") \
-            and not dispatcher_alive(api):
+    """REQ as `show` and `list` print it: a queued v3 request no dispatcher of this api serves says why it waits,
+    over any wait it saved (that one was said by a dispatcher that serves no longer)."""
+    if req.get("state") == "queued" and queue_of(req) == BUDGETED and not dispatcher_alive(api):
         return {**req, "waits": OLD}
     return req
 
@@ -629,17 +679,34 @@ def list_rows(api, req: dict, n: int, env: dict, log: Path) -> int:
     return len(rows)
 
 
-def rows(api, n: int) -> list:
-    """The rows a finished listing request N kept."""
+def finished_listing(api, n: int) -> dict:
     req = load(api, n)
     if req is None:
         raise ArcError("no such request")
     if not req.get("list") or req["state"] != "done" or req.get("error") or req.get("listed") is None:
         raise ArcError(f"request {n} is no finished listing")
+    return req
+
+
+def rows(api, n: int) -> list:
+    """The rows a finished listing request N kept; refused once its caller dropped them."""
+    req = finished_listing(api, n)
+    if req.get("dropped"):
+        raise ArcError(f"request {n}: its rows were dropped at {req['dropped']} (its caller took them)")
     try:
         return json.loads(rows_file(api, n).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         raise ArcError(f"request {n}: its rows are unreadable: {e}") from None
+
+
+def drop_rows(api, n: int) -> None:
+    """The caller of listing request N took its rows: N.rows.json is removed and the request says when (`dropped`),
+    so a listing kept for each sweep does not stay on disk. Again: nothing more."""
+    finished_listing(api, n)
+    with changing(api, n) as req:
+        if not req.get("dropped"):
+            req["dropped"] = now()
+    rows_file(api, n).unlink(missing_ok=True)
 
 
 def run_tests(api, req: dict, n: int, env: dict, log: Path) -> dict:

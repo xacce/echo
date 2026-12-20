@@ -8,8 +8,10 @@
                                                      by the run from its tests). --list: no tests, the run lists the
                                                      commit's tests (`arc rows N`). --key: the caller's idempotency
                                                      key: the request made with it is printed, never a second one
-  show N                                             a request as JSON: state, slot, background, results
-  rows N                                             a finished listing request's rows (`tests list --json`)
+  show N | --key K                                   a request as JSON: state, slot, background, results; --key:
+                                                     the one made with that key (never makes one)
+  rows N [--drop]                                    a finished listing request's rows (`tests list --json`);
+                                                     --drop: they were taken, remove them
   list [--json]                                      the requests, newest first (background ones say so)
   serve                                              the ARC system (runner:services keeps it running)
   tick                                               one round of serve
@@ -75,8 +77,12 @@ def session(api, argv):
 
 def show(api, argv) -> int:
     ap = _parser("show")
-    ap.add_argument("n", type=int)
-    req = arc.load(api, ap.parse_args(argv).n)
+    ap.add_argument("n", type=int, nargs="?")
+    ap.add_argument("--key", help="the request made with this idempotency key, instead of N")
+    a = ap.parse_args(argv)
+    if (a.n is None) == (a.key is None):
+        ap.error("give N or --key")
+    req = arc.load(api, a.n) if a.key is None else arc.by_key(api, a.key)
     if req is None:
         raise arc.ArcError("no such request")
     print(json.dumps(arc.shown(api, req), indent=1, ensure_ascii=False))
@@ -86,7 +92,13 @@ def show(api, argv) -> int:
 def rows(api, argv) -> int:
     ap = _parser("rows")
     ap.add_argument("n", type=int)
-    print(json.dumps(arc.rows(api, ap.parse_args(argv).n), ensure_ascii=False))
+    ap.add_argument("--drop", action="store_true", help="the rows were taken: remove them (arc rows N is refused then)")
+    a = ap.parse_args(argv)
+    if a.drop:
+        arc.drop_rows(api, a.n)
+        print(json.dumps({"id": a.n, "dropped": True}))
+        return 0
+    print(json.dumps(arc.rows(api, a.n), ensure_ascii=False))
     return 0
 
 

@@ -8,8 +8,8 @@
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
   run   [SELECT] [--force] [--budget SECONDS] [--fill]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
-                            --budget: the whole run's clean seconds (below); spent, the run is killed (exit
-                            code 3).
+                            --budget: the whole run's budget seconds (below; wall seconds by default); spent, the
+                            run is killed (exit code 3).
                             --fill (needs --budget): the time the budget has left after them goes to the filler
   check [SELECT]            every selected test is classified and passed on HEAD (pr:before runs `check --task`)
   lint  [--staged]          every test is classified and has no speed tag (only tests in staged files with --staged;
@@ -91,12 +91,12 @@ borrows free prepared slots (unit slots, detached at HEAD) at the same commit, s
 folder and gives the slots back after. Setting `parallel` caps the slots (default 4, 0: off). A killed run (budget)
 kills the adapters' whole process trees.
 
-Budget: in clean seconds, never for the time the machine's load took (with load accounting off, `load_cap` 1, the
-default, a clean second is a wall second). While the run goes its process samples the
-load by others (machine_load Budget: every second, CPU of everything but the run's own process tree, ended processes
-included; not disk, which has no per-process split) and each wall second spends 1 / min(cap, 1 / (1 - u)) of the
-budget, the multiplier the limits use: an idle machine spends it at wall speed, a loaded one up to cap times slower.
-The run is killed only when the clean seconds are spent. Without psutil clean seconds are wall seconds. A run with a
+Budget: wall seconds by default; with load accounting on (`load_cap` > 1) it is clean seconds, never for the time
+the machine's load took. With it on the run's process samples the load by others (machine_load Budget: every
+second, CPU of everything but the run's own process tree, ended processes included; not disk, which has no
+per-process split) and each wall second spends 1 / min(cap, 1 / (1 - u)) of the budget, the multiplier the limits
+use: an idle machine spends it at wall speed, a loaded one up to cap times slower. The run is killed only when the
+budget is spent. Without psutil clean seconds are wall seconds. A run with a
 budget ends with its verdict, one line: `budget: Cs clean of Bs spent in Ws wall; load by others: cpu (mean and
 peak), the multiplier`; with --fill it comes after the filler and counts its window too, and the time between (the
 report, the filler's pick) spends the run's budget before the filler takes what is left; a window grown for the
@@ -848,8 +848,9 @@ def kill_tree(p: subprocess.Popen) -> None:
 
 
 class Run:
-    """One `run`: its budget of clean seconds (machine_load.Budget: spent at the machine's load, sampled while the run
-    goes) and the limits; when the budget is spent every adapter still running is killed."""
+    """One `run`: its budget (machine_load.Budget: wall seconds by default; with load accounting on, clean seconds
+    spent at the machine's load, sampled while the run goes) and the limits; when the budget is spent every adapter
+    still running is killed."""
 
     def __init__(self, budget: float | None, limits: dict[str, float], cap: float = machine_load.CAP,
                  clock: "machine_load.Budget | None" = None, tick: float = machine_load.TICK):

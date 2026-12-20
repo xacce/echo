@@ -1,14 +1,20 @@
 """tests: runs through the commands on a project with a stand-in adapter: proof per code, selection, speed, load,
 budget, slots, groups, lint, the slower-test task, the PR's check, actuality and the filler."""
+import contextlib
+import io
 import json
 import re
 import subprocess
 import time
+import types
 from pathlib import Path
+from unittest import mock
 
-from echo.testkit import TestCase
+from echo.testkit import TestCase, module
 from fixture import (ADAPTERS, GOOD_LIST, GOOD_REPORT, TestsProject, adapter_printing, adapter_source, git,
                      local_unit, logged)
+
+tests_script = module("tests.engine")
 
 
 class RunTests(TestsProject, TestCase):
@@ -103,17 +109,39 @@ class RunTests(TestsProject, TestCase):
         self.assertNotIn("fake:t2", r.stdout)
         self.assertIn("fake:t1: too-slow", self.run_tests("check").stdout)
 
-    def test_the_limit_grows_with_the_load_when_a_project_turns_accounting_on(self):
-        self.local(configure={"tests": {"load_cap": 5}})
+    def measured_under_load(self, configure: dict | None = None):
+        """The project with t1 and t2 measured fast, a code commit, and a run under 50% load: (the run, t1's record)."""
+        if configure is not None:
+            self.local(configure=configure)
         self.commit("more.fake", "t1\nt2\n")
         self.assertEqual(self.run_tests("run").returncode, 0)  # measured: fast
         self.commit("code.txt")
         r = self.run_tests("run", FAKE_SECONDS="t1=9.5,t2=10.5", FAKE_LOAD="t1=0.5,t2=0.5")  # too-slow over 5s
+        runs = [json.loads(l) for l in (self.journal() / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
+        t1 = next(x for x in runs if x["test"] == "fake:t1" and x["seconds"] == 9.5)
+        return r, t1
+
+    def null_load_diagnostics(self, configure: dict | None, cap: float):
+        """run_selected on a passed test whose adapter reported an explicit null load, under the configured cap."""
+        if configure is not None:
+            self.local(configure=configure)
+        self.assertEqual(float(self.p.api("tests").settings["load_cap"]), cap)
+        test = tests_script.Test("python:t1", "python", "a.py", frozenset(), tests_script.Speed("fast", 0.1, 5))
+        run = tests_script.Run(None, dict(tests_script.LIMITS), cap=cap)
+        results = {test.id: run.judge(test, {"result": "passed", "seconds": 0.1, "load": None})}
+        out = io.StringIO()
+        with mock.patch.multiple(tests_script, execute=lambda *a, **k: (results, {}),
+                                 settle=lambda *a, **k: []), \
+                mock.patch.object(tests_script, "record") as record, contextlib.redirect_stdout(out):
+            rc = tests_script.run_selected([test], types.SimpleNamespace(by_test={}), run, ["wip.txt"],
+                                           verdict=False)
+        return rc, out.getvalue(), record
+
+    def test_the_limit_grows_with_the_load_when_a_project_turns_accounting_on(self):
+        r, t1 = self.measured_under_load({"tests": {"load_cap": 5}})
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("passed only under load: fake:t1 (9.5s <= 5s x2 = 10.0s; load cpu 50%, disk 0%)", r.stdout)
         self.assertIn("too-slow: fake:t2 (10.5s > 5s x2 = 10.0s; load cpu 50%, disk 0%)", r.stdout)
-        runs = [json.loads(l) for l in (self.journal() / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
-        t1 = next(x for x in runs if x["test"] == "fake:t1" and x["seconds"] == 9.5)
         self.assertEqual((t1["result"], t1["load"], t1["multiplier"]),
                          ("passed", {"cpu": 0.5, "own": 0.5, "disk": 0.0}, 2.0))
 
@@ -121,25 +149,27 @@ class RunTests(TestsProject, TestCase):
         self.assertIn("limits unscaled for 1 test(s): adapter fake reports no load per test", r.stdout)
 
     def test_load_accounting_is_off_by_default(self):
-        self.commit("more.fake", "t1\nt2\n")
-        self.assertEqual(self.run_tests("run").returncode, 0)  # measured: fast
-        self.commit("code.txt")
-        r = self.run_tests("run", FAKE_SECONDS="t1=9.5,t2=10.5", FAKE_LOAD="t1=0.5,t2=0.5")  # too-slow over 5s
+        r, t1 = self.measured_under_load()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("too-slow: fake:t1 (9.5s > 5s)", r.stdout)  # the load by others does not excuse it
         self.assertIn("too-slow: fake:t2 (10.5s > 5s)", r.stdout)
         self.assertNotIn("passed only under load", r.stdout)
-        runs = [json.loads(l) for l in (self.journal() / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
-        t1 = next(x for x in runs if x["test"] == "fake:t1" and x["seconds"] == 9.5)
         self.assertEqual(t1["multiplier"], 1.0)
 
-    def test_load_accounting_off_does_not_report_unscaled_limits(self):
-        self.commit("more.fake", "t1\n")
-        for cfg in ({}, {"tests": {"load_cap": 1}}):  # the default and the explicit off
-            self.local(configure=cfg)
-            r = self.run_tests("run", "--force", "--id", "fake:t1", FAKE_NO_LOAD="1")
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertNotIn("unscaled", r.stdout)
+    def test_psutil_missing_is_reported_only_with_load_accounting_on(self):
+        rc, out, record = self.null_load_diagnostics(None, 1)  # default: off
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("unscaled", out)
+        record.assert_not_called()
+        rc, out, record = self.null_load_diagnostics({"tests": {"load_cap": 1}}, 1)  # explicit off
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("unscaled", out)
+        record.assert_not_called()
+        rc, out, record = self.null_load_diagnostics({"tests": {"load_cap": 5}}, 5)  # on: warning and record
+        self.assertEqual(rc, 0, out)
+        self.assertIn("limits unscaled for 1 test(s): psutil is missing for", out)
+        record.assert_called_once()
+        self.assertEqual(record.call_args[0][0], tests_script.NO_PSUTIL)
 
     def test_a_bad_setting_is_refused_by_its_schema(self):
         self.local(configure={"tests": {"load_cap": 0.5}})

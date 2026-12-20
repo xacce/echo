@@ -503,20 +503,21 @@ class BudgetRunTests(unittest.TestCase):
         run.finish()
         return run
 
-    def test_an_idle_machine_kills_it_when_the_wall_clock_spends_the_budget(self):
-        run = self.call("long", 0.3, IDLE)
-        self.assertTrue(run.over.is_set())
-        self.assertEqual(self.result["result"], tests_script.TIMEOUT)
-        self.assertGreaterEqual(run.clock.spent, 0.3)
-        self.assertLess(run.clock.wall(), 1.5)  # at wall speed: x5 would take 1.5s
-        self.assertRegex(run.clock.verdict(), r"^budget: [\d.]+s clean of 0\.3s spent in [\d.]+s wall; load by ")
-
-    def test_load_accounting_off_kills_at_wall_time_under_load(self):
-        run = self.call("long", 0.3, BUSY, cap=1)  # load_cap 1: the busy machine does not stretch it
+    def assert_killed_at_wall_time(self, run: "tests_script.Run") -> None:
+        """The run went over 0.3s of budget at wall speed, killed only once its budget was spent."""
         self.assertTrue(run.over.is_set(), run.clock.verdict())
         self.assertEqual(self.result["result"], tests_script.TIMEOUT)
         self.assertGreaterEqual(run.clock.spent, 0.3)
         self.assertLess(run.clock.wall(), 1.5)  # x5 would take 1.5s
+
+    def test_an_idle_machine_kills_it_when_the_wall_clock_spends_the_budget(self):
+        run = self.call("long", 0.3, IDLE)
+        self.assert_killed_at_wall_time(run)
+        self.assertRegex(run.clock.verdict(), r"^budget: [\d.]+s clean of 0\.3s spent in [\d.]+s wall; load by ")
+
+    def test_load_accounting_off_kills_at_wall_time_under_load(self):
+        run = self.call("long", 0.3, BUSY, cap=1)  # load_cap 1: the busy machine does not stretch it
+        self.assert_killed_at_wall_time(run)
         self.assertIn("x1.00 (peak x1, cap 1)", run.clock.verdict())
 
     def test_under_load_the_same_run_is_not_killed_for_the_load_s_time(self):

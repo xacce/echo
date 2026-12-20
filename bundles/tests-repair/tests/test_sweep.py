@@ -285,6 +285,10 @@ class SweepTests(TestCase):
         self.assertEqual(self.made, [])
         self.assertNotIn("add", [c[0] for c in self.calls])
         self.assertEqual(self.state()["last"]["task"], None)
+        self.head = NEW
+        self.rounds(1)
+        cur = self.state()["current"]
+        self.assertEqual((cur["id"], cur["commit"]), (2, NEW))  # the next sweep, at the dev branch's head now
 
     def test_stopped_between_making_and_releasing_the_task_there_is_still_exactly_one(self):
         self.rows = [row("py:a")]
@@ -334,11 +338,22 @@ class SweepTests(TestCase):
         self.assertEqual((self.echoed, self.calls), ([], []))
         self.assertFalse((self.api.store("sweep").path / "sweep.json").exists())
 
-    def test_one_sweep_a_clone_a_second_service_ends(self):
+    def test_two_services_at_once_run_one_sweep_the_second_ends(self):
         self.rows = [row("py:a")]
-        with self.api.store("sweep").lock(key=self.sweep.SERVE, wait=0):
-            self.assertEqual(self.sweep.serve(self.api), 1)
-        self.assertEqual(self.echoed, [])
+        first, second = self.sweep, self.load()  # two processes of the service on one clone
+        real, ended = first.round_, []
+
+        def round_(api):
+            real(api)
+            ended.append(second.serve(self.api))  # the second starts while the first runs its sweep
+            raise Stop()
+        first.round_ = round_
+        with self.assertRaises(Stop):
+            first.serve(self.api)
+        self.assertEqual(ended, [1])
+        self.assertEqual(len(self.requests()), 1)
+        state = self.state()
+        self.assertEqual((state["current"]["id"], state["next"]), (1, 2))
 
     def test_sweep_says_the_commit_done_of_all_reds_so_far_the_request_waited_for_and_the_last_task(self):
         self.rows = [row("py:a", group="py:A", median=100.0), row("py:b", group="py:B", median=100.0)]
@@ -358,9 +373,31 @@ class SweepTests(TestCase):
         self.assertIn(f"2 tests, 1 red: task #{self.made[0]['id']}", text)
 
 
+# A list-only test adapter: the tests a, b and c in t.txt.
+LISTING = """import json
+def adapter(api, argv):
+    print(json.dumps([{"id": i, "file": "t.txt"} for i in ("a", "b", "c")]))
+    return 0
+"""
+
+
 class CommandTests(TestCase):
     """The commands and the service on a real project."""
     tags = ("cpu-low", "disk-low")
+
+    def test_the_sweep_takes_what_tests_list_gives_never_a_perma_red_one(self):
+        p = self.project(units=["tests-repair"], files={"_echo/local/src/listing.py": LISTING, "t.txt": "a b c\n"},
+                         local={"requires": {"tests-repair": ">=1", "tests": ">=1"},
+                                "commands": {"listing": "listing:adapter"},
+                                "contrib": {"tests:adapters": [{"id": "listing",
+                                                                "value": {"name": "listing", "command": "listing"}}]}})
+        r = p.run("tests", "perma", "add", "listing:b", "--why", "failed in a filler")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        sweep, repair = fresh("tests-repair.sweep"), fresh("tests-repair.repair")
+        sweep.repair, repair.flow = repair, fresh("matt-flow.flow")
+        repair.flow.echo = lambda *a, cwd=None, env=None, check=True: p.run(*a, env=env)  # the real `tests list`
+        repair.flow.tasks = lambda *a: []  # no work task going
+        self.assertEqual([r["id"] for r in sweep.stalest(300)], ["listing:a", "listing:c"])
 
     def test_the_service_is_contributed_and_sweep_says_it_is_off_by_default(self):
         p = self.project(units=["tests-repair"], local={"requires": {"tests-repair": ">=1"}})

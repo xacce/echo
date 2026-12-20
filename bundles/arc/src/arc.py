@@ -111,10 +111,6 @@ def request(api, commit: str, tests: list[str], background: bool = False) -> int
 
 
 def is_background(req: dict) -> bool:
-    return bool(req.get("background"))
-
-
-def is_background(req: dict) -> bool:
     """A request without the key (made before it) is a foreground one."""
     return bool(req.get("background"))
 

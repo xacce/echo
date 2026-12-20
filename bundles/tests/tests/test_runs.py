@@ -157,7 +157,8 @@ class RunTests(TestsProject, TestCase):
         verdict = re.search(r"^budget: ([\d.]+)s clean of 2s spent in ([\d.]+)s wall; ", r.stdout, re.M)
         self.assertIsNotNone(verdict, r.stdout)
         self.assertGreaterEqual(float(verdict[1]), 2.0)  # spent: killed only then
-        self.assertGreaterEqual(float(verdict[2]), float(verdict[1]))  # a loaded wall second spends less
+        # off by default: a wall second is a clean second
+        self.assertAlmostEqual(float(verdict[2]), float(verdict[1]), delta=0.2)
         self.assertIn("timeout: fake:t1", r.stdout)
         self.assertIn("fake:t1  new (no time yet)  []  never, 0 runs", self.run_tests("list").stdout)  # not a run
         self.assertFalse((self.journal() / "actuality.json").exists())  # killed: actuality untouched

@@ -112,7 +112,7 @@ class Calls(TestCase):
         self.settings = self.p.home / "settings.json"
         self.path = str(self.p.write("adapter.py", CUSTOM))
         self.binding = {"model": "native", "effort": "high"}
-        self.models = {"base": {"tags": ["high"], "priority": 2, "runs_on": {"demo": self.binding}}}
+        self.models = {"base": {"tags": {"high": 2}, "runs_on": {"demo": self.binding}}}
 
     def instance(self, name, remaining=None, **options):
         record = {"limits": {"remaining": remaining, "source": "fake"}, **options}
@@ -213,9 +213,9 @@ class Calls(TestCase):
                      "lower": dict(self.instance("c", 0.2), priority=1),
                      "equal": dict(self.instance("d", 0.7), priority=9),
                      "best": dict(self.instance("e", 0.7), priority=3)}
-        other = {"tags": ["high"], "priority": 1, "runs_on": {"codex": self.binding}}
-        self.models.update(unavailable=other, wrong=dict(self.models["base"], tags=["low"], priority=1),
-                           larger=dict(self.models["base"], priority=3))
+        other = {"tags": {"high": 1}, "runs_on": {"codex": self.binding}}
+        self.models.update(unavailable=other, wrong=dict(self.models["base"], tags={"low": 1}),
+                           larger=dict(self.models["base"], tags={"high": 3}))
         api = self.configure(instances)
         r = client.call(self.config, api=api)
         self.assertEqual((r["instance"], r["model"], r["hops"], r["reply"]), ("best", "base", ["best"], "native high"))
@@ -235,10 +235,34 @@ class Calls(TestCase):
     def test_model_priority_precedes_capacity_and_threshold_includes_equality(self):
         slow = self.instance("slow", 0.1)
         full = dict(self.instance("full", 1), type="second")
-        self.models["large"] = {"tags": ["high"], "priority": 3, "runs_on": {"second": self.binding}}
+        self.models["large"] = {"tags": {"high": 3}, "runs_on": {"second": self.binding}}
         api = self.configure({"slow": slow, "full": full})
         result = client.call(self.config, api=api)
         self.assertEqual((result["instance"], result["model"]), ("slow", "base"))
+
+    def test_priority_belongs_to_the_tag(self):
+        """opus first for high, astra first for review; each takes the other's place while it is limited."""
+        self.models = {"opus": {"tags": {"high": 10, "review": 20}, "runs_on": {"demo": self.binding}},
+                       "astra": {"tags": {"review": 10, "high": 20}, "runs_on": {"second": self.binding}}}
+
+        def picked(tag, claude, codex):
+            api = self.configure({f"claude-{claude}": self.instance(f"claude-{claude}", claude),
+                                  f"codex-{codex}": dict(self.instance(f"codex-{codex}", codex), type="second")})
+            r = client.call(dict(self.config, model_tag=tag), api=api)
+            return r["instance"].partition("-")[0], r["model"]
+
+        self.assertEqual(picked("high", 1, 1), ("claude", "opus"))
+        self.assertEqual(picked("review", 1, 1), ("codex", "astra"))
+        self.assertEqual(picked("review", 1, 0), ("claude", "opus"))  # astra limited: opus reviews
+        self.assertEqual(picked("high", 0, 1), ("codex", "astra"))  # opus limited: astra writes
+
+    def test_listed_tags_rank_alike_and_too_many_tags_are_refused(self):
+        self.models["listed"] = {"tags": ["high"], "runs_on": {"demo": self.binding}}
+        self.assertEqual(registry.Registry(self.configure({"one": self.instance("one", 1)})).priority("listed", "high"),
+                         100)
+        self.models["many"] = {"tags": {f"t{i}": i for i in range(33)}, "runs_on": {"demo": self.binding}}
+        with self.assertRaisesRegex(Exception, "up to 32 tags"):
+            registry.Registry(self.configure({"one": self.instance("one", 1)}))
 
     def test_expired_reset_and_clock_rollback_force_a_fresh_poll(self):
         api = self.configure({"one": self.instance("one", 0.5)})
@@ -794,7 +818,7 @@ def start(inst, model, call):
 
     def test_handoff_claim_keeps_filters_even_when_the_same_model_has_both_tags(self):
         instances = {"x": self.instance("x", .9), "y": self.instance("y", .6)}
-        self.models["base"]["tags"].append("low")
+        self.models["base"]["tags"]["low"] = 2
         api = self.configure(instances)
         info = {"call": "a", "task": 7, "unit": None, "session": "a", "project": str(api.project.common_dir)}
         job = client.normalize(self.config, self.p.root)
@@ -2329,7 +2353,7 @@ def export(inst, session):
         settings = self.p.home / "settings.json"
         doc = json.loads(settings.read_text())
         models = doc["agents"]["models"]
-        models["small"] = {"tags": ["low"], "priority": 1, "runs_on": {"low": models["m"]["runs_on"].pop("low")}}
+        models["small"] = {"tags": {"low": 1}, "runs_on": {"low": models["m"]["runs_on"].pop("low")}}
         settings.write_text(json.dumps(doc))
         self.api = self.p.api("agents")
         result = self.invoke()

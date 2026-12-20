@@ -478,7 +478,7 @@ class Machine:
                 problem = "session handler changed or cannot be verified"
             if inst["host"] != "local":
                 problem = "remote host unavailable"
-            priority = registry.models[model].get("priority", 100) if model else 0
+            priority = registry.priority(model, filters.get("model_tag")) if model else 0
             inst["_model"] = registry.models[model]["runs_on"][inst["type"]] if model else None
             c = selection.Candidate(name, model, inst, problem, row["provider"], priority)
             if model and not problem:

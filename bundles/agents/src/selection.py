@@ -242,8 +242,9 @@ class Selection:
                         problem = "cannot verify the session's provider connection"
             if session and not problem and "_account" in inst and session.get("account") != inst["_account"]:
                 problem = "session account changed or unavailable"
-            priority = registry.models[key].get("priority", 100) if key else 0
-            self.candidates[name, key] = Candidate(name, key, inst, problem, provider, priority, unavailable)
+            # the rank needs the call's model_tag: the broker sets it from the registry (machine.candidates)
+            self.candidates[name, key] = Candidate(name, key, inst, problem, provider,
+                                                   connection_unavailable=unavailable)
 
     def poll_providers(self, previous, updates):
         """Resolve per-model quota outside the store lock, once per provider."""

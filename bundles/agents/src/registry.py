@@ -16,6 +16,15 @@ def tags(values, at):
     return values
 
 
+RANK = 100  # the priority of a tag a model lists without one: every such tag ranks the same
+
+
+def model_tags(model) -> dict:
+    """A model's tags as {tag: priority}: a list gives every tag RANK."""
+    found = model.get("tags", [])
+    return dict.fromkeys(found, RANK) if isinstance(found, list) else dict(found)
+
+
 def machine_settings(api):
     path = api.machine / "settings.json"
     try:
@@ -97,9 +106,15 @@ class Registry:
                              f"or supply a registry, for example {json.dumps(adapters.EXAMPLE)}")
         for name, model in self.models.items():
             at = f"agents.models.{name}"
+            if len(model_tags(model)) > 32:
+                raise ValueError(f"{at}.tags: expected up to 32 tags")
             for kind in model["runs_on"]:
                 if kind not in kinds:
                     raise ValueError(f"{at}.runs_on.{kind}: unknown agent type")
+
+    def priority(self, key, tag):
+        """The rank of a model for a call's model_tag: the smaller is taken first."""
+        return model_tags(self.models[key]).get(tag, RANK)
 
     def quota_models(self, name):
         kind = self.instances[name]["type"]
@@ -123,5 +138,5 @@ class Registry:
                     yield name, None
             elif tag is not None:
                 for key, model in self.models.items():
-                    if tag in model.get("tags", []) and inst["type"] in model["runs_on"]:
+                    if tag in model_tags(model) and inst["type"] in model["runs_on"]:
                         yield name, key

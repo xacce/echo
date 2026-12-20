@@ -216,7 +216,7 @@ class GroupTests(unittest.TestCase):
             with mock.patch.multiple(engine, borrow=lambda n: got.append(n) or [],
                                      settings=lambda: {"parallel": setting},
                                      dev_branch=lambda: "main", pick=lambda *a: todo,
-                                     Run=window_factory, settle=lambda *a: [], report_moved=lambda *a: None,
+                                     Run=window_factory, settle=lambda *a: [], report_moved=lambda *a, **k: None,
                                      keep_run=lambda *a: None, filler_lines=lambda *a: []):
                 engine.fill(todo, runs, run, random.Random(0))
             self.assertEqual(got, asked, (setting, parallel))

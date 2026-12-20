@@ -34,12 +34,27 @@ def health(inst):
             if connection.get("active", True):
                 active.append({"provider": provider["id"], "id": connection.get("id")})
     inst["_connections"] = active
+    inst.pop("_models", None)
     return bool(active)
+
+
+def runnable(inst, name):
+    """opencode's own list of the models it can run (`opencode models`), read once per health check."""
+    if "_models" not in inst:
+        raw = probe(inst, env(inst), "models", "--standalone")
+        inst["_models"] = set(raw.split()) if raw else set()
+    return name in inst["_models"]
 
 
 def model_account(inst, model):
     provider, sep, _ = model["model"].partition("/")
     available = [a for a in inst["_connections"] if not sep or a["provider"] == provider]
+    if not available and sep and runnable(inst, model["model"]):
+        # A connection may serve another provider's models (the OpenCode account serves opencode-go/...):
+        # opencode lists the model, and with one connection it is the one that serves it.
+        if len(inst["_connections"]) != 1:
+            return None, "ambiguous provider connections"
+        available = inst["_connections"]
     if not available:
         return None, "model provider unavailable"
     if len(available) != 1:

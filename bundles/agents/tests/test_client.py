@@ -3439,6 +3439,8 @@ if args[0] == "auth":
         assert "--standalone" in args
         accounts = [{"id": "test", "connections": [{"type": "credential", "label": "work", "id": "a"}]}]
         print(os.environ.get("FAKE_CONNECTIONS") or json.dumps(accounts))
+elif args[0] == "models":
+    print(os.environ.get("FAKE_MODELS", ""))
 elif args[0] == "login":
     assert args[1] == "status"
 elif args[0] == "app-server":
@@ -3500,7 +3502,7 @@ elif kind == "codex":
     emit(type="turn.completed")
 else:
     check_session("--session", "--session")
-    assert "--standalone" in args and args[args.index("-m") + 1] in ("native#high", "test/native#high")
+    assert "--standalone" in args and args[args.index("-m") + 1] in ("native#high", "test/native#high", "go/native#high")
     assert "--auto" in args and args[args.index("--format") + 1] == "json"
     emit(type="text", part={"text": Path(args[args.index("-f") + 1]).read_text()})
     emit(type="step_finish", part={"reason": "stop"})
@@ -3976,6 +3978,16 @@ class FakeCLI(TestCase):
         self.assertEqual(machine.read()["providers"]["opencode"]["test"], previous)
         wait = follow([{"id": "a"}])
         self.assertEqual((wait["outcome"], wait["free_at"]), ("no_candidate", hit["free_at"]))
+
+    def test_opencode_model_of_another_provider_runs_on_the_one_connection_that_opencode_lists_it_for(self):
+        api = self.account("opencode", "go/native")
+        self.assertEqual(client.call(self.job, api=api)["outcome"], "no_candidate")
+        listed = dict(self.job, env={"FAKE_MODELS": "test/other\ngo/native"})
+        done = client.call(listed, api=api)
+        self.assertEqual(done["outcome"], "done", done)
+        two = json.dumps([{"id": "test", "connections": [{"id": "a"}]}, {"id": "other", "connections": [{"id": "b"}]}])
+        both = dict(self.job, env={"FAKE_MODELS": "go/native", "FAKE_CONNECTIONS": two})
+        self.assertEqual(client.call(both, api=api)["outcome"], "no_candidate")
 
     def test_reactive_accounts_retry_once_after_each_refusal_then_recover(self):
         for kind in ("claude", "opencode"):

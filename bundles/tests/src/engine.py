@@ -6,10 +6,12 @@
                             (NAME:GROUP, the test's own id when it has none) and its size, and its last run (result,
                             commit, time) in the journal: any commit, any branch of the clone
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
-  run   [SELECT] [--force] [--budget SECONDS] [--fill] [--report FILE]
+  run   [SELECT] [--force] [--budget SECONDS] [--fill] [--report FILE] [--parallel N]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
-                            --budget: the whole run's clean seconds (below); spent, the run is killed (exit
-                            code 3).
+                            --parallel: the most slots it borrows (below), lower than the setting `parallel`; 0: none,
+                            the run stays in this folder
+                            --budget: the whole run's budget seconds (below; wall seconds by default); spent, the
+                            run is killed (exit code 3).
                             --fill (needs --budget): the time the budget has left after them goes to the filler
                             --report: write every selected test's outcome as JSON {ID: {result, seconds}} (a
                             missing or skipped test is its own outcome, never passed)
@@ -75,13 +77,15 @@ limit of the next slower speed, at most 4 x its own (slow: 60s): headroom, so a 
 red (very-slow and new tests: 150s); every run counts in the median. When the median with this run puts it in a
 slower speed it passes and moves there, and on a recorded run echo makes a draft task "make test ID faster" with the
 commit (unit tasks; one while it is not finished, under the journal's lock `faster`; when it cannot be made the
-output says to add it by hand). `check` lists the tests that moved in runs of the branch's commits. The limit grows
-with the machine's load by others while the test ran, when its adapter reports that load (machine_load: CPU and disk
-busy share u, from psutil counters read when the test starts and ends, its own CPU time left out): too-slow only over
-limit x min(cap, 1 / (1 - u)), cap 5 (setting `load_cap`, 1: off); a run keeping every core busy gets the cap. The
-output names a test that passed only thanks to that, and the tests whose limits were not scaled (psutil missing, or
-an adapter that reports no load, e.g. dotnet). On a quiet machine the multiplier is 1, so a test really over its
-limit fails there; a test that is too slow but always runs under load is not caught (the journal keeps the data).
+output says to add it by hand). `check` lists the tests that moved in runs of the branch's commits. Load accounting
+is a project's choice, off by default: setting `load_cap` is 1, limits and the budget are not scaled by the machine's
+load. A project that needs it sets `load_cap` to the most a limit may grow, e.g. 5. With it on, the limit grows with
+the machine's load by others while the test ran, when its adapter reports that load (machine_load: CPU and disk busy
+share u, from psutil counters read when the test starts and ends, its own CPU time left out): too-slow only over
+limit x min(cap, 1 / (1 - u)); a run keeping every core busy gets the cap. The output names a test that passed only
+thanks to that, and the tests whose limits were not scaled (psutil missing, or an adapter that reports no load, e.g.
+dotnet). On a quiet machine the multiplier is 1, so a test really over its limit fails there; a test that is too
+slow but always runs under load is not caught (the journal keeps the data).
 Load tags, at most one level per resource: cpu-, gpu-, disk- low|mid|high; none means low. perf: the test proves
 performance. exclusive: the test runs alone. staging: the test must pass before the dev branch goes into the staging
 branch (matt-flow's release task runs it whatever its speed, very-slow too). Other categories are allowed and
@@ -95,18 +99,21 @@ with its seconds, the load ({"cpu": u, "disk": u}) and the limit's multiplier.
 
 Parallel: on a clean working tree, a run that would take over 30s (by the tests' last times, else their limits)
 borrows free prepared slots (unit slots, detached at HEAD) at the same commit, splits the tests between them and this
-folder and gives the slots back after. Setting `parallel` caps the slots (default 4, 0: off). A killed run (budget)
+folder and gives the slots back after. Setting `parallel` caps the slots (default 4, 0: off); `run --parallel N`
+lowers this run's cap (0: none): it borrows the smaller of N and the setting, so it never raises the machine's limit.
+A killed run (budget)
 kills the adapters' whole process trees.
 
-Budget: in clean seconds, never for the time the machine's load took. While the run goes its process samples the
-load by others (machine_load Budget: every second, CPU of everything but the run's own process tree, ended processes
-included; not disk, which has no per-process split) and each wall second spends 1 / min(cap, 1 / (1 - u)) of the
-budget, the multiplier the limits use: an idle machine spends it at wall speed, a loaded one up to cap times slower.
-The run is killed only when the clean seconds are spent. Without psutil clean seconds are wall seconds. A run with a
-budget ends with its verdict, one line: `budget: Cs clean of Bs spent in Ws wall; load by others: cpu (mean and
-peak), the multiplier`; with --fill it comes after the filler and counts its window too, and the time between (the
-report, the filler's pick) spends the run's budget before the filler takes what is left; a window grown for the
-filler's minimum shows in it: `of Bs + Gs for the filler`.
+Budget: counts wall seconds by default; with load accounting on (`load_cap` > 1), measured CPU load by other
+processes discounts it up to `load_cap` (disk contention does not; without a load sample, e.g. psutil missing, the
+wall time counts in full). With it on the run's process samples the load by others (machine_load Budget: every
+second, CPU of everything but the run's own process tree, ended processes included; not disk, which has no
+per-process split) and each wall second spends 1 / min(cap, 1 / (1 - u)) of the budget, the multiplier the limits
+use: an idle machine spends it at wall speed, a loaded one up to cap times slower. The run is killed only when the
+budget is spent. A run with a budget ends with its verdict, one line: `budget: Cs clean of Bs spent in Ws wall;
+load by others: cpu (mean and peak), the multiplier`; with --fill it comes after the filler and counts its window
+too, and the time between (the report, the filler's pick) spends the run's budget before the filler takes what is
+left; a window grown for the filler's minimum shows in it: `of Bs + Gs for the filler`.
 
 Groups: tests that share their preparation (a unittest class, a .NET fixture) are one group. A parallel run gives
 whole groups to the parts, never part of one (exclusive tests are the exception: each runs alone). A test without a
@@ -886,14 +893,18 @@ def kill_tree(p: subprocess.Popen) -> None:
 
 
 class Run:
-    """One `run`: its budget of clean seconds (machine_load.Budget: spent at the machine's load, sampled while the run
-    goes) and the limits; when the budget is spent every adapter still running is killed."""
+    """One `run`: its budget (machine_load.Budget: wall seconds by default; with load accounting on, discounted for
+    measured CPU load by other processes up to `load_cap`, sampled while the run goes) and the limits; when the
+    budget is spent every adapter still running is killed. parallel: the most slots it borrows (None: the setting
+    `parallel`); the setting still caps it."""
 
     def __init__(self, budget: float | None, limits: dict[str, float], cap: float = machine_load.CAP,
-                 clock: "machine_load.Budget | None" = None, tick: float = machine_load.TICK):
+                 clock: "machine_load.Budget | None" = None, tick: float = machine_load.TICK,
+                 parallel: int | None = None):
         self.budget = budget
         self.limits = limits
         self.cap = cap
+        self.parallel = parallel
         self.over = threading.Event()
         self.unordered: set[str] = set()  # adapters whose report did not say the order of the ids was kept
         self.clock = None if budget is None else clock or machine_load.Budget(budget, cap)
@@ -1101,7 +1112,9 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
     cost = lambda g: sum(estimate(t, runs, run.limits) for t in g) + overhead(g[0], runs)  # noqa: E731
     groups = by_group(shared)
     total, longest = sum(map(cost, groups)), max(map(cost, groups), default=0.0)
-    want = int(settings()["parallel"]) if clean and total > PARALLEL_FROM else 0
+    setting = int(settings()["parallel"])
+    cap = setting if run.parallel is None else min(setting, run.parallel)
+    want = cap if clean and total > PARALLEL_FROM else 0
     # a part is worth a slot only while the longest group leaves room for it
     extra = borrow(min(want, len(groups) - 1, math.ceil(total / longest) - 1 if longest else 0))
     results: dict[str, dict] = {}
@@ -1188,7 +1201,7 @@ def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> Run | 
         run.clock.tick()
         left = run.left() or 0.0
         run.clock.grow(max(0.0, need - left))  # the verdict names it: "of Bs + Gs for the filler"
-    window = Run(max(left, need), run.limits, run.cap)
+    window = Run(max(left, need), run.limits, run.cap, parallel=run.parallel)
     grown = f"; the window grows by {need - left:.1f}s for {FILL_MIN} tests" if need > left else ""
     rng.shuffle(picked)
     print(f"filler: {len(picked)} test(s) by the lowest actuality on {dev}, shuffled{grown}", flush=True)
@@ -1424,11 +1437,12 @@ def write_report(path: str | Path | None, results: dict[str, dict]) -> None:
 
 
 def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = None,
-            pool: list[Test] | None = None, rng: random.Random | None = None,
+            pool: list[Test] | None = None, rng: random.Random | None = None, parallel: int | None = None,
             missing_ids: list[str] | tuple[str, ...] = (), report: str | Path | None = None) -> int:
-    """pool: the tests the filler picks from (--fill), None: no filler. missing_ids: the ids discovery did not list
-    (--allow-missing); they are results `missing` in the report and the exit code, never run. The report carries every
-    selected test: cached ones explicitly, then the run's final outcomes after settle and the journal write."""
+    """pool: the tests the filler picks from (--fill), None: no filler. parallel: the most slots it borrows (--parallel),
+    None: the setting; the smaller of the two is used. missing_ids: the ids discovery did not list (--allow-missing);
+    they are results `missing` in the report and the exit code, never run. The report carries every selected test:
+    cached ones explicitly, then the run's final outcomes after settle and the journal write."""
     if pool is not None and report is not None:
         raise TestsError("--report cannot be combined with --fill: the filler's tests are not the selection")
     if importlib.util.find_spec("psutil") is not None:
@@ -1447,7 +1461,7 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
         return 0
     changed = dirty(runs.globs)
     cfg = settings()
-    run = Run(budget, limits_of(cfg), float(cfg["load_cap"]))
+    run = Run(budget, limits_of(cfg), float(cfg["load_cap"]), parallel=parallel)
     try:
         if todo or missing_ids:
             code = run_selected(todo, runs, run, changed, verdict=pool is None, missing_ids=missing_ids,
@@ -1499,10 +1513,10 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
     print(f"{len(results) - len(bad)} passed or skipped, {len(bad)} failed or not run")
     costs = group_costs(results, todo, walls)
     print_costs(costs)
-    for line in unscaled(todo, results):
+    for line in unscaled(todo, results) if run.cap > 1 else ():  # load accounting off: nothing was to be scaled
         print(line)
     if run.over.is_set():
-        print(f"over budget: the run spent its {run.budget:g}s of clean time and was killed")
+        print(f"over budget: the run spent its {run.budget:g}s of budget and was killed")
         slowest = sorted(((r["seconds"], tid) for tid, r in results.items()
                           if isinstance(r.get("seconds"), (int, float))), reverse=True)[:10]
         if slowest:

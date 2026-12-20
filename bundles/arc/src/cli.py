@@ -1,8 +1,11 @@
 """arc commands: python _echo/client/echo.py arc <command> [args].
 
-  request --commit C --id ID [--id ID ...] [--json]   queue a run; prints its number
-  show N                                             a request as JSON: state, slot, results
-  list [--json]                                      the requests, newest first
+  request --commit C --id ID [--id ID ...] [--background] [--json]
+                                                     queue a run; prints its number. --background: it yields to every
+                                                     other request (started only when no foreground one is queued,
+                                                     never preempted, one slot only)
+  show N                                             a request as JSON: state, slot, background, results
+  list [--json]                                      the requests, newest first (background ones say so)
   serve                                              the ARC system (runner:services keeps it running)
   tick                                               one round of serve
   exec N                                             a request's run (serve starts it)
@@ -29,6 +32,8 @@ def request(api, argv) -> int:
     ap.add_argument("--ids-file", help="a file of test ids, one a line (with --id)")
     ap.add_argument("--explicit", action="store_true",
                     help="fresh run; every outcome from the run's report, never assumed passed")
+    ap.add_argument("--background", action="store_true",
+                    help="yield to every other request: started only when no foreground one is queued")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     ids = list(a.ids or [])
@@ -38,7 +43,7 @@ def request(api, argv) -> int:
                     if line.strip()]
         except OSError as e:
             raise arc.ArcError(f"--ids-file: {e}") from None
-    n = arc.request(api, a.commit, ids, explicit=a.explicit)
+    n = arc.request(api, a.commit, ids, explicit=a.explicit, background=a.background)
     print(json.dumps(arc.load(api, n), ensure_ascii=False) if a.json else n)
     return 0
 
@@ -68,7 +73,8 @@ def list_(api, argv) -> int:
         return 0
     for r in reqs:
         where = f" slot {r['slot']}" if r["slot"] else ""
-        print(f"{r['id']}  {r['state']}{where}  {r['commit'][:10]}  {len(r['tests'])} tests  "
+        kind = "  background" if arc.is_background(r) else ""
+        print(f"{r['id']}  {r['state']}{where}{kind}  {r['commit'][:10]}  {len(r['tests'])} tests  "
               + (arc.summary(r) if r["state"] == "done" else (r.get("waits") or "")))
     return 0
 

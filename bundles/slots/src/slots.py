@@ -402,6 +402,11 @@ def reserve(s: Slots, task: str, branch: str | None, base_branch: str | None = N
 
 def borrow(s: Slots, task: str, commit: str, tag: str = WORK_TAG) -> Path:
     """A free slot of the tag at COMMIT, detached; only one made and prepared already (making one may take long)."""
+    return borrow_reserved(s, task, commit, tag)[0]
+
+
+def borrow_reserved(s: Slots, task: str, commit: str, tag: str = WORK_TAG) -> tuple[Path, str]:
+    """As borrow, and the id of the reservation it made: release with expected=that id frees only this borrow."""
     numbers = s.tag_slots.get(tag, [])
     for n in numbers:
         path = s.path(n)
@@ -424,7 +429,7 @@ def borrow(s: Slots, task: str, commit: str, tag: str = WORK_TAG) -> Path:
             continue
         print(f"reserved slot {n} for {task}: at {commit}")
         print(f"work only in: {path}")
-        return path
+        return path, info["id"]
     raise none_free(s, tag, numbers, " (no free prepared slot)")
 
 
@@ -437,6 +442,8 @@ def release(s: Slots, n: int, force: bool, delete_branch: bool = False, expected
         try:
             h = slot.read()
         except state.Unverifiable as e:
+            if expected is not None:
+                raise SlotError(f"{e}; cannot verify it holds the expected reservation, not releasing") from None
             if not force:
                 raise SlotError(f"{e}; `release --force` discards the damaged reservation") from None
             h = None
@@ -449,8 +456,8 @@ def release(s: Slots, n: int, force: bool, delete_branch: bool = False, expected
                 return 3
         if h is None and not force:
             raise SlotError(f"slot {n} is not reserved")
-        if expected is not None and h is not None and state.identity(h) != expected:
-            raise SlotError(f"slot {n} holds another reservation now; not releasing it")
+        if expected is not None and (h is None or state.identity(h) != expected):
+            raise SlotError(f"slot {n} does not hold the expected reservation now; not releasing it")
         if slot.path.exists():
             if s.dirty(n):
                 if not force:

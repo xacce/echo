@@ -1,5 +1,5 @@
 *
 
 ## tests
-ARC runs tests at a commit on the slots tagged ARC (slots setting `tags`, e.g. {"ARC": "all"}) and says per test whether it passed: `python _echo/client/echo.py arc request --commit C --id ID`, `arc list`, `arc show N`
+ARC runs tests at commit C on slots tagged ARC (slots setting `tags`, e.g. {"ARC": "all"}) and reports each test passed or not: `arc request --commit C --id ID [--background]`, `arc list`, `arc show N`. Background requests (sweeps) start only when no foreground request waits, are never preempted and take one slot; task requests are foreground. Background records live in v2 (`requests/v2/N.json`) with a top-level done marker older dispatchers skip; restart the upgraded runner for them.
 a task waits for it as a task of type `arc`: fields `tests`, `commit`, `callback` (a command `[unit, command, args...]`, gets {task, request} on stdin); help: `arc request --help`

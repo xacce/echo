@@ -44,6 +44,8 @@ def parser() -> argparse.ArgumentParser:
             s.add_argument("--budget", type=float)
             s.add_argument("--fill", action="store_true")
             s.add_argument("--report", help="write the selected tests' results as JSON {ID: {result, seconds}}")
+            s.add_argument("--parallel", type=int,
+                           help="the most slots the run borrows, at most the setting (0: none); default: the setting")
     s = sub.add_parser("merged")
     s.add_argument("branch")
     s.add_argument("--into", required=True)
@@ -99,6 +101,8 @@ def main(api, argv: list[str]) -> int:
         p.error("flaky add needs the ids")
     if args.cmd == "flaky" and args.action and not (args.passed and args.source):
         p.error("flaky add needs --passed (the commit where it passed) and --source (who found it flaky)")
+    if args.cmd == "run" and args.parallel is not None and args.parallel < 0:
+        p.error("--parallel is 0 or more: the most slots the run borrows")
     if args.cmd == "run" and args.fill and args.budget is None:
         p.error("--fill needs --budget: the filler fills the time the budget has left")
     if args.cmd == "run" and args.report and args.fill:
@@ -145,7 +149,7 @@ def run(args, argv: list[str]) -> int:
     if args.cmd == "run":
         return e.cmd_run(c.tests, c.runs, args.force, args.budget,
                          e.filler_pool(c.everything, c.tests, c.perma) if args.fill else None,
-                         missing_ids=c.missing, report=args.report)
+                         missing_ids=c.missing, report=args.report, parallel=args.parallel)
     return e.cmd_check(c.tests, c.runs, argv[1:])
 
 

@@ -1,7 +1,7 @@
 {
  "name": "slots",
  "description": "Tasks that change files work in reserved worktree slots of the clone; a PR frees the slot. Tags say who may take a slot: Work (the tasks') and others (ARC).",
- "api": 1,
+ "api": 2,
  "requires": {"base": ">=1", "catalog": ">=1", "pr": ">=1"},
  "exports": {"modules": ["state", "slots"]},
  "commands": {"init": "cli:init", "status": "cli:status", "prepare": "cli:prepare", "reserve": "cli:reserve",

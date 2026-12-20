@@ -1,25 +1,39 @@
 """ARC (auto revert check): runs given tests at a given commit on the slots tagged ARC and says, per test, whether it
 passed. It knows nothing of who asks or why.
 
-Requests: the clone's store arc:requests (every worktree sees them), N.json {id, commit, tests, build, state
-(queued, starting, running, done), made, tries, slot, path, started, ended, results {ID: passed | failed | too-slow |
-timeout | missing}, error, waits, log}; N.log the run's output. `build`: the set the requester ran on (a chain's):
-the tests run on it. `explicit` (a repair request): the run is fresh (`tests run --force --allow-missing --report
-FILE`) and every test's outcome comes from the run's report (passed, failed, too-slow, timeout, missing, skipped;
-`unknown` when the report has no valid outcome for it), never assumed passed from silence.
+Requests: the clone's store arc:requests (every worktree sees them), foreground N.json and background v2/N.json
+{id, commit, tests, build, background, explicit, tests_api, state (queued, starting, running, done), made, tries, slot,
+path, reservation, cleanup, started, ended, results {ID: passed | failed | too-slow | timeout | missing}, error, waits,
+log}; N.log the run's output. `reservation` is the borrow's id: releasing the slot (completion, lost recovery, or
+rollback) checks it and never frees a holder that is another reservation or unreadable; a failed cleanup stays in
+`cleanup` and is retried before the request borrows again.
+`build`: the set the requester ran on (a chain's): the tests run on it. `background` (a request without the key is
+not): a sweep's tests, which yield to every other request. A background request also has a top-level N.json
+reservation in state done saying it is queued for v2: older dispatchers read only top-level files, so they cannot
+start it and their numbered allocation counts it; legacy foreground requests stay top-level and old copies still run
+them. `explicit` (a repair request): the run is fresh (`tests run --force --allow-missing --report FILE`) and every
+test's outcome comes from the run's report (passed, failed, too-slow, timeout, missing, skipped; `unknown` when the
+report has no valid outcome for it), never assumed passed from silence. `tests_api` records the tests unit api of the
+build; explicit requests need api 3, and ordinary legacy requests keep the old --id invocation.
 
-serve (a runner service, runner:services) holds the store's key `serve` while it runs: one at a time. Each round
-(`tick`): a request whose run is gone is freed and queued again, TRIES times at most, then an error; then the queued
-ones in order go onto free slots tagged ARC (slots' `borrow` at the commit); the oldest that gets none waits and
-`waits` says why (no slot tagged ARC: the slots setting `tags` gives them). A started run is a detached `arc exec N`:
-it holds the store's key `run-N` while it runs, so a running request whose key is free lost its run; one still
-starting after LOST seconds never got it. The run is `tests run --id ...` for the slot's worktree on the request's
-set, with ECHO_SLOT_TAG=ARC (its parallel slots are ARC ones too) and without ECHO_TESTS_NOT (the ids are the
-selection); a test it names on a `RESULT: ID` line (failed, too-slow, timeout, missing) has that result, every other
-one passed; a run that fails naming none of them is the request's error. The slot is freed at the end.
+serve (a runner service, runner:services) holds the store's key `serve` while it runs: one dispatcher at a time
+(`arc tick` takes the same key). Each round (`tick`): a request whose run is gone is freed and queued again, TRIES
+times at most, then an error; then the queued foreground ones in order go onto free slots tagged ARC (slots'
+`borrow` at the commit); the oldest that gets none waits and `waits` says why (no slot tagged ARC: the slots setting
+`tags` gives them). A background request starts only when no foreground one is queued, so a foreground request that
+waits for a slot is never passed by one; it is then the same, in order, among the background ones. The check and the
+change to starting are one step under request's enqueue lock; a slot borrowed for a background request is given back
+if a foreground one arrived meanwhile. A background run is never preempted or killed: a foreground request waits for
+the slot it frees. A started run is a detached `arc exec N`: it holds the store's key `run-N` while it runs, so a
+running request whose key is free lost its run; one still starting after LOST seconds never got it. The run is
+`tests run --id ...` for the slot's worktree on the request's set, with ECHO_SLOT_TAG=ARC (its parallel slots are ARC
+ones too; a background run takes none: `--parallel 0`, so it never holds more than its one slot) and without
+ECHO_TESTS_NOT (the ids are the selection); a test it names on a `RESULT: ID` line (failed, too-slow, timeout,
+missing) has that result, every other one passed; a run that fails naming none of them is the request's error. The
+slot is freed at the end, only while it still holds the request's reservation.
 
 Task type `arc` (agent tag arc): fields `tests` (ids), `commit`, `callback` (a command `[unit, command,
-args...]`). Its prepare queues the request (field `request`) and answers `wait` while it is not done; bad fields or a
+args...]`). Its prepare queues the request (field `request`; a foreground one) and answers `wait` while it is not done; bad fields or a
 commit that is none answer `block`. Then a script agent runs (`arc show N`: the request into the run's log) and the
 finish hands the results to the callback, JSON {task, request} on stdin: it passes, its output and the summary are the
 task's result and the task is done; it fails, or the request has an error, the task is blocked (the callback is not
@@ -33,6 +47,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from echo import api as echo_api
 from echo_ext.slots import slots as slots_
@@ -41,12 +56,17 @@ from echo_ext.tasks.store import RUN_ENV, SCOPE_ENV
 TAG = "ARC"
 TYPE = "arc"  # its task type (unit.json tasks:types)
 STORE = "requests"
+QUEUE = "v2"  # background requests: older dispatchers read only top-level *.json and never see them
+LEGACY = "queued for the newer ARC dispatcher: an older one cannot run it"
 LOST = 60  # seconds a started run may take to begin
 TRIES = 3
 POLL = 5
 TAIL = 3000
 BAD = re.compile(r"^(failed|too-slow|timeout|missing): (\S*:\S+)", re.M)
 NOT_ENV = "ECHO_TESTS_NOT"
+SERVE = "serve"  # one dispatcher (serve or a manual tick) holds it
+FIRST = "a foreground request goes first"
+Outcome = Literal["started", "foreground", "no-slot", "gone"]
 FIELDS = ("an arc task needs the fields tests (a list of ids), commit and callback (a command [unit, command, "
           "args...])")
 
@@ -66,15 +86,31 @@ def store(api):
 
 
 def load(api, n: int) -> dict | None:
-    p = store(api).path / f"{n}.json"
+    root = store(api).path
+    p = root / QUEUE / f"{n}.json"
     try:
         return json.loads(p.read_text(encoding="utf-8"))
     except FileNotFoundError:
+        pass
+    p = root / f"{n}.json"
+    try:
+        req = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return None
+    return None if req.get("queue") == QUEUE else req
 
 
 def save(api, req: dict) -> None:
-    store(api).write(f"{req['id']}.json", json.dumps(req, indent=1, ensure_ascii=False))
+    rel = f"{QUEUE}/{req['id']}.json" if is_background(req) else f"{req['id']}.json"
+    store(api).write(rel, json.dumps(req, indent=1, ensure_ascii=False))
+
+
+def reserve(api, req: dict) -> None:
+    """The top-level record a background request leaves for older dispatchers: done, so they do not start it, and
+    numbered, so their allocation counts its id. New dispatchers read the v2 record."""
+    marker = {**req, "queue": QUEUE, "state": "done", "slot": None, "path": None, "started": None, "ended": None,
+              "results": {}, "error": LEGACY, "waits": None, "log": None}
+    store(api).write(f"{req['id']}.json", json.dumps(marker, indent=1, ensure_ascii=False))
 
 
 @contextlib.contextmanager
@@ -88,12 +124,18 @@ def changing(api, n: int):
 
 
 def numbers(api) -> list[int]:
-    return sorted(int(p.stem) for p in store(api).path.glob("*.json") if p.stem.isdigit())
+    root = store(api).path
+    out = {int(p.stem) for p in root.glob("*.json") if p.stem.isdigit()}
+    queue = root / QUEUE
+    if queue.is_dir():
+        out |= {int(p.stem) for p in queue.glob("*.json") if p.stem.isdigit()}
+    return sorted(out)
 
 
-def request(api, commit: str, tests: list[str], explicit: bool = False) -> int:
+def request(api, commit: str, tests: list[str], explicit: bool = False, background: bool = False) -> int:
     """Queues a run of `tests` at `commit` on this set; its number. explicit: a fresh run, outcomes from its report
-    (needs the tests unit api 3)."""
+    (needs the tests unit api 3). background: it yields to every other request (serve starts it only when no
+    foreground one is queued) and its run borrows no parallel slots."""
     tests = list(dict.fromkeys(t for t in tests if t))
     if not tests:
         raise ArcError("a request needs at least one test id")
@@ -105,11 +147,35 @@ def request(api, commit: str, tests: list[str], explicit: bool = False) -> int:
         raise ArcError(f"no such commit: {commit}")
     with store(api).lock():
         n = max(numbers(api), default=0) + 1
-        save(api, {"id": n, "commit": sha, "tests": tests, "build": str(api.set.path), "state": "queued",
-                   "made": now(), "tries": 0, "slot": None, "path": None, "started": None, "ended": None,
-                   "results": {}, "error": None, "waits": None, "log": None, "explicit": bool(explicit),
-                   "tests_api": tests_api})
+        req = {"id": n, "commit": sha, "tests": tests, "build": str(api.set.path), "background": bool(background),
+               "explicit": bool(explicit), "tests_api": tests_api, "state": "queued", "made": now(), "tries": 0,
+               "slot": None, "path": None, "reservation": None, "cleanup": None, "started": None, "ended": None,
+               "results": {}, "error": None, "waits": None, "log": None}
+        if background:
+            reserve(api, req)
+        save(api, req)
     return n
+
+
+def is_background(req: dict) -> bool:
+    """A request without the key (made before it) is a foreground one."""
+    return bool(req.get("background"))
+
+
+def new_foreground(api, after: int) -> bool:
+    """A foreground request queued after request number AFTER (the last one in a dispatcher's snapshot). Allocation
+    is consecutive under the store's lock, so only successive top-level files above AFTER need checking; v2 markers
+    are skipped."""
+    root = store(api).path
+    n = after + 1
+    while True:
+        try:
+            req = json.loads((root / f"{n}.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return False
+        if req.get("queue") != QUEUE and req.get("state") == "queued" and not is_background(req):
+            return True
+        n += 1
 
 
 def summary(req: dict) -> str:
@@ -123,15 +189,40 @@ def summary(req: dict) -> str:
 # --- slots ---
 
 def borrow(api, n: int, commit: str) -> Path:
+    return borrow_reserved(api, n, commit)[0]
+
+
+def borrow_reserved(api, n: int, commit: str) -> tuple[Path, str]:
     with contextlib.redirect_stdout(io.StringIO()):
-        return slots_.borrow(slots_.Slots(api), f"arc-{n}", commit, TAG)
+        return slots_.borrow_reserved(slots_.Slots(api), f"arc-{n}", commit, TAG)
 
 
-def free(api, slot: int | None) -> None:
+def free(api, slot: int | None, expected: str | None = None) -> None:
     if slot is None:
         return
     with contextlib.redirect_stdout(io.StringIO()):
-        slots_.release(slots_.Slots(api), int(slot), force=True)
+        slots_.release(slots_.Slots(api), int(slot), force=True, expected=expected)
+
+
+def release_owned(api, slot: int, expected: str | None) -> bool:
+    """Release slot only while it still holds reservation EXPECTED. True: it no longer holds it (released, free, or
+    another reservation's); False: ownership is missing/unreadable or release failed, so retry later without forcing."""
+    if not expected:
+        return True  # nothing was recorded to prove ownership of: leave the slot alone
+    try:
+        slots = slots_.Slots(api)
+        info = slots.slot(slot).read()
+    except (echo_api.EchoError, OSError):
+        return False  # unreadable: never release what cannot be verified
+    if info is None or info.get("id") != expected:
+        return True  # already free, or another holder now: never touch it
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            slots_.release(slots, slot, force=True, expected=expected)
+    except (echo_api.EchoError, OSError) as e:
+        print(f"arc: slot {slot} not given back: {e}")
+        return False
+    return True
 
 
 # --- serve ---
@@ -150,19 +241,23 @@ def age(stamp: str | None) -> float:
 
 
 def lost(api, n: int) -> None:
+    slot = reservation = None
     with changing(api, n) as req:
+        if req is None:
+            return
         gone = (req["state"] == "running" and not running(api, n)
                 or req["state"] == "starting" and age(req["started"]) > LOST and not running(api, n))
         if not gone:
             return
-        slot = req["slot"]
+        slot, reservation = req["slot"], req.get("reservation")
         req["tries"] += 1
-        req.update(slot=None, path=None, started=None)
+        req.update(slot=None, path=None, reservation=None, started=None)
         if req["tries"] >= TRIES:
             req.update(state="done", ended=now(), error=f"the run was lost {req['tries']} times")
         else:
             req["state"] = "queued"
-    free(api, slot)
+    if slot is not None and not release_owned(api, slot, reservation):
+        note_cleanup(api, n, slot, reservation)
 
 
 def start_run(api, n: int) -> None:
@@ -171,35 +266,177 @@ def start_run(api, n: int) -> None:
         print(f"arc: request {n}: {warning}")
 
 
-def tick(api) -> None:
-    """One round of serve: lost runs back in the queue, then the queued requests onto free ARC slots, in order."""
-    for n in numbers(api):
-        req = load(api, n)
-        if req and req["state"] in ("starting", "running"):
-            lost(api, n)
-    for n in numbers(api):
-        req = load(api, n)
-        if not req or req["state"] != "queued":
-            continue
-        try:
-            path = borrow(api, n, req["commit"])
-        except echo_api.EchoError as e:
-            with changing(api, n) as req:
-                req["waits"] = str(e)
-            return  # the oldest waits first
-        slot = int(path.name)
+def set_wait(api, req: dict, why: str | None) -> None:
+    """Set the known snapshot request REQ's wait message when it differs."""
+    if req.get("waits") == why:
+        return
+    with changing(api, req["id"]) as cur:
+        if cur is not None and cur.get("waits") != why:
+            cur["waits"] = why
+    req["waits"] = why
+
+
+def clear_cleanup(api, req: dict) -> bool:
+    """Retry releasing the slot REQ still had to give back. True: nothing pending (released, no longer ours, or free)
+    and the cleanup field is cleared; False: ownership is unreadable or release failed, retry before borrowing."""
+    cleanup = req.get("cleanup")
+    if not cleanup:
+        return True
+    if not release_owned(api, cleanup["slot"], cleanup.get("reservation")):
+        return False
+    with changing(api, req["id"]) as cur:
+        if cur is not None:
+            cur["cleanup"] = None
+    req["cleanup"] = None
+    return True
+
+
+def note_cleanup(api, n: int, slot: int, reservation: str | None) -> None:
+    """Remember that request N still has to give back SLOT (reservation id RESERVATION) when ownership could not be
+    verified or release failed."""
+    try:
         with changing(api, n) as req:
-            req.update(state="starting", slot=slot, path=str(path), started=now(), waits=None)
+            if req is not None:
+                req["cleanup"] = {"slot": slot, "reservation": reservation}
+    except (echo_api.EchoError, OSError) as e:
+        print(f"arc: request {n}: cleanup of slot {slot} not saved: {e}")
+
+
+def hold_background(api, queue: list[dict]) -> None:
+    """The queued background requests of the snapshot wait for a queued foreground one."""
+    for req in queue:
+        set_wait(api, req, FIRST)
+
+
+def clear_first(api, queue: list[dict]) -> None:
+    """No foreground request is queued: background ones of the snapshot that still say one goes first do not."""
+    for req in queue:
+        if req.get("waits") == FIRST:
+            set_wait(api, req, None)
+
+
+def persisted(api, n: int, slot: int, path: Path, reservation: str, guard=None) -> Outcome:
+    """Mark request N as starting on PATH with its reservation id; 'started', 'foreground' when GUARD (a
+    no-new-foreground check) fails, or 'gone' when it is not queued any more. GUARD runs under the store's enqueue
+    lock with the update, so a request queued meanwhile is either seen or waits for the transition."""
+    def attempt() -> Outcome:
+        if guard is not None and not guard():
+            return "foreground"
+        with changing(api, n) as cur:
+            if cur is None or cur["state"] != "queued":
+                return "gone"
+            cur.update(state="starting", slot=slot, path=str(path), reservation=reservation, cleanup=None,
+                       started=now(), waits=None)
+            return "started"
+    if guard is None:
+        return attempt()
+    with store(api).lock():
+        return attempt()
+
+
+def claim(api, req: dict, guard=None) -> Outcome:
+    """Borrow a slot for request REQ and persist it starting, launching its run: 'started'; 'foreground' when GUARD
+    refuses before or after the borrow (the slot is given back); 'no-slot' when borrowing failed or a pending slot
+    cleanup could not be verified (the request waits); 'gone' when it is no longer queued. A reservation whose
+    starting state was not saved is freed only if it still holds the id this borrow got; a cleanup that cannot be
+    verified is kept on the request for a later retry before another borrow."""
+    n = req["id"]
+    if req.get("cleanup") and not clear_cleanup(api, req):
+        set_wait(api, req, f"slot {req['cleanup']['slot']} not given back yet")
+        return "no-slot"
+    if guard is not None and not guard():
+        return "foreground"
+    try:
+        path, reservation = borrow_reserved(api, n, req["commit"])
+    except echo_api.EchoError as e:
+        if guard is not None and not guard():
+            return "foreground"
+        set_wait(api, req, str(e))
+        return "no-slot"
+    slot = int(path.name)
+    kept = False
+    try:
+        outcome = persisted(api, n, slot, path, reservation, guard)
+        kept = outcome == "started"
+    finally:
+        if not kept and not release_owned(api, slot, reservation):
+            note_cleanup(api, n, slot, reservation)
+    if kept:
         start_run(api, n)
+    return outcome
+
+
+def start_foreground(api, queue: list[dict]) -> bool:
+    """The foreground requests of the snapshot, in order, onto free ARC slots. False when the oldest of them got
+    none (it waits and says why): the ones behind it do not pass it."""
+    for req in queue:
+        if claim(api, req) != "started":
+            return False
+    return True
+
+
+def start_background(api, req: dict, last: int) -> Outcome:
+    """One queued background request of the snapshot: 'started'; 'no-slot' when no slot was free or cleanup is
+    pending; 'foreground' when a foreground request was queued after the snapshot's LAST id; 'gone' when it is no
+    longer queued."""
+    return claim(api, req, lambda: not new_foreground(api, last))
+
+
+def round_(api) -> None:
+    """One dispatch round (the caller holds `serve`): pending slot cleanups retried and lost runs back in the queue;
+    one snapshot of the queued records (ids and high-water mark taken under the enqueue lock); then the foreground
+    requests in order; then the background ones, in order, each only while no foreground request is queued (checked
+    among the consecutive ids allocated after the snapshot)."""
+    for n in numbers(api):
+        req = load(api, n)
+        if req is None:
+            continue
+        if req.get("cleanup"):
+            clear_cleanup(api, req)
+        if req["state"] in ("starting", "running"):
+            lost(api, n)
+    with store(api).lock():
+        nums = numbers(api)
+    last = max(nums, default=0)
+    snapshot = []
+    for n in nums:
+        req = load(api, n)
+        if req and req["state"] == "queued":
+            snapshot.append(req)
+    foreground = [r for r in snapshot if not is_background(r)]
+    background = [r for r in snapshot if is_background(r)]
+    if not start_foreground(api, foreground):
+        hold_background(api, background)
+        return
+    if new_foreground(api, last):
+        hold_background(api, background)
+        return
+    clear_first(api, background)
+    for i, req in enumerate(background):
+        outcome = start_background(api, req, last)
+        if outcome == "started":
+            continue
+        if outcome == "foreground":
+            hold_background(api, background[i:])
+        return
+
+
+def tick(api) -> None:
+    """One round of serve, refused while another dispatcher holds `serve`."""
+    try:
+        with store(api).lock(key=SERVE, wait=0):
+            round_(api)
+    except echo_api.Busy:
+        raise ArcError("another arc serve or tick runs") from None
 
 
 def serve(api) -> int:
     try:
-        with store(api).lock(key="serve", wait=0):
+        with store(api).lock(key=SERVE, wait=0):
             print(f"arc serve: pid {os.getpid()}", flush=True)
             while True:
                 try:
-                    tick(api)
+                    round_(api)
                 except echo_api.EchoError as e:
                     print(f"arc serve: {e}", flush=True)
                 time.sleep(POLL)
@@ -251,28 +488,31 @@ def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dic
 
 
 def execute(api, n: int) -> int:
-    """`arc exec N`: the request's run in its slot, holding the key run-N; the slot freed at the end."""
+    """`arc exec N`: the request's run in its slot, holding the key run-N; the slot freed at the end, only while it
+    still holds the reservation the request started with."""
     with store(api).lock(key=f"run-{n}", wait=0):
         with changing(api, n) as req:
             if req is None or req["state"] != "starting":
                 return 0  # declared lost meanwhile: not this run's any more
             req["state"] = "running"
+        slot, reservation = req["slot"], req.get("reservation")
         log = store(api).path / f"{n}.log"
-        error, results = None, {}
+        error, results, cleanup = None, {}, None
         try:
             env = {k: v for k, v in api.env(req["build"]).items() if k not in (SCOPE_ENV, RUN_ENV, NOT_ENV)}
             explicit = bool(req.get("explicit"))
             new_tests = int(req.get("tests_api") or 0) >= 3
             if explicit and not new_tests:
                 raise ArcError("an explicit request needs a tests unit api 3 build (this request is pinned to an older one)")
+            alone = ["--parallel", "0"] if is_background(req) else []  # a background run holds its one slot only
             with tempfile.TemporaryDirectory(prefix=f"arc-{n}-") as d:
                 ids_file, report = Path(d) / "ids.txt", Path(d) / "report.json"
                 ids_file.write_text("".join(t + "\n" for t in req["tests"]), encoding="utf-8")
-                argv = (["--ids-file", str(ids_file)] if new_tests
-                        else [a for t in req["tests"] for a in ("--id", t)])  # legacy build: the old invocation
+                ids_args = (["--ids-file", str(ids_file)] if new_tests
+                            else [a for t in req["tests"] for a in ("--id", t)])  # legacy build: the old invocation
                 if explicit:
-                    argv += ["--force", "--allow-missing", "--report", str(report)]
-                r = api.run("tests", "run", argv, build=req["build"], root=req["path"],
+                    ids_args += ["--force", "--allow-missing", "--report", str(report)]
+                r = api.run("tests", "run", [*alone, *ids_args], build=req["build"], root=req["path"],
                             env={**env, "ECHO_SLOT_TAG": TAG}, capture_output=True, text=True, encoding="utf-8",
                             errors="replace")
                 out = r.stdout + r.stderr
@@ -282,10 +522,12 @@ def execute(api, n: int) -> int:
         except echo_api.EchoError as e:
             error = str(e)
         finally:
-            free(api, req["slot"])
+            if slot is not None and not release_owned(api, slot, reservation):
+                cleanup = {"slot": slot, "reservation": reservation}
         with changing(api, n) as req:
-            req.update(state="done", ended=now(), slot=None, path=None, results=results, error=error,
-                       log=str(log))
+            if req is not None:
+                req.update(state="done", ended=now(), slot=None, path=None, reservation=None,
+                           cleanup=cleanup or req.get("cleanup"), results=results, error=error, log=str(log))
     return 0
 
 

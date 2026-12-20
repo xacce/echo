@@ -248,6 +248,12 @@ class TestsRepairTests(TestCase):
             self.perma_file = json.dumps({k: {"since": "x", "why": "y"} for k in results})
         self.req = {"id": 5, "state": "done", "commit": HEAD, "tests": list(results), "results": results,
                     "error": None, "waits": None, "explicit": True, "tests_api": 3, "report_version": 1}
+        self.selected()
+
+    def selected(self):
+        """The task's stored request (self.req) was selected from its source as it is now: the field
+        request_selection prepare saved with it."""
+        self.task["fields"]["request_selection"] = self.repair.selection(self.task, self.req)
 
     def mark(self, *ids):
         self.marks = [{"id": i, "file": "x", "since": "abc1234567890", "why": "failed in a filler"} for i in ids]
@@ -279,10 +285,10 @@ class TestsRepairTests(TestCase):
         self.assertEqual(self.calls[-1], ("move", "12", "done"))
 
     def test_a_red_that_passes_is_flaky_recorded_and_left_out_of_the_chain(self):
+        self.task["fields"].update(tests=["py:a.T.x", "py:b.T.y", "py:f1", "py:f2"], commit=RED_AT)
         self.arc(**{"py:a.T.x": "failed", "py:b.T.y": "failed", "py:f1": "passed", "py:f2": "passed"})
         self.files = {"py:a.T.x": "tests/a.py", "py:b.T.y": "tests/b.py", "py:f1": "tests/f.py",
                       "py:f2": "tests/f.py"}
-        self.task["fields"].update(tests=["py:a.T.x", "py:b.T.y", "py:f1", "py:f2"], commit=RED_AT)
         self.repair.run(12)
         self.assertEqual([t["tests"] for t in self.plans[0]["tasks"]], [["py:a.T.x"], ["py:b.T.y"]])
         self.assertIn(("tests", "flaky", "add", "py:f1", "py:f2", "--passed", HEAD, "--source",
@@ -432,6 +438,7 @@ class TestsRepairTests(TestCase):
         self.task["fields"].update(tests=["py:a"], request=5)
         self.req = {"id": 5, "state": "done", "commit": HEAD, "tests": ["py:a"], "results": {"py:a": "passed"},
                     "error": None, "waits": None, "explicit": True, "tests_api": 3, "report_version": 1}
+        self.selected()
         self.head = NEW  # dev advanced while ARC ran
         self.assertEqual(self.repair.prepare({"task": self.task}), {"wait": "ARC request 6 queued"})
         self.assertIn(("field", "12", "request", "--remove"), self.calls)
@@ -678,13 +685,36 @@ class TestsRepairTests(TestCase):
         self.assertFalse([e for e in self.echoed if e[:3] == ("tests", "flaky", "add")])
         self.assertFalse([e for e in self.echoed if e[:3] == ("tests", "perma", "clear")])
 
-    def test_a_stored_request_for_another_selection_is_refused(self):
-        self.task["fields"]["tests"] = ["py:f1"]
-        self.req = {"id": 5, "state": "done", "commit": HEAD, "tests": ["py:other"], "results": {"py:other": "passed"},
-                    "error": None, "waits": None, "explicit": True, "tests_api": 3, "report_version": 1}
-        out = self.repair.prepare({"task": self.task})
-        self.assertIn("not for this task's current reds", out["block"])
-        self.assertNotIn("request", self.task["fields"])
+    def test_a_stored_request_not_of_the_task_s_selection_now_is_never_used_and_the_source_now_is_asked(self):
+        """A request is the task's only as it was selected: its number with its tests, from the source as it is."""
+        self.task["fields"]["tests"] = ["py:a"]
+        self.arc(**{"py:a": "failed"})
+        self.task["fields"]["tests"] = ["py:a", "py:b"]  # the source edited while the request waited
+        self.assertEqual(self.prepare(), {"wait": "ARC request 6 queued"})
+        self.assertEqual((self.req["tests"], self.task["fields"]["request"]), (["py:a", "py:b"], 6))
+        self.assertEqual(self.task["fields"]["request_selection"],
+                         {"request": 6, "given": ["py:a", "py:b"], "tests": ["py:a", "py:b"]})
+        self.req = {**self.req, "tests": ["py:other"], "state": "done", "results": {"py:other": "passed"},
+                    "report_version": 1}  # ARC lost request 6 and gave its number to another
+        self.assertEqual(self.prepare(), {"wait": "ARC request 7 queued"})
+        self.assertEqual(self.req["tests"], ["py:a", "py:b"])
+        del self.task["fields"]["request_selection"]  # a request saved before the selection was kept
+        self.assertEqual(self.prepare(), {"wait": "ARC request 8 queued"})
+        self.assertEqual(self.task["fields"]["request_selection"]["request"], 8)
+        self.assertEqual(self.prepare(), {"wait": "ARC request 8 queued"})  # now it is the task's: waited for
+        self.assertFalse([c for c in self.calls if c[0] == "move"])  # never blocked for it
+
+    def test_a_source_edited_before_the_session_restarts_actualization(self):
+        self.task["fields"]["tests"] = ["py:a"]
+        self.arc(**{"py:a": "failed"})
+        self.files = {"py:a": "tests/a.py"}
+        self.task["fields"]["tests"] = ["py:a", "py:b"]
+        self.repair.run(12)
+        self.assertEqual(self.plans, [])  # py:b was never run: nothing planned from the old selection
+        self.assertIn(("field", "12", "request", "--remove"), self.calls)
+        self.assertIn(("field", "12", "request_selection", "--remove"), self.calls)
+        self.assertIn(("move", "12", "open"), self.calls)
+        self.assertIn("the task's reds changed since ARC request 5 was selected: actualizing again.", self.result())
 
     def test_a_null_or_badly_shaped_tests_field_is_refused(self):
         for bad in (None, "py:f1", ["py:f1", ""], ["py:f1", "py:f2\npy:f3"], [" py:f1"]):
@@ -770,8 +800,8 @@ class TestsRepairTests(TestCase):
                        "--explicit", "--budget", "auto", "--json"), self.echoed)
 
     def test_a_request_without_the_reds_busy_when_it_was_made_is_still_the_task_s_on_the_next_prepare(self):
-        """The request holds the reds less the busy ones: one of the source, never refused for the one left out;
-        a request with a test not of the source is."""
+        """The request holds the reds less the busy ones, as selected: never refused for the one left out; one whose
+        tests are not the ones selected is not the task's and the source is asked anew."""
         del self.task["fields"]["request"]
         self.works = [{"status": "work", "fields": {"repair_tests": ["py:x"]}}]
         self.task["fields"]["tests"] = ["py:x", "py:y"]
@@ -781,8 +811,8 @@ class TestsRepairTests(TestCase):
         self.assertEqual(self.prepare(), {"wait": "ARC request 5 queued"})
         self.assertEqual(len([e for e in self.echoed if e[:2] == ("arc", "request")]), 1)
         self.req["tests"] = ["py:y", "py:z"]
-        self.assertEqual(self.prepare(), {"block": "ARC request 5 is not for this task's reds (its tests are not of "
-                                                   "the task's source)"})
+        self.assertEqual(self.prepare(), {"wait": "ARC request 6 queued"})
+        self.assertEqual(self.req["tests"], ["py:x", "py:y"])  # py:x is not busy now
 
     def test_a_large_given_batch_travels_in_a_file_not_on_the_command_line(self):
         del self.task["fields"]["request"]
@@ -804,6 +834,7 @@ class TestsRepairTests(TestCase):
         self.perma_file = json.dumps({"py:a": {}})
         self.req = {"id": 5, "state": "queued", "commit": HEAD, "tests": ["py:a"], "results": {}, "error": None,
                     "waits": "no slot tagged ARC", "explicit": True, "tests_api": 3}
+        self.selected()
         self.assertEqual(self.prepare(), {"wait": "ARC request 5 queued: no slot tagged ARC"})
         self.assertNotIn("request", [a[1] for a in self.echoed if a[0] == "arc"])  # the same request, not a new one
 
@@ -811,6 +842,7 @@ class TestsRepairTests(TestCase):
         self.task["fields"]["tests"] = ["py:a"]  # given reds: opened again it has something to ask
         self.req = {"id": 5, "state": "done", "commit": HEAD, "tests": ["py:a"], "results": {}, "waits": None,
                     "error": "the run was lost 3 times", "explicit": True, "tests_api": 3}
+        self.selected()
         self.assertEqual(self.prepare(), {"block": f"ARC request 5 at {HEAD[:10]}: the run was lost 3 times"})
         self.assertIn(("field", "12", "request", "--remove"), self.calls)
         self.assertEqual(self.prepare(), {"wait": "ARC request 6 queued"})  # the stored field went; a new request

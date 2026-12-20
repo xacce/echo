@@ -27,17 +27,23 @@ While the project setting `sweep` is off the service does nothing. On, it runs o
   (BACKOFF, doubled, at most MAX_BACKOFF), as long as it takes: the sweep never moves to another commit with work
   left. While a job waits for its retry the next ready one goes. A job that failed TRIES times or more is `blocked`:
   the summaries say so with its error and its next try, and `tests-repair sweep --give-up` gives the blocked jobs of
-  the current sweep up: a blocked batch's tests left become `unresolved` (never ran, never red), a blocked listing
-  ends the sweep with no test;
+  the current sweep up (the intent names them; the service, which wakes for it, marks them `give_up`): a marked job
+  is never asked again, but its request in flight (or one asked under its key before a stop) is waited for and
+  settled first, so a red it finds is kept and no other request starts beside it; then what is still left of a
+  batch becomes `unresolved` (never ran, never red), a listing left gives the sweep no test;
+- the rows a listing gave are dropped from ARC (`arc rows N --drop`) once the tests taken from them are saved: the
+  listing's `dropped` is False until then, so a stop in between drops them at the next round;
 - end, when every batch is done: the reds (failed, too-slow, timeout; missing, skipped and unresolved are not) go to
   one tests-repair task, fields `tests` (the reds), `commit` (the sweep's), `work_model_tag` high, released at once:
   the runner takes it, and it runs the reds again at the dev branch's head before it plans anything. No red: no task.
-  Then the next sweep, at the dev branch's head then; a sweep that ran nothing waits IDLE seconds first.
+  Then the next sweep, at the dev branch's head then; a sweep that ran nothing waits IDLE seconds first. The tests
+  a sweep left unresolved (`skip`) are left out of the next selection only: a later one takes them again, so a test
+  that could not be run at one commit is not shut out for good.
 
 State: the clone's store tests-repair:sweep, sweep.json {next (the next sweep's number), current, last (the last
-finished sweep)}; a sweep {id, token, commit, started, ended, listing (a job), tests (None while not listed), batches
+finished sweep), skip (its unresolved tests, until the next selection)}; a sweep {id, token, commit, started, ended, listing (a job), tests (None while not listed), batches
 [a job with its tests], results {ID: outcome}, unresolved {ID: why}, gave_up, reds, task, task_state, task_error};
-a job {attempt, asked, request, retry, errors, done, ended}. The service is its only writer (`--give-up` writes an
+a job {attempt, asked, request, retry, errors, give_up, done, ended} (the listing: and dropped). The service is its only writer (`--give-up` writes an
 intent, give-up.json, the service applies). Each change is saved before the next step, and every effect outside is
 idempotent by a key, so a runner stopped at any point (its `arc request` or `tasks add` process may outlive it)
 resumes the same sweep (same commit, the jobs left) and never makes a thing twice:
@@ -64,10 +70,11 @@ from . import repair
 
 STORE = "sweep"  # unit.json data: the clone's
 FILE = "sweep.json"
-GIVE_UP = "give-up.json"  # `sweep --give-up`'s intent: {token, at}
+GIVE_UP = "give-up.json"  # `sweep --give-up`'s intent: {token, jobs (their names), at}
 SERVE = "serve"  # the store's key the running service holds
 SIZE = 300  # the setting sweep_size's default
 POLL = 30.0  # seconds: the request in flight is not done yet, or a round failed
+WAKE = 5.0  # seconds: how often a waiting service looks for a give-up intent
 IDLE = 600.0  # seconds: nothing to sweep, the last sweep ran nothing, or the handover is refused
 OFF = 3600.0  # seconds: the setting sweep is off
 BATCH = 180.0  # seconds of the tests' measured time a batch holds (whole groups; at least one)
@@ -124,8 +131,8 @@ def write(api, state: dict) -> None:
 
 
 def job(**more) -> dict:
-    return {"attempt": 0, "asked": None, "request": None, "retry": None, "errors": [], "done": False, "ended": None,
-            **more}
+    return {"attempt": 0, "asked": None, "request": None, "retry": None, "errors": [], "give_up": None, "done": False,
+            "ended": None, **more}
 
 
 def jobs(sweep: dict) -> list[dict]:
@@ -147,9 +154,13 @@ def in_flight(sweep: dict) -> dict | None:
 
 
 def ready(sweep: dict, at: datetime) -> dict | None:
-    """The job to step now: the one in flight, else the first not done whose retry is due."""
-    return in_flight(sweep) or next((j for j in jobs(sweep) if not j["done"] and (stamp(j["retry"]) or at) <= at),
-                                    None)
+    """The job to step now: the one in flight, else the first not done that is given up or whose retry is due."""
+    return in_flight(sweep) or next((j for j in jobs(sweep) if not j["done"]
+                                     and (j.get("give_up") or (stamp(j["retry"]) or at) <= at)), None)
+
+
+def job_named(sweep: dict, name: str) -> dict | None:
+    return next((j for j in [sweep["listing"]] + sweep["batches"] if name_of(sweep, j) == name), None)
 
 
 def blocked(sweep: dict) -> list[dict]:
@@ -172,12 +183,12 @@ def start(api, state: dict) -> dict:
 
 def in_hand(state: dict) -> set[str]:
     """The tests a repair has in hand (given to a work task still going, or to a tests-repair task not finished) and
-    the ones the last sweep gave up."""
+    the ones the last sweep left unresolved (`skip`: this selection only)."""
     held = repair.taken()
     for t in repair.flow.tasks("list", "--type", repair.TYPE) or []:
         if t["status"] not in repair.flow.GONE:
             held |= {i for i in (t["fields"].get("tests") or []) if isinstance(i, str)}
-    return held | set((state.get("last") or {}).get("unresolved") or {})
+    return held | set(state.get("skip") or [])
 
 
 def last_at(row: dict) -> str:
@@ -237,6 +248,8 @@ def take(api, state: dict, sweep: dict, rows: list) -> None:
     rows = stalest(rows, int(api.settings.get("sweep_size", SIZE)), in_hand(state))
     sweep["tests"] = [r["id"] for r in rows]
     sweep["batches"] = plan(rows, limits())
+    sweep["listing"]["dropped"] = False  # its rows are ARC's to remove once this is saved
+    state["skip"] = []  # the last sweep's unresolved were left out of this selection: the next one may take them
 
 
 # --- a job's request ---
@@ -323,6 +336,32 @@ def listing_of(req: dict) -> tuple[list | None, str | None]:
     return rows, None
 
 
+def drop_listing(api, state: dict, sweep: dict) -> None:
+    """The listing's rows, saved as the sweep's tests, are removed from ARC (`arc rows N --drop`); a request that is
+    no longer the listing's (gone, or its number another's) has none of ours to remove."""
+    lst = sweep["listing"]
+    req = arc_json("show", str(lst["request"]))
+    if req is not None and ours(sweep, lst, req):
+        arc_json("rows", str(lst["request"]), "--drop")
+    lst["dropped"] = True
+    write(api, state)
+
+
+def waive(sweep: dict, j: dict, why: str | None = None) -> None:
+    """A job given up: what it still has left is unresolved (a batch) or no test (the listing); WHY: what its request
+    just read left, else its last error."""
+    tries = j["attempt"] + (1 if why is not None else 0)
+    reason = f"given up after {tries} tries: {why or (j['errors'][-1] if j['errors'] else 'no outcome')}"
+    if j is sweep["listing"]:
+        sweep.update(tests=[], batches=[], gave_up=reason)
+    else:
+        sweep["unresolved"].update({t: reason for t in outstanding(sweep, j)})
+    if why is not None:
+        j["errors"] = (j["errors"] + [why])[-TRIES:]
+        j["attempt"] = tries
+    j.update(asked=None, retry=None, done=True, ended=iso(now()))
+
+
 def failed(j: dict, why: str) -> None:
     """The job is asked again later: its error kept, the next attempt after its backoff."""
     j["errors"] = (j["errors"] + [why])[-TRIES:]
@@ -333,12 +372,22 @@ def failed(j: dict, why: str) -> None:
 
 def step(api, state: dict, sweep: dict) -> float | None:
     """One step of the job to step now: the seconds to wait before the next one; None when every job is done."""
+    if sweep["listing"].get("dropped") is False:
+        drop_listing(api, state, sweep)
     if sweep["tests"] is not None and all(j["done"] for j in sweep["batches"]):
         return None
     at = now()
     j = ready(sweep, at)
     if j is None:  # every job left waits for its retry
         return max(0.0, min((stamp(x["retry"]) - at).total_seconds() for x in jobs(sweep) if not x["done"]))
+    if j["request"] is None and j.get("give_up"):  # never asked again; one asked before a stop is still read
+        req = arc_json("show", "--key", j["asked"]) if j["asked"] else None
+        if req is None:
+            waive(sweep, j)
+            write(api, state)
+            return 0.0
+        j["request"] = int(req["id"])
+        write(api, state)
     if j["request"] is None:
         j.update(asked=key_of(sweep, j), retry=None)
         write(api, state)  # the intent first: after a stop this job is asked again (its key), never another one
@@ -360,6 +409,8 @@ def step(api, state: dict, sweep: dict) -> float | None:
         sweep["results"].update(said)
     if why is None:
         j.update(asked=None, done=True, ended=iso(now()))
+    elif j.get("give_up"):
+        waive(sweep, j, why)
     else:
         failed(j, why)
     write(api, state)
@@ -367,8 +418,9 @@ def step(api, state: dict, sweep: dict) -> float | None:
 
 
 def give_up(api, state: dict) -> None:
-    """Apply `sweep --give-up` (its intent file) to the sweep it was given for: a blocked batch's tests left become
-    unresolved and it is done; a blocked listing ends the sweep with no test."""
+    """Apply `sweep --give-up` (its intent file) to the sweep it was given for: the jobs it names are marked
+    `give_up` (step then settles a request of theirs in flight and waives what is left), saved before the intent is
+    removed."""
     p = store(api).path / GIVE_UP
     try:
         intent = json.loads(p.read_text(encoding="utf-8"))
@@ -378,13 +430,10 @@ def give_up(api, state: dict) -> None:
         intent = None
     sweep = state.get("current")
     if sweep and isinstance(intent, dict) and intent.get("token") == sweep["token"]:
-        for j in blocked(sweep):
-            why = f"given up after {j['attempt']} tries: {j['errors'][-1] if j['errors'] else 'no outcome'}"
-            if j is sweep["listing"]:
-                sweep.update(tests=[], batches=[], gave_up=why)
-            else:
-                sweep["unresolved"].update({t: why for t in outstanding(sweep, j)})
-            j.update(done=True, ended=iso(now()))
+        for name in intent.get("jobs") or []:
+            j = job_named(sweep, str(name))
+            if j is not None and not j["done"] and not j.get("give_up"):
+                j["give_up"] = str(intent.get("at") or iso(now()))
         write(api, state)
     p.unlink()
 
@@ -453,7 +502,7 @@ def hand_over(api, state: dict, sweep: dict) -> bool:
             return False
         sweep["task_error"] = None
     sweep["ended"] = iso(now())
-    state.update(last=sweep, current=None)
+    state.update(last=sweep, current=None, skip=sorted(sweep.get("unresolved") or {}))
     write(api, state)
     return True
 
@@ -477,6 +526,13 @@ def round_(api) -> float:
     return 0.0 if tally(sweep)["ran"] else IDLE
 
 
+def pause(api, wait: float) -> None:
+    """Wait WAIT seconds, or less: a give-up intent written meanwhile is applied at once (looked for every WAKE)."""
+    end = time.monotonic() + wait
+    while (left := end - time.monotonic()) > 0 and not (store(api).path / GIVE_UP).exists():
+        time.sleep(min(left, WAKE))
+
+
 def serve(api) -> int:
     """`tests-repair serve`: the runner service."""
     if not api.settings.get("sweep"):
@@ -492,8 +548,7 @@ def serve(api) -> int:
                 except (echo_api.EchoError, repair.flow.FlowError, OSError) as e:
                     print(f"tests-repair sweep: {e}", flush=True)
                     wait = POLL
-                if wait:
-                    time.sleep(wait)
+                pause(api, wait)
     except echo_api.Busy:
         print("tests-repair sweep: another one runs in this clone", flush=True)
         return 1
@@ -508,10 +563,12 @@ def ask_give_up(api) -> str:
     if not stuck:
         raise SweepError(f"nothing is blocked: a job is blocked once it failed {TRIES} times (`tests-repair sweep` "
                          "says so)")
-    store(api).write(GIVE_UP, json.dumps({"token": cur["token"], "at": iso(now())}))
+    store(api).write(GIVE_UP, json.dumps({"token": cur["token"], "jobs": [name_of(cur, j) for j in stuck],
+                                          "at": iso(now())}))
     what = ("its listing" if cur["tests"] is None
             else f"{sum(len(outstanding(cur, j)) for j in stuck)} test(s) of {len(stuck)} blocked batch(es)")
-    return f"sweep #{cur['id']}: {what} given up at the service's next round"
+    return (f"sweep #{cur['id']}: {what} given up at the service's next round (a request of theirs in flight is "
+            "read first)")
 
 
 def view(api) -> dict:
@@ -525,7 +582,8 @@ def view(api) -> dict:
         req = arc_json("show", str(j["request"])) or {}
         waiting = {"id": j["request"], "state": req.get("state", "gone"), "waits": req.get("waits")}
     stuck = [{"job": name_of(cur, b), "tries": b["attempt"], "retry": b["retry"],
-              "error": b["errors"][-1] if b["errors"] else None} for b in (blocked(cur) if cur else [])]
+              "error": b["errors"][-1] if b["errors"] else None, "giving_up": bool(b.get("give_up"))}
+             for b in (blocked(cur) if cur else [])]
     return {"on": bool(api.settings.get("sweep")), "current": cur, "waiting": waiting, "blocked": stuck,
             "last": state.get("last")}
 
@@ -564,7 +622,8 @@ def text(v: dict) -> str:
                 name = name_of(cur, j)
                 lines.append(f"  {'the listing' if name == 'list' else 'batch ' + name[1:]} "
                              f"{'blocked' if name in stuck else 'failed'} after {j['attempt']} tries, "
-                             + (f"next at {j['retry']}" if j["retry"] else "asked again")
+                             + ("given up once its request is read" if j.get("give_up")
+                                else f"next at {j['retry']}" if j["retry"] else "asked again")
                              + f": {j['errors'][-1]}")
         if stuck:
             lines.append("  `tests-repair sweep --give-up` gives the blocked ones up (their tests unresolved)")

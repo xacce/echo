@@ -1,23 +1,27 @@
 """ARC (auto revert check): runs given tests at a given commit on the slots tagged ARC and says, per test, whether it
 passed. It knows nothing of who asks or why.
 
-Requests: the clone's store arc:requests (every worktree sees them), N.json {id, commit, tests, build, state
-(queued, starting, running, done), made, tries, slot, path, started, ended, results {ID: passed | failed | too-slow |
-timeout | missing}, error, waits, log}; N.log the run's output. `build`: the set the requester ran on (a chain's):
-the tests run on it.
+Requests: the clone's store arc:requests (every worktree sees them), N.json {id, commit, tests, build, background,
+state (queued, starting, running, done), made, tries, slot, path, started, ended, results {ID: passed | failed |
+too-slow | timeout | missing}, error, waits, log}; N.log the run's output. `build`: the set the requester ran on (a
+chain's): the tests run on it. `background` (a request without the key is not): a sweep's tests, which yield to every
+other request.
 
 serve (a runner service, runner:services) holds the store's key `serve` while it runs: one at a time. Each round
 (`tick`): a request whose run is gone is freed and queued again, TRIES times at most, then an error; then the queued
-ones in order go onto free slots tagged ARC (slots' `borrow` at the commit); the oldest that gets none waits and
-`waits` says why (no slot tagged ARC: the slots setting `tags` gives them). A started run is a detached `arc exec N`:
+foreground ones in order go onto free slots tagged ARC (slots' `borrow` at the commit); the oldest that gets none waits
+and `waits` says why (no slot tagged ARC: the slots setting `tags` gives them). A background request starts only when
+no foreground one is left queued, so a foreground request that waits for a slot is never passed by one; it is then
+the same, in order, among the background ones. A background run is never preempted or killed: a foreground request
+waits for the slot it frees. A started run is a detached `arc exec N`:
 it holds the store's key `run-N` while it runs, so a running request whose key is free lost its run; one still
 starting after LOST seconds never got it. The run is `tests run --id ...` for the slot's worktree on the request's
-set, with ECHO_SLOT_TAG=ARC (its parallel slots are ARC ones too) and without ECHO_TESTS_NOT (the ids are the
-selection); a test it names on a `RESULT: ID` line (failed, too-slow, timeout, missing) has that result, every other
+set, with ECHO_SLOT_TAG=ARC (its parallel slots are ARC ones too; a background run takes none: `--parallel 0`, so
+it never holds more than its one slot) and without ECHO_TESTS_NOT (the ids are the selection); a test it names on a `RESULT: ID` line (failed, too-slow, timeout, missing) has that result, every other
 one passed; a run that fails naming none of them is the request's error. The slot is freed at the end.
 
 Task type `arc` (agent tag arc): fields `tests` (ids), `commit`, `callback` (a command `[unit, command,
-args...]`). Its prepare queues the request (field `request`) and answers `wait` while it is not done; bad fields or a
+args...]`). Its prepare queues the request (field `request`; a foreground one) and answers `wait` while it is not done; bad fields or a
 commit that is none answer `block`. Then a script agent runs (`arc show N`: the request into the run's log) and the
 finish hands the results to the callback, JSON {task, request} on stdin: it passes, its output and the summary are the
 task's result and the task is done; it fails, or the request has an error, the task is blocked (the callback is not
@@ -44,6 +48,7 @@ POLL = 5
 TAIL = 3000
 BAD = re.compile(r"^(failed|too-slow|timeout|missing): (\S*:\S+)", re.M)
 NOT_ENV = "ECHO_TESTS_NOT"
+FIRST = "a foreground request goes first"
 FIELDS = ("an arc task needs the fields tests (a list of ids), commit and callback (a command [unit, command, "
           "args...])")
 
@@ -88,8 +93,9 @@ def numbers(api) -> list[int]:
     return sorted(int(p.stem) for p in store(api).path.glob("*.json") if p.stem.isdigit())
 
 
-def request(api, commit: str, tests: list[str]) -> int:
-    """Queues a run of `tests` at `commit` on this set; its number."""
+def request(api, commit: str, tests: list[str], background: bool = False) -> int:
+    """Queues a run of `tests` at `commit` on this set; its number. background: it yields to every other request
+    (serve starts it only when no foreground one is queued) and its run borrows no parallel slots."""
     tests = list(dict.fromkeys(t for t in tests if t))
     if not tests:
         raise ArcError("a request needs at least one test id")
@@ -98,10 +104,19 @@ def request(api, commit: str, tests: list[str]) -> int:
         raise ArcError(f"no such commit: {commit}")
     with store(api).lock():
         n = max(numbers(api), default=0) + 1
-        save(api, {"id": n, "commit": sha, "tests": tests, "build": str(api.set.path), "state": "queued",
+        save(api, {"id": n, "commit": sha, "tests": tests, "build": str(api.set.path), "background": bool(background), "state": "queued",
                    "made": now(), "tries": 0, "slot": None, "path": None, "started": None, "ended": None,
                    "results": {}, "error": None, "waits": None, "log": None})
     return n
+
+
+def is_background(req: dict) -> bool:
+    return bool(req.get("background"))
+
+
+def is_background(req: dict) -> bool:
+    """A request without the key (made before it) is a foreground one."""
+    return bool(req.get("background"))
 
 
 def summary(req: dict) -> str:
@@ -163,26 +178,45 @@ def start_run(api, n: int) -> None:
         print(f"arc: request {n}: {warning}")
 
 
-def tick(api) -> None:
-    """One round of serve: lost runs back in the queue, then the queued requests onto free ARC slots, in order."""
-    for n in numbers(api):
-        req = load(api, n)
-        if req and req["state"] in ("starting", "running"):
-            lost(api, n)
-    for n in numbers(api):
-        req = load(api, n)
-        if not req or req["state"] != "queued":
-            continue
+def waiting(api, n: int, why: str) -> None:
+    """Request N waits, for `why`."""
+    req = load(api, n)
+    if req is not None and req["waits"] != why:
+        with changing(api, n) as req:
+            req["waits"] = why
+
+
+def start(api, queue: list[dict]) -> bool:
+    """The requests of `queue`, in order, onto free ARC slots. False when the oldest of them got none (it waits and
+    says why): the ones behind it do not pass it."""
+    for req in queue:
+        n = req["id"]
         try:
             path = borrow(api, n, req["commit"])
         except echo_api.EchoError as e:
-            with changing(api, n) as req:
-                req["waits"] = str(e)
-            return  # the oldest waits first
+            waiting(api, n, str(e))
+            return False
         slot = int(path.name)
         with changing(api, n) as req:
             req.update(state="starting", slot=slot, path=str(path), started=now(), waits=None)
         start_run(api, n)
+    return True
+
+
+def tick(api) -> None:
+    """One round of serve: lost runs back in the queue, then the queued foreground requests onto free ARC slots, in
+    order; the queued background ones, in order, only when no foreground one is left queued."""
+    for n in numbers(api):
+        req = load(api, n)
+        if req and req["state"] in ("starting", "running"):
+            lost(api, n)
+    queued = [r for n in numbers(api) if (r := load(api, n)) and r["state"] == "queued"]
+    background = [r for r in queued if is_background(r)]
+    if not start(api, [r for r in queued if not is_background(r)]):
+        for r in background:  # the foreground one that waits for a slot keeps it
+            waiting(api, r["id"], FIRST)
+        return
+    start(api, background)
 
 
 def serve(api) -> int:
@@ -222,7 +256,9 @@ def execute(api, n: int) -> int:
         error, results = None, {}
         try:
             env = {k: v for k, v in api.env(req["build"]).items() if k not in (SCOPE_ENV, RUN_ENV, NOT_ENV)}
-            r = api.run("tests", "run", [a for t in req["tests"] for a in ("--id", t)], build=req["build"], root=req["path"],
+            alone = ["--parallel", "0"] if is_background(req) else []  # a background run holds its one slot only
+            ids = [a for t in req["tests"] for a in ("--id", t)]
+            r = api.run("tests", "run", [*alone, *ids], build=req["build"], root=req["path"],
                         env={**env, "ECHO_SLOT_TAG": TAG}, capture_output=True, text=True, encoding="utf-8",
                         errors="replace")
             out = r.stdout + r.stderr

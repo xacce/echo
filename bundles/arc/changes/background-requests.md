@@ -1,0 +1,2 @@
+bump: minor
+`arc request --background` (module: `request(api, commit, tests, background=False)`) queues a background request, as `arc list` and `arc show` say: serve starts it only when no foreground request is queued (a foreground one that waits for a slot is never passed by it), never preempts it once running, and its run borrows no parallel slots (`tests run --parallel 0`), so it holds one ARC slot at most. Foreground requests keep their order; the arc task type and the matt-flow callback make foreground ones. Needs tests api 2.

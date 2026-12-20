@@ -175,7 +175,7 @@ class GroupTests(unittest.TestCase):
     def test_a_group_that_dominates_the_run_does_not_take_slots_it_cannot_use(self):
         asked = []
         runs = types.SimpleNamespace(by_test={}, by_group={})
-        run = types.SimpleNamespace(limits=engine.LIMITS, over=threading.Event(),
+        run = types.SimpleNamespace(limits=engine.LIMITS, over=threading.Event(), parallel=None,
                                     call=lambda folder, adapter, ts: ({t.id: {"result": "passed"} for t in ts}, {}))
         big = engine.Test("fake:big", "fake", "f.fake", frozenset(), engine.Speed("very-slow", 100.0, 5),
                           "G")  # 150s: its group dominates
@@ -183,6 +183,18 @@ class GroupTests(unittest.TestCase):
         with mock.patch.multiple(engine, borrow=lambda n: asked.append(n) or [], settings=lambda: {"parallel": 4}):
             engine.execute([big, *small], runs, run, clean=True)
         self.assertEqual(asked, [1])  # one more part holds all the small ones; four slots would only wait
+
+    def test_the_runs_own_cap_replaces_the_setting_parallel(self):
+        asked = []
+        runs = types.SimpleNamespace(by_test={}, by_group={})
+        run = types.SimpleNamespace(limits=engine.LIMITS, over=threading.Event(), parallel=0,
+                                    call=lambda folder, adapter, ts: ({t.id: {"result": "passed"} for t in ts}, {}))
+        todo = [make(f"s{i}", f"G{i}") for i in range(40)]  # 60s in 40 groups: worth slots by the setting
+        with mock.patch.multiple(engine, borrow=lambda n: asked.append(n) or [], settings=lambda: {"parallel": 4}):
+            engine.execute(todo, runs, run, clean=True)
+            run.parallel = None
+            engine.execute(todo, runs, run, clean=True)
+        self.assertEqual(asked, [0, 4])  # --parallel 0: none; no cap of its own: the setting's four
 
 
 class AdapterCallTests(unittest.TestCase):

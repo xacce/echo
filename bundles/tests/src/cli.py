@@ -30,6 +30,7 @@ def parser() -> argparse.ArgumentParser:
             s.add_argument("--force", action="store_true")
             s.add_argument("--budget", type=float)
             s.add_argument("--fill", action="store_true")
+            s.add_argument("--parallel", type=int, help="the most slots the run borrows (0: none); default: the setting")
     s = sub.add_parser("merged")
     s.add_argument("branch")
     s.add_argument("--into", required=True)
@@ -66,6 +67,8 @@ def main(api, argv: list[str]) -> int:
         p.error(f"perma {args.action} needs the ids")
     if args.cmd == "perma" and args.action == "add" and not args.why:
         p.error("perma add needs --why: where the test failed and why it is no one's now")
+    if args.cmd == "run" and args.parallel is not None and args.parallel < 0:
+        p.error("--parallel is 0 or more: the most slots the run borrows")
     if args.cmd == "run" and args.fill and args.budget is None:
         p.error("--fill needs --budget: the filler fills the time the budget has left")
     engine.bind(api)
@@ -105,7 +108,8 @@ def run(args, argv: list[str]) -> int:
         return e.cmd_groups(c.tests, c.runs, args.all)
     if args.cmd == "run":
         return e.cmd_run(c.tests, c.runs, args.force, args.budget,
-                         e.filler_pool(c.everything, c.tests, c.perma) if args.fill else None)
+                         e.filler_pool(c.everything, c.tests, c.perma) if args.fill else None,
+                         parallel=args.parallel)
     return e.cmd_check(c.tests, c.runs, argv[1:])
 
 

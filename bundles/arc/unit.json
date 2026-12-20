@@ -1,8 +1,8 @@
 {
  "name": "arc",
  "description": "ARC (auto revert check), matt-flow's ARC unit: runs given tests at a given commit on the slots tagged ARC, each test passed or not; an arc task waits for it and hands the results to a callback.",
- "api": 2,
- "requires": {"catalog": ">=1", "matt-flow": ">=2", "runner": ">=3", "slots": ">=1", "tasks": ">=2", "tests": ">=1"},
+ "api": 3,
+ "requires": {"catalog": ">=1", "matt-flow": ">=2", "runner": ">=3", "slots": ">=1", "tasks": ">=2", "tests": ">=2"},
  "commands": {"session": "cli:session", "request": "cli:request", "show": "cli:show", "list": "cli:list_", "serve": "cli:serve",
               "tick": "cli:tick", "exec": "cli:exec_", "step": "cli:step"},
  "contrib": {

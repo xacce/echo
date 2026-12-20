@@ -119,6 +119,80 @@ class ArcTests(TestCase):
         arc_.tick(self.api)
         self.assertEqual((self.req(2)["state"], self.req(2)["slot"]), ("starting", 2))
 
+    # --- background requests ---
+
+    def test_a_background_request_says_so_in_the_cli_and_a_plain_one_does_not(self):
+        self.assertEqual(self.echo("arc", "request", "--commit", "HEAD", "--id", "fake:t1", "--background"), "1")
+        self.assertEqual(self.echo("arc", "request", "--commit", "HEAD", "--id", "fake:t2"), "2")
+        self.assertEqual(arc_.request(self.api, "HEAD", ["fake:t3"], background=True), 3)
+        self.assertEqual([self.req(n)["background"] for n in (1, 2, 3)], [True, False, True])
+        self.assertTrue(json.loads(self.echo("arc", "show", "1"))["background"])
+        self.assertFalse(json.loads(self.echo("arc", "show", "2"))["background"])
+        listed = self.echo("arc", "list").splitlines()
+        self.assertEqual(["background" in line for line in listed], [True, False, True])  # newest first
+        self.assertFalse(arc_.is_background({"id": 4}))  # a request made before the key is a foreground one
+
+    def test_a_background_request_waits_while_any_other_request_is_queued(self):
+        self.init_slots()
+        arc_.request(self.api, "HEAD", ["fake:t1"], background=True)
+        arc_.request(self.api, "HEAD", ["fake:t2"])
+        arc_.request(self.api, "HEAD", ["fake:t3"], background=True)
+        arc_.tick(self.api)
+        self.assertEqual(self.started, [2])  # the foreground one passes the older background ones
+        self.assertEqual([self.req(n)["state"] for n in (1, 2, 3)], ["queued", "starting", "queued"])
+        self.finish(2)
+        arc_.tick(self.api)  # no foreground one is queued any more: the oldest background one starts, in order
+        self.assertEqual(self.started, [2, 1])
+        self.assertEqual([self.req(n)["state"] for n in (1, 3)], ["starting", "queued"])
+        self.assertIn("all slots of the tag ARC are taken", self.req(3)["waits"])
+
+    def finish(self, n: int) -> None:
+        """Request N's run ended: done, its slot free."""
+        arc_.free(self.api, self.req(n)["slot"])
+        self.put(n, state="done", slot=None, path=None)
+
+    def test_a_foreground_request_waiting_for_a_slot_is_never_passed_by_a_background_one(self):
+        self.init_slots()
+        arc_.request(self.api, "HEAD", ["fake:t1"], background=True)
+        arc_.tick(self.api)
+        self.put(1, state="running")  # a background run holds the one ARC slot
+        arc_.request(self.api, "HEAD", ["fake:t2"], background=True)
+        arc_.request(self.api, "HEAD", ["fake:t3"])
+        with arc_.store(self.api).lock(key="run-1"):  # its run is alive
+            arc_.tick(self.api)
+            arc_.tick(self.api)
+        self.assertEqual(self.started, [1])
+        self.assertEqual(self.req(1)["state"], "running")  # never preempted
+        self.assertIn("all slots of the tag ARC are taken", self.req(3)["waits"])
+        self.assertEqual((self.req(2)["state"], self.req(2)["waits"]), ("queued", arc_.FIRST))
+        self.finish(1)
+        arc_.tick(self.api)  # the slot it frees is the foreground request's, not the older background one's
+        self.assertEqual(self.started, [1, 3])
+        self.assertEqual((self.req(3)["state"], self.req(2)["state"]), ("starting", "queued"))
+
+    def test_a_background_request_starts_on_a_free_slot_when_no_other_request_waits(self):
+        self.init_slots()
+        arc_.request(self.api, "HEAD", ["fake:t1"], background=True)
+        arc_.tick(self.api)
+        self.assertEqual((self.started, self.req(1)["state"], self.req(1)["slot"]), ([1], "starting", 2))
+
+    def test_a_background_run_borrows_no_parallel_slots_and_a_foreground_one_may(self):
+        self.init_slots()
+        seen = []
+        real = self.api.run
+
+        def spy(unit, command, args, **kw):
+            seen.append((unit, command, list(args)))
+            return real(unit, command, args, **kw)
+        for background, ids in ((True, ["fake:t1"]), (False, ["fake:t2"])):
+            n = arc_.request(self.api, "HEAD", ids, background=background)
+            arc_.tick(self.api)
+            with mock.patch.object(self.api, "run", spy):
+                arc_.execute(self.api, n)
+            self.assertEqual(self.req(n)["state"], "done")
+        self.assertEqual(seen, [("tests", "run", ["--parallel", "0", "--id", "fake:t1"]),
+                                ("tests", "run", ["--id", "fake:t2"])])
+
     def test_only_a_result_line_naming_a_test_of_the_request_names_it(self):
         got = arc_.results_of(["fake:t1"], 1, "too-slow: over the limit\ntoo-slow: fake:t1 (9s > 5s)\nfailed: x:y\n")
         self.assertEqual(got, {"fake:t1": "too-slow"})
@@ -195,6 +269,7 @@ class ArcTests(TestCase):
         tid = self.add_task()
         self.assertEqual(self.step("prepare", tid), {"wait": "ARC request 1 queued"})
         self.assertEqual(self.task(tid)["fields"]["request"], 1)
+        self.assertFalse(self.req(1)["background"])  # a task's request is a foreground one
         self.put(1, waits="no slot has the tag ARC")
         self.assertEqual(self.step("prepare", tid), {"wait": "ARC request 1 queued: no slot has the tag ARC"})
         self.done_request(1, {"fake:t1": "passed", "fake:t2": "passed"})

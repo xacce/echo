@@ -163,6 +163,16 @@ class RunTests(TestsProject, TestCase):
         self.assertIn("slot 2: free", status)  # the borrowed slot is free again
         self.assertIn("busy", status)
 
+    def test_a_run_capped_to_no_slots_stays_in_its_folder(self):
+        self.local(configure={"slots": {"count": 2}})
+        self.commit("more.fake", "".join(f"t{i} group={'AB'[i // 3]}\n" for i in range(6)))
+        self.assertEqual(self.echo("slots", "init").returncode, 0)
+        r = self.run_tests("run", "--parallel", "0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("running in parallel", r.stdout)
+        self.assertEqual(sorted(" ".join(self.ran()).split()), sorted(["b1"] + [f"t{i}" for i in range(6)]))
+        self.assertEqual(self.run_tests("run", "--parallel", "-1").returncode, 2)
+
     def test_the_cost_of_a_group_is_printed_and_kept(self):
         self.commit("more.fake", "t1 group=G\nt2 group=G\nt3 group=H\nt4\n")
         self.assertIn("fake:t1  new (no time yet)  []  group G  never, 0 runs", self.run_tests("list").stdout)

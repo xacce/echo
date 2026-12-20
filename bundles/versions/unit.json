@@ -1,7 +1,7 @@
 {
  "name": "versions",
  "description": "The project's versions and where work stands: units in work, branches not in dev, dev's commits not in a version; the next version, made on the staging branch (tag, push, publish).",
- "api": 1,
+ "api": 2,
  "requires": {"pr": ">=1", "tasks": ">=1"},
  "exports": {"modules": ["versions", "status"]},
  "commands": {"status": "cli:status_", "next": "cli:next_", "make": "cli:make_", "publish": "cli:publish_"},

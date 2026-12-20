@@ -136,11 +136,12 @@ class TestsRepairTests(TestCase):
         self.assertEqual(self.calls[-1], ("move", "12", "done"))
 
     def test_a_red_that_passes_is_flaky_recorded_and_left_out_of_the_chain(self):
-        self.arc(**{"py:a.T.x": "failed", "py:f1": "passed", "py:f2": "passed"})
-        self.files = {"py:a.T.x": "tests/a.py", "py:f1": "tests/f.py", "py:f2": "tests/f.py"}
-        self.task["fields"].update(tests=["py:a.T.x", "py:f1", "py:f2"], commit=RED_AT)
+        self.arc(**{"py:a.T.x": "failed", "py:b.T.y": "failed", "py:f1": "passed", "py:f2": "passed"})
+        self.files = {"py:a.T.x": "tests/a.py", "py:b.T.y": "tests/b.py", "py:f1": "tests/f.py",
+                      "py:f2": "tests/f.py"}
+        self.task["fields"].update(tests=["py:a.T.x", "py:b.T.y", "py:f1", "py:f2"], commit=RED_AT)
         self.repair.run(12)
-        self.assertEqual([t["tests"] for t in self.plans[0]["tasks"]], [["py:a.T.x"]])
+        self.assertEqual([t["tests"] for t in self.plans[0]["tasks"]], [["py:a.T.x"], ["py:b.T.y"]])
         self.assertIn(("tests", "flaky", "add", "py:f1", "py:f2", "--passed", HEAD, "--source",
                        "tests-repair #12: a given list", "--red", RED_AT), self.echoed)
         self.assertIn(f"they were red at {RED_AT[:10]}", self.plans[0]["tasks"][0]["body"])
@@ -172,6 +173,8 @@ class TestsRepairTests(TestCase):
         self.repair.run(12)
         self.assertEqual(self.plans, [])
         self.assertNotIn("release", [c[0] for c in self.calls])
+        self.assertIn(("tests", "flaky", "add", "py:f1", "py:f2", "--passed", HEAD, "--source",
+                       "tests-repair #12: perma red"), self.echoed)
         (result,) = [c[3] for c in self.calls if c[:3] == ("section", "12", "result")]
         self.assertIn(f"No red test left at the dev branch's head {HEAD[:10]}: no chain.", result)
         self.assertIn("recorded in the tests journal): py:f1, py:f2.", result)
@@ -185,6 +188,7 @@ class TestsRepairTests(TestCase):
         self.files = {"py:a.T.x": "tests/a.py"}  # py:moved is no longer listed at the head the session starts from
         self.repair.run(12)
         self.assertEqual([t["tests"] for t in self.plans[0]["tasks"]], [["py:a.T.x"]])
+        self.assertFalse([e for e in self.echoed if e[:2] == ("tests", "flaky")])  # no flaky record
         (result,) = [c[3] for c in self.calls if c[:3] == ("section", "12", "result")]
         self.assertIn("Gone at the dev branch's head (left out): py:gone, py:moved.", result)
 
@@ -237,10 +241,18 @@ class TestsRepairTests(TestCase):
 
     def test_prepare_takes_the_given_tests_as_the_reds(self):
         del self.task["fields"]["request"]
+        self.perma_file = json.dumps({"py:perma": {}})  # the field tests are the reds: perma red is not read
         self.task["fields"]["tests"] = ["py:x", "py:y", "py:x"]
         self.prepare()
         self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:x", "--id", "py:y", "--json"), self.echoed)
         self.assertNotIn("show", [g[0] for g in self.gits])  # the perma red file is not read
+
+    def test_a_given_red_a_work_task_still_going_got_is_not_requested(self):
+        del self.task["fields"]["request"]
+        self.works = [{"status": "work", "fields": {"repair_tests": ["py:x"]}}]
+        self.task["fields"]["tests"] = ["py:x", "py:y"]
+        self.prepare()
+        self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:y", "--json"), self.echoed)
 
     def test_prepare_refuses_a_field_tests_that_is_no_list_of_ids(self):
         del self.task["fields"]["request"]
@@ -255,10 +267,15 @@ class TestsRepairTests(TestCase):
         self.assertNotIn("request", [a[1] for a in self.echoed if a[0] == "arc"])  # the same request, not a new one
 
     def test_a_request_error_blocks_and_opened_again_the_task_asks_anew(self):
+        self.task["fields"]["tests"] = ["py:a"]  # given reds: opened again it has something to ask
         self.req = {"id": 5, "state": "done", "commit": HEAD, "tests": ["py:a"], "results": {}, "waits": None,
                     "error": "the run was lost 3 times"}
         self.assertEqual(self.prepare(), {"block": f"ARC request 5 at {HEAD[:10]}: the run was lost 3 times"})
         self.assertIn(("field", "12", "request", "--remove"), self.calls)
+        del self.task["fields"]["request"]  # the field the block removed; the task is opened again
+        self.assertEqual(self.prepare(), {"wait": "ARC request 5 queued"})
+        self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:a", "--json"), self.echoed)
+        self.assertIn(("field", "12", "request", "5"), self.calls)
 
     def test_no_red_to_run_goes_on_without_a_request(self):
         del self.task["fields"]["request"]

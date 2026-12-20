@@ -103,7 +103,8 @@ class RunTests(TestsProject, TestCase):
         self.assertNotIn("fake:t2", r.stdout)
         self.assertIn("fake:t1: too-slow", self.run_tests("check").stdout)
 
-    def test_the_limit_grows_with_the_load(self):
+    def test_the_limit_grows_with_the_load_when_a_project_turns_accounting_on(self):
+        self.local(configure={"tests": {"load_cap": 5}})
         self.commit("more.fake", "t1\nt2\n")
         self.assertEqual(self.run_tests("run").returncode, 0)  # measured: fast
         self.commit("code.txt")
@@ -116,13 +117,29 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual((t1["result"], t1["load"], t1["multiplier"]),
                          ("passed", {"cpu": 0.5, "own": 0.5, "disk": 0.0}, 2.0))
 
-        self.local(configure={"tests": {"load_cap": 1}})
-        self.commit("more.fake", "t1\nt2\nt3\n")  # new: the very-slow limit
-        r = self.run_tests("run", "--id", "fake:t3", FAKE_SECONDS="t3=160", FAKE_LOAD="t3=0.5")
-        self.assertIn("too-slow: fake:t3 (160.0s > 150s)", r.stdout)  # load_cap 1: no scaling
-
         r = self.run_tests("run", "--force", "--id", "fake:t1", FAKE_NO_LOAD="1")
         self.assertIn("limits unscaled for 1 test(s): adapter fake reports no load per test", r.stdout)
+
+    def test_load_accounting_is_off_by_default(self):
+        self.commit("more.fake", "t1\nt2\n")
+        self.assertEqual(self.run_tests("run").returncode, 0)  # measured: fast
+        self.commit("code.txt")
+        r = self.run_tests("run", FAKE_SECONDS="t1=9.5,t2=10.5", FAKE_LOAD="t1=0.5,t2=0.5")  # too-slow over 5s
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("too-slow: fake:t1 (9.5s > 5s)", r.stdout)  # the load by others does not excuse it
+        self.assertIn("too-slow: fake:t2 (10.5s > 5s)", r.stdout)
+        self.assertNotIn("passed only under load", r.stdout)
+        runs = [json.loads(l) for l in (self.journal() / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
+        t1 = next(x for x in runs if x["test"] == "fake:t1" and x["seconds"] == 9.5)
+        self.assertEqual(t1["multiplier"], 1.0)
+
+    def test_load_accounting_off_does_not_report_unscaled_limits(self):
+        self.commit("more.fake", "t1\n")
+        for cfg in ({}, {"tests": {"load_cap": 1}}):  # the default and the explicit off
+            self.local(configure=cfg)
+            r = self.run_tests("run", "--force", "--id", "fake:t1", FAKE_NO_LOAD="1")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertNotIn("unscaled", r.stdout)
 
     def test_a_bad_setting_is_refused_by_its_schema(self):
         self.local(configure={"tests": {"load_cap": 0.5}})

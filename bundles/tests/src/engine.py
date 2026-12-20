@@ -66,13 +66,15 @@ limit of the next slower speed, at most 4 x its own (slow: 60s): headroom, so a 
 red (very-slow and new tests: 150s); every run counts in the median. When the median with this run puts it in a
 slower speed it passes and moves there, and on a recorded run echo makes a draft task "make test ID faster" with the
 commit (unit tasks; one while it is not finished, under the journal's lock `faster`; when it cannot be made the
-output says to add it by hand). `check` lists the tests that moved in runs of the branch's commits. The limit grows
-with the machine's load by others while the test ran, when its adapter reports that load (machine_load: CPU and disk
-busy share u, from psutil counters read when the test starts and ends, its own CPU time left out): too-slow only over
-limit x min(cap, 1 / (1 - u)), cap 5 (setting `load_cap`, 1: off); a run keeping every core busy gets the cap. The
-output names a test that passed only thanks to that, and the tests whose limits were not scaled (psutil missing, or
-an adapter that reports no load, e.g. dotnet). On a quiet machine the multiplier is 1, so a test really over its
-limit fails there; a test that is too slow but always runs under load is not caught (the journal keeps the data).
+output says to add it by hand). `check` lists the tests that moved in runs of the branch's commits. Load accounting
+is a project's choice, off by default: setting `load_cap` is 1, limits and the budget are not scaled by the machine's
+load. A project that needs it sets `load_cap` to the most a limit may grow, e.g. 5. With it on, the limit grows with
+the machine's load by others while the test ran, when its adapter reports that load (machine_load: CPU and disk busy
+share u, from psutil counters read when the test starts and ends, its own CPU time left out): too-slow only over
+limit x min(cap, 1 / (1 - u)); a run keeping every core busy gets the cap. The output names a test that passed only
+thanks to that, and the tests whose limits were not scaled (psutil missing, or an adapter that reports no load, e.g.
+dotnet). On a quiet machine the multiplier is 1, so a test really over its limit fails there; a test that is too
+slow but always runs under load is not caught (the journal keeps the data).
 Load tags, at most one level per resource: cpu-, gpu-, disk- low|mid|high; none means low. perf: the test proves
 performance. exclusive: the test runs alone. staging: the test must pass before the dev branch goes into the staging
 branch (matt-flow's release task runs it whatever its speed, very-slow too). Other categories are allowed and
@@ -89,7 +91,8 @@ borrows free prepared slots (unit slots, detached at HEAD) at the same commit, s
 folder and gives the slots back after. Setting `parallel` caps the slots (default 4, 0: off). A killed run (budget)
 kills the adapters' whole process trees.
 
-Budget: in clean seconds, never for the time the machine's load took. While the run goes its process samples the
+Budget: in clean seconds, never for the time the machine's load took (with load accounting off, `load_cap` 1, the
+default, a clean second is a wall second). While the run goes its process samples the
 load by others (machine_load Budget: every second, CPU of everything but the run's own process tree, ended processes
 included; not disk, which has no per-process split) and each wall second spends 1 / min(cap, 1 / (1 - u)) of the
 budget, the multiplier the limits use: an idle machine spends it at wall speed, a loaded one up to cap times slower.
@@ -1412,7 +1415,7 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
     print(f"{len(results) - len(bad)} passed or skipped, {len(bad)} failed or not run")
     costs = group_costs(results, todo, walls)
     print_costs(costs)
-    for line in unscaled(todo, results):
+    for line in unscaled(todo, results) if run.cap > 1 else ():  # load accounting off: nothing was to be scaled
         print(line)
     if run.over.is_set():
         print(f"over budget: the run spent its {run.budget:g}s of clean time and was killed")

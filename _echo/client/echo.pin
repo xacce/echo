@@ -2,84 +2,84 @@
  "client": 1,
  "core": {
   "api": 1,
-  "from": "release:2.1.0",
-  "hash": "13a977c30041008217c8bdf9f7be6c470e0b847725a0930003015a7a6d341622"
+  "from": "release:3.0.0",
+  "hash": "8794f05514b20caf9da4d202c5ec682b22428e514fea0a989e1d452900a7eaba"
  },
  "set": 1,
  "units": {
   "agents": {
-   "api": 1,
-   "from": "release:2.1.0",
-   "hash": "668820d92e03c9c820cfd32dd9e6f1e3454aafdd748225fb5a76602cae9ced7c"
+   "api": 5,
+   "from": "release:3.0.0",
+   "hash": "9d81c97f6b86598dbf39a13deb8ecda7f8306bb3ca544f34243ffc4ac8b5ecb9"
   },
   "arc": {
-   "api": 1,
-   "from": "release:2.1.0",
-   "hash": "b39712663ba4ddca1b3a7a580379dab3f2bb9d77c837153d7c3575541e201ab4"
+   "api": 2,
+   "from": "release:3.0.0",
+   "hash": "7bd6b7d1766369d053279affdd0438216dc7919b76557c483ad840d0e75f3966"
   },
   "base": {
    "api": 1,
-   "from": "release:2.1.0",
+   "from": "release:3.0.0",
    "hash": "c1f3c35b77feb17bac27c6ac6e8979b72e8c836c554d15bc537a395e6ddf64da"
   },
   "catalog": {
    "api": 1,
-   "from": "release:2.1.0",
-   "hash": "da2bea22bce8f59ec85b365d0b11d531391c1e0fce554329404711d03c129911"
+   "from": "release:3.0.0",
+   "hash": "abc375bebb7e020b5960aa1f665b1c783748d7a59f7e0d6f79391df53bdab88d"
   },
   "matt-flow": {
-   "api": 1,
-   "from": "release:2.1.0",
-   "hash": "9fa74ba528748f14b38c96749a901374fcd6f275f159e72d7ea6c9a367e207b1"
+   "api": 2,
+   "from": "release:3.0.0",
+   "hash": "ed00e7226a54bfc6d21a82d236e910391b78e6a2b5e2bff820e3bc10c5ff56cc"
   },
   "mattpocock-skills": {
    "api": 1,
-   "from": "release:2.1.0",
+   "from": "release:3.0.0",
    "hash": "2bb39d8316190a40a338dbcc9e904cad451daa43af95101fce3e3e37bd56b8fb"
   },
   "pr": {
    "api": 1,
-   "from": "release:2.1.0",
+   "from": "release:3.0.0",
    "hash": "533a953ba769289c937f247661d90a6469052703690e0220a749531430649afc"
   },
   "problems": {
    "api": 1,
-   "from": "release:2.1.0",
+   "from": "release:3.0.0",
    "hash": "82e6da8f8732067e22962fb4245f890eb0625bb4011839383a33424936376ab7"
   },
   "runner": {
-   "api": 1,
-   "from": "release:2.1.0",
-   "hash": "b2c0620af9d550f3da156c0c74d3d1a6fd300140f4a0901d16d5cd42ad2dab89"
+   "api": 3,
+   "from": "release:3.0.0",
+   "hash": "5b283981870bda6b3a02b64cbaff084f4021b242b3c7398a5847e7d502dffc87"
   },
   "slots": {
    "api": 1,
-   "from": "release:2.1.0",
+   "from": "release:3.0.0",
    "hash": "e75783fe0431241d207807874cbdf586607c277216998a0e44067c3a71fe864a"
   },
   "studio": {
    "api": 1,
-   "from": "release:2.1.0",
+   "from": "release:3.0.0",
    "hash": "4c021a1634e03f12ecccbd5a364898bc6b1c05082f7ed2b11712661742047573"
   },
   "tasks": {
-   "api": 1,
-   "from": "release:2.1.0",
-   "hash": "a4d3fa93a25ef87698377503a74becae1ab54b9c7855b566c6e075575ac532e8"
+   "api": 2,
+   "from": "release:3.0.0",
+   "hash": "77e4b0f5151b88c0f8d004141ec37882a57dbc6a4d33f7e6c26ddde00ea564a4"
   },
   "tests": {
    "api": 1,
-   "from": "release:2.1.0",
-   "hash": "d48b12990bd3f67a1361a7f87f349bcf1fc76bb5daef1a40782556d00facab6d"
+   "from": "release:3.0.0",
+   "hash": "1db284edea614f1a597bebf55804e0238ad85bd922c2986cb422f8246199d346"
   },
   "tests-repair": {
    "api": 1,
-   "from": "release:2.1.0",
-   "hash": "b6098c06314cbf989dfb3924e9c15f60ada4dc2f11b6df6b94e4ef2a199e7f6d"
+   "from": "release:3.0.0",
+   "hash": "8257145bf61dbee73457f579ec351e71ddfaeac9cc468dfe13e5e7d07e57dfa9"
   },
   "versions": {
    "api": 1,
-   "from": "release:2.1.0",
+   "from": "release:3.0.0",
    "hash": "19c97d950000590cd022c0a4c96d40ce30a5833855647d599a5bc5d756f09a1b"
   }
  }

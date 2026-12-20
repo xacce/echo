@@ -1,7 +1,7 @@
 {
  "name": "matt-flow",
  "description": "Matt's workflow: a plan becomes a chain of tasks (work, owner check, tests, PR), merged into dev one chain at a time with no person; a release task brings dev into staging as a version.",
- "api": 2,
+ "api": 3,
  "requires": {"tasks": ">=2", "slots": ">=1", "mattpocock-skills": ">=1", "catalog": ">=1", "problems": ">=1",
               "pr": ">=1", "versions": ">=1", "agents": ">=4", "tests": ">=1"},
  "exports": {"modules": ["flow"]},
@@ -46,10 +46,10 @@
              "properties": {
               "findings_agent_tags": {"type": "array", "default": [], "maxItems": 32, "items": {"type": "string", "pattern": "\\S"}},
               "findings_model_tag": {"type": "string", "pattern": "\\S", "default": "text"},
-              "budget": {"type": "number", "exclusiveMinimum": 0, "default": 300, "description": "clean seconds of a work's tests"},
-              "budget_pick": {"type": "number", "exclusiveMinimum": 0, "default": 180, "description": "clean seconds of the tests a work's agent picked"},
-              "budget_end": {"type": "number", "exclusiveMinimum": 0, "default": 600, "description": "clean seconds of the chain's tests at its hand-in (the filler takes what is left)"},
-              "budget_release": {"type": "number", "exclusiveMinimum": 0, "default": 1800, "description": "clean seconds of the release's tests"},
+              "budget": {"type": "number", "exclusiveMinimum": 0, "default": 300, "description": "wall seconds of a work's tests by default; with the tests setting load_cap > 1, measured CPU load from other processes discounts it up to load_cap"},
+              "budget_pick": {"type": "number", "exclusiveMinimum": 0, "default": 180, "description": "wall seconds of the tests a work's agent picked by default; with tests load_cap > 1, measured CPU load from other processes discounts it up to load_cap"},
+              "budget_end": {"type": "number", "exclusiveMinimum": 0, "default": 600, "description": "wall seconds of the chain's tests at its hand-in by default; with tests load_cap > 1, measured CPU load from other processes discounts it up to load_cap (the filler takes what is left)"},
+              "budget_release": {"type": "number", "exclusiveMinimum": 0, "default": 1800, "description": "wall seconds of the release's tests by default; with tests load_cap > 1, measured CPU load from other processes discounts it up to load_cap"},
               "budget_refresh": {"type": "number", "exclusiveMinimum": 0, "default": 600, "description": "seconds of a tests refresh's run"},
               "release_parallel": {"type": "number", "minimum": 1, "default": 1, "description": "the release's tests run this many at once (the 'make the tests faster' draft divides by it)"},
               "draft_pause_hours": {"type": "number", "minimum": 0, "default": 24, "description": "a draft a person dropped is not made again for this long"},

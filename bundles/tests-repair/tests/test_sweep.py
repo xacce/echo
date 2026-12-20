@@ -1,11 +1,13 @@
-"""The test sweep: tests-repair's runner service runs the stalest tests at the dev branch's head through ARC in the
-background, batch by batch, keeps its state in the clone's store across stops (every effect outside made once by its
-key), tries a batch's unsettled tests again, and hands the reds to one released tests-repair task."""
+"""The test sweep: tests-repair's runner service pins the dev branch's head, lists its tests there through ARC, runs
+the stalest of them at that commit through ARC in the background, batch by batch, keeps its state in the clone's store
+across stops (every effect outside made once by its key), asks again what a request left at the same commit, and
+hands the reds to one released tests-repair task."""
 import importlib.util
 import json
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from echo import testkit
 from echo.testkit import TestCase, module
@@ -14,6 +16,7 @@ _SHARED = {}
 
 HEAD = "d" * 40  # the dev branch's head
 NEW = "f" * 40  # the dev branch moved ahead
+PAST = "2000-01-01T00:00:00+00:00"
 
 
 def shared_api():
@@ -32,6 +35,16 @@ def fresh(dotted: str):
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     return m
+
+
+def process(api):
+    """The sweep module as a new process of the service has it: its own repair and flow, bound to API."""
+    sweep = fresh("tests-repair.sweep")
+    repair = fresh("tests-repair.repair")
+    repair.flow = fresh("matt-flow.flow")
+    repair.bind(api)
+    sweep.repair = repair
+    return sweep
 
 
 class Configured:
@@ -60,29 +73,31 @@ def ids_of(args: tuple) -> list[str]:
     return [args[i + 1] for i, x in enumerate(args) if x == "--id"]
 
 
+def opt(args: tuple, name: str):
+    return args[args.index(name) + 1] if name in args else None
+
+
 class SweepTests(TestCase):
     tags = ("cpu-low", "disk-low")
 
     def setUp(self):
         super().setUp()
         api = shared_api()
-        (api.store("sweep").path / "sweep.json").unlink(missing_ok=True)
+        for name in ("sweep.json", "give-up.json"):
+            (api.store("sweep").path / name).unlink(missing_ok=True)
         self.api = Configured(api, sweep=True, sweep_size=300)
         self.head = HEAD
-        self.rows, self.works, self.made, self.reqs = [], [], [], {}
-        self.keys, self.task_keys = {}, {}  # ARC's and the tasks store's: key -> the request / the task made with it
-        self.listed_at, self.echoed, self.calls = [], [], []
-        self.stop_after = None  # "arc request" or "tasks add": the runner stops right after it made the thing
+        self.rows, self.works, self.made, self.reqs, self.listings = [], [], [], {}, {}
+        self.keys, self.task_keys = {}, {}  # ARC's and the tasks store's: key -> the request / (the task, its payload)
+        self.echoed, self.calls = [], []
+        self.stop_after = None  # "arc request", "tasks add" or "tasks release": the runner stops right after it
+        self.stop_before = None  # "tasks release": the runner stops right before it
         self.sweep = self.load()
 
     def load(self):
         """The sweep module as a new process of the service has it, over stubbed commands."""
-        sweep = fresh("tests-repair.sweep")
-        repair = fresh("tests-repair.repair")
-        repair.flow = f = fresh("matt-flow.flow")
-        repair.bind(self.api)
-        sweep.repair = repair
-        sweep.listed = self.listed  # the listing in a borrowed slot: CommandTests runs the real one
+        sweep = process(self.api)
+        self.flow = f = sweep.repair.flow
         f.echo = self.echo
         f.tasks = self.tasks
         f.git = lambda *a, **k: self.head if a[0] == "rev-parse" else ""
@@ -92,10 +107,6 @@ class SweepTests(TestCase):
         return sweep
 
     # --- the stubbed commands ---
-
-    def listed(self, api, commit):
-        self.listed_at.append(commit)
-        return [dict(r) for r in self.rows]
 
     def echo(self, *a, **k):
         a = list(a)
@@ -107,21 +118,28 @@ class SweepTests(TestCase):
         self.echoed.append(a)
         out = lambda text="", rc=0, err="": types.SimpleNamespace(returncode=rc, stdout=text, stderr=err)
         if a[:2] == ("arc", "request"):
-            key = a[a.index("--key") + 1]
+            key = opt(a, "--key")
             n = self.keys.get(key)
             if n is None or (self.reqs.get(n) or {}).get("key") != key:  # ARC keeps one request a key
                 n = max(self.reqs, default=0) + 1
                 self.keys[key] = n
-                self.reqs[n] = {"id": n, "state": "queued", "commit": a[a.index("--commit") + 1], "tests": ids_of(a),
-                                "background": "--background" in a, "explicit": "--explicit" in a,
-                                "budget": float(a[a.index("--budget") + 1]), "key": key, "results": {},
-                                "error": None, "waits": None, "report_version": None}
+                self.reqs[n] = {"id": n, "key": key, "state": "queued", "commit": opt(a, "--commit"),
+                                "tests": ids_of(a), "list": "--list" in a, "background": "--background" in a,
+                                "explicit": "--explicit" in a, "budget": opt(a, "--budget"), "results": {},
+                                "error": None, "waits": None, "report_version": None, "listed": None}
                 if self.stop_after == "arc request":
                     raise Stop()
             return out(json.dumps(self.reqs[n]))
         if a[:2] == ("arc", "show"):
             req = self.reqs.get(int(a[2]))
-            return out(json.dumps(req)) if req else out("", 1, f"arc: no such request {a[2]}")
+            return out(json.dumps(req)) if req else out("", 1, "arc: no such request")
+        if a[:2] == ("arc", "rows"):
+            req = self.reqs.get(int(a[2]))
+            if req is None:
+                return out("", 1, "arc: no such request")
+            if not req["list"] or req["state"] != "done" or req["error"] or req["listed"] is None:
+                return out("", 1, f"arc: request {a[2]} is no finished listing")
+            return out(json.dumps(self.listings[int(a[2])]))
         raise AssertionError(f"unexpected command {a}")
 
     def tasks(self, *a):
@@ -131,9 +149,7 @@ class SweepTests(TestCase):
         if a[:3] == ("list", "--type", "tests-repair"):
             return self.made
         if a[0] == "add":
-            key = a[a.index("--key") + 1]
-            if key in self.task_keys:  # the tasks store keeps one task a key
-                return {"id": self.task_keys[key], "new": False}
+            key = opt(a, "--key")
             fields = {}
             for i, x in enumerate(a):
                 if x == "--field":
@@ -142,10 +158,16 @@ class SweepTests(TestCase):
                 if x == "--field-file":
                     k, _, path = a[i + 1].partition("=")
                     fields[k] = json.loads(Path(path).read_text(encoding="utf-8"))
-            task = {"id": 70 + len(self.made), "title": a[1], "type": a[a.index("--type") + 1], "status": "draft",
+            payload = [a[1], opt(a, "--type"), fields, opt(a, "--body")]
+            if key in self.task_keys:  # the tasks store keeps one task a key, made as the add asks
+                tid, had = self.task_keys[key]
+                if had != payload:
+                    raise self.flow.FlowError(f"tasks add: the add key {key} is task {tid}, made as another task")
+                return {"id": tid, "new": False}
+            task = {"id": 70 + len(self.made), "title": a[1], "type": opt(a, "--type"), "status": "draft",
                     "fields": fields}
             self.made.append(task)
-            self.task_keys[key] = task["id"]
+            self.task_keys[key] = (task["id"], payload)
             if self.stop_after == "tasks add":
                 raise Stop()
             return {"id": task["id"], "new": True}
@@ -153,8 +175,13 @@ class SweepTests(TestCase):
             return next(t for t in self.made if str(t["id"]) == a[1])
         if a[0] == "release":
             task = next(t for t in self.made if str(t["id"]) == a[1])
+            self.assertEqual(self.task_keys[opt(a, "--key")][0], task["id"])  # only the task made with the key
             self.assertEqual(task["status"], "draft")
+            if self.stop_before == "tasks release":
+                raise Stop()
             task["status"] = "open"
+            if self.stop_after == "tasks release":
+                raise Stop()
             return None
         raise AssertionError(f"unexpected tasks command {a}")
 
@@ -170,68 +197,99 @@ class SweepTests(TestCase):
         """The `arc request` calls made (asking again with a key ARC knows is one of them, no new request)."""
         return [e for e in self.echoed if e[:2] == ("arc", "request")]
 
+    def batch_requests(self) -> list[tuple]:
+        return [e for e in self.requests() if "--list" not in e]
+
     def finish(self, n: int, **results) -> None:
         """ARC ran request N: these results, with the explicit report's proof."""
         self.reqs[n].update(state="done", results=results, report_version=1)
 
-    def rounds(self, count: int) -> None:
+    def list_done(self, n: int) -> None:
+        """ARC ran the listing request N at its commit: the rows the tests have now."""
+        self.listings[n] = [dict(r) for r in self.rows]
+        self.reqs[n].update(state="done", listed=len(self.rows))
+
+    def fail(self, n: int, error: str) -> None:
+        self.reqs[n].update(state="done", error=error)
+
+    def rounds(self, count: int) -> float:
         for _ in range(count):
-            self.sweep.round_(self.api)
+            wait = self.sweep.round_(self.api)
+        return wait
+
+    def begin(self) -> None:
+        """A sweep started and listed (its listing is request 1 of a fresh ARC); its first batch not asked yet."""
+        self.assertEqual(self.rounds(1), self.sweep.POLL)
+        self.list_done(max(self.reqs))
+        self.rounds(1)
+
+    def text(self) -> str:
+        return self.sweep.text(self.sweep.view(self.api))
 
     # --- a sweep's tests and batches ---
 
-    def test_a_sweep_takes_the_stalest_tests_at_its_commit_never_one_whose_repair_is_under_way(self):
+    def test_a_sweep_lists_its_commit_through_arc_and_takes_the_stalest_never_one_whose_repair_is_under_way(self):
         self.rows = [row("py:a", "2026-12-01T10:00:00"), row("py:b"), row("py:c", "2026-11-01T10:00:00"),
-                     row("py:d", "2026-12-10T10:00:00"), row("py:busy"), row("py:queued", "2026-01-01T10:00:00")]
+                     row("py:d", "2026-12-10T10:00:00"), row("py:busy"), row("py:queued", "2026-01-01T10:00:00"),
+                     row("py:stuck")]
         self.works = [{"id": 9, "status": "work", "fields": {"repair_tests": ["py:busy"]}},
                       {"id": 8, "status": "done", "fields": {"repair_tests": ["py:c"]}}]  # done: not going
         self.made = [{"id": 5, "status": "open", "fields": {"tests": ["py:queued"]}},  # its repair waits: not swept
                      {"id": 4, "status": "done", "fields": {"tests": ["py:a"]}}]
+        self.save({"next": 4, "current": None,  # the last sweep gave py:stuck up: not taken by the next one
+                   "last": {"id": 3, "commit": "c" * 40, "ended": PAST, "tests": ["py:stuck"], "results": {},
+                            "unresolved": {"py:stuck": "given up after 3 tries"}, "gave_up": None, "task": None}})
         self.api.settings["sweep_size"] = 3
-        self.assertEqual(self.sweep.round_(self.api), self.sweep.POLL)  # started, its first batch asked
+        self.assertEqual(self.sweep.round_(self.api), self.sweep.POLL)  # started, its listing asked
         cur = self.state()["current"]
-        self.assertEqual(self.listed_at, [HEAD])  # listed at the sweep's commit
-        self.assertEqual((cur["id"], cur["commit"], cur["tests"]), (1, HEAD, ["py:b", "py:c", "py:a"]))
-        (req,) = self.requests()
+        self.assertEqual((cur["id"], cur["commit"], cur["tests"]), (4, HEAD, None))
+        (listing,) = self.requests()
+        self.assertEqual(listing, ("arc", "request", "--commit", HEAD, "--list", "--background", "--key",
+                                   f"{cur['token']}.list.a0", "--json"))
+        self.assertIn("listing its tests", self.text())
+        self.list_done(1)
+        self.assertEqual(self.sweep.round_(self.api), 0.0)  # read: the tests taken, the batches planned
+        self.assertEqual(self.sweep.round_(self.api), self.sweep.POLL)  # the first batch asked
+        cur = self.state()["current"]
+        self.assertEqual(cur["tests"], ["py:b", "py:c", "py:a"])
+        self.assertTrue(cur["listing"]["done"])
+        (req,) = self.batch_requests()
         self.assertEqual(req[:4], ("arc", "request", "--commit", HEAD))
         self.assertEqual(ids_of(req), ["py:b", "py:c", "py:a"])
         self.assertIn("--explicit", req)
         self.assertIn("--background", req)  # task requests go first
-        self.assertEqual(req[req.index("--key") + 1], f"{cur['token']}.b0.a0")
-        self.assertEqual(req[req.index("--budget") + 1], str(cur["batches"][0]["budget"]))
-        self.assertEqual(cur["batches"][0]["request"], 1)
+        self.assertEqual((opt(req, "--budget"), opt(req, "--key")), ("auto", f"{cur['token']}.b0.a0"))
+        self.assertEqual(cur["batches"][0]["request"], 2)
 
     def test_nothing_to_take_spends_no_sweep(self):
+        self.begin()
         self.assertEqual(self.sweep.round_(self.api), self.sweep.IDLE)
         state = self.state()
-        self.assertEqual((state["current"], state["next"]), (None, 1))
-        self.assertEqual(self.requests(), [])
+        self.assertEqual((state["current"], state["next"], state["last"]), (None, 1, None))
+        self.assertEqual(self.batch_requests(), [])
 
-    def test_batches_hold_whole_groups_about_a_few_minutes_each_with_budgets_from_the_tests_bounds_and_setups(self):
+    def test_batches_hold_whole_groups_about_a_few_minutes_each_with_each_group_s_preparation_once(self):
         rows = [row("py:g1a", group="py:G1", speed="very-slow", median=100.0), row("py:m", speed="medium", median=3.0),
                 row("py:g1b", group="py:G1", speed="very-slow", median=100.0),
-                row("py:new", speed=None, median=None),  # never measured: its limit is very-slow's
-                row("py:f", "2026-12-01T10:00:00", speed="fast", median=None, seconds=1.0),
-                row("py:x1", group="py:X", setup=90.0), row("py:x2", group="py:X", setup=90.0)]  # setup once
-        limits = self.sweep.repair.tests_engine.limits_of({})
-        got = self.sweep.plan(rows, limits)
+                row("py:new", speed=None, median=None),  # never measured: very-slow's limit, 150
+                row("py:f", "2026-12-01T10:00:00", speed="fast", median=None, seconds=1.0),  # no median: its last
+                row("py:x1", group="py:X", setup=90.0), row("py:x2", group="py:X", setup=90.0)]  # setup once: 92
+        got = self.sweep.plan(rows, self.sweep.tests_engine.limits_of({}))
+        # 200 alone; 3 + 150 + 1 = 154; X's 92 does not fit beside 154 (its 2 s of tests alone would)
         self.assertEqual([b["tests"] for b in got], [["py:g1a", "py:g1b"], ["py:m", "py:new", "py:f"],
                                                      ["py:x1", "py:x2"]])
-        # very-slow and new: their own limit (150); medium: the slow limit (15); fast: the medium limit (5); the
-        # group X's preparation once, in its packing (2 + 90 does not fit beside 154 s) and in its budget
-        self.assertEqual([b["budget"] for b in got], [150 + 150 + 60, 15 + 150 + 5 + 60, 5 + 5 + 90 + 60])
 
     def test_one_batch_in_flight_at_a_time_and_its_outcomes_are_kept(self):
         self.rows = [row("py:a", group="py:A", median=100.0), row("py:b", group="py:B", median=100.0)]
-        self.rounds(3)  # starts, asks the first batch, then waits for it
-        self.assertEqual(len(self.reqs), 1)
-        self.assertEqual(self.sweep.round_(self.api), self.sweep.POLL)
-        self.finish(1, **{"py:a": "passed"})
+        self.begin()
+        self.assertEqual(self.rounds(2), self.sweep.POLL)  # asks the first batch, then waits for it
+        self.assertEqual(len(self.reqs), 2)
+        self.finish(2, **{"py:a": "passed"})
         self.rounds(2)  # reads the first, asks the second
-        self.assertEqual([ids_of(r) for r in self.requests()], [["py:a"], ["py:b"]])
+        self.assertEqual([ids_of(r) for r in self.batch_requests()], [["py:a"], ["py:b"]])
         cur = self.state()["current"]
         self.assertEqual(cur["results"], {"py:a": "passed"})
-        self.assertEqual([(b["done"], b["request"]) for b in cur["batches"]], [(True, 1), (False, 2)])
+        self.assertEqual([(b["done"], b["request"]) for b in cur["batches"]], [(True, 2), (False, 3)])
         self.assertTrue(all(r["background"] for r in self.reqs.values()))
 
     # --- stops and ARC's answers ---
@@ -239,96 +297,176 @@ class SweepTests(TestCase):
     def test_a_restarted_runner_resumes_the_same_sweep_and_reads_a_request_that_finished_meanwhile(self):
         self.rows = [row("py:a", group="py:A", median=100.0), row("py:b", group="py:B", median=100.0)]
         self.rounds(1)
-        self.finish(1, **{"py:a": "failed"})  # while no service ran
+        self.list_done(1)  # while no service ran
         self.head = NEW  # the dev branch moved meanwhile: the sweep keeps its commit
         self.sweep = self.load()  # a new process
         self.rounds(2)
+        self.finish(2, **{"py:a": "failed"})  # while no service ran
+        self.sweep = self.load()
+        self.rounds(2)
         cur = self.state()["current"]
-        self.assertEqual((cur["commit"], cur["results"]), (HEAD, {"py:a": "failed"}))
-        self.assertEqual([(r[3], ids_of(r)) for r in self.requests()], [(HEAD, ["py:a"]), (HEAD, ["py:b"])])
-        self.assertEqual(self.listed_at, [HEAD])  # listed once
+        self.assertEqual((cur["id"], cur["commit"], cur["results"]), (1, HEAD, {"py:a": "failed"}))
+        self.assertEqual([(r[3], ids_of(r)) for r in self.requests()],
+                         [(HEAD, []), (HEAD, ["py:a"]), (HEAD, ["py:b"])])
+        self.assertEqual(list(self.reqs), [1, 2, 3])  # nothing asked twice
 
     def test_stopped_between_asking_and_saving_the_request_it_gets_that_request_back_by_its_key(self):
         self.rows = [row("py:a")]
         self.stop_after = "arc request"
         with self.assertRaises(Stop):
-            self.rounds(1)
+            self.rounds(1)  # the listing
+        self.assertIsNone(self.state()["current"]["listing"]["request"])
         self.stop_after = None
-        self.assertIsNone(self.state()["current"]["batches"][0]["request"])
         self.sweep = self.load()
         self.rounds(1)
-        self.assertEqual(len(self.requests()), 2)  # asked again with the same key ...
-        self.assertEqual(list(self.reqs), [1])  # ... ARC answers with the request made with it: one run
-        self.assertEqual(self.state()["current"]["batches"][0]["request"], 1)
+        self.assertEqual(list(self.reqs), [1])  # asked again with the same key: ARC answers with the one made
+        self.list_done(1)
+        self.rounds(1)
+        self.stop_after = "arc request"
+        with self.assertRaises(Stop):
+            self.rounds(1)  # the batch
+        batch = self.state()["current"]["batches"][0]
+        self.assertEqual((batch["asked"], batch["request"]), (opt(self.requests()[-1], "--key"), None))
+        self.stop_after = None
+        self.sweep = self.load()
+        self.rounds(1)
+        self.assertEqual(len(self.requests()), 4)
+        self.assertEqual(list(self.reqs), [1, 2])  # one run of the batch
+        self.assertEqual(self.state()["current"]["batches"][0]["request"], 2)
 
     def test_a_request_arc_lost_or_whose_number_is_another_s_now_is_asked_again(self):
         self.rows = [row("py:a")]
+        self.begin()
         self.rounds(1)
-        self.reqs.clear()  # ARC lost it
-        self.rounds(2)
-        self.assertEqual(list(self.reqs), [1])
-        self.assertEqual(self.state()["current"]["batches"][0]["request"], 1)
-        self.reqs[1] = {**self.reqs[1], "key": "another", "tests": ["py:z"]}  # ... and gave its number to another
+        del self.reqs[2]  # ARC lost it
         self.rounds(2)
         self.assertEqual(list(self.reqs), [1, 2])
-        self.assertEqual(self.reqs[1]["key"], "another")  # never read as ours
         self.assertEqual(self.state()["current"]["batches"][0]["request"], 2)
+        self.reqs[2] = {**self.reqs[2], "key": "another", "tests": ["py:z"]}  # ... and gave its number to another
+        self.finish(2, **{"py:z": "failed"})
+        self.rounds(2)
+        self.assertEqual(list(self.reqs), [1, 2, 3])
+        self.assertEqual(self.reqs[2]["key"], "another")  # never read as ours
+        self.assertEqual(self.reqs[3]["tests"], ["py:a"])
+        self.assertEqual(self.state()["current"]["batches"][0]["request"], 3)
         self.assertEqual(self.state()["current"]["results"], {})
 
     def test_a_request_with_the_batch_s_key_but_other_tests_is_a_conflict_said_never_read(self):
         self.rows = [row("py:a")]
+        self.begin()
         self.rounds(1)
-        self.reqs[1]["tests"] = ["py:z"]
-        self.finish(1, **{"py:z": "failed"})
-        with self.assertRaisesRegex(self.sweep.SweepError, "request 1 has the key .* but another tests"):
+        self.reqs[2]["tests"] = ["py:z"]
+        self.finish(2, **{"py:z": "failed"})
+        with self.assertRaisesRegex(self.sweep.SweepError, "request 2 has the key .* but another tests"):
             self.rounds(1)
         self.assertEqual(self.state()["current"]["results"], {})
 
-    def test_unsettled_tests_are_asked_again_at_the_sweep_s_commit_then_unrun_and_settled_ones_kept(self):
+    # --- what a request leaves: asked again at the sweep's commit ---
+
+    def test_what_a_request_leaves_is_asked_again_at_the_sweep_s_commit_while_dev_moves_until_given_up(self):
         self.rows = [row("py:a", group="py:G"), row("py:b", group="py:G"), row("py:c", group="py:G")]
-        self.sweep.BACKOFF = 0.0  # the retry is due at once
+        self.sweep.BACKOFF = 0.0  # each retry is due at once
+        self.begin()
         self.rounds(1)
-        self.head = NEW  # the dev branch moves: the retries stay at the sweep's commit
-        self.finish(1, **{"py:a": "passed", "py:b": "incomplete"})  # b never started, c has no outcome
+        self.head = NEW  # the dev branch moves on: the sweep stays at its commit with work left
+        self.finish(2, **{"py:a": "passed", "py:b": "incomplete"})  # b never started, c has no outcome
         self.rounds(2)
-        self.finish(2, **{"py:b": "failed"})
-        self.reqs[2]["error"] = "the slot was lost"  # an error: nothing it says is taken
+        self.fail(3, "the slot was lost")  # an error: nothing it says is taken
         self.rounds(2)
-        self.finish(3, **{"py:b": "failed", "py:c": "timeout"})
-        self.reqs[3]["report_version"] = None  # run by an ARC without the explicit report's proof
-        self.rounds(2)  # reads it, then the sweep ends
-        self.assertEqual([(r[3], ids_of(r), r[r.index("--key") + 1][-6:]) for r in self.requests()],
+        self.finish(4, **{"py:b": "failed", "py:c": "timeout"})
+        self.reqs[4]["report_version"] = None  # run by an ARC without the explicit report's proof: no outcome
+        self.sweep.BACKOFF = 60.0
+        self.rounds(1)
+        self.assertGreater(self.sweep.round_(self.api), 0)  # blocked: its next try waits its backoff
+        self.assertEqual(len(self.reqs), 4)
+        cur = self.state()["current"]
+        retry = cur["batches"][0]["retry"]
+        self.assertEqual((cur["id"], cur["results"], cur["batches"][0]["attempt"]), (1, {"py:a": "passed"}, 3))
+        proof = "ARC request 4 carries no explicit report proof"
+        (stuck,) = self.sweep.view(self.api)["blocked"]
+        self.assertEqual((stuck["job"], stuck["tries"], stuck["retry"]), ("b0", 3, retry))
+        self.assertIn(proof, stuck["error"])
+        text = self.text()
+        self.assertIn("1 of 3 tests ran, 0 red, 2 to run so far", text)
+        self.assertIn(f"waiting: the next try at {retry}", text)
+        self.assertIn(f"batch 0 blocked after 3 tries, next at {retry}: {proof}", text)
+        self.assertIn("tests-repair sweep --give-up", text)
+        state = self.state()
+        state["current"]["batches"][0]["retry"] = PAST  # an outage longer than its tries: still tried, same commit
+        self.save(state)
+        self.rounds(1)
+        self.fail(5, "still down")
+        self.rounds(1)
+        self.assertIsNone(self.state()["last"])  # never moved to the dev branch's head
+        self.assertEqual(self.sweep.ask_give_up(self.api),
+                         "sweep #1: 2 test(s) of 1 blocked batch(es) given up at the service's next round")
+        self.rounds(1)
+        self.assertEqual([(r[3], ids_of(r), opt(r, "--key")[-6:]) for r in self.batch_requests()],
                          [(HEAD, ["py:a", "py:b", "py:c"], ".b0.a0"), (HEAD, ["py:b", "py:c"], ".b0.a1"),
-                          (HEAD, ["py:b", "py:c"], ".b0.a2")])
-        last = self.state()["last"]  # TRIES requests: the sweep went on, b and c unrun, no red
-        self.assertEqual((last["results"], sorted(last["unrun"]), last["reds"], last["task"]),
+                          (HEAD, ["py:b", "py:c"], ".b0.a2"), (HEAD, ["py:b", "py:c"], ".b0.a3")])
+        state = self.state()
+        last = state["last"]
+        self.assertIsNone(state["current"])
+        self.assertEqual((last["results"], sorted(last["unresolved"]), last["reds"], last["task"]),
                          ({"py:a": "passed"}, ["py:b", "py:c"], [], None))
-        self.assertIn("no explicit report proof", last["unrun"]["py:b"])
         self.assertEqual(self.made, [])
-        text = self.sweep.text(self.sweep.view(self.api))
-        self.assertIn("1/3 tests ran, 0 red, 2 unrun (ARC request 3 carries no explicit report proof", text)
+        self.assertIn("1 of 3 tests ran, 0 red, 2 unresolved (given up after 4 tries: still down): no task",
+                      self.text())
+        self.rounds(1)  # the next sweep, at the dev branch's head now; the unresolved ones are not taken by it
+        self.list_done(6)
+        self.rounds(1)
+        cur = self.state()["current"]
+        self.assertEqual((cur["id"], cur["commit"], cur["tests"]), (2, NEW, ["py:a"]))
+
+    def test_a_listing_that_keeps_failing_is_tried_again_until_given_up_and_the_sweep_ends_with_no_test(self):
+        self.sweep.BACKOFF = 0.0
+        self.rounds(1)
+        with self.assertRaisesRegex(self.sweep.SweepError, "nothing is blocked"):
+            self.sweep.ask_give_up(self.api)
+        for n in (1, 2, 3):
+            self.fail(n, "no slot")
+            self.rounds(2)  # read, then asked again
+        self.assertEqual([opt(r, "--key")[-8:] for r in self.requests()],
+                         [".list.a0", ".list.a1", ".list.a2", ".list.a3"])
+        self.fail(4, "no slot")
+        self.rounds(1)
+        text = self.text()
+        self.assertIn("listing its tests", text)
+        self.assertIn("the listing blocked after 4 tries, next at ", text)
+        self.assertEqual(self.sweep.ask_give_up(self.api), "sweep #1: its listing given up at the service's next round")
+        self.assertEqual(self.sweep.round_(self.api), self.sweep.IDLE)
+        last = self.state()["last"]
+        self.assertEqual((last["id"], last["tests"], last["task"]), (1, [], None))
+        text = self.text()
+        self.assertIn("last sweep #1", text)
+        self.assertIn("its listing given up (given up after 4 tries: no slot): no task", text)
+        self.rounds(1)
+        self.assertEqual(self.state()["current"]["id"], 2)
 
     def test_a_retry_waits_its_backoff_and_sweep_says_why(self):
         self.rows = [row("py:a")]
+        self.begin()
         self.rounds(1)
-        self.reqs[1].update(state="done", error="the slot was lost")
+        self.fail(2, "the slot was lost")
         self.rounds(1)
         self.assertGreater(self.sweep.round_(self.api), 0)  # waits for the retry: nothing asked
-        self.assertEqual(len(self.requests()), 1)
+        self.assertEqual(len(self.reqs), 2)
         batch = self.state()["current"]["batches"][0]
         self.assertEqual((batch["attempt"], batch["request"], batch["errors"]), (1, None, ["the slot was lost"]))
-        text = self.sweep.text(self.sweep.view(self.api))
-        self.assertIn(f"waiting: the batch is asked again at {batch['retry']}", text)
-        self.assertIn(f"the batch's try 1 of {self.sweep.TRIES} failed: the slot was lost", text)
+        text = self.text()
+        self.assertIn(f"waiting: the next try at {batch['retry']}", text)
+        self.assertIn(f"batch 0 failed after 1 tries, next at {batch['retry']}: the slot was lost", text)
+        self.assertEqual(self.sweep.view(self.api)["blocked"], [])
 
     # --- the end of a sweep ---
 
     def test_the_reds_go_to_one_released_repair_task_and_the_next_sweep_takes_the_dev_head_now(self):
         ids = ["py:f", "py:s", "py:t", "py:m", "py:k", "py:p"]
         self.rows = [row(i, group=f"py:{n}", median=100.0) for n, i in enumerate(ids)]  # one test a batch
+        self.begin()
         self.rounds(1)
         for n, (tid, result) in enumerate(zip(ids, ["failed", "too-slow", "timeout", "missing", "skipped", "passed"]),
-                                          1):
+                                          2):
             self.finish(n, **{tid: result})
             self.rounds(2)
         (task,) = self.made
@@ -339,72 +477,108 @@ class SweepTests(TestCase):
         self.assertIsNone(state["current"])
         last = state["last"]
         self.assertEqual((last["task"], last["task_state"], last["reds"]),
-                         (task["id"], "released", ["py:f", "py:s", "py:t"]))
+                         (task["id"], "open", ["py:f", "py:s", "py:t"]))
         (add,) = [c for c in self.calls if c[0] == "add"]
-        self.assertEqual(add[add.index("--key") + 1], last["token"])
+        self.assertEqual(opt(add, "--key"), last["token"])
+        self.assertIn("ran 5 of them", opt(add, "--body"))  # the missing one did not run
+        self.assertIn("1 were not in that commit", opt(add, "--body"))
+        self.assertEqual([c for c in self.calls if c[0] == "release"],
+                         [("release", str(task["id"]), "--key", last["token"])])
         self.head = NEW
         self.rows = [row(i, "2026-12-20T10:00:00", group=f"py:{n}", median=100.0) for n, i in enumerate(ids)] \
             + [row("py:never")]
         self.rows[0]["last"]["at"] = "2026-01-01T00:00:00"  # the stalest, but its repair is waiting: not swept
         self.api.settings["sweep_size"] = 2
         self.rounds(1)
+        self.list_done(max(self.reqs))
+        self.rounds(1)
         cur = self.state()["current"]
         self.assertEqual((cur["id"], cur["commit"], cur["tests"]), (2, NEW, ["py:never", "py:k"]))
 
-    def test_no_red_no_task(self):
+    def test_no_red_no_task_and_missing_is_no_red(self):
         self.rows = [row("py:a"), row("py:b")]
+        self.begin()
         self.rounds(1)
-        self.finish(1, **{"py:a": "passed", "py:b": "missing"})  # missing is no red
+        self.finish(2, **{"py:a": "passed", "py:b": "missing"})
         self.rounds(2)
         self.assertEqual(self.made, [])
         self.assertNotIn("add", [c[0] for c in self.calls])
-        self.assertEqual(self.state()["last"]["task"], None)
+        last = self.state()["last"]
+        self.assertEqual((last["task"], last["reds"]), (None, []))
+        self.assertIn("1 of 2 tests ran, 0 red, 1 not in the commit: no task", self.text())
         self.head = NEW
         self.rounds(1)
         cur = self.state()["current"]
         self.assertEqual((cur["id"], cur["commit"]), (2, NEW))  # the next sweep, at the dev branch's head now
 
-    def test_stopped_between_making_and_releasing_the_task_there_is_still_exactly_one(self):
+    def red_sweep(self) -> None:
+        """A sweep whose one test failed, its batch read: the next round hands it over."""
         self.rows = [row("py:a")]
+        self.begin()
         self.rounds(1)
-        self.finish(1, **{"py:a": "failed"})
+        self.finish(2, **{"py:a": "failed"})
+        self.rounds(1)
+
+    def test_stopped_between_making_and_releasing_the_task_there_is_still_exactly_one(self):
+        self.red_sweep()
         self.stop_after = "tasks add"
         with self.assertRaises(Stop):
-            self.rounds(2)
+            self.rounds(1)
         self.stop_after = None
         self.assertIsNone(self.state()["current"]["task"])
         self.sweep = self.load()
         self.rounds(1)
-        (task,) = self.made  # added again by the sweep's key: the tasks store answers with the one made
+        (task,) = self.made  # added again by the sweep's key, as the same task: the store answers with the one made
         self.assertEqual(task["status"], "open")
         self.assertEqual(len([c for c in self.calls if c[0] == "add"]), 2)
-        self.assertEqual(self.state()["last"]["task"], task["id"])
-        self.assertEqual([c for c in self.calls if c[0] == "release"], [("release", str(task["id"]))])
+        last = self.state()["last"]
+        self.assertEqual((last["task"], last["task_state"]), (task["id"], "open"))
+        self.assertEqual(len([c for c in self.calls if c[0] == "release"]), 1)
 
-    def test_a_task_saved_but_not_released_is_released_once_and_one_a_person_dropped_is_left_and_said_so(self):
-        self.rows = [row("py:a")]
-        self.rounds(1)
-        self.finish(1, **{"py:a": "failed"})
-        real = self.tasks
-
-        def stop_at_release(*a):
-            if a[0] == "release":
-                raise Stop()
-            return real(*a)
-        self.sweep.repair.flow.tasks = stop_at_release
+    def test_stopped_after_the_release_before_it_was_saved_the_status_found_is_said_and_nothing_released_again(self):
+        self.red_sweep()
+        self.stop_after = "tasks release"
         with self.assertRaises(Stop):
-            self.rounds(2)
+            self.rounds(1)
+        self.stop_after = None
         cur = self.state()["current"]
         self.assertEqual((cur["task"], cur["task_state"]), (self.made[0]["id"], None))
-        self.made[0]["status"] = "dropped"  # a person dropped the draft meanwhile
+        self.made[0]["status"] = "work"  # the runner took it meanwhile
+        self.sweep = self.load()
+        self.rounds(1)
+        self.assertEqual(len([c for c in self.calls if c[0] == "release"]), 1)
+        self.assertEqual(self.state()["last"]["task_state"], "work")
+        self.assertIn(f"task #{self.made[0]['id']} (work)", self.text())
+
+    def test_a_draft_a_person_dropped_before_its_release_is_left_and_said_so(self):
+        self.red_sweep()
+        self.stop_before = "tasks release"
+        with self.assertRaises(Stop):
+            self.rounds(1)
+        self.stop_before = None
+        self.made[0]["status"] = "dropped"
         self.sweep = self.load()
         self.rounds(1)
         self.assertEqual((len(self.made), self.made[0]["status"]), (1, "dropped"))
-        self.assertNotIn("release", [c[0] for c in self.calls])
+        self.assertEqual(len([c for c in self.calls if c[0] == "release"]), 1)  # the one the stop cut
         state = self.state()
         self.assertEqual((state["current"], state["last"]["task_state"]), (None, "dropped"))
-        self.assertIn(f"task #{self.made[0]['id']} not released (found dropped)",
-                      self.sweep.text(self.sweep.view(self.api)))
+        self.assertIn(f"task #{self.made[0]['id']} (dropped)", self.text())
+
+    def test_another_task_under_the_sweep_s_key_is_a_conflict_never_adopted_and_the_sweep_waits(self):
+        self.red_sweep()
+        token = self.state()["current"]["token"]
+        self.task_keys[token] = (99, ["Something else", "tests-repair", {"tests": ["py:z"]}, "other"])
+        self.assertEqual(self.sweep.round_(self.api), self.sweep.IDLE)
+        cur = self.state()["current"]
+        self.assertEqual((cur["task"], cur["ended"]), (None, None))
+        self.assertIn("made as another task", cur["task_error"])
+        self.assertNotIn("release", [c[0] for c in self.calls])
+        self.assertIn("every batch is done: the reds go to a tests-repair task; refused: ", self.text())
+        del self.task_keys[token]  # the key is free again: the handover goes on
+        self.rounds(1)
+        last = self.state()["last"]
+        self.assertEqual((last["task"], last["task_state"], last["task_error"]), (self.made[0]["id"], "open", None))
 
     # --- the service ---
 
@@ -416,7 +590,7 @@ class SweepTests(TestCase):
         self.sweep.time = types.SimpleNamespace(sleep=sleep)  # the module's own copy: idle forever, here stopped
         with self.assertRaises(Stop):
             self.sweep.serve(self.api)
-        self.assertEqual((self.echoed, self.calls, self.listed_at), ([], [], []))
+        self.assertEqual((self.echoed, self.calls), ([], []))
         self.assertFalse((self.api.store("sweep").path / "sweep.json").exists())
 
     def test_two_services_at_once_run_one_sweep_the_second_ends(self):
@@ -436,22 +610,24 @@ class SweepTests(TestCase):
         state = self.state()
         self.assertEqual((state["current"]["id"], state["next"]), (1, 2))
 
-    def test_sweep_says_the_commit_done_of_all_reds_so_far_the_request_waited_for_and_the_last_task(self):
+    def test_sweep_says_the_commit_what_ran_of_all_reds_so_far_the_request_waited_for_and_the_last_task(self):
         self.rows = [row("py:a", group="py:A", median=100.0), row("py:b", group="py:B", median=100.0)]
+        self.begin()
         self.rounds(1)
-        self.finish(1, **{"py:a": "failed"})
+        self.finish(2, **{"py:a": "failed"})
         self.rounds(2)
-        self.reqs[2]["waits"] = "a foreground request goes first"
-        text = self.sweep.text(self.sweep.view(self.api))
-        self.assertIn(f"sweep #1 at {HEAD[:10]}", text)
-        self.assertIn("1/2 tests ran, 1 red (py:a) so far", text)
-        self.assertIn("waiting: ARC request 2 queued: a foreground request goes first", text)
-        self.assertIn("no sweep yet", self.sweep.text({"on": True, "current": None, "waiting": None, "last": None}))
-        self.finish(2, **{"py:b": "passed"})
+        self.reqs[3]["waits"] = "a foreground request goes first"
+        text = self.text()
+        self.assertIn(f"sweep #1 at {HEAD[:10]} since ", text)
+        self.assertIn("1 of 2 tests ran, 1 red (py:a), 1 to run so far", text)
+        self.assertIn("waiting: ARC request 3 queued: a foreground request goes first", text)
+        self.assertIn("no sweep yet",
+                      self.sweep.text({"on": True, "current": None, "waiting": None, "blocked": [], "last": None}))
+        self.finish(3, **{"py:b": "passed"})
         self.rounds(2)
-        text = self.sweep.text(self.sweep.view(self.api))
+        text = self.text()
         self.assertIn(f"last sweep #1 at {HEAD[:10]}", text)
-        self.assertIn(f"2/2 tests ran, 1 red (py:a): task #{self.made[0]['id']} released", text)
+        self.assertIn(f"2 of 2 tests ran, 1 red (py:a): task #{self.made[0]['id']} (open)", text)
 
 
 # A list-only test adapter: the tests named in the listed folder's t.txt.
@@ -468,13 +644,14 @@ class CommandTests(TestCase):
     """The commands and the service on a real project."""
     tags = ("cpu-low", "disk-low")
 
-    def test_the_tests_are_listed_at_the_sweep_s_commit_in_a_borrowed_slot_never_the_main_checkout_s(self):
+    def test_the_tests_are_listed_at_the_sweep_s_commit_by_an_arc_listing_never_in_the_main_checkout(self):
         p = self.project(units=["tests-repair"], files={"_echo/local/src/listing.py": LISTING, "t.txt": "a b c\n"},
                          local={"requires": {"tests-repair": ">=1", "tests": ">=1"},
                                 "commands": {"listing": "listing:adapter"},
                                 "contrib": {"tests:adapters": [{"id": "listing",
                                                                 "value": {"name": "listing", "command": "listing"}}]},
-                                "configure": {"slots": {"count": 1, "tags": {"ARC": [1]}}}})
+                                "configure": {"slots": {"count": 1, "tags": {"ARC": [1]}},
+                                              "pr": {"dev": "develop"}}})
         main = p.git("rev-parse", "HEAD")
         p.git("switch", "-q", "-c", "develop")  # the dev branch: c deleted, d new, b perma red
         p.write("t.txt", "a b d\n")
@@ -486,14 +663,31 @@ class CommandTests(TestCase):
         p.git("switch", "-q", "main")  # the main checkout lags behind
         r = p.run("slots", "init")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        api, sweep = p.api("tests-repair"), module("tests-repair.sweep")
-        slots = sweep.slots_.Slots(api)
-        with sweep.contextlib.redirect_stdout(sweep.io.StringIO()):
-            sweep.slots_.borrow_reserved(slots, sweep.HOLDER, main, sweep.SLOT_TAG)  # a stopped listing left it
-        self.assertEqual([r["id"] for r in sweep.listed(api, dev)], ["listing:a", "listing:d"])
-        self.assertEqual([r["id"] for r in sweep.listed(api, main)], ["listing:a", "listing:b", "listing:c"])
-        self.assertIsNone(slots.holder(1))  # given back each time
-        self.assertEqual(p.git("rev-parse", "HEAD"), main)
+        arc_api, arc_ = p.api("arc"), module("arc.arc")
+        started = []
+        patcher = mock.patch.object(arc_, "start_run", lambda a, n: started.append(n))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        api = Configured(p.api("tests-repair"), sweep=True)
+        sweep = process(api)
+        self.assertEqual(sweep.round_(api), sweep.POLL)  # the sweep pinned dev's head, its listing asked
+        cur = sweep.read(api)["current"]
+        self.assertEqual(cur["commit"], dev)
+        listing = arc_.load(arc_api, 1)
+        self.assertEqual((listing["list"], listing["background"], listing["commit"], listing["key"]),
+                         (True, True, dev, f"{cur['token']}.list.a0"))
+        arc_.tick(arc_api)  # ARC admits it as a run and runs it in its slot
+        self.assertEqual(started, [1])
+        arc_.execute(arc_api, 1)
+        self.assertIsNone(arc_.load(arc_api, 1)["error"])
+        self.assertEqual(sweep.round_(api), 0.0)
+        self.assertEqual(sweep.read(api)["current"]["tests"], ["listing:a", "listing:d"])  # the commit's own
+        self.assertEqual(sweep.round_(api), sweep.POLL)
+        batch = arc_.load(arc_api, 2)
+        self.assertEqual((batch["commit"], batch["tests"], batch["explicit"], batch["background"], batch["budget"]),
+                         (dev, ["listing:a"], True, True, "auto"))
+        self.assertEqual(p.git("rev-parse", "HEAD"), main)  # the main checkout untouched
+        self.assertIsNone(arc_.load(arc_api, 1)["slot"])  # ARC gave its slot back
 
     def test_the_service_is_contributed_and_sweep_says_it_is_off_by_default(self):
         p = self.project(units=["tests-repair"], local={"requires": {"tests-repair": ">=1"}})
@@ -505,7 +699,11 @@ class CommandTests(TestCase):
         self.assertIn("the sweep is off", r.stdout)
         self.assertIn("no sweep yet", r.stdout)
         r = p.run("tests-repair", "sweep", "--json")
-        self.assertEqual(json.loads(r.stdout), {"on": False, "current": None, "waiting": None, "last": None})
+        self.assertEqual(json.loads(r.stdout), {"on": False, "current": None, "waiting": None, "blocked": [],
+                                                "last": None})
+        r = p.run("tests-repair", "sweep", "--give-up")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("nothing is blocked", r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

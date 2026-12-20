@@ -5,8 +5,11 @@
   session               the script session of the task in ECHO_TASK_SCOPE (repair.py's doc)
   serve                 the test sweep (sweep.py's doc), a runner service (runner:services keeps it running); does
                         nothing while the setting sweep is off
-  sweep [--json]        the current sweep: its commit, tests ran of all, reds and unrun so far, the ARC request it
-                        waits for or its retry; and the last sweep with the task it made and what became of it"""
+  sweep [--json]        the current sweep: its commit, tests ran of all, reds, missing and unresolved so far, the
+                        ARC request it waits for or its next try, the blocked jobs; and the last sweep with the task
+                        it made and the status it was found in
+  sweep --give-up       the current sweep's blocked jobs are given up (a batch's tests left unresolved, a listing:
+                        the sweep ends with none) at the service's next round"""
 import argparse
 import json
 import os
@@ -54,8 +57,13 @@ def serve(api, argv) -> int:
 def sweep_(api, argv) -> int:
     ap = _parser("sweep")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--give-up", action="store_true",
+                    help="the blocked jobs of the current sweep are given up at the service's next round")
     a = ap.parse_args(argv)
     repair.bind(api)
+    if a.give_up:
+        print(sweep.ask_give_up(api))
+        return 0
     v = sweep.view(api)
     print(json.dumps(v, ensure_ascii=False) if a.json else sweep.text(v))
     return 0

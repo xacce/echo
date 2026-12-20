@@ -23,7 +23,7 @@
                  "progress": {"type": "object", "required": ["done", "total"],
                               "properties": {"done": {"type": "integer", "minimum": 0}, "total": {"type": "integer", "minimum": 0}}}}}}}}}},
   "notes": {"mode": "call",
-            "description": "What waits for the next version at a ref, each with the bump it asks for: the semver bump is the biggest; `versions status` lists them.",
+            "description": "What waits for the next version at a ref, each with the bump it asks for (shown by `versions status`; the semver version it makes is a patch: a minor or a major is only the caller's --bump).",
             "schema": {"type": "object", "required": ["ref"], "properties": {"ref": {"type": "string"}}},
             "result": {"type": "array", "items": {
              "type": "object", "required": ["id", "title", "bump"],
@@ -46,7 +46,7 @@
   "schema": {"type": "object", "additionalProperties": false,
              "properties": {
               "scheme": {"enum": ["semver", "calver", "counter"], "default": "semver",
-                         "description": "semver X.Y.Z (the bump: --bump, else the biggest of versions:notes), calver YYYY.MM.DD.N, counter 1, 2, 3"}
+                         "description": "semver X.Y.Z (the bump: --bump, else a patch when versions:notes names anything), calver YYYY.MM.DD.N, counter 1, 2, 3"}
              }}
  }
 }

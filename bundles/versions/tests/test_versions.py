@@ -103,7 +103,7 @@ class StatusTests(TestCase):
     def test_alone_it_prints_the_three_blocks(self):
         p = self.pipeline()
         lines, data = self.status(p)
-        where = (f"dev @{self.sha(p, 'dev')} · staging main @{self.sha(p, 'main')} · v1.0.0; next 1.1.0 "
+        where = (f"dev @{self.sha(p, 'dev')} · staging main @{self.sha(p, 'main')} · v1.0.0; next 1.0.1 "
                  "(1 note(s) for it)")
         self.assertEqual(lines, [
             "in work: none -> nothing in work",
@@ -122,7 +122,7 @@ class StatusTests(TestCase):
         dev = data["in_dev"]
         self.assertEqual((dev["dev"]["branch"], dev["staging"]["branch"], dev["count"], dev["not_in_staging"]),
                          ("dev", "main", 3, 2))
-        self.assertEqual((dev["version"], dev["next"], dev["where"]), ("1.0.0", "1.1.0", where))
+        self.assertEqual((dev["version"], dev["next"], dev["where"]), ("1.0.0", "1.0.1", where))
         self.assertEqual(dev["notes"], [{"id": "task-5.md", "title": "Run the thing.", "bump": "minor"}])
         self.assertEqual([(b["branch"], b["head"]) for b in data["not_in_dev"]["items"]],
                          [("chain/open", self.sha(p, "chain/open"))])
@@ -326,7 +326,7 @@ class MakeTests(TestCase):
         self.p.git("remote", "add", "origin", str(bare))
         return bare
 
-    def test_semver_bump_from_caller_or_notes(self):
+    def test_semver_bump_is_the_callers_else_a_patch_whatever_the_notes_ask(self):
         self.config("semver")
         r = self.versions("next")
         self.assertEqual(r.returncode, 1)
@@ -340,7 +340,8 @@ class MakeTests(TestCase):
         self.assertEqual(self.versions("next", "--bump", "major").stdout.strip(), "2.0.0")
         self.config("semver", notes=True)
         self.p.write("bump.txt", "minor")
-        self.assertEqual(self.versions("next").stdout.strip(), "1.5.0")
+        self.assertEqual(self.versions("next").stdout.strip(), "1.4.3")  # a minor note still makes a patch
+        self.assertEqual(self.versions("next", "--bump", "minor").stdout.strip(), "1.5.0")
 
     def test_nothing_to_release_has_its_own_exit_code(self):
         self.config("semver", notes=True)

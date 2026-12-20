@@ -35,7 +35,8 @@ class GroupTests(unittest.TestCase):
         runs = types.SimpleNamespace(by_test={}, by_group={}, head="HEAD",
                                      actuality=types.SimpleNamespace(of=lambda branch: {}))
         run = types.SimpleNamespace(limits=engine.LIMITS, over=threading.Event(), parallel=parallel, clock=None,
-                                    cap=1.0, left=lambda: None, finish=lambda: None, unordered=set(),
+                                    cap=1.0, left=lambda: None, finish=lambda: None, unordered=set(), deep=True,
+                                    timeout=0.0,
                                     call=lambda folder, adapter, ts: ({t.id: {"result": "passed"} for t in ts}, {}))
         return runs, run
 
@@ -206,7 +207,7 @@ class GroupTests(unittest.TestCase):
     def test_the_filler_window_also_keeps_the_smaller_parallel_cap(self):
         todo = [make(f"s{i}", f"G{i}") for i in range(40)]
 
-        def window_factory(_budget, limits, cap=1.0, clock=None, parallel=None):
+        def window_factory(_budget, limits, cap=1.0, clock=None, parallel=None, deep=True, timeout=0.0):
             _, window = self.fake_run(parallel)
             window.limits, window.cap = limits, cap
             return window

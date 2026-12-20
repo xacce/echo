@@ -116,11 +116,14 @@ def adapter_printing(text: str) -> str:
 
 
 def local_unit(adapters: dict[str, str], configure: dict | None = None) -> dict:
-    """The local unit: each adapter NAME is the local command NAME running `module:function`."""
+    """The local unit: each adapter NAME is the local command NAME running `module:function`. The speed suites run
+    with test_deep_performance on (its own default is off) unless `configure` sets it."""
+    configure = dict(configure or {})
+    configure["tests"] = {"test_deep_performance": True, **(configure.get("tests") or {})}
     return {"name": "local", "description": "the test project.", "api": 1, "requires": {"tests": ">=1"},
             "commands": dict(adapters),
             "contrib": {"tests:adapters": [{"id": n, "value": {"name": n, "command": n}} for n in adapters]},
-            "configure": configure or {}}
+            "configure": configure}
 
 
 ADAPTERS = {"fake": "fake:fake"}

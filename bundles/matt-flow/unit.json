@@ -46,6 +46,7 @@
              "properties": {
               "findings_agent_tags": {"type": "array", "default": [], "maxItems": 32, "items": {"type": "string", "pattern": "\\S"}},
               "findings_model_tag": {"type": "string", "pattern": "\\S", "default": "text"},
+              "budget_fill": {"type": "number", "exclusiveMinimum": 0, "default": 120, "description": "seconds of the filler after a work's own tests at its tests task (tests setting test_deep_performance off)"},
               "budget": {"type": "number", "exclusiveMinimum": 0, "default": 300, "description": "wall seconds of a work's tests by default; with the tests setting load_cap > 1, measured CPU load from other processes discounts it up to load_cap"},
               "budget_pick": {"type": "number", "exclusiveMinimum": 0, "default": 180, "description": "wall seconds of the tests a work's agent picked by default; with tests load_cap > 1, measured CPU load from other processes discounts it up to load_cap"},
               "budget_end": {"type": "number", "exclusiveMinimum": 0, "default": 600, "description": "wall seconds of the chain's tests at its hand-in by default; with tests load_cap > 1, measured CPU load from other processes discounts it up to load_cap (the filler takes what is left)"},

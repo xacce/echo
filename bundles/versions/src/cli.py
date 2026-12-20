@@ -2,7 +2,7 @@
 
   status [--json] [-v]          where work stands: in work, done and not in dev, in dev and not in a version, and
                                 what holds it (units report through versions:report); -v adds the units' links
-  next [--bump B]               the project's next version (semver: --bump, else the biggest of versions:notes)
+  next [--bump B]               the project's next version (semver: --bump, else a patch when versions:notes names anything)
   make [--bump B]               make it on the staging branch: versions:new-version, tag, push, versions:published
   publish VERSION COMMIT        versions:published again (after a failed publish or a push by hand)
 
@@ -31,7 +31,7 @@ def status_(api, argv) -> int:
 
 def _bump(cmd: str, argv) -> str | None:
     ap = _parser(cmd)
-    ap.add_argument("--bump", choices=versions.BUMPS, help="semver: the bump (default: the biggest of versions:notes)")
+    ap.add_argument("--bump", choices=versions.BUMPS, help="semver: the bump (default: a patch when versions:notes names anything; a minor or a major only this way)")
     return ap.parse_args(argv).bump
 
 

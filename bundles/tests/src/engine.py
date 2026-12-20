@@ -8,6 +8,8 @@
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
   run   [SELECT] [--force] [--budget SECONDS] [--fill] [--report FILE] [--parallel N]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
+                            In a task's session (ECHO_TASK_SCOPE set: an agent at work) only --id: the tests the
+                            agent fixes; the workflow runs the rest after it hands in.
                             --parallel: the most slots it borrows (below), lower than the setting `parallel`; 0: none,
                             the run stays in this folder
                             --budget: the whole run's budget seconds (below; wall seconds by default); spent, the
@@ -63,6 +65,16 @@ ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs some speed,
 check; it holds for --id too). A speed selects by the measured speed below. --unmeasured: only the tests without a
 measured run, each with the very-slow limit (a fresh clone measures them once); a selection that leaves unmeasured
 tests out (they count as very-slow) says how many.
+
+Test deep performance (setting `test_deep_performance`, off by default): everything below about speeds judging or
+selecting tests holds only with it on. Off, a speed is a statistic: measured from the journal and shown by `list`,
+never a verdict. No too-slow (a passed test passes whatever its time), no selection by speed (a speed in --tag, --not
+or ECHO_TESTS_NOT is left out, unmeasured tests are never hidden), no draft "make test ID faster", no moved speeds in
+`check`, no load accounting (`load_cap` counts as 1), no group costs after a run; the filler picks from every test
+(very-slow and unmeasured too) and `--budget auto` bounds each test by `test_timeout`.
+Hang bound (setting `test_timeout`, seconds, default 300; 0: none): the adapter gets it as ECHO_TEST_TIMEOUT and stops
+a test that runs longer, reporting it `timeout`; echo kills an adapter call that outlives test_timeout x its tests plus
+a minute, and its unreported tests are `timeout`. Such a timeout is a red result like failed, recorded in the journal.
 
 Tags are the test framework's categories. Speed is measured, never tagged: fast, medium, slow, very-slow, each a
 limit on one test's time: fast 1.5s, medium 5s, slow 15s, very-slow 150s (setting `limits` changes them). A test's
@@ -387,8 +399,20 @@ def measure(records: list[dict], limits: dict[str, float]) -> Speed:
 
 
 def settings() -> dict:
-    """The unit's settings: limits, load_cap, parallel, ignore (unit.json gives the defaults)."""
+    """The unit's settings: limits, load_cap, parallel, ignore, test_deep_performance, test_timeout (unit.json gives
+    the defaults)."""
     return API.settings
+
+
+def deep() -> bool:
+    """Setting `test_deep_performance` (off by default): speeds judge and select tests. Off: a speed is only shown;
+    no too-slow, no selection by speed, no draft "make faster", no load accounting."""
+    return bool(settings().get("test_deep_performance", False))
+
+
+def hard_timeout() -> float:
+    """Setting `test_timeout`: the seconds one test may take before it is stopped as `timeout` (0: no bound)."""
+    return float(settings().get("test_timeout", 300) or 0)
 
 
 def rel(p: Path) -> str:
@@ -869,6 +893,8 @@ def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] |
     selection hides it. perma: perma red tests, left out unless the task's own or named with --id."""
     if ids is not None:
         require_known(tests, ids)
+    if not deep():  # speeds select nothing: a speed in --tag / --not / ECHO_TESTS_NOT is left out
+        tags, nots, new_free = [x for x in tags if x not in SPEED], [x for x in nots if x not in SPEED], True
     out = []
     for t in tests:
         eff = t.effective_tags(own=new_free or (mine is not None and t.id in mine))
@@ -914,11 +940,13 @@ class Run:
 
     def __init__(self, budget: float | None, limits: dict[str, float], cap: float = machine_load.CAP,
                  clock: "machine_load.Budget | None" = None, tick: float = machine_load.TICK,
-                 parallel: int | None = None):
+                 parallel: int | None = None, deep: bool = True, timeout: float = 0.0):
         self.budget = budget
         self.limits = limits
         self.cap = cap
         self.parallel = parallel
+        self.deep = deep  # setting test_deep_performance: False, a passed test is never too-slow
+        self.timeout = timeout  # setting test_timeout: one test's hard bound (0: none)
         self.over = threading.Event()
         self.unordered: set[str] = set()  # adapters whose report did not say the order of the ids was kept
         self.clock = None if budget is None else clock or machine_load.Budget(budget, cap)
@@ -969,16 +997,21 @@ class Run:
     def call(self, folder: Path, adapter: str, tests: list[Test]) -> tuple[dict[str, dict], dict[str, dict]]:
         """The adapter of `folder` on the tests: (the tests' results, the groups' times by group id). Over the budget:
         killed, the tests it did not report time out."""
-        got, started = {}, False
+        got, started, hung = {}, False, False
         if not self.over.is_set():
             with tempfile.TemporaryDirectory() as d:
                 ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
                 ids.write_text("".join(t.local_id + "\n" for t in tests), encoding="utf-8")
                 extra = {} if os.name == "nt" else {"start_new_session": True}
-                p = self.start(KNOWN[adapter].argv("run", folder, ids, report), folder, env=API.env(), **extra)
+                env = {**API.env(), TIMEOUT_ENV: f"{self.timeout:g}"}
+                p = self.start(KNOWN[adapter].argv("run", folder, ids, report), folder, env=env, **extra)
                 if p is not None:
                     started = True
-                    p.wait()  # the clock kills it when the budget is spent
+                    try:  # the clock kills it when the budget is spent; the hard bound when the adapter hangs
+                        p.wait(timeout=self.timeout * len(tests) + RUN_MARGIN if self.timeout else None)
+                    except subprocess.TimeoutExpired:
+                        kill_tree(p)
+                        hung = True
                     with self.lock:
                         self.procs.discard(p)
                 try:
@@ -996,6 +1029,12 @@ class Run:
         out = {}
         for t in tests:
             r = got.get(t.local_id)
+            if isinstance(r, dict) and r.get("result") == TIMEOUT:  # the adapter stopped it at test_timeout
+                out[t.id] = {**r, "hard": True}
+                continue
+            if hung and not (isinstance(r, dict) and r.get("result") in ("passed", "failed", "skipped")):
+                out[t.id] = {"result": TIMEOUT, "hard": True}  # the adapter itself passed the hard bound
+                continue
             if not (isinstance(r, dict) and r.get("result") in ("passed", "failed", "skipped")):
                 res = {"result": TIMEOUT if self.over.is_set() else "missing"}
                 if res["result"] == TIMEOUT:
@@ -1007,7 +1046,10 @@ class Run:
 
     def judge(self, t: Test, r: dict) -> dict:
         """A passed test over its allowed limit x the load's multiplier is too-slow; over the bare one only: under_load.
-        Without a load, bare: no-psutil (the adapter reported null: tried, could not) or no-load (reported none)."""
+        Without a load, bare: no-psutil (the adapter reported null: tried, could not) or no-load (reported none).
+        test_deep_performance off: the result as the adapter gave it, never too-slow."""
+        if not self.deep:
+            return r
         load = r["load"] if isinstance(r.get("load"), dict) else None
         m = machine_load.multiplier(load, self.cap)
         bare = {} if load else {"bare": "no-psutil" if "load" in r else "no-load"}
@@ -1195,10 +1237,13 @@ def pick(pool: list[Test], actual: dict[str, float], cost, prep, left: float, rn
     return picked
 
 
-def filler_pool(tests: list[Test], chosen: list[Test], perma: set[str] = frozenset()) -> list[Test]:
-    """What the filler picks from: the tests not selected, measured and not very-slow, classified, not perma red."""
+def filler_pool(tests: list[Test], chosen: list[Test], perma: set[str] = frozenset(),
+                by_speed: bool = True) -> list[Test]:
+    """What the filler picks from: the tests not selected, classified, not perma red; by_speed (setting
+    test_deep_performance on) also measured and not very-slow."""
     ids = {t.id for t in chosen} | set(perma)
-    return [t for t in tests if t.id not in ids and t.speed.name not in (None, SPEED[-1]) and not t.problems()]
+    return [t for t in tests if t.id not in ids and not t.problems()
+            and (not by_speed or t.speed.name not in (None, SPEED[-1]))]
 
 
 def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> Run | None:
@@ -1219,7 +1264,7 @@ def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> Run | 
         run.clock.tick()
         left = run.left() or 0.0
         run.clock.grow(max(0.0, need - left))  # the verdict names it: "of Bs + Gs for the filler"
-    window = Run(max(left, need), run.limits, run.cap, parallel=run.parallel)
+    window = Run(max(left, need), run.limits, run.cap, parallel=run.parallel, deep=run.deep, timeout=run.timeout)
     grown = f"; the window grows by {need - left:.1f}s for {FILL_MIN} tests" if need > left else ""
     rng.shuffle(picked)
     print(f"filler: {len(picked)} test(s) by the lowest actuality on {dev}, shuffled{grown}", flush=True)
@@ -1234,8 +1279,8 @@ def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> Run | 
                 results[t.id] = confirmed(first, again, ordered[t.adapter])
     finally:
         window.finish()
-    moved = settle(picked, runs, run.limits, results)
-    report_moved(moved, runs, changed=[])
+    if run.deep:
+        report_moved(settle(picked, runs, run.limits, results), runs, changed=[])
     keep_run(runs, picked, results, costs)
     for line in filler_lines(runs.head, [t.id for t in picked], results):
         print(line)
@@ -1432,9 +1477,10 @@ def report_moved(moved: list[tuple], runs: Runs, changed: list[str]) -> None:
 def keep_run(runs: Runs, tests: list[Test], results: dict[str, dict], costs: list[dict]) -> None:
     """A run on committed code recorded: its results but the ones killed by the budget, its groups' costs, and the
     finished tests' actuality on the current branch."""
-    runs.append({tid: r for tid, r in results.items() if r["result"] != TIMEOUT})
+    runs.append({tid: r for tid, r in results.items() if r["result"] != TIMEOUT or r.get("hard")})
     runs.keep_groups(costs, {t.group_id: t.group_size for t in tests})
-    runs.actuality.finished(current_branch(), [tid for tid, r in results.items() if r["result"] in FINISHED])
+    runs.actuality.finished(current_branch(), [tid for tid, r in results.items()
+                                               if r["result"] in FINISHED or r.get("hard")])
 
 
 def write_report(path: str | Path | None, results: dict[str, dict]) -> None:
@@ -1458,6 +1504,7 @@ def write_report(path: str | Path | None, results: dict[str, dict]) -> None:
 
 
 AUTO = "auto"  # run --budget auto: sized by the tests the run takes
+TIMEOUT_ENV = "ECHO_TEST_TIMEOUT"  # the adapter's env: setting test_timeout, one test's hard bound in seconds (0: none)
 RUN_MARGIN = 60.0  # seconds an auto budget has beyond the tests' bounds and preparation: adapters' start, discovery
 
 
@@ -1465,7 +1512,8 @@ def sized(tests: list[Test], runs: "Runs", limits: dict[str, float]) -> float:
     """An auto budget: each test's too-slow bound (a new test: very-slow's limit), each group's preparation once (its
     last run's) and RUN_MARGIN, so only a run past all of them is killed."""
     setups = {t.group_id: overhead(t, runs) for t in tests}
-    return round(sum(t.allowed(limits) for t in tests) + sum(setups.values()) + RUN_MARGIN, 1)
+    bound = (lambda t: t.allowed(limits)) if deep() else (lambda t: hard_timeout() or t.limit(limits))  # noqa: E731
+    return round(sum(map(bound, tests)) + sum(setups.values()) + RUN_MARGIN, 1)
 
 
 def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | str | None = None,
@@ -1498,7 +1546,9 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | str | No
         budget = sized(todo, runs, limits_of(cfg))
         print(f"budget auto: {budget:g}s, the {len(todo)} test(s)' too-slow bounds, their groups' preparation and "
               f"{RUN_MARGIN:g}s")
-    run = Run(budget, limits_of(cfg), float(cfg["load_cap"]), parallel=parallel)
+    on = deep()
+    run = Run(budget, limits_of(cfg), float(cfg["load_cap"]) if on else 1.0, parallel=parallel, deep=on,
+              timeout=hard_timeout())
     try:
         if todo or missing_ids:
             code = run_selected(todo, runs, run, changed, verdict=pool is None, missing_ids=missing_ids,
@@ -1535,7 +1585,7 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
     results.update(cached or {})
     results.update(executed)
     run.finish()
-    moved = settle(todo, runs, run.limits, results)
+    moved = settle(todo, runs, run.limits, results) if run.deep else []
     bad = {tid: r for tid, r in results.items() if r["result"] not in OK}
     for tid, r in results.items():
         if r.get("under_load") and not r.get("moved"):
@@ -1549,7 +1599,8 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
               "runs) faster; its speed is measured from its runs, never set by a tag")
     print(f"{len(results) - len(bad)} passed or skipped, {len(bad)} failed or not run")
     costs = group_costs(results, todo, walls)
-    print_costs(costs)
+    if run.deep:
+        print_costs(costs)
     for line in unscaled(todo, results) if run.cap > 1 else ():  # load accounting off: nothing was to be scaled
         print(line)
     if run.over.is_set():
@@ -1616,7 +1667,7 @@ def cmd_check(tests: list[Test], runs: Runs, argv: list[str]) -> int:
         errors += ["tests not passed on this commit:"] + pending + [
             f"run `{cmd}`; for each failure find out whether the code or the test is wrong and fix that cause "
             "(never loosen or skip a test to make it pass), commit"]
-    moved = moved_here(tests, runs)
+    moved = moved_here(tests, runs) if deep() else []
     if moved:  # no red (the decision): shown so the PR's reviewer sees it
         print("\n".join(["tests that became slower on this branch (a draft task makes each faster):"] + moved))
     if errors:

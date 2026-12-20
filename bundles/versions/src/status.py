@@ -147,7 +147,7 @@ def in_dev(api, dev: str | None, staging: str | None, problems: list[str]) -> di
                 block["notes"] = versions.notes(api, dev_ref or staging_ref)
             except Exception as e:  # a note's fault is the notes' line, the version stands
                 problems.append(f"notes: {_said(api, e)}")
-            bump = versions.biggest(block["notes"])
+            bump = versions.auto_bump(block["notes"])
             if scheme != "semver" or bump:
                 block["next"] = versions.next_after(scheme, tags, bump)
     last = block["version"]

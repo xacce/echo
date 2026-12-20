@@ -1,8 +1,11 @@
 """The tests unit's commands: `python _echo/client/echo.py tests <command>` (the engine's docstring says them all)."""
 import argparse
 import math
+import os
 import sys
 from pathlib import Path
+
+from echo_ext.tasks.store import SCOPE_ENV
 
 from . import engine
 
@@ -117,6 +120,10 @@ def main(api, argv: list[str]) -> int:
         p.error("flaky add needs --passed (the commit where it passed) and --source (who found it flaky)")
     if args.cmd == "run" and args.parallel is not None and args.parallel < 0:
         p.error("--parallel is 0 or more: the most slots the run borrows")
+    if args.cmd == "run" and os.environ.get(SCOPE_ENV) and (not args.ids or args.fill or args.tag or args.nots
+                                                            or args.task or args.unmeasured):
+        p.error("in a task's session `run` takes only the tests you fix, by --id (the workflow runs the rest after "
+                "you hand in): `run --id ID [--id ID ...]`")
     if args.cmd == "run" and args.fill and args.budget is None:
         p.error("--fill needs --budget: the filler fills the time the budget has left")
     if args.cmd == "run" and args.report and args.fill:
@@ -162,7 +169,7 @@ def run(args, argv: list[str]) -> int:
         return e.cmd_groups(c.tests, c.runs, args.all)
     if args.cmd == "run":
         return e.cmd_run(c.tests, c.runs, args.force, args.budget,
-                         e.filler_pool(c.everything, c.tests, c.perma) if args.fill else None,
+                         e.filler_pool(c.everything, c.tests, c.perma, by_speed=e.deep()) if args.fill else None,
                          missing_ids=c.missing, report=args.report, parallel=args.parallel)
     return e.cmd_check(c.tests, c.runs, argv[1:])
 

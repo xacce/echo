@@ -16,6 +16,10 @@ interpreter start and imports included) and its setup (the time of its setUpClas
 isolate "test" no test shares a process, so none has a group (list gives none, the report no "$groups"). The
 output of a group with failures is printed.
 
+Hang bound: ECHO_TEST_TIMEOUT (seconds, set by the tests unit from its setting test_timeout; 0 or unset: none). A test
+that runs longer is stopped: its group's process writes what it has, that test `timeout`, and exits; the group's
+tests after it run in a new process.
+
 A group's process runs this file as a script: FOLDER is first on sys.path, never this file's folder, and only the
 standard library is imported before the project's tests.
 """
@@ -26,12 +30,14 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path.cwd()  # the folder of the tests: FOLDER of list and run, the child's cwd
+TIMEOUT_ENV = "ECHO_TEST_TIMEOUT"  # one test's hard bound in seconds (0 or unset: none)
 machine_load = None  # the child's: machine_load of unit tests, loaded by its path
 
 
@@ -124,11 +130,17 @@ class Timed(unittest.TextTestResult):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self.report, self.started, self.loads = {}, {}, {}
+        self.current = None  # (id, start) of the test running now, for the hang bound
 
     def startTest(self, test):
         self.loads[test.id()] = machine_load.snapshot() if machine_load else None  # before the clock: not its time
         self.started[test.id()] = time.perf_counter()
+        self.current = (test.id(), self.started[test.id()])
         super().startTest(test)
+
+    def stopTest(self, test):
+        self.current = None
+        super().stopTest(test)
 
     def done(self, test, result):
         start = self.started.get(test.id())
@@ -202,7 +214,15 @@ def cmd_child(load: str, report: str, ids: list[str]) -> int:
     sys.path[0] = str(ROOT)  # the project's modules, never this file's folder
     suite = unittest.TestLoader().loadTestsFromNames(ids)
     setup = time_fixtures(suite)
-    runner = unittest.TextTestRunner(stream=sys.stdout, verbosity=1, resultclass=Timed)
+    results = []
+
+    def timed(*a, **k):
+        results.append(Timed(*a, **k))
+        return results[-1]
+    bound = float(os.environ.get(TIMEOUT_ENV) or 0)
+    if bound > 0:
+        threading.Thread(target=watch, args=(results, bound, report, setup), daemon=True).start()
+    runner = unittest.TextTestRunner(stream=sys.stdout, verbosity=1, resultclass=timed)
     result = runner.run(suite)
     out = result.report
     if result.errors or result.failures:
@@ -212,22 +232,53 @@ def cmd_child(load: str, report: str, ids: list[str]) -> int:
     return 0
 
 
+def watch(results: list, bound: float, report: str, setup: list[float]) -> None:
+    """The hang bound in the group's process: a test running over `bound` seconds is reported `timeout` with what ran
+    before it, and the process ends at once (a hung test cannot be stopped otherwise)."""
+    while True:
+        time.sleep(min(1.0, bound / 4))
+        if not results or results[-1].current is None:
+            continue
+        test_id, start = results[-1].current
+        took = time.perf_counter() - start
+        if took > bound:
+            out = {**results[-1].report, test_id: {"result": "timeout", "seconds": round(took, 3)},
+                   "$setup": round(setup[0], 3)}
+            Path(report).write_text(json.dumps(out), encoding="utf-8")
+            print(f"timeout: {test_id} ran over {bound:g}s and was stopped", flush=True)
+            os._exit(3)
+
+
+def child(ids: list[str], load: str, report: Path) -> tuple[subprocess.CompletedProcess, dict]:
+    r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "child", load, str(report), *ids], cwd=ROOT,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        got = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
+    except ValueError:
+        got = {}
+    report.unlink(missing_ok=True)
+    return r, got
+
+
 def run_part(ids: list[str], load: str, whole_group: bool = True) -> tuple[dict, str, dict]:
-    """(the tests' results, the output when something failed, the group's times: {group: {"seconds", "setup"}})."""
+    """(the tests' results, the output when something failed, the group's times: {group: {"seconds", "setup"}}).
+    A test stopped by the hang bound: the tests after it run in a new process."""
+    got, outs, setup, left = {}, [], None, list(ids)
+    began = time.perf_counter()
     with tempfile.TemporaryDirectory() as d:
-        report = Path(d) / "part.json"
-        began = time.perf_counter()
-        r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "child", load, str(report), *ids], cwd=ROOT,
-                           capture_output=True, text=True, encoding="utf-8", errors="replace")
-        try:
-            got = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
-        except ValueError:
-            got = {}
-    setup = got.pop("$setup", None)
+        while left:
+            r, part = child(left, load, Path(d) / "part.json")
+            setup = part.pop("$setup", setup)
+            got.update(part)
+            outs.append(r.stdout + r.stderr)
+            if not any(v.get("result") == "timeout" for v in part.values()):
+                break
+            left = [i for i in left if i not in got]
     wall = round(time.perf_counter() - began, 3)
     groups = {ids[0].rsplit(".", 1)[0]: {"seconds": wall, "setup": setup}} if whole_group and ids else {}
-    bad = r.returncode != 0 or any(v.get("result") == "failed" for v in got.values()) or len(got) < len(ids)
-    return got, (r.stdout + r.stderr) if bad else "", groups
+    bad = r.returncode != 0 or any(v.get("result") in ("failed", "timeout") for v in got.values()) \
+        or len(got) < len(ids)
+    return got, "".join(outs) if bad else "", groups
 
 
 def cmd_run(cfg: dict, ids_file: str, report: str, load: str) -> int:

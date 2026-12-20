@@ -3,7 +3,13 @@ check, its tests run and the work gets one answer (the check's notes and the tes
 branch, merged; the chain's hand-in runs the chain's tests, fills the
 time left with other tests and opens the PR into the dev branch; the last three tasks merge it there (merge-dev,
 post-merge-tests, land), no person involved.
-Agents never run tests: they build and lint; the tests run here and what fails goes back to the agent's session.
+Agents never run the test suite: they build and lint, and may run a test they fix alone (`tests run --id`, the only
+selection the tests unit takes in a task's session); the suite runs here and what fails goes back to the agent.
+With the tests unit's setting test_deep_performance off (the default) no speed or budget judges a test: a work's
+tests task runs its own tests and then the filler (budget_fill, 120 s: the tests the dev branch ran longest ago; one
+it finds failed goes to ARC, else back to the agent), chain-end runs the chain's tests with no budget and the filler in
+budget_end, the release runs every test in one run with no budget; a hung test stops at the tests unit's test_timeout.
+What the rest of this text says of speeds, too-slow, budgets killing a run and `pick` holds with it on.
 A release, made by a person, runs the tests at release on dev and brings dev into the staging branch as a version.
 
     python _echo/client/echo.py matt-flow plan FILE.json      make the chain's draft tasks; prints their ids as JSON
@@ -179,6 +185,7 @@ reruns alone, the release's three runs) spends what each run's `budget:` line sa
 """
 import fnmatch
 import json
+import math
 import os
 import re
 import sqlite3
@@ -205,6 +212,7 @@ RERUN_FLOOR = 15.0  # seconds: less left in budget_end and a too-slow test is no
 TAIL = 3000  # of a tests run's output, what goes back to an agent
 NEVER = "very-slow"  # tests of this speed run here only as a work task's own tests
 UNOWNED = "owners: unowned "  # `tests owners record`'s line naming ids in no catalog file that are not the task's
+BUDGET_FILL = 120  # seconds: the filler's window at a work's tests task (test_deep_performance off)
 BUDGET, BUDGET_PICK, BUDGET_END = 300, 180, 600  # seconds (wall by default; CPU load discounted with tests load_cap > 1): a run over it is killed
 BUDGET_RELEASE = 1800  # seconds: the release's tests together
 BUDGET_RULE = ("wall seconds by default; with the tests setting load_cap > 1, measured CPU load from other processes "
@@ -254,6 +262,15 @@ def tests_info() -> dict | None:
         return None
     perma = API.of("tests").store("perma").path / tests_engine.PERMA
     return {"unit": "tests", "perma": perma.relative_to(API.project.root).as_posix()}
+
+
+def deep() -> bool:
+    """The tests unit's setting test_deep_performance (off by default): speeds and budgets judge the tests. Off: no
+    run is killed by a budget or sent back as too slow, nothing is selected by speed; budgets only size the filler."""
+    try:
+        return bool(API.of("tests").settings.get("test_deep_performance", False))
+    except Exception:  # no tests unit: nothing runs anyway
+        return False
 
 
 def tests_unit() -> str | None:
@@ -568,6 +585,15 @@ def select_findings(task: dict, findings: list[str]) -> str:
 
 # --- type: work ---
 
+def run_one() -> str:
+    """The agent's own test runs: only the tests it fixes, one by one (`run --id`; the tests unit refuses any other
+    selection in a task's session); the rest run after the hand-in."""
+    alone = (f"A test you fix you may run alone to see it pass: `{CLIENT} {tests_unit()} run --id ID` (only --id; "
+             "commit first: a run on uncommitted code is not recorded, and a test that passed on your committed code "
+             "is not run again after the hand-in). ") if has_tests() else ""
+    return "Do not run the test suite: the tests run for you after you hand in and what fails comes back to you here. " + alone
+
+
 def work_input(task: dict, cwd: Path, branch: str, base: str, notes: str) -> str:
     tid, run = task["id"], f"{CLIENT} tasks"
     text = (f"You work on task #{tid}: {task['title']}.\n"
@@ -577,8 +603,7 @@ def work_input(task: dict, cwd: Path, branch: str, base: str, notes: str) -> str
             "understand the problem first, then solve its cause. Make no destructive or quick-and-dirty changes that "
             "litter the project; weigh your changes and the feature you build soberly. Where the task leaves a "
             "detail open, decide it yourself, leaning on the mature, well-proven way such a feature is built.\n"
-            "Do not run the tests: they run for you after you hand in; what fails comes back to you here. Write and "
-            "change tests as the task needs; before you hand in, build the project"
+            + run_one() + "Write and change tests as the task needs; before you hand in, build the project"
             + (f" and run `{CLIENT} {tests_unit()} lint`" if has_tests() else "") + ".\n"
             f"When the work is done and committed: write what was done into the task, "
             f"`{run} section {tid} result \"...\"`, then `{run} move {tid} done`. When you cannot go on: "
@@ -674,16 +699,17 @@ class Clean:
     CPU load by other processes discounts the time up to `load_cap`): each call gets what is left and spends what it
     says."""
 
-    def __init__(self, seconds: float):
-        self.seconds, self.spent = float(seconds), 0.0
+    def __init__(self, seconds: float | None):
+        self.seconds, self.spent = None if seconds is None else float(seconds), 0.0
 
     def left(self) -> float:
-        return self.seconds - self.spent
+        """What is left; no budget (None, test_deep_performance off): never runs out."""
+        return math.inf if self.seconds is None else self.seconds - self.spent
 
     def run(self, cwd: Path, *select: str, **kw) -> tuple[int, str]:
-        """suite() within what is left."""
+        """suite() within what is left (no budget: unbounded, each test only by the tests unit's test_timeout)."""
         began = time.monotonic()
-        rc, out = suite(cwd, *select, budget=self.left(), **kw)
+        rc, out = suite(cwd, *select, budget=None if self.seconds is None else self.left(), **kw)
         self.spent += spent(out, time.monotonic() - began)
         return rc, out
 
@@ -841,10 +867,14 @@ def group_note(work: dict, cwd: Path, base: str) -> None:
         tasks("section", str(work["id"]), "group cost", "--remove")
 
 
-FIX = ("For each failure find out whether the code or the test is wrong and fix that cause (never loosen or skip a "
-       "test); too-slow: the test is over the time limit of the speed after its measured one; one such run can be "
-       "noise, a test that stays over is made (or the code it runs) faster; never tag a speed. Commit, then move the "
-       "task to done again:\n")
+FIX_SLOW = ("; too-slow: the test is over the time limit of the speed after its measured one; one such run can be "
+            "noise, a test that stays over is made (or the code it runs) faster; never tag a speed")
+
+
+def fix() -> str:
+    return ("For each failure find out whether the code or the test is wrong and fix that cause (never loosen or skip "
+            "a test)" + (FIX_SLOW if deep() else "") + ". Commit, then move the task to done again:\n")
+
 
 
 class Arc(NamedTuple):
@@ -860,8 +890,10 @@ def tests_failed(work: dict, cwd: Path) -> str | Arc:
     if not has_tests():
         return ""
     cfg = settings()
-    budget, budget_pick = float(cfg.get("budget", BUDGET)), float(cfg.get("budget_pick", BUDGET_PICK))
     base = chain_base(cwd, work["fields"]["chain"])
+    if not deep():
+        return task_tests_plain(work, cwd, base, float(cfg.get("budget_fill", BUDGET_FILL)))
+    budget, budget_pick = float(cfg.get("budget", BUDGET)), float(cfg.get("budget_pick", BUDGET_PICK))
     rc, out = suite(cwd, "--task", base=base, budget=budget, never=())
     if rc == OVER:  # killed: no new numbers for the note
         return (f"The tests of your task took over {budget:g}s of budget together ({BUDGET_RULE}) and were killed. "
@@ -869,7 +901,7 @@ def tests_failed(work: dict, cwd: Path) -> str | Arc:
                 "the task to done again:\n" + out)
     group_note(work, cwd, base)
     if rc:
-        return "The tests of your task fail. " + FIX + out
+        return "The tests of your task fail. " + fix() + out
     picked = work["fields"].get("tests_pick") or []
     if work["fields"].get("repair_tests"):  # it works on given tests: those and its new ones ran, nothing else
         return ""
@@ -895,7 +927,29 @@ def tests_failed(work: dict, cwd: Path) -> str | Arc:
     if failed and arc_type():
         return Arc(failed, out, base)
     if rc:
-        return "Your task's tests pass, but other tests of the project fail now: your change broke them. " + FIX + out
+        return "Your task's tests pass, but other tests of the project fail now: your change broke them. " + fix() + out
+    return ""
+
+
+def task_tests_plain(work: dict, cwd: Path, base: str, window: float) -> str | Arc:
+    """tests_failed with test_deep_performance off: the work's own tests (`--task`, no budget: a hung test stops at
+    the tests unit's test_timeout); green, the filler in `window` seconds on the same code (tests the dev branch ran
+    longest ago). A test the filler finds failed is the change's to answer: ARC decides whose (matt-flow:arc), else it
+    goes back to the agent. A repair (given tests) runs only its own."""
+    rc, out = suite(cwd, "--task", base=base, never=())
+    if rc:
+        return "The tests of your task fail. " + fix() + out
+    if work["fields"].get("repair_tests"):
+        return ""
+    rc, out = suite(cwd, "--task", base=base, budget=max(window, 1.0), never=(), fill=True, whole=True)
+    found = filler_found(out)
+    failed = sorted({line.partition(": ")[2].split(" ", 1)[0] for line in (found[1] if found else [])
+                     if line.startswith("failed: ")})
+    if failed and arc_type():
+        return Arc(failed, out[-TAIL:], base)
+    if failed:
+        return ("Your task's tests pass, but other tests of the project fail now on your code (the filler ran them): "
+                "your change broke them. " + fix() + out[-TAIL:])
     return ""
 
 
@@ -1087,7 +1141,7 @@ def arc_result(data: dict) -> str:
     said.append(f"tests again: #{new}")
     failed = ("Your task's tests pass, but other tests fail with your change and pass without it (at "
               f"{req['commit'][:10]}, where your task started): your change broke them: {', '.join(broke)}. "
-              + FIX + given.get("out", "")) if broke else ""
+              + fix() + given.get("out", "")) if broke else ""
     changes = review_changes(check)
     if failed or changes:
         back_to_work(tasks("show", str(new)), work, check, changes, failed)
@@ -1105,8 +1159,18 @@ def check_input(task: dict, work: dict) -> str:
             + (f" (PR {work['fields']['pr']})" if work["fields"].get("pr") else "") + ".\n"
             f"Look at it as the person who will own this code: the task (`{run} show {wid}`), its result and the "
             f"diff (`git -C {slot} diff origin/{chain}...HEAD`, or `{chain}...HEAD` without a remote). "
-            "Review it from every side and put every problem on the table, architectural and compatibility ones too, "
-            "even when they are big. Be critical and concrete: what to change and how. Do not change any file.\n"
+            "Review the task and how it affects the rest of the system. Every real bug is CHANGES: a line of the "
+            "task's description that is not met, a bug in the code the diff adds or changes, and a bug the task "
+            "causes elsewhere (a caller, another module, a flow that worked before). Go through the description line "
+            "by line and follow each line through the real code (the real callers and commands, not the tests' "
+            "stubs), and try to make it fail with the cases it names or implies (a missing or empty input, an error "
+            "from something it calls, something else happening at the same time). Then follow what the diff changes "
+            "to everything that uses it. Name every real bug, not just the first: where it is, how it fails, and how "
+            "to fix it. A finding is a bug only when you can say how it fails in normal use; reproduce it when that "
+            "is cheap. Do not write at all: hypotheticals (a crash between two writes, another version of the "
+            "software running beside this one, numbers at some scale), style, nice-to-haves, and problems the code "
+            "had before this task that the task does not touch or make worse: they are not bugs of this task. "
+            "Nothing real: OK. Do not change any file.\n"
             f"Write your opinion into your task: `{run} section {tid} opinion \"...\"`. Its first line is exactly "
             "OK (nothing to change) or CHANGES; then your notes in the first person, the way a teammate says "
             "them (\"I'd rather...\", \"this breaks when...\"). Then `" + f"{run} move {tid} done`.\n")
@@ -1191,9 +1255,11 @@ def prepare_end(data: dict) -> dict:
     budget = float(settings().get("budget_end", BUDGET_END))
     text = (f"Every task of this feature is merged into {chain}. Work only in the folder {cwd} (branch {chain}).\n"
             "Make sure everything works together: build the project, run its checks and "
-            f"`{CLIENT} {tests_unit()} lint`, fix what is broken and commit. Do not run the tests: after you "
-            f"hand in the chain's tests (fast and medium) run, within {budget:g}s together, and what fails or is too "
-            "slow comes back to you: the chain owns its tests. Fix the cause, never loosen or skip a test"
+            f"`{CLIENT} {tests_unit()} lint`, fix what is broken and commit. "
+            + run_one() + (f"After you hand in the chain's tests (fast and medium) run, within {budget:g}s together, "
+                           "and what fails or is too slow comes back to you" if deep() else
+                           "After you hand in the chain's tests run and what fails comes back to you")
+            + ": the chain owns its tests. Fix the cause, never loosen or skip a test"
             + (" (failures of the slow tests of this chain are in `slow tests` below)" if section(task, "slow tests")
                else "") + f". The PR into {dev} is opened for you after that. First write what you found and did, "
             f"`{run} section {tid} result \"...\"`, then `{run} move {tid} done`. When you cannot go on: "
@@ -1232,7 +1298,8 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = No
     left (fill=False: none). True when green."""
     tid, to = str(task["id"]), to or task
     budget = float(settings().get("budget_end", BUDGET_END))
-    clock = Clean(budget)
+    on = deep()  # off: no budget kills the chain's tests (test_timeout bounds each); budget_end is the filler's
+    clock = Clean(budget if on else None)
     base = chain_base(cwd, dev_branch()) if has_tests() else ""  # named: an ECHO_PR_BASE around must not move --task
     # passed ones are not run again: only what the agent changed, or still fails
     rc, out = clock.run(cwd, "--task", base=base, never=END_NOT, whole=True)
@@ -1247,7 +1314,7 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = No
     if rc and slow_only:  # the machine's load can do this as well as the test
         give_back(to, "tests", "The chain's tests are too-slow, also when run again alone (what each run "
                   "gave is below). Other tasks run on this machine beside the hand-in, so this can be load. "
-                  + FIX + out[-TAIL:])
+                  + fix() + out[-TAIL:])
         return False
     if rc:
         rounds = task["fields"].get("test_rounds", 0) + 1
@@ -1255,11 +1322,11 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = No
         if rounds >= MAX_TEST_ROUNDS:
             tasks("move", tid, "blocked", "--reason", f"the tests failed {rounds} times")
         else:
-            give_back(to, "tests", "The chain's tests fail. " + FIX + out[-TAIL:])
+            give_back(to, "tests", "The chain's tests fail. " + fix() + out[-TAIL:])
         return False
     settled(to, "tests")
     if fill:
-        fill_end(task, cwd, base, clock.left())
+        fill_end(task, cwd, base, clock.left() if on else budget)
     return True
 
 
@@ -2528,10 +2595,13 @@ def release_input(task: dict, cwd: Path, dev: str, staging: str, conflicts: list
         f"changelog the project keeps). Build the project, run its checks and `{CLIENT} {tests_unit()} "
         "lint`; fix what is broken and commit. When the project's versioning (versions' setting `scheme`) "
         f"is semver without a bump script, choose the bump from what came in: `{run} field {tid} bump patch` (or "
-        "minor, major). Do not run the tests: after you hand in the tests not measured yet, every fast, medium and "
-        f"slow test and every test tagged `staging` run, within {budget:g}s together, and what fails or is too slow "
-        "comes back to you here. Then your job is to fix the cause or to make the tests (or the code they run) "
-        "faster in this folder, never to skip, loosen, delete or move a test (fewer tests at the end than at the "
+        "minor, major). " + run_one() + (
+            "After you hand in the tests not measured yet, every fast, medium and "
+            f"slow test and every test tagged `staging` run, within {budget:g}s together, and what fails or is too slow "
+            "comes back to you here. Then your job is to fix the cause or to make the tests (or the code they run) "
+            "faster in this folder" if deep() else
+            "After you hand in every test of the project runs and what fails comes back to you here. Then your job "
+            "is to fix the cause in this folder") + ", never to skip, loosen, delete or move a test (fewer tests at the end than at the "
         f"start blocks the release). Green: your branch goes to {dev}, {dev} is merged into {staging} and the version "
         f"is made. First write what came in and what you did, `{run} section {tid} result \"...\"`, then "
         f"`{run} move {tid} done`. When you cannot go on: `{run} move {tid} blocked --reason \"...\"`.\n")
@@ -2741,9 +2811,10 @@ def release_tests(task: dict, cwd: Path) -> bool:
         return False
     budget = float(settings().get("budget_release", BUDGET_RELEASE))
     fresh = count_tests(cwd, "--unmeasured") or 0
-    clock = Clean(budget)
+    on = deep()  # off: every test in one run, no budget (test_timeout bounds each)
+    clock = Clean(budget if on else None)
     rc, outs, raw, slow_only = 0, [], [], False
-    for select in RELEASE_SELECT:
+    for select in RELEASE_SELECT if on else ((),):
         if clock.left() <= 0:
             rc = OVER
             break
@@ -2770,7 +2841,7 @@ def release_tests(task: dict, cwd: Path) -> bool:
         return False
     if rc and slow_only:  # the machine's load can do this as well as the test
         send_back(task["id"], "tests", "The release's tests are too-slow, also when run again alone. Other tasks "
-                  "run on this machine beside the release, so this can be load. " + FIX + out)
+                  "run on this machine beside the release, so this can be load. " + fix() + out)
         return False
     if rc:
         rounds, last = round_up(task, "test_rounds", MAX_RELEASE_TEST_ROUNDS)
@@ -2778,7 +2849,7 @@ def release_tests(task: dict, cwd: Path) -> bool:
             tasks("section", tid, "tests", out)
             block(task, f"the release's tests failed {rounds} times: a person looks")
         else:
-            send_back(task["id"], "tests", "The release's tests fail. " + FIX + out)
+            send_back(task["id"], "tests", "The release's tests fail. " + fix() + out)
         return False
     counted = "\n".join(raw)
     ran = sum(map(int, RAN.findall(counted)))
@@ -3092,7 +3163,7 @@ def sync_input(task: dict, root_id: int, cwd: Path, branch: str, dev: str, merge
         f"that task is going (`{run} show ID` says what it is for), keep the intent of both sides, do not finish "
         "or rewrite their work.\n"
         "Then build the project" + (f" and run `{CLIENT} {tests_unit()} lint`" if has_tests() else "") +
-        " in each merged folder and fix what the merge broke. Do not run the tests, do not push and do not give "
+        " in each merged folder and fix what the merge broke. " + run_one() + "Do not push and do not give "
         "any folder back: after you hand in, the tests of each merged branch run (red comes back to you here, and "
         "is yours to fix; in a task's branch only the tests that passed before the merge: the others are that "
         "task's unfinished work, never yours to build), then the branches are pushed and the chain resumes.\n"
@@ -3198,7 +3269,7 @@ def finish_sync(data: dict) -> None:
         if rounds >= MAX_TEST_ROUNDS:
             tasks("move", str(tid), "blocked", "--reason", f"the tests failed {rounds} times")
         else:
-            send_back(tid, "tests", "Tests fail after the sync. " + FIX + out)
+            send_back(tid, "tests", "Tests fail after the sync. " + fix() + out)
         return
     settled(task, "tests")
     try:

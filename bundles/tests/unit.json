@@ -28,6 +28,8 @@
                          "description": "a speed's limit in seconds (default fast 1.5, medium 5, slow 15, very-slow 150)"},
               "load_cap": {"type": "number", "minimum": 1, "default": 1, "description": "the most a limit and a budget are scaled by the machine's load (1, the default: load accounting is off; a project that needs it sets e.g. 5)"},
               "parallel": {"type": "integer", "minimum": 0, "default": 4, "description": "slots a long run borrows at most (0: none)"},
+              "test_deep_performance": {"type": "boolean", "default": false, "description": "speeds judge and select tests: too-slow, selection by speed, draft tasks to make a test faster, load accounting (off, the default: a speed is only measured and shown)"},
+              "test_timeout": {"type": "number", "minimum": 0, "default": 300, "description": "seconds one test may run before it is stopped as timeout (0: no bound)"},
               "ignore": {"type": "array", "items": {"type": "string"}, "default": ["*.md", "_echo/*"],
                          "description": "globs of files whose change keeps a run's proof (the code is the same)"}
              }},

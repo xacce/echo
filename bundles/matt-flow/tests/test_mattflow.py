@@ -408,7 +408,7 @@ class MattFlowTests(EndToEnd):
             if c["type"] == "work":
                 for word in ("critic", "review", "acceptance"):
                     self.assertNotIn(word, c["prompt"].lower())
-        self.assertIn("Do not run the tests", calls[0]["prompt"])
+        self.assertIn("Do not run the test suite", calls[0]["prompt"])
 
         gh = [json.loads(l) for l in self.gh_log.read_text(encoding="utf-8").splitlines()]
         creates = [(a[a.index("--head") + 1], a[a.index("--base") + 1]) for a in gh if a[:2] == ["pr", "create"]]
@@ -714,6 +714,7 @@ class TestsStepTests(TestCase):
                                       else self.work if a[0] == "show" else None)
         self.flow.tests_info = lambda: TESTS
         self.flow.settings = lambda: {}
+        self.flow.deep = lambda: True  # test_deep_performance on: the speed rules (DeepOffTestsStepTests: off)
         self.flow.chain_base = lambda cwd, chain: f"origin/{chain}"
         self.flow.group_note = lambda *a: None
         self.flow.suite = lambda cwd, *select, **kw: self.suites.append((select, kw)) or (self.codes.pop(0), "out")
@@ -851,6 +852,43 @@ class TestsStepTests(TestCase):
         self.check["status"] = "open"
         self.assertEqual(self.flow.prepare_tests({"task": {"id": 8, "fields": {"work": 7, "check": 9}}}),
                          {"wait": "the owner check #9 is open"})
+
+
+class DeepOffTestsStepTests(TestCase):
+    """test_deep_performance off: the work's own tests with no budget (test_timeout bounds each), then the filler in
+    the short window budget_fill on the same code; no fast+medium run of the project, no pick, no speed words."""
+
+    def setUp(self):
+        TestsStepTests.setUp(self)  # the same stand as the speed suite's
+        self.flow.deep = lambda: False
+
+    step = TestsStepTests.step
+
+    def test_own_tests_then_the_filler_then_the_pr_merged(self):
+        self.step(0, 0)
+        self.assertEqual(self.suites, [
+            (("--task",), {"base": "origin/chain/x", "never": ()}),
+            (("--task",), {"base": "origin/chain/x", "budget": 120.0, "never": (), "fill": True, "whole": True})])
+        self.assertEqual((self.backs, len(self.prs), self.accepted), ([], 1, [7]))
+
+    def test_the_filler_window_is_a_setting(self):
+        self.flow.settings = lambda: {"budget_fill": 30}
+        self.step(0, 0)
+        self.assertEqual(self.suites[1][1]["budget"], 30.0)
+
+    def test_own_tests_red_go_back_without_a_word_on_speed(self):
+        self.step(1)
+        self.assertEqual(len(self.suites), 1)
+        ((_, failed),) = self.backs
+        self.assertIn("The tests of your task fail.", failed)
+        self.assertNotIn("too-slow", failed)
+        self.assertNotIn("faster", failed)
+
+    def test_a_repair_runs_only_its_own(self):
+        self.work["fields"]["repair_tests"] = ["fake:a"]
+        self.step(0)
+        self.assertEqual(len(self.suites), 1)
+        self.assertEqual(self.backs, [])
 
 
 class BringChainTests(TestCase):
@@ -1135,6 +1173,7 @@ class ChainEndTests(TestCase):
         f = self.flow
         f.tasks = self.tasks
         f.settings = lambda: {}
+        f.deep = lambda: True  # test_deep_performance on: the speed budgets
         f.uncommitted = lambda task, cwd: True
         f.tests_info = lambda: TESTS
         f.echo = self.echo
@@ -2469,6 +2508,7 @@ class TestsRefreshTests(TestCase):
         self.task = {"id": 12, "type": "tests-refresh", "status": "work", "fields": {"slot": "slot12"}, "sections": []}
         f.tasks = self.tasks
         f.settings = lambda: {}
+        f.deep = lambda: True  # test_deep_performance on: speeds pick the filler pool, slow suites make drafts
         f.tests_info = lambda: TESTS
         f.echo = self.echo
         f.git = self.git
@@ -2650,6 +2690,12 @@ class TestsRefreshTests(TestCase):
         self.merged()
         self.assertEqual([a[1] for a in self.adds()],
                          ["tests refresh: 1 test(s) at or below 0.5 on develop", "make the tests faster"])
+
+    def test_deep_performance_off_drafts_no_make_them_faster_and_counts_slow_stale_tests(self):
+        self.flow.deep = lambda: False
+        self.rows = [self.row("a", 0.0, "fast", 1500.0), self.row("c", 0.0, "very-slow", 900.0)]
+        self.merged()
+        self.assertEqual([a[1] for a in self.adds()], ["tests refresh: 2 test(s) at or below 0.5 on develop"])
 
     def test_the_handler_and_the_type_are_the_unit_s(self):
         unit = json.loads((SOURCE / "unit.json").read_text(encoding="utf-8"))
@@ -2890,11 +2936,15 @@ class OwnerCheckTests(TestCase):
     def setUp(self):
         self.flow = load_flow()
 
-    def test_the_owner_check_reviews_every_side_and_not_the_unit(self):
+    def test_the_owner_check_reviews_the_task_and_its_effect_on_the_system_and_not_the_unit(self):
         work = {"id": 1, "title": "W", "fields": {"chain": "chain/x", "slot": "s"},
                 "sections": [{"name": "unit", "text": "ONE-UNIT-TEXT"}]}
         text = self.flow.check_input({"id": 2, "fields": {}}, work)
-        self.assertIn("from every side and put every problem on the table", text)
+        self.assertIn("Review the task and how it affects the rest of the system. Every real bug is CHANGES", text)
+        self.assertIn("a bug the task causes elsewhere", text)
+        self.assertIn("Do not write at all: hypotheticals", text)
+        self.assertNotIn("Later", text)
+        self.assertNotIn("every side", text)
         self.assertNotIn("ONE-UNIT-TEXT", text)
         self.assertNotIn("unit", text)
 
@@ -2949,6 +2999,7 @@ class ReleaseTests(TestCase):
         self.unmeasured = "[]"  # `tests list --unmeasured`: the tests this clone never ran
         f.tasks = self.tasks
         f.settings = lambda: self.settings
+        f.deep = lambda: True  # test_deep_performance on: tiers in one budget
         f.root = lambda: self.root
         f.dev_branch = lambda: "develop"
         f.staging_branch = lambda: "main"
@@ -3023,6 +3074,14 @@ class ReleaseTests(TestCase):
         self.assertIn(("tests", "merged", "release/5", "--into", "develop"), self.other)  # its runs count for dev
         (gate,) = [c for c in self.calls if c[:3] == ("section", "5", "gate")]
         self.assertIn("9 test(s) ran", gate[3])
+
+    def test_deep_performance_off_runs_every_test_in_one_run_with_no_budget(self):
+        self.flow.deep = lambda: False
+        self.finish()
+        ((run, kw),) = self.runs
+        self.assertEqual(run, ("tests", "run"))  # no speed left out, no --budget: test_timeout bounds each test
+        self.assertEqual(kw["env"], {})
+        self.assertEqual(self.staged, [("develop", "h1")])
 
     def test_the_bump_is_checked_before_the_tests(self):
         self.task["fields"]["bump"] = "minor"

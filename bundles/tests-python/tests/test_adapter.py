@@ -91,6 +91,19 @@ class Ordered(unittest.TestCase):
 '''
 
 
+HUNG = '''import time
+import unittest
+
+
+class Hung(unittest.TestCase):
+    def test_a(self): pass
+
+    def test_b(self): time.sleep(60)
+
+    def test_c(self): pass
+'''
+
+
 class ParseTests(unittest.TestCase):
     def test_tests_groups_and_tags(self):
         got = python.parse(SOURCE_TEXT, "tests.test_x")
@@ -174,10 +187,11 @@ class RunTests(TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return json.loads(r.stdout)
 
-    def run_ids(self, ids: list[str]):
+    def run_ids(self, ids: list[str], **env):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "ids.txt").write_text("\n".join(ids), encoding="utf-8")
-            r = self.adapter("run", str(self.p.root), str(Path(d) / "ids.txt"), str(Path(d) / "report.json"))
+            r = self.p.run("tests-python", "adapter", "run", str(self.p.root), str(Path(d) / "ids.txt"),
+                           str(Path(d) / "report.json"), **({"env": env} if env else {}))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             return r, json.loads((Path(d) / "report.json").read_text(encoding="utf-8"))
 
@@ -230,6 +244,14 @@ class RunTests(TestCase):
         self.assertLess(tests, group["setup"])
         self.assertGreaterEqual(group["seconds"], group["setup"] + tests)  # the process holds both and its start
         self.assertTrue(all(set(v) - {"load"} == {"result", "seconds"} for v in report.values()), report)
+
+    def test_a_test_over_the_hang_bound_is_stopped_as_timeout_and_its_group_goes_on(self):
+        self.p.write("pkg/test_hung.py", HUNG)
+        r, report = self.run_ids([f"pkg.test_hung.Hung.test_{x}" for x in "abc"], ECHO_TEST_TIMEOUT="1")
+        self.assertEqual({i.rsplit("_", 1)[1]: v["result"] for i, v in report.items() if not i.startswith("$")},
+                         {"a": "passed", "b": "timeout", "c": "passed"})
+        self.assertGreaterEqual(report["pkg.test_hung.Hung.test_b"]["seconds"], 1)
+        self.assertIn("timeout: pkg.test_hung.Hung.test_b ran over 1s", r.stdout)
 
     def test_a_group_runs_its_tests_in_the_order_given(self):
         self.p.write("pkg/test_order.py", ORDERED)

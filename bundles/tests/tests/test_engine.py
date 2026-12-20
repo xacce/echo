@@ -3,6 +3,7 @@ of an adapter. The engine's API is a stand-in that runs an adapter as a Python s
 import contextlib
 import io
 import json
+import random
 import sys
 import tempfile
 import threading
@@ -28,6 +29,25 @@ def journal_in(d: str) -> Store:
 
 
 class GroupTests(unittest.TestCase):
+    tags = ("cpu-low", "disk-low")
+
+    def fake_run(self, parallel=None):
+        runs = types.SimpleNamespace(by_test={}, by_group={}, head="HEAD",
+                                     actuality=types.SimpleNamespace(of=lambda branch: {}))
+        run = types.SimpleNamespace(limits=engine.LIMITS, over=threading.Event(), parallel=parallel, clock=None,
+                                    cap=1.0, left=lambda: None,
+                                    call=lambda folder, adapter, ts: ({t.id: {"result": "passed"} for t in ts}, {}))
+        return runs, run
+
+    def slots_asked(self, todo, parallel=None, setting=4) -> list[int]:
+        """The borrow calls of one execute of TODO: run.parallel is PARALLEL, the machine setting is SETTING."""
+        asked: list[int] = []
+        runs, run = self.fake_run(parallel)
+        with mock.patch.multiple(engine, borrow=lambda n: asked.append(n) or [],
+                                 settings=lambda: {"parallel": setting}):
+            engine.execute(todo, runs, run, clean=True)
+        return asked
+
     def test_a_test_without_a_group_is_its_own(self):
         self.assertEqual(make("a").group_id, "fake:a")
         self.assertEqual(make("a", "G").group_id, "fake:G")
@@ -173,28 +193,28 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(out.getvalue().splitlines(), ["fake:G: 9.0s wall, 1.0s in its 1 test, 7.0s setup"])
 
     def test_a_group_that_dominates_the_run_does_not_take_slots_it_cannot_use(self):
-        asked = []
-        runs = types.SimpleNamespace(by_test={}, by_group={})
-        run = types.SimpleNamespace(limits=engine.LIMITS, over=threading.Event(), parallel=None,
-                                    call=lambda folder, adapter, ts: ({t.id: {"result": "passed"} for t in ts}, {}))
         big = engine.Test("fake:big", "fake", "f.fake", frozenset(), engine.Speed("very-slow", 100.0, 5),
                           "G")  # 150s: its group dominates
         small = [make(f"s{i}") for i in range(5)]  # 1.5s each
-        with mock.patch.multiple(engine, borrow=lambda n: asked.append(n) or [], settings=lambda: {"parallel": 4}):
-            engine.execute([big, *small], runs, run, clean=True)
-        self.assertEqual(asked, [1])  # one more part holds all the small ones; four slots would only wait
+        self.assertEqual(self.slots_asked([big, *small]), [1])  # one part for all small; four slots would only wait
 
-    def test_the_runs_own_cap_replaces_the_setting_parallel(self):
-        asked = []
-        runs = types.SimpleNamespace(by_test={}, by_group={})
-        run = types.SimpleNamespace(limits=engine.LIMITS, over=threading.Event(), parallel=0,
-                                    call=lambda folder, adapter, ts: ({t.id: {"result": "passed"} for t in ts}, {}))
+    def test_the_run_cap_lowers_but_never_raises_the_setting_parallel(self):
         todo = [make(f"s{i}", f"G{i}") for i in range(40)]  # 60s in 40 groups: worth slots by the setting
-        with mock.patch.multiple(engine, borrow=lambda n: asked.append(n) or [], settings=lambda: {"parallel": 4}):
-            engine.execute(todo, runs, run, clean=True)
-            run.parallel = None
-            engine.execute(todo, runs, run, clean=True)
-        self.assertEqual(asked, [0, 4])  # --parallel 0: none; no cap of its own: the setting's four
+        for setting, parallel, asked in ((4, None, [4]), (4, 0, [0]), (4, 2, [2]), (0, 4, [0]), (2, 4, [2])):
+            self.assertEqual(self.slots_asked(todo, parallel=parallel, setting=setting), asked, (setting, parallel))
+
+    def test_the_filler_window_also_keeps_the_smaller_parallel_cap(self):
+        todo = [make(f"s{i}", f"G{i}") for i in range(40)]
+        for setting, parallel, asked in ((4, 0, [0]), (0, 4, [0]), (4, 2, [2])):
+            got: list[int] = []
+            runs, run = self.fake_run(parallel)
+            with mock.patch.multiple(engine, borrow=lambda n: got.append(n) or [],
+                                     settings=lambda: {"parallel": setting},
+                                     dev_branch=lambda: "main",
+                                     pick=lambda *a: todo, settle=lambda *a: [], report_moved=lambda *a: None,
+                                     keep_run=lambda *a: None, filler_lines=lambda *a: []):
+                engine.fill(todo, runs, run, random.Random(0))
+            self.assertEqual(got, asked, (setting, parallel))
 
 
 class AdapterCallTests(unittest.TestCase):

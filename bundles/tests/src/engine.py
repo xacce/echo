@@ -8,7 +8,8 @@
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
   run   [SELECT] [--force] [--budget SECONDS] [--fill] [--parallel N]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
-                            --parallel: the most slots it borrows (below); 0: none, the run stays in this folder
+                            --parallel: the most slots it borrows (below), lower than the setting `parallel`; 0: none,
+                            the run stays in this folder
                             --budget: the whole run's clean seconds (below); spent, the run is killed (exit
                             code 3).
                             --fill (needs --budget): the time the budget has left after them goes to the filler
@@ -88,7 +89,8 @@ with its seconds, the load ({"cpu": u, "disk": u}) and the limit's multiplier.
 Parallel: on a clean working tree, a run that would take over 30s (by the tests' last times, else their limits)
 borrows free prepared slots (unit slots, detached at HEAD) at the same commit, splits the tests between them and this
 folder and gives the slots back after. Setting `parallel` caps the slots (default 4, 0: off); `run --parallel N`
-caps this run's (0: none), whatever the setting says. A killed run (budget)
+lowers this run's cap (0: none): it borrows the smaller of N and the setting, so it never raises the machine's limit.
+A killed run (budget)
 kills the adapters' whole process trees.
 
 Budget: in clean seconds, never for the time the machine's load took. While the run goes its process samples the
@@ -849,7 +851,7 @@ def kill_tree(p: subprocess.Popen) -> None:
 class Run:
     """One `run`: its budget of clean seconds (machine_load.Budget: spent at the machine's load, sampled while the run
     goes) and the limits; when the budget is spent every adapter still running is killed. parallel: the most slots it
-    borrows (None: the setting `parallel`)."""
+    borrows (None: the setting `parallel`); the setting still caps it."""
 
     def __init__(self, budget: float | None, limits: dict[str, float], cap: float = machine_load.CAP,
                  clock: "machine_load.Budget | None" = None, tick: float = machine_load.TICK,
@@ -1065,8 +1067,9 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
     cost = lambda g: sum(estimate(t, runs, run.limits) for t in g) + overhead(g[0], runs)  # noqa: E731
     groups = by_group(shared)
     total, longest = sum(map(cost, groups)), max(map(cost, groups), default=0.0)
-    cap = settings()["parallel"] if run.parallel is None else run.parallel
-    want = int(cap) if clean and total > PARALLEL_FROM else 0
+    setting = int(settings()["parallel"])
+    cap = setting if run.parallel is None else min(setting, run.parallel)
+    want = cap if clean and total > PARALLEL_FROM else 0
     # a part is worth a slot only while the longest group leaves room for it
     extra = borrow(min(want, len(groups) - 1, math.ceil(total / longest) - 1 if longest else 0))
     results: dict[str, dict] = {}
@@ -1365,7 +1368,7 @@ def keep_run(runs: Runs, tests: list[Test], results: dict[str, dict], costs: lis
 def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = None,
             pool: list[Test] | None = None, rng: random.Random | None = None, parallel: int | None = None) -> int:
     """pool: the tests the filler picks from (--fill), None: no filler. parallel: the most slots it borrows (--parallel),
-    None: the setting."""
+    None: the setting; the smaller of the two is used."""
     if importlib.util.find_spec("psutil") is not None:
         close(NO_PSUTIL)  # psutil is importable again: an open "psutil is missing" problem is stale
     bad = unclassified(tests)

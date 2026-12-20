@@ -30,7 +30,8 @@ def parser() -> argparse.ArgumentParser:
             s.add_argument("--force", action="store_true")
             s.add_argument("--budget", type=float)
             s.add_argument("--fill", action="store_true")
-            s.add_argument("--parallel", type=int, help="the most slots the run borrows (0: none); default: the setting")
+            s.add_argument("--parallel", type=int,
+                           help="the most slots the run borrows, at most the setting (0: none); default: the setting")
     s = sub.add_parser("merged")
     s.add_argument("branch")
     s.add_argument("--into", required=True)

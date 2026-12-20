@@ -121,7 +121,8 @@ group is its own. After a run the costliest groups that reported their wall time
 wall time against the sum of their tests' times; a group that also reports its setup (what its fixtures take once for
 all its tests) is judged by that, else by the difference. Only a group whose tests all passed has a cost. `groups`
 shows the last numbers, one per group, kept in the journal (groups.json); a rerun of fewer tests than the group has
-updates only the setup.
+updates only the setup. `list --json` gives each test its group's preparation as `setup` (seconds, once for the
+group however many of its tests run; 0 when unknown), for a caller that sizes a run's budget.
 
 Actuality: a number 0..1 per test and branch, kept in the journal (actuality.json). A recorded run that finished a
 test (passed, failed or too-slow) sets it to 1 on the current branch; a test killed by the budget, skipped or missing,
@@ -1343,7 +1344,8 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str |
     actual = runs.actuality.of(branch)
     if as_json:
         print(json.dumps([{"id": t.id, "file": t.file, "tags": sorted(t.tags), "group": t.group_id,
-                           "group_size": t.group_size, "speed": t.speed.name, "median": t.speed.median,
+                           "group_size": t.group_size, "setup": round(overhead(t, runs), 3),
+                           "speed": t.speed.name, "median": t.speed.median,
                            "measured": t.speed.runs,
                            "state": runs.state(t.id), "runs": len(runs.by_test.get(t.id, [])),
                            "last": last_run(runs.by_test.get(t.id, [])), "flaky": flaky_of(runs, t.id),

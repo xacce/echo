@@ -112,6 +112,28 @@ class TasksTest(TestCase):
         self.assertEqual([e["event"] for e in t.js("log", "2")], ["created", "moved", "moved", "moved"])
         self.assertEqual(set(t.js("show", "2")["times"]), {"draft", "open", "work", "done"})
 
+    def test_add_with_a_key_makes_one_task_however_often_and_however_close_it_is_asked(self):
+        """A caller retrying after a stop (or whose first `tasks add` outlived it) gets the task made with its key."""
+        t = self.tasks()
+        self.assertEqual(t.js("add", "Repair", "--key", "sweep-1-ab", "--field", "x=1", "--body", "first"),
+                         {"id": 1, "new": True})
+        self.assertEqual(t.js("add", "Repair again", "--key", "sweep-1-ab", "--body", "second"), {"id": 1, "new": False})
+        self.assertEqual(t.out("add", "Repair", "--key", "sweep-1-ab"), "1")
+        one = t.js("show", "1")
+        self.assertEqual((one["title"], one["fields"]["x"]), ("Repair", 1))
+        self.assertEqual(next(x["text"] for x in one["sections"] if x["name"] == "description"), "first")
+        self.assertEqual([e["event"] for e in t.js("log", "1")], ["created"])
+        self.assertEqual(t.js("add", "Other", "--key", "sweep-2"), {"id": 2, "new": True})
+        self.assertEqual(t.js("add", "Plain"), {"id": 3})  # no key: the answer as ever
+        self.assertIn("an add key is", t.err("add", "Bad", "--key", "a b"))
+        st = store_.Store(t.api)
+        self.addCleanup(st.close)
+        with mock.patch.object(st, "added", side_effect=[None, 1]):  # its check ran before the first one committed
+            with self.assertRaises(store_.KeyTaken) as caught:
+                st.add("Late", key="sweep-1-ab")
+        self.assertEqual(caught.exception.tid, 1)
+        self.assertEqual(sorted(x["id"] for x in t.js("list")), [1, 2, 3])  # the late insert left nothing
+
     def test_a_body_file_holding_a_dash_is_literal_and_a_missing_file_spawns_nothing(self):
         t = self.tasks()
         dash = t.p.write("dash.txt", "-")

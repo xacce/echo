@@ -1,10 +1,12 @@
 """arc commands: python _echo/client/echo.py arc <command> [args].
 
-  request --commit C --id ID [--id ID ...] [--background] [--explicit [--budget S]] [--json]
+  request --commit C --id ID [--id ID ...] [--background] [--explicit [--budget S]] [--key K] [--json]
                                                      queue a run; prints its number. --background: it yields to every
                                                      other request (started only when no foreground one is queued,
                                                      never preempted, one slot only). --budget: the explicit run's
-                                                     wall seconds (default: the setting explicit_budget)
+                                                     wall seconds (default: the setting explicit_budget). --key: the
+                                                     caller's idempotency key: the request made with it is printed,
+                                                     never a second one
   show N                                             a request as JSON: state, slot, background, results
   list [--json]                                      the requests, newest first (background ones say so)
   serve                                              the ARC system (runner:services keeps it running)
@@ -37,6 +39,7 @@ def request(api, argv) -> int:
                     help="yield to every other request: started only when no foreground one is queued")
     ap.add_argument("--budget", type=float,
                     help="with --explicit: the run's wall seconds (default: the setting explicit_budget)")
+    ap.add_argument("--key", help="an idempotency key: the request made with it is the answer, never a second one")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     ids = list(a.ids or [])
@@ -46,7 +49,8 @@ def request(api, argv) -> int:
                     if line.strip()]
         except OSError as e:
             raise arc.ArcError(f"--ids-file: {e}") from None
-    n = arc.request(api, a.commit, ids, explicit=a.explicit, background=a.background, budget=a.budget)
+    n = arc.request(api, a.commit, ids, explicit=a.explicit, background=a.background, budget=a.budget,
+                    key=a.key)
     print(json.dumps(arc.load(api, n), ensure_ascii=False) if a.json else n)
     return 0
 

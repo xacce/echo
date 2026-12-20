@@ -228,10 +228,61 @@ class ArcTests(TestCase):
     def test_a_budget_is_refused_without_explicit_or_when_not_over_zero(self):
         with self.assertRaisesRegex(arc_.ArcError, "explicit request"):
             arc_.request(self.api, self.head, ["fake:t1"], budget=10)
-        for bad in (0, -1, True, "10"):
-            with self.assertRaisesRegex(arc_.ArcError, "over 0"):
+        for bad in (0, -1, True, "10", float("inf"), float("nan")):
+            with self.assertRaisesRegex(arc_.ArcError, "finite number of seconds over 0"):
                 arc_.request(self.api, self.head, ["fake:t1"], explicit=True, budget=bad)
         self.assertEqual(arc_.numbers(self.api), [])
+
+    def test_a_budgeted_request_is_in_v3_so_a_dispatcher_before_the_budget_never_runs_it(self):
+        """An older dispatcher reads top-level and v2/ records and would run a budgeted one under explicit_budget:
+        it sees only a done reservation. This one reads v3/, a foreground budgeted request going first."""
+        self.init_slots()
+        root = arc_.store(self.api).path
+        self.assertEqual(arc_.request(self.api, self.head, ["fake:t1"], background=True), 1)  # unbudgeted: v2
+        self.assertEqual(arc_.request(self.api, self.head, ["fake:t2"], explicit=True, budget=30), 2)
+        self.assertEqual(arc_.request(self.api, self.head, ["fake:t3"], explicit=True, background=True, budget=9), 3)
+        self.assertTrue((root / "v2" / "1.json").is_file())
+        for n in (2, 3):
+            self.assertTrue((root / "v3" / f"{n}.json").is_file())
+            marker = json.loads((root / f"{n}.json").read_text(encoding="utf-8"))
+            self.assertEqual((marker["state"], marker["queue"]), ("done", "v3"))
+            self.assertFalse((root / "v2" / f"{n}.json").exists())
+        self.assertEqual([self.req(n)["state"] for n in (1, 2, 3)], ["queued"] * 3)
+        self.assertEqual(arc_.numbers(self.api), [1, 2, 3])
+        self.assertTrue(arc_.new_foreground(self.api, 1))  # request 2 is a foreground one, though in v3
+        self.assertFalse(arc_.new_foreground(self.api, 2))
+        arc_.tick(self.api)
+        self.assertEqual(self.started, [2])  # the foreground one first, on the one ARC slot
+        self.assertEqual([self.req(n)["state"] for n in (1, 2, 3)], ["queued", "starting", "queued"])
+
+    def test_a_key_gives_the_one_request_made_with_it(self):
+        n = arc_.request(self.api, self.head, ["fake:t1", "fake:t2"], explicit=True, background=True, budget=20,
+                         key="sweep-1.b0.a0")
+        self.assertEqual(self.req(n)["key"], "sweep-1.b0.a0")
+        again = arc_.request(self.api, "HEAD", ["fake:t1", "fake:t2"], explicit=True, background=True, budget=20.0,
+                             key="sweep-1.b0.a0")  # a retry: the same request, nothing queued
+        self.assertEqual((again, arc_.numbers(self.api)), (n, [n]))
+        with self.assertRaisesRegex(arc_.ArcError, f"the key sweep-1.b0.a0 is request {n}, with another tests, budget"):
+            arc_.request(self.api, self.head, ["fake:t1"], explicit=True, background=True, budget=5,
+                         key="sweep-1.b0.a0")
+        for bad in ("", "-x", "a b", "a/b", "x" * 121):
+            with self.assertRaisesRegex(arc_.ArcError, "a request key is"):
+                arc_.request(self.api, self.head, ["fake:t1"], key=bad)
+        self.assertEqual(arc_.numbers(self.api), [n])
+        out = json.loads(self.echo("arc", "request", "--commit", self.head, "--id", "fake:t1", "--id", "fake:t2",
+                                   "--explicit", "--background", "--budget", "20", "--key", "sweep-1.b0.a0", "--json"))
+        self.assertEqual(out["id"], n)
+
+    def test_a_key_whose_request_is_gone_or_another_s_makes_a_new_one(self):
+        root = arc_.store(self.api).path
+        n = arc_.request(self.api, self.head, ["fake:t1"], key="k1")
+        (root / f"{n}.json").unlink()  # ARC lost it: its number is free again
+        m = arc_.request(self.api, self.head, ["fake:t2"])  # another request takes that number
+        self.assertEqual(m, n)
+        k = arc_.request(self.api, self.head, ["fake:t1"], key="k1")  # the index names a request of no such key
+        self.assertNotEqual(k, m)
+        self.assertEqual((self.req(k)["key"], self.req(m)["key"]), ("k1", None))
+        self.assertEqual(arc_.request(self.api, self.head, ["fake:t1"], key="k1"), k)
 
     def test_an_explicit_request_is_refused_on_an_older_tests_unit(self):
         old = SimpleNamespace(unit=SimpleNamespace(contract=2))

@@ -1,0 +1,4 @@
+bump: minor
+Upgrade arc, tasks, tests and tests-repair together: the test sweep needs arc 5 (`arc request --budget`, `--key`), tasks 4 (`tasks add --key`, the clone's tasks store gets its add_keys table on its first write) and tests 4 (`setup` in `tests list --json`).
+Restart every runner of the clone after the upgrade, before anyone turns the sweep on: a budgeted ARC request waits in the queue v3, which only an arc 5 service dispatches (an older one never runs it, so it cannot run it with the wrong budget).
+The sweep is off by default. To turn it on: `"configure": {"tests-repair": {"sweep": true}}` in `_echo/local/unit.json` (optionally `"sweep_size": N`, default 300), at least one slot tagged ARC (`slots` setting `tags`), then restart the runner (services read their settings once). `python _echo/client/echo.py tests-repair sweep` shows it.

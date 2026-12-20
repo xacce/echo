@@ -10,7 +10,9 @@ work_agent_tags of the work tasks.
 prepare (the runner calls `tests-repair step prepare`) actualizes the reds first, with no slot held (ARC borrows
 slots): it resolves the dev branch's head to a commit SHA, reads the perma red channel at that SHA (absent file: none;
 an unreadable ref or a bad map is an error), and runs the reds through ARC at that SHA (field `request`: `arc request
---explicit --ids-file`, the request fresh and every test's outcome its own). A stored request is checked against the
+--explicit --ids-file --budget`, the request fresh and every test's outcome its own; its budget is the reds' own
+too-slow bounds, their groups' preparation once and a margin, so many slow reds are not cut by one default budget).
+A stored request is checked against the
 task's current reds, the tests api and the executor's completed report proof (`report_version`); a request that does
 not match or carries no proof is refused. The task answers `wait` while the request is not done; an error of the
 request blocks the task (the field goes, opened again it asks anew); if the dev branch moved while it waited,
@@ -138,6 +140,40 @@ def taken() -> set[str]:
     """The tests a work task still going was given."""
     return {i for t in flow.tasks("list", "--type", "work") or [] if t["status"] not in flow.GONE
             for i in t["fields"].get("repair_tests") or []}
+
+
+# --- a run's size: the tests unit's own limits ---
+
+MARGIN = 60.0  # seconds a run's budget has beyond its tests' bounds and setups: the adapters' start and discovery
+
+
+def as_test(row: dict) -> tests_engine.Test:
+    """A `tests list --json` row (or just {"id"}: a test not listed, new) as the tests unit's Test, for its limits."""
+    speed = row.get("speed") if row.get("speed") in tests_engine.SPEED else None
+    return tests_engine.Test(row["id"], row["id"].split(":", 1)[0], row.get("file") or "", frozenset(),
+                             speed=tests_engine.Speed(speed))
+
+
+def seconds(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else None
+
+
+def setups(rows: list[dict]) -> float:
+    """The groups' preparation (`setup` of `tests list --json`), once a group."""
+    by_group = {}
+    for r in rows:
+        by_group[r.get("group") or r["id"]] = seconds(r.get("setup")) or 0.0
+    return sum(by_group.values())
+
+
+def budget_of(rows: list[dict], limits: dict) -> float:
+    """The wall seconds a fresh run of ROWS gets: each test's too-slow bound (the tests unit's rule; a test not
+    measured: very-slow's), each group's preparation once, and MARGIN. Only a run past all of them is a timeout."""
+    return round(sum(as_test(r).allowed(limits) for r in rows) + setups(rows) + MARGIN, 1)
+
+
+def limits() -> dict:
+    return tests_engine.limits_of(flow.API.of("tests").settings)
 
 
 def dev_commit(cwd: Path | None = None) -> str:
@@ -318,7 +354,11 @@ def actualize(task: dict) -> dict | None:
             if not ids:
                 return None  # the session says there is nothing to take
             with ids_file(ids) as path:
-                made = flow.echo("arc", "request", "--commit", commit, "--ids-file", path, "--explicit", "--json")
+                rows = {r["id"]: r for r in json_of(flow.root(), "tests", "list", "--json", "--ids-file", path,
+                                                    "--allow-missing") or [] if isinstance(r, dict)}
+                budget = budget_of([rows.get(i) or {"id": i} for i in ids], limits())  # every red: no default cap
+                made = flow.echo("arc", "request", "--commit", commit, "--ids-file", path, "--explicit",
+                                 "--budget", f"{budget:g}", "--json")
             req = json.loads(made.stdout)
             flow.tasks("field", tid, "request", str(req["id"]))
         if req["state"] != "done":

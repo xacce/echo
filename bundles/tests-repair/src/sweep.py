@@ -3,46 +3,58 @@ stalest tests of the clone at the dev branch's head and hands their reds to a te
 sweep` prints it.
 
 While the project setting `sweep` is off the service does nothing. On, it runs one sweep after another:
-- start: the dev branch's head as a commit SHA, and the `sweep_size` tests with the oldest last run in the tests
-  journal (`tests list --json`: `last.at`, any commit; a test never run is the oldest; ties by id), never a perma red
-  one (`tests list` leaves them out) nor one a work task still going was given (`repair_tests`);
-- batches, planned at the start: the tests stalest first in their groups (a group's tests always in one batch), each
-  batch about BATCH seconds of their measured time (the median, else the last time, else the limit of their speed; a
-  group longer than that is a batch of its own). A batch's budget is the sum of its tests' too-slow bounds (the tests
-  unit's own rule) plus MARGIN: only a run past every test's own bound is killed, so a timeout is a real one;
+- start: the dev branch's head as a commit SHA, pinned for the whole sweep;
+- listing, at that commit: a slot tagged ARC is borrowed at the SHA for the moment of `tests list --json` there (on
+  the set the runs use; the clone's journal is shared by every worktree), then given back. So the tests are the
+  commit's own (a test new on dev is seen, a deleted one is not, the perma red marks are the commit's), never the main
+  checkout's. Taken: the `sweep_size` tests with the oldest last run (`last.at`, any commit; never run is the oldest;
+  ties by id), never a perma red one (`tests list` leaves them out) nor one already in hand: given to a work task still
+  going (`repair_tests`) or to a tests-repair task not finished (its `tests`), so a red waiting for its repair is not
+  swept and handed over again;
+- batches, planned then: the tests stalest first in their groups (a group's tests always in one batch), each batch
+  about BATCH seconds (the tests' median, else their last time, else their speed's limit, plus each group's
+  preparation once; a group longer than that is a batch of its own). A batch's budget (repair.budget_of): its tests'
+  too-slow bounds (the tests unit's rule), its groups' preparation once and a margin: only a genuine hang times out;
 - one batch in flight: an explicit background ARC request at the sweep's commit (`arc request --explicit
-  --background --budget`). ARC starts it only when no task's request waits and runs it in one slot, so task requests
-  always go first and the sweep uses ARC's slots when they have time; a sweep may take hours;
-- a finished request: its outcomes are the batch's; a request that ended in an error gives the batch none (said in
-  the batch) and the sweep goes on. A test without an outcome is no red and, its last run unchanged, leads the next
-  sweep;
-- end, when every batch ran: the reds (failed, too-slow, timeout; missing, skipped, incomplete, unknown and no
-  outcome are not) go to one tests-repair task, fields `tests` (the reds), `commit` (the sweep's), `work_model_tag`
-  high and `sweep` (the sweep's token), released at once: the runner takes it, and it runs the reds again at the dev
-  branch's head before it plans anything. No red: no task. Then the next sweep, at the dev branch's head then; a sweep
-  that got no outcome at all (every request failed) waits IDLE seconds first.
+  --background --budget B --key K`). ARC starts it only when no task's request waits and runs it in one slot, so task
+  requests always go first and the sweep uses ARC's slots when they have time; a sweep may take hours;
+- a finished request: the outcomes that say something (passed, failed, too-slow, timeout, skipped, missing) are
+  kept. A request that ended in an error, has no explicit report proof, or left tests without an outcome (incomplete:
+  never started; unknown) is tried again for those tests only, after a backoff, TRIES times in all; then they are
+  `unrun` (said with the error, in the sweep and in the last sweep: never counted as ran) and the sweep goes on;
+- end, when every batch is done: the reds (failed, too-slow, timeout; missing, skipped and unrun are not) go to one
+  tests-repair task, fields `tests` (the reds), `commit` (the sweep's), `work_model_tag` high, released at once: the
+  runner takes it, and it runs the reds again at the dev branch's head before it plans anything. No red: no task. Then
+  the next sweep, at the dev branch's head then; a sweep that got no outcome at all waits IDLE seconds first.
 
 State: the clone's store tests-repair:sweep, sweep.json {next (the next sweep's number), current, last (the last
-finished sweep)}; a sweep {id, commit, started, ended, tests (stalest first), batches [{tests, budget, asked,
-request, done, ended, error}], results {ID: outcome}, reds, token, task, released}. Each change is saved before the
-next effect and every effect is preceded by its intent, so a runner stopped at any point resumes the same sweep (same
-commit, the batches left):
-- a batch's request: `asked` (the time) is saved before `arc request`, the request's number right after it. A batch
-  asked without a number (stopped in between) takes the background request ARC holds for the sweep's commit and the
-  batch's tests made since `asked`, or asks again when there is none; a request that finished meanwhile is read, never
-  run again; a request ARC no longer has is asked again;
-- the repair task: the token is saved before `tasks add` and carried by the task (its field `sweep`), its id right
-  after, `released` after `tasks release`; a sweep stopped in between finds its task by the token: exactly one task a
-  sweep. A task that is no draft any more (released or dropped by a person) is not released again.
+finished sweep)}; a sweep {id, token, commit, started, ended, tests (None while not listed), batches [{tests,
+budget, attempt, request, retry, errors, done, ended}], results {ID: outcome}, unrun {ID: why}, reds, task,
+task_state}. Each change is saved before the next step, and every effect outside is idempotent by a key, so a runner
+stopped at any point (its `arc request` or `tasks add` process may outlive it) resumes the same sweep (same commit,
+the batches left) and never makes a thing twice:
+- a batch's request has the key TOKEN.bINDEX.aATTEMPT: asked again after a stop, ARC answers with the request made
+  with it. A request read back must be the batch's (its key, commit, tests, explicit, background and budget), else
+  the number is not ours any more (ARC lost the request and gave the number again) and the batch asks anew; a
+  request ARC no longer has is asked anew too; a finished one is read, never run again;
+- the repair task is `tasks add --key TOKEN`: one task a sweep, whatever stopped where. It is released while it is a
+  draft; one that is no draft any more is left as it is, and the state says what was found (`task_state`: released,
+  or the status found), never that a dropped draft was released;
+- a slot borrowed for listing is held by the name `tests-repair-sweep`: one a stopped service left is given back
+  before the next borrow.
 serve holds the store's key `serve` while it runs: one sweep a clone, however many runners serve it (another one says
 so and ends; its runner starts it again a minute later)."""
+import contextlib
+import io
 import json
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from echo import api as echo_api
-from echo_ext.tests import engine as tests_engine
+from echo_ext.slots import slots as slots_
+from echo_ext.tasks.store import RUN_ENV, SCOPE_ENV
 
 from . import repair
 
@@ -54,10 +66,13 @@ POLL = 30.0  # seconds: the batch's request is not done yet, or a round failed
 IDLE = 600.0  # seconds: nothing to sweep, or the last sweep got no outcome
 OFF = 3600.0  # seconds: the setting sweep is off
 BATCH = 180.0  # seconds of the tests' measured time a batch holds (whole groups; at least one)
-MARGIN = 60.0  # seconds a batch's budget has beyond its tests' bounds: the adapters' start and discovery
+TRIES = 3  # requests a batch's tests get before the ones still without an outcome are unrun
+BACKOFF = 60.0  # seconds before a batch's second request; doubled for each one after
+SLOT_TAG = "ARC"  # the slots the listing borrows: ARC's, as the runs
+HOLDER = "tests-repair-sweep"  # the name a listing's slot is borrowed under
 MODEL_TAG = "high"  # the repair chain's work tasks
-FIELD = "sweep"  # the repair task's field: the token of the sweep that made it
 TITLE = "Repair the red tests of test sweep #{}"
+SAYS = ("passed", "failed", "too-slow", "timeout", "skipped", "missing")  # outcomes a request's report settles
 
 
 class SweepError(echo_api.EchoError):
@@ -68,9 +83,11 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def flow():
-    """matt-flow's flow, as repair binds it."""
-    return repair.flow
+def stamp(text) -> datetime | None:
+    try:
+        return datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
 
 
 # --- the state ---
@@ -96,7 +113,80 @@ def write(api, state: dict) -> None:
     store(api).write(FILE, json.dumps(state, indent=1, ensure_ascii=False))
 
 
-# --- a new sweep ---
+def pending(sweep: dict) -> dict | None:
+    """The batch in flight: the first one not done."""
+    return next((b for b in sweep.get("batches") or [] if not b["done"]), None)
+
+
+# --- a new sweep: the tests at its commit ---
+
+def start(api, state: dict) -> dict:
+    """A new sweep at the dev branch's head, its commit pinned and saved as the current one; not listed yet."""
+    n = int(state.get("next") or 1)
+    sweep = {"id": n, "token": f"sweep-{n}-{os.urandom(8).hex()}", "commit": repair.dev_commit(), "started": now(),
+             "ended": None, "tests": None, "batches": [], "results": {}, "unrun": {}, "reds": None, "task": None,
+             "task_state": None}
+    state.update(current=sweep, next=n + 1)
+    write(api, state)
+    return sweep
+
+
+def free_left(api, s) -> None:
+    """Give back the slots a stopped service's listing left borrowed (held by HOLDER)."""
+    for n in s.tag_slots.get(SLOT_TAG, []):
+        try:
+            h = s.holder(n)
+        except echo_api.EchoError:
+            continue  # unreadable: never release what cannot be verified
+        if h and h.get("task") == HOLDER:
+            with contextlib.redirect_stdout(io.StringIO()):
+                slots_.release(s, n, force=True, expected=h.get("id"))
+
+
+def borrow(api, commit: str) -> tuple[Path, str]:
+    """A free slot tagged ARC at COMMIT, detached, held by HOLDER: (its path, the reservation)."""
+    s = slots_.Slots(api)
+    free_left(api, s)
+    with contextlib.redirect_stdout(io.StringIO()):
+        return slots_.borrow_reserved(s, HOLDER, commit, SLOT_TAG)
+
+
+def give_back(api, path: Path, reservation: str) -> None:
+    with contextlib.redirect_stdout(io.StringIO()):
+        slots_.release(slots_.Slots(api), int(path.name), force=True, expected=reservation)
+
+
+def list_at(api, root: Path) -> list[dict]:
+    """`tests list --json` of the worktree ROOT on this set (every speed: the sweep's selection is its own)."""
+    env = {k: v for k, v in api.env().items() if k not in (SCOPE_ENV, RUN_ENV)}
+    r = api.run("tests", "list", ["--json"], build=str(api.set.path), root=root, env={**env, "ECHO_TESTS_NOT": ""},
+                capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        if r.returncode:
+            raise ValueError
+        rows = json.loads(r.stdout)
+    except ValueError:
+        raise SweepError("`tests list --json` failed: " + (r.stdout + r.stderr).strip()[-3000:]) from None
+    return [x for x in rows or [] if isinstance(x, dict) and repair.valid_id(x.get("id"))]
+
+
+def listed(api, commit: str) -> list[dict]:
+    """The tests at COMMIT, listed in a slot borrowed for the moment."""
+    path, reservation = borrow(api, commit)
+    try:
+        return list_at(api, path)
+    finally:
+        give_back(api, path, reservation)
+
+
+def in_hand() -> set[str]:
+    """The tests given to a work task still going or to a tests-repair task not finished: their repair is under way."""
+    held = repair.taken()
+    for t in repair.flow.tasks("list", "--type", repair.TYPE) or []:
+        if t["status"] not in repair.flow.GONE:
+            held |= {i for i in (t["fields"].get("tests") or []) if isinstance(i, str)}
+    return held
+
 
 def last_at(row: dict) -> str:
     """When the test last ran (the journal's local time, which sorts as text); "" when it never ran: the oldest."""
@@ -105,46 +195,30 @@ def last_at(row: dict) -> str:
     return at if isinstance(at, str) else ""
 
 
-def stalest(size: int) -> list[dict]:
-    """`tests list --json` rows of the SIZE tests with the oldest last run, oldest first; perma red ones are not
-    listed, the ones a work task still going was given are left out."""
-    rows = repair.read_json("tests", "list", "--json", label="tests list --json",
-                            env={"ECHO_TESTS_NOT": ""})  # every speed: the sweep's selection is its own
-    busy = repair.taken()
-    rows = [r for r in rows or [] if isinstance(r, dict) and repair.valid_id(r.get("id")) and r["id"] not in busy]
-    rows.sort(key=lambda r: (last_at(r), r["id"]))
+def stalest(rows: list[dict], size: int, held: set[str]) -> list[dict]:
+    """The SIZE rows with the oldest last run, oldest first, none of HELD."""
+    rows = sorted((r for r in rows if r["id"] not in held), key=lambda r: (last_at(r), r["id"]))
     return rows[:size]
-
-
-def as_test(row: dict) -> tests_engine.Test:
-    """The row as the tests unit's Test, for its limits."""
-    speed = row.get("speed") if row.get("speed") in tests_engine.SPEED else None
-    return tests_engine.Test(row["id"], row["id"].split(":", 1)[0], row.get("file") or "", frozenset(),
-                             speed=tests_engine.Speed(speed))
-
-
-def number(v) -> float | None:
-    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else None
 
 
 def cost(row: dict, limits: dict) -> float:
     """The test's measured time: its median, else its last time, else its speed's limit (a new test: very-slow's)."""
     last = row.get("last") if isinstance(row.get("last"), dict) else {}
     for v in (row.get("median"), last.get("seconds")):
-        if number(v) is not None:
-            return number(v)
-    return as_test(row).limit(limits)
+        if repair.seconds(v) is not None:
+            return repair.seconds(v)
+    return repair.as_test(row).limit(limits)
 
 
 def plan(rows: list[dict], limits: dict) -> list[dict]:
-    """The batches of ROWS (stalest first): whole groups in the order of their stalest test, about BATCH seconds
-    each; a batch's budget is its tests' too-slow bounds plus MARGIN."""
+    """The batches of ROWS (stalest first): whole groups in the order of their stalest test, about BATCH seconds each
+    with the groups' preparation; a batch's budget is repair.budget_of its tests."""
     groups: dict[str, list[dict]] = {}
     for r in rows:
         groups.setdefault(r.get("group") or r["id"], []).append(r)
     parts, part, spent = [], [], 0.0
     for g in groups.values():
-        c = sum(cost(r, limits) for r in g)
+        c = sum(cost(r, limits) for r in g) + repair.setups(g)
         if part and spent + c > BATCH:
             parts.append(part)
             part, spent = [], 0.0
@@ -152,96 +226,120 @@ def plan(rows: list[dict], limits: dict) -> list[dict]:
         spent += c
     if part:
         parts.append(part)
-    return [{"tests": [r["id"] for r in p], "budget": round(sum(as_test(r).allowed(limits) for r in p) + MARGIN, 1),
-             "asked": None, "request": None, "done": False, "ended": None, "error": None} for p in parts]
+    return [{"tests": [r["id"] for r in p], "budget": repair.budget_of(p, limits), "attempt": 0, "request": None,
+             "retry": None, "errors": [], "done": False, "ended": None} for p in parts]
 
 
-def start(api, state: dict) -> dict | None:
-    """A new sweep at the dev branch's head, saved as the current one; None when there is no test to take."""
-    commit = repair.dev_commit()
-    rows = stalest(int(api.settings.get("sweep_size", SIZE)))
+def take(api, state: dict, sweep: dict) -> bool:
+    """The sweep's tests and batches, from the listing at its commit; False when there is no test to take (the
+    sweep is dropped, its number not spent)."""
+    rows = stalest(listed(api, sweep["commit"]), int(api.settings.get("sweep_size", SIZE)), in_hand())
     if not rows:
-        return None
-    limits = tests_engine.limits_of(api.of("tests").settings)
-    sweep = {"id": int(state.get("next") or 1), "commit": commit, "started": now(), "ended": None,
-             "tests": [r["id"] for r in rows], "batches": plan(rows, limits), "results": {}, "reds": None,
-             "token": None, "task": None, "released": False}
-    state.update(current=sweep, next=sweep["id"] + 1)
+        state.update(current=None, next=sweep["id"])
+        write(api, state)
+        return False
+    sweep["tests"] = [r["id"] for r in rows]
+    sweep["batches"] = plan(rows, repair.limits())
     write(api, state)
-    return sweep
+    return True
 
 
 # --- the batch in flight ---
 
+def key_of(sweep: dict, batch: dict) -> str:
+    return f"{sweep['token']}.b{sweep['batches'].index(batch)}.a{batch['attempt']}"
+
+
+def outstanding(sweep: dict, batch: dict) -> list[str]:
+    """The batch's tests with no outcome yet that are not unrun."""
+    return [t for t in batch["tests"] if t not in sweep["results"] and t not in sweep["unrun"]]
+
+
 def ask(sweep: dict, batch: dict) -> int:
-    """The batch's explicit background ARC request at the sweep's commit; its number."""
-    with repair.ids_file(batch["tests"]) as path:
+    """The batch's explicit background ARC request for its tests left, at the sweep's commit, under its key: the
+    request made with the key if there is one (a retry after a stop), else a new one; its number."""
+    with repair.ids_file(outstanding(sweep, batch)) as path:
         req = repair.read_json("arc", "request", "--commit", sweep["commit"], "--ids-file", path, "--explicit",
-                               "--background", "--budget", f"{batch['budget']:g}", "--json", label="arc request")
+                               "--background", "--budget", str(float(batch["budget"])), "--key", key_of(sweep, batch),
+                               "--json", label="arc request")
     return int(req["id"])
-
-
-def stamp(text) -> datetime | None:
-    try:
-        return datetime.fromisoformat(text)
-    except (TypeError, ValueError):
-        return None
-
-
-def adopt(sweep: dict, batch: dict) -> int | None:
-    """The request a stopped sweep asked for the batch without saving its number: ARC's background request for the
-    sweep's commit and exactly the batch's tests, made since the batch was asked (the oldest such)."""
-    since = stamp(batch["asked"])
-    if since is None:
-        return None
-    mine = []
-    for r in repair.read_json("arc", "list", "--json", label="arc list --json") or []:
-        made = stamp(r.get("made")) if isinstance(r, dict) else None
-        if made is not None and made >= since and r.get("background") and r.get("commit") == sweep["commit"] \
-                and r.get("tests") == batch["tests"] and isinstance(r.get("id"), int):
-            mine.append(r["id"])
-    return min(mine, default=None)
 
 
 def request_of(n: int) -> dict | None:
     """ARC's request N (`arc show`); None when ARC has no such request."""
-    r = flow().echo("arc", "show", str(n), check=False)
+    r = repair.flow.echo("arc", "show", str(n), check=False)
     if r.returncode:
         if "no such request" in r.stdout + r.stderr:
             return None
-        raise SweepError(f"`arc show {n}` failed: " + (r.stdout + r.stderr).strip()[-flow().TAIL:])
+        raise SweepError(f"`arc show {n}` failed: " + (r.stdout + r.stderr).strip()[-repair.flow.TAIL:])
     try:
         return json.loads(r.stdout)
     except ValueError:
-        raise SweepError(f"`arc show {n}` gave no JSON: {r.stdout.strip()[-flow().TAIL:]}") from None
+        raise SweepError(f"`arc show {n}` gave no JSON: {r.stdout.strip()[-repair.flow.TAIL:]}") from None
+
+
+def ours(sweep: dict, batch: dict, req: dict) -> bool:
+    """REQ is the batch's request: its key, and so its commit, tests and mode."""
+    if req.get("key") != key_of(sweep, batch):
+        return False  # ARC lost ours and gave its number to another request
+    want = {"commit": sweep["commit"], "tests": outstanding(sweep, batch), "explicit": True, "background": True,
+            "budget": float(batch["budget"])}
+    differs = [k for k, v in want.items() if req.get(k) != v]
+    if differs:
+        raise SweepError(f"ARC request {req['id']} has the key {req['key']} but another {', '.join(differs)}")
+    return True
+
+
+def failure(req: dict, left: list[str]) -> str | None:
+    """Why the finished request REQ settled not every one of the tests LEFT; None when it did."""
+    if req.get("error"):
+        return str(req["error"])
+    if int(req.get("report_version") or 0) < repair.REPORT_VERSION:
+        return f"ARC request {req['id']} carries no explicit report proof (run by an older ARC service?)"
+    got = req.get("results") or {}
+    unsettled = [t for t in left if got.get(t) not in SAYS]
+    if not unsettled:
+        return None
+    kinds = sorted({str(got.get(t) or "no outcome") for t in unsettled})
+    return f"ARC request {req['id']}: {len(unsettled)} test(s) without an outcome ({', '.join(kinds)})"
 
 
 def advance(api, state: dict, sweep: dict) -> float | None:
-    """One step of the batch in flight: the seconds to wait before the next one; None when every batch ran."""
-    batch = next((b for b in sweep["batches"] if not b["done"]), None)
+    """One step of the batch in flight: the seconds to wait before the next one; None when every batch is done."""
+    batch = pending(sweep)
     if batch is None:
         return None
+    due = stamp(batch["retry"])
+    if due is not None and due > datetime.now(timezone.utc):
+        return min(POLL, (due - datetime.now(timezone.utc)).total_seconds())
     if batch["request"] is None:
-        n = adopt(sweep, batch) if batch["asked"] else None
-        if n is None:
-            batch["asked"] = now()
-            write(api, state)  # the intent first: a stop before the number is saved adopts the request
-            n = ask(sweep, batch)
-        batch["request"] = n
+        batch["request"] = ask(sweep, batch)
+        batch["retry"] = None
         write(api, state)
     req = request_of(batch["request"])
-    if req is None:  # ARC lost it: it never ran as far as anyone knows
-        batch.update(request=None, asked=None)
+    if req is None or not ours(sweep, batch, req):  # gone, or the number is another's now: ask anew, same key
+        batch["request"] = None
         write(api, state)
         return 0.0
     if req.get("state") != "done":
         return POLL
-    if req.get("error"):
-        batch["error"] = str(req["error"])
-    else:
+    left = outstanding(sweep, batch)
+    why = failure(req, left)
+    if not req.get("error") and int(req.get("report_version") or 0) >= repair.REPORT_VERSION:
         got = req.get("results") or {}
-        sweep["results"].update({t: got[t] for t in batch["tests"] if isinstance(got.get(t), str)})
-    batch.update(done=True, ended=now())
+        sweep["results"].update({t: got[t] for t in left if got.get(t) in SAYS})
+    if why is None:
+        batch.update(done=True, ended=now())
+    else:
+        batch["errors"] = (batch["errors"] + [why])[-TRIES:]
+        batch["attempt"] += 1
+        batch["request"] = None
+        if batch["attempt"] >= TRIES:
+            sweep["unrun"].update({t: why for t in outstanding(sweep, batch)})
+            batch.update(done=True, ended=now())
+        else:
+            wait = BACKOFF * 2 ** (batch["attempt"] - 1)
+            batch["retry"] = (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat(timespec="seconds")
     write(api, state)
     return 0.0
 
@@ -250,54 +348,41 @@ def advance(api, state: dict, sweep: dict) -> float | None:
 
 def reds(sweep: dict) -> list[str]:
     """The tests the sweep saw red (failed, too-slow, timeout); no outcome is no red."""
-    return [t for t in sweep["tests"] if sweep["results"].get(t) in repair.RED]
-
-
-def made_by(token: str) -> int | None:
-    """The tests-repair task that carries the sweep's token (any status)."""
-    for t in flow().tasks("list", "--type", repair.TYPE) or []:
-        if (t.get("fields") or {}).get(FIELD) == token:
-            return int(t["id"])
-    return None
+    return [t for t in sweep["tests"] or [] if sweep["results"].get(t) in repair.RED]
 
 
 def make_task(sweep: dict, red: list[str]) -> int:
+    """The sweep's tests-repair task, made once by its token (`tasks add --key`): its id."""
     body = (f"Test sweep #{sweep['id']} ran {len(sweep['tests'])} test(s) through ARC at {sweep['commit'][:10]} (the "
             f"dev branch's head then); {len(red)} of them were red there. This task runs them again at the dev "
             "branch's head now: the ones that pass are recorded flaky, the rest are repaired by its chain.")
     with repair.text_file(json.dumps(red)) as path:
-        made = flow().tasks("add", TITLE.format(sweep["id"]), "--type", repair.TYPE, "--field-file", f"tests={path}",
-                            "--field", f"commit={json.dumps(sweep['commit'])}",
-                            "--field", f"work_model_tag={json.dumps(MODEL_TAG)}",
-                            "--field", f"{FIELD}={json.dumps(sweep['token'])}", "--body", body)
+        made = repair.flow.tasks("add", TITLE.format(sweep["id"]), "--type", repair.TYPE, "--key", sweep["token"],
+                                 "--field-file", f"tests={path}", "--field", f"commit={json.dumps(sweep['commit'])}",
+                                 "--field", f"work_model_tag={json.dumps(MODEL_TAG)}", "--body", body)
     return int(made["id"])
 
 
-def release(tid: int) -> None:
-    """Release the task while it is a draft; one no draft any more was released (or dropped by a person)."""
-    task = flow().tasks("show", str(tid))
-    if (task or {}).get("status") == "draft":
-        flow().tasks("release", str(tid))
+def release(tid: int) -> str:
+    """Release the task while it is a draft: "released"; one no draft any more is left: the status found."""
+    status = (repair.flow.tasks("show", str(tid)) or {}).get("status")
+    if status != "draft":
+        return str(status)
+    repair.flow.tasks("release", str(tid))
+    return "released"
 
 
 def hand_over(api, state: dict, sweep: dict) -> None:
-    """Every batch ran: the reds to one released tests-repair task (exactly one, across a stop anywhere), then the
-    sweep is the last one and there is no current."""
+    """Every batch is done: the reds to one released tests-repair task, then the sweep is the last one and there is
+    no current."""
     red = reds(sweep)
     sweep["reds"] = red
     if red:
         if sweep["task"] is None:
-            found = made_by(sweep["token"]) if sweep["token"] else None
-            if found is None:
-                if not sweep["token"]:
-                    sweep["token"] = f"sweep-{sweep['id']}-{os.urandom(8).hex()}"
-                    write(api, state)  # the intent first: a stop before the id is saved finds the task by it
-                found = make_task(sweep, red)
-            sweep["task"] = found
+            sweep["task"] = make_task(sweep, red)
             write(api, state)
-        if not sweep["released"]:
-            release(sweep["task"])
-            sweep["released"] = True
+        if sweep["task_state"] is None:
+            sweep["task_state"] = release(sweep["task"])
             write(api, state)
     sweep["ended"] = now()
     state.update(last=sweep, current=None)
@@ -309,11 +394,9 @@ def hand_over(api, state: dict, sweep: dict) -> None:
 def round_(api) -> float:
     """One step of the sweep (the caller holds `serve`): the seconds to wait before the next."""
     state = read(api)
-    sweep = state.get("current")
-    if sweep is None:
-        sweep = start(api, state)
-        if sweep is None:
-            return IDLE
+    sweep = state.get("current") or start(api, state)
+    if sweep["tests"] is None and not take(api, state, sweep):
+        return IDLE
     wait = advance(api, state, sweep)
     if wait is not None:
         return wait
@@ -333,7 +416,7 @@ def serve(api) -> int:
             while True:
                 try:
                     wait = round_(api)
-                except (echo_api.EchoError, flow().FlowError, OSError) as e:
+                except (echo_api.EchoError, repair.flow.FlowError, OSError) as e:
                     print(f"tests-repair sweep: {e}", flush=True)
                     wait = POLL
                 if wait:
@@ -350,40 +433,50 @@ def view(api) -> dict:
     the batch in flight's ARC request ({id, state, waits}) or None."""
     state = read(api)
     cur, waiting = state.get("current"), None
-    if cur:
-        batch = next((b for b in cur["batches"] if not b["done"]), None)
-        if batch and batch["request"] is not None:
-            req = request_of(batch["request"]) or {}
-            waiting = {"id": batch["request"], "state": req.get("state", "gone"), "waits": req.get("waits")}
+    batch = pending(cur) if cur else None
+    if batch and batch["request"] is not None:
+        req = request_of(batch["request"]) or {}
+        waiting = {"id": batch["request"], "state": req.get("state", "gone"), "waits": req.get("waits")}
     return {"on": bool(api.settings.get("sweep")), "current": cur, "waiting": waiting, "last": state.get("last")}
+
+
+def counts(sweep: dict) -> str:
+    """ran/total, reds and unrun of a sweep, as both summaries say it."""
+    red, unrun = reds(sweep), sweep.get("unrun") or {}
+    text = (f"{len(sweep['results'])}/{len(sweep['tests'] or [])} tests ran, {len(red)} red"
+            + (f" ({', '.join(red)})" if red else ""))
+    if unrun:
+        text += f", {len(unrun)} unrun ({next(iter(unrun.values()))})"
+    return text
 
 
 def text(v: dict) -> str:
     lines = [] if v["on"] else ["the sweep is off (tests-repair setting sweep)"]
     cur, last = v["current"], v["last"]
-    if cur:
-        ran = sum(len(b["tests"]) for b in cur["batches"] if b["done"])
-        red = reds(cur)
-        lines.append(f"sweep #{cur['id']} at {cur['commit'][:10]} since {cur['started']}: {ran}/{len(cur['tests'])} "
-                     f"tests ran, {len(red)} red so far" + (f" ({', '.join(red)})" if red else ""))
-        w = v["waiting"]
+    if cur and cur["tests"] is None:
+        lines.append(f"sweep #{cur['id']} at {cur['commit'][:10]} since {cur['started']}: listing its tests")
+    elif cur:
+        lines.append(f"sweep #{cur['id']} at {cur['commit'][:10]} since {cur['started']}: {counts(cur)} so far")
+        batch, w = pending(cur), v["waiting"]
         if w:
             lines.append(f"  waiting: ARC request {w['id']} {w['state']}" + (f": {w['waits']}" if w["waits"] else ""))
-        elif any(not b["done"] for b in cur["batches"]):
+        elif batch and batch["retry"]:
+            lines.append(f"  waiting: the batch is asked again at {batch['retry']}")
+        elif batch:
             lines.append("  waiting: the next batch is not asked yet")
         else:
-            lines.append("  every batch ran: the reds go to a tests-repair task")
-        errors = [b for b in cur["batches"] if b["error"]]
-        if errors:
-            lines.append(f"  {len(errors)} batch(es) got no outcome: {errors[-1]['error']}")
+            lines.append("  every batch is done: the reds go to a tests-repair task")
+        if batch and batch["errors"]:
+            lines.append(f"  the batch's try {batch['attempt']} of {TRIES} failed: {batch['errors'][-1]}")
     elif v["on"]:
         lines.append("no sweep running: the next one starts at the service's next round")
     if last:
-        red = last.get("reds") or []
-        made = (f"task #{last['task']}" + ("" if last.get("released") else " (not released)")) if last.get("task") \
-            else "no task"
-        lines.append(f"last sweep #{last['id']} at {last['commit'][:10]}, ended {last['ended']}: "
-                     f"{len(last['tests'])} tests, {len(red)} red: {made}")
+        task = last.get("task")
+        made = (f"task #{task} " + ("released" if last.get("task_state") == "released"
+                                    else f"not released (found {last.get('task_state') or 'not yet read'})")
+                if task else "no task")
+        lines.append(f"last sweep #{last['id']} at {last['commit'][:10]}, ended {last['ended']}: {counts(last)}: "
+                     f"{made}")
     elif not cur:
         lines.append("no sweep yet")
     return "\n".join(lines)

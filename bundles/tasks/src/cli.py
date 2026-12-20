@@ -1,8 +1,11 @@
 """Tasks: echo's task system. `python _echo/client/echo.py tasks <command> ...`; add --json to any read for JSON.
 
-  add TITLE [--agent-tag TAG ...] [--model-tag TAG] [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]
+  add TITLE [--agent-tag TAG ...] [--model-tag TAG] [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog] [--key K]
                                     make a draft, print its id. Tags default from the task type.
                                     Omit the model for a tagged command without a model.
+                                    --key: an idempotency key (letters, digits, . _ : -): the task made with it is
+                                    printed and nothing is made (--json: {id, new}); the check and the make are one
+                                    transaction, so a caller retrying after a stop never makes a second one
   spawn ID TITLE [--agent-tag TAG ...] [--model-tag TAG] [--type T] [--label L] [--area A] [--field K=V] [--body TEXT]
                                     ID makes a task on the fly (its own run, or a type's steps): it depends on ID and
                                     takes ID's place, in a static chain too (see Spawn below); prints its id
@@ -124,7 +127,7 @@ from pathlib import Path
 
 from .events import fire, move, warn
 from .store import (BACKLOG, CLOSED, CLOSED_BY, FINISHED, GONE, POOL, PRIORITY_LIMIT, SCOPE_ENV, START, SYNC, SYNC_OF,
-                    Store, TaskError, priority_problem, selection)
+                    KeyTaken, Store, TaskError, priority_problem, selection)
 
 
 def parse_value(text: str):
@@ -203,12 +206,13 @@ def emit(args, data, text: str) -> None:
 
 
 def make(store: Store, title: str, *, type_="task", labels=(), areas=(), deps=(), fields=None,
-         body=None, backlog=False) -> int:
+         body=None, backlog=False, key=None) -> int:
     """BODY is the resolved description text (the caller has read a file or stdin already, so a body that is just
-    `-` from a file stays literal)."""
+    `-` from a file stays literal). KEY: add's idempotency key; a task made with it already raises KeyTaken and
+    nothing is made, written or fired."""
     item = backlog or BACKLOG in labels  # an item touches no chain, so it joins none
     joined = None if item else store.joins({*deps, *([store.scope] if store.scope is not None else [])})
-    tid = store.add(title, type_, labels, areas, deps, fields, backlog)
+    tid = store.add(title, type_, labels, areas, deps, fields, backlog, key=key)
     if body is not None:
         store.section(tid, "description", body)
     warn(fire(store, "created", {"id": tid}))
@@ -317,6 +321,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = creation("add")
     s.add_argument("--dep", action="append", type=int, default=[])
     s.add_argument("--backlog", action="store_true", help="a backlog item: no chain, no dependencies")
+    s.add_argument("--key", help="an idempotency key: the task made with it is the answer, nothing is made again")
     creation("spawn", "id")
     b = sub.add_parser("backlog", description="Work found outside a task and ideas wait here until someone sorts "
                                                "them out. `backlog TITLE` is `backlog add TITLE`.")
@@ -406,9 +411,13 @@ def run(args, store: Store) -> int:
     if c == "add":
         # an item is never run: it has no model
         fields = given_fields(args, store, check=not (args.backlog or BACKLOG in args.label))
-        tid = make(store, args.title, type_=args.type, labels=args.label, areas=args.area, deps=args.dep,
-                   fields=fields, body=body_arg(args), backlog=args.backlog)
-        emit(args, {"id": tid}, str(tid))
+        try:
+            tid = make(store, args.title, type_=args.type, labels=args.label, areas=args.area, deps=args.dep,
+                       fields=fields, body=body_arg(args), backlog=args.backlog, key=args.key)
+            new = True
+        except KeyTaken as e:
+            tid, new = e.tid, False
+        emit(args, {"id": tid, **({"new": new} if args.key is not None else {})}, str(tid))
     elif c == "spawn":
         fields = given_fields(args, store)
         body = body_arg(args)  # read and validated before spawning: a bad file leaves no draft behind

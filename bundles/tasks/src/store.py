@@ -19,6 +19,7 @@ owner, so the hand-in, the guard against an ended run and the exclusion read it 
 """
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +46,7 @@ CREATE TABLE IF NOT EXISTS joined (task INTEGER NOT NULL, root INTEGER NOT NULL,
 CREATE TABLE IF NOT EXISTS syncs (root INTEGER PRIMARY KEY, task INTEGER NOT NULL, held INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS handins (task INTEGER PRIMARY KEY, run INTEGER NOT NULL, time TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chain_keys (root INTEGER NOT NULL, key TEXT NOT NULL, PRIMARY KEY (root, key));
+CREATE TABLE IF NOT EXISTS add_keys (key TEXT PRIMARY KEY, task INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS runner (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER, host TEXT, started TEXT,
     heartbeat TEXT, threads INTEGER, stop INTEGER NOT NULL DEFAULT 0, events INTEGER);
 CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, backend TEXT, model TEXT,
@@ -123,6 +125,23 @@ def check_field(key: str, value) -> None:
 
 class TaskError(Exception):
     pass
+
+
+class KeyTaken(TaskError):
+    """`add` with a key a task was made with already: that task."""
+
+    def __init__(self, tid: int):
+        super().__init__(f"task {tid} was made with this key")
+        self.tid = tid
+
+
+ADD_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
+
+
+def check_add_key(key) -> None:
+    if not (isinstance(key, str) and ADD_KEY_RE.match(key)):
+        raise TaskError(f"an add key is letters, digits, . _ : - (at most 200, starting with a letter or digit), "
+                        f"not {key!r}")
 
 
 def now() -> str:
@@ -649,8 +668,21 @@ class Store:
 
     # --- changes ---
 
+    def added(self, key: str) -> int | None:
+        """The task `add` made with the idempotency key KEY; None when there is none."""
+        row = self.db.execute("SELECT k.task FROM add_keys k JOIN tasks t ON t.id = k.task WHERE k.key=?",
+                              (key,)).fetchone()
+        return int(row[0]) if row else None
+
     def add(self, title: str, type_: str = "task", labels=(), areas=(), deps=(), fields=None,
-            backlog: bool = False) -> int:
+            backlog: bool = False, key: str | None = None) -> int:
+        """A new draft; its id. KEY: an idempotency key, recorded in the same transaction: a key `add` made a task
+        with already raises KeyTaken with that task (whoever made it first, however close in time)."""
+        if key is not None:
+            check_add_key(key)
+            had = self.added(key)
+            if had is not None:
+                raise KeyTaken(had)
         labels = list(labels)
         if not backlog and BACKLOG not in labels:
             fields = {**self.workflow.defaults.get(type_, {}), **(fields or {})}
@@ -667,17 +699,30 @@ class Store:
                 self._get(d)
             roots = self._joining({*deps, *([self.scope] if self.scope is not None else [])})
         t = now()
-        with self.db:
-            tid = self.db.execute("INSERT INTO tasks (type, title, status, created, updated, origin) "
-                                  "VALUES (?,?,?,?,?,?)", (type_, title, START, t, t, self.scope)).lastrowid
-            self.db.executemany("INSERT OR IGNORE INTO labels VALUES (?,?)", [(tid, x) for x in labels])
-            self.db.executemany("INSERT OR IGNORE INTO areas VALUES (?,?)", [(tid, x) for x in areas])
-            self.db.executemany("INSERT OR IGNORE INTO deps VALUES (?,?)", [(tid, d) for d in deps])
-            self.db.executemany("INSERT OR IGNORE INTO joined VALUES (?,?)", [(tid, r) for r in roots])
-            self.db.executemany("INSERT OR REPLACE INTO fields VALUES (?,?,?)",
-                                [(tid, k, json.dumps(v, ensure_ascii=False)) for k, v in (fields or {}).items()])
-            self._log(tid, "created", type=type_, title=title, labels=list(labels), areas=list(areas),
-                      deps=list(deps), fields=fields or {})
+        try:
+            with self.db:
+                tid = self._insert(title, type_, labels, areas, deps, roots, fields, t, key)
+        except sqlite3.IntegrityError:
+            had = self.added(key) if key is not None else None
+            if had is None:
+                raise
+            raise KeyTaken(had) from None  # another process made it between the check and this transaction
+        return tid
+
+    def _insert(self, title, type_, labels, areas, deps, roots, fields, t, key) -> int:
+        """add's rows, inside its transaction; the key's row first among them, so a taken key writes nothing."""
+        tid = self.db.execute("INSERT INTO tasks (type, title, status, created, updated, origin) "
+                              "VALUES (?,?,?,?,?,?)", (type_, title, START, t, t, self.scope)).lastrowid
+        if key is not None:
+            self.db.execute("INSERT INTO add_keys VALUES (?,?)", (key, tid))
+        self.db.executemany("INSERT OR IGNORE INTO labels VALUES (?,?)", [(tid, x) for x in labels])
+        self.db.executemany("INSERT OR IGNORE INTO areas VALUES (?,?)", [(tid, x) for x in areas])
+        self.db.executemany("INSERT OR IGNORE INTO deps VALUES (?,?)", [(tid, d) for d in deps])
+        self.db.executemany("INSERT OR IGNORE INTO joined VALUES (?,?)", [(tid, r) for r in roots])
+        self.db.executemany("INSERT OR REPLACE INTO fields VALUES (?,?,?)",
+                            [(tid, k, json.dumps(v, ensure_ascii=False)) for k, v in (fields or {}).items()])
+        self._log(tid, "created", type=type_, title=title, labels=list(labels), areas=list(areas),
+                  deps=list(deps), fields=fields or {})
         return tid
 
     def spawn(self, tid: int, title: str, type_: str = "task", labels=(), areas=(), fields=None) -> tuple[int, bool]:

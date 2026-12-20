@@ -1,0 +1,2 @@
+bump: minor
+`tasks add --key K`: an idempotency key. The task made with K is the answer (`--json`: {id, new}) and nothing is made, written or fired again; the check and the insert are one transaction (table add_keys), so two callers with the same key, however close in time, make one task. api 4: the test sweep (tests-repair) makes its repair task with it, exactly one a sweep even when its first `tasks add` outlived a stopped service.

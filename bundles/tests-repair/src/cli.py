@@ -5,8 +5,8 @@
   session               the script session of the task in ECHO_TASK_SCOPE (repair.py's doc)
   serve                 the test sweep (sweep.py's doc), a runner service (runner:services keeps it running); does
                         nothing while the setting sweep is off
-  sweep [--json]        the current sweep: its commit, tests ran of all, reds so far, the ARC request it waits for;
-                        and the last sweep with the task it made"""
+  sweep [--json]        the current sweep: its commit, tests ran of all, reds and unrun so far, the ARC request it
+                        waits for or its retry; and the last sweep with the task it made and what became of it"""
 import argparse
 import json
 import os

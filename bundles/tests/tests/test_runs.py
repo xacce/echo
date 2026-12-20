@@ -239,6 +239,7 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual([(rows[i]["group"], rows[i]["group_size"]) for i in ("fake:t1", "fake:t3", "fake:t4")],
                          [("fake:G", 2), ("fake:H", 1), ("fake:t4", 1)])  # a test without a group: its own
         self.assertIsNone(rows["fake:t1"]["last"])
+        self.assertEqual(rows["fake:t1"]["setup"], 0.0)  # not prepared yet: unknown
         none = self.run_tests("groups")  # nothing known yet: no numbers, no error
         self.assertEqual((none.returncode, none.stdout), (0, ""))
         r = self.run_tests("run", FAKE_GROUP_SECONDS="G=4,H=0.5", FAKE_SECONDS="t1=0.5,t2=0.5,t3=0.1")
@@ -248,6 +249,8 @@ class RunTests(TestsProject, TestCase):
         last = {t["id"]: t for t in json.loads(self.run_tests("list", "--json").stdout)}["fake:t3"]["last"]
         self.assertEqual((last["result"], last["commit"], last["seconds"] is not None, bool(last["at"])),
                          ("passed", git(self.repo, "rev-parse", "HEAD"), True, True))
+        rows = {t["id"]: t for t in json.loads(self.run_tests("list", "--json").stdout)}
+        self.assertEqual([rows[i]["setup"] for i in ("fake:t1", "fake:t2", "fake:t4")], [3.0, 3.0, 0.0])  # G's, once
         shown = self.run_tests("groups", "--id", "fake:t2", "--id", "fake:t4").stdout  # t4: no group, no time
         self.assertEqual(shown.splitlines(), ["fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead"])
         self.assertIn("fake:H: 0.5s wall", self.run_tests("groups", "--id", "fake:t3", "--all").stdout)

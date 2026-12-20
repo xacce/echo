@@ -6,8 +6,10 @@
                             (NAME:GROUP, the test's own id when it has none) and its size, and its last run (result,
                             commit, time) in the journal: any commit, any branch of the clone
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
-  run   [SELECT] [--force] [--budget SECONDS] [--fill]
+  run   [SELECT] [--force] [--budget SECONDS] [--fill] [--parallel N]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
+                            --parallel: the most slots it borrows (below), lower than the setting `parallel`; 0: none,
+                            the run stays in this folder
                             --budget: the whole run's budget seconds (below; wall seconds by default); spent, the
                             run is killed (exit code 3).
                             --fill (needs --budget): the time the budget has left after them goes to the filler
@@ -88,7 +90,9 @@ with its seconds, the load ({"cpu": u, "disk": u}) and the limit's multiplier.
 
 Parallel: on a clean working tree, a run that would take over 30s (by the tests' last times, else their limits)
 borrows free prepared slots (unit slots, detached at HEAD) at the same commit, splits the tests between them and this
-folder and gives the slots back after. Setting `parallel` caps the slots (default 4, 0: off). A killed run (budget)
+folder and gives the slots back after. Setting `parallel` caps the slots (default 4, 0: off); `run --parallel N`
+lowers this run's cap (0: none): it borrows the smaller of N and the setting, so it never raises the machine's limit.
+A killed run (budget)
 kills the adapters' whole process trees.
 
 Budget: counts wall seconds by default; with load accounting on (`load_cap` > 1), measured CPU load by other
@@ -850,13 +854,16 @@ def kill_tree(p: subprocess.Popen) -> None:
 class Run:
     """One `run`: its budget (machine_load.Budget: wall seconds by default; with load accounting on, discounted for
     measured CPU load by other processes up to `load_cap`, sampled while the run goes) and the limits; when the
-    budget is spent every adapter still running is killed."""
+    budget is spent every adapter still running is killed. parallel: the most slots it borrows (None: the setting
+    `parallel`); the setting still caps it."""
 
     def __init__(self, budget: float | None, limits: dict[str, float], cap: float = machine_load.CAP,
-                 clock: "machine_load.Budget | None" = None, tick: float = machine_load.TICK):
+                 clock: "machine_load.Budget | None" = None, tick: float = machine_load.TICK,
+                 parallel: int | None = None):
         self.budget = budget
         self.limits = limits
         self.cap = cap
+        self.parallel = parallel
         self.over = threading.Event()
         self.unordered: set[str] = set()  # adapters whose report did not say the order of the ids was kept
         self.clock = None if budget is None else clock or machine_load.Budget(budget, cap)
@@ -1064,7 +1071,9 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
     cost = lambda g: sum(estimate(t, runs, run.limits) for t in g) + overhead(g[0], runs)  # noqa: E731
     groups = by_group(shared)
     total, longest = sum(map(cost, groups)), max(map(cost, groups), default=0.0)
-    want = int(settings()["parallel"]) if clean and total > PARALLEL_FROM else 0
+    setting = int(settings()["parallel"])
+    cap = setting if run.parallel is None else min(setting, run.parallel)
+    want = cap if clean and total > PARALLEL_FROM else 0
     # a part is worth a slot only while the longest group leaves room for it
     extra = borrow(min(want, len(groups) - 1, math.ceil(total / longest) - 1 if longest else 0))
     results: dict[str, dict] = {}
@@ -1151,7 +1160,7 @@ def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> Run | 
         run.clock.tick()
         left = run.left() or 0.0
         run.clock.grow(max(0.0, need - left))  # the verdict names it: "of Bs + Gs for the filler"
-    window = Run(max(left, need), run.limits, run.cap)
+    window = Run(max(left, need), run.limits, run.cap, parallel=run.parallel)
     grown = f"; the window grows by {need - left:.1f}s for {FILL_MIN} tests" if need > left else ""
     rng.shuffle(picked)
     print(f"filler: {len(picked)} test(s) by the lowest actuality on {dev}, shuffled{grown}", flush=True)
@@ -1361,8 +1370,9 @@ def keep_run(runs: Runs, tests: list[Test], results: dict[str, dict], costs: lis
 
 
 def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = None,
-            pool: list[Test] | None = None, rng: random.Random | None = None) -> int:
-    """pool: the tests the filler picks from (--fill), None: no filler."""
+            pool: list[Test] | None = None, rng: random.Random | None = None, parallel: int | None = None) -> int:
+    """pool: the tests the filler picks from (--fill), None: no filler. parallel: the most slots it borrows (--parallel),
+    None: the setting; the smaller of the two is used."""
     if importlib.util.find_spec("psutil") is not None:
         close(NO_PSUTIL)  # psutil is importable again: an open "psutil is missing" problem is stale
     bad = unclassified(tests)
@@ -1375,7 +1385,7 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
         return 0
     changed = dirty(runs.globs)
     cfg = settings()
-    run = Run(budget, limits_of(cfg), float(cfg["load_cap"]))
+    run = Run(budget, limits_of(cfg), float(cfg["load_cap"]), parallel=parallel)
     try:
         code = run_selected(todo, runs, run, changed, verdict=pool is None) if todo else 0
     finally:

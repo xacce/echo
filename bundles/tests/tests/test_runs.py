@@ -18,6 +18,18 @@ tests_script = module("tests.engine")
 
 
 class RunTests(TestsProject, TestCase):
+    tags = ("cpu-low", "disk-low")
+
+    def slots_and_six_tests(self, reserve: bool = False) -> None:
+        """Two slots initialized and six tests in two groups of three; RESERVE: one slot is taken by a task."""
+        self.local(configure={"slots": {"count": 2}})
+        self.commit("more.fake", "".join(f"t{i} group={'AB'[i // 3]}\n" for i in range(6)))
+        r = self.echo("slots", "init")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        if reserve:
+            r = self.echo("slots", "reserve", "busy")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_runs_once_per_code_exclusive_alone(self):
         self.commit("more.fake", "t1\nt2 exclusive\nt3 exclusive cpu-high\n")
         r = self.run_tests("run")
@@ -192,11 +204,7 @@ class RunTests(TestsProject, TestCase):
         self.assertFalse((self.journal() / "actuality.json").exists())  # killed: actuality untouched
 
     def test_a_long_run_borrows_free_slots(self):
-        self.local(configure={"slots": {"count": 2}})
-        self.commit("more.fake", "".join(f"t{i} group={'AB'[i // 3]}\n" for i in range(6)))
-        self.assertEqual(self.echo("slots", "init").returncode, 0)
-        r = self.echo("slots", "reserve", "busy")  # one slot is taken
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.slots_and_six_tests(reserve=True)
         where = self.tmp / "where.log"
         r = self.run_tests("run", FAKE_WHERE_LOG=str(where))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -208,6 +216,18 @@ class RunTests(TestsProject, TestCase):
         status = self.echo("slots", "status").stdout
         self.assertIn("slot 2: free", status)  # the borrowed slot is free again
         self.assertIn("busy", status)
+
+    def test_a_run_capped_to_no_slots_stays_in_its_folder(self):
+        self.slots_and_six_tests()
+        r = self.run_tests("run", "--parallel", "0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("running in parallel", r.stdout)
+        self.assertEqual(sorted(" ".join(self.ran()).split()), sorted(["b1"] + [f"t{i}" for i in range(6)]))
+        self.assertEqual(self.run_tests("run", "--parallel", "-1").returncode, 2)
+        self.local(configure={"slots": {"count": 2}, "tests": {"parallel": 0}})
+        r = self.run_tests("run", "--force", "--parallel", "4")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("running in parallel", r.stdout)  # the setting still caps: 4 does not raise 0
 
     def test_the_cost_of_a_group_is_printed_and_kept(self):
         self.commit("more.fake", "t1 group=G\nt2 group=G\nt3 group=H\nt4\n")

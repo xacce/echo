@@ -742,7 +742,9 @@ class TestsStepTests(TestCase):
         self.assertEqual(len(self.suites), 1)
         ((changes, failed),) = self.backs
         self.assertEqual(changes, "")
-        self.assertIn("The tests of your task took over 300s of clean time together (wall time less what the machine's load took) and were killed. Make them faster", failed)
+        self.assertIn("The tests of your task took over 300s of budget together (wall time by default; with the tests "
+                      "setting load_cap > 1, the time the machine's load took is not counted) and were killed. Make "
+                      "them faster", failed)
         self.assertEqual((self.prs, self.accepted), ([], []))
 
     def test_fast_over_the_budget_is_not_the_task_s_the_agent_picks_within_180s(self):
@@ -1183,8 +1185,8 @@ class ChainEndTests(TestCase):
         self.answers = [(self.flow.OVER, "over budget: the run spent its 120s of clean time and was killed")]
         self.finish()
         text = self.sent_back()
-        self.assertIn("took over 120s of clean time together (wall time less what the machine's load took) and were "
-                      "killed", text)
+        self.assertIn("took over 120s of budget together (wall time by default; with the tests setting load_cap > 1, "
+                      "the time the machine's load took is not counted) and were killed", text)
         self.assertIn("faster", text)
         self.assertEqual((len(self.runs), self.prs), (1, []))  # no filler, no PR
         self.assertEqual([c for c in self.calls if c[0] == "field"], [])  # no round to count
@@ -1196,8 +1198,8 @@ class ChainEndTests(TestCase):
             self.answers = [(self.flow.OVER, "over budget")]
             self.finish()
             text = self.sent_back()  # one repeat, never blocked
-            self.assertIn("took over 600s of clean time together (wall time less what the machine's load took) and "
-                          "were killed", text)
+            self.assertIn("took over 600s of budget together (wall time by default; with the tests setting load_cap "
+                          "> 1, the time the machine's load took is not counted) and were killed", text)
             self.assertNotIn("round ", text)  # no round counter in what the agent reads
             self.assertEqual([c for c in self.calls if c[0] == "field"], [])  # no round counted either
 

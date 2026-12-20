@@ -1,0 +1,25 @@
+{
+ "task": 892,
+ "chain": "chain/test-sweep",
+ "areas": [],
+ "tests": [
+  "echo:arc/test_arc.ArcTests.test_a_budget_is_refused_without_explicit_or_when_not_over_zero",
+  "echo:arc/test_arc.ArcTests.test_an_explicit_request_runs_with_its_own_budget_else_the_setting",
+  "echo:tests-repair/test_sweep.CommandTests.test_the_service_is_contributed_and_sweep_says_it_is_off_by_default",
+  "echo:tests-repair/test_sweep.CommandTests.test_the_sweep_takes_what_tests_list_gives_never_a_perma_red_one",
+  "echo:tests-repair/test_sweep.SweepTests.test_a_request_arc_lost_is_asked_again",
+  "echo:tests-repair/test_sweep.SweepTests.test_a_restarted_runner_resumes_the_same_sweep_and_reads_a_request_that_finished_meanwhile",
+  "echo:tests-repair/test_sweep.SweepTests.test_a_sweep_takes_the_stalest_tests_at_the_dev_head_never_one_a_work_task_was_given",
+  "echo:tests-repair/test_sweep.SweepTests.test_a_task_saved_but_not_released_is_released_once_and_one_a_person_moved_is_left",
+  "echo:tests-repair/test_sweep.SweepTests.test_an_older_request_for_the_same_tests_is_not_taken_and_one_never_made_is_asked_once",
+  "echo:tests-repair/test_sweep.SweepTests.test_batches_hold_whole_groups_about_a_few_minutes_each_with_budgets_from_the_tests_bounds",
+  "echo:tests-repair/test_sweep.SweepTests.test_no_red_no_task",
+  "echo:tests-repair/test_sweep.SweepTests.test_off_it_does_nothing",
+  "echo:tests-repair/test_sweep.SweepTests.test_one_batch_in_flight_at_a_time_and_its_outcomes_are_kept",
+  "echo:tests-repair/test_sweep.SweepTests.test_stopped_between_asking_and_saving_the_request_it_takes_that_request_never_a_second_run",
+  "echo:tests-repair/test_sweep.SweepTests.test_stopped_between_making_and_releasing_the_task_there_is_still_exactly_one",
+  "echo:tests-repair/test_sweep.SweepTests.test_sweep_says_the_commit_done_of_all_reds_so_far_the_request_waited_for_and_the_last_task",
+  "echo:tests-repair/test_sweep.SweepTests.test_the_reds_go_to_one_released_repair_task_and_the_next_sweep_takes_the_dev_head_now",
+  "echo:tests-repair/test_sweep.SweepTests.test_two_services_at_once_run_one_sweep_the_second_ends"
+ ]
+}

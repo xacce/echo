@@ -11,7 +11,9 @@
                             --parallel: the most slots it borrows (below), lower than the setting `parallel`; 0: none,
                             the run stays in this folder
                             --budget: the whole run's budget seconds (below; wall seconds by default); spent, the
-                            run is killed (exit code 3).
+                            run is killed (exit code 3). `--budget auto`: sized by the tests it runs, each one's
+                            too-slow bound, each group's preparation once and a minute (a caller that cannot know
+                            the tests at the commit, e.g. ARC's explicit runs)
                             --fill (needs --budget): the time the budget has left after them goes to the filler
                             --report: write every selected test's outcome as JSON {ID: {result, seconds}} (a
                             missing or skipped test is its own outcome, never passed)
@@ -1455,11 +1457,23 @@ def write_report(path: str | Path | None, results: dict[str, dict]) -> None:
     Path(path).write_text(json.dumps(data), encoding="utf-8")
 
 
-def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = None,
+AUTO = "auto"  # run --budget auto: sized by the tests the run takes
+RUN_MARGIN = 60.0  # seconds an auto budget has beyond the tests' bounds and preparation: adapters' start, discovery
+
+
+def sized(tests: list[Test], runs: "Runs", limits: dict[str, float]) -> float:
+    """An auto budget: each test's too-slow bound (a new test: very-slow's limit), each group's preparation once (its
+    last run's) and RUN_MARGIN, so only a run past all of them is killed."""
+    setups = {t.group_id: overhead(t, runs) for t in tests}
+    return round(sum(t.allowed(limits) for t in tests) + sum(setups.values()) + RUN_MARGIN, 1)
+
+
+def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | str | None = None,
             pool: list[Test] | None = None, rng: random.Random | None = None, parallel: int | None = None,
             missing_ids: list[str] | tuple[str, ...] = (), report: str | Path | None = None) -> int:
-    """pool: the tests the filler picks from (--fill), None: no filler. parallel: the most slots it borrows (--parallel),
-    None: the setting; the smaller of the two is used. missing_ids: the ids discovery did not list (--allow-missing);
+    """budget: seconds, AUTO (sized() of the tests it runs) or None. pool: the tests the filler picks from (--fill),
+    None: no filler. parallel: the most slots it borrows (--parallel), None: the setting; the smaller of the two is
+    used. missing_ids: the ids discovery did not list (--allow-missing);
     they are results `missing` in the report and the exit code, never run. The report carries every selected test:
     cached ones explicitly, then the run's final outcomes after settle and the journal write."""
     if pool is not None and report is not None:
@@ -1480,6 +1494,10 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | None = N
         return 0
     changed = dirty(runs.globs)
     cfg = settings()
+    if budget == AUTO:
+        budget = sized(todo, runs, limits_of(cfg))
+        print(f"budget auto: {budget:g}s, the {len(todo)} test(s)' too-slow bounds, their groups' preparation and "
+              f"{RUN_MARGIN:g}s")
     run = Run(budget, limits_of(cfg), float(cfg["load_cap"]), parallel=parallel)
     try:
         if todo or missing_ids:

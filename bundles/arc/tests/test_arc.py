@@ -284,6 +284,82 @@ class ArcTests(TestCase):
         self.assertEqual((self.req(k)["key"], self.req(m)["key"]), ("k1", None))
         self.assertEqual(arc_.request(self.api, self.head, ["fake:t1"], key="k1"), k)
 
+    def test_keys_are_kept_by_their_digest_so_case_or_a_device_name_never_merges_or_breaks_them(self):
+        """Windows folds case and refuses names like CON or a trailing dot: a key's file is its sha256, the exact
+        key compared, so Foo and foo are two requests and every key has a file."""
+        keys = ["Sweep.b0", "sweep.b0", "x.", "CON", "con"]
+        made = [arc_.request(self.api, self.head, [f"fake:t{i + 1}"], key=k) for i, k in enumerate(keys)]
+        self.assertEqual(made, [1, 2, 3, 4, 5])
+        again = [arc_.request(self.api, self.head, [f"fake:t{i + 1}"], key=k) for i, k in enumerate(keys)]
+        self.assertEqual((again, arc_.numbers(self.api)), (made, made))
+        names = sorted(p.name for p in (arc_.store(self.api).path / arc_.KEYS).iterdir())
+        self.assertEqual(len(names), 5)
+        self.assertTrue(all(len(n) == 69 and n.endswith(".json") for n in names), names)
+        with self.assertRaisesRegex(arc_.ArcError, "the key sweep.b0 is request 2, with another tests"):
+            arc_.request(self.api, self.head, ["fake:t1"], key="sweep.b0")
+
+    def test_the_budget_auto_is_the_run_s_own_sizing(self):
+        self.init_slots()
+        n = arc_.request(self.api, self.head, ["fake:t1"], explicit=True, background=True, budget="auto")
+        self.assertEqual(self.req(n)["budget"], "auto")
+        self.assertTrue((arc_.store(self.api).path / arc_.BUDGETED / f"{n}.json").is_file())
+        arc_.tick(self.api)
+        calls = self.run_and_spy(n)
+        args = next(a for u, c, a in calls if (u, c) == ("tests", "run"))
+        self.assertEqual(args[args.index("--budget") + 1], "auto")
+        self.assertEqual(self.req(n)["results"], {"fake:t1": "passed"})
+        old = SimpleNamespace(unit=SimpleNamespace(contract=3))
+        with mock.patch.object(self.api, "of", return_value=old):
+            with self.assertRaisesRegex(arc_.ArcError, "tests unit api 4"):
+                arc_.request(self.api, self.head, ["fake:t1"], explicit=True, budget="auto")
+            with self.assertRaisesRegex(arc_.ArcError, "tests unit api 4"):
+                arc_.request(self.api, self.head, [], listing=True)
+        self.assertEqual(arc_.numbers(self.api), [n])
+
+    def test_a_listing_request_lists_its_commit_s_tests_in_an_arc_slot(self):
+        """The tests a commit has, learned through ARC's slots and admission: a test added since is not there."""
+        self.init_slots()
+        at = self.head
+        self.p.write("a.fake", "t1\nt2\nt3\nt4\n")
+        self.p.git("add", "-A")
+        self.p.git("commit", "-q", "-m", "t4")
+        for bad in ({"tests": ["fake:t1"]}, {"explicit": True}):
+            with self.assertRaisesRegex(arc_.ArcError, "a listing request"):
+                arc_.request(self.api, at, bad.get("tests", []), explicit=bad.get("explicit", False), listing=True)
+        n = arc_.request(self.api, at, [], listing=True, background=True, key="sweep-1.list.a0")
+        self.assertEqual(arc_.request(self.api, at, [], listing=True, background=True, key="sweep-1.list.a0"), n)
+        self.assertTrue((arc_.store(self.api).path / arc_.BUDGETED / f"{n}.json").is_file())  # old dispatchers: no
+        arc_.tick(self.api)
+        self.assertEqual(self.started, [n])
+        calls = self.run_and_spy(n)
+        self.assertEqual([(u, c) for u, c, _ in calls], [("tests", "list")])
+        req, rows = self.req(n), arc_.rows(self.api, n)
+        self.assertEqual((req["state"], req["error"], req["listed"]), ("done", None, len(rows)))
+        self.assertEqual(sorted(r["id"] for r in rows if r["id"].startswith("fake:")),
+                         ["fake:t1", "fake:t2", "fake:t3"])
+        self.assertIn(f"{len(rows)} tests listed", arc_.summary(req))
+        self.assertIn("slot 2 [ARC Work]: free", self.echo("slots", "status"))
+        ordinary = arc_.request(self.api, at, ["fake:t1"])
+        with self.assertRaisesRegex(arc_.ArcError, f"request {ordinary} is no finished listing"):
+            arc_.rows(self.api, ordinary)
+
+    def test_a_queued_v3_request_says_so_while_no_dispatcher_of_api_5_serves(self):
+        """An older dispatcher holding serve never starts a v3 request: show says why it waits."""
+        budgeted = arc_.request(self.api, self.head, ["fake:t1"], explicit=True, budget="auto")
+        plain = arc_.request(self.api, self.head, ["fake:t2"], background=True)
+        record = arc_.store(self.api).path / arc_.DISPATCHER
+        self.assertEqual(arc_.shown(self.api, self.req(budgeted))["waits"], arc_.OLD)  # no serve.json: none of api 5
+        self.assertIsNone(arc_.shown(self.api, self.req(plain))["waits"])  # v2: an older one runs it
+        beat = arc_.now()
+        record.write_text(json.dumps({"pid": 1, "api": 4, "beat": beat}), encoding="utf-8")
+        self.assertEqual(arc_.shown(self.api, self.req(budgeted))["waits"], arc_.OLD)
+        record.write_text(json.dumps({"pid": 1, "api": arc_.API, "beat": "2000-01-01T00:00:00+00:00"}),
+                          encoding="utf-8")
+        self.assertEqual(arc_.shown(self.api, self.req(budgeted))["waits"], arc_.OLD)  # stopped long ago
+        record.write_text(json.dumps({"pid": 1, "api": arc_.API, "beat": beat}), encoding="utf-8")
+        self.assertIsNone(arc_.shown(self.api, self.req(budgeted))["waits"])
+        self.assertIsNone(self.req(budgeted)["waits"])  # said, never stored
+
     def test_an_explicit_request_is_refused_on_an_older_tests_unit(self):
         old = SimpleNamespace(unit=SimpleNamespace(contract=2))
         with mock.patch.object(self.api, "of", return_value=old):

@@ -251,6 +251,11 @@ class RunTests(TestsProject, TestCase):
                          ("passed", git(self.repo, "rev-parse", "HEAD"), True, True))
         rows = {t["id"]: t for t in json.loads(self.run_tests("list", "--json").stdout)}
         self.assertEqual([rows[i]["setup"] for i in ("fake:t1", "fake:t2", "fake:t4")], [3.0, 3.0, 0.0])  # G's, once
+        r = self.run_tests("run", "--force", "--id", "fake:t1", "--id", "fake:t2", "--budget", "auto",
+                           FAKE_GROUP_SECONDS="G=4", FAKE_SECONDS="t1=0.5,t2=0.5")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # fast: each the medium limit (5), G's 3s once, a minute
+        self.assertIn("budget auto: 73s, the 2 test(s)' too-slow bounds, their groups' preparation and 60s", r.stdout)
+        self.assertIn("a finite number of seconds over 0 or auto", self.run_tests("run", "--budget", "inf").stderr)
         shown = self.run_tests("groups", "--id", "fake:t2", "--id", "fake:t4").stdout  # t4: no group, no time
         self.assertEqual(shown.splitlines(), ["fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead"])
         self.assertIn("fake:H: 0.5s wall", self.run_tests("groups", "--id", "fake:t3", "--all").stdout)

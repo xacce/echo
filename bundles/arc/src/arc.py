@@ -2,10 +2,9 @@
 passed. It knows nothing of who asks or why.
 
 Requests: the clone's store arc:requests (every worktree sees them), foreground N.json, background v2/N.json and
-budgeted v3/N.json {id, key, commit, tests, build, background, explicit, budget, tests_api, state (queued, starting,
-running, done), made,
-tries, slot, path, reservation, cleanup, started, ended, results {ID: passed | failed | too-slow | timeout | missing},
-error, waits, log}; N.log the run's output. `reservation` is the borrow's id: releasing the slot (completion, lost recovery, or
+v3/N.json (budgeted and listing ones) {id, key, commit, tests, list, build, background, explicit, budget, tests_api,
+state (queued, starting, running, done), made, tries, slot, path, reservation, cleanup, started, ended, results {ID:
+passed | failed | too-slow | timeout | missing}, listed, error, waits, log}; N.log the run's output. `reservation` is the borrow's id: releasing the slot (completion, lost recovery, or
 rollback) checks it and never frees a holder that is another reservation or unreadable; a failed cleanup stays in
 `cleanup` and is retried before the request borrows again.
 `build`: the set the requester ran on (a chain's): the tests run on it. `background` (a request without the key is
@@ -15,19 +14,26 @@ start it and their numbered allocation counts it; legacy foreground requests sta
 them. `explicit` (a repair request): the run is fresh (`tests run --force --allow-missing --report FILE`) and every
 test's outcome comes from the run's report (passed, failed, too-slow, timeout, missing, skipped; `unknown` when the
 report has no valid outcome for it), never assumed passed from silence. `budget` (explicit requests only; None: the
-setting explicit_budget; a finite number over 0): the wall seconds that run gets, for a caller that knows its tests
-need more or less (a sweep's batch: its tests' own limits). A request with a budget, foreground or background, lives
-in v3/ (and leaves the same done top-level reservation): a dispatcher older than the budget reads v2/ and would run it
-under explicit_budget, so it never sees one; requests without a budget stay where older dispatchers run them.
+setting explicit_budget): the wall seconds that run gets, a finite number over 0, or `auto` (tests unit api 4): the
+run sizes it from the tests it takes, at the request's commit (`tests run --budget auto`: their too-slow bounds, their
+groups' preparation once and a margin), so a long group or a never-measured test is not killed as a timeout.
+`list` (a listing request, no tests, tests unit api 4): the run is `tests list --json` in the slot at the commit (every
+test but the perma red ones, its journal the clone's), its rows kept in N.rows.json (`arc rows N`) and their count in
+`listed`: a caller learns the tests of a commit through ARC's slots and admission, as a run does. A request with a
+budget or a listing one, foreground or background, lives in v3/ (and leaves the same done top-level reservation): a
+dispatcher older than them reads v2/ and would run it wrongly, so it never sees one; the others stay where older
+dispatchers run them. While such a request is queued and no dispatcher of this api serves (serve.json names the live
+one, stamped within SEEN seconds), `show` and `list` say so in its waits: an older dispatcher holding the queue never starts it.
 `tests_api` records the tests unit api of the build; explicit requests need api 3, and ordinary legacy requests keep
 the old --id invocation.
 `key` (optional, `[A-Za-z0-9][A-Za-z0-9._-]*`, at most 120): the caller's idempotency key. Under the enqueue lock a
-request with the key is looked up (keys/KEY holds its number) and returned instead of a new one, so a caller that
-retries after a stop (or whose earlier `arc request` process outlived it) gets the one request; the same key for
-another commit, tests, mode or budget is refused as a conflict.
+request with the key is looked up (keys/DIGEST.json, DIGEST the key's sha256, holds {key, id}: the file name is the
+same on every file system, the exact key is compared) and returned instead of a new one, so a caller that retries
+after a stop (or whose earlier `arc request` process outlived it) gets the one request; the same key for another
+commit, tests, mode or budget is refused as a conflict.
 
-serve (a runner service, runner:services) holds the store's key `serve` while it runs: one dispatcher at a time
-(`arc tick` takes the same key). Each round (`tick`): a request whose run is gone is freed and queued again, TRIES
+serve (a runner service, runner:services) holds the store's key `serve` while it runs, and stamps serve.json {pid,
+api, beat} every round: one dispatcher at a time (`arc tick` takes the same key). Each round (`tick`): a request whose run is gone is freed and queued again, TRIES
 times at most, then an error; then the queued foreground ones in order go onto free slots tagged ARC (slots'
 `borrow` at the commit); the oldest that gets none waits and `waits` says why (no slot tagged ARC: the slots setting
 `tags` gives them). A background request starts only when no foreground one is queued, so a foreground request that
@@ -49,6 +55,7 @@ finish hands the results to the callback, JSON {task, request} on stdin: it pass
 task's result and the task is done; it fails, or the request has an error, the task is blocked (the callback is not
 called then). Opened again after an error, the task queues a new request."""
 import contextlib
+import hashlib
 import io
 import json
 import math
@@ -68,9 +75,15 @@ TAG = "ARC"
 TYPE = "arc"  # its task type (unit.json tasks:types)
 STORE = "requests"
 QUEUE = "v2"  # background requests: older dispatchers read only top-level *.json and never see them
-BUDGETED = "v3"  # requests with a budget: dispatchers before the budget read v2 and never see them
+BUDGETED = "v3"  # requests with a budget or a listing: dispatchers before them read v2 and never see them
 QUEUES = (BUDGETED, QUEUE)
-KEYS = "keys"  # keys/KEY: the number of the request made with the idempotency key KEY
+API = 5  # this dispatcher's queue: it reads v3 (unit.json api)
+KEYS = "keys"  # keys/DIGEST.json: {key, id} of the request made with the idempotency key
+DISPATCHER = "serve.json"  # {pid, api, beat}: the live serve stamps it every round
+SEEN = 300  # seconds: a serve.json stamped longer ago names no live dispatcher
+AUTO = "auto"  # budget: sized by the run from its tests (tests run --budget auto)
+OLD = (f"no ARC dispatcher of api 5 seen for {SEEN}s (an older one never starts a v3 request): restart the runners "
+       "with this arc")
 KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
 LEGACY = "queued for the newer ARC dispatcher: an older one cannot run it"
 LOST = 60  # seconds a started run may take to begin
@@ -101,8 +114,8 @@ def store(api):
 
 
 def queue_of(req: dict) -> str | None:
-    """Where the request lives: v3 with a budget, v2 a background one, else top-level (None)."""
-    if req.get("budget") is not None:
+    """Where the request lives: v3 with a budget or a listing, v2 a background one, else top-level (None)."""
+    if req.get("budget") is not None or req.get("list"):
         return BUDGETED
     return QUEUE if is_background(req) else None
 
@@ -155,49 +168,68 @@ def numbers(api) -> list[int]:
     return sorted(out)
 
 
+def key_file(key: str) -> str:
+    """The key's index entry: its sha256, so keys differing only in case (or in what a file system folds) never
+    share a file."""
+    return f"{KEYS}/{hashlib.sha256(key.encode('utf-8')).hexdigest()}.json"
+
+
 def keyed(api, key: str) -> dict | None:
     """The request made with the idempotency key KEY (the caller holds the enqueue lock); None when there is none
-    (an index entry whose request is gone or carries another key is none)."""
+    (an entry for another key, or whose request is gone or carries another key, is none)."""
     try:
-        n = int((store(api).path / KEYS / key).read_text(encoding="utf-8").strip())
-    except (FileNotFoundError, ValueError):
+        entry = json.loads((store(api).path / key_file(key)).read_text(encoding="utf-8"))
+        n = int(entry["id"]) if entry.get("key") == key else None
+    except (FileNotFoundError, ValueError, TypeError, KeyError, AttributeError):
         return None
-    req = load(api, n)
+    req = load(api, n) if n is not None else None
     return req if req is not None and req.get("key") == key else None
 
 
+def checked_budget(budget):
+    """BUDGET as stored: None, AUTO, or a finite float over 0; anything else is an ArcError."""
+    if budget is None or budget == AUTO:
+        return budget
+    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not math.isfinite(budget) \
+            or not budget > 0:
+        raise ArcError(f"a budget is a finite number of seconds over 0 or {AUTO}, not {budget!r}")
+    return float(budget)
+
+
 def request(api, commit: str, tests: list[str], explicit: bool = False, background: bool = False,
-            budget: float | None = None, key: str | None = None) -> int:
+            budget: float | str | None = None, key: str | None = None, listing: bool = False) -> int:
     """Queues a run of `tests` at `commit` on this set; its number. explicit: a fresh run, outcomes from its report
     (needs the tests unit api 3). background: it yields to every other request (serve starts it only when no
     foreground one is queued) and its run borrows no parallel slots. budget: an explicit run's wall seconds (None:
-    the setting explicit_budget). key: the caller's idempotency key: the request made with it is returned (the same
-    commit, tests, mode and budget, else a conflict), never a second one."""
+    the setting explicit_budget; AUTO: sized by the run from its tests, tests unit api 4). listing: no tests, the
+    run lists the commit's tests (tests unit api 4). key: the caller's idempotency key: the request made with it is
+    returned (the same commit, tests, mode and budget, else a conflict), never a second one."""
     tests = list(dict.fromkeys(t for t in tests if t))
-    if not tests:
+    if listing and (tests or explicit or budget is not None):
+        raise ArcError("a listing request (--list) takes no tests, --explicit or --budget")
+    if not tests and not listing:
         raise ArcError("a request needs at least one test id")
     if key is not None and not (isinstance(key, str) and KEY_RE.match(key)):
         raise ArcError(f"a request key is letters, digits, . _ - (at most 120, starting with a letter or digit), "
                        f"not {key!r}")
-    if budget is not None:
-        if not explicit:
-            raise ArcError("a budget is an explicit request's (--explicit): an ordinary run has none")
-        if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not math.isfinite(budget) \
-                or not budget > 0:
-            raise ArcError(f"a budget is a finite number of seconds over 0, not {budget!r}")
+    if budget is not None and not explicit:
+        raise ArcError("a budget is an explicit request's (--explicit): an ordinary run has none")
+    budget = checked_budget(budget)
     tests_api = api.of("tests").unit.contract
     if explicit and tests_api < 3:
         raise ArcError("an explicit request needs the tests unit api 3 (fresh runs with explicit per-test reports)")
+    if (listing or budget == AUTO) and tests_api < 4:
+        raise ArcError("a listing request or the budget auto needs the tests unit api 4")
     sha = api.git("rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", check=False)
     if not sha:
         raise ArcError(f"no such commit: {commit}")
-    wanted = {"commit": sha, "tests": tests, "background": bool(background), "explicit": bool(explicit),
-              "budget": None if budget is None else float(budget)}
+    wanted = {"commit": sha, "tests": tests, "list": bool(listing), "background": bool(background),
+              "explicit": bool(explicit), "budget": budget}
     with store(api).lock():
         if key is not None:
             had = keyed(api, key)
             if had is not None:
-                differs = [k for k, v in wanted.items() if had.get(k) != v]
+                differs = [k for k, v in wanted.items() if had.get(k, False if k == "list" else None) != v]
                 if differs:
                     raise ArcError(f"the key {key} is request {had['id']}, with another {', '.join(differs)}")
                 return had["id"]
@@ -206,7 +238,8 @@ def request(api, commit: str, tests: list[str], explicit: bool = False, backgrou
                "made": now(), "tries": 0, "slot": None, "path": None, "reservation": None, "cleanup": None,
                "started": None, "ended": None, "results": {}, "error": None, "waits": None, "log": None}
         if key is not None:
-            store(api).write(f"{KEYS}/{key}", str(n))  # first: a stop before the request leaves a key to nothing
+            # first: a stop before the request leaves a key to nothing, which the next ask overwrites
+            store(api).write(key_file(key), json.dumps({"key": key, "id": n}))
         if queue_of(req):
             reserve(api, req)
         save(api, req)
@@ -235,6 +268,8 @@ def new_foreground(api, after: int) -> bool:
 def summary(req: dict) -> str:
     if req.get("error"):
         return f"ARC request {req['id']} at {req['commit'][:10]}: {req['error']}"
+    if req.get("list"):
+        return f"ARC request {req['id']} at {req['commit'][:10]}: {req.get('listed') or 0} tests listed"
     bad = sorted(t for t, r in req["results"].items() if r != "passed")
     return (f"ARC request {req['id']} at {req['commit'][:10]}: {len(req['results']) - len(bad)} passed, {len(bad)} "
             f"failed" + (f" ({', '.join(bad)})" if bad else ""))
@@ -488,15 +523,39 @@ def serve(api) -> int:
     try:
         with store(api).lock(key=SERVE, wait=0):
             print(f"arc serve: pid {os.getpid()}", flush=True)
-            while True:
-                try:
-                    round_(api)
-                except echo_api.EchoError as e:
-                    print(f"arc serve: {e}", flush=True)
-                time.sleep(POLL)
+            try:
+                while True:
+                    try:
+                        store(api).write(DISPATCHER, json.dumps({"pid": os.getpid(), "api": API, "beat": now()}))
+                        round_(api)
+                    except echo_api.EchoError as e:
+                        print(f"arc serve: {e}", flush=True)
+                    time.sleep(POLL)
+            finally:
+                with contextlib.suppress(OSError):
+                    (store(api).path / DISPATCHER).unlink()
     except echo_api.Busy:
         print("arc serve: another one runs", flush=True)
         return 1
+
+
+def dispatcher_alive(api) -> bool:
+    """A serve of this api (or a later one) runs: it stamped serve.json less than SEEN seconds ago. An older serve
+    writes none."""
+    try:
+        rec = json.loads((store(api).path / DISPATCHER).read_text(encoding="utf-8"))
+        level, beat = int(rec["api"]), datetime.fromisoformat(rec["beat"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    return level >= API and (datetime.now(timezone.utc) - beat).total_seconds() < SEEN
+
+
+def shown(api, req: dict) -> dict:
+    """REQ as `show` and `list` print it: a queued v3 request no dispatcher of this api serves says why it waits."""
+    if req.get("state") == "queued" and queue_of(req) == BUDGETED and not req.get("waits") \
+            and not dispatcher_alive(api):
+        return {**req, "waits": OLD}
+    return req
 
 
 # --- a run ---
@@ -548,6 +607,66 @@ def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dic
     return out_map
 
 
+def rows_file(api, n: int) -> Path:
+    return store(api).path / f"{n}.rows.json"
+
+
+def list_rows(api, req: dict, n: int, env: dict, log: Path) -> int:
+    """A listing request's run: `tests list --json` in its slot, the rows kept in N.rows.json; their count."""
+    r = api.run("tests", "list", ["--json"], build=req["build"], root=req["path"], env=env, capture_output=True,
+                text=True, encoding="utf-8", errors="replace")
+    log.write_text(r.stderr, encoding="utf-8")
+    try:
+        if r.returncode:
+            raise ValueError
+        rows = json.loads(r.stdout)
+        if not isinstance(rows, list):
+            raise ValueError
+    except ValueError:
+        raise ArcError(f"`tests list --json` failed (exit {r.returncode}): {(r.stdout + r.stderr)[-TAIL:].strip()}") \
+            from None
+    store(api).write(rows_file(api, n).name, json.dumps(rows, ensure_ascii=False))
+    return len(rows)
+
+
+def rows(api, n: int) -> list:
+    """The rows a finished listing request N kept."""
+    req = load(api, n)
+    if req is None:
+        raise ArcError("no such request")
+    if not req.get("list") or req["state"] != "done" or req.get("error") or req.get("listed") is None:
+        raise ArcError(f"request {n} is no finished listing")
+    try:
+        return json.loads(rows_file(api, n).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise ArcError(f"request {n}: its rows are unreadable: {e}") from None
+
+
+def run_tests(api, req: dict, n: int, env: dict, log: Path) -> dict:
+    """A request's `tests run` in its slot: {ID: result}."""
+    explicit = bool(req.get("explicit"))
+    new_tests = int(req.get("tests_api") or 0) >= 3
+    if explicit and not new_tests:
+        raise ArcError("an explicit request needs a tests unit api 3 build (this request is pinned to an older one)")
+    budget = req.get("budget") or api.settings.get("explicit_budget", EXPLICIT_BUDGET)
+    budget = AUTO if budget == AUTO else f"{float(budget):.15g}"
+    alone = ["--parallel", "0"] if is_background(req) else []  # a background run holds its one slot only
+    with tempfile.TemporaryDirectory(prefix=f"arc-{n}-") as d:
+        ids_file, report = Path(d) / "ids.txt", Path(d) / "report.json"
+        ids_file.write_text("".join(t + "\n" for t in req["tests"]), encoding="utf-8")
+        ids_args = (["--ids-file", str(ids_file)] if new_tests
+                    else [a for t in req["tests"] for a in ("--id", t)])  # legacy build: the old invocation
+        if explicit:
+            ids_args += ["--force", "--allow-missing", "--report", str(report), "--budget", budget]
+        r = api.run("tests", "run", [*alone, *ids_args], build=req["build"], root=req["path"],
+                    env={**env, "ECHO_SLOT_TAG": TAG}, capture_output=True, text=True, encoding="utf-8",
+                    errors="replace")
+        out = r.stdout + r.stderr
+        log.write_text(out, encoding="utf-8")
+        return (explicit_results(req["tests"], r.returncode, out, report) if explicit
+                else results_of(req["tests"], r.returncode, out))
+
+
 def execute(api, n: int) -> int:
     """`arc exec N`: the request's run in its slot, holding the key run-N; the slot freed at the end, only while it
     still holds the reservation the request started with."""
@@ -559,28 +678,14 @@ def execute(api, n: int) -> int:
         slot, reservation = req["slot"], req.get("reservation")
         log = store(api).path / f"{n}.log"
         error, results, cleanup = None, {}, None
-        explicit = bool(req.get("explicit"))
-        budget = float(req.get("budget") or api.settings.get("explicit_budget", EXPLICIT_BUDGET))
+        explicit, listing = bool(req.get("explicit")), bool(req.get("list"))
+        listed = None
         try:
             env = {k: v for k, v in api.env(req["build"]).items() if k not in (SCOPE_ENV, RUN_ENV, NOT_ENV)}
-            new_tests = int(req.get("tests_api") or 0) >= 3
-            if explicit and not new_tests:
-                raise ArcError("an explicit request needs a tests unit api 3 build (this request is pinned to an older one)")
-            alone = ["--parallel", "0"] if is_background(req) else []  # a background run holds its one slot only
-            with tempfile.TemporaryDirectory(prefix=f"arc-{n}-") as d:
-                ids_file, report = Path(d) / "ids.txt", Path(d) / "report.json"
-                ids_file.write_text("".join(t + "\n" for t in req["tests"]), encoding="utf-8")
-                ids_args = (["--ids-file", str(ids_file)] if new_tests
-                            else [a for t in req["tests"] for a in ("--id", t)])  # legacy build: the old invocation
-                if explicit:
-                    ids_args += ["--force", "--allow-missing", "--report", str(report), "--budget", f"{budget:g}"]
-                r = api.run("tests", "run", [*alone, *ids_args], build=req["build"], root=req["path"],
-                            env={**env, "ECHO_SLOT_TAG": TAG}, capture_output=True, text=True, encoding="utf-8",
-                            errors="replace")
-                out = r.stdout + r.stderr
-                log.write_text(out, encoding="utf-8")
-                results = (explicit_results(req["tests"], r.returncode, out, report) if explicit
-                           else results_of(req["tests"], r.returncode, out))
+            if listing:
+                listed = list_rows(api, req, n, env, log)
+            else:
+                results = run_tests(api, req, n, env, log)
         except echo_api.EchoError as e:
             error = str(e)
         finally:
@@ -592,6 +697,8 @@ def execute(api, n: int) -> int:
                            cleanup=cleanup or req.get("cleanup"), results=results, error=error, log=str(log))
                 if explicit and error is None:
                     req["report_version"] = EXPLICIT_REPORT  # proof the new executor ran it explicitly
+                if listing and error is None:
+                    req["listed"] = listed
     return 0
 
 

@@ -183,6 +183,43 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(shown.splitlines(), ["fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead"])
         self.assertIn("fake:H: 0.5s wall", self.run_tests("groups", "--id", "fake:t3", "--all").stdout)
 
+    def test_a_flaky_test_is_recorded_once_and_shown_by_list(self):
+        """A test found red that passes at a commit is flaky: one journal record (the commit it was red at when the
+        source knew it, the commit it passed at, the source); the runs, so the proof, stay as they were."""
+        self.commit("more.fake", "t1\nt2\n")
+        head, red = git(self.repo, "rev-parse", "HEAD"), git(self.repo, "rev-parse", "HEAD~1")
+        self.assertEqual(self.run_tests("flaky").stdout, "0 flaky tests\n")
+        r = self.run_tests("flaky", "add", "fake:t1", "fake:t2", "--passed", head, "--source", "sweep #1")
+        self.assertEqual((r.returncode, r.stdout), (0, "flaky: 2 of 2 test(s) recorded in the journal\n"), r.stderr)
+        r = self.run_tests("flaky", "add", "fake:t1", "--passed", head, "--red", red, "--source", "sweep #2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        again = self.run_tests("flaky", "add", "fake:t1", "--passed", head, "--red", red, "--source", "sweep #2")
+        self.assertIn("0 of 1 test(s) recorded in the journal, 1 were there", again.stdout)  # a task run twice
+        rows = {t["id"]: t for t in json.loads(self.run_tests("list", "--json").stdout)}
+        got = [(f["red"], f["passed"], f["source"], bool(f["at"])) for f in rows["fake:t1"]["flaky"]]
+        self.assertEqual(got, [(None, head, "sweep #1", True), (red, head, "sweep #2", True)])
+        self.assertEqual(rows["fake:b1"]["flaky"], [])
+        self.assertEqual((rows["fake:t1"]["state"], rows["fake:t1"]["runs"]), ("never", 0))  # no run was made up
+        self.assertIn("never, 0 runs, actuality 0 on main, flaky 2x", self.run_tests("list", "--id", "fake:t1").stdout)
+        listed = json.loads(self.run_tests("flaky", "--json").stdout)
+        self.assertEqual([(row["id"], len(row["records"])) for row in listed], [("fake:t1", 2), ("fake:t2", 1)])
+        self.assertIn(f"fake:t1  2x  last: red at {red[:10]}, passed at {head[:10]}  sweep #2",
+                      self.run_tests("flaky").stdout)
+
+    def test_flaky_add_refuses_what_is_no_test_or_no_commit(self):
+        head = git(self.repo, "rev-parse", "HEAD")
+        r = self.run_tests("flaky", "add", "fake:zz", "--passed", head, "--source", "x")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no such tests: fake:zz", r.stderr)
+        r = self.run_tests("flaky", "add", "fake:b1", "--passed", "nope", "--source", "x")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--passed: no such commit: nope", r.stderr)
+        r = self.run_tests("flaky", "add", "fake:b1", "--passed", head, "--red", "nope", "--source", "x")
+        self.assertIn("--red: no such commit: nope", r.stderr)
+        self.assertEqual(self.run_tests("flaky", "add", "fake:b1", "--source", "x").returncode, 2)  # --passed missing
+        self.assertEqual(self.run_tests("flaky", "add", "--passed", head, "--source", "x").returncode, 2)  # no ids
+        self.assertEqual(self.run_tests("flaky").stdout, "0 flaky tests\n")
+
     def test_unclassified_tests_block_commit_and_run(self):
         r = self.commit("bad.fake", "t1 fast cpu-high cpu-low\n", hook=True)
         self.assertNotEqual(r.returncode, 0)

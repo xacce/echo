@@ -52,6 +52,13 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("ids", nargs="*")
     s.add_argument("--why")
     s.add_argument("--json", action="store_true")
+    s = sub.add_parser("flaky", help="the flaky tests: list (no ACTION), add")
+    s.add_argument("action", nargs="?", choices=("add",))
+    s.add_argument("ids", nargs="*")
+    s.add_argument("--passed", help="the commit where it passed")
+    s.add_argument("--red", help="the commit where it was red, when the source knows it")
+    s.add_argument("--source", help="who found it flaky")
+    s.add_argument("--json", action="store_true")
     return p
 
 
@@ -66,6 +73,10 @@ def main(api, argv: list[str]) -> int:
         p.error(f"perma {args.action} needs the ids")
     if args.cmd == "perma" and args.action == "add" and not args.why:
         p.error("perma add needs --why: where the test failed and why it is no one's now")
+    if args.cmd == "flaky" and args.action and not args.ids:
+        p.error("flaky add needs the ids")
+    if args.cmd == "flaky" and args.action and not (args.passed and args.source):
+        p.error("flaky add needs --passed (the commit where it passed) and --source (who found it flaky)")
     if args.cmd == "run" and args.fill and args.budget is None:
         p.error("--fill needs --budget: the filler fills the time the budget has left")
     engine.bind(api)
@@ -87,6 +98,9 @@ def run(args, argv: list[str]) -> int:
         return e.cmd_owners(args.task, args.chain, args.areas, args.json)
     if args.cmd == "perma" and args.action == "clear":
         return e.cmd_perma(None, args.action, args.ids, None, False)
+    if args.cmd == "flaky":
+        return e.cmd_flaky(e.discover() if args.action else None, args.ids, args.passed, args.red, args.source,
+                           args.json)
     if args.cmd in ("perma", "owners", "lint"):
         tests = e.discover()
         if args.cmd == "perma":
@@ -125,3 +139,4 @@ merged_ = _command("merged")
 adapter_ = _command("adapter")
 owners_ = _command("owners")
 perma_ = _command("perma")
+flaky_ = _command("flaky")

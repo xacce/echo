@@ -41,6 +41,11 @@
   perma add ID ... --why TEXT
                             mark them perma red (store tests:perma, _echo/data/tests/perma/, in git; not committed)
   perma clear ID ...        take the mark off (not committed)
+  flaky [--json]            the flaky tests: each with the records the journal keeps of it
+  flaky add ID ... --passed COMMIT [--red COMMIT] --source TEXT
+                            record these tests as flaky: red once (at --red, when the source knows the commit), passed
+                            at --passed, no code between that explains it; --source says who found it. A record
+                            already there (same test, commits and source) is not made twice
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (the task's tests by the owner catalog
 below: its chain's and its new ones not recorded yet; a test it only edited that another task or base.json owns is
@@ -181,6 +186,11 @@ versions:report: the journal's verdict at the dev and staging heads for `version
 last discovery listed passed on that code, red when some failed, stale when a test has no run at it; holds the
 release when the dev branch has work to move into staging and its tests are red (failed or over the limit); stale
 stays in the card and holds nothing.
+
+Flaky: the journal also keeps flaky.jsonl: one line {"test", "red", "passed", "source", "at"} for each test found red
+that then passed at a commit with no change to explain it (`flaky add`; tests-repair makes them from the reds it runs
+again at the dev branch's head). It changes nothing a run proved (state, speed, actuality); `list --json` gives each
+test's records as `flaky` (the filler's own flaky runs stay in runs.jsonl, `flaky: true`).
 """
 import contextlib
 import fnmatch
@@ -215,6 +225,7 @@ BASE_REF: str | None = None  # --base, a PR's base: where the branch's own chang
 CMD = "python _echo/client/echo.py tests"
 LIST_TIMEOUT = 15.0  # `adapter`: seconds its `list` gets; the one test gets the very-slow limit plus a minute
 BASE = "base"  # owners/base.json: the tests there before the catalog, no owner
+FLAKY = "flaky.jsonl"  # in the journal: {"test", "red", "passed", "source", "at"} per line
 PERMA = "red.json"  # in the store tests:perma: {ID: {"since": COMMIT, "why": TEXT}}, in git
 UNOWNED = "owners: unowned "  # the line of `owners record` naming listed ids in no catalog file that are not the task's
 NO_CATALOG = ("no owner catalog ({}): --task takes the tests in the files the branch changed, the old rule; "
@@ -571,6 +582,24 @@ class CodeCache:
                 pass
 
 
+def flaky_records(path: Path) -> dict[str, list[dict]]:
+    """{test: its flaky records, oldest first} from flaky.jsonl; a line that is no record (a torn last line, another
+    version's) is skipped, like the runs'."""
+    out: dict[str, list[dict]] = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and all(isinstance(rec.get(k), str) for k in ("test", "passed", "source")):
+            out.setdefault(rec["test"], []).append(rec)
+    return out
+
+
 class Runs:
     """The run journal and what it proves about HEAD."""
 
@@ -594,6 +623,7 @@ class Runs:
                 if rec:
                     self.by_test.setdefault(rec["test"], []).append(rec)
         self.by_group = self.read_groups()
+        self.flaky = flaky_records(self.store.path / FLAKY)
 
     def same_code(self, commit: str) -> bool:
         return same_code(commit, self.head, self.globs, self._same)
@@ -1263,6 +1293,12 @@ def last_run(recs: list[dict]) -> dict | None:
     return {"result": r["result"], "commit": r["commit"], "at": r.get("at"), "seconds": r.get("seconds")}
 
 
+def flaky_of(runs: "Runs", test_id: str) -> list[dict]:
+    """The test's flaky records as `list --json` shows them: {red, passed, source, at}, oldest first."""
+    return [{"red": r.get("red"), "passed": r["passed"], "source": r["source"], "at": r.get("at")}
+            for r in runs.flaky.get(test_id, [])]
+
+
 def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str | None = None) -> int:
     """branch: whose actuality is shown (default: the dev branch)."""
     branch = branch or dev_branch()
@@ -1272,7 +1308,8 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str |
                            "group_size": t.group_size, "speed": t.speed.name, "median": t.speed.median,
                            "measured": t.speed.runs,
                            "state": runs.state(t.id), "runs": len(runs.by_test.get(t.id, [])),
-                           "last": last_run(runs.by_test.get(t.id, [])), "problems": t.lint(),
+                           "last": last_run(runs.by_test.get(t.id, [])), "flaky": flaky_of(runs, t.id),
+                           "problems": t.lint(),
                            "actuality": actual.get(t.id, 0.0), "branch": branch} for t in tests]))
         return 0
     for t in tests:
@@ -1280,8 +1317,10 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str |
         problems = t.lint()  # once per test: it sorts and joins
         mark = f"  UNCLASSIFIED: {'; '.join(problems)}" if problems else ""
         group = f"group {t.group}  " if t.group else ""
+        flaky = len(runs.flaky.get(t.id, []))
+        seen = f", flaky {flaky}x" if flaky else ""
         print(f"{t.id}  {t.speed.text()}  [{' '.join(sorted(t.tags))}]  {group}{runs.state(t.id)}, "
-              f"{n} run{'s' * (n != 1)}, actuality {actual.get(t.id, 0.0):g} on {branch}{mark}")
+              f"{n} run{'s' * (n != 1)}, actuality {actual.get(t.id, 0.0):g} on {branch}{seen}{mark}")
     print(f"{len(tests)} test{'s' * (len(tests) != 1)}")
     return 0
 
@@ -1788,6 +1827,47 @@ def cmd_perma(tests: list[Test] | None, action: str | None, ids: list[str], why:
     for r in rows:
         print(f"{r['id']}  {r['file'] or '(not listed)'}  since {(r['since'] or '-')[:10]}  {r['why'] or ''}")
     print(f"{len(rows)} perma red test{'s' * (len(rows) != 1)}")
+    return 0
+
+
+def cmd_flaky(tests: list[Test] | None, ids: list[str], passed: str | None, red: str | None, source: str | None,
+              as_json: bool) -> int:
+    """The flaky tests: list them, or record ids as flaky (`add`: ids given). Only the journal changes."""
+    known = flaky_records(journal().path / FLAKY)
+    if not ids:
+        rows = [{"id": i, "records": [{k: r.get(k) for k in ("red", "passed", "source", "at")} for r in recs]}
+                for i, recs in sorted(known.items())]
+        if as_json:
+            print(json.dumps(rows))
+            return 0
+        for row in rows:
+            last = row["records"][-1]
+            print(f"{row['id']}  {len(row['records'])}x  last: " + (f"red at {last['red'][:10]}, " if last["red"] else "")
+                  + f"passed at {last['passed'][:10]}  {last['source']}")
+        print(f"{len(rows)} flaky test{'s' * (len(rows) != 1)}")
+        return 0
+    unknown = set(ids) - {t.id for t in tests}
+    if unknown:
+        raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`{CMD} list` shows the ids)")
+    commits = {}
+    for what, value in (("passed", passed), ("red", red)):
+        if value is None:
+            continue
+        sha = git("rev-parse", "--verify", "--quiet", f"{value}^{{commit}}", check=False)
+        if not sha:
+            raise TestsError(f"--{what}: no such commit: {value}")
+        commits[what] = sha
+    at = time.strftime("%Y-%m-%dT%H:%M:%S")
+    made = 0
+    for i in dict.fromkeys(ids):
+        rec = {"test": i, "red": commits.get("red"), "passed": commits["passed"], "source": source, "at": at}
+        if any((r.get("red"), r["passed"], r["source"]) == (rec["red"], rec["passed"], source)
+               for r in known.get(i, [])):
+            continue  # the same finding again (a task run twice): once
+        journal().append(FLAKY, json.dumps(rec))
+        made += 1
+    print(f"flaky: {made} of {len(set(ids))} test(s) recorded in the journal"
+          + (f", {len(set(ids)) - made} were there" if made != len(set(ids)) else ""))
     return 0
 
 

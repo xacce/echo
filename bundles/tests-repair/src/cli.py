@@ -1,7 +1,7 @@
 """`python _echo/client/echo.py tests-repair <command>`: the runner calls both.
 
-  step prepare|finish   a tests-repair task's step (JSON on stdin); a prepare refused by what a person must settle
-                        answers {"block": why}
+  step prepare|finish   a tests-repair task's step (JSON on stdin); a prepare waiting for ARC or a slot answers
+                        {"wait": why}, one refused by what a person must settle answers {"block": why}
   session               the script session of the task in ECHO_TASK_SCOPE (repair.py's doc)"""
 import argparse
 import json

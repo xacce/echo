@@ -67,7 +67,7 @@ async function loadList() {
     const [cls, word] = runnerState(r);
     const extra = r.alive ? `${r.busy ?? 0}/${r.threads ?? "?"} busy` : `seen ${ago(r.last_beat)}`;
     return `<div class="runner ${r.root === S.selected ? "sel" : ""}" data-root="${esc(r.root)}">
-      <span class="dot ${cls}"></span><span class="name">${esc(r.name || r.root)}</span>
+      <span class="dot ${cls}"></span><span class="name">${esc((r.peer ? r.peer + " · " : "") + (r.name || r.root))}</span>
       <span class="sub dim">${esc(word)} · ${esc(extra)}</span><span class="sub dim mono">${esc(r.root)}</span></div>`;
   }).join("") : `<div class="empty dim">No runner has started on this machine yet.<br>Start one in a project:
       <span class="mono">python _echo/echo.py run runner start</span></div>`;

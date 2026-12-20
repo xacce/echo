@@ -168,6 +168,80 @@ class StudioServerTests(TestCase):
         self.assertEqual(server.serve(self.api), 1)
 
 
+def remote(port, method, path, body=None, token=None, host="127.0.0.2"):
+    """A request from another machine: a Host that is not this machine's, maybe the token."""
+    c = http.client.HTTPConnection(host, port, timeout=30)
+    headers = {"Host": f"{host}:{port}", "Content-Type": "application/json"}
+    if token is not None:
+        headers[server.TOKEN_HEADER] = token
+    c.request(method, path, body=None if body is None else json.dumps(body), headers=headers)
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r.status, json.loads(data) if r.getheader("Content-Type", "").startswith("application/json") else data
+
+
+class PeerTests(TestCase):
+    """Two machines: FAR shares (every interface, a token), NEAR has it as a peer and shows its runners as its own,
+    passing their requests on; the data is read where the clone is. 127.0.0.2 stands for the other machine."""
+
+    def studio(self, project, **settings) -> int:
+        port = free_port()
+        machine(project, port=port, autostart=False, **settings)
+        api = project.api("studio")
+        t = threading.Thread(target=server.serve, args=(api,), daemon=True)
+        t.start()
+        self.addCleanup(lambda: (request(port, "POST", "/api/exit", {}), t.join(5)))
+        self.assertTrue(beacon.wait(api, 10, up=True), "the server does not answer")
+        return port
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp(prefix="echo-studio-"))
+        self.addCleanup(remove_tree, tmp)
+        u = tmp / "tasks"
+        (u / "src").mkdir(parents=True)
+        (u / "unit.json").write_text(json.dumps(TASKS), encoding="utf-8")
+        (u / "src" / "fx.py").write_text(FX, encoding="utf-8")
+        self.far_p = self.project(units=["studio"], extra=[u])
+        env = mock.patch.dict(os.environ, {"ECHO_HOME": str(self.far_p.home)})  # the far one reads its project
+        env.start()
+        self.addCleanup(env.stop)
+        self.far = self.studio(self.far_p, share=True, token="s3cret")
+        request(self.far, "POST", "/api/beat", {"root": str(self.far_p.root), "name": "far-proj", "python": sys.executable})
+        self.near_p = self.project(units=["studio"])
+        self.near = self.studio(self.near_p, peers=[
+            {"name": "far", "url": f"http://127.0.0.2:{self.far}", "token": "s3cret"},
+            {"name": "gone", "url": f"http://127.0.0.2:{free_port()}", "token": "x"}])
+
+    def test_another_machine_gets_the_api_only_and_only_with_the_token(self):
+        self.assertEqual(remote(self.far, "GET", "/api/runners")[0], 403)
+        self.assertEqual(remote(self.far, "GET", "/api/runners", token="wrong")[1], {"error": "wrong token"})
+        status, runners = remote(self.far, "GET", "/api/runners", token="s3cret")
+        self.assertEqual((status, [r["name"] for r in runners]), (200, ["far-proj"]))
+        self.assertEqual(remote(self.far, "GET", "/", token="s3cret")[0], 403)  # no page
+        self.assertEqual(remote(self.far, "POST", "/api/beat", {"root": "x"}, token="s3cret")[0], 403)
+        self.assertEqual(remote(self.far, "POST", "/api/exit", {}, token="s3cret")[0], 403)
+        self.assertEqual(request(self.far, "GET", "/api/health")[0], 200)  # this machine as before
+
+    def test_a_studio_not_shared_answers_no_other_machine(self):
+        with self.assertRaises(ConnectionRefusedError):  # this machine's loopback only
+            remote(self.near, "GET", "/api/runners", token="s3cret")
+        self.assertEqual(request(self.near, "GET", "/api/runners", host=f"far-name:{self.near}")[0], 403)
+
+    def test_the_peer_s_runners_show_beside_and_their_requests_go_to_it(self):
+        runners = request(self.near, "GET", "/api/runners")[1]
+        far = next(r for r in runners if r.get("peer") == "far")
+        self.assertEqual((far["root"], far["name"]), (f"far::{self.far_p.root}", "far-proj"))
+        gone = next(r for r in runners if r.get("peer") == "gone")
+        self.assertIn("does not answer", gone["name"])
+        self.assertFalse(gone["alive"])
+        d = request(self.near, "GET", "/api/tasks?root=" + quote(far["root"]))[1]
+        self.assertEqual(d["tasks"][0]["argv"], ["--json"])  # read in the far project, by the far Studio
+        self.assertIn("no peer 'nobody'", request(self.near, "GET", "/api/tasks?root=" + quote("nobody::x"))[1]["error"])
+        self.assertEqual(request(self.near, "POST", "/api/runners/forget", {"root": far["root"]})[1], {"ok": True})
+        self.assertEqual(remote(self.far, "GET", "/api/runners", token="s3cret")[1], [])
+
+
 class StartTests(TestCase):
     """`studio start` runs Studio as a process of its own from the project's set; a Studio of the same contract is
     kept, --force replaces it, one from before units (no contract) is replaced."""

@@ -2,6 +2,7 @@
 slot's worktree and its results, a lost run, and the task type arc through its steps and through the runner."""
 import json
 import os
+import threading
 from pathlib import Path
 from unittest import mock
 
@@ -67,6 +68,22 @@ class ArcTests(TestCase):
 
     def init_slots(self):
         self.echo("slots", "init")
+
+    def slot_holder(self, n: int) -> Path:
+        return arc_.slots_.Slots(self.api).slot(n).holder
+
+    def run_and_spy(self, n: int):
+        """Execute request N with the fake adapter's FAKE_WHERE and return the api.run calls it made."""
+        calls = []
+        real = self.api.run
+
+        def spy(unit, command, args, **kw):
+            calls.append((unit, command, list(args)))
+            return real(unit, command, args, **kw)
+        with mock.patch.dict(os.environ, {"FAKE_WHERE": str(self.where)}), \
+                mock.patch.object(self.api, "run", spy):
+            arc_.execute(self.api, n)
+        return calls
 
     def configure_slots(self, numbers: list[int], count: int = 3) -> None:
         """The project's slots setting rewritten: COUNT slots, NUMBERS carrying the tag ARC."""
@@ -153,15 +170,10 @@ class ArcTests(TestCase):
         arc_.tick(self.api)
         self.assertEqual(self.started, [2])  # the stored old-style request is foreground and passes 1
         self.assertEqual((self.req(1)["state"], self.req(2)["state"]), ("queued", "starting"))
-        seen = []
-        real = self.api.run
-
-        def spy(unit, command, args, **kw):
-            seen.append((unit, command, list(args)))
-            return real(unit, command, args, **kw)
-        with mock.patch.object(self.api, "run", spy):
-            arc_.execute(self.api, 2)
-        self.assertEqual(seen, [("tests", "run", ["--id", "fake:t2"])])  # not capped as a background run
+        calls = self.run_and_spy(2)
+        self.assertEqual(calls, [("tests", "run", ["--id", "fake:t2"])])  # not capped as a background run
+        self.assertIsNone(self.req(2)["error"])
+        self.assertEqual(self.req(2)["results"], {"fake:t2": "passed"})
 
     def test_a_background_request_waits_while_any_other_request_is_queued(self):
         self.init_slots()
@@ -229,14 +241,14 @@ class ArcTests(TestCase):
     def test_a_foreground_request_queued_during_a_background_borrow_gives_the_slot_back(self):
         self.init_slots()
         arc_.request(self.api, "HEAD", ["fake:t1"], background=True)
-        real = arc_.borrow
+        real = arc_.borrow_reserved
 
-        def borrow(api, n, commit):
-            path = real(api, n, commit)
+        def borrow_reserved(api, n, commit):
+            path, reservation = real(api, n, commit)
             if n == 1:
                 arc_.request(api, "HEAD", ["fake:t2"])
-            return path
-        with mock.patch.object(arc_, "borrow", borrow):
+            return path, reservation
+        with mock.patch.object(arc_, "borrow_reserved", borrow_reserved):
             arc_.tick(self.api)
         self.assertEqual(self.started, [])
         self.assertEqual((self.req(1)["state"], self.req(1)["waits"]), ("queued", arc_.FIRST))
@@ -251,12 +263,12 @@ class ArcTests(TestCase):
         arc_.request(self.api, "HEAD", ["fake:t2"], background=True)
         calls = []
 
-        def borrow(api, n, commit):
+        def borrow_reserved(api, n, commit):
             calls.append(n)
             if n == 1:
                 raise arc_.ArcError("no free slot for the test")
-            return self.p.tmp / "would-have-worked"
-        with mock.patch.object(arc_, "borrow", borrow):
+            return self.p.tmp / "would-have-worked", "id"
+        with mock.patch.object(arc_, "borrow_reserved", borrow_reserved):
             arc_.tick(self.api)
         self.assertEqual(calls, [1])  # the background borrow, which would have succeeded, was not tried
         self.assertEqual(self.started, [])
@@ -268,13 +280,13 @@ class ArcTests(TestCase):
         for tid in ("fake:t1", "fake:t2", "fake:t3"):
             arc_.request(self.api, "HEAD", [tid], background=True)
         arc_.request(self.api, "HEAD", ["fake:t4"])
-        real = arc_.borrow
+        real = arc_.borrow_reserved
 
-        def borrow(api, n, commit):
+        def borrow_reserved(api, n, commit):
             if n == 4:
                 raise arc_.ArcError("all slots of the tag ARC are taken")
             return real(api, n, commit)
-        with mock.patch.object(arc_, "borrow", borrow):
+        with mock.patch.object(arc_, "borrow_reserved", borrow_reserved):
             arc_.tick(self.api)
         self.assertEqual([self.req(n)["waits"] for n in (1, 2, 3)], [arc_.FIRST] * 3)
         arc_.tick(self.api)  # foreground starts; the oldest background fails to borrow: the rest do not still say FIRST
@@ -321,20 +333,20 @@ class ArcTests(TestCase):
     def failed_claim(self, target: str) -> None:
         self.init_slots()
         arc_.request(self.api, "HEAD", ["fake:t1"], background=True)
-        real = {"borrow": arc_.borrow, "load": arc_.load, "save": arc_.save}
+        real = {"borrow_reserved": arc_.borrow_reserved, "load": arc_.load, "save": arc_.save}
         armed = {"on": False}
 
-        def borrow(api, n, commit):
-            path = real["borrow"](api, n, commit)
+        def borrow_reserved(api, n, commit):
+            path, reservation = real["borrow_reserved"](api, n, commit)
             armed["on"] = True
-            return path
+            return path, reservation
 
         def flaky(api, *args, **kw):
             if armed["on"]:
                 armed["on"] = False
                 raise OSError(f"{target} failed")
             return real[target](api, *args, **kw)
-        with mock.patch.multiple(arc_, borrow=borrow, **{target: flaky}):
+        with mock.patch.multiple(arc_, borrow_reserved=borrow_reserved, **{target: flaky}):
             with self.assertRaises(OSError):
                 arc_.tick(self.api)
         self.assertEqual((self.started, self.req(1)["state"]), ([], "queued"))
@@ -348,20 +360,132 @@ class ArcTests(TestCase):
     def test_a_failed_save_gives_the_borrowed_slot_back_for_a_retry(self):
         self.failed_claim("save")
 
+    def test_a_submission_cannot_slip_between_the_identity_scans(self):
+        self.configure_slots([2, 3])
+        self.init_slots()
+        arc_.request(self.api, "HEAD", ["fake:t1"], background=True)
+        real = arc_.numbers
+        calls = []
+        in_scan, release = threading.Event(), threading.Event()
+
+        def numbers(api):
+            calls.append(1)
+            if len(calls) == 2:  # the snapshot scan (the first is the lost-run scan)
+                in_scan.set()
+                release.wait(5)
+            return real(api)
+
+        def produce():
+            started_producing.set()
+            produced.extend([arc_.request(self.api, "HEAD", ["fake:t2"]),
+                             arc_.request(self.api, "HEAD", ["fake:t3"], background=True)])
+        produced, started_producing = [], threading.Event()
+        with mock.patch.object(arc_, "numbers", numbers):
+            worker = threading.Thread(target=arc_.tick, args=(self.api,))
+            worker.start()
+            self.assertTrue(in_scan.wait(5))
+            producer = threading.Thread(target=produce)
+            producer.start()
+            self.assertTrue(started_producing.wait(5))
+            producer.join(0.2)
+            self.assertTrue(producer.is_alive())  # waits for the snapshot scan's enqueue lock
+            release.set()
+            worker.join(5)
+            producer.join(5)
+        self.assertEqual(produced, [2, 3])
+        arc_.tick(self.api)
+        self.assertEqual(sorted(self.started), [1, 2])  # foreground 2 is never passed by background 3
+        self.assertEqual(self.req(3)["state"], "queued")
+        self.finish(2)
+        arc_.tick(self.api)
+        self.assertLess(self.started.index(2), self.started.index(3))
+        self.assertEqual(sorted(self.started), [1, 2, 3])
+
+    def test_a_replaced_holder_is_never_released_by_a_failed_background_claim(self):
+        self.init_slots()
+        arc_.request(self.api, "HEAD", ["fake:t1"], background=True)
+        real = arc_.borrow_reserved
+        holder = self.slot_holder(2)
+
+        def borrow_reserved(api, n, commit):
+            path, reservation = real(api, n, commit)
+            if n == 1:
+                info = json.loads(holder.read_text(encoding="utf-8"))
+                info.update(id="b" * 32, task="someone-else")
+                holder.write_text(json.dumps(info), encoding="utf-8")
+                arc_.request(api, "HEAD", ["fake:t2"])  # a foreground arrival rolls the background claim back
+            return path, reservation
+        with mock.patch.object(arc_, "borrow_reserved", borrow_reserved):
+            arc_.tick(self.api)
+        self.assertEqual(self.started, [])
+        info = json.loads(holder.read_text(encoding="utf-8"))
+        self.assertEqual((info["id"], info["task"]), ("b" * 32, "someone-else"))
+        self.assertIsNone(self.req(1)["cleanup"])  # the slot is another holder's now, not ours to retry
+
+    def test_an_unreadable_holder_keeps_its_cleanup_before_borrowing_again(self):
+        self.configure_slots([2, 3])
+        self.init_slots()
+        arc_.request(self.api, "HEAD", ["fake:t1"], background=True)
+        real = {"borrow_reserved": arc_.borrow_reserved, "save": arc_.save}
+        armed = {"on": False}
+        holder = self.slot_holder(2)
+        original = {}
+
+        def borrow_reserved(api, n, commit):
+            path, reservation = real["borrow_reserved"](api, n, commit)
+            if n == 1:
+                original.update(json.loads(holder.read_text(encoding="utf-8")))
+                holder.write_text("{broken", encoding="utf-8")
+                armed["on"] = True
+            return path, reservation
+
+        def save(api, req):
+            if armed["on"]:
+                armed["on"] = False
+                raise OSError("save failed")
+            return real["save"](api, req)
+        with mock.patch.multiple(arc_, borrow_reserved=borrow_reserved, save=save):
+            with self.assertRaises(OSError):
+                arc_.tick(self.api)
+        req = self.req(1)
+        self.assertEqual((req["state"], req["cleanup"]), ("queued", {"slot": 2, "reservation": original["id"]}))
+        arc_.tick(self.api)  # still unreadable: do not borrow slot 3 while this cleanup is pending
+        self.assertEqual(self.started, [])
+        self.assertIsNone(arc_.slots_.Slots(self.api).slot(3).read())
+        self.assertEqual(self.req(1)["cleanup"], {"slot": 2, "reservation": original["id"]})
+        holder.write_text(json.dumps(original), encoding="utf-8")  # readable again and still ours
+        arc_.tick(self.api)
+        self.assertEqual((self.started, self.req(1)["state"], self.req(1)["slot"], self.req(1)["cleanup"]),
+                         ([1], "starting", 2, None))
+
+    def test_completion_and_lost_recovery_check_the_requests_reservation_id(self):
+        self.init_slots()
+        arc_.request(self.api, "HEAD", ["fake:t1"])
+        arc_.tick(self.api)
+        holder = self.slot_holder(2)
+        other = {"id": "b" * 32, "task": "someone-else", "branch": "", "base": "HEAD", "time": "2020-01-01T00:00:00+00:00"}
+        holder.write_text(json.dumps(other), encoding="utf-8")
+        self.run_and_spy(1)
+        self.assertIsNone(self.req(1)["error"])
+        self.assertEqual(json.loads(holder.read_text(encoding="utf-8"))["id"], "b" * 32)  # never released another's
+        # lost recovery of a second request bound to the same slot id A while B now holds it
+        arc_.request(self.api, "HEAD", ["fake:t2"])
+        self.put(2, state="starting", slot=2, reservation="a" * 32, started="2000-01-01T00:00:00+00:00")
+        arc_.tick(self.api)
+        self.assertEqual(json.loads(holder.read_text(encoding="utf-8"))["id"], "b" * 32)
+        self.assertEqual(self.req(2)["tries"], 1)
+
     def test_a_background_run_borrows_no_parallel_slots_and_a_foreground_one_may(self):
         self.init_slots()
         seen = []
-        real = self.api.run
-
-        def spy(unit, command, args, **kw):
-            seen.append((unit, command, list(args)))
-            return real(unit, command, args, **kw)
         for background, ids in ((True, ["fake:t1"]), (False, ["fake:t2"])):
             n = arc_.request(self.api, "HEAD", ids, background=background)
             arc_.tick(self.api)
-            with mock.patch.object(self.api, "run", spy):
-                arc_.execute(self.api, n)
-            self.assertEqual(self.req(n)["state"], "done")
+            seen.extend(self.run_and_spy(n))
+            req = self.req(n)
+            self.assertEqual(req["state"], "done")
+            self.assertIsNone(req["error"])
+            self.assertEqual(req["results"], {ids[0]: "passed"})
         self.assertEqual(seen, [("tests", "run", ["--parallel", "0", "--id", "fake:t1"]),
                                 ("tests", "run", ["--id", "fake:t2"])])
 

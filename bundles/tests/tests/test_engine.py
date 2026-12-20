@@ -35,7 +35,7 @@ class GroupTests(unittest.TestCase):
         runs = types.SimpleNamespace(by_test={}, by_group={}, head="HEAD",
                                      actuality=types.SimpleNamespace(of=lambda branch: {}))
         run = types.SimpleNamespace(limits=engine.LIMITS, over=threading.Event(), parallel=parallel, clock=None,
-                                    cap=1.0, left=lambda: None, finish=lambda: None,
+                                    cap=1.0, left=lambda: None, finish=lambda: None, unordered=set(),
                                     call=lambda folder, adapter, ts: ({t.id: {"result": "passed"} for t in ts}, {}))
         return runs, run
 

@@ -96,10 +96,6 @@ class TestsRepairTests(TestCase):
         f.ensure_chain = lambda chain: self.order.append(("ensure", chain))
         f.plan = self.plan
 
-    def budget(self, *ids: str) -> str:
-        """The budget actualization gives a request of IDS (unmeasured here: very-slow's bound each)."""
-        return f"{self.repair.budget_of([{'id': i} for i in ids], self.repair.limits()):g}"
-
     def tasks(self, *a):
         self.raw_calls.append(a)
         if a[0] == "show":
@@ -440,7 +436,7 @@ class TestsRepairTests(TestCase):
         self.assertEqual(self.repair.prepare({"task": self.task}), {"wait": "ARC request 6 queued"})
         self.assertIn(("field", "12", "request", "--remove"), self.calls)
         self.assertIn(("arc", "request", "--commit", NEW, "--id", "py:a",
-                       "--explicit", "--budget", self.budget("py:a"), "--json"), self.echoed)
+                       "--explicit", "--budget", "auto", "--json"), self.echoed)
         self.assertEqual(self.task["fields"]["request"], 6)
         self.assertNotIn(("field", "12", "slot", self.task["fields"].get("slot")), self.calls)
 
@@ -547,7 +543,7 @@ class TestsRepairTests(TestCase):
         self.assertIn(("field", "12", "repair_state", "--remove"), self.calls)
         self.assertNotIn("repair_state", self.task["fields"])
         self.assertIn(("arc", "request", "--commit", NEW, "--id", "py:a", "--id", "py:f1",
-                       "--explicit", "--budget", self.budget("py:a", "py:f1"), "--json"),
+                       "--explicit", "--budget", "auto", "--json"),
                       self.echoed)
         self.assertFalse([e for e in self.echoed if e[:3] == ("tests", "perma", "clear")])  # no clear on drift
         self.assertFalse([g for g in self.gits if g[0] == "push"])
@@ -749,7 +745,7 @@ class TestsRepairTests(TestCase):
         self.assertIn(("ls-tree", HEAD, "--", PERMA), self.gits)
         self.assertIn(("show", f"{HEAD}:{PERMA}"), self.gits)
         self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:a", "--id", "py:b",
-                       "--explicit", "--budget", self.budget("py:a", "py:b"), "--json"),
+                       "--explicit", "--budget", "auto", "--json"),
                       self.echoed)
         self.assertIn(("field", "12", "request", "5"), self.calls)
         self.assertNotIn("slot", [c[1] for c in self.calls if c[0] == "field"])  # no slot is held while it waits
@@ -760,7 +756,7 @@ class TestsRepairTests(TestCase):
         self.task["fields"]["tests"] = ["py:x", "py:y", "py:x"]
         self.prepare()
         self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:x", "--id", "py:y",
-                       "--explicit", "--budget", self.budget("py:x", "py:y"), "--json"),
+                       "--explicit", "--budget", "auto", "--json"),
                       self.echoed)
         self.assertNotIn("show", [g[0] for g in self.gits])  # the perma red file is not read
         self.assertNotIn("ls-tree", [g[0] for g in self.gits])
@@ -771,7 +767,22 @@ class TestsRepairTests(TestCase):
         self.task["fields"]["tests"] = ["py:x", "py:y"]
         self.prepare()
         self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:y",
-                       "--explicit", "--budget", self.budget("py:y"), "--json"), self.echoed)
+                       "--explicit", "--budget", "auto", "--json"), self.echoed)
+
+    def test_a_request_without_the_reds_busy_when_it_was_made_is_still_the_task_s_on_the_next_prepare(self):
+        """The request holds the reds less the busy ones: one of the source, never refused for the one left out;
+        a request with a test not of the source is."""
+        del self.task["fields"]["request"]
+        self.works = [{"status": "work", "fields": {"repair_tests": ["py:x"]}}]
+        self.task["fields"]["tests"] = ["py:x", "py:y"]
+        self.assertEqual(self.prepare(), {"wait": "ARC request 5 queued"})
+        self.assertEqual((self.req["tests"], self.task["fields"]["request"]), (["py:y"], 5))
+        self.works = []  # py:x given back meanwhile: the request stands, py:x waits for the next repair
+        self.assertEqual(self.prepare(), {"wait": "ARC request 5 queued"})
+        self.assertEqual(len([e for e in self.echoed if e[:2] == ("arc", "request")]), 1)
+        self.req["tests"] = ["py:y", "py:z"]
+        self.assertEqual(self.prepare(), {"block": "ARC request 5 is not for this task's reds (its tests are not of "
+                                                   "the task's source)"})
 
     def test_a_large_given_batch_travels_in_a_file_not_on_the_command_line(self):
         del self.task["fields"]["request"]
@@ -804,7 +815,7 @@ class TestsRepairTests(TestCase):
         self.assertIn(("field", "12", "request", "--remove"), self.calls)
         self.assertEqual(self.prepare(), {"wait": "ARC request 6 queued"})  # the stored field went; a new request
         self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:a",
-                       "--explicit", "--budget", self.budget("py:a"), "--json"), self.echoed)
+                       "--explicit", "--budget", "auto", "--json"), self.echoed)
         self.assertIn(("field", "12", "request", "6"), self.calls)
 
     def test_no_red_to_run_goes_on_without_a_request(self):

@@ -588,6 +588,41 @@ def view(api) -> dict:
             "last": state.get("last")}
 
 
+def report(api) -> list[dict]:
+    """versions:report: the current sweep and the last one as `dev` cards (the pipeline of `versions status` and
+    Studio): its commit, tests ran of all (the progress), reds so far, what it waits for. Read only, no ARC call: the
+    request in flight is named, its state is `sweep`'s."""
+    state = read(api)
+    cur, last, items = state.get("current"), state.get("last"), []
+    if cur:
+        n = tally(cur) if cur["tests"] is not None else None
+        j = in_flight(cur)
+        if cur["tests"] is None:
+            now = "listing its tests" + (f" (ARC request {j['request']})" if j and j["request"] is not None else "")
+        elif all(b["done"] for b in cur["batches"]):
+            now = "every batch done: its reds go to a tests-repair task" + (
+                f"; refused: {cur['task_error']}" if cur.get("task_error") else "")
+        elif j and j["request"] is not None:
+            now = f"running: ARC request {j['request']}"
+        else:
+            now = "waiting for ARC to be free"
+        stuck = [name_of(cur, b) for b in blocked(cur)]
+        items.append({"id": f"sweep {cur['id']}", "title": f"test sweep at {cur['commit'][:10]}", "state": now,
+                      "detail": (counts(cur) if n else "") + (f"; blocked: {', '.join(stuck)}" if stuck else ""),
+                      "since": cur["started"],
+                      **({"progress": {"done": n["selected"] - n["left"], "total": n["selected"]}}
+                         if n and n["selected"] else {})})
+    if last:
+        task = last.get("task")
+        items.append({"id": f"sweep {last['id']}", "title": f"last test sweep at {last['commit'][:10]}",
+                      "state": f"ended, repair task #{task}" if task else "ended, no reds: no task",
+                      "detail": f"its listing given up ({last['gave_up']})" if last.get("gave_up") else counts(last),
+                      "since": last["ended"]})
+    if not items and api.settings.get("sweep"):
+        items.append({"id": "sweep", "title": "test sweep", "state": "starting at the service's next round"})
+    return [{"stage": "dev", "items": items}] if items else []
+
+
 def counts(sweep: dict) -> str:
     """What became of a sweep's tests, as both summaries say it."""
     n, red, unresolved = tally(sweep), reds(sweep), sweep.get("unresolved") or {}

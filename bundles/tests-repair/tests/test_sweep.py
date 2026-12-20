@@ -743,6 +743,28 @@ class SweepTests(TestCase):
         self.assertIn(f"2 of 2 tests ran, 1 red (py:a): task #{self.made[0]['id']} (open)", text)
 
 
+    def test_the_pipeline_shows_the_sweep_as_a_dev_card_with_its_progress_and_then_the_last_one(self):
+        self.assertEqual(self.sweep.report(self.api), [{"stage": "dev", "items": [
+            {"id": "sweep", "title": "test sweep", "state": "starting at the service's next round"}]}])
+        self.rows = [row("py:a", group="py:A", median=100.0), row("py:b", group="py:B", median=100.0)]
+        self.begin()
+        self.rounds(1)
+        self.finish(2, **{"py:a": "failed"})
+        self.rounds(2)
+        seen = len(self.echoed)
+        ((rep,),) = [r["items"] for r in self.sweep.report(self.api)]
+        self.assertEqual(self.echoed[seen:], [])  # read only: no ARC or other command
+        self.assertEqual((rep["title"], rep["state"], rep["progress"]),
+                         (f"test sweep at {HEAD[:10]}", "running: ARC request 3", {"done": 1, "total": 2}))
+        self.assertEqual(rep["detail"], "1 of 2 tests ran, 1 red (py:a), 1 to run")
+        self.finish(3, **{"py:b": "passed"})
+        self.rounds(2)
+        ((last,),) = [r["items"] for r in self.sweep.report(self.api)]
+        self.assertEqual((last["title"], last["state"], last["detail"]),
+                         (f"last test sweep at {HEAD[:10]}", f"ended, repair task #{self.made[0]['id']}",
+                          "2 of 2 tests ran, 1 red (py:a)"))
+
+
 # A list-only test adapter: the tests named in the listed folder's t.txt.
 LISTING = """import json
 from pathlib import Path

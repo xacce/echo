@@ -67,3 +67,8 @@ def sweep_(api, argv) -> int:
     v = sweep.view(api)
     print(json.dumps(v, ensure_ascii=False) if a.json else sweep.text(v))
     return 0
+
+
+def report(api, payload) -> list[dict]:
+    """versions:report: the test sweep as cards (sweep.report)."""
+    return sweep.report(api)

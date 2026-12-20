@@ -14,3 +14,4 @@ run --report FILE (not with `--fill`) writes every selected test's final outcome
 
 ## code
 new or changed tests need tags (never a speed)
+sizing a run: `tests list --json` gives each test `setup`, its group's preparation seconds (count it once per group; 0: unknown), beside `median` and `speed`; `tests run --budget auto` sizes the run's wall budget itself (too-slow bounds + setups once + 60 s)

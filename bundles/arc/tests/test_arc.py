@@ -207,6 +207,177 @@ class ArcTests(TestCase):
         self.assertEqual(one["results"], {"fake:t1": "timeout"})
         self.assertEqual(one["report_version"], arc_.EXPLICIT_REPORT)
 
+    def test_an_explicit_request_runs_with_its_own_budget_else_the_setting(self):
+        self.init_slots()
+        arc_.request(self.api, self.head, ["fake:t1"], explicit=True, background=True, budget=42.5)
+        self.assertEqual(self.req(1)["budget"], 42.5)
+        arc_.tick(self.api)
+        calls = self.run_and_spy(1)
+        args = next(a for u, c, a in calls if (u, c) == ("tests", "run"))
+        self.assertEqual(args[args.index("--budget") + 1], "42.5")
+        self.assertEqual(self.req(1)["results"], {"fake:t1": "passed"})
+        arc_.request(self.api, self.head, ["fake:t2"], explicit=True)
+        self.assertIsNone(self.req(2)["budget"])
+        arc_.tick(self.api)
+        calls = self.run_and_spy(2)
+        args = next(a for u, c, a in calls if (u, c) == ("tests", "run"))
+        self.assertEqual(args[args.index("--budget") + 1], "2")  # the setting explicit_budget
+        self.assertEqual(json.loads(self.echo("arc", "request", "--commit", self.head, "--id", "fake:t3",
+                                              "--explicit", "--budget", "90", "--json"))["budget"], 90.0)
+
+    def test_a_budget_is_refused_without_explicit_or_when_not_over_zero(self):
+        with self.assertRaisesRegex(arc_.ArcError, "explicit request"):
+            arc_.request(self.api, self.head, ["fake:t1"], budget=10)
+        for bad in (0, -1, True, "10", float("inf"), float("nan")):
+            with self.assertRaisesRegex(arc_.ArcError, "finite number of seconds over 0"):
+                arc_.request(self.api, self.head, ["fake:t1"], explicit=True, budget=bad)
+        self.assertEqual(arc_.numbers(self.api), [])
+
+    def test_a_budgeted_request_is_in_v3_so_a_dispatcher_before_the_budget_never_runs_it(self):
+        """An older dispatcher reads top-level and v2/ records and would run a budgeted one under explicit_budget:
+        it sees only a done reservation. This one reads v3/, a foreground budgeted request going first."""
+        self.init_slots()
+        root = arc_.store(self.api).path
+        self.assertEqual(arc_.request(self.api, self.head, ["fake:t1"], background=True), 1)  # unbudgeted: v2
+        self.assertEqual(arc_.request(self.api, self.head, ["fake:t2"], explicit=True, budget=30), 2)
+        self.assertEqual(arc_.request(self.api, self.head, ["fake:t3"], explicit=True, background=True, budget=9), 3)
+        self.assertTrue((root / "v2" / "1.json").is_file())
+        for n in (2, 3):
+            self.assertTrue((root / "v3" / f"{n}.json").is_file())
+            marker = json.loads((root / f"{n}.json").read_text(encoding="utf-8"))
+            self.assertEqual((marker["state"], marker["queue"]), ("done", "v3"))
+            self.assertFalse((root / "v2" / f"{n}.json").exists())
+        self.assertEqual([self.req(n)["state"] for n in (1, 2, 3)], ["queued"] * 3)
+        self.assertEqual(arc_.numbers(self.api), [1, 2, 3])
+        self.assertTrue(arc_.new_foreground(self.api, 1))  # request 2 is a foreground one, though in v3
+        self.assertFalse(arc_.new_foreground(self.api, 2))
+        arc_.tick(self.api)
+        self.assertEqual(self.started, [2])  # the foreground one first, on the one ARC slot
+        self.assertEqual([self.req(n)["state"] for n in (1, 2, 3)], ["queued", "starting", "queued"])
+
+    def test_a_key_gives_the_one_request_made_with_it(self):
+        n = arc_.request(self.api, self.head, ["fake:t1", "fake:t2"], explicit=True, background=True, budget=20,
+                         key="sweep-1.b0.a0")
+        self.assertEqual(self.req(n)["key"], "sweep-1.b0.a0")
+        again = arc_.request(self.api, "HEAD", ["fake:t1", "fake:t2"], explicit=True, background=True, budget=20.0,
+                             key="sweep-1.b0.a0")  # a retry: the same request, nothing queued
+        self.assertEqual((again, arc_.numbers(self.api)), (n, [n]))
+        with self.assertRaisesRegex(arc_.ArcError, f"the key sweep-1.b0.a0 is request {n}, with another tests, budget"):
+            arc_.request(self.api, self.head, ["fake:t1"], explicit=True, background=True, budget=5,
+                         key="sweep-1.b0.a0")
+        for bad in ("", "-x", "a b", "a/b", "x" * 121):
+            with self.assertRaisesRegex(arc_.ArcError, "a request key is"):
+                arc_.request(self.api, self.head, ["fake:t1"], key=bad)
+        self.assertEqual(arc_.numbers(self.api), [n])
+        out = json.loads(self.echo("arc", "request", "--commit", self.head, "--id", "fake:t1", "--id", "fake:t2",
+                                   "--explicit", "--background", "--budget", "20", "--key", "sweep-1.b0.a0", "--json"))
+        self.assertEqual(out["id"], n)
+        self.assertEqual(json.loads(self.echo("arc", "show", "--key", "sweep-1.b0.a0"))["id"], n)
+        r = self.p.run("arc", "show", "--key", "sweep-1.b0.a1")  # never made: shown none, none made
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no such request", r.stdout + r.stderr)
+        self.assertEqual(arc_.numbers(self.api), [n])
+
+    def test_a_key_whose_request_is_gone_or_another_s_makes_a_new_one(self):
+        root = arc_.store(self.api).path
+        n = arc_.request(self.api, self.head, ["fake:t1"], key="k1")
+        (root / f"{n}.json").unlink()  # ARC lost it: its number is free again
+        m = arc_.request(self.api, self.head, ["fake:t2"])  # another request takes that number
+        self.assertEqual(m, n)
+        k = arc_.request(self.api, self.head, ["fake:t1"], key="k1")  # the index names a request of no such key
+        self.assertNotEqual(k, m)
+        self.assertEqual((self.req(k)["key"], self.req(m)["key"]), ("k1", None))
+        self.assertEqual(arc_.request(self.api, self.head, ["fake:t1"], key="k1"), k)
+
+    def test_keys_are_kept_by_their_digest_so_case_or_a_device_name_never_merges_or_breaks_them(self):
+        """Windows folds case and refuses names like CON or a trailing dot: a key's file is its sha256, the exact
+        key compared, so Foo and foo are two requests and every key has a file."""
+        keys = ["Sweep.b0", "sweep.b0", "x.", "CON", "con"]
+        made = [arc_.request(self.api, self.head, [f"fake:t{i + 1}"], key=k) for i, k in enumerate(keys)]
+        self.assertEqual(made, [1, 2, 3, 4, 5])
+        again = [arc_.request(self.api, self.head, [f"fake:t{i + 1}"], key=k) for i, k in enumerate(keys)]
+        self.assertEqual((again, arc_.numbers(self.api)), (made, made))
+        names = sorted(p.name for p in (arc_.store(self.api).path / arc_.KEYS).iterdir())
+        self.assertEqual(len(names), 5)
+        self.assertTrue(all(len(n) == 69 and n.endswith(".json") for n in names), names)
+        with self.assertRaisesRegex(arc_.ArcError, "the key sweep.b0 is request 2, with another tests"):
+            arc_.request(self.api, self.head, ["fake:t1"], key="sweep.b0")
+
+    def test_the_budget_auto_is_the_run_s_own_sizing(self):
+        self.init_slots()
+        n = arc_.request(self.api, self.head, ["fake:t1"], explicit=True, background=True, budget="auto")
+        self.assertEqual(self.req(n)["budget"], "auto")
+        self.assertTrue((arc_.store(self.api).path / arc_.BUDGETED / f"{n}.json").is_file())
+        arc_.tick(self.api)
+        calls = self.run_and_spy(n)
+        args = next(a for u, c, a in calls if (u, c) == ("tests", "run"))
+        self.assertEqual(args[args.index("--budget") + 1], "auto")
+        self.assertEqual(self.req(n)["results"], {"fake:t1": "passed"})
+        old = SimpleNamespace(unit=SimpleNamespace(contract=3))
+        with mock.patch.object(self.api, "of", return_value=old):
+            with self.assertRaisesRegex(arc_.ArcError, "tests unit api 4"):
+                arc_.request(self.api, self.head, ["fake:t1"], explicit=True, budget="auto")
+            with self.assertRaisesRegex(arc_.ArcError, "tests unit api 4"):
+                arc_.request(self.api, self.head, [], listing=True)
+        self.assertEqual(arc_.numbers(self.api), [n])
+
+    def test_a_listing_request_lists_its_commit_s_tests_in_an_arc_slot(self):
+        """The tests a commit has, learned through ARC's slots and admission: a test added since is not there."""
+        self.init_slots()
+        at = self.head
+        self.p.write("a.fake", "t1\nt2\nt3\nt4\n")
+        self.p.git("add", "-A")
+        self.p.git("commit", "-q", "-m", "t4")
+        for bad in ({"tests": ["fake:t1"]}, {"explicit": True}):
+            with self.assertRaisesRegex(arc_.ArcError, "a listing request"):
+                arc_.request(self.api, at, bad.get("tests", []), explicit=bad.get("explicit", False), listing=True)
+        n = arc_.request(self.api, at, [], listing=True, background=True, key="sweep-1.list.a0")
+        self.assertEqual(arc_.request(self.api, at, [], listing=True, background=True, key="sweep-1.list.a0"), n)
+        self.assertTrue((arc_.store(self.api).path / arc_.BUDGETED / f"{n}.json").is_file())  # old dispatchers: no
+        arc_.tick(self.api)
+        self.assertEqual(self.started, [n])
+        calls = self.run_and_spy(n)
+        self.assertEqual([(u, c) for u, c, _ in calls], [("tests", "list")])
+        req, rows = self.req(n), arc_.rows(self.api, n)
+        self.assertEqual((req["state"], req["error"], req["listed"]), ("done", None, len(rows)))
+        self.assertEqual(sorted(r["id"] for r in rows if r["id"].startswith("fake:")),
+                         ["fake:t1", "fake:t2", "fake:t3"])
+        self.assertIn(f"{len(rows)} tests listed", arc_.summary(req))
+        self.assertIn("slot 2 [ARC Work]: free", self.echo("slots", "status"))
+        ordinary = arc_.request(self.api, at, ["fake:t1"])
+        with self.assertRaisesRegex(arc_.ArcError, f"request {ordinary} is no finished listing"):
+            arc_.rows(self.api, ordinary)
+        with self.assertRaisesRegex(arc_.ArcError, f"request {ordinary} is no finished listing"):
+            arc_.drop_rows(self.api, ordinary)
+        self.assertEqual(json.loads(self.echo("arc", "rows", str(n), "--drop")), {"id": n, "dropped": True})
+        self.assertFalse(arc_.rows_file(self.api, n).exists())  # taken by its caller: not kept on disk
+        self.assertTrue(self.req(n)["dropped"])
+        with self.assertRaisesRegex(arc_.ArcError, f"request {n}: its rows were dropped"):
+            arc_.rows(self.api, n)
+        arc_.drop_rows(self.api, n)  # again, after a stop: nothing more
+
+    def test_a_queued_v3_request_says_so_while_no_dispatcher_of_api_5_serves(self):
+        """An older dispatcher holding serve never starts a v3 request: show says why it waits."""
+        budgeted = arc_.request(self.api, self.head, ["fake:t1"], explicit=True, budget="auto")
+        plain = arc_.request(self.api, self.head, ["fake:t2"], background=True)
+        record = arc_.store(self.api).path / arc_.DISPATCHER
+        self.assertEqual(arc_.shown(self.api, self.req(budgeted))["waits"], arc_.OLD)  # no serve.json: none of api 5
+        self.assertIsNone(arc_.shown(self.api, self.req(plain))["waits"])  # v2: an older one runs it
+        beat = arc_.now()
+        record.write_text(json.dumps({"pid": 1, "api": 4, "beat": beat}), encoding="utf-8")
+        self.assertEqual(arc_.shown(self.api, self.req(budgeted))["waits"], arc_.OLD)
+        record.write_text(json.dumps({"pid": 1, "api": arc_.API, "beat": "2000-01-01T00:00:00+00:00"}),
+                          encoding="utf-8")
+        self.assertEqual(arc_.shown(self.api, self.req(budgeted))["waits"], arc_.OLD)  # stopped long ago
+        record.write_text(json.dumps({"pid": 1, "api": arc_.API, "beat": beat}), encoding="utf-8")
+        self.assertIsNone(arc_.shown(self.api, self.req(budgeted))["waits"])
+        self.assertIsNone(self.req(budgeted)["waits"])  # said, never stored
+        self.put(budgeted, waits="all slots of the tag ARC are taken")  # said by the api 5 dispatcher then
+        self.assertEqual(arc_.shown(self.api, self.req(budgeted))["waits"], "all slots of the tag ARC are taken")
+        record.write_text(json.dumps({"pid": 1, "api": arc_.API, "beat": "2000-01-01T00:00:00+00:00"}),
+                          encoding="utf-8")  # it stopped; an older one serves now and stamps nothing
+        self.assertEqual(arc_.shown(self.api, self.req(budgeted))["waits"], arc_.OLD)
+
     def test_an_explicit_request_is_refused_on_an_older_tests_unit(self):
         old = SimpleNamespace(unit=SimpleNamespace(contract=2))
         with mock.patch.object(self.api, "of", return_value=old):
@@ -331,8 +502,8 @@ class ArcTests(TestCase):
         arc_.request(self.api, "HEAD", ["fake:t1"], background=True)
         real = arc_.borrow_reserved
 
-        def borrow_reserved(api, n, commit):
-            path, reservation = real(api, n, commit)
+        def borrow_reserved(api, n, commit, reservation=None):
+            path, reservation = real(api, n, commit, reservation)
             if n == 1:
                 arc_.request(api, "HEAD", ["fake:t2"])
             return path, reservation
@@ -351,7 +522,7 @@ class ArcTests(TestCase):
         arc_.request(self.api, "HEAD", ["fake:t2"], background=True)
         calls = []
 
-        def borrow_reserved(api, n, commit):
+        def borrow_reserved(api, n, commit, reservation=None):
             calls.append(n)
             if n == 1:
                 raise arc_.ArcError("no free slot for the test")
@@ -370,10 +541,10 @@ class ArcTests(TestCase):
         arc_.request(self.api, "HEAD", ["fake:t4"])
         real = arc_.borrow_reserved
 
-        def borrow_reserved(api, n, commit):
+        def borrow_reserved(api, n, commit, reservation=None):
             if n == 4:
                 raise arc_.ArcError("all slots of the tag ARC are taken")
-            return real(api, n, commit)
+            return real(api, n, commit, reservation)
         with mock.patch.object(arc_, "borrow_reserved", borrow_reserved):
             arc_.tick(self.api)
         self.assertEqual([self.req(n)["waits"] for n in (1, 2, 3)], [arc_.FIRST] * 3)
@@ -424,8 +595,8 @@ class ArcTests(TestCase):
         real = {"borrow_reserved": arc_.borrow_reserved, "load": arc_.load, "save": arc_.save}
         armed = {"on": False}
 
-        def borrow_reserved(api, n, commit):
-            path, reservation = real["borrow_reserved"](api, n, commit)
+        def borrow_reserved(api, n, commit, reservation=None):
+            path, reservation = real["borrow_reserved"](api, n, commit, reservation)
             armed["on"] = True
             return path, reservation
 
@@ -495,8 +666,8 @@ class ArcTests(TestCase):
         real = arc_.borrow_reserved
         holder = self.slot_holder(2)
 
-        def borrow_reserved(api, n, commit):
-            path, reservation = real(api, n, commit)
+        def borrow_reserved(api, n, commit, reservation=None):
+            path, reservation = real(api, n, commit, reservation)
             if n == 1:
                 info = json.loads(holder.read_text(encoding="utf-8"))
                 info.update(id="b" * 32, task="someone-else")
@@ -519,8 +690,8 @@ class ArcTests(TestCase):
         holder = self.slot_holder(2)
         original = {}
 
-        def borrow_reserved(api, n, commit):
-            path, reservation = real["borrow_reserved"](api, n, commit)
+        def borrow_reserved(api, n, commit, reservation=None):
+            path, reservation = real["borrow_reserved"](api, n, commit, reservation)
             if n == 1:
                 original.update(json.loads(holder.read_text(encoding="utf-8")))
                 holder.write_text("{broken", encoding="utf-8")
@@ -545,6 +716,32 @@ class ArcTests(TestCase):
         arc_.tick(self.api)
         self.assertEqual((self.started, self.req(1)["state"], self.req(1)["slot"], self.req(1)["cleanup"]),
                          ([1], "starting", 2, None))
+
+    def test_a_dispatcher_stopped_during_the_checkout_leaves_a_slot_its_next_claim_gives_back_and_no_other(self):
+        self.configure_slots([2, 3])
+        self.init_slots()
+        other = {"id": "c" * 32, "task": "arc-1", "branch": "", "base": "HEAD", "time": arc_.now()}
+        self.assertTrue(arc_.slots_.Slots(self.api).slot(3).claim(other))  # another reservation, even of the same name
+        arc_.request(self.api, "HEAD", ["fake:t1"], background=True)
+
+        class Stop(BaseException):
+            pass
+
+        def borrow_reserved(api, n, commit, reservation=None):
+            info = {"id": reservation, "task": f"arc-{n}", "branch": "", "base": commit, "time": arc_.now()}
+            self.assertTrue(arc_.slots_.Slots(api).slot(2).claim(info))  # the slot is held, its checkout under way
+            raise Stop()
+        with mock.patch.object(arc_, "borrow_reserved", borrow_reserved):
+            with self.assertRaises(Stop):
+                arc_.tick(self.api)
+        req = self.req(1)
+        self.assertEqual((req["state"], req["reservation"]), ("queued", None))
+        self.assertEqual(json.loads(self.slot_holder(2).read_text(encoding="utf-8"))["id"], req["claiming"])
+        arc_.tick(self.api)  # restarted: the held slot is given back, then borrowed again under the same id
+        req = self.req(1)
+        self.assertEqual((self.started, req["state"], req["slot"], req["claiming"]), ([1], "starting", 2, None))
+        self.assertEqual(json.loads(self.slot_holder(2).read_text(encoding="utf-8"))["id"], req["reservation"])
+        self.assertEqual(json.loads(self.slot_holder(3).read_text(encoding="utf-8")), other)  # never touched
 
     def test_completion_and_lost_recovery_check_the_requests_reservation_id(self):
         self.init_slots()

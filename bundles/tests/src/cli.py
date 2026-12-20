@@ -1,5 +1,6 @@
 """The tests unit's commands: `python _echo/client/echo.py tests <command>` (the engine's docstring says them all)."""
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -27,6 +28,19 @@ def _selection(s: argparse.ArgumentParser) -> None:
     s.add_argument("--base", help="where the branch's own changes start (a PR's base); default: the dev branch")
 
 
+def _budget(text: str):
+    """--budget: a finite number of seconds over 0, or `auto` (engine.AUTO)."""
+    if text == engine.AUTO:
+        return engine.AUTO
+    try:
+        v = float(text)
+    except ValueError:
+        v = None
+    if v is None or not math.isfinite(v) or v <= 0:
+        raise argparse.ArgumentTypeError(f"a finite number of seconds over 0 or {engine.AUTO}, not {text!r}")
+    return v
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="tests", description=engine.__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -41,7 +55,7 @@ def parser() -> argparse.ArgumentParser:
             s.add_argument("--branch")
         if name == "run":
             s.add_argument("--force", action="store_true")
-            s.add_argument("--budget", type=float)
+            s.add_argument("--budget", type=_budget, help="seconds, or auto: sized by the selected tests")
             s.add_argument("--fill", action="store_true")
             s.add_argument("--report", help="write the selected tests' results as JSON {ID: {result, seconds}}")
             s.add_argument("--parallel", type=int,

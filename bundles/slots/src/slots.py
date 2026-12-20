@@ -405,15 +405,19 @@ def borrow(s: Slots, task: str, commit: str, tag: str = WORK_TAG) -> Path:
     return borrow_reserved(s, task, commit, tag)[0]
 
 
-def borrow_reserved(s: Slots, task: str, commit: str, tag: str = WORK_TAG) -> tuple[Path, str]:
-    """As borrow, and the id of the reservation it made: release with expected=that id frees only this borrow."""
+def borrow_reserved(s: Slots, task: str, commit: str, tag: str = WORK_TAG,
+                    reservation: str | None = None) -> tuple[Path, str]:
+    """As borrow, and the id of the reservation it made: release with expected=that id frees only this borrow.
+    RESERVATION: the id to reserve under (unique, made by the caller), so a caller that saved it before borrowing can
+    find and give back the slot of a borrow it was stopped in; None makes a new one."""
     numbers = s.tag_slots.get(tag, [])
+    ident = reservation or state.new_id()
     for n in numbers:
         path = s.path(n)
         if not s.made(n) or not s.ready(n).exists():
             continue
         slot = s.slot(n)
-        info = {"id": state.new_id(), "task": task, "branch": "", "base": commit, "time": now()}
+        info = {"id": ident, "task": task, "branch": "", "base": commit, "time": now()}
         try:
             with slot.locked(wait=0):
                 if s.preparing(n).exists() or not slot.claim(info):  # claimed before switching: one borrow a tree

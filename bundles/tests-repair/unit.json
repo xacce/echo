@@ -1,10 +1,23 @@
 {
  "name": "tests-repair",
- "description": "Red tests fixed by a chain: a tests-repair task actualizes its reds through ARC at the dev head, records the flaky ones off perma red and plans the still red ones as a matt-flow chain.",
- "api": 1,
- "requires": {"arc": ">=4", "matt-flow": ">=3", "tests": ">=3", "tasks": ">=3", "catalog": ">=1"},
- "commands": {"step": "cli:step_", "session": "cli:session_"},
+ "description": "Red tests fixed by a chain: a tests-repair task reruns its reds through ARC at the dev head and plans the still red ones; the test sweep service feeds it the reds of the stalest tests.",
+ "api": 2,
+ "requires": {"arc": ">=5", "matt-flow": ">=3", "tests": ">=4", "tasks": ">=4", "catalog": ">=1", "runner": ">=3"},
+ "commands": {"step": "cli:step_", "session": "cli:session_", "serve": "cli:serve", "sweep": "cli:sweep_"},
  "contrib": {
-  "tasks:types": [{"id": "tests-repair", "value": {"type": "tests-repair", "command": "step", "agent_tags": ["tests-repair"], "exclusive": ["dev"]}}]
+  "tasks:types": [{"id": "tests-repair", "value": {"type": "tests-repair", "command": "step", "agent_tags": ["tests-repair"], "exclusive": ["dev"]}}],
+  "runner:services": [{"id": "sweep", "value": {"command": "serve"}}]
+ },
+ "data": {
+  "sweep": {"scope": "clone", "format": 1}
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {
+              "sweep": {"type": "boolean", "default": false,
+                        "description": "the test sweep runs (its runner service): the stalest tests through ARC in the background, their reds to a tests-repair task"},
+              "sweep_size": {"type": "integer", "minimum": 1, "default": 300,
+                             "description": "the tests a sweep takes: those with the oldest last run"}
+             }}
  }
 }

@@ -10,9 +10,16 @@ work_agent_tags of the work tasks.
 prepare (the runner calls `tests-repair step prepare`) actualizes the reds first, with no slot held (ARC borrows
 slots): it resolves the dev branch's head to a commit SHA, reads the perma red channel at that SHA (absent file: none;
 an unreadable ref or a bad map is an error), and runs the reds through ARC at that SHA (field `request`: `arc request
---explicit --ids-file`, the request fresh and every test's outcome its own). A stored request is checked against the
-task's current reds, the tests api and the executor's completed report proof (`report_version`); a request that does
-not match or carries no proof is refused. The task answers `wait` while the request is not done; an error of the
+--explicit --ids-file --budget auto`, the request fresh and every test's outcome its own; the run sizes its budget
+from the reds at that commit: their too-slow bounds, their groups' preparation once and a margin, so many slow reds
+are not cut by one default budget; it needs arc 5's dispatcher). The selection it was made for is saved with it
+before the field `request` (field `request_selection` {request, given (the field tests then, sorted; null: the perma
+red ones), tests (the request's, sorted)}): a stored request is the task's only while it is that request (its number
+and tests) and the task's source is still the one it was selected from; else (a source edited meanwhile, a number ARC
+gave to another request, a request saved before the selection was) it is asked anew from the source now. The busy
+ones were left out when it was made and a red given to a work task since is deferred by the session. A request that is
+not explicit, of an older tests api or without the executor's completed report proof (`report_version`) is refused.
+The task answers `wait` while the request is not done; an error of the
 request blocks the task (the field goes, opened again it asks anew); if the dev branch moved while it waited,
 actualization starts again at the new head (unless a publication was already completed, recovered from the remote
 branch head). Then a slot on its own branch repair/<id> at the dev branch's head.
@@ -61,6 +68,7 @@ UNIT = ("The given red tests pass again. Each failed outside the responsibility 
         "now: find whether the code or the test is wrong and fix that cause; never loosen or skip a test. A test "
         "may be rewritten, deleted when it checks nothing that still exists, or joined by new ones.")
 PASSED, MISSING = "passed", "missing"
+SELECTION = "request_selection"  # the task's field: what the stored ARC request was selected from
 RED = ("failed", "too-slow", "timeout")  # the outcomes that go into the chain; skipped/unknown are not confirmed
 STATE = "repair_state"  # the task's field: the persisted intent/plan/publication state, resumed on a retry
 REPORT_VERSION = 1  # the completed report proof an explicit ARC executor stamps
@@ -173,8 +181,8 @@ def reds(task: dict, ref: str) -> list[str]:
 
 
 def check_request(task: dict, req: dict) -> None:
-    """Refuse an ARC request that is not an explicit repair request for this task's current reds, queued for the
-    tests api 3, and (once done) carrying the explicit report proof of the new executor."""
+    """Refuse an ARC request that is not an explicit repair request queued for the tests api 3 and (once done)
+    carrying the explicit report proof of the new executor."""
     if not req.get("explicit"):
         raise flow.FlowError(f"ARC request {req['id']} is not an explicit repair request")
     if int(req.get("tests_api") or 0) < 3:
@@ -184,11 +192,39 @@ def check_request(task: dict, req: dict) -> None:
             and int(req.get("report_version") or 0) < REPORT_VERSION:
         raise flow.FlowError(f"ARC request {req['id']} carries no explicit report proof (was it run by an older ARC "
                              "service?); reopen the task to ask anew")
+
+
+def selection(task: dict, req: dict) -> dict:
+    """What request REQ is selected from, as the field request_selection keeps it."""
     ids = given(task)
-    expected = perma_marked(req["commit"]) if ids is None else ids
-    if set(req.get("tests") or []) != set(expected):
-        raise flow.FlowError(f"ARC request {req['id']} is not for this task's current reds "
-                             "(its tests do not match the selection)")
+    return {"request": int(req["id"]), "given": None if ids is None else sorted(ids),
+            "tests": sorted(req.get("tests") or [])}
+
+
+def stale(task: dict, req: dict) -> str | None:
+    """Why the stored request REQ is not the task's selection any more (it is asked anew then); None while it is: the
+    one saved with it (its number and tests) from the task's source as it is now (the given reds; the perma red ones
+    at a commit do not change)."""
+    kept = task["fields"].get(SELECTION)
+    if isinstance(kept, str):
+        try:
+            kept = json.loads(kept)
+        except ValueError:
+            kept = None
+    now_ = selection(task, req)
+    if not isinstance(kept, dict) or kept.get("request") != now_["request"]:
+        return f"ARC request {req['id']} has no saved selection (made before it was kept?)"
+    if kept.get("tests") != now_["tests"]:
+        return f"ARC request {req['id']} is not the request selected (its number another's now?)"
+    if kept.get("given") != now_["given"]:
+        return f"the task's reds changed since ARC request {req['id']} was selected"
+    return None
+
+
+def forget_request(tid: int | str, fields: dict) -> None:
+    for key in ("request", SELECTION):
+        flow.tasks("field", str(tid), key, "--remove")
+        fields.pop(key, None)
 
 
 # --- planning and publication state ---
@@ -256,7 +292,7 @@ def restart(tid: int, cwd: Path, commit: str, current: str, task: dict | None = 
     if fields.get("slot") is None and cwd:
         fields = {**fields, "slot": str(cwd)}
     cleanup(tid, fields, cwd)
-    flow.tasks("field", str(tid), "request", "--remove")
+    forget_request(tid, fields)
     flow.tasks("section", str(tid), "result", why or f"The dev branch moved from {commit[:10]} to {current[:10]} "
                                                     "since the ARC request: actualizing again.")
     flow.tasks("move", str(tid), "open")
@@ -309,23 +345,31 @@ def actualize(task: dict) -> dict | None:
             try:
                 check_request(task, req)
             except flow.FlowError as e:
-                flow.tasks("field", tid, "request", "--remove")
-                fields.pop("request", None)
+                forget_request(tid, fields)
                 return {"block": str(e)}
+            if stale(task, req):  # selected from another source, or not ours: asked anew from the source now
+                forget_request(tid, fields)
+                req = None
         if req is None:
             commit = dev_commit()
             ids = reds(task, commit)
             if not ids:
                 return None  # the session says there is nothing to take
-            with ids_file(ids) as path:
-                made = flow.echo("arc", "request", "--commit", commit, "--ids-file", path, "--explicit", "--json")
+            with ids_file(ids) as path:  # the budget: sized by the run at the commit, from every red
+                made = flow.echo("arc", "request", "--commit", commit, "--ids-file", path, "--explicit",
+                                 "--budget", "auto", "--json")
             req = json.loads(made.stdout)
+            picked = selection(task, req)
+            with text_file(json.dumps(picked)) as path:  # what it was selected from, before the request is the task's
+                flow.tasks("field", tid, SELECTION, "--from-file", path)
+            fields[SELECTION] = picked
             flow.tasks("field", tid, "request", str(req["id"]))
+            fields["request"] = req["id"]
         if req["state"] != "done":
             return {"wait": f"ARC request {req['id']} {req['state']}"
                             + (f": {req['waits']}" if req.get("waits") else "")}
         if req.get("error"):
-            flow.tasks("field", tid, "request", "--remove")
+            forget_request(tid, fields)
             return {"block": f"ARC request {req['id']} at {req['commit'][:10]}: {req['error']}"}
         if dev_commit() != req["commit"]:
             state = state_of(task)
@@ -336,8 +380,7 @@ def actualize(task: dict) -> dict | None:
             if state is not None:
                 reconcile_drop(state, tid)
             cleanup(tid, fields)
-            flow.tasks("field", tid, "request", "--remove")
-            fields.pop("request", None)
+            forget_request(tid, fields)
             continue  # dev moved while it waited: actualize at the new head
         return None
 
@@ -829,6 +872,9 @@ def run(tid: int) -> None:
     state = state_of(task)
     if state is not None:
         state = recover_published(tid, state)
+    why = stale(task, req)
+    if why and not (state is not None and state.get("published")):  # a published plan finishes as published
+        return restart(tid, cwd, commit, commit, task, state, why=f"{why}: actualizing again.")
     if state is not None and state.get("commit") != commit:
         return restart(tid, cwd, state.get("commit") or commit, commit, task, state,
                        why=f"The repair state was for another commit than ARC request {req['id']}: actualizing again.")

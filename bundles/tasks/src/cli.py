@@ -1,8 +1,13 @@
 """Tasks: echo's task system. `python _echo/client/echo.py tasks <command> ...`; add --json to any read for JSON.
 
-  add TITLE [--agent-tag TAG ...] [--model-tag TAG] [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog]
+  add TITLE [--agent-tag TAG ...] [--model-tag TAG] [--type T] [--label L] [--area A] [--dep ID] [--field K=V] [--body TEXT] [--backlog] [--key K]
                                     make a draft, print its id. Tags default from the task type.
                                     Omit the model for a tagged command without a model.
+                                    --key: an idempotency key (letters, digits, . _ : -): the task made with it is
+                                    printed and nothing is made (--json: {id, new}); the check and the make are one
+                                    transaction (the description too), so a caller retrying after a stop never makes
+                                    a second one. The key answers only the same task (maker, title, type, labels,
+                                    areas, deps, fields, description): asked as another one, it is an error
   spawn ID TITLE [--agent-tag TAG ...] [--model-tag TAG] [--type T] [--label L] [--area A] [--field K=V] [--body TEXT]
                                     ID makes a task on the fly (its own run, or a type's steps): it depends on ID and
                                     takes ID's place, in a static chain too (see Spawn below); prints its id
@@ -11,10 +16,11 @@
                                     = CHAIN (not planned after all: `move ID dropped --reason "..."`)
   backlog reopen ID                 a closed item lies there again
   backlog adopt                     tasks labelled `backlog` before the backlog existed become items (see below)
-  release ID [--dynamic] [--suspended] [--priority N] [--exclusive KEY]...
+  release ID [--dynamic] [--suspended] [--priority N] [--exclusive KEY]... [--key K]
                                     the task and every draft it depends on: draft -> open (the runner's pool);
                                     refused while one of them has no selection tags (see `add`), nothing is moved then;
                                     --suspended: the chain starts out suspended, nothing runs before `chain ID resume`;
+                                    --key: refused unless ID is the task made with that add key and unchanged since;
                                     --priority N: the priority of every unfinished task of the chain, all or none; it
                                     replaces a priority set on a task before; 0 removes the field;
                                     --exclusive KEY: the chain holds KEY (see Exclusion below)
@@ -122,9 +128,9 @@ import os
 import sys
 from pathlib import Path
 
-from .events import fire, move, warn
-from .store import (BACKLOG, CLOSED, CLOSED_BY, FINISHED, GONE, POOL, PRIORITY_LIMIT, SCOPE_ENV, START, SYNC, SYNC_OF,
-                    Store, TaskError, priority_problem, selection)
+from .events import check_move, fire, move, warn
+from .store import (BACKLOG, CLOSED, CLOSED_BY, GONE, POOL, PRIORITY_LIMIT, SCOPE_ENV, START, SYNC, SYNC_OF,
+                    KeyTaken, Store, TaskError, priority_problem, selection)
 
 
 def parse_value(text: str):
@@ -203,18 +209,36 @@ def emit(args, data, text: str) -> None:
 
 
 def make(store: Store, title: str, *, type_="task", labels=(), areas=(), deps=(), fields=None,
-         body=None, backlog=False) -> int:
+         body=None, backlog=False, key=None) -> int:
     """BODY is the resolved description text (the caller has read a file or stdin already, so a body that is just
-    `-` from a file stays literal)."""
+    `-` from a file stays literal), written in add's transaction. KEY: add's idempotency key; the same task made
+    with it already raises KeyTaken and nothing is made, written or fired again (`created` is a best-effort
+    notification, as ever; a draft that should have joined a dynamic chain and did not, its maker stopped first,
+    joins it now); a task made with it as another one is a TaskError."""
     item = backlog or BACKLOG in labels  # an item touches no chain, so it joins none
     joined = None if item else store.joins({*deps, *([store.scope] if store.scope is not None else [])})
-    tid = store.add(title, type_, labels, areas, deps, fields, backlog)
-    if body is not None:
-        store.section(tid, "description", body)
+    try:
+        tid = store.add(title, type_, labels, areas, deps, fields, backlog, key=key, description=body)
+    except KeyTaken as e:
+        if joined is not None:
+            join(store, e.tid, joined)
+        raise
     warn(fire(store, "created", {"id": tid}))
     if joined is not None:
-        move(store, tid, POOL, f"joined the dynamic chain {joined}")
+        join(store, tid, joined)
     return tid
+
+
+def join(store: Store, tid: int, root: int) -> None:
+    """The new draft TID of the dynamic chain ROOT opens with it, through `before-move`; only a draft: one another
+    caller (a retried add racing its first) opened already is left as it is."""
+    if store.get(tid)["status"] != START:
+        return
+    errors = check_move(store, tid, START, POOL)
+    if errors:
+        raise TaskError(f"#{tid}: move refused:\n" + "\n".join(errors))
+    if store.move_from(tid, START, POOL, f"joined the dynamic chain {root}"):
+        warn(fire(store, "moved", {"id": tid, "from": START, "to": POOL}))
 
 
 def backlog(args, store: Store) -> None:
@@ -317,6 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = creation("add")
     s.add_argument("--dep", action="append", type=int, default=[])
     s.add_argument("--backlog", action="store_true", help="a backlog item: no chain, no dependencies")
+    s.add_argument("--key", help="an idempotency key: the task made with it is the answer, nothing is made again")
     creation("spawn", "id")
     b = sub.add_parser("backlog", description="Work found outside a task and ideas wait here until someone sorts "
                                                "them out. `backlog TITLE` is `backlog add TITLE`.")
@@ -342,6 +367,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = cmd("edit", "id"); s.add_argument("--title"); s.add_argument("--type")
     s = cmd("move", "id"); s.add_argument("status"); s.add_argument("--reason", default="")
     s = cmd("release", "id"); s.add_argument("--dynamic", action="store_true", help="the chain may grow")
+    s.add_argument("--key", help="refused unless ID is the task made with this add key, unchanged since")
     s.add_argument("--suspended", action="store_true", help="the chain starts out suspended")
     s.add_argument("--priority", type=int, help="set this priority on every unfinished task of the chain")
     s.add_argument("--exclusive", action="append", default=[], metavar="KEY", help="the chain holds this key")
@@ -406,9 +432,13 @@ def run(args, store: Store) -> int:
     if c == "add":
         # an item is never run: it has no model
         fields = given_fields(args, store, check=not (args.backlog or BACKLOG in args.label))
-        tid = make(store, args.title, type_=args.type, labels=args.label, areas=args.area, deps=args.dep,
-                   fields=fields, body=body_arg(args), backlog=args.backlog)
-        emit(args, {"id": tid}, str(tid))
+        try:
+            tid = make(store, args.title, type_=args.type, labels=args.label, areas=args.area, deps=args.dep,
+                       fields=fields, body=body_arg(args), backlog=args.backlog, key=args.key)
+            new = True
+        except KeyTaken as e:
+            tid, new = e.tid, False
+        emit(args, {"id": tid, **({"new": new} if args.key is not None else {})}, str(tid))
     elif c == "spawn":
         fields = given_fields(args, store)
         body = body_arg(args)  # read and validated before spawning: a bad file leaves no draft behind
@@ -448,29 +478,17 @@ def run(args, store: Store) -> int:
         else:
             emit(args, {"id": args.id, "from": old, "to": args.status}, f"#{args.id}: {old} -> {args.status}")
     elif c == "release":
-        ids = store.release_order(args.id)
-        for tid in ids:  # all of them first: a refusal moves none
-            task = store.get(tid)
-            if BACKLOG not in task["labels"]:
-                try:
-                    selection(task["fields"])
-                except TaskError as e:
-                    raise TaskError(f"task #{tid} cannot be released: {e}") from None
-        if args.suspended and store.get(args.id)["status"] in FINISHED:
-            raise TaskError(f"#{args.id} is {store.get(args.id)['status']}: its chain is finished, nothing to release "
-                            "or suspend")
-        mode = "dynamic" if args.dynamic else "static"
-        if args.priority is not None:  # before the moves: the runner must not take a task at its old priority
-            store.set_priority([tid for tid in sorted(store.members(args.id) | set(ids))
-                                if store.get(tid)["status"] not in FINISHED], args.priority)
-        if args.exclusive:  # before the moves: the runner must not start a task of it without the keys
-            store.exclusive(args.id, args.exclusive, root=args.id)
-            store.released(args.id, mode)
-        if args.suspended:  # before the moves: the runner must not see them open and the chain not yet held
-            store.released(args.id, mode, suspended=True)
+        # Checked, then every draft's before-move veto (a refusal moves none), then one transaction checks it all again
+        # and writes the priority, the keys, the chain and the moves (a stop leaves the drafts as they were; a draft a
+        # key's maker never made, or changed, or one another writer added meanwhile is never opened); told after.
+        plan = {"key": args.key, "suspended": args.suspended, "priority": args.priority, "keys": args.exclusive or ()}
+        ids = store.release_plan(args.id, **plan)
+        errors = [f"#{tid}: {e}" for tid in ids for e in check_move(store, tid, START, POOL)]
+        if errors:
+            raise TaskError(f"#{args.id}: release refused, nothing moved:\n" + "\n".join(errors))
+        store.release(args.id, "dynamic" if args.dynamic else "static", ids, **plan)
         for tid in ids:
-            move(store, tid, POOL, f"released with #{args.id}")
-        store.released(args.id, mode)
+            warn(fire(store, "moved", {"id": tid, "from": START, "to": POOL}))
         text = f"released: {' '.join('#' + str(t) for t in ids)}" if ids else "nothing to release"
         emit(args, ids, text + (f" (chain #{args.id} suspended: `chain {args.id} resume` starts it)"
                                 if args.suspended else ""))

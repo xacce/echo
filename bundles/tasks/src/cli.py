@@ -5,7 +5,9 @@
                                     Omit the model for a tagged command without a model.
                                     --key: an idempotency key (letters, digits, . _ : -): the task made with it is
                                     printed and nothing is made (--json: {id, new}); the check and the make are one
-                                    transaction, so a caller retrying after a stop never makes a second one
+                                    transaction (the description too), so a caller retrying after a stop never makes
+                                    a second one. The key answers only the same task (maker, title, type, labels,
+                                    areas, deps, fields, description): asked as another one, it is an error
   spawn ID TITLE [--agent-tag TAG ...] [--model-tag TAG] [--type T] [--label L] [--area A] [--field K=V] [--body TEXT]
                                     ID makes a task on the fly (its own run, or a type's steps): it depends on ID and
                                     takes ID's place, in a static chain too (see Spawn below); prints its id
@@ -14,10 +16,11 @@
                                     = CHAIN (not planned after all: `move ID dropped --reason "..."`)
   backlog reopen ID                 a closed item lies there again
   backlog adopt                     tasks labelled `backlog` before the backlog existed become items (see below)
-  release ID [--dynamic] [--suspended] [--priority N] [--exclusive KEY]...
+  release ID [--dynamic] [--suspended] [--priority N] [--exclusive KEY]... [--key K]
                                     the task and every draft it depends on: draft -> open (the runner's pool);
                                     refused while one of them has no selection tags (see `add`), nothing is moved then;
                                     --suspended: the chain starts out suspended, nothing runs before `chain ID resume`;
+                                    --key: refused unless ID is the task made with that add key and unchanged since;
                                     --priority N: the priority of every unfinished task of the chain, all or none; it
                                     replaces a priority set on a task before; 0 removes the field;
                                     --exclusive KEY: the chain holds KEY (see Exclusion below)
@@ -208,13 +211,18 @@ def emit(args, data, text: str) -> None:
 def make(store: Store, title: str, *, type_="task", labels=(), areas=(), deps=(), fields=None,
          body=None, backlog=False, key=None) -> int:
     """BODY is the resolved description text (the caller has read a file or stdin already, so a body that is just
-    `-` from a file stays literal). KEY: add's idempotency key; a task made with it already raises KeyTaken and
-    nothing is made, written or fired."""
+    `-` from a file stays literal), written in add's transaction. KEY: add's idempotency key; the same task made
+    with it already raises KeyTaken and nothing is made, written or fired again (`created` is a best-effort
+    notification, as ever; a draft that should have joined a dynamic chain and did not, its maker stopped first,
+    joins it now); a task made with it as another one is a TaskError."""
     item = backlog or BACKLOG in labels  # an item touches no chain, so it joins none
     joined = None if item else store.joins({*deps, *([store.scope] if store.scope is not None else [])})
-    tid = store.add(title, type_, labels, areas, deps, fields, backlog, key=key)
-    if body is not None:
-        store.section(tid, "description", body)
+    try:
+        tid = store.add(title, type_, labels, areas, deps, fields, backlog, key=key, description=body)
+    except KeyTaken as e:
+        if joined is not None and store.get(e.tid)["status"] == START:
+            move(store, e.tid, POOL, f"joined the dynamic chain {joined}")
+        raise
     warn(fire(store, "created", {"id": tid}))
     if joined is not None:
         move(store, tid, POOL, f"joined the dynamic chain {joined}")
@@ -347,6 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = cmd("edit", "id"); s.add_argument("--title"); s.add_argument("--type")
     s = cmd("move", "id"); s.add_argument("status"); s.add_argument("--reason", default="")
     s = cmd("release", "id"); s.add_argument("--dynamic", action="store_true", help="the chain may grow")
+    s.add_argument("--key", help="refused unless ID is the task made with this add key, unchanged since")
     s.add_argument("--suspended", action="store_true", help="the chain starts out suspended")
     s.add_argument("--priority", type=int, help="set this priority on every unfinished task of the chain")
     s.add_argument("--exclusive", action="append", default=[], metavar="KEY", help="the chain holds this key")
@@ -457,6 +466,8 @@ def run(args, store: Store) -> int:
         else:
             emit(args, {"id": args.id, "from": old, "to": args.status}, f"#{args.id}: {old} -> {args.status}")
     elif c == "release":
+        if args.key is not None:  # first: a draft someone else made, or changed, under the key is never released
+            store.check_key(args.id, args.key)
         ids = store.release_order(args.id)
         for tid in ids:  # all of them first: a refusal moves none
             task = store.get(tid)

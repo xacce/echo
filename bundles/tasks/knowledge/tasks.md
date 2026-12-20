@@ -10,4 +10,4 @@ cancel: `tasks move ID dropped --reason "..."`; pause a chain: `tasks chain ID s
 status: `tasks status` (JSON, read only, the person's whole picture): one card per chain in flight (or lone task): done/total, step now, what runs, what waits and why, PR; the merge into dev under dev; a type's step word, stage and card owner come from its `tasks:types` entry
 exclusion keys (never run together): `tasks chain ID exclusive KEY...` / `release ID --exclusive KEY`; `tasks exclusive` lists
 your task run (ECHO_TASK_SCOPE): changes only your task and the tasks it made; reads also what it depends on, what those made, for a sync task the chain it syncs, any backlog item (`show ID`, `list --backlog`)
-a maker that may retry (a service, a script after a stop): `tasks add ... --key K` makes at most one task with K; again it prints that task's id (`--json`: {id, new})
+a maker that may retry (a service, a script after a stop): `tasks add ... --key K` makes at most one task with K; asked again with the same task it prints that task's id (`--json`: {id, new}), asked as another task it is an error; `tasks release ID --key K` releases only the task made with K, unchanged

@@ -115,24 +115,45 @@ class TasksTest(TestCase):
     def test_add_with_a_key_makes_one_task_however_often_and_however_close_it_is_asked(self):
         """A caller retrying after a stop (or whose first `tasks add` outlived it) gets the task made with its key."""
         t = self.tasks()
-        self.assertEqual(t.js("add", "Repair", "--key", "sweep-1-ab", "--field", "x=1", "--body", "first"),
-                         {"id": 1, "new": True})
-        self.assertEqual(t.js("add", "Repair again", "--key", "sweep-1-ab", "--body", "second"), {"id": 1, "new": False})
-        self.assertEqual(t.out("add", "Repair", "--key", "sweep-1-ab"), "1")
+        ask = ("add", "Repair", "--key", "sweep-1-ab", "--field", "x=1", "--body", "first")
+        self.assertEqual(t.js(*ask), {"id": 1, "new": True})
+        self.assertEqual(t.js(*ask), {"id": 1, "new": False})
+        self.assertEqual(t.out(*ask), "1")
         one = t.js("show", "1")
         self.assertEqual((one["title"], one["fields"]["x"]), ("Repair", 1))
         self.assertEqual(next(x["text"] for x in one["sections"] if x["name"] == "description"), "first")
-        self.assertEqual([e["event"] for e in t.js("log", "1")], ["created"])
+        self.assertEqual([e["event"] for e in t.js("log", "1")], ["created", "section_set"])  # one add: written once
         self.assertEqual(t.js("add", "Other", "--key", "sweep-2"), {"id": 2, "new": True})
         self.assertEqual(t.js("add", "Plain"), {"id": 3})  # no key: the answer as ever
         self.assertIn("an add key is", t.err("add", "Bad", "--key", "a b"))
         st = store_.Store(t.api)
         self.addCleanup(st.close)
-        with mock.patch.object(st, "added", side_effect=[None, 1]):  # its check ran before the first one committed
+        real, asked = st.added, []
+
+        def late(key):  # its check ran before the first one committed
+            asked.append(key)
+            return None if len(asked) == 1 else real(key)
+        with mock.patch.object(st, "added", side_effect=late):
             with self.assertRaises(store_.KeyTaken) as caught:
-                st.add("Late", key="sweep-1-ab")
+                st.add("Repair", fields=one["fields"], key="sweep-1-ab", description="first")
         self.assertEqual(caught.exception.tid, 1)
         self.assertEqual(sorted(x["id"] for x in t.js("list")), [1, 2, 3])  # the late insert left nothing
+
+    def test_an_add_key_answers_only_the_task_made_with_it_and_release_with_it_only_that_one_unchanged(self):
+        """A key is no secret (the sweep prints its token): it never adopts nor releases another draft."""
+        t = self.tasks()
+        self.assertEqual(t.js("add", "Repair", "--key", "k1", "--field", "x=1", "--body", "b"), {"id": 1, "new": True})
+        for other in (("--field", "x=2", "--body", "b"), ("--field", "x=1")):  # another field, no description
+            self.assertIn("the add key k1 is task 1, made as another task", t.err("add", "Repair", "--key", "k1", *other))
+        self.assertEqual(t.js("add", "Other"), {"id": 2})
+        self.assertIn("task 2 is not the one made with the add key k1", t.err("release", "2", "--key", "k1"))
+        t.out("field", "1", "x", "3")  # changed after it was made
+        self.assertIn("task 1 changed since it was made with the add key k1", t.err("release", "1", "--key", "k1"))
+        self.assertEqual([t.js("show", n)["status"] for n in ("1", "2")], ["draft", "draft"])
+        t.out("field", "1", "x", "1")  # as it was made
+        self.assertEqual(t.js("release", "1", "--key", "k1"), [1])
+        self.assertEqual(t.js("show", "1")["status"], "open")
+        self.assertEqual(sorted(x["id"] for x in t.js("list")), [1, 2])
 
     def test_a_body_file_holding_a_dash_is_literal_and_a_missing_file_spawns_nothing(self):
         t = self.tasks()

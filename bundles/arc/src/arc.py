@@ -2,9 +2,9 @@
 passed. It knows nothing of who asks or why.
 
 Requests: the clone's store arc:requests (every worktree sees them), foreground N.json and background v2/N.json
-{id, commit, tests, build, background, explicit, tests_api, state (queued, starting, running, done), made, tries, slot,
-path, reservation, cleanup, started, ended, results {ID: passed | failed | too-slow | timeout | missing}, error, waits,
-log}; N.log the run's output. `reservation` is the borrow's id: releasing the slot (completion, lost recovery, or
+{id, commit, tests, build, background, explicit, budget, tests_api, state (queued, starting, running, done), made,
+tries, slot, path, reservation, cleanup, started, ended, results {ID: passed | failed | too-slow | timeout | missing},
+error, waits, log}; N.log the run's output. `reservation` is the borrow's id: releasing the slot (completion, lost recovery, or
 rollback) checks it and never frees a holder that is another reservation or unreadable; a failed cleanup stays in
 `cleanup` and is retried before the request borrows again.
 `build`: the set the requester ran on (a chain's): the tests run on it. `background` (a request without the key is
@@ -13,8 +13,10 @@ reservation in state done saying it is queued for v2: older dispatchers read onl
 start it and their numbered allocation counts it; legacy foreground requests stay top-level and old copies still run
 them. `explicit` (a repair request): the run is fresh (`tests run --force --allow-missing --report FILE`) and every
 test's outcome comes from the run's report (passed, failed, too-slow, timeout, missing, skipped; `unknown` when the
-report has no valid outcome for it), never assumed passed from silence. `tests_api` records the tests unit api of the
-build; explicit requests need api 3, and ordinary legacy requests keep the old --id invocation.
+report has no valid outcome for it), never assumed passed from silence. `budget` (explicit requests only; None: the
+setting explicit_budget): the wall seconds that run gets, for a caller that knows its tests need more or less (a
+sweep's batch: its tests' own limits). `tests_api` records the tests unit api of the build; explicit requests need
+api 3, and ordinary legacy requests keep the old --id invocation.
 
 serve (a runner service, runner:services) holds the store's key `serve` while it runs: one dispatcher at a time
 (`arc tick` takes the same key). Each round (`tick`): a request whose run is gone is freed and queued again, TRIES
@@ -132,13 +134,20 @@ def numbers(api) -> list[int]:
     return sorted(out)
 
 
-def request(api, commit: str, tests: list[str], explicit: bool = False, background: bool = False) -> int:
+def request(api, commit: str, tests: list[str], explicit: bool = False, background: bool = False,
+            budget: float | None = None) -> int:
     """Queues a run of `tests` at `commit` on this set; its number. explicit: a fresh run, outcomes from its report
     (needs the tests unit api 3). background: it yields to every other request (serve starts it only when no
-    foreground one is queued) and its run borrows no parallel slots."""
+    foreground one is queued) and its run borrows no parallel slots. budget: an explicit run's wall seconds (None:
+    the setting explicit_budget)."""
     tests = list(dict.fromkeys(t for t in tests if t))
     if not tests:
         raise ArcError("a request needs at least one test id")
+    if budget is not None:
+        if not explicit:
+            raise ArcError("a budget is an explicit request's (--explicit): an ordinary run has none")
+        if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not budget > 0:
+            raise ArcError(f"a budget is a number of seconds over 0, not {budget!r}")
     tests_api = api.of("tests").unit.contract
     if explicit and tests_api < 3:
         raise ArcError("an explicit request needs the tests unit api 3 (fresh runs with explicit per-test reports)")
@@ -148,7 +157,7 @@ def request(api, commit: str, tests: list[str], explicit: bool = False, backgrou
     with store(api).lock():
         n = max(numbers(api), default=0) + 1
         req = {"id": n, "commit": sha, "tests": tests, "build": str(api.set.path), "background": bool(background),
-               "explicit": bool(explicit), "tests_api": tests_api, "state": "queued", "made": now(), "tries": 0,
+               "explicit": bool(explicit), "budget": None if budget is None else float(budget), "tests_api": tests_api, "state": "queued", "made": now(), "tries": 0,
                "slot": None, "path": None, "reservation": None, "cleanup": None, "started": None, "ended": None,
                "results": {}, "error": None, "waits": None, "log": None}
         if background:
@@ -506,7 +515,7 @@ def execute(api, n: int) -> int:
         log = store(api).path / f"{n}.log"
         error, results, cleanup = None, {}, None
         explicit = bool(req.get("explicit"))
-        budget = float(api.settings.get("explicit_budget", EXPLICIT_BUDGET))
+        budget = float(req.get("budget") or api.settings.get("explicit_budget", EXPLICIT_BUDGET))
         try:
             env = {k: v for k, v in api.env(req["build"]).items() if k not in (SCOPE_ENV, RUN_ENV, NOT_ENV)}
             new_tests = int(req.get("tests_api") or 0) >= 3

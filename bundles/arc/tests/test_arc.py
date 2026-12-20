@@ -207,6 +207,32 @@ class ArcTests(TestCase):
         self.assertEqual(one["results"], {"fake:t1": "timeout"})
         self.assertEqual(one["report_version"], arc_.EXPLICIT_REPORT)
 
+    def test_an_explicit_request_runs_with_its_own_budget_else_the_setting(self):
+        self.init_slots()
+        arc_.request(self.api, self.head, ["fake:t1"], explicit=True, background=True, budget=42.5)
+        self.assertEqual(self.req(1)["budget"], 42.5)
+        arc_.tick(self.api)
+        calls = self.run_and_spy(1)
+        args = next(a for u, c, a in calls if (u, c) == ("tests", "run"))
+        self.assertEqual(args[args.index("--budget") + 1], "42.5")
+        self.assertEqual(self.req(1)["results"], {"fake:t1": "passed"})
+        arc_.request(self.api, self.head, ["fake:t2"], explicit=True)
+        self.assertIsNone(self.req(2)["budget"])
+        arc_.tick(self.api)
+        calls = self.run_and_spy(2)
+        args = next(a for u, c, a in calls if (u, c) == ("tests", "run"))
+        self.assertEqual(args[args.index("--budget") + 1], "2")  # the setting explicit_budget
+        self.assertEqual(json.loads(self.echo("arc", "request", "--commit", self.head, "--id", "fake:t3",
+                                              "--explicit", "--budget", "90", "--json"))["budget"], 90.0)
+
+    def test_a_budget_is_refused_without_explicit_or_when_not_over_zero(self):
+        with self.assertRaisesRegex(arc_.ArcError, "explicit request"):
+            arc_.request(self.api, self.head, ["fake:t1"], budget=10)
+        for bad in (0, -1, True, "10"):
+            with self.assertRaisesRegex(arc_.ArcError, "over 0"):
+                arc_.request(self.api, self.head, ["fake:t1"], explicit=True, budget=bad)
+        self.assertEqual(arc_.numbers(self.api), [])
+
     def test_an_explicit_request_is_refused_on_an_older_tests_unit(self):
         old = SimpleNamespace(unit=SimpleNamespace(contract=2))
         with mock.patch.object(self.api, "of", return_value=old):

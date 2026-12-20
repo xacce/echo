@@ -1,0 +1,2 @@
+bump: minor
+An explicit request takes its own wall budget: `arc request --explicit --budget S` (module: `request(..., budget=S)`), kept on the request as `budget`; its run gets `tests run --budget S` instead of the setting explicit_budget, which stays the default (a request without the key uses it). A budget without --explicit, or not over 0, is refused. api 5: the test sweep (tests-repair) sizes each batch's budget from its tests' own limits.

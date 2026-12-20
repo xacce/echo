@@ -1,9 +1,10 @@
 """arc commands: python _echo/client/echo.py arc <command> [args].
 
-  request --commit C --id ID [--id ID ...] [--background] [--json]
+  request --commit C --id ID [--id ID ...] [--background] [--explicit [--budget S]] [--json]
                                                      queue a run; prints its number. --background: it yields to every
                                                      other request (started only when no foreground one is queued,
-                                                     never preempted, one slot only)
+                                                     never preempted, one slot only). --budget: the explicit run's
+                                                     wall seconds (default: the setting explicit_budget)
   show N                                             a request as JSON: state, slot, background, results
   list [--json]                                      the requests, newest first (background ones say so)
   serve                                              the ARC system (runner:services keeps it running)
@@ -34,6 +35,8 @@ def request(api, argv) -> int:
                     help="fresh run; every outcome from the run's report, never assumed passed")
     ap.add_argument("--background", action="store_true",
                     help="yield to every other request: started only when no foreground one is queued")
+    ap.add_argument("--budget", type=float,
+                    help="with --explicit: the run's wall seconds (default: the setting explicit_budget)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     ids = list(a.ids or [])
@@ -43,7 +46,7 @@ def request(api, argv) -> int:
                     if line.strip()]
         except OSError as e:
             raise arc.ArcError(f"--ids-file: {e}") from None
-    n = arc.request(api, a.commit, ids, explicit=a.explicit, background=a.background)
+    n = arc.request(api, a.commit, ids, explicit=a.explicit, background=a.background, budget=a.budget)
     print(json.dumps(arc.load(api, n), ensure_ascii=False) if a.json else n)
     return 0
 

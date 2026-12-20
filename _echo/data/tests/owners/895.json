@@ -55,7 +55,7 @@
   "echo:tests/test_machine_load.UnscaledTests.test_only_passed_tests_count",
   "echo:tests/test_machine_load.UnscaledTests.test_psutil_missing_in_an_adapter_is_said_and_recorded_once",
   "echo:tests/test_runs.RunTests.test_load_accounting_is_off_by_default",
-  "echo:tests/test_runs.RunTests.test_load_accounting_off_does_not_report_unscaled_limits",
+  "echo:tests/test_runs.RunTests.test_psutil_missing_is_reported_only_with_load_accounting_on",
   "echo:tests/test_runs.RunTests.test_the_limit_grows_with_the_load_when_a_project_turns_accounting_on"
  ]
 }

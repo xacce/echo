@@ -204,11 +204,13 @@ def emit(args, data, text: str) -> None:
 
 def make(store: Store, title: str, *, type_="task", labels=(), areas=(), deps=(), fields=None,
          body=None, backlog=False) -> int:
+    """BODY is the resolved description text (the caller has read a file or stdin already, so a body that is just
+    `-` from a file stays literal)."""
     item = backlog or BACKLOG in labels  # an item touches no chain, so it joins none
     joined = None if item else store.joins({*deps, *([store.scope] if store.scope is not None else [])})
     tid = store.add(title, type_, labels, areas, deps, fields, backlog)
     if body is not None:
-        store.section(tid, "description", read_text(body))
+        store.section(tid, "description", body)
     warn(fire(store, "created", {"id": tid}))
     if joined is not None:
         move(store, tid, POOL, f"joined the dynamic chain {joined}")
@@ -218,7 +220,8 @@ def make(store: Store, title: str, *, type_="task", labels=(), areas=(), deps=()
 def backlog(args, store: Store) -> None:
     a = args.action
     if a == "add":
-        tid = make(store, args.title, body=args.body, backlog=True)
+        body = read_text(args.body) if args.body is not None else None
+        tid = make(store, args.title, body=body, backlog=True)
         emit(args, {"id": tid}, str(tid))
     elif a == "close":
         store.check_close(args.id, args.by)
@@ -372,7 +375,10 @@ def file_text(path: str, flag: str) -> str:
 
 
 def body_arg(args) -> str | None:
-    return file_text(args.body_file, "--body-file") if args.body_file is not None else args.body
+    """The description text: from --body-file literally (a lone dash is text), else --body with stdin for `-`."""
+    if args.body_file is not None:
+        return file_text(args.body_file, "--body-file")
+    return read_text(args.body) if args.body is not None else None
 
 
 def given_fields(args, store: Store, check: bool = True) -> dict:
@@ -405,10 +411,10 @@ def run(args, store: Store) -> int:
         emit(args, {"id": tid}, str(tid))
     elif c == "spawn":
         fields = given_fields(args, store)
+        body = body_arg(args)  # read and validated before spawning: a bad file leaves no draft behind
         tid, opens = store.spawn(args.id, args.title, args.type, args.label, args.area, fields)
-        body = body_arg(args)
         if body is not None:
-            store.section(tid, "description", read_text(body))
+            store.section(tid, "description", body)
         warn(fire(store, "created", {"id": tid}))
         if opens:
             move(store, tid, POOL, f"spawned by #{args.id}")

@@ -12,5 +12,12 @@
  },
  "data": {
   "requests": {"scope": "clone", "format": 1}
+ },
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {
+              "explicit_budget": {"type": "number", "exclusiveMinimum": 0, "default": 300,
+                                  "description": "wall seconds a fresh explicit run (tests run --budget) gets before it is killed; a timeout goes into the repair chain, a test that never started is unconfirmed"}
+             }}
  }
 }

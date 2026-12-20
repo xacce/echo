@@ -5,6 +5,6 @@
  "requires": {"arc": ">=3", "matt-flow": ">=3", "tests": ">=3", "tasks": ">=3", "catalog": ">=1"},
  "commands": {"step": "cli:step_", "session": "cli:session_"},
  "contrib": {
-  "tasks:types": [{"id": "tests-repair", "value": {"type": "tests-repair", "command": "step", "agent_tags": ["tests-repair"]}}]
+  "tasks:types": [{"id": "tests-repair", "value": {"type": "tests-repair", "command": "step", "agent_tags": ["tests-repair"], "exclusive": ["dev"]}}]
  }
 }

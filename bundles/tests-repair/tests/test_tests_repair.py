@@ -78,6 +78,9 @@ class TestsRepairTests(TestCase):
         self.repair.merge_pr = self.merge_pr
         self.perma_verify_rc = 0
         self.gh_views, self.gh_merges = [], []
+        self.slot_release_rc = 0
+        self.notified = []
+        self.merge_commit = "b" * 40
         self.task = {"id": 12, "type": "tests-repair", "fields": {"slot": "slot12", "request": 5}, "sections": []}
         f.tasks = self.tasks
         f.echo = self.echo
@@ -88,6 +91,8 @@ class TestsRepairTests(TestCase):
         f.root = lambda: Path("main")
         f.has_origin = lambda cwd: True
         f.tests_info = lambda: {"unit": "tests", "perma": PERMA}
+        f.has_tests = lambda: False
+        f.merged_dev = lambda name, commit: self.notified.append((name, commit)) or {}
         f.ensure_chain = lambda chain: self.order.append(("ensure", chain))
         f.plan = self.plan
 
@@ -142,7 +147,7 @@ class TestsRepairTests(TestCase):
         if "--ids-file" in a:
             i = a.index("--ids-file")
             ids = [x.strip() for x in Path(a[i + 1]).read_text(encoding="utf-8").splitlines() if x.strip()]
-            positional = a[:3] in (("tests", "flaky", "add"), ("tests", "perma", "clear"))
+            positional = tuple(a[:3]) in (("tests", "flaky", "add"), ("tests", "perma", "clear"))
             repl = ids if positional else [x for tid in ids for x in ("--id", tid)]
             a = a[:i] + repl + a[i + 2:]
         return tuple(a)
@@ -166,7 +171,7 @@ class TestsRepairTests(TestCase):
             n = max(self.next_req, (self.req.get("id", 0) + 1) if self.req else 0)
             self.req = {"id": n, "state": "queued", "commit": commit,
                         "tests": [a[i + 1] for i, x in enumerate(a) if x == "--id"], "results": {},
-                        "error": None, "waits": None, "explicit": "--explicit" in a}
+                        "error": None, "waits": None, "explicit": "--explicit" in a, "tests_api": 3}
             self.next_req = n + 1
             return out(json.dumps(self.req))
         if a[:2] == ("arc", "show"):
@@ -178,6 +183,8 @@ class TestsRepairTests(TestCase):
             return out("https://example.test/pr/1\n")
         if a[:2] == ("pr", "verify"):
             return out("PR 1: opened by pr open\n") if not self.perma_verify_rc else out("", 1, "not opened by pr open")
+        if a[:2] == ("slots", "release"):
+            return out("released slot 2\n") if not self.slot_release_rc else out("", self.slot_release_rc, "slot is another task's")
         return out()
 
     def git(self, *a, **k):
@@ -217,24 +224,30 @@ class TestsRepairTests(TestCase):
     def plan(self, path: Path) -> dict:
         self.order.append(("plan",))
         self.plan_attempts += 1
+        plan = json.loads(path.read_text(encoding="utf-8"))
         if self.fail_plan:
             if self.fail_plan == "partial":
+                first = plan["tasks"][0]["tests"]
                 self.works.append({"id": 77, "type": "work", "status": "draft", "labels": ["chain:repair-12"],
-                                   "fields": {"repair_tests": ["py:a"], "chain": "chain/repair-12"}})
+                                   "fields": {"repair_tests": first, "plan_token": plan.get("token"),
+                                              "chain": "chain/repair-12"}})
             raise self.flow.FlowError("a task has no model_tag")
-        self.plans.append(json.loads(path.read_text(encoding="utf-8")))
+        self.plans.append(plan)
         return {"chain": "chain/repair-12", "land": 40}
 
-    def merge_pr(self, cwd, url, branch_name, base):
+    def merge_pr(self, cwd, url, branch_name, base, expected_head):
         self.merged.append((str(cwd), url, branch_name, base))
         if self.fail_merge:
             self.fail_merge -= 1
             raise self.flow.FlowError("gh pr merge failed")
+        return self.merge_commit
 
     def arc(self, **results):
         """The request of the task: done, at the dev branch's head, with these results."""
+        if "tests" not in self.task["fields"]:
+            self.perma_file = json.dumps({k: {"since": "x", "why": "y"} for k in results})
         self.req = {"id": 5, "state": "done", "commit": HEAD, "tests": list(results), "results": results,
-                    "error": None, "waits": None, "explicit": True}
+                    "error": None, "waits": None, "explicit": True, "tests_api": 3, "report_version": 1}
 
     def mark(self, *ids):
         self.marks = [{"id": i, "file": "x", "since": "abc1234567890", "why": "failed in a filler"} for i in ids]
@@ -341,7 +354,8 @@ class TestsRepairTests(TestCase):
         self.assertFalse([e for e in self.echoed if e[:3] == ("tests", "perma", "clear")])
         self.assertEqual([m["id"] for m in self.marks], ["py:s", "py:i", "py:u"])
         result = self.result()
-        self.assertIn(f"No still red test at the dev branch's head {HEAD[:10]}: no chain.", result)
+        self.assertIn(f"No confirmed red test at the dev branch's head {HEAD[:10]}: no chain; some outcomes are not "
+                      "confirmed.", result)
         self.assertIn("Not confirmed (left as they are): py:s (skipped), py:i (incomplete), py:u (unknown).", result)
         self.assertEqual(self.calls[-1], ("move", "12", "done"))
 
@@ -417,7 +431,7 @@ class TestsRepairTests(TestCase):
     def test_dev_moving_while_the_request_waits_restarts_actualization_at_the_new_head(self):
         self.task["fields"].update(tests=["py:a"], request=5)
         self.req = {"id": 5, "state": "done", "commit": HEAD, "tests": ["py:a"], "results": {"py:a": "passed"},
-                    "error": None, "waits": None, "explicit": True}
+                    "error": None, "waits": None, "explicit": True, "tests_api": 3, "report_version": 1}
         self.head = NEW  # dev advanced while ARC ran
         self.assertEqual(self.repair.prepare({"task": self.task}), {"wait": "ARC request 6 queued"})
         self.assertIn(("field", "12", "request", "--remove"), self.calls)
@@ -449,6 +463,7 @@ class TestsRepairTests(TestCase):
         state = self.task["fields"]["repair_state"]
         self.assertEqual((state["kind"], state["chain"], state["land"], state["off"]),
                          ("chain", "chain/repair-12", 40, ["py:f1"]))
+        self.assertTrue(state["published"])
         self.assertEqual(self.release_calls, 1)
         self.head = NEW  # dev advances while the task waits to be opened again
         self.flow.slot_for = lambda *a: Path("slot12")
@@ -460,7 +475,6 @@ class TestsRepairTests(TestCase):
         self.assertEqual(len([g for g in self.gits if g[:2] == ("commit", "-q")]), 1)  # the clear committed once
         self.assertEqual(self.gits.count(("push", "-q", "origin", "HEAD:refs/heads/chain/repair-12")), 1)
         self.assertNotIn(("push", "-q", "origin", f"{NEW}:refs/heads/chain/repair-12"), self.gits)
-        self.assertTrue(self.task["fields"]["repair_state"]["published"])
         self.assertIn(("move", "12", "done"), self.calls)
 
     def test_a_plan_refused_before_publication_keeps_only_a_reconcilable_intent_and_no_branch(self):
@@ -595,7 +609,8 @@ class TestsRepairTests(TestCase):
     def test_merge_pr_verifies_the_mark_base_and_branch_on_retries_too(self):
         self.repair.merge_pr = self.real_merge_pr
         view = {"body": "<!-- echo-pr: branch=repair/12 -->", "headRefName": "repair/12",
-                "baseRefName": "develop", "state": "OPEN"}
+                "baseRefName": "develop", "headRefOid": HEAD, "state": "OPEN",
+                "mergeCommit": {"oid": "b" * 40}}
         calls = []
 
         def gh(api, *args, **kw):
@@ -610,18 +625,110 @@ class TestsRepairTests(TestCase):
         self.flow.prgh = types.SimpleNamespace(run=gh)
         self.perma_verify_rc = 1
         with self.assertRaisesRegex(self.flow.FlowError, "pr verify"):
-            self.repair.merge_pr(Path("slot12"), "https://example.test/pr/1", "repair/12", "develop")
+            self.repair.merge_pr(Path("slot12"), "https://example.test/pr/1", "repair/12", "develop", HEAD)
         self.assertFalse([c for c in calls if c[:2] == ("pr", "merge")])
         self.perma_verify_rc = 0
         view["baseRefName"] = "main"
         with self.assertRaisesRegex(self.flow.FlowError, "base 'main' is not 'develop'"):
-            self.repair.merge_pr(Path("slot12"), "https://example.test/pr/1", "repair/12", "develop")
+            self.repair.merge_pr(Path("slot12"), "https://example.test/pr/1", "repair/12", "develop", HEAD)
         view["baseRefName"] = "develop"
-        self.repair.merge_pr(Path("slot12"), "https://example.test/pr/1", "repair/12", "develop")
-        self.assertEqual([c[:2] for c in calls], [("pr", "view"), ("pr", "view"), ("pr", "merge")])
-        self.repair.merge_pr(Path("slot12"), "https://example.test/pr/1", "repair/12", "develop")  # already merged
+        self.assertEqual(self.repair.merge_pr(Path("slot12"), "https://example.test/pr/1", "repair/12", "develop",
+                                              HEAD), "b" * 40)
+        self.assertEqual([c[:2] for c in calls], [("pr", "view"), ("pr", "view"), ("pr", "merge"), ("pr", "view")])
+        self.assertEqual(self.repair.merge_pr(Path("slot12"), "https://example.test/pr/1", "repair/12", "develop",
+                                              HEAD), "b" * 40)  # already merged, still verified
         self.assertEqual([c[:2] for c in calls].count(("pr", "merge")), 1)
         self.assertIn(("pr", "verify", "https://example.test/pr/1"), self.echoed)
+
+    def test_slot_release_is_guarded_by_reservation_and_a_failure_retains_recovery_state(self):
+        self.arc(**{"py:f1": "passed"})
+        self.mark("py:f1")
+        self.slot_release_rc = 1
+        self.flow.run_as_agent(12, {self.repair.TYPE: self.repair.run})
+        self.assertEqual(self.calls[-1][:3], ("move", "12", "blocked"))
+        self.assertIn("could not be released", self.calls[-1][4])
+        self.assertIn("repair_state", self.task["fields"])  # retained for the retry
+        self.assertIn("slot", self.task["fields"])
+        release = next(e for e in self.raw_echoed if e[:2] == ("slots", "release"))
+        self.assertEqual(release[release.index("--expect-task") + 1:], ("repair12", "--expect-branch", "repair/12"))
+        self.slot_release_rc = 0
+        self.repair.run(12)
+        self.assertNotIn("repair_state", self.task["fields"])
+        self.assertEqual(self.calls[-1], ("move", "12", "done"))
+
+    def test_a_slot_taken_by_another_task_is_left_alone(self):
+        self.arc(**{"py:f1": "passed"})
+        self.mark("py:f1")
+        self.slot_release_rc = 3  # slots: free or another reservation: left it
+        self.repair.run(12)
+        self.assertEqual(self.calls[-1], ("move", "12", "done"))
+        release = next(e for e in self.raw_echoed if e[:2] == ("slots", "release"))
+        self.assertIn("--expect-task", release)
+        self.assertIn("--expect-branch", release)
+
+    def test_an_unstamped_explicit_report_from_an_older_service_is_refused(self):
+        self.arc(**{"py:f1": "passed"})
+        self.mark("py:f1")
+        del self.req["report_version"]
+        self.flow.run_as_agent(12, {self.repair.TYPE: self.repair.run})
+        self.assertEqual(self.calls[-1][:3], ("move", "12", "blocked"))
+        self.assertIn("explicit report proof", self.calls[-1][4])
+        self.assertFalse([e for e in self.echoed if e[:3] == ("tests", "flaky", "add")])
+        self.assertFalse([e for e in self.echoed if e[:3] == ("tests", "perma", "clear")])
+
+    def test_a_stored_request_for_another_selection_is_refused(self):
+        self.task["fields"]["tests"] = ["py:f1"]
+        self.req = {"id": 5, "state": "done", "commit": HEAD, "tests": ["py:other"], "results": {"py:other": "passed"},
+                    "error": None, "waits": None, "explicit": True, "tests_api": 3, "report_version": 1}
+        out = self.repair.prepare({"task": self.task})
+        self.assertIn("not for this task's current reds", out["block"])
+        self.assertNotIn("request", self.task["fields"])
+
+    def test_a_null_or_badly_shaped_tests_field_is_refused(self):
+        for bad in (None, "py:f1", ["py:f1", ""], ["py:f1", "py:f2\npy:f3"], [" py:f1"]):
+            self.task["fields"]["tests"] = bad
+            with self.assertRaisesRegex(self.flow.FlowError, "list of test ids"):
+                self.repair.given(self.task)
+
+    def test_a_live_task_of_another_plan_on_the_label_blocks_reconciliation(self):
+        self.works.append({"id": 99, "type": "work", "status": "draft", "labels": ["chain:repair-12"],
+                           "fields": {"repair_tests": ["py:z"], "plan_token": "another"}})
+        self.arc(**{"py:a": "failed"})
+        self.files = {"py:a": "tests/a.py"}
+        self.flow.run_as_agent(12, {self.repair.TYPE: self.repair.run})
+        self.assertEqual(self.calls[-1][:3], ("move", "12", "blocked"))
+        self.assertIn("not of this repair plan", self.calls[-1][4])
+        self.assertEqual(self.works[0]["status"], "draft")  # another plan's live task is never touched
+        self.assertFalse([c for c in self.calls if c[0] == "release"])
+
+    def test_a_published_chain_branch_deleted_before_release_blocks_the_release(self):
+        self.arc(**{"py:a": "failed", "py:f1": "passed"})
+        self.files = {"py:a": "tests/a.py"}
+        self.mark("py:f1")
+        self.fail_release = 1
+        self.flow.run_as_agent(12, {self.repair.TYPE: self.repair.run})
+        self.assertEqual(self.release_calls, 1)
+        self.remote.pop("chain/repair-12", None)  # the published branch is gone before the release
+        self.flow.run_as_agent(12, {self.repair.TYPE: self.repair.run})
+        self.assertEqual(self.calls[-1][:3], ("move", "12", "blocked"))
+        self.assertIn("deleted or replaced", self.calls[-1][4])
+        self.assertEqual(self.release_calls, 1)  # never released an unverified chain
+
+    def test_post_merge_notifications_fail_and_block_before_marks_are_reported_cleared(self):
+        self.arc(**{"py:f1": "passed"})
+        self.mark("py:f1")
+        self.flow.merged_dev = lambda name, commit: {"refresh": "boom"}
+        self.flow.run_as_agent(12, {self.repair.TYPE: self.repair.run})
+        self.assertEqual(self.calls[-1][:3], ("move", "12", "blocked"))
+        self.assertIn("post-merge notifications failed", self.calls[-1][4])
+        state = self.task["fields"]["repair_state"]
+        self.assertEqual((state["published"], state["merged"], state.get("notified")), (True, True, None))
+        self.assertFalse([c for c in self.calls if c[:3] == ("section", "12", "result")])  # not reported cleared
+        self.flow.merged_dev = lambda name, commit: self.notified.append((name, commit)) or {}
+        self.repair.run(12)
+        self.assertEqual(self.calls[-1], ("move", "12", "done"))
+        result = self.result()
+        self.assertIn("Off perma red via PR https://example.test/pr/1: py:f1.", result)
 
     # --- prepare: the reds through ARC, then the slot ---
 
@@ -674,15 +781,16 @@ class TestsRepairTests(TestCase):
             self.prepare()
 
     def test_prepare_waits_while_the_request_is_not_done_and_says_why(self):
+        self.perma_file = json.dumps({"py:a": {}})
         self.req = {"id": 5, "state": "queued", "commit": HEAD, "tests": ["py:a"], "results": {}, "error": None,
-                    "waits": "no slot tagged ARC"}
+                    "waits": "no slot tagged ARC", "explicit": True, "tests_api": 3}
         self.assertEqual(self.prepare(), {"wait": "ARC request 5 queued: no slot tagged ARC"})
         self.assertNotIn("request", [a[1] for a in self.echoed if a[0] == "arc"])  # the same request, not a new one
 
     def test_a_request_error_blocks_and_opened_again_the_task_asks_anew(self):
         self.task["fields"]["tests"] = ["py:a"]  # given reds: opened again it has something to ask
         self.req = {"id": 5, "state": "done", "commit": HEAD, "tests": ["py:a"], "results": {}, "waits": None,
-                    "error": "the run was lost 3 times"}
+                    "error": "the run was lost 3 times", "explicit": True, "tests_api": 3}
         self.assertEqual(self.prepare(), {"block": f"ARC request 5 at {HEAD[:10]}: the run was lost 3 times"})
         self.assertIn(("field", "12", "request", "--remove"), self.calls)
         self.assertEqual(self.prepare(), {"wait": "ARC request 6 queued"})  # the stored field went; a new request

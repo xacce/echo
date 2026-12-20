@@ -846,15 +846,26 @@ def dev_branch(which: str = "dev") -> str:
     return branches.role(API, which)
 
 
+def unlisted_ids(tests: list[Test], ids: list[str]) -> list[str]:
+    """The given ids discovery does not list (order kept)."""
+    known = {t.id for t in tests}
+    return [i for i in dict.fromkeys(ids) if i not in known]
+
+
+def require_known(tests: list[Test], ids: list[str]) -> None:
+    """Refuse ids discovery does not list (the one message selections, perma/flaky adds and bind share)."""
+    unknown = unlisted_ids(tests, ids)
+    if unknown:
+        raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`{CMD} list` shows the ids)")
+
+
 def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
            ids: list[str] | None = None, new_free: bool = False, perma: set[str] = frozenset()) -> list[Test]:
     """mine: only the task's tests (--task: task_tests), None: no such filter. ids None: no id filter; an explicit
     empty list selects nothing. new_free: an unmeasured test has no speed (as the task's own tests), so no speed
     selection hides it. perma: perma red tests, left out unless the task's own or named with --id."""
     if ids is not None:
-        unknown = set(ids) - {t.id for t in tests}
-        if unknown:
-            raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`{CMD} list` shows the ids)")
+        require_known(tests, ids)
     out = []
     for t in tests:
         eff = t.effective_tags(own=new_free or (mine is not None and t.id in mine))
@@ -955,7 +966,7 @@ class Run:
     def call(self, folder: Path, adapter: str, tests: list[Test]) -> tuple[dict[str, dict], dict[str, dict]]:
         """The adapter of `folder` on the tests: (the tests' results, the groups' times by group id). Over the budget:
         killed, the tests it did not report time out."""
-        got = {}
+        got, started = {}, False
         if not self.over.is_set():
             with tempfile.TemporaryDirectory() as d:
                 ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
@@ -963,6 +974,7 @@ class Run:
                 extra = {} if os.name == "nt" else {"start_new_session": True}
                 p = self.start(KNOWN[adapter].argv("run", folder, ids, report), folder, env=API.env(), **extra)
                 if p is not None:
+                    started = True
                     p.wait()  # the clock kills it when the budget is spent
                     with self.lock:
                         self.procs.discard(p)
@@ -982,7 +994,10 @@ class Run:
         for t in tests:
             r = got.get(t.local_id)
             if not (isinstance(r, dict) and r.get("result") in ("passed", "failed", "skipped")):
-                out[t.id] = {"result": TIMEOUT if self.over.is_set() else "missing"}
+                res = {"result": TIMEOUT if self.over.is_set() else "missing"}
+                if res["result"] == TIMEOUT:
+                    res["started"] = started  # False: the adapter never started for this call
+                out[t.id] = res
                 continue
             out[t.id] = self.judge(t, r)
         return out, walls
@@ -1432,6 +1447,8 @@ def write_report(path: str | Path | None, results: dict[str, dict]) -> None:
             entry["cached"] = True
         if r.get("listed") is False:
             entry["listed"] = False
+        if r["result"] == TIMEOUT and "started" in r:
+            entry["started"] = bool(r["started"])
         data[tid] = entry
     Path(path).write_text(json.dumps(data), encoding="utf-8")
 
@@ -1918,9 +1935,7 @@ def cmd_flaky(tests: list[Test] | None, ids: list[str], passed: str | None, red:
                   + f"passed at {last['passed'][:10]}  {last['source']}")
         print(f"{len(rows)} flaky test{'s' * (len(rows) != 1)}")
         return 0
-    unknown = set(ids) - {t.id for t in tests}
-    if unknown:
-        raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`{CMD} list` shows the ids)")
+    require_known(tests, ids)
     commits = {}
     for what, value in (("passed", passed), ("red", red)):
         if value is None:
@@ -2057,12 +2072,11 @@ class Chosen:
 
 def resolve_ids(tests: list[Test], ids: list[str], allow_missing: bool = False) -> tuple[list[str], list[str]]:
     """The given ids discovery lists and the ones it does not; ordinary selections refuse an unknown id."""
-    known = {t.id for t in tests}
-    wanted = list(dict.fromkeys(ids))
-    missing = [i for i in wanted if i not in known]
+    missing = unlisted_ids(tests, ids)
     if missing and not allow_missing:
-        raise TestsError(f"no such tests: {', '.join(sorted(missing))} (`{CMD} list` shows the ids)")
-    return [i for i in wanted if i in known], missing
+        require_known(tests, ids)
+    absent = set(missing)
+    return [i for i in dict.fromkeys(ids) if i not in absent], missing
 
 
 def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str] | None, unmeasured: bool,
@@ -2079,6 +2093,7 @@ def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str
     runs = Runs(ignore_globs())
     runs.keep_known([t.id for t in tests])
     tests = everything = runs.measure(tests, limits_of(settings()))
+    known_ids, missing = resolve_ids(tests, ids or [], allow_missing)  # against discovery, before --unmeasured
     if unmeasured:  # each once, with the very-slow limit, whatever a speed selection says
         tests = [t for t in tests if t.speed.name is None]
     base = owners_dir() / f"{BASE}.json"
@@ -2086,8 +2101,8 @@ def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str
         print(NO_CATALOG.format(rel(base)), file=sys.stderr)
     mine = task_tests(tests) if task else None
     perma = set(perma_red())
-    known_ids, missing = resolve_ids(tests, ids or [], allow_missing)
-    wanted = None if ids is None else known_ids
+    present = {t.id for t in tests}
+    wanted = None if ids is None else [i for i in known_ids if i in present]
     picked = select(tests, tags, nots, mine, wanted, new_free=unmeasured, perma=perma)
     hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, wanted, perma)
     if hidden:

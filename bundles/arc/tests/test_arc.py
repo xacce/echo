@@ -17,6 +17,7 @@ from pathlib import Path
 
 
 def fake(api, argv):
+    import time
     folder = argv[1]
     files = subprocess.run(["git", "ls-files", "--", "*.fake"], cwd=folder, capture_output=True,
                            text=True).stdout.split()
@@ -29,6 +30,8 @@ def fake(api, argv):
     fail = os.environ.get("FAKE_FAIL", "").split(",")
     skip = os.environ.get("FAKE_SKIP", "").split(",")
     ids = Path(argv[2]).read_text().split()
+    if os.environ.get("FAKE_SLEEP"):
+        time.sleep(float(os.environ["FAKE_SLEEP"]))
     Path(argv[3]).write_text(json.dumps({i: {"result": "failed" if i in fail else "skipped" if i in skip else "passed",
                                              "seconds": 0.1} for i in ids}))
     return 0
@@ -53,7 +56,8 @@ class ArcTests(TestCase):
                                      "contrib": {"tests:adapters": [{"id": "fake",
                                                                      "value": {"name": "fake", "command": "fake"}}]},
                                      "configure": {"slots": {"count": 2, "tags": {"ARC": [2]}},
-                                                   "runner": {"poll_seconds": 0.2}}})
+                                                   "runner": {"poll_seconds": 0.2},
+                                                   "arc": {"explicit_budget": 2}}})
         stand_registry(self.p, {}, ["arc"])
         self.head = self.p.git("rev-parse", "HEAD")
         self.where = self.p.tmp / "where.txt"
@@ -167,19 +171,41 @@ class ArcTests(TestCase):
         one = self.req(1)
         self.assertIsNone(one["error"], one["error"])
         self.assertEqual(one["results"], {"fake:t1": "passed", "fake:t2": "skipped"})
+        self.assertEqual(one["report_version"], arc_.EXPLICIT_REPORT)  # the executor's proof
 
     def test_explicit_results_never_assume_a_pass_from_silence(self):
         report = self.p.tmp / "report.json"
         report.write_text(json.dumps({"fake:t1": {"result": "passed"}, "fake:t2": {"result": "weird"},
                                       "fake:t3": {"result": "missing"},
-                                      "fake:t4": {"result": "missing", "listed": False}}), encoding="utf-8")
-        got = arc_.explicit_results(["fake:t1", "fake:t2", "fake:t3", "fake:t4", "fake:t5"], 1, "", report)
+                                      "fake:t4": {"result": "missing", "listed": False},
+                                      "fake:t5": {"result": "timeout", "started": False},
+                                      "fake:t6": {"result": "timeout", "started": True}}), encoding="utf-8")
+        got = arc_.explicit_results(["fake:t1", "fake:t2", "fake:t3", "fake:t4", "fake:t5", "fake:t6", "fake:t7"], 1,
+                                    "", report)
         self.assertEqual(got, {"fake:t1": "passed", "fake:t2": "unknown", "fake:t3": "incomplete",
-                               "fake:t4": "missing", "fake:t5": "unknown"})
+                               "fake:t4": "missing", "fake:t5": "incomplete", "fake:t6": "timeout",
+                               "fake:t7": "unknown"})
+        self.assertEqual(arc_.explicit_results(["fake:t6"], 3, "over budget", report), {"fake:t6": "timeout"})
+        plain = self.p.tmp / "plain.json"
+        plain.write_text(json.dumps({"fake:t1": {"result": "passed"}}), encoding="utf-8")
+        with self.assertRaisesRegex(arc_.ArcError, "without a timeout result"):
+            arc_.explicit_results(["fake:t1"], 3, "over budget", plain)  # exit 3 needs a timeout report
         with self.assertRaisesRegex(arc_.ArcError, "exited 2"):
             arc_.explicit_results(["fake:t1"], 2, "tests: broke", report)  # unexpected exit: never a verdict
         with self.assertRaisesRegex(arc_.ArcError, "wrote no report"):
             arc_.explicit_results(["fake:t1"], 1, "tests: broke", self.p.tmp / "missing.json")
+
+    def test_an_explicit_request_with_a_hanging_adapter_times_out_bounded(self):
+        self.init_slots()
+        arc_.request(self.api, self.head, ["fake:t1"], explicit=True)
+        arc_.tick(self.api)
+        env = dict(os.environ, FAKE_WHERE=str(self.where), FAKE_SLEEP="30", FAKE_NO_LOAD="1")
+        with mock.patch.object(os, "environ", env):
+            arc_.execute(self.api, 1)
+        one = self.req(1)
+        self.assertIsNone(one["error"], one["error"])
+        self.assertEqual(one["results"], {"fake:t1": "timeout"})
+        self.assertEqual(one["report_version"], arc_.EXPLICIT_REPORT)
 
     def test_an_explicit_request_is_refused_on_an_older_tests_unit(self):
         old = SimpleNamespace(unit=SimpleNamespace(contract=2))

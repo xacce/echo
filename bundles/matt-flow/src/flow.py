@@ -391,11 +391,13 @@ def plan(path: Path) -> dict:
     label = f"chain:{name}"
     made: dict[str, dict] = {}
     bulk_tasks = API.of("tasks").unit.contract >= 3  # --body-file and --field-file keep bulk data off argv
+    token_args = ["--field", f"plan_token={json.dumps(p['token'])}"] if p.get("token") else []
     for k in order:
         t = next(x for x in items if x["key"] == k)
         prio = plan_priority(t, f"task {k!r}", default)
         extra = ["--field", f"priority={prio}"] if prio else []
-        args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra]
+        args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra,
+                *token_args]
         temp = []
         try:
             body = t.get("body") or t["title"]
@@ -423,9 +425,9 @@ def plan(path: Path) -> dict:
             tasks("section", str(w), "test wishes", t["test_wishes"], "--opens-at", "done")
         h = tasks("add", f"Owner check: {t['title']}", "--type", "owner-check", "--label", label,
                   "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
-                  *extra, "--dep", str(w))["id"]
+                  *extra, *token_args, "--dep", str(w))["id"]
         ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", "--label", label, "--field", f"chain={chain}",
-                   "--field", f"work={w}", "--field", f"check={h}", *extra, "--dep", str(h))["id"]
+                   "--field", f"work={w}", "--field", f"check={h}", *extra, *token_args, "--dep", str(h))["id"]
         tasks("field", str(w), "check", str(h))
         tasks("field", str(w), "tests", str(ts))
         made[k] = {"work": w, "check": h, "tests": ts}
@@ -433,7 +435,7 @@ def plan(path: Path) -> dict:
     last = max([plan_priority(t, "", default) for t in items] + ([default] if "priority" in p else []), default=default)
     extra = ["--field", f"priority={last}"] if last else []
     end_args = ["add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
-                "--field", f"chain={chain}", *extra, "--body", f"Bring {chain} to the dev branch."]
+                "--field", f"chain={chain}", *extra, *token_args, "--body", f"Bring {chain} to the dev branch."]
     for m in made.values():
         end_args += ["--dep", str(m["tests"])]
     end = tasks(*end_args)["id"]
@@ -441,13 +443,13 @@ def plan(path: Path) -> dict:
     # into dev: three tasks holding the key `dev` (their types' exclusive), handed along with no gap from the merge to the landing
     title = p.get("title") or name
     merge = tasks("add", f"Merge into dev: {title}", "--type", "merge-dev", "--label", label,
-                  "--field", f"chain={chain}", *extra, "--dep", str(end),
+                  "--field", f"chain={chain}", *extra, *token_args, "--dep", str(end),
                   "--body", f"Merge the dev branch into {chain} for its PR into the dev branch.")["id"]
     tested = tasks("add", f"Tests after the merge: {title}", "--type", "post-merge-tests", "--label", label,
-                   "--field", f"chain={chain}", "--field", f"merge={merge}", *extra, "--dep", str(merge),
-                   "--body", f"The chain's tests on {chain} with the dev branch merged in.")["id"]
+                   "--field", f"chain={chain}", "--field", f"merge={merge}", *extra, *token_args, "--dep",
+                   str(merge), "--body", f"The chain's tests on {chain} with the dev branch merged in.")["id"]
     land = tasks("add", f"Land: {title}", "--type", "land", "--label", label, "--field", f"chain={chain}",
-                 "--field", f"merge={merge}", *extra, "--dep", str(tested),
+                 "--field", f"merge={merge}", *extra, *token_args, "--dep", str(tested),
                  "--body", LAND_BODY.format(chain=chain))["id"]
     tasks("field", str(merge), "post_merge", str(tested))  # the new shape: its tests and its landing are tasks of their
     tasks("field", str(merge), "land", str(land))  # own; `land` last, the mark of that shape (split)

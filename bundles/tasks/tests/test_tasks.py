@@ -112,6 +112,17 @@ class TasksTest(TestCase):
         self.assertEqual([e["event"] for e in t.js("log", "2")], ["created", "moved", "moved", "moved"])
         self.assertEqual(set(t.js("show", "2")["times"]), {"draft", "open", "work", "done"})
 
+    def test_a_body_file_holding_a_dash_is_literal_and_a_missing_file_spawns_nothing(self):
+        t = self.tasks()
+        dash = t.p.write("dash.txt", "-")
+        t.out("add", "Parent", "--body-file", str(dash))
+        self.assertEqual(next(x["text"] for x in t.js("show", "1")["sections"] if x["name"] == "description"), "-")
+        t.out("spawn", "1", "Child", "--model-tag", "medium", "--body-file", str(dash))
+        self.assertEqual(next(x["text"] for x in t.js("show", "2")["sections"] if x["name"] == "description"), "-")
+        missing = t.p.root / "missing.txt"
+        self.assertIn("--body-file", t.err("spawn", "1", "Broken", "--model-tag", "medium", "--body-file", str(missing)))
+        self.assertEqual([x["id"] for x in t.js("list")], [1, 2])  # no draft left from the failed spawn
+
     def test_bulk_body_field_and_section_travel_in_files(self):
         t = self.tasks()
         body, field, other, section = (t.p.write(n, text) for n, text in (

@@ -457,15 +457,18 @@ def results_of(tests: list[str], code: int, out: str) -> dict:
 
 
 OUTCOMES = ("passed", "failed", "too-slow", "timeout", "skipped")
-EXPECTED_EXITS = (0, 1)  # tests run: 0 green, 1 some failed or not run
+EXPECTED_EXITS = (0, 1, 3)  # tests run: 0 green, 1 some failed or not run, 3 the bounded budget was spent
+EXPLICIT_REPORT = 1  # the completed report version an explicit executor stamps on the request
+EXPLICIT_BUDGET = 300.0  # default wall seconds a fresh explicit run gets (setting explicit_budget)
 
 
 def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dict:
     """{ID: result} from the run's JSON report: each requested test's own result. `missing` only for a discovery miss
-    (`listed: false`); a listed test the adapter omitted is `incomplete`, an unknown value `unknown`. An unexpected
-    exit code or no report is ArcError (an unsuccessful run is never a verdict)."""
+    (`listed: false`); a listed test the adapter omitted is `incomplete`, a timeout whose adapter never started is
+    `incomplete` (work never started), an unknown value `unknown`. Exit 3 (budget) is accepted only with a report
+    carrying a timeout; an unexpected exit code or no report is ArcError (an unsuccessful run is never a verdict)."""
     if code not in EXPECTED_EXITS:
-        raise ArcError(f"the tests run exited {code}, not 0 or 1: {out[-TAIL:].strip()}")
+        raise ArcError(f"the tests run exited {code}, not 0, 1 or 3: {out[-TAIL:].strip()}")
     try:
         data = json.loads(report.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -476,7 +479,9 @@ def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dic
     for t in tests:
         r = data.get(t)
         res = r.get("result") if isinstance(r, dict) else None
-        if res in OUTCOMES:
+        if res == "timeout":
+            out_map[t] = "incomplete" if isinstance(r, dict) and r.get("started") is False else "timeout"
+        elif res in OUTCOMES:
             out_map[t] = res
         elif res == "missing" and isinstance(r, dict) and r.get("listed") is False:
             out_map[t] = "missing"
@@ -484,6 +489,8 @@ def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dic
             out_map[t] = "incomplete"  # listed, but the adapter did not report it
         else:
             out_map[t] = "unknown"
+    if code == 3 and "timeout" not in out_map.values():
+        raise ArcError(f"the tests run exited 3 (over budget) without a timeout result: {out[-TAIL:].strip()}")
     return out_map
 
 
@@ -498,9 +505,10 @@ def execute(api, n: int) -> int:
         slot, reservation = req["slot"], req.get("reservation")
         log = store(api).path / f"{n}.log"
         error, results, cleanup = None, {}, None
+        explicit = bool(req.get("explicit"))
+        budget = float(api.settings.get("explicit_budget", EXPLICIT_BUDGET))
         try:
             env = {k: v for k, v in api.env(req["build"]).items() if k not in (SCOPE_ENV, RUN_ENV, NOT_ENV)}
-            explicit = bool(req.get("explicit"))
             new_tests = int(req.get("tests_api") or 0) >= 3
             if explicit and not new_tests:
                 raise ArcError("an explicit request needs a tests unit api 3 build (this request is pinned to an older one)")
@@ -511,7 +519,7 @@ def execute(api, n: int) -> int:
                 ids_args = (["--ids-file", str(ids_file)] if new_tests
                             else [a for t in req["tests"] for a in ("--id", t)])  # legacy build: the old invocation
                 if explicit:
-                    ids_args += ["--force", "--allow-missing", "--report", str(report)]
+                    ids_args += ["--force", "--allow-missing", "--report", str(report), "--budget", f"{budget:g}"]
                 r = api.run("tests", "run", [*alone, *ids_args], build=req["build"], root=req["path"],
                             env={**env, "ECHO_SLOT_TAG": TAG}, capture_output=True, text=True, encoding="utf-8",
                             errors="replace")
@@ -528,6 +536,8 @@ def execute(api, n: int) -> int:
             if req is not None:
                 req.update(state="done", ended=now(), slot=None, path=None, reservation=None,
                            cleanup=cleanup or req.get("cleanup"), results=results, error=error, log=str(log))
+                if explicit and error is None:
+                    req["report_version"] = EXPLICIT_REPORT  # proof the new executor ran it explicitly
     return 0
 
 

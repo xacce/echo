@@ -393,6 +393,26 @@ class RunTests(TestsProject, TestCase):
         self.assertIn("--report cannot be combined with --fill", r.stderr)
         self.assertFalse(report.exists())
 
+    def test_a_budget_killed_run_report_has_timeout_and_started(self):
+        self.commit("more.fake", "t1\n")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--force", "--id", "fake:t1", "--budget", "1", "--report", str(report),
+                           FAKE_SLEEP="t1=30")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8")),
+                         {"fake:t1": {"result": "timeout", "started": True}})
+
+    def test_missing_ids_are_resolved_against_discovery_before_unmeasured(self):
+        self.commit("more.fake", "t1\n")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)  # measured
+        ids = self.tmp / "ids.txt"
+        ids.write_text("fake:t1\nfake:gone\n", encoding="utf-8")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--unmeasured", "--allow-missing", "--ids-file", str(ids), "--report", str(report))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        got = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(got, {"fake:gone": {"result": "missing", "listed": False}})  # t1 was found, not missing
+
     def test_a_journal_write_failure_leaves_no_report(self):
         self.commit("more.fake", "t1\n")
         self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)

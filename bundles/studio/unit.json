@@ -1,7 +1,7 @@
 {
  "name": "studio",
- "description": "Studio: one local web page per machine with every runner that beats to it, alive or not, and the runners of other machines' Studios it is given (peers).",
- "api": 2,
+ "description": "Studio: one local web page per machine with every runner that beats to it, alive or not.",
+ "api": 1,
  "exports": {"modules": ["beacon"]},
  "commands": {
   "start": "cli:start",
@@ -10,10 +10,7 @@
   "stop": "cli:stop",
   "remove": "cli:remove",
   "serve": "cli:serve",
-  "feed": "cli:feed",
-  "share": "cli:share",
-  "peer": "cli:peer",
-  "peers": "cli:peers"
+  "feed": "cli:feed"
  },
  "settings": {
   "schema": {
@@ -21,18 +18,10 @@
    "properties": {
     "port": {"type": "integer", "minimum": 1, "maximum": 65535, "default": 4747},
     "autostart": {"type": "boolean", "default": true},
-    "enabled": {"type": "boolean", "default": true},
-    "share": {"type": "boolean", "default": false,
-              "description": "other machines' Studios may show this machine's runners: every interface, the token required"},
-    "token": {"type": "string", "default": "", "description": "what another machine's request carries (`studio share` makes it)"},
-    "peers": {"type": "array", "default": [], "description": "other machines' Studios whose runners this one shows",
-              "items": {"type": "object", "required": ["name", "url", "token"], "additionalProperties": false,
-                        "properties": {"name": {"type": "string", "pattern": "^[^:]+$"},
-                                       "url": {"type": "string", "pattern": "^https?://"},
-                                       "token": {"type": "string"}}}}
+    "enabled": {"type": "boolean", "default": true}
    }
   },
-  "machine": ["port", "autostart", "enabled", "share", "token", "peers"]
+  "machine": ["port", "autostart", "enabled"]
  },
  "data": {
   "runners": {"scope": "machine", "format": 1},

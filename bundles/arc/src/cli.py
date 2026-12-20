@@ -15,6 +15,7 @@ import argparse
 import os
 import json
 import sys
+from pathlib import Path
 
 from . import arc
 
@@ -27,12 +28,22 @@ def _parser(cmd: str) -> argparse.ArgumentParser:
 def request(api, argv) -> int:
     ap = _parser("request")
     ap.add_argument("--commit", required=True)
-    ap.add_argument("--id", dest="ids", action="append", required=True)
+    ap.add_argument("--id", dest="ids", action="append", default=[])
+    ap.add_argument("--ids-file", help="a file of test ids, one a line (with --id)")
+    ap.add_argument("--explicit", action="store_true",
+                    help="fresh run; every outcome from the run's report, never assumed passed")
     ap.add_argument("--background", action="store_true",
                     help="yield to every other request: started only when no foreground one is queued")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
-    n = arc.request(api, a.commit, a.ids, background=a.background)
+    ids = list(a.ids or [])
+    if a.ids_file:
+        try:
+            ids += [line.strip() for line in Path(a.ids_file).read_text(encoding="utf-8-sig").splitlines()
+                    if line.strip()]
+        except OSError as e:
+            raise arc.ArcError(f"--ids-file: {e}") from None
+    n = arc.request(api, a.commit, ids, explicit=a.explicit, background=a.background)
     print(json.dumps(arc.load(api, n), ensure_ascii=False) if a.json else n)
     return 0
 

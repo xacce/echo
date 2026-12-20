@@ -4,6 +4,7 @@ import json
 import os
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from echo.testkit import stand_registry, TestCase, module
@@ -16,6 +17,7 @@ from pathlib import Path
 
 
 def fake(api, argv):
+    import time
     folder = argv[1]
     files = subprocess.run(["git", "ls-files", "--", "*.fake"], cwd=folder, capture_output=True,
                            text=True).stdout.split()
@@ -26,9 +28,12 @@ def fake(api, argv):
     with open(os.environ["FAKE_WHERE"], "w") as w:
         w.write(folder)
     fail = os.environ.get("FAKE_FAIL", "").split(",")
+    skip = os.environ.get("FAKE_SKIP", "").split(",")
     ids = Path(argv[2]).read_text().split()
-    Path(argv[3]).write_text(json.dumps({i: {"result": "failed" if i in fail else "passed", "seconds": 0.1}
-                                         for i in ids}))
+    if os.environ.get("FAKE_SLEEP"):
+        time.sleep(float(os.environ["FAKE_SLEEP"]))
+    Path(argv[3]).write_text(json.dumps({i: {"result": "failed" if i in fail else "skipped" if i in skip else "passed",
+                                             "seconds": 0.1} for i in ids}))
     return 0
 
 
@@ -51,7 +56,8 @@ class ArcTests(TestCase):
                                      "contrib": {"tests:adapters": [{"id": "fake",
                                                                      "value": {"name": "fake", "command": "fake"}}]},
                                      "configure": {"slots": {"count": 2, "tags": {"ARC": [2]}},
-                                                   "runner": {"poll_seconds": 0.2}}})
+                                                   "runner": {"poll_seconds": 0.2},
+                                                   "arc": {"explicit_budget": 2}}})
         stand_registry(self.p, {}, ["arc"])
         self.head = self.p.git("rev-parse", "HEAD")
         self.where = self.p.tmp / "where.txt"
@@ -146,6 +152,86 @@ class ArcTests(TestCase):
         arc_.tick(self.api)
         self.assertEqual((self.req(2)["state"], self.req(2)["slot"]), ("starting", 2))
 
+    def test_a_large_request_takes_its_ids_from_a_file(self):
+        names = [f"long-{i:03d}-" + "x" * 50 for i in range(300)]
+        ids = self.p.tmp / "ids.txt"
+        ids.write_text("".join("fake:" + n + "\n" for n in names), encoding="utf-8")
+        got = json.loads(self.echo("arc", "request", "--commit", self.head, "--ids-file", str(ids), "--json"))
+        self.assertEqual((len(got["tests"]), got["explicit"]), (300, False))
+        self.assertEqual(got["tests"][0], "fake:" + names[0])
+
+    def test_an_explicit_request_runs_fresh_and_reports_a_skip_as_skipped_not_passed(self):
+        self.init_slots()
+        self.echo("tests", "run", "--id", "fake:t1", "--id", "fake:t2")  # cached as passed on this code
+        arc_.request(self.api, self.head, ["fake:t1", "fake:t2"], explicit=True)
+        arc_.tick(self.api)
+        env = dict(os.environ, FAKE_WHERE=str(self.where), FAKE_SKIP="t2")
+        with mock.patch.object(os, "environ", env):
+            arc_.execute(self.api, 1)
+        one = self.req(1)
+        self.assertIsNone(one["error"], one["error"])
+        self.assertEqual(one["results"], {"fake:t1": "passed", "fake:t2": "skipped"})
+        self.assertEqual(one["report_version"], arc_.EXPLICIT_REPORT)  # the executor's proof
+
+    def test_explicit_results_never_assume_a_pass_from_silence(self):
+        report = self.p.tmp / "report.json"
+        report.write_text(json.dumps({"fake:t1": {"result": "passed"}, "fake:t2": {"result": "weird"},
+                                      "fake:t3": {"result": "missing"},
+                                      "fake:t4": {"result": "missing", "listed": False},
+                                      "fake:t5": {"result": "timeout", "started": False},
+                                      "fake:t6": {"result": "timeout", "started": True}}), encoding="utf-8")
+        got = arc_.explicit_results(["fake:t1", "fake:t2", "fake:t3", "fake:t4", "fake:t5", "fake:t6", "fake:t7"], 1,
+                                    "", report)
+        self.assertEqual(got, {"fake:t1": "passed", "fake:t2": "unknown", "fake:t3": "incomplete",
+                               "fake:t4": "missing", "fake:t5": "incomplete", "fake:t6": "timeout",
+                               "fake:t7": "unknown"})
+        self.assertEqual(arc_.explicit_results(["fake:t6"], 3, "over budget", report), {"fake:t6": "timeout"})
+        plain = self.p.tmp / "plain.json"
+        plain.write_text(json.dumps({"fake:t1": {"result": "passed"}}), encoding="utf-8")
+        with self.assertRaisesRegex(arc_.ArcError, "without a timeout result"):
+            arc_.explicit_results(["fake:t1"], 3, "over budget", plain)  # exit 3 needs a timeout report
+        with self.assertRaisesRegex(arc_.ArcError, "exited 2"):
+            arc_.explicit_results(["fake:t1"], 2, "tests: broke", report)  # unexpected exit: never a verdict
+        with self.assertRaisesRegex(arc_.ArcError, "wrote no report"):
+            arc_.explicit_results(["fake:t1"], 1, "tests: broke", self.p.tmp / "missing.json")
+
+    def test_an_explicit_request_with_a_hanging_adapter_times_out_bounded(self):
+        self.init_slots()
+        arc_.request(self.api, self.head, ["fake:t1"], explicit=True)
+        arc_.tick(self.api)
+        env = dict(os.environ, FAKE_WHERE=str(self.where), FAKE_SLEEP="30", FAKE_NO_LOAD="1")
+        with mock.patch.object(os, "environ", env):
+            arc_.execute(self.api, 1)
+        one = self.req(1)
+        self.assertIsNone(one["error"], one["error"])
+        self.assertEqual(one["results"], {"fake:t1": "timeout"})
+        self.assertEqual(one["report_version"], arc_.EXPLICIT_REPORT)
+
+    def test_an_explicit_request_is_refused_on_an_older_tests_unit(self):
+        old = SimpleNamespace(unit=SimpleNamespace(contract=2))
+        with mock.patch.object(self.api, "of", return_value=old):
+            with self.assertRaisesRegex(arc_.ArcError, "tests unit api 3"):
+                arc_.request(self.api, self.head, ["fake:t1"], explicit=True)
+        self.assertEqual(arc_.numbers(self.api), [])
+
+    def test_a_legacy_request_without_tests_api_uses_the_old_id_invocation(self):
+        self.init_slots()
+        arc_.request(self.api, self.head, ["fake:t1"])
+        arc_.tick(self.api)
+        with arc_.changing(self.api, 1) as r:
+            r.pop("tests_api", None)  # a request queued by the previous ARC version
+        seen, orig = [], self.api.run
+
+        def run(*a, **k):
+            seen.append(a)
+            return orig(*a, **k)
+        env = dict(os.environ, FAKE_WHERE=str(self.where))
+        with mock.patch.object(self.api, "run", run), mock.patch.object(os, "environ", env):
+            arc_.execute(self.api, 1)
+        argv = seen[0][2]
+        self.assertIn("--id", argv)
+        self.assertNotIn("--ids-file", argv)
+        self.assertEqual(self.req(1)["results"], {"fake:t1": "passed"})
     # --- background requests ---
 
     def test_a_background_request_says_so_in_the_cli_and_a_plain_one_does_not(self):
@@ -171,7 +257,9 @@ class ArcTests(TestCase):
         self.assertEqual(self.started, [2])  # the stored old-style request is foreground and passes 1
         self.assertEqual((self.req(1)["state"], self.req(2)["state"]), ("queued", "starting"))
         calls = self.run_and_spy(2)
-        self.assertEqual(calls, [("tests", "run", ["--id", "fake:t2"])])  # not capped as a background run
+        self.assertEqual([(c[0], c[1]) for c in calls], [("tests", "run")])
+        self.assertNotIn("--parallel", calls[0][2])  # not capped as a background run
+        self.assertIn("--ids-file", calls[0][2])
         self.assertIsNone(self.req(2)["error"])
         self.assertEqual(self.req(2)["results"], {"fake:t2": "passed"})
 
@@ -486,8 +574,11 @@ class ArcTests(TestCase):
             self.assertEqual(req["state"], "done")
             self.assertIsNone(req["error"])
             self.assertEqual(req["results"], {ids[0]: "passed"})
-        self.assertEqual(seen, [("tests", "run", ["--parallel", "0", "--id", "fake:t1"]),
-                                ("tests", "run", ["--id", "fake:t2"])])
+        self.assertEqual([(c[0], c[1]) for c in seen], [("tests", "run"), ("tests", "run")])
+        self.assertEqual(seen[0][2][:2], ["--parallel", "0"])  # background: one slot only
+        self.assertNotIn("--parallel", seen[1][2])  # foreground: may borrow slots
+        self.assertIn("--ids-file", seen[0][2])
+        self.assertIn("--ids-file", seen[1][2])
 
     def test_only_a_result_line_naming_a_test_of_the_request_names_it(self):
         got = arc_.results_of(["fake:t1"], 1, "too-slow: over the limit\ntoo-slow: fake:t1 (9s > 5s)\nfailed: x:y\n")

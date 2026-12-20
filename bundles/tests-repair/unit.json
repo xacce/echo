@@ -1,10 +1,10 @@
 {
  "name": "tests-repair",
- "description": "Perma red tests fixed by a chain: a tests-repair task plans the perma red tests no chain works on as a matt-flow chain, one work task per test file, and releases it.",
+ "description": "Red tests fixed by a chain: a tests-repair task actualizes its reds through ARC at the dev head, records the flaky ones off perma red and plans the still red ones as a matt-flow chain.",
  "api": 1,
- "requires": {"matt-flow": ">=2", "tests": ">=1", "tasks": ">=2", "catalog": ">=1"},
+ "requires": {"arc": ">=4", "matt-flow": ">=3", "tests": ">=3", "tasks": ">=3", "catalog": ">=1"},
  "commands": {"step": "cli:step_", "session": "cli:session_"},
  "contrib": {
-  "tasks:types": [{"id": "tests-repair", "value": {"type": "tests-repair", "command": "step", "agent_tags": ["tests-repair"]}}]
+  "tasks:types": [{"id": "tests-repair", "value": {"type": "tests-repair", "command": "step", "agent_tags": ["tests-repair"], "exclusive": ["dev"]}}]
  }
 }

@@ -300,6 +300,14 @@ def tasks(*args: str):
     return json.loads(out) if out.strip() else None
 
 
+def temp_text(text: str) -> Path:
+    """A temporary UTF-8 file holding `text`, for a command that takes bulk data with a file option."""
+    fd, path = tempfile.mkstemp(prefix="echo-", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    return Path(path)
+
+
 def git(*args: str, cwd: Path, check: bool = True, env: dict | None = None) -> str:
     r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
                        env={**os.environ, **(env or {})})
@@ -382,27 +390,44 @@ def plan(path: Path) -> dict:
     chain = f"chain/{name}"
     label = f"chain:{name}"
     made: dict[str, dict] = {}
+    bulk_tasks = API.of("tasks").unit.contract >= 3  # --body-file and --field-file keep bulk data off argv
+    token_args = ["--field", f"plan_token={json.dumps(p['token'])}"] if p.get("token") else []
     for k in order:
         t = next(x for x in items if x["key"] == k)
         prio = plan_priority(t, f"task {k!r}", default)
         extra = ["--field", f"priority={prio}"] if prio else []
         args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra,
-                "--body", t.get("body") or t["title"]]
-        for d in t.get("after", []):
-            args += ["--dep", str(made[d]["tests"])]
-        for key, value in selection(t, required=False).items():
-            args += ["--field", f"{key}={json.dumps(value)}"]
-        if t.get("tests"):
-            args += ["--field", "repair_tests=" + json.dumps(list(t["tests"]))]
-        w = tasks(*args)["id"]
+                *token_args]
+        temp = []
+        try:
+            body = t.get("body") or t["title"]
+            if bulk_tasks:
+                temp.append(temp_text(body))
+                args += ["--body-file", str(temp[-1])]
+            else:
+                args += ["--body", body]
+            for d in t.get("after", []):
+                args += ["--dep", str(made[d]["tests"])]
+            for key, value in selection(t, required=False).items():
+                args += ["--field", f"{key}={json.dumps(value)}"]
+            if t.get("tests"):
+                if bulk_tasks:
+                    temp.append(temp_text(json.dumps(list(t["tests"]))))
+                    args += ["--field-file", f"repair_tests={temp[-1]}"]
+                else:
+                    args += ["--field", "repair_tests=" + json.dumps(list(t["tests"]))]
+            w = tasks(*args)["id"]
+        finally:
+            for path in temp:
+                path.unlink(missing_ok=True)
         tasks("section", str(w), "unit", unit)
         if t.get("test_wishes"):
             tasks("section", str(w), "test wishes", t["test_wishes"], "--opens-at", "done")
         h = tasks("add", f"Owner check: {t['title']}", "--type", "owner-check", "--label", label,
                   "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
-                  *extra, "--dep", str(w))["id"]
+                  *extra, *token_args, "--dep", str(w))["id"]
         ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", "--label", label, "--field", f"chain={chain}",
-                   "--field", f"work={w}", "--field", f"check={h}", *extra, "--dep", str(h))["id"]
+                   "--field", f"work={w}", "--field", f"check={h}", *extra, *token_args, "--dep", str(h))["id"]
         tasks("field", str(w), "check", str(h))
         tasks("field", str(w), "tests", str(ts))
         made[k] = {"work": w, "check": h, "tests": ts}
@@ -410,7 +435,7 @@ def plan(path: Path) -> dict:
     last = max([plan_priority(t, "", default) for t in items] + ([default] if "priority" in p else []), default=default)
     extra = ["--field", f"priority={last}"] if last else []
     end_args = ["add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
-                "--field", f"chain={chain}", *extra, "--body", f"Bring {chain} to the dev branch."]
+                "--field", f"chain={chain}", *extra, *token_args, "--body", f"Bring {chain} to the dev branch."]
     for m in made.values():
         end_args += ["--dep", str(m["tests"])]
     end = tasks(*end_args)["id"]
@@ -418,13 +443,13 @@ def plan(path: Path) -> dict:
     # into dev: three tasks holding the key `dev` (their types' exclusive), handed along with no gap from the merge to the landing
     title = p.get("title") or name
     merge = tasks("add", f"Merge into dev: {title}", "--type", "merge-dev", "--label", label,
-                  "--field", f"chain={chain}", *extra, "--dep", str(end),
+                  "--field", f"chain={chain}", *extra, *token_args, "--dep", str(end),
                   "--body", f"Merge the dev branch into {chain} for its PR into the dev branch.")["id"]
     tested = tasks("add", f"Tests after the merge: {title}", "--type", "post-merge-tests", "--label", label,
-                   "--field", f"chain={chain}", "--field", f"merge={merge}", *extra, "--dep", str(merge),
-                   "--body", f"The chain's tests on {chain} with the dev branch merged in.")["id"]
+                   "--field", f"chain={chain}", "--field", f"merge={merge}", *extra, *token_args, "--dep",
+                   str(merge), "--body", f"The chain's tests on {chain} with the dev branch merged in.")["id"]
     land = tasks("add", f"Land: {title}", "--type", "land", "--label", label, "--field", f"chain={chain}",
-                 "--field", f"merge={merge}", *extra, "--dep", str(tested),
+                 "--field", f"merge={merge}", *extra, *token_args, "--dep", str(tested),
                  "--body", LAND_BODY.format(chain=chain))["id"]
     tasks("field", str(merge), "post_merge", str(tested))  # the new shape: its tests and its landing are tasks of their
     tasks("field", str(merge), "land", str(land))  # own; `land` last, the mark of that shape (split)
@@ -590,8 +615,16 @@ def bind_tests(task: dict, cwd: Path, chain: str) -> None:
     ids = task["fields"].get("repair_tests") or []
     if not ids:
         return
-    r = tests_cli("owners", "bind", "--task", str(task["id"]), "--chain", chain,
-             *(a for i in ids for a in ("--id", i)), cwd=cwd, check=False)
+    if API.of("tests").unit.contract >= 3:  # bulk ids by file, never on argv
+        path = temp_text("".join(i + "\n" for i in ids))
+        try:
+            r = tests_cli("owners", "bind", "--task", str(task["id"]), "--chain", chain, "--ids-file", str(path),
+                          cwd=cwd, check=False)
+        finally:
+            path.unlink(missing_ok=True)
+    else:
+        r = tests_cli("owners", "bind", "--task", str(task["id"]), "--chain", chain,
+                      *(a for i in ids for a in ("--id", i)), cwd=cwd, check=False)
     if r.returncode:
         raise FlowError(f"the task's tests could not be bound to it (`tests owners bind`):\n"
                         + (r.stdout + r.stderr).strip()[-TAIL:])

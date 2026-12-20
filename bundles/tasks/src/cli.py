@@ -204,11 +204,13 @@ def emit(args, data, text: str) -> None:
 
 def make(store: Store, title: str, *, type_="task", labels=(), areas=(), deps=(), fields=None,
          body=None, backlog=False) -> int:
+    """BODY is the resolved description text (the caller has read a file or stdin already, so a body that is just
+    `-` from a file stays literal)."""
     item = backlog or BACKLOG in labels  # an item touches no chain, so it joins none
     joined = None if item else store.joins({*deps, *([store.scope] if store.scope is not None else [])})
     tid = store.add(title, type_, labels, areas, deps, fields, backlog)
     if body is not None:
-        store.section(tid, "description", read_text(body))
+        store.section(tid, "description", body)
     warn(fire(store, "created", {"id": tid}))
     if joined is not None:
         move(store, tid, POOL, f"joined the dynamic chain {joined}")
@@ -218,7 +220,8 @@ def make(store: Store, title: str, *, type_="task", labels=(), areas=(), deps=()
 def backlog(args, store: Store) -> None:
     a = args.action
     if a == "add":
-        tid = make(store, args.title, body=args.body, backlog=True)
+        body = read_text(args.body) if args.body is not None else None
+        tid = make(store, args.title, body=body, backlog=True)
         emit(args, {"id": tid}, str(tid))
     elif a == "close":
         store.check_close(args.id, args.by)
@@ -305,7 +308,10 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--model-tag")
         for flag in ("--label", "--area", "--field"):
             s.add_argument(flag, action="append", default=[])
-        s.add_argument("--body")
+        s.add_argument("--field-file", action="append", default=[],
+                       help="KEY=FILE: the field's JSON or text value read from FILE")
+        s.add_argument("--body", help="TEXT, or `-` for stdin")
+        s.add_argument("--body-file", help="FILE: the description read from FILE")
         return s
 
     s = creation("add")
@@ -347,8 +353,10 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("label", "area"):
         s = cmd(name, "id"); s.add_argument("value"); s.add_argument("--remove", action="store_true")
     s = cmd("field", "id"); s.add_argument("key"); s.add_argument("value", nargs="?")
+    s.add_argument("--from-file", help="FILE: the value read from FILE (instead of VALUE)")
     s.add_argument("--remove", action="store_true")
     s = cmd("section", "id"); s.add_argument("name"); s.add_argument("text", nargs="?")
+    s.add_argument("--from-file", help="FILE: the text read from FILE (instead of TEXT)")
     s.add_argument("--opens-at"); s.add_argument("--append", action="store_true"); s.add_argument("--remove", action="store_true")
     s = cmd("finding", "id"); s.add_argument("text")
     cmd("log", "id")
@@ -359,6 +367,20 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def file_text(path: str, flag: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8-sig")
+    except OSError as e:
+        raise TaskError(f"{flag} {path}: {e}") from None
+
+
+def body_arg(args) -> str | None:
+    """The description text: from --body-file literally (a lone dash is text), else --body with stdin for `-`."""
+    if args.body_file is not None:
+        return file_text(args.body_file, "--body-file")
+    return read_text(args.body) if args.body is not None else None
+
+
 def given_fields(args, store: Store, check: bool = True) -> dict:
     fields = {}
     for kv in args.field:
@@ -366,6 +388,11 @@ def given_fields(args, store: Store, check: bool = True) -> dict:
         if not sep:
             raise TaskError(f"--field {kv!r}: expected KEY=VALUE")
         fields[k] = parse_value(v)
+    for kv in getattr(args, "field_file", None) or []:
+        k, sep, path = kv.partition("=")
+        if not sep:
+            raise TaskError(f"--field-file {kv!r}: expected KEY=FILE")
+        fields[k] = parse_value(file_text(path, f"--field-file {k}"))
     for key in ("agent_tags", "model_tag"):
         if getattr(args, key) is not None:
             fields[key] = getattr(args, key)
@@ -380,13 +407,14 @@ def run(args, store: Store) -> int:
         # an item is never run: it has no model
         fields = given_fields(args, store, check=not (args.backlog or BACKLOG in args.label))
         tid = make(store, args.title, type_=args.type, labels=args.label, areas=args.area, deps=args.dep,
-                   fields=fields, body=args.body, backlog=args.backlog)
+                   fields=fields, body=body_arg(args), backlog=args.backlog)
         emit(args, {"id": tid}, str(tid))
     elif c == "spawn":
         fields = given_fields(args, store)
+        body = body_arg(args)  # read and validated before spawning: a bad file leaves no draft behind
         tid, opens = store.spawn(args.id, args.title, args.type, args.label, args.area, fields)
-        if args.body is not None:
-            store.section(tid, "description", read_text(args.body))
+        if body is not None:
+            store.section(tid, "description", body)
         warn(fire(store, "created", {"id": tid}))
         if opens:
             move(store, tid, POOL, f"spawned by #{args.id}")
@@ -537,11 +565,18 @@ def change(args, store: Store) -> None:
     elif c in ("label", "area"):
         getattr(store, c)(args.id, args.value, not args.remove)
     elif c == "field":
-        if args.value is None and not args.remove:
-            raise TaskError("give a VALUE or --remove")
-        store.field(args.id, args.key, None if args.remove else parse_value(args.value), args.remove)
+        if args.value is None and args.from_file is None and not args.remove:
+            raise TaskError("give a VALUE, --from-file FILE or --remove")
+        if args.remove:
+            value = None
+        elif args.from_file is not None:
+            value = parse_value(file_text(args.from_file, "--from-file"))
+        else:
+            value = parse_value(args.value)
+        store.field(args.id, args.key, value, args.remove)
     elif c == "section":
-        text = None if args.remove else read_text(args.text)
+        text = (None if args.remove else
+                file_text(args.from_file, "--from-file") if args.from_file is not None else read_text(args.text))
         store.section(args.id, args.name, text, args.opens_at, args.append)
 
 

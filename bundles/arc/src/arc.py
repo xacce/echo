@@ -2,8 +2,8 @@
 passed. It knows nothing of who asks or why.
 
 Requests: the clone's store arc:requests (every worktree sees them), foreground N.json and background v2/N.json
-{id, commit, tests, build, background, state (queued, starting, running, done), made, tries, slot, path,
-reservation, cleanup, started, ended, results {ID: passed | failed | too-slow | timeout | missing}, error, waits,
+{id, commit, tests, build, background, explicit, tests_api, state (queued, starting, running, done), made, tries, slot,
+path, reservation, cleanup, started, ended, results {ID: passed | failed | too-slow | timeout | missing}, error, waits,
 log}; N.log the run's output. `reservation` is the borrow's id: releasing the slot (completion, lost recovery, or
 rollback) checks it and never frees a holder that is another reservation or unreadable; a failed cleanup stays in
 `cleanup` and is retried before the request borrows again.
@@ -11,7 +11,10 @@ rollback) checks it and never frees a holder that is another reservation or unre
 not): a sweep's tests, which yield to every other request. A background request also has a top-level N.json
 reservation in state done saying it is queued for v2: older dispatchers read only top-level files, so they cannot
 start it and their numbered allocation counts it; legacy foreground requests stay top-level and old copies still run
-them.
+them. `explicit` (a repair request): the run is fresh (`tests run --force --allow-missing --report FILE`) and every
+test's outcome comes from the run's report (passed, failed, too-slow, timeout, missing, skipped; `unknown` when the
+report has no valid outcome for it), never assumed passed from silence. `tests_api` records the tests unit api of the
+build; explicit requests need api 3, and ordinary legacy requests keep the old --id invocation.
 
 serve (a runner service, runner:services) holds the store's key `serve` while it runs: one dispatcher at a time
 (`arc tick` takes the same key). Each round (`tick`): a request whose run is gone is freed and queued again, TRIES
@@ -40,6 +43,7 @@ import io
 import json
 import os
 import re
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -128,21 +132,25 @@ def numbers(api) -> list[int]:
     return sorted(out)
 
 
-def request(api, commit: str, tests: list[str], background: bool = False) -> int:
-    """Queues a run of `tests` at `commit` on this set; its number. background: it yields to every other request
-    (serve starts it only when no foreground one is queued) and its run borrows no parallel slots."""
+def request(api, commit: str, tests: list[str], explicit: bool = False, background: bool = False) -> int:
+    """Queues a run of `tests` at `commit` on this set; its number. explicit: a fresh run, outcomes from its report
+    (needs the tests unit api 3). background: it yields to every other request (serve starts it only when no
+    foreground one is queued) and its run borrows no parallel slots."""
     tests = list(dict.fromkeys(t for t in tests if t))
     if not tests:
         raise ArcError("a request needs at least one test id")
+    tests_api = api.of("tests").unit.contract
+    if explicit and tests_api < 3:
+        raise ArcError("an explicit request needs the tests unit api 3 (fresh runs with explicit per-test reports)")
     sha = api.git("rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", check=False)
     if not sha:
         raise ArcError(f"no such commit: {commit}")
     with store(api).lock():
         n = max(numbers(api), default=0) + 1
         req = {"id": n, "commit": sha, "tests": tests, "build": str(api.set.path), "background": bool(background),
-               "state": "queued", "made": now(), "tries": 0, "slot": None, "path": None, "reservation": None,
-               "cleanup": None, "started": None, "ended": None, "results": {}, "error": None, "waits": None,
-               "log": None}
+               "explicit": bool(explicit), "tests_api": tests_api, "state": "queued", "made": now(), "tries": 0,
+               "slot": None, "path": None, "reservation": None, "cleanup": None, "started": None, "ended": None,
+               "results": {}, "error": None, "waits": None, "log": None}
         if background:
             reserve(api, req)
         save(api, req)
@@ -448,6 +456,44 @@ def results_of(tests: list[str], code: int, out: str) -> dict:
     return {t: bad.get(t, "passed") for t in tests}
 
 
+OUTCOMES = ("passed", "failed", "too-slow", "timeout", "skipped")
+EXPECTED_EXITS = (0, 1, 3)  # tests run: 0 green, 1 some failed or not run, 3 the bounded budget was spent
+EXPLICIT_REPORT = 1  # the completed report version an explicit executor stamps on the request
+EXPLICIT_BUDGET = 300.0  # default wall seconds a fresh explicit run gets (setting explicit_budget)
+
+
+def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dict:
+    """{ID: result} from the run's JSON report: each requested test's own result. `missing` only for a discovery miss
+    (`listed: false`); a listed test the adapter omitted is `incomplete`, a timeout whose adapter never started is
+    `incomplete` (work never started), an unknown value `unknown`. Exit 3 (budget) is accepted only with a report
+    carrying a timeout; an unexpected exit code or no report is ArcError (an unsuccessful run is never a verdict)."""
+    if code not in EXPECTED_EXITS:
+        raise ArcError(f"the tests run exited {code}, not 0, 1 or 3: {out[-TAIL:].strip()}")
+    try:
+        data = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        raise ArcError(f"the tests run wrote no report (exit {code}): {out[-TAIL:].strip()}")
+    out_map = {}
+    for t in tests:
+        r = data.get(t)
+        res = r.get("result") if isinstance(r, dict) else None
+        if res == "timeout":
+            out_map[t] = "incomplete" if isinstance(r, dict) and r.get("started") is False else "timeout"
+        elif res in OUTCOMES:
+            out_map[t] = res
+        elif res == "missing" and isinstance(r, dict) and r.get("listed") is False:
+            out_map[t] = "missing"
+        elif res == "missing":
+            out_map[t] = "incomplete"  # listed, but the adapter did not report it
+        else:
+            out_map[t] = "unknown"
+    if code == 3 and "timeout" not in out_map.values():
+        raise ArcError(f"the tests run exited 3 (over budget) without a timeout result: {out[-TAIL:].strip()}")
+    return out_map
+
+
 def execute(api, n: int) -> int:
     """`arc exec N`: the request's run in its slot, holding the key run-N; the slot freed at the end, only while it
     still holds the reservation the request started with."""
@@ -459,16 +505,28 @@ def execute(api, n: int) -> int:
         slot, reservation = req["slot"], req.get("reservation")
         log = store(api).path / f"{n}.log"
         error, results, cleanup = None, {}, None
+        explicit = bool(req.get("explicit"))
+        budget = float(api.settings.get("explicit_budget", EXPLICIT_BUDGET))
         try:
             env = {k: v for k, v in api.env(req["build"]).items() if k not in (SCOPE_ENV, RUN_ENV, NOT_ENV)}
+            new_tests = int(req.get("tests_api") or 0) >= 3
+            if explicit and not new_tests:
+                raise ArcError("an explicit request needs a tests unit api 3 build (this request is pinned to an older one)")
             alone = ["--parallel", "0"] if is_background(req) else []  # a background run holds its one slot only
-            ids = [a for t in req["tests"] for a in ("--id", t)]
-            r = api.run("tests", "run", [*alone, *ids], build=req["build"], root=req["path"],
-                        env={**env, "ECHO_SLOT_TAG": TAG}, capture_output=True, text=True, encoding="utf-8",
-                        errors="replace")
-            out = r.stdout + r.stderr
-            log.write_text(out, encoding="utf-8")
-            results = results_of(req["tests"], r.returncode, out)
+            with tempfile.TemporaryDirectory(prefix=f"arc-{n}-") as d:
+                ids_file, report = Path(d) / "ids.txt", Path(d) / "report.json"
+                ids_file.write_text("".join(t + "\n" for t in req["tests"]), encoding="utf-8")
+                ids_args = (["--ids-file", str(ids_file)] if new_tests
+                            else [a for t in req["tests"] for a in ("--id", t)])  # legacy build: the old invocation
+                if explicit:
+                    ids_args += ["--force", "--allow-missing", "--report", str(report), "--budget", f"{budget:g}"]
+                r = api.run("tests", "run", [*alone, *ids_args], build=req["build"], root=req["path"],
+                            env={**env, "ECHO_SLOT_TAG": TAG}, capture_output=True, text=True, encoding="utf-8",
+                            errors="replace")
+                out = r.stdout + r.stderr
+                log.write_text(out, encoding="utf-8")
+                results = (explicit_results(req["tests"], r.returncode, out, report) if explicit
+                           else results_of(req["tests"], r.returncode, out))
         except echo_api.EchoError as e:
             error = str(e)
         finally:
@@ -478,6 +536,8 @@ def execute(api, n: int) -> int:
             if req is not None:
                 req.update(state="done", ended=now(), slot=None, path=None, reservation=None,
                            cleanup=cleanup or req.get("cleanup"), results=results, error=error, log=str(log))
+                if explicit and error is None:
+                    req["report_version"] = EXPLICIT_REPORT  # proof the new executor ran it explicitly
     return 0
 
 

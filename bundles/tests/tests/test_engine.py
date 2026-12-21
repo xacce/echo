@@ -37,7 +37,7 @@ class GroupTests(unittest.TestCase):
         run = types.SimpleNamespace(limits=engine.LIMITS, over=threading.Event(), parallel=parallel, clock=None,
                                     cap=1.0, left=lambda: None, finish=lambda: None, unordered=set(), deep=True,
                                     timeout=0.0,
-                                    call=lambda folder, adapter, ts: ({t.id: {"result": "passed"} for t in ts}, {}))
+                                    call=lambda folder, adapter, ts, slots=0: ({t.id: {"result": "passed"} for t in ts}, {}))
         return runs, run
 
     def slots_asked(self, todo, parallel=None, setting=4) -> list[int]:
@@ -222,6 +222,24 @@ class GroupTests(unittest.TestCase):
                 engine.fill(todo, runs, run, random.Random(0))
             self.assertEqual(got, asked, (setting, parallel))
 
+    def test_a_split_run_tells_each_adapter_part_how_many_slots_it_borrowed(self):
+        todo = [make(f"s{i}", f"G{i}") for i in range(40)]  # 60s: worth slots
+        slots = [Path("slot1"), Path("slot2")]
+        for borrowed, want in (([], 0), (slots, len(slots))):
+            with self.subTest(borrowed=len(borrowed)):
+                runs, run = self.fake_run()
+                seen: list[tuple[Path, int]] = []
+
+                def call(folder, adapter, tests, slots=0):
+                    seen.append((folder, slots))
+                    return {t.id: {"result": "passed"} for t in tests}, {}
+                run.call = call
+                with mock.patch.multiple(engine, borrow=lambda n, got=list(borrowed): got, give_back=lambda f: None,
+                                         settings=lambda: {"parallel": 4}):
+                    engine.execute(todo, runs, run, clean=True)
+                self.assertEqual(len(seen), 1 + len(borrowed))  # this folder and each borrowed slot
+                self.assertEqual({s for _, s in seen}, {want})
+
 
 class AdapterCallTests(unittest.TestCase):
     """`adapter NAME` is bounded (the command whose job is a broken adapter may not hang on it); a run calls the
@@ -290,6 +308,19 @@ class AdapterCallTests(unittest.TestCase):
         with mock.patch.multiple(engine, API=scripts_api(self.root), KNOWN={"own": own}):
             results, _ = engine.Run(None, engine.LIMITS).call(slot, "own", [t])
         self.assertEqual((results[t.id]["result"], results[t.id]["folder"]), ("passed", str(slot)))
+
+    def test_a_call_tells_the_adapter_how_many_slots_the_run_borrowed(self):
+        (self.root / "own.py").write_text(
+            "import json, os, sys\nfrom pathlib import Path\n"
+            "ids = Path(sys.argv[3]).read_text().split()\n"
+            "Path(sys.argv[4]).write_text(json.dumps({i: {'result': 'passed', 'seconds': 0.1, "
+            "'slots': os.environ.get('ECHO_TEST_SLOTS')} for i in ids}))\n", encoding="utf-8")
+        t = engine.Test("own:o1", "own", "f.own", frozenset())
+        own = engine.Adapter("own", "local", "own", "local:own")
+        with mock.patch.multiple(engine, API=scripts_api(self.root), KNOWN={"own": own}):
+            solo, _ = engine.Run(None, engine.LIMITS).call(self.root, "own", [t])
+            split, _ = engine.Run(None, engine.LIMITS).call(self.root, "own", [t], slots=4)
+        self.assertEqual((solo[t.id]["slots"], split[t.id]["slots"]), ("0", "4"))
 
 
 def alive_within(pid: int, seconds: float) -> bool:

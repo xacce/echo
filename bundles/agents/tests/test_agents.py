@@ -80,6 +80,22 @@ class AgentsTest(Tmp):
         log.write_text(json.dumps({"type": "result", "result": "the answer"}), encoding="utf-8")
         self.assertEqual(adapters.claude.reply({}, log), "the answer")
 
+    def test_final_event_is_each_cli_s_terminal_result(self):
+        log = self.tmpdir() / "out.log"
+        cases = [
+            (adapters.claude, {"type": "assistant"}, {"type": "result", "result": "ok"}),
+            (adapters.codex, {"type": "thread.started", "thread_id": "t"}, {"type": "turn.completed"}),
+            (adapters.opencode, {"type": "step_finish", "part": {"reason": "tool-calls"}},
+             {"type": "step_finish", "part": {"reason": "stop"}}),
+        ]
+        for adapter, earlier, final in cases:
+            with self.subTest(adapter=adapter.__name__):
+                log.write_text(json.dumps(earlier), encoding="utf-8")
+                self.assertFalse(adapter.final_event({}, log))
+                log.write_text("\n".join((json.dumps(earlier), json.dumps(final))), encoding="utf-8")
+                self.assertTrue(adapter.final_event({}, log))
+        self.assertFalse(hasattr(adapters.script, "final_event"))
+
     def test_spend_of_a_claude_run_counts_each_message_once_within_the_run(self):
         chat = self.tmpdir() / "s.jsonl"
         usage = {"input_tokens": 2, "output_tokens": 10, "cache_read_input_tokens": 100,

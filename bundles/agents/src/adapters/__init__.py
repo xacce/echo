@@ -25,6 +25,8 @@ on module globals or instance mutations to communicate between hooks. Return a n
 id and write evidence to the log or transcript. Optional opened(inst, session, log) must confirm
 this exact session from CLI evidence, even on failure. Without it, a matching native id plus a
 new visible action in export or successful completion confirms the transfer.
+Optional final_event(inst, log) returns whether the CLI has written its terminal result event.
+The supervisor then gives the process 60 seconds to exit before stopping it and keeping the answer.
 """
 import hashlib
 import importlib.util

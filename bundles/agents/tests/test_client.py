@@ -25,6 +25,7 @@ transport = module("agents.transport")
 broker = module("agents.broker")
 registry = module("agents.registry")
 channel_module = module("agents.channel")
+supervision = module("agents.supervision")
 
 CUSTOM = """
 import json
@@ -1533,6 +1534,17 @@ def export(inst, session):
         self.assertIn("old task", self.rows[-1][-1])
         self.assertIn("handoff note:\nnote", self.rows[-1][-1])
         self.assertNotIn("interrupted", self.rows[-1][-1])
+
+    def test_custom_adapter_final_event_is_stopped_within_isolation(self):
+        self.configure({"x": {}}, extra="""
+def final_event(inst, log):
+    return Path(log).read_text().strip().startswith("start")
+""")
+        self.p.write("worker.py", "import time\nprint('start', flush=True)\ntime.sleep(30)\n")
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke(timeout=8)
+        self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
 
     def test_slow_resume_refusal_then_failed_clean_start_preserves_source_for_z(self):
         self.configure({"x": {"live": True}, "y": {"slow_refusal": True, "start_failure": True}, "z": {}})
@@ -3487,10 +3499,18 @@ elif os.environ.get("FAKE_CLI_EVENT"):
     print(os.environ["FAKE_CLI_EVENT"])
 elif kind == "claude":
     check_session("--session-id", "--resume")
-    assert args[args.index("--tools") + 1] == "" and "stream-json" in args
+    if "--tools" in args:
+        assert args[args.index("--tools") + 1] == ""
+    else:
+        assert "--dangerously-skip-permissions" in args
+    assert "stream-json" in args
+    denied = args[args.index("--disallowedTools") + 1:]
+    assert denied == ["ScheduleWakeup", "CronCreate", "CronDelete", "Monitor", "RemoteTrigger"], denied
     emit(type="rate_limit_event", rate_limit_info={"status": "allowed", "utilization": .4,
                                                  "resetsAt": int(time.time()) + 1800})
     emit(type="result", result=sys.stdin.read().strip())
+    if os.environ.get("FAKE_CLI_LINGER"):
+        time.sleep(30)
 elif kind == "codex":
     assert "--json" in args and "native" in args
     if native.exists():
@@ -3500,12 +3520,16 @@ elif kind == "codex":
     emit(type="thread.started", thread_id="server-thread")
     emit(type="item.completed", item={"type": "agent_message", "text": sys.stdin.read().strip()})
     emit(type="turn.completed")
+    if os.environ.get("FAKE_CLI_LINGER"):
+        time.sleep(30)
 else:
     check_session("--session", "--session")
     assert "--standalone" in args and args[args.index("-m") + 1] in ("native#high", "test/native#high", "go/native#high")
     assert "--auto" in args and args[args.index("--format") + 1] == "json"
     emit(type="text", part={"text": Path(args[args.index("-f") + 1]).read_text()})
     emit(type="step_finish", part={"reason": "stop"})
+    if os.environ.get("FAKE_CLI_LINGER"):
+        time.sleep(30)
 """
 
 
@@ -3721,6 +3745,27 @@ class FakeCLI(TestCase):
                 imported = target.import_(dest, exported)
                 self.assertTrue(target.safe_point(dest, imported))
                 self.assertIn("second", Path(target.export(dest, imported)).read_text())
+
+    def test_claude_disallows_tools_that_defer_work(self):
+        api = self.account("claude")
+        for tools in (False, True):
+            with self.subTest(tools=tools):
+                result = client.call(dict(self.job, tools=tools), api=api)
+                self.assertEqual((result["outcome"], result["reply"]), ("done", "private prompt"), result)
+
+    def test_every_cli_is_stopped_after_its_answer_lingers(self):
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            for kind in ("claude", "codex", "opencode"):
+                with self.subTest(kind=kind):
+                    api = self.account(kind)
+                    started = time.monotonic()
+                    result = client.call(dict(self.job, env={"FAKE_CLI_LINGER": "1"}), api=api)
+                    self.assertLess(time.monotonic() - started, 8)
+                    self.assertEqual((result["outcome"], result["code"]), ("done", 0), result)
+                    self.assertEqual(self.answer(result), "private prompt")
+                    events = client.Machine(api).journal(None, None, 1)
+                    self.assertEqual([e["instance"] for e in events
+                                      if e["event"] == "lingered_after_answer"], [kind])
 
     def test_claude_requires_explicit_login_but_email_is_optional(self):
         api = self.account("claude")

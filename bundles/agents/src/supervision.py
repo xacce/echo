@@ -10,6 +10,8 @@ from pathlib import Path
 from . import freeze, hooks, polling, process, selection
 from .transfer import read
 
+LINGER_SECONDS = 60
+
 
 class Phase(Enum):
     IDLE = auto()
@@ -75,7 +77,8 @@ class Supervisor:
     def inspect(self, code=None):
         log = self.job["log"]
         adapter = self.adapter
-        if code is None and not any(hasattr(adapter, fn) for fn in ("session_id", "opened", "observed_limits")):
+        if code is None and not any(hasattr(adapter, fn) for fn in
+                                    ("session_id", "opened", "observed_limits", "final_event")):
             return {}
         args = (self.sid, log, code)
         if code is not None:
@@ -266,14 +269,22 @@ class Supervisor:
         if self.note.phase in (Phase.RESUMING, Phase.TIMED_OUT):
             return self.note_wait(proc)
         deadline = self.call.deadline
-        if not self.model:
+        if not self.model and not hasattr(self.adapter, "final_event"):
             return process.wait(proc, deadline)
         next_check = 0
+        answered = False
+        linger = None
         while proc.poll() is None:
-            if deadline and time.monotonic() >= deadline:
+            now = time.monotonic()
+            if deadline and now >= deadline:
                 raise subprocess.TimeoutExpired(proc.args, self.job["timeout"])
+            if linger is not None and now >= linger:
+                self.event("lingered_after_answer")
+                process.stop(proc)
+                return 0
+            until = deadline if linger is None else min(deadline, linger) if deadline else linger
             try:
-                proc.wait(timeout=min(.5, max(0, deadline - time.monotonic())) if deadline else .5)
+                proc.wait(timeout=min(.5, max(0, until - time.monotonic())) if until else .5)
                 break
             except subprocess.TimeoutExpired:
                 pass
@@ -281,10 +292,15 @@ class Supervisor:
                 next_check = time.monotonic() + min(2, self.registry.active_poll_seconds)
                 try:
                     evidence = self.inspect()
-                    due = self.due(evidence) if not self.call.grant else True
+                    due = self.due(evidence) if self.model and not self.call.grant else bool(self.model)
                 except (Exception, SystemExit) as exc:
                     # A transient log or probe failure says nothing about tool safety.
                     self.event("observation_failed", reason=type(exc).__name__)
+                    continue
+                if evidence.get("final_event") and not answered:
+                    answered = True
+                    linger = time.monotonic() + LINGER_SECONDS
+                if not self.model:
                     continue
                 if not self.acknowledged and self.opened(evidence, inspect_history=due and not self.confirmed):
                     if self.registered != self.sid:
@@ -292,9 +308,9 @@ class Supervisor:
                                           archive=self.call.transfer.archive)
                     self.accept()
                     self.call.announce()
-                if due and self.confirmed and not self.call.grant and proc.poll() is None:
+                if due and not answered and self.confirmed and not self.call.grant and proc.poll() is None:
                     self.call.reserve(self.name, self.key)
-            if self.call.grant and self.request_note(proc):
+            if self.model and not answered and self.call.grant and self.request_note(proc):
                 if self.note.phase == Phase.STOPPED:
                     return proc.returncode
                 return self.note_wait(proc)

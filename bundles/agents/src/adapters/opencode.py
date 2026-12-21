@@ -106,6 +106,11 @@ def reply(inst, log):
     return "".join((e.get("part") or {}).get("text", "") for e in events(log) if e.get("type") == "text").strip()
 
 
+def final_event(inst, log):
+    return any(e.get("type") == "step_finish" and (e.get("part") or {}).get("reason") == "stop"
+               for e in events(log))
+
+
 def safe_point(inst, session):
     db = Path(env(inst)["OPENCODE_DB"])
     try:

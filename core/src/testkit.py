@@ -10,12 +10,14 @@ temporary git project whose client is pinned to it; `run(...)` calls the project
             r = p.run("tasks", "list")
             self.assertEqual(r.returncode, 0, r.stderr)
 """
+import atexit
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -24,6 +26,9 @@ from .host import remove_tree
 from . import units as units_
 
 CLIENT = Path(__file__).resolve().parent / "client.py"
+_TEMPLATES: dict[str, Path] = {}
+_TEMPLATES_ROOT: Path | None = None
+_TEMPLATES_LOCK = threading.Lock()
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -41,6 +46,54 @@ def under_test() -> tuple[dict, Path]:
     return json.loads(Path(s).read_text(encoding="utf-8")), Path(b)
 
 
+def _template_root() -> Path:
+    global _TEMPLATES_ROOT
+    if _TEMPLATES_ROOT is None:
+        _TEMPLATES_ROOT = Path(tempfile.mkdtemp(prefix="echo-test-templates-"))
+        atexit.register(remove_tree, _TEMPLATES_ROOT)
+    return _TEMPLATES_ROOT
+
+
+def _build_template(set_doc: dict, available: dict, fixtures: dict, builds: Path) -> Path:
+    """One project template: the store of `set_doc` and an empty git project with the client and its pin, no commit
+    (every Project commits its own files); fixtures built into the store."""
+    base = Path(tempfile.mkdtemp(prefix="tpl-", dir=_template_root()))
+    try:
+        store = base / "home" / "store"
+        store.mkdir(parents=True)
+        trees.build_units(fixtures, available, store, "release:0.0.0")
+        entries = {"core": set_doc["core"], **set_doc["units"]}
+        for n, entry in entries.items():
+            if n not in fixtures:
+                src = build.artifact_dir(builds, available[n], entry["hash"])
+                shutil.copytree(src, build.artifact_dir(store, available[n], entry["hash"]))
+        sets.write(set_doc, store)
+        root = base / "project"
+        root.mkdir()
+        _git(root, "init", "-q", "-b", "main")
+        _git(root, "config", "user.email", "test@echo")
+        _git(root, "config", "user.name", "echo test")
+        client = root / "_echo" / "client"
+        client.mkdir(parents=True)
+        shutil.copyfile(CLIENT, client / "echo.py")
+        (client / "echo.pin").write_text(json.dumps({"client": 1, **set_doc}, indent=1) + "\n", encoding="utf-8")
+        return base
+    except BaseException:
+        remove_tree(base)
+        raise
+
+
+def _template(set_doc: dict, available: dict, fixtures: dict, builds: Path) -> Path:
+    """The template of `set_doc`, built once per process; every Project copies it for itself."""
+    key = build.sha(build.canonical(set_doc))
+    with _TEMPLATES_LOCK:
+        found = _TEMPLATES.get(key)
+        if found is None:
+            found = _build_template(set_doc, available, fixtures, builds)
+            _TEMPLATES[key] = found
+        return found
+
+
 class Project:
     """A temporary ECHO_HOME + git project on the set under test (or only `units` of it and what they require)."""
 
@@ -50,42 +103,37 @@ class Project:
         directories built into the project's store and added to its set (fixture units); `local`: the project's
         unit.json beyond its name; `files`: more files of the project, committed with it; `under`: (a set, the store
         layout of its artifacts) in place of the set under test (`echo release` checks its artifacts so)."""
-        self.tmp = Path(tempfile.mkdtemp(prefix="echo-test-"))
-        self.home = self.tmp / "home"
-        self.root = self.tmp / "project"
         doc, builds = under or under_test()
         names = list(doc["units"]) if units is None else units
         entries = {"core": doc["core"], **doc["units"]}
         available = {n: _stub(n, e, builds) for n, e in entries.items()}
-        store = self.home / "store"
         fixtures = {u.name: u for u in (units_.read(Path(d)) for d in extra or [])}
         available.update(fixtures)
-        trees.build_units(fixtures, available, store, "release:0.0.0")
+        for u in fixtures.values():
+            u.hash, u.origin = build.recipe(u, sets.dirs_for(u, available))[0], "release:0.0.0"
         for n, u in fixtures.items():
             entries[n] = {"from": "release:0.0.0", "api": u.contract, "hash": u.hash}
         wanted = sets.closure(available, names + list(fixtures) + list((local or {}).get("requires", {})))
-        for n in wanted:
-            if n not in fixtures:
-                src = build.artifact_dir(builds, available[n], entries[n]["hash"])
-                shutil.copytree(src, build.artifact_dir(store, available[n], entries[n]["hash"]))
         pin_entries = {n: {**entries[n], "from": "release:0.0.0"} for n in wanted}
         set_doc = {"set": 1, "core": pin_entries["core"], "units": {n: e for n, e in pin_entries.items() if n != "core"}}
-        self.set_path = sets.write(set_doc, store)
-        self._runtimes = []
-        self.root.mkdir(parents=True)
-        _git(self.root, "init", "-q", "-b", "main")
-        _git(self.root, "config", "user.email", "test@echo")
-        _git(self.root, "config", "user.name", "echo test")
-        client = self.root / "_echo" / "client"
-        client.mkdir(parents=True)
-        shutil.copyfile(CLIENT, client / "echo.py")
-        (client / "echo.pin").write_text(json.dumps({"client": 1, **set_doc}, indent=1) + "\n", encoding="utf-8")
-        if local is not None:
-            self.local(local)
-        for rel, text in (files or {}).items():
-            self.write(rel, text)
-        _git(self.root, "add", "-A")
-        _git(self.root, "commit", "-q", "-m", "init")
+        template = _template(set_doc, available, fixtures, builds)
+        self.tmp = Path(tempfile.mkdtemp(prefix="echo-test-"))
+        self.home = self.tmp / "home"
+        self.root = self.tmp / "project"
+        try:
+            shutil.copytree(template / "home" / "store", self.home / "store")
+            shutil.copytree(template / "project", self.root)
+            self.set_path = self.home / "store" / "sets" / f"{sets.set_hash(set_doc)}.json"
+            self._runtimes = []
+            if local is not None:
+                self.local(local)
+            for rel, text in (files or {}).items():
+                self.write(rel, text)
+            _git(self.root, "add", "-A")
+            _git(self.root, "commit", "-q", "-m", "init")
+        except BaseException:
+            remove_tree(self.tmp)
+            raise
 
     def write(self, rel: str, text: str) -> Path:
         p = self.root / rel

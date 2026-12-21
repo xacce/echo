@@ -209,7 +209,7 @@ class EndToEnd(TestCase):
                 "configure": {
                     "slots": {"count": slots},
                     "pr": {"gh_user": "owner", **({"dev": dev, "staging": "no-such-staging"} if dev != "main" else {})},
-                    "runner": {"poll_seconds": 0.2}},
+                    "runner": {"poll_seconds": 0.01}},
                 "contrib": {"matt-flow:merged-dev": [{"id": "log", "run": "hooks:on_merged"}]}}
 
     def reconfigure(self, message: str, **kw) -> None:

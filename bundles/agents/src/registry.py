@@ -161,4 +161,4 @@ class Registry:
         elif not any(getattr(self.adapters[name], "modelless", False) for name in names):
             return ("no instance has tags " + ", ".join(sorted(required)) + " without a model tag"
                     if required else "no instance can run without a model tag")
-        return "no instance matches the call"
+        return None

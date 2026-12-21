@@ -533,6 +533,8 @@ class Machine:
         candidates = list(self.candidates(state, request, registry, problems))
         token = request.get("reservation")
         unmatched = registry.unmatched(request["filters"]) if not candidates else None
+        if not candidates and unmatched is None:
+            unmatched = ""
         options, rows, free, why = selection.choose(candidates, state, info, when, token, request["filters"],
                                                     unmatched)
         if token:

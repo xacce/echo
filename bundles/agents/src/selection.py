@@ -314,7 +314,7 @@ def _clock(when):
 def explain(facts, filters=None, unmatched=None):
     """A short why no candidate could take the call, for people reading a task or runner."""
     if not facts:
-        if unmatched:
+        if unmatched is not None:
             return unmatched
         filters = filters or {}
         tags = filters.get("agent_tags") or []

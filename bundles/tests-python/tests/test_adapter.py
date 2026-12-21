@@ -140,6 +140,62 @@ class FakePsutil:
         return types.SimpleNamespace(cpu_times=lambda: own(0.0, 0.0, 0.0, 0.0))
 
 
+class JobsTests(unittest.TestCase):
+    """The adapter's processes share the cores with the slots a split run borrowed; setting jobs overrides."""
+
+    def jobs(self, cfg: dict | None = None, cores: int | None = 16, slots: int | str | None = None) -> int:
+        env = {} if slots is None else {python.SLOTS_ENV: str(slots)}
+        with mock.patch.object(python.os, "cpu_count", return_value=cores), \
+                mock.patch.dict(python.os.environ, env):
+            if slots is None:
+                python.os.environ.pop(python.SLOTS_ENV, None)
+            return python.size_jobs(cfg or {"jobs": 0})
+
+    def test_jobs_share_the_cores_over_the_slots_and_this_folder(self):
+        for cores, slots, want in ((16, None, 16), (16, 0, 16), (16, 4, 3), (64, None, 16), (64, 4, 12),
+                                   (2, 4, 1), (None, 1, 2), (16, "bad", 16)):
+            with self.subTest(cores=cores, slots=slots):
+                self.assertEqual(self.jobs(cores=cores, slots=slots), want)
+
+    def test_an_explicit_jobs_setting_is_the_override(self):
+        self.assertEqual(self.jobs({"jobs": 7}, cores=16, slots=4), 7)
+        self.assertEqual(self.jobs({"jobs": 0}, cores=16, slots=4), 3)
+
+    def test_the_run_uses_the_sized_jobs(self):
+        seen = []
+
+        class FakePool:
+            def __init__(self, max_workers=0, **kwargs):
+                seen.append(max_workers)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def map(self, fn, items):
+                return [fn(item) for item in items]
+
+        with tempfile.TemporaryDirectory() as d:
+            ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
+            ids.write_text("m.C.test_a\n", encoding="utf-8")
+            for cfg, cores, slots, want in (({"jobs": 0, "isolate": "group"}, 16, None, 16),
+                                            ({"jobs": 0, "isolate": "group"}, 16, 4, 3),
+                                            ({"jobs": 7, "isolate": "group"}, 16, 4, 7),
+                                            ({"jobs": 0, "isolate": "group"}, 2, 4, 1)):
+                seen.clear()
+                env = {python.SLOTS_ENV: str(slots)} if slots is not None else {}
+                with mock.patch.object(python, "ThreadPoolExecutor", FakePool), \
+                        mock.patch.object(python, "run_part", lambda *a, **k: ({}, "", {})), \
+                        mock.patch.object(python.os, "cpu_count", return_value=cores), \
+                        mock.patch.dict(python.os.environ, env):
+                    if slots is None:
+                        python.os.environ.pop(python.SLOTS_ENV, None)
+                    rc = python.cmd_run(cfg, str(ids), str(report), "")
+                self.assertEqual((rc, seen), (0, [want]), (cores, slots))
+
+
 class CounterReadsTests(unittest.TestCase):
     """Counters are read when a test starts and ends, nothing in between (no polling)."""
 

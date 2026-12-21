@@ -8,7 +8,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -40,10 +39,9 @@ def git(cwd: Path, *args: str, env: dict | None = None) -> str:
     return r.stdout.strip()
 
 
-class InstallTests(unittest.TestCase):
+class InstallTests(testkit.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="echo-install-"))
-        self.addCleanup(remove_tree, self.tmp)
+        self.tmp = self.temp_root()
         self.home = self.tmp / "home"
         self.releases = self.tmp / "releases"
         key = self.tmp / "key"

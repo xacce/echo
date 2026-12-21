@@ -5,12 +5,10 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 from echo import build, install, release, trees, units
 from echo.errors import EchoError
-from echo.host import remove_tree
 from echo.testkit import TestCase, environ, under_test
 
 FAKE_GH = """import json, os, shutil, sys
@@ -47,8 +45,7 @@ def yes(lines):
 
 class ReleaseTests(TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="echo-release-"))
-        self.addCleanup(remove_tree, self.tmp)
+        self.tmp = self.temp_root()
         self.key = self.tmp / "key"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "echo", "-f", str(self.key)], check=True)
         self.signers = "echo-release " + self.key.with_suffix(".pub").read_text().strip() + "\n"

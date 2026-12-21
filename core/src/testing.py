@@ -8,7 +8,8 @@
 
 A test's id: `<unit>/alone` (the unit's `check` with only what it requires, testkit.alone) and
 `<unit>/<module.Class.method>` (unittest discovery over the unit's tests/); its group `<unit>/<module.Class>`. Each
-group runs in its own process in the unit's tests/, several at once, with the testkit environment: ECHO_TEST_SET
+group runs in its own process in the unit's tests/, several at once (the cores shared by the slots a run is split over
+— `ECHO_TEST_SLOTS`, at least 1, at most 16), with the testkit environment: ECHO_TEST_SET
 (the tree's set), ECHO_TEST_BUILDS, the built core on PYTHONPATH, no other ECHO_* variable.
 
 `python -m echo.testing list` and `python -m echo.testing child REPORT ID...` are the processes' own entries."""
@@ -25,11 +26,26 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import build, sets, trees
+from . import build, sets, testkit, trees
 from .errors import EchoError
 
 ALONE = "alone"
 USAGE = "usage: test [unit ...] | test --list [unit ...] | test --run IDS REPORT  (each may take --tree DIR)"
+SLOTS_ENV = "ECHO_TEST_SLOTS"  # borrowed slots a split run uses: cores are shared by slots + 1 parts
+MAX_JOBS = 16
+
+
+def jobs(cores: int | None = None, slots: int | None = None) -> int:
+    """Processes of one run: the cores shared by the borrowed slots and this folder (slots + 1 parts), at least 1,
+    at most 16; slots defaults to ECHO_TEST_SLOTS (0 or unset: solo, as before)."""
+    if cores is None:
+        cores = os.cpu_count() or 4
+    if slots is None:
+        try:
+            slots = int(os.environ.get(SLOTS_ENV) or 0)
+        except ValueError:
+            slots = 0
+    return max(1, min(cores // (max(0, slots) + 1), MAX_JOBS))
 
 
 def tree_set(tree: Path, out: Path) -> tuple[Path, dict]:
@@ -138,6 +154,7 @@ class Tree:
 
     def run(self, ids: list[str]) -> tuple[dict, dict, list[str]]:
         """The ids, a group a process: (results in the ids' order, the groups' times, the failed parts' output)."""
+        testkit.sweep_temp_dirs()
         parts: dict[tuple, list[str]] = {}
         for i in ids:
             unit, _, test = i.partition("/")
@@ -146,7 +163,7 @@ class Tree:
             key = (unit, ALONE) if test == ALONE else (unit, test.rsplit(".", 1)[0])
             parts.setdefault(key, []).append(test)
         results, groups, outputs = {}, {}, []
-        with ThreadPoolExecutor(max(1, min(len(parts) or 1, os.cpu_count() or 4, 16))) as pool:
+        with ThreadPoolExecutor(min(len(parts) or 1, jobs())) as pool:
             for got, out, times in pool.map(lambda kv: self.run_part(kv[0][0], kv[1]), parts.items()):
                 results.update(got)
                 groups.update(times)

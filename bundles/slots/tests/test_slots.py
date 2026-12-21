@@ -3,12 +3,10 @@ refused preparation's record and pause."""
 import json
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from echo.host import remove_tree
 from echo.testkit import TestCase, module
 
 FAKE_GH = """import json, os, sys
@@ -77,8 +75,7 @@ def out(where: Path, *args: str) -> str:
 
 class SlotsTest(TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="echo-slots-"))
-        self.addCleanup(remove_tree, self.tmp)
+        self.tmp = self.temp_root()
         hook = self.tmp / "hook"
         (hook / "src").mkdir(parents=True)
         (hook / "unit.json").write_text(json.dumps(HOOK), encoding="utf-8")

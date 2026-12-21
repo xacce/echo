@@ -3504,6 +3504,11 @@ else:
     check_session("--session", "--session")
     assert "--standalone" in args and args[args.index("-m") + 1] in ("native#high", "test/native#high", "go/native#high")
     assert "--auto" in args and args[args.index("--format") + 1] == "json"
+    agent = args[args.index("--agent") + 1] if "--agent" in args else ""
+    if agent:
+        assert json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])["agent"][agent]["permission"] == {"*": "deny"}
+    with Path(__file__).with_name("opencode.agents").open("a") as out:
+        print(agent or "-", file=out)
     emit(type="text", part={"text": Path(args[args.index("-f") + 1]).read_text()})
     emit(type="step_finish", part={"reason": "stop"})
 """
@@ -3899,17 +3904,30 @@ class FakeCLI(TestCase):
                 self.assertEqual((wait["outcome"], wait["free_at"]), ("no_candidate", stopped["free_at"]))
 
     def test_no_tools_rejects_unsupported_start_and_resume_before_launch(self):
-        for kind in ("codex", "opencode"):
-            api = self.account(kind)
-            first = client.call(self.job, api=api)
-            self.assertEqual(first["outcome"], "done")
-            for session in (None, first["session"]):
-                with self.subTest(kind=kind, session=session):
-                    result = client.call(dict(self.job, tools=False, session=session), api=api)
-                    self.assertEqual((result["outcome"], result["hops"]), ("no_candidate", []))
-                    events = client.Machine(api).journal(None, None, 1)
-                    row, = next(e["candidates"] for e in events if e["event"] == "selection")
-                    self.assertIn("cannot disable all tools", row["detail"])
+        api = self.account("codex")
+        first = client.call(self.job, api=api)
+        self.assertEqual(first["outcome"], "done")
+        for session in (None, first["session"]):
+            with self.subTest(session=session):
+                result = client.call(dict(self.job, tools=False, session=session), api=api)
+                self.assertEqual((result["outcome"], result["hops"]), ("no_candidate", []))
+                events = client.Machine(api).journal(None, None, 1)
+                row, = next(e["candidates"] for e in events if e["event"] == "selection")
+                self.assertIn("cannot disable all tools", row["detail"])
+
+    def test_opencode_without_tools_runs_as_an_agent_with_every_permission_denied(self):
+        # 2026-12-21: opencode refused every call without tools, so text tasks never reached a model it serves.
+        api = self.account("opencode")
+        first = client.call(dict(self.job, tools=False), api=api)
+        self.assertEqual(first["outcome"], "done")
+        again = client.call(dict(self.job, tools=False, session=first["session"], message="follow up"), api=api)
+        self.assertEqual(again["outcome"], "done")
+        self.assertIn("follow up", again["reply"])
+        fake = Path(self.executables["opencode"])
+        fake.with_name("opencode.session").unlink()  # the fake takes a known session as a resume
+        self.assertEqual(client.call(self.job, api=api)["outcome"], "done")
+        agents = fake.with_name("opencode.agents").read_text().split()
+        self.assertEqual(agents, [adapters.opencode.NO_TOOLS_AGENT] * 2 + ["-"])
 
     def test_zero_exit_needs_complete_protocol_even_for_an_empty_answer(self):
         for kind, incomplete in [("claude", '{"type":"result"}'), ("codex", '{"type":"turn.completed"}'),

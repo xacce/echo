@@ -90,6 +90,33 @@ class Reading(Catalog):
         r = p.run("agents", "session", input='{"source": "startup"}', env=HUMAN)
         self.assertIn("# echo: project knowledge", r.stdout, r.stderr)
 
+    def test_the_agent_index_comes_from_the_worktree_it_runs_in(self):
+        p = self.proj(files={"_echo/local/areas/main.json": area("Main checkout area."),
+                             "_echo/local/areas/gone.json": area("Area removed in a slot.")})
+        slot = p.tmp / "slot"
+        p.git("worktree", "add", "-q", "-b", "slot", str(slot))
+        (slot / "_echo/local/areas/gone.json").unlink()
+        (slot / "_echo/local/areas/slot.json").write_text(area("Slot area."), encoding="utf-8")
+        p.git("-C", str(slot), "add", "-A")
+        p.git("-C", str(slot), "commit", "-q", "-m", "slot area")
+        api = p.api("agents")
+        session = module("agents.session")
+        main = session.context(api, p.root)
+        self.assertIn("- `main`: Main checkout area.", main)
+        self.assertIn("- `gone`: Area removed in a slot.", main)
+        self.assertNotIn("- `slot`:", main)
+        in_slot = session.context(api, slot)
+        self.assertIn("- `slot`: Slot area.", in_slot)
+        self.assertIn("- `main`: Main checkout area.", in_slot)
+        self.assertNotIn("- `gone`:", in_slot)
+        self.assertNotIn("Area removed in a slot.", in_slot)
+
+    def test_the_agent_index_is_empty_when_the_worktree_has_no_areas_or_tags(self):
+        p = self.project(units=["catalog"], local={"requires": {"catalog": ">=1"}})
+        slot = p.tmp / "slot"
+        p.git("worktree", "add", "-q", "-b", "slot", str(slot))
+        self.assertEqual(module("agents.session").context(p.api("agents"), slot), "")
+
     def test_search_by_name_and_text_and_keys(self):
         p = self.proj()
         out = self.ok(p, "search", "server")

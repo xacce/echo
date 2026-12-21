@@ -1,6 +1,8 @@
 """The index: the tags and areas an agent picks from first, made from the set each time (no file). It reaches the
 agent through agents:context (the session hook, the top of a codex or opencode task's prompt); `catalog index`
 prints it too."""
+from pathlib import Path
+
 from .catalog import Catalog
 
 CMD = "python _echo/client/echo.py catalog"
@@ -29,7 +31,23 @@ def render(cat: Catalog) -> str:
     return f"{HEAD}\n## Tags\n\n{_list(cat.tags, cat.tags.active)}\n## Areas\n\n{_list(cat.areas, cat.areas.roots())}"
 
 
-def context(api, payload) -> str:
-    """agents:context: the index, when the set has any knowledge to pick from."""
+def text(api, context: bool = False) -> str:
+    """The index of api's worktree; with `context`, nothing when the set has no areas or tags to pick from."""
     cat = Catalog(api)
-    return render(cat) if cat.tags.active or cat.areas.active else ""
+    if context and not (cat.tags.active or cat.areas.active):
+        return ""
+    return render(cat)
+
+
+def context(api, payload) -> str:
+    """agents:context: the index of the worktree payload['root'] names, when it has any knowledge to pick from.
+    The caller's api may belong to another worktree (the runner calls from the main checkout for a slot): a child
+    of this set runs for that worktree, with its own local unit, files and settings."""
+    root = Path(payload["root"]) if payload and payload.get("root") else api.project.root
+    if root.resolve() != api.project.root.resolve():
+        r = api.run("catalog", "index", ["--context"], root=root, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise api.EchoError(r.stderr.strip() or f"catalog index failed (exit code {r.returncode})")
+        return r.stdout
+    return text(api, True)

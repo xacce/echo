@@ -934,6 +934,7 @@ if step == "finish":
         self.assertIn("Nothing happened in your session", prompt)
         self.assertIn("stopped after", prompt)
         self.assertIn("transcript does not show which command was still running", prompt)
+        self.assertNotIn("The last command still running was", prompt)
         self.assertIn("Running it again as it is will hang again", prompt)
         self.assertIn("tests run --id ID", prompt)
         self.assertIn("test_timeout", prompt)
@@ -976,6 +977,33 @@ if step == "finish":
         self.assertIn("stopped after 35 min", prompt)
         self.assertIn("The last command still running was:", prompt)
         self.assertIn("    cargo test --release --all-targets", prompt)
+        self.assertIn("Running it again as it is will hang again", prompt)
+        self.assertIn("tests run --id ID", prompt)
+        self.assertIn("test_timeout", prompt)
+
+    def test_stuck_without_a_transcript_has_generic_text(self):
+        self.configure(command_hours=0.5)
+        self.add("A")
+        self.tasks("release", "1")
+        r = self.runner()
+        r.store.move(1, "work")
+        log = r.logs / "1.log"
+        log.write_text("", encoding="utf-8")
+        rid = r.runs.add_run(1, log=str(log), chat=str(log), session="a" * 32, backend="opencode",
+                             model="medium", request="{}")
+        since = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat(timespec="seconds")
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.returncode = 0
+        r.active[rid] = loop.Active(rid, 1, proc, {"log": str(log)}, r.logs / "1.client.jsonl", {})
+        with mock.patch.object(loop.client, "activity", return_value=(None, since)), \
+                mock.patch.object(loop.client, "cancel"):
+            r.watch()
+        prompt = dict(r.pending)[1]
+        self.assertIn("one command has run for", prompt)
+        self.assertIn("stopped after 45 min", prompt)
+        self.assertIn("transcript does not show which command was still running", prompt)
+        self.assertNotIn("The last command still running was", prompt)
         self.assertIn("Running it again as it is will hang again", prompt)
         self.assertIn("tests run --id ID", prompt)
         self.assertIn("test_timeout", prompt)

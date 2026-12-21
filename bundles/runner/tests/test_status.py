@@ -134,6 +134,19 @@ class StatusTests(RunnerProject, TestCase):
         self.assertEqual(item["state"], "tests")
         self.assertIn(f"#{self.t} идёт · claude sonnet", item["detail"])
 
+    def test_a_done_tasks_pending_finish_shows_its_build_wait_on_the_card(self):
+        self.finish(self.w, self.c, self.t, self.e, self.m)
+        self.finish(self.p_)  # done by its script session; its finish waits to start
+        reason = (f"chain #{self.l} runs on release:0.0.0 but its branch needs tests api 5 (has 4): "
+                  f"python _echo/client/echo.py tasks chain {self.l} build")
+        self.sql("INSERT INTO runs (task, backend, model, started, ended, state, finish, finish_started) "
+                 "VALUES (?, 'claude', 'sonnet', ?, ?, 'ended', 'pending', ?)",
+                 (self.p_, stamp(2), stamp(1), stamp(1)))
+        self.waiting(self.p_, reason)
+        item = self.card()
+        self.assertIn(f"#{self.p_} ждёт: {reason}", item["detail"])
+        self.assertIn(f"#{self.p_} waits: {reason}", self.holds("dev"))
+
     def test_a_prepare_wait_shows_its_own_text_and_holds(self):
         self.waiting(self.w, "no free slot: all 9 are taken")
         self.assertEqual(self.card()["detail"], f"#{self.w} ждёт: no free slot: all 9 are taken")

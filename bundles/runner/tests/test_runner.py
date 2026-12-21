@@ -118,6 +118,7 @@ class RunnerTests(RunnerProject, TestCase):
         api = doc["units"][missing]["api"]
         old = self.old_build({missing: None})
         self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
+        self.branch_pin("chain/alpha", lambda path: None)
         self.run_once()
         self.assertEqual(self.calls(), [])
         log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)

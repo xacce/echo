@@ -148,8 +148,11 @@ Actuality: a number 0..1 per test and branch, kept in the journal (actuality.jso
 test (passed, failed or too-slow) sets it to 1 on the current branch; a test killed by the budget, skipped or missing,
 a run that is not recorded (uncommitted changes) and a detached HEAD (no branch) change nothing. A test the file does
 not hold is at 0. Like the runs it is local to the clone: another clone, a colleague's or CI's, has its own. `merged
-BRANCH --into B` (called by whoever merged: a squash merge leaves no ancestry to read): each test that ran on BRANCH
-since its last merge is at the higher of the two on B; when B is the dev branch every other test then loses 0.1, 0.2
+BRANCH --into B` (called by whoever merged): git ancestry says which commits of BRANCH are in B (matt-flow merges with
+--merge, a merge commit), but which tests ran on BRANCH, their results and the per-branch actuality come only from this
+clone's journal, so the merge is handed in from there (a squash merge has no ancestry to read, but needs the same
+hand-in); each test that ran on BRANCH since its last merge is at the higher of the two on B; when B is the dev branch
+every other test then loses 0.1, 0.2
 with --conflicts, floor 0 (--no-decay: nothing is lost, for BRANCH that merged no code, such as a refresh run on its
 own branch). Merges into other branches never decay; they hand BRANCH's runs on to B (a task's runs count for its
 chain), but a merge out of the dev or staging branch (bringing a branch up to date) hands none on. Then BRANCH's

@@ -51,6 +51,7 @@ def read(runs: Runs, ids: list[int] | None) -> dict:
         if details.get("free_at") and str(tid) not in out["limits"]:
             continue
         out["waiting"][str(tid)] = why
+        out["runs"].pop(str(tid), None)  # a finish held before it starts is not running now
     return out
 
 

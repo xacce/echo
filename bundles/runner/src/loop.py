@@ -733,7 +733,6 @@ class Runner:
         held = self.chain_hold(task)
         if held:
             self.held_finishes[rid] = (task["id"], code)
-            self.runs.update_run(rid, finish=None, finish_started=None)
             self.wait(task["id"], held)
             return
         self.held_finishes.pop(rid, None)

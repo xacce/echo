@@ -180,7 +180,6 @@ if step == "finish":
         r.runs.update_run(rid, finish="running")
         r.start_finish(task, rid, 0)
         self.assertIn(rid, r.held_finishes)
-        self.assertIsNone(r.runs.run(rid)["finish"])
         self.assertFalse(marker.exists())
         r.store.rebuild(1)
         r.watch_finishes()

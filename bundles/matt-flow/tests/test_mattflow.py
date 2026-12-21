@@ -1004,6 +1004,8 @@ class ChainRedTests(TestCase):
         self.flow.suite = lambda cwd, *select, **kw: (self.suites.append((select, kw)) or
                                                       (self.codes.pop(0), self.outs.pop(0)))
 
+    step = TestsStepTests.step
+
     def run_step(self, task_out: str, filler_out: str = "") -> None:
         self.outs = [task_out, filler_out]
         self.step(1 if task_out else 0, 0)

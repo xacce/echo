@@ -209,7 +209,8 @@ class ArcTests(TestCase):
             arc_.execute(self.api, 1)
         one = self.req(1)
         self.assertIsNone(one["error"], one["error"])
-        self.assertEqual(one["results"], {"fake:t1": "timeout"})
+        # bounded by the run's budget: the cut is no verdict on the test (`incomplete`), never a `timeout` of its own
+        self.assertEqual(one["results"], {"fake:t1": "incomplete"})
         self.assertEqual(one["report_version"], arc_.EXPLICIT_REPORT)
 
     def test_an_explicit_request_runs_with_its_own_budget_else_the_setting(self):

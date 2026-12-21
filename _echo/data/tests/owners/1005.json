@@ -3,7 +3,6 @@
  "chain": "chain/tests-after-deep-off",
  "areas": [],
  "tests": [
-  "echo:core/test_testing.TestingTests.test_an_import_failure_marks_its_item_incomplete_and_still_runs_as_a_failing_test",
   "echo:core/test_testing.TestingTests.test_list_names_each_test_by_its_unit_with_its_group",
   "echo:core/test_testing.TestingTests.test_run_writes_the_adapters_report",
   "echo:core/test_testing.TestingTests.test_the_command_runs_the_same_tests_and_fails_on_one",
@@ -14,6 +13,7 @@
   "echo:tests/test_owners.OwnersCatalogTests.test_another_task_writes_its_own_file_and_a_renamed_test_is_new",
   "echo:tests/test_owners.OwnersCatalogTests.test_bound_tests_are_the_task_s_from_its_start_whoever_owned_them",
   "echo:tests/test_owners.OwnersCatalogTests.test_incomplete_discovery_refuses_owners_marking_and_pruning",
+  "echo:tests/test_owners.OwnersCatalogTests.test_incomplete_listing_object_refuses_owners_marking_and_pruning",
   "echo:tests/test_owners.OwnersCatalogTests.test_invalid_adapter_list_output_is_refused_before_writing",
   "echo:tests/test_owners.OwnersCatalogTests.test_new_tests_go_to_the_task_s_file_committed_by_echo",
   "echo:tests/test_owners.OwnersCatalogTests.test_owners_accepts_a_genuinely_empty_listing",
@@ -27,6 +27,7 @@
   "echo:tests/test_owners.OwnersCatalogTests.test_two_tasks_in_parallel_merge_without_a_conflict",
   "echo:tests/test_owners.OwnersCatalogTests.test_without_a_base_to_compare_with_record_refuses",
   "echo:tests/test_owners.OwnersCatalogTests.test_without_base_json_record_refuses_and_writes_nothing",
-  "echo:tests/test_owners.OwnersCatalogTests.test_without_base_json_task_is_the_old_file_rule_and_says_so"
+  "echo:tests/test_owners.OwnersCatalogTests.test_without_base_json_task_is_the_old_file_rule_and_says_so",
+  "echo:tests/test_runs.AdapterTests.test_adapter_check_accepts_an_incomplete_listing_object_and_names_its_reason"
  ]
 }

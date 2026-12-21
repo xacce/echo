@@ -1,0 +1,12 @@
+{
+ "task": 1067,
+ "chain": "chain/flow-lanes-and-red-tests",
+ "areas": [],
+ "tests": [
+  "echo:agents/test_client.Calls.test_instance_types_default_parallel_limits",
+  "echo:agents/test_client.Calls.test_model_instance_without_max_parallel_still_admits_one",
+  "echo:agents/test_client.Calls.test_script_max_parallel_two_makes_the_third_call_busy",
+  "echo:agents/test_client.Calls.test_script_without_max_parallel_admits_many_calls_at_once",
+  "echo:agents/test_client.Calls.test_script_without_max_parallel_runs_two_calls_at_once"
+ ]
+}

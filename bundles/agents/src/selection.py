@@ -326,7 +326,9 @@ def choose(candidates, state, info, when, token=None, filters=None):
             reasons.append("limit")
             if reset or retry:
                 waits.append(timestamp(reset or retry))
-        if (len(active) >= inst["max_parallel"] or any(a["session"] == info["session"] for a in active)
+        limit = inst["max_parallel"]
+        if ((limit is not None and len(active) >= limit)
+                or any(a["session"] == info["session"] for a in active)
                 or (trial and any(a.get("trial") and a.get("provider") == candidate.provider
                                   and a.get("account") == inst.get("_account") for a in active))):
             reasons.append("busy")

@@ -671,6 +671,24 @@ class RunTests(TestsProject, TestCase):
                                                "  order-dependent: fake:t2 (failed in the shuffled order, passed alone)"])
         self.assertEqual(self.actual(), {"b1": 1.0, "t1": 1.0, "t2": 1.0, "t3": 1.0, "t4": 0.9, "t5": 1.0})
 
+    def test_skip_id_leaves_a_test_out_of_the_selection_and_the_filler(self):
+        """A caller that judged a test already (matt-flow: a sibling's test red before the work's change) runs the
+        rest without it: neither selected nor picked by the filler."""
+        self.commit("more.fake", "t1\nt2\nt3\nt4\nt5\n")
+        measured = {f"t{i}": 4.0 for i in range(2, 6)} | {"b1": 4.0}  # 4s each: in 10s two fit, a third must run
+        self.assertEqual(self.run_tests("run", FAKE_SECONDS=",".join(f"{k}={v}" for k, v in measured.items()))
+                         .returncode, 0)
+        self.commit("code.txt")
+        self.actuality({"b1": 1.0, "t2": 0.2, "t3": 0.1, "t4": 0.9, "t5": 0.3})
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--id", "fake:t1", "--id", "fake:t2", "--skip-id", "fake:t2", "--report", str(report))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran()[-1], "t1")
+        self.assertEqual(list(json.loads(report.read_text(encoding="utf-8"))), ["fake:t1"])
+        r = self.run_tests("run", "--id", "fake:t1", "--budget", "10", "--fill", "--skip-id", "fake:t3")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # t1 passed on this HEAD already: only the filler ran
+        self.assertEqual(sorted(self.ran()[-1].split()), ["t2", "t4", "t5"])  # t3, the lowest, was skipped
+
     def test_a_filler_test_the_window_kills_keeps_its_actuality(self):
         self.commit("more.fake", "t1\nt2\nt3\nt4\n")
         self.assertEqual(self.run_tests("run", FAKE_SECONDS="b1=10,t2=1,t3=1,t4=1").returncode, 0)  # b1 never fits

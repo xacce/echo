@@ -62,6 +62,8 @@ def parser() -> argparse.ArgumentParser:
             s.add_argument("--force", action="store_true")
             s.add_argument("--budget", type=_budget, help="seconds, or auto: sized by the selected tests")
             s.add_argument("--fill", action="store_true")
+            s.add_argument("--skip-id", dest="skips", action="append", default=[],
+                           help="leave this test out of the selection and the filler's pool")
             s.add_argument("--report", help="write the selected tests' results as JSON {ID: {result, seconds}}")
             s.add_argument("--parallel", type=int,
                            help="the most slots the run borrows, at most the setting (0: none); default: the setting")
@@ -182,8 +184,11 @@ def run(args, argv: list[str]) -> int:
     if args.cmd == "groups":
         return e.cmd_groups(c.tests, c.runs, args.all)
     if args.cmd == "run":
-        return e.cmd_run(c.tests, c.runs, args.force, args.budget,
-                         e.filler_pool(c.everything, c.tests, c.perma | set(e.marked_red()), by_speed=e.deep()) if args.fill else None,
+        skips = set(args.skips)
+        todo = [t for t in c.tests if t.id not in skips]
+        return e.cmd_run(todo, c.runs, args.force, args.budget,
+                         e.filler_pool(c.everything, todo, c.perma | set(e.marked_red()) | skips, by_speed=e.deep())
+                         if args.fill else None,
                          missing_ids=c.missing, report=args.report, parallel=args.parallel)
     return e.cmd_check(c.tests, c.runs, argv[1:])
 

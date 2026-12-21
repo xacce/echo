@@ -6,7 +6,7 @@
                             (NAME:GROUP, the test's own id when it has none) and its size, and its last run (result,
                             commit, time) in the journal: any commit, any branch of the clone
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
-  run   [SELECT] [--force] [--budget SECONDS] [--fill] [--report FILE] [--parallel N]
+  run   [SELECT] [--skip-id ID ...] [--force] [--budget SECONDS] [--fill] [--report FILE] [--parallel N]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
                             In a task's session (ECHO_TASK_SCOPE set: an agent at work) only --id: the tests the
                             agent fixes; the workflow runs the rest after it hands in.
@@ -17,6 +17,8 @@
                             too-slow bound, each group's preparation once and a minute (a caller that cannot know
                             the tests at the commit, e.g. ARC's explicit runs)
                             --fill (needs --budget): the time the budget has left after them goes to the filler
+                            --skip-id: leave this test out of the selection and the filler's pool (a caller that
+                            judged it already, e.g. a sibling's test red before a work's change)
                             --report: write every selected test's outcome as JSON {ID: {result, seconds}} (a
                             missing or skipped test is its own outcome, never passed)
   check [SELECT]            every selected test is classified and passed on HEAD (pr:before runs `check --task`);

@@ -40,7 +40,8 @@ def fake(api, argv):
 def callback(api, argv):
     import sys
     d = json.load(sys.stdin)
-    print(argv[0], d["task"]["fields"]["data"], d["request"]["results"])
+    print(argv[0], d["task"]["fields"]["data"], d["request"]["results"],
+          *(["error:", d["request"]["error"]] if d["request"].get("error") else []))
     return d["task"]["fields"]["data"].get("fail", 0)
 """
 
@@ -179,13 +180,17 @@ class ArcTests(TestCase):
                                       "fake:t3": {"result": "missing"},
                                       "fake:t4": {"result": "missing", "listed": False},
                                       "fake:t5": {"result": "timeout", "started": False},
-                                      "fake:t6": {"result": "timeout", "started": True}}), encoding="utf-8")
-        got = arc_.explicit_results(["fake:t1", "fake:t2", "fake:t3", "fake:t4", "fake:t5", "fake:t6", "fake:t7"], 1,
-                                    "", report)
+                                      "fake:t6": {"result": "timeout", "started": True},
+                                      "fake:t8": {"result": "timeout"}}), encoding="utf-8")
+        got = arc_.explicit_results(["fake:t1", "fake:t2", "fake:t3", "fake:t4", "fake:t5", "fake:t6", "fake:t7",
+                                     "fake:t8"], 1, "", report)
+        # the run's budget cut t5 and t6 (`started` either way): no verdict on them; t8 stopped at its own bound
         self.assertEqual(got, {"fake:t1": "passed", "fake:t2": "unknown", "fake:t3": "incomplete",
-                               "fake:t4": "missing", "fake:t5": "incomplete", "fake:t6": "timeout",
-                               "fake:t7": "unknown"})
-        self.assertEqual(arc_.explicit_results(["fake:t6"], 3, "over budget", report), {"fake:t6": "timeout"})
+                               "fake:t4": "missing", "fake:t5": "incomplete", "fake:t6": "incomplete",
+                               "fake:t7": "unknown", "fake:t8": "timeout"})
+        self.assertEqual(arc_.explicit_results(["fake:t6"], 3, "over budget", report), {"fake:t6": "incomplete"})
+        with self.assertRaisesRegex(arc_.ArcError, "without a timeout result"):
+            arc_.explicit_results(["fake:t8"], 3, "over budget", report)  # exit 3 needs the budget's cut
         plain = self.p.tmp / "plain.json"
         plain.write_text(json.dumps({"fake:t1": {"result": "passed"}}), encoding="utf-8")
         with self.assertRaisesRegex(arc_.ArcError, "without a timeout result"):
@@ -891,6 +896,29 @@ class ArcTests(TestCase):
         self.put(1, state="done", error="the run was lost 3 times")
         self.assertEqual(self.step("prepare", tid), {"wait": "ARC request 2 queued"})
         self.assertEqual(self.task(tid)["fields"]["request"], 2)
+
+    def test_a_request_that_keeps_failing_is_asked_again_a_bounded_number_of_times(self):
+        """A run that cannot run at the commit (its listing broke there) never loops: REQUESTS requests, then the
+        explicit task hands the failed comparison to its callback, any other task is blocked."""
+        for explicit, n in ((True, 0), (False, arc_.REQUESTS)):
+            tid = self.add_task(explicit=explicit)
+            for i in range(1, arc_.REQUESTS + 1):
+                self.step("prepare", tid)
+                self.put(n + i, state="done", error="the tests run wrote no report (exit 2): discovery broke")
+            got = self.step("prepare", tid)
+            self.assertEqual((self.task(tid)["fields"]["request"], self.task(tid)["fields"]["errors"]),
+                             (n + arc_.REQUESTS, arc_.REQUESTS - 1))
+            self.assertEqual(got["env"]["ECHO_ARC_REQUEST"], str(n + arc_.REQUESTS))  # no new request
+            self.step("finish", tid)
+            t = self.task(tid)
+            if explicit:
+                self.assertEqual(t["status"], "done")
+                result = next(s["text"] for s in t["sections"] if s["name"] == "result")
+                self.assertIn("go {'x': 1} {} error: the tests run wrote no report (exit 2): discovery broke", result)
+            else:
+                self.assertEqual(t["status"], "blocked")
+                self.assertIn("discovery broke", self.blocked_reason(tid))
+        self.assertEqual(len(arc_.numbers(self.api)), 2 * arc_.REQUESTS)
 
     def blocked_reason(self, tid: int) -> str:
         events = json.loads(self.echo("tasks", "log", str(tid), "--json"))

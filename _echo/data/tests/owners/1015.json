@@ -1,0 +1,12 @@
+{
+ "task": 1015,
+ "chain": "chain/matt-flow-plan-and-calls",
+ "areas": [],
+ "tests": [
+  "echo:matt-flow/test_mattflow.EchoInProcessTests.test_a_command_of_the_set_runs_in_process_with_the_client_s_answer",
+  "echo:matt-flow/test_mattflow.EchoInProcessTests.test_a_unit_missing_from_the_set_falls_back_to_the_client",
+  "echo:matt-flow/test_mattflow.EchoInProcessTests.test_errors_and_exit_codes_surface_as_by_the_client",
+  "echo:matt-flow/test_mattflow.EchoInProcessTests.test_the_call_gets_the_client_env_out_of_the_task_s_scope_and_restores_it",
+  "echo:matt-flow/test_mattflow.EchoInProcessTests.test_the_scope_is_the_slot_s_root_not_the_main_checkout"
+ ]
+}

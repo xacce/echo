@@ -311,12 +311,6 @@ def _clock(when):
     return when.astimezone(timezone.utc).strftime("%H:%M")
 
 
-def _short(text, limit=80):
-    text = str(text or "").strip().splitlines()
-    line = text[0].strip() if text else ""
-    return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
-
-
 def explain(facts, filters=None, unmatched=None):
     """A short why no candidate could take the call, for people reading a task or runner."""
     if not facts:
@@ -334,8 +328,7 @@ def explain(facts, filters=None, unmatched=None):
     for fact in facts:
         name, reasons = fact["name"], fact["reasons"]
         if "health" in reasons:
-            detail = _short(fact["problem"])
-            health.append(f"{name} ({detail})" if detail else name)
+            health.append(name)
         if "limit" in reasons:
             limits.append((name, fact["limit_at"]))
         if "busy" in reasons and fact["busy"]:

@@ -28,6 +28,8 @@ def _selection(s: argparse.ArgumentParser) -> None:
     s.add_argument("--allow-missing", action="store_true",
                    help="ids not listed are left out instead of an error (run reports them missing)")
     s.add_argument("--unmeasured", action="store_true")
+    s.add_argument("--no-marked", action="store_true",
+                   help="leave out every test marked red, even one named with --id")
     s.add_argument("--base", help="where the branch's own changes start (a PR's base); default: the dev branch")
 
 
@@ -174,7 +176,7 @@ def run(args, argv: list[str]) -> int:
             return e.cmd_owners_record(tests, args.task, args.chain, args.areas)
         return e.cmd_owners_base(tests)
     c = e.chosen(args.cmd, args.tag, args.nots, args.task, args.ids, args.unmeasured,
-                 allow_missing=args.allow_missing)
+                 allow_missing=args.allow_missing, no_marked=args.no_marked)
     if args.cmd == "list":
         return e.cmd_list(c.tests, c.runs, args.json, args.branch)
     if args.cmd == "groups":

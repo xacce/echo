@@ -275,9 +275,8 @@ class Runner:
 
     def branch_ref(self, branch: str) -> str:
         """The commit the workflow uses for the chain's branch: the refreshed origin tip when the clone has a
-        remote, except a local branch ahead of origin (local merge-dev commits) or when origin cannot be fetched
-        and a local branch exists; the local branch otherwise. Unavailable tips are refused, never a stale remote
-        tracking ref."""
+        remote, except a local branch ahead of origin (local merge-dev commits); the local branch when there is no
+        origin. An unavailable tip is refused, never a stale remote tracking ref."""
         if branch.startswith("-") or not self.api.git("check-ref-format", "--branch", branch, cwd=self.root,
                                                       check=False):
             raise ValueError(f"{branch!r} is not a branch name")
@@ -290,10 +289,8 @@ class Runner:
         try:
             self.api.git("fetch", "-q", "origin", branch, cwd=self.root)
         except self.api.EchoError as e:
-            if local:
-                return local
             error = (str(e).strip().splitlines() or ["fetch failed"])[0]
-            raise ValueError(f"the branch {branch} cannot be fetched from origin and has no local branch ({error})")
+            raise ValueError(f"the branch {branch} cannot be fetched from origin ({error})")
         origin = self.api.git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}",
                               cwd=self.root, check=False)
         if origin and local:

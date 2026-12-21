@@ -136,7 +136,7 @@ class SlotsTest(TestCase):
             "def sync(api, payload):\n"
             "    return {'fragments':\n"
             "            [{'path': f, 'marker': 'agents', 'text': LINE} for f in ('CLAUDE.md', 'AGENTS.md')] +\n"
-            "            [{'path': f, 'json': ['hooks', 'SessionStart'], 'value': [GROUP]}\n"
+            "            [{'path': f, 'json': ['hooks', 'SessionStart'], 'value': GROUP}\n"
             "             for f in ('.claude/settings.local.json', '.codex/hooks.json')]}\n",
             encoding="utf-8", newline="\n")
         codex = p.root / ".codex"

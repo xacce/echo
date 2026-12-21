@@ -16,7 +16,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import build, sets, trees
@@ -24,6 +26,79 @@ from .host import remove_tree
 from . import units as units_
 
 CLIENT = Path(__file__).resolve().parent / "client.py"
+TEMP_PREFIX = "echo-test-"  # every testkit temporary root; sweep_temp_dirs removes only these
+LEGACY_TESTS_PREFIX = "echo-tests-"  # bundles/tests fixtures made before testkit.temp_root
+TEMP_MAX_AGE = 24 * 60 * 60  # a day: old enough that no run still owns it
+
+
+def temp_root() -> Path:
+    """A new temporary directory for a test fixture. Its name marks it as testkit's, so an old one left by a
+    killed run is removed by sweep_temp_dirs; remove it with remove_tree when the test ends."""
+    return Path(tempfile.mkdtemp(prefix=TEMP_PREFIX))
+
+
+def cleanup_temp_root(path: Path) -> None:
+    """Remove a fixture's temporary root at teardown. A file another process still holds is left for a later
+    sweep_temp_dirs instead of failing the test."""
+    try:
+        remove_tree(path)
+    except OSError:
+        pass
+
+
+def _rename_legacy_root(path: Path) -> Path:
+    """Move a verified stale legacy fixture root under testkit's prefix before deleting it, so a partial deletion
+    stays recognizable to the next sweep."""
+    for n in range(10):
+        target = path.with_name(f"{TEMP_PREFIX}legacy-{os.getpid()}-{time.time_ns()}-{n}")
+        if target.exists():
+            continue
+        try:
+            os.rename(path, target)
+        except FileExistsError:
+            continue
+        return target
+    raise OSError(f"no free name to claim legacy root {path}")
+
+
+def sweep_temp_dirs(root: Path | None = None, max_age: float = TEMP_MAX_AGE) -> int:
+    """Remove testkit's temporary roots older than `max_age` seconds from a previous run. Only directories named
+    with TEMP_PREFIX, and legacy bundles/tests fixture directories with the old prefix and its clone layout, are
+    touched: a fresh directory of a concurrent run and anything else are left alone. Returns how many were removed."""
+    base = Path(root) if root is not None else Path(tempfile.gettempdir())
+    cutoff = time.time() - max_age
+    removed = 0
+    try:
+        with os.scandir(base) as it:
+            entries = list(it)
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith((TEMP_PREFIX, LEGACY_TESTS_PREFIX)):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            stat = entry.stat(follow_symlinks=False)
+            if stat.st_mtime >= cutoff:
+                continue
+            path = Path(entry.path)
+            if entry.name.startswith(LEGACY_TESTS_PREFIX):
+                if not ((path / "origin.git").is_dir() and (path / "project").is_dir()):
+                    continue
+                path = _rename_legacy_root(path)
+        except OSError:
+            continue
+        try:
+            remove_tree(path)
+        except OSError:
+            try:
+                os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))  # keep a partial deletion retryable
+            except OSError:
+                pass
+            continue
+        removed += 1
+    return removed
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -41,6 +116,49 @@ def under_test() -> tuple[dict, Path]:
     return json.loads(Path(s).read_text(encoding="utf-8")), Path(b)
 
 
+def _windows_set_env(name: str, value: str | None) -> None:
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.SetEnvironmentVariableW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+    kernel.SetEnvironmentVariableW.restype = wintypes.BOOL
+    if not kernel.SetEnvironmentVariableW(name, value):
+        err = ctypes.get_last_error()
+        if value is None and err == 203:  # ERROR_ENVVAR_NOT_FOUND
+            return
+        raise ctypes.WinError(err)
+
+
+def _set_env(name: str, value: str | None) -> None:
+    if value is None:
+        os.environ.pop(name, None)
+        if os.name == "nt":
+            # os.environ.pop leaves a native variable that SetEnvironmentVariableW created for an empty value.
+            _windows_set_env(name, None)
+        return
+    os.environ[name] = value
+    if value == "" and os.name == "nt":
+        # os.environ[name] = "" leaves the key in Python's mapping but removes it from the Windows process environment;
+        # an empty inherited process variable (GIT_CONFIG_VALUE_0) must stay there for child git processes.
+        _windows_set_env(name, "")
+
+
+@contextmanager
+def environ(changes: dict[str, str | None]):
+    """Set the named environment variables (`None`: unset them) for the block, and on exit restore only those names.
+
+    Never clear and refill os.environ: on Windows that drops a variable whose value is empty, and every later git in
+    the process fails."""
+    saved = {k: os.environ.get(k) for k in changes}
+    try:
+        for k, v in changes.items():
+            _set_env(k, v)
+        yield
+    finally:
+        for k, v in saved.items():
+            _set_env(k, v)
+
+
 class Project:
     """A temporary ECHO_HOME + git project on the set under test (or only `units` of it and what they require)."""
 
@@ -50,7 +168,7 @@ class Project:
         directories built into the project's store and added to its set (fixture units); `local`: the project's
         unit.json beyond its name; `files`: more files of the project, committed with it; `under`: (a set, the store
         layout of its artifacts) in place of the set under test (`echo release` checks its artifacts so)."""
-        self.tmp = Path(tempfile.mkdtemp(prefix="echo-test-"))
+        self.tmp = temp_root()
         self.home = self.tmp / "home"
         self.root = self.tmp / "project"
         doc, builds = under or under_test()
@@ -139,7 +257,7 @@ class Project:
     def close(self) -> None:
         for rt in self._runtimes:
             rt.close()
-        remove_tree(self.tmp)
+        cleanup_temp_root(self.tmp)
 
 
 # A stand-in agent (a unit command): `stand_in` puts the script
@@ -255,6 +373,12 @@ def _stub(name: str, entry: dict, builds: Path):
 
 
 class TestCase(unittest.TestCase):
+    def temp_root(self) -> Path:
+        """A temporary root for this test, removed with remove_tree when it ends."""
+        d = temp_root()
+        self.addCleanup(cleanup_temp_root, d)
+        return d
+
     def project(self, **kw) -> Project:
         p = Project(**kw)
         self.addCleanup(p.close)

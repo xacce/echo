@@ -7,16 +7,13 @@ import shutil
 import socket
 import sys
 import subprocess
-import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
-from unittest import mock
 from urllib.parse import quote
 
-from echo.host import remove_tree
-from echo.testkit import TestCase, module
+from echo.testkit import TestCase, environ, module
 
 server = module("studio.server")
 beacon = module("studio.beacon")
@@ -69,8 +66,7 @@ class StudioServerTests(TestCase):
     """The server in this process, on a free port, its database in the machine store of a temporary ECHO_HOME."""
 
     def setUp(self):
-        tmp = Path(tempfile.mkdtemp(prefix="echo-studio-"))
-        self.addCleanup(remove_tree, tmp)
+        tmp = self.temp_root()
         u = tmp / "tasks"
         (u / "src").mkdir(parents=True)
         (u / "unit.json").write_text(json.dumps(TASKS), encoding="utf-8")
@@ -79,9 +75,7 @@ class StudioServerTests(TestCase):
         self.port = free_port()
         machine(self.p, port=self.port, autostart=False)
         self.api = self.p.api("studio")
-        env = mock.patch.dict(os.environ, {"ECHO_HOME": str(self.p.home), "ECHO_LEAK": "1"})
-        env.start()
-        self.addCleanup(env.stop)
+        self.enterContext(environ({"ECHO_HOME": str(self.p.home), "ECHO_LEAK": "1"}))
         t = threading.Thread(target=server.serve, args=(self.api,), daemon=True)
         t.start()
         self.addCleanup(lambda: (request(self.port, "POST", "/api/exit", {}), t.join(5)))
@@ -128,7 +122,7 @@ class StudioServerTests(TestCase):
         d = request(self.port, "GET", "/api/tasks" + q)[1]
         self.assertEqual(d["tasks"], [{"id": 1, "argv": ["--json"], "leaked": False}])
         self.assertEqual(d["statuses"], {"statuses": ["draft", "done"]})
-        with mock.patch.dict(os.environ, {"ECHO_BUILD": str(self.p.tmp / "not-a-set")}):
+        with environ({"ECHO_BUILD": str(self.p.tmp / "not-a-set")}):
             self.assertEqual(request(self.port, "GET", "/api/tasks/log" + q + "&id=2")[1],
                              [{"event": "created", "task": "2"}])
         self.assertIn("no task 9", request(self.port, "GET", "/api/tasks/log" + q + "&id=9")[1]["error"])

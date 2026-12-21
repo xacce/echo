@@ -1,0 +1,29 @@
+{
+ "task": 1040,
+ "chain": "chain/test-harness",
+ "areas": [],
+ "tests": [
+  "echo:core/test_testing.TestingTests.test_a_run_sizes_its_processes_by_the_machine_and_borrowed_slots",
+  "echo:core/test_testing.TestingTests.test_jobs_share_the_cores_over_the_slots_a_run_is_split_over",
+  "echo:core/test_testing.TestingTests.test_list_names_each_test_by_its_unit_with_its_group",
+  "echo:core/test_testing.TestingTests.test_run_writes_the_adapters_report",
+  "echo:core/test_testing.TestingTests.test_the_command_runs_the_same_tests_and_fails_on_one",
+  "echo:tests-python/alone",
+  "echo:tests-python/test_adapter.CounterReadsTests.test_the_adapter_leaves_sys_path_alone",
+  "echo:tests-python/test_adapter.CounterReadsTests.test_two_reads_per_test",
+  "echo:tests-python/test_adapter.JobsTests.test_an_explicit_jobs_setting_is_the_override",
+  "echo:tests-python/test_adapter.JobsTests.test_jobs_share_the_cores_over_the_slots_and_this_folder",
+  "echo:tests-python/test_adapter.JobsTests.test_the_run_uses_the_sized_jobs",
+  "echo:tests-python/test_adapter.ParseTests.test_assigned_name_drops_an_inherited_test",
+  "echo:tests-python/test_adapter.ParseTests.test_tests_groups_and_tags",
+  "echo:tests-python/test_adapter.RunTests.test_a_bad_setting_is_refused",
+  "echo:tests-python/test_adapter.RunTests.test_a_group_runs_its_tests_in_the_order_given",
+  "echo:tests-python/test_adapter.RunTests.test_a_test_over_the_hang_bound_is_stopped_as_timeout_and_its_group_goes_on",
+  "echo:tests-python/test_adapter.RunTests.test_list_and_run",
+  "echo:tests-python/test_adapter.RunTests.test_tests_answers_for_the_contract",
+  "echo:tests-python/test_adapter.RunTests.test_the_wall_time_of_a_group_holds_its_setup_apart_from_its_tests",
+  "echo:tests-python/test_adapter.RunTests.test_with_a_process_per_test_no_test_has_a_group",
+  "echo:tests/test_engine.AdapterCallTests.test_a_call_tells_the_adapter_how_many_slots_the_run_borrowed",
+  "echo:tests/test_engine.GroupTests.test_a_split_run_tells_each_adapter_part_how_many_slots_it_borrowed"
+ ]
+}

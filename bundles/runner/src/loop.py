@@ -224,11 +224,15 @@ class Runner:
             return None
         branch = branch.strip()
         try:
-            build_doc = json.loads(Path(build).read_text(encoding="utf-8"))
-            build_api = _apis(build_doc, "the chain's set")
-            release = (build_doc.get("core") or {}).get("from") or str(build)
-        except (OSError, ValueError, TypeError, AttributeError) as e:
+            text = Path(build).read_text(encoding="utf-8")
+        except OSError as e:
             return self.not_checked(tid, f"the chain's set cannot be read: {e}")
+        try:
+            build_doc = json.loads(text)
+            build_api = _apis(build_doc, f"the chain's set {build}")
+            release = (build_doc.get("core") or {}).get("from") or str(build)
+        except (ValueError, TypeError, AttributeError) as e:
+            return self.not_checked(tid, str(e))
         try:
             if branch.startswith("-") or not self.api.git("check-ref-format", "--branch", branch, cwd=self.root,
                                                           check=False):
@@ -241,7 +245,11 @@ class Runner:
                 text = self.api.git("show", f"{ref}:_echo/client/echo.pin", cwd=self.root)
             except self.api.EchoError as e:
                 raise ValueError(f"the branch {branch} has no readable _echo/client/echo.pin ({e})") from None
-            pin_api = _apis(json.loads(text), f"_echo/client/echo.pin on {branch}")
+            try:
+                pin_doc = json.loads(text)
+            except ValueError as e:
+                raise ValueError(f"_echo/client/echo.pin on {branch} is not valid JSON: {e}") from None
+            pin_api = _apis(pin_doc, f"_echo/client/echo.pin on {branch}")
         except (ValueError, self.api.EchoError) as e:
             return self.not_checked(tid, str(e))
         self.unchecked.pop(tid, None)

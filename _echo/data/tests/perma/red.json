@@ -9,6 +9,6 @@
  },
  "echo:tests/test_runs.RunTests.test_psutil_missing_is_reported_only_with_load_accounting_on": {
   "since": "fcbe8e44df7c77476cdaa78478a7771b690a8d05",
-  "why": "failed at a162289251, before the change of #1076 (ARC #1091)"
+  "why": "failed at a162289251, before the change of #1076 (ARC #1091) and failed at c2c3ecd5d6, before the change of #1070 (ARC #1093, since 5dc8ba438c95e8404d3d7ef7dca196a148539b64)"
  }
 }

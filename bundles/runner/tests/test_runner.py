@@ -653,6 +653,30 @@ if step == "finish":
         self.stop(p)
         self.assertEqual([x["task"] for x in self.calls()], [2, 1])
 
+    def test_a_task_held_by_a_full_instance_shows_the_instance_and_its_limit(self):
+        self.configure(threads=2, poll_seconds=0.05, wait_seconds=5)
+        settings = self.p.home / "settings.json"
+        doc = json.loads(settings.read_text(encoding="utf-8"))
+        doc["agents"]["instances"]["stand"]["max_parallel"] = 1
+        settings.write_text(json.dumps(doc), encoding="utf-8")
+        self.add("A", "--field", "mode=silent")
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: len(self.calls()) == 1, "the first session")
+        self.add("B")
+        self.tasks("release", "2")
+        self.wait(lambda: "waiting" in self.events_now(2), "the second task's wait")
+        why = next(e["why"] for e in json.loads(self.echo("runner", "log", "--task", "2", "--json").stdout)
+                   if e["event"] == "waiting")
+        self.assertIn("busy: stand 1/1 (max_parallel)", why)
+        self.assertIn("busy: stand 1/1 (max_parallel)", self.echo("tasks", "status").stdout)
+        self.assertEqual(self.status()["waiting"]["2"], "busy: stand 1/1 (max_parallel)")
+        self.assertIn("busy: stand 1/1 (max_parallel)", self.echo("runner", "status").stdout)
+        self.tasks("move", "2", "dropped", "--reason", "no longer needed")
+        self.assertNotIn("2", self.status()["waiting"])
+        self.assertNotIn("busy: stand 1/1 (max_parallel)", self.echo("runner", "status").stdout)
+        self.stop(p)
+
     def test_recovery_respects_each_client_deadline_and_preserves_preparation(self):
         r = self.runner(threads=2, wait_seconds=60)
         reset = datetime(2030, 1, 1, tzinfo=timezone.utc).timestamp()

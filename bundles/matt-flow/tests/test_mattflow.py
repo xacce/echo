@@ -768,8 +768,8 @@ class GroupNoteTests(TestCase):
         self.answer.stdout = "fake:g1: 3.0s wall, 1.0s in its 2 tests, 2.0s overhead\n"
         self.note()
         (args, kwargs), = self.asked
-        self.assertEqual(args, ("tests", "groups", "--task"))  # the groups of the work's own tests only
-        self.assertEqual((kwargs["cwd"], kwargs["env"]), (Path("slot"), {"ECHO_PR_BASE": "origin/chain/x"}))
+        self.assertEqual(args, ("tests", "groups", "--task", "--base", "origin/chain/x"))  # the work's own tests only
+        self.assertEqual(kwargs["cwd"], Path("slot"))
         (call,) = self.calls
         self.assertEqual(call[:3], ("section", "7", "group cost"))
         self.assertIn("A note, not a failure", call[3])
@@ -837,7 +837,7 @@ class TestsStepTests(TestCase):
         self.step(0, 0)
         self.assertEqual(self.suites, [
             (("--task",), {"base": "origin/chain/x", "budget": 300.0, "never": (), "whole": True}),  # every speed
-            (("--not", "slow", "--not", "very-slow"),  # FAST: the rest; nothing added by the files it edited
+            (("--no-marked", "--not", "slow", "--not", "very-slow"),  # FAST: the rest, no marks; nothing added by the files it edited
              {"base": "origin/chain/x", "budget": 300.0, "never": (), "whole": True})])
         self.assertEqual((self.backs, len(self.prs), self.accepted), ([], 1, [7]))
 
@@ -860,7 +860,8 @@ class TestsStepTests(TestCase):
         self.work["fields"]["tests_pick"] = ["fake:b1", "fake:b2"]
         self.suites, self.backs = [], []
         self.step(0, 0)
-        self.assertEqual(self.suites[1], (("--id", "fake:b1", "--id", "fake:b2"), {"budget": 180.0, "whole": True}))
+        self.assertEqual(self.suites[1], (("--no-marked", "--id", "fake:b1", "--id", "fake:b2"),
+                                           {"budget": 180.0, "whole": True}))
         self.assertEqual(self.backs, [])
 
     def test_other_tests_red_go_to_an_arc_task_with_an_arc_unit(self):
@@ -1719,9 +1720,10 @@ class ChainEndTests(TestCase):
     def test_the_chain_s_fast_and_medium_tests_run_within_the_budget(self):
         self.finish()
         (args, kwargs), (fill, fill_kwargs) = self.runs
-        self.assertEqual(args, ("tests", "run", "--task", "--budget", "600"))  # no settings: 10 minutes
-        # neither slow nor very-slow at hand-in; --task against the dev branch, named; the filler the same
-        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "slow,very-slow", "ECHO_PR_BASE": "develop"})
+        self.assertEqual(args, ("tests", "run", "--task", "--base", "develop", "--budget", "600"))
+        # no settings: 10 minutes; neither slow nor very-slow at hand-in; --task against the dev branch, named;
+        # the filler the same
+        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "slow,very-slow"})
         self.assertEqual((fill[:3], fill[-1], fill_kwargs["env"]), (args[:3], "--fill", kwargs["env"]))
         self.assertLessEqual(float(fill[fill.index("--budget") + 1]), 600)
         self.assertEqual(self.prs, [("slow", "very-slow")])  # the PR's check skips what never ran here
@@ -1821,8 +1823,8 @@ class ChainEndTests(TestCase):
         self.answers = [(1, self.SLOW + spent), (0, "1 passed or skipped, 0 failed or not run\n")]
         self.finish()
         (first, _), (again, _), (fill, _) = self.runs
-        self.assertEqual(first[3:5], ("--budget", "600"))
-        self.assertEqual(again[2:], ("--id", "py:a.T.test_z", "--budget", "500"))
+        self.assertEqual(first[3:7], ("--base", "develop", "--budget", "600"))
+        self.assertEqual(again[2:], ("--id", "py:a.T.test_z", "--base", "develop", "--budget", "500"))
         self.assertLessEqual(float(fill[fill.index("--budget") + 1]), 500)
         self.assertGreater(float(fill[fill.index("--budget") + 1]), 499)  # this test's wall time is no clean time
 
@@ -3270,8 +3272,8 @@ class TestsRefreshTests(TestCase):
         self.answers = [(0, self.FILLER)]
         self.refresh.run_refresh(12)
         args, kwargs = self.filler_run()
-        self.assertEqual(args, ("tests", "run", "--task", "--budget", "600", "--fill"))  # nothing its own: filler only
-        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "very-slow", "ECHO_PR_BASE": "origin/develop"})
+        self.assertEqual(args, ("tests", "run", "--task", "--base", "origin/develop", "--budget", "600", "--fill"))
+        self.assertEqual(kwargs["env"], {"ECHO_TESTS_NOT": "very-slow"})
         self.assertEqual(Path(kwargs["cwd"]), Path("slot12"))
         self.assertIn(("fetch", "-q", "origin", "develop"), self.gits)
         self.assertIn(("merge", "-q", "--ff-only", "origin/develop"), self.gits)  # a slot kept from an earlier try
@@ -3280,7 +3282,9 @@ class TestsRefreshTests(TestCase):
         self.flow.settings = lambda: {"budget_refresh": 90}
         self.answers = [(0, self.FILLER)]
         self.refresh.run_refresh(12)
-        self.assertEqual(self.filler_run()[0][3:5], ("--budget", "90"))
+        args = self.filler_run()[0]
+        self.assertEqual((args[args.index("--base") + 1], args[args.index("--budget") + 1]),
+                         ("origin/develop", "90"))
 
     def test_each_failure_becomes_a_draft_fix_task_with_no_chain(self):
         self.answers = [(0, self.FILLER)]

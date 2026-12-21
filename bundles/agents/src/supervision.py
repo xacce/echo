@@ -560,9 +560,11 @@ class Supervisor:
         answer = self.channel.send("finish", key=self.key, kind=kind, observed=observed, success=done,
                                    archive=transfer.archive if checkpoint else None)
         if self.confirmed:
+            self.call.set_source(answer)
             self.call.wait_until = answer["source_free_at"]
         else:
-            self.call.wait_until = self.call.earliest_wait(answer["source_free_at"])
+            self.call.add_source(answer)
+            self.call.earliest_wait(answer["source_free_at"])
         return kind, success
 
     def restart(self, job, reason):

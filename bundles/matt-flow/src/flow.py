@@ -235,7 +235,6 @@ MERGE_RETRY = 60.0  # seconds, times the attempts so far: a merge-dev finish tri
 SHORT_TTL = "5m"  # one-prompt tasks: the cache is not read again an hour later
 KEEP = {slots.KEEP_ENV: "1"}  # the work's slot stays until its owner check accepts it
 LAND_BODY = "Push {chain} and merge its PR into the dev branch (a merge commit)."  # the land task's body
-ALL_TAKEN = re.compile(r"all slots.* are taken")  # slots' refusal when no slot is free: wait
 
 
 class FlowError(Exception):
@@ -528,7 +527,8 @@ def merge_slot_name(chain: str) -> str:
 
 
 def slot_for(task_name: str, branch: str, base: str) -> Path | str:
-    """The folder holding `branch` (reserving a slot when none does); a str says why to wait."""
+    """The folder holding `branch` (reserving a slot when none does); a str says why to wait: slots' line naming
+    each slot (who holds it; an unprepared one's reason and next try), the runner's wait reason."""
     clear_left_syncs()  # a dropped sync's folder would hold the chain's branch for the chain's next steps
     path = worktree_of(branch)
     if path:
@@ -536,8 +536,9 @@ def slot_for(task_name: str, branch: str, base: str) -> Path | str:
     r = echo("pr", "start", task_name, "--branch", branch, "--base", base, check=False)
     if r.returncode != 0:
         text = (r.stdout + r.stderr).strip()
-        if ALL_TAKEN.search(text):
-            return "all slots are taken"
+        why = slots.wait_reason(text)
+        if why:
+            return why
         raise FlowError(text)
     path = worktree_of(branch)
     if path is None:

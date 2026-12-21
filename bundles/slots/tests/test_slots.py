@@ -1,9 +1,11 @@
-"""slots: reserve and borrow by tag, pr:start and pr:after, the commit guard, the slots points, the guard's lock."""
+"""slots: reserve and borrow by tag, pr:start and pr:after, the commit guard, the slots points, the guard's lock, a
+refused preparation's record and pause."""
 import json
 import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from echo.host import remove_tree
@@ -25,7 +27,7 @@ HOOK = {"name": "hook", "description": "the project's slot steps.", "api": 1, "r
                     "slots:reserved": [{"id": "reserved", "run": "hook:reserved"}],
                     "slots:released": [{"id": "released", "run": "hook:released"}],
                     "slots:note": [{"id": "note", "run": "hook:note"}]}}
-HOOK_PY = """import json, os
+HOOK_PY = """import json, os, subprocess
 from pathlib import Path
 from echo_ext.slots import state
 
@@ -39,6 +41,10 @@ def _log(api, point, p):
 
 
 def created(api, p):
+    if os.environ.get("SLOT_HEAD"):  # where the slot stands while it is prepared
+        def git(*a):
+            return subprocess.run(["git", "-C", p["path"], *a], capture_output=True, text=True).stdout.strip()
+        p = {**p, "head": git("symbolic-ref", "-q", "--short", "HEAD") or git("rev-parse", "HEAD")}
     _log(api, "created", p)
 
 
@@ -115,6 +121,21 @@ class SlotsTest(TestCase):
 
     def holder(self, p, n: int) -> Path:
         return Path(p.git("rev-parse", "--path-format=absolute", "--git-common-dir")) / f"echo/data/slots/slots/{n}.json"
+
+    def refusals(self, p, n: int) -> Path:
+        return self.holder(p, n).with_name(f"{n}.refused.json")
+
+    def refusal(self, p, n: int) -> dict:
+        return json.loads(self.refusals(p, n).read_text(encoding="utf-8"))
+
+    def pause_over(self, p, n: int) -> None:
+        """The slot's pause, over: its record's next try moved to the past (a fixture's clock)."""
+        r = self.refusal(p, n)
+        r["next"] = (datetime.fromisoformat(r["next"]) - timedelta(hours=2)).isoformat()
+        self.refusals(p, n).write_text(json.dumps(r), encoding="utf-8")
+
+    def created_count(self) -> int:
+        return sum(e["point"] == "created" for e in self.log())
 
     def lock(self, p, n: int):
         state = module("slots.state")
@@ -305,18 +326,88 @@ class SlotsTest(TestCase):
         p = self.proj()
         r = self.slots_cmd(p, "reserve", "t1", SLOT_FAIL="created")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("no slot can take the task, none is taken (waiting will not help)", r.stderr)
-        self.assertNotIn("are taken", r.stderr)  # matt-flow would wait on it forever
-        self.assertIn("slot 1 is not prepared, slots:created refused", r.stderr)
-        self.assertIn("slot 2 is not prepared", r.stderr)
+        first = r.stderr.splitlines()[0]
+        self.assertTrue(first.startswith("echo: no slot is free now, the task waits: slot 1 is not prepared "
+                                         "(hook:created: failed on purpose; 1 attempt, the last at "), first)
+        self.assertIn("; slot 2 is not prepared (hook:created: failed on purpose; 1 attempt", first)
+        self.assertEqual(module("slots.slots").wait_reason(r.stderr), first[len("echo: "):])  # the runner's reason
         self.assertTrue((self.slots / "1").is_dir())  # never deleted
-        self.assertIn("slot 1: free, not prepared", self.slots_cmd(p, "status").stdout)
-        self.assertEqual(self.slots_cmd(p, "init", SLOT_FAIL="created").returncode, 1)
+        self.assertIn("slot 1: free, not prepared (hook:created: failed on purpose; 1 attempt, the last at ",
+                      self.slots_cmd(p, "status").stdout)
+        self.assertEqual(self.slots_cmd(p, "init", SLOT_FAIL="created").returncode, 1)  # by hand: at once
+        self.assertEqual(self.refusal(p, 1)["attempts"], 2)
         r = self.slots_cmd(p, "prepare", "--slot", "2")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "slot 2: prepared"), r.stderr)
-        self.assertIn("reserved slot 1 for t1", self.slots_cmd(p, "reserve", "t1").stdout)  # prepared on the way
-        self.assertIn("slot 2: free  ", self.slots_cmd(p, "status").stdout)
-        self.assertIn("slot 1: reserved, skipped\nslot 2: prepared", self.slots_cmd(p, "prepare").stdout)
+        self.assertFalse(self.refusals(p, 2).exists())  # a success clears the record
+        self.assertIn("reserved slot 2 for t1", self.slots_cmd(p, "reserve", "t1").stdout)  # 1 waits out its pause
+        self.assertIn("slot 1: free, not prepared (hook:created: failed on purpose; 2 attempts",
+                      self.slots_cmd(p, "status").stdout)
+        r = self.slots_cmd(p, "reserve", "t2")
+        self.assertIn("no slot is free now, the task waits: slot 1 is not prepared", r.stderr)
+        self.assertIn("; slot 2 is taken by t1", r.stderr)
+        self.assertIn("slot 1: prepared\nslot 2: reserved, skipped", self.slots_cmd(p, "prepare").stdout)
+        self.assertFalse(self.refusals(p, 1).exists())
+        self.assertIn("slot 1: free  ", self.slots_cmd(p, "status").stdout)
+
+    def test_a_refused_preparation_is_tried_again_once_per_pause(self):
+        """5 min after the first refusal, doubling: every reserve before that leaves the slot without asking again."""
+        p = self.proj(slots={"count": 1})
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1", SLOT_FAIL="created").returncode, 1)
+        r = self.refusal(p, 1)
+        self.assertEqual((r["attempts"], r["reason"]), (1, "hook:created: failed on purpose"))
+        took = datetime.fromisoformat(r["next"]) - datetime.fromisoformat(r["time"])
+        self.assertEqual(took, timedelta(minutes=5))
+        for task in ("t1", "t2"):  # the pause is not over: no second attempt, whoever asks
+            r = self.slots_cmd(p, "reserve", task)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(f"next try at {self.refusal(p, 1)['next']}", r.stderr)
+        self.assertEqual(self.created_count(), 1)
+
+        self.pause_over(p, 1)
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1", SLOT_FAIL="created").returncode, 1)
+        r = self.refusal(p, 1)
+        self.assertEqual(r["attempts"], 2)
+        self.assertEqual(datetime.fromisoformat(r["next"]) - datetime.fromisoformat(r["time"]), timedelta(minutes=10))
+        self.assertEqual(self.created_count(), 2)
+
+        self.pause_over(p, 1)
+        r = self.slots_cmd(p, "reserve", "t1")
+        self.assertIn("reserved slot 1 for t1", r.stdout, r.stderr)
+        self.assertFalse(self.refusals(p, 1).exists())
+        self.assertEqual(self.created_count(), 3)
+
+    def test_the_pause_doubles_up_to_an_hour(self):
+        slots = module("slots.slots")
+        self.assertEqual([slots.pause(k) // timedelta(minutes=1) for k in range(1, 7)], [5, 10, 20, 40, 60, 60])
+
+    def test_preparation_runs_at_the_base_before_the_task_branch(self):
+        """A refusal leaves no task branch to roll back: the slot is prepared detached at the base, then moved."""
+        p = self.proj(slots={"count": 1})
+        base = out(p.root, "rev-parse", "origin/main")
+        r = self.slots_cmd(p, "reserve", "t1", SLOT_FAIL="created", SLOT_HEAD="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.log()[-1]["head"], base)
+        self.assertEqual(out(self.slots / "1", "branch", "--list", "task/t1"), "")
+        self.pause_over(p, 1)
+        r = self.slots_cmd(p, "reserve", "t1", SLOT_HEAD="1")
+        self.assertIn("reserved slot 1 for t1", r.stdout, r.stderr)
+        created, reserved = self.log()[-2:]
+        self.assertEqual((created["point"], created["head"]), ("created", base))
+        self.assertEqual(reserved["point"], "reserved")
+        self.assertEqual(out(self.slots / "1", "branch", "--show-current"), "task/t1")
+
+    def test_a_dirty_slot_is_no_reason_to_wait(self):
+        p = self.proj(slots={"count": 1})
+        self.assertEqual(self.slots_cmd(p, "init").returncode, 0)
+        slot = self.slots / "1"
+        tracked = out(slot, "ls-files").splitlines()[0]
+        (slot / tracked).write_text("changed by hand\n", encoding="utf-8")
+        r = self.slots_cmd(p, "reserve", "t1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no slot can take the task, none is taken (waiting will not help): slot 1 has uncommitted "
+                      "changes", r.stderr)
+        self.assertIsNone(module("slots.slots").wait_reason(r.stderr))
+        self.assertFalse(self.refusals(p, 1).exists())  # no preparation was tried
 
     def park_without_echo(self, p, n: int) -> str:
         """Slot n made and left free at a commit with no _echo/client (as echo 1's commits are) -> that commit."""

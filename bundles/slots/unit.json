@@ -1,14 +1,14 @@
 {
  "name": "slots",
  "description": "Tasks that change files work in reserved worktree slots of the clone; a PR frees the slot. Tags say who may take a slot: Work (the tasks') and others (ARC).",
- "api": 3,
+ "api": 4,
  "requires": {"base": ">=1", "catalog": ">=1", "pr": ">=1"},
  "exports": {"modules": ["state", "slots"]},
  "commands": {"init": "cli:init", "status": "cli:status", "prepare": "cli:prepare", "reserve": "cli:reserve",
               "release": "cli:release"},
  "points": {
   "created": {"mode": "veto", "collect": true,
-              "description": "A slot's worktree was made (or a worktree is prepared like one: slot null): the project's preparation of it, in `path`. A refusal leaves it unprepared; no task gets it until a later reserve, init or prepare passes.",
+              "description": "A slot's worktree was made (or a worktree is prepared like one: slot null): the project's preparation of it, in `path`. It runs on the slot's own detached checkout at the base, before the slot moves to a task's branch. A refusal leaves it unprepared, recorded on the slot (`status` shows why); no task gets it until a later init, prepare or reserve passes; reserve tries it again only after a pause (5 min after the first refusal, doubling, at most 1 h).",
               "schema": {"type": "object", "required": ["slot", "path", "main"],
                          "properties": {"slot": {"type": ["integer", "null"]}, "path": {"type": "string"},
                                         "main": {"type": "string"}}}},

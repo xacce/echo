@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
@@ -660,6 +660,15 @@ def start(inst, model, call):
         with channel.lease(answer["key"]):
             yield tuple(answer["chosen"]), channel, answer["key"]
 
+    def decide_call(self, api, job, name):
+        info = {"call": name, "session": name, "task": 7, "unit": None,
+                "project": str(api.project.common_dir)}
+        channel = client.Channel(api, info)
+        log = str(self.p.root / (name + ".log"))
+        channel.event("call", config={"log": log})
+        _, answer = client.decide(channel, dict(job, log=log))
+        return channel, answer
+
     def test_dead_socket_with_live_pid_cannot_discard_offline_preparation(self):
         api = self.configure({"one": self.instance("one", .8)})
         pid = os.getpid()
@@ -1141,7 +1150,7 @@ while not Path('release').exists():
     time.sleep(.025)
 Path('ended').touch()
 """)
-        one = {"type": "script", "command": cmd, "home": str(self.p.home), "tags": ["first"]}
+        one = {"type": "script", "command": cmd, "home": str(self.p.home), "tags": ["first"], "max_parallel": 1}
         api = self.configure({"one": one, "two": dict(one, tags=["second"])}, {})
         config = {"prompt_file": self.prompt, "log": str(self.p.root / "shared.log"), "agent_tags": ["first"],
                   "timeout": 12}
@@ -1256,7 +1265,8 @@ Path('wrapper.pid').write_text(str(os.getpid()))
 subprocess.Popen([sys.executable, 'descendant.py'], stdin=subprocess.DEVNULL,
                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 """)
-        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home)}}, {})
+        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home),
+                                      "max_parallel": 1}}, {})
         job = {"prompt_file": self.prompt, "timeout": 12}
         proc = subprocess.Popen(api.command("agents", "call", ["--config", str(self.p.write("job", json.dumps(job)))]),
                                 cwd=self.p.root, env=api.env(), stdout=subprocess.DEVNULL)
@@ -1294,7 +1304,8 @@ Path('running').touch()
 while not Path('release').exists():
     time.sleep(.025)
 """)
-        api = self.configure({"one": {"type": "script", "command": cmd, "home": str(self.p.home)}}, {})
+        api = self.configure({"one": {"type": "script", "command": cmd, "home": str(self.p.home),
+                                      "max_parallel": 1}}, {})
         config = {"prompt_file": self.prompt, "timeout": 15, "task": 7}
         path = self.p.write("call.json", json.dumps(config))
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -1310,6 +1321,83 @@ while not Path('release').exists():
             finally:
                 self.p.write("release", "")
             self.assertEqual(first.result().returncode, 0)
+
+    def test_script_without_max_parallel_runs_two_calls_at_once(self):
+        cmd = stand_in(self.p, "both", """from pathlib import Path
+import sys, time
+name = sys.stdin.read().strip()
+Path("seen-" + name).touch()
+end = time.monotonic() + 8
+while not (Path("seen-a").exists() and Path("seen-b").exists()):
+    if time.monotonic() >= end:
+        sys.exit(1)
+    time.sleep(.025)
+print("ran-" + name)
+""")
+        api = self.configure({"one": {"type": "script", "command": cmd, "home": str(self.p.home)}}, {})
+        configs = {name: self.p.write("call-" + name + ".json", json.dumps(
+            {"prompt_file": str(self.p.write("prompt-" + name, name)), "task": 7, "timeout": 15}))
+            for name in ("a", "b")}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = {name: pool.submit(self.p.run, "agents", "call", "--config", str(path))
+                     for name, path in configs.items()}
+            results = {name: future.result() for name, future in calls.items()}
+        for name in ("a", "b"):
+            proc = results[name]
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            result = json.loads(proc.stdout)
+            self.assertEqual((result["outcome"], result["reply"]), ("done", "ran-" + name))
+
+    def test_instance_types_default_parallel_limits(self):
+        command = stand_in(self.p, "defaults", "print('defaults')")
+        api = self.configure({"script": {"type": "script", "command": command, "home": str(self.p.home)},
+                              "capped": {"type": "script", "command": command, "home": str(self.p.home),
+                                         "max_parallel": 2},
+                              "model": self.instance("model")})
+        status = self.p.run("agents", "status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        rows = json.loads(status.stdout)
+        self.assertEqual({name: row["max_parallel"] for name, row in rows.items()},
+                         {"script": None, "capped": 2, "model": 1})
+
+    def test_script_without_max_parallel_admits_many_calls_at_once(self):
+        command = stand_in(self.p, "many", "print('many')")
+        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home)}}, {})
+        job = client.normalize({"prompt_file": self.prompt, "task": 7, "tools": False}, self.p.root)
+        with ExitStack() as leases:
+            for index in range(5):
+                channel, answer = self.decide_call(api, job, "call" + str(index))
+                self.assertEqual(answer["chosen"], ["one", None])
+                leases.enter_context(channel.lease(answer["key"]))
+
+    def test_script_max_parallel_two_makes_the_third_call_busy(self):
+        command = stand_in(self.p, "capped", "print('capped')")
+        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home),
+                                      "max_parallel": 2}}, {})
+        job = client.normalize({"prompt_file": self.prompt, "task": 7, "tools": False}, self.p.root)
+        with ExitStack() as leases:
+            for index in range(2):
+                channel, answer = self.decide_call(api, job, "call" + str(index))
+                self.assertEqual(answer["chosen"], ["one", None])
+                leases.enter_context(channel.lease(answer["key"]))
+            channel, answer = self.decide_call(api, job, "third")
+            self.assertIsNone(answer["chosen"])
+            self.assertIsNone(answer["free_at"])
+        event = next(e for e in self.events(1) if e["event"] == "selection")
+        self.assertEqual([row["reasons"] for row in event["candidates"]], [["busy"]])
+
+    def test_model_instance_without_max_parallel_still_admits_one(self):
+        api = self.configure({"one": self.instance("one", .8)})
+        job = client.normalize(self.config, self.p.root)
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(api, job, "first")
+            self.assertEqual(answer["chosen"], ["one", "base"])
+            leases.enter_context(channel.lease(answer["key"]))
+            channel, answer = self.decide_call(api, job, "second")
+            self.assertIsNone(answer["chosen"])
+            self.assertIsNone(answer["free_at"])
+        event = next(e for e in self.events(1) if e["event"] == "selection")
+        self.assertEqual([row["reasons"] for row in event["candidates"]], [["busy"]])
 
 
 HANDOFF = CUSTOM + r'''

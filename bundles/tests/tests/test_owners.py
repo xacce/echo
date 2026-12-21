@@ -19,6 +19,13 @@ def adapter(api, argv):
         (Path(argv[1]) / "ran").write_text("")
     return 0
 """
+BROKEN = """import sys
+def adapter(api, argv):
+    if argv[0] == "list":
+        print("list failed", file=sys.stderr)
+        return 1
+    return 0
+"""
 
 
 def git_status(repo) -> str:
@@ -220,6 +227,59 @@ class OwnersCatalogTests(TestsProject, TestCase):
         self.assertEqual(ids("--area", "api", "--task", "8"), [])
         (base,) = [r for r in json.loads(self.run_tests("owners", "--json").stdout) if r["id"] == "fake:b1"]
         self.assertEqual(base, {"id": "fake:b1", "task": None, "chain": None, "areas": []})
+
+    def test_owners_marks_ids_no_adapter_lists_any_more(self):
+        """A deleted or renamed test keeps its catalog entry, marked gone in the text and `listed: false` in JSON."""
+        self.seed_owners()
+        self.commit("more.fake", "t1\n")
+        self.record("7", "--chain", "chain/x", "--area", "api")
+        self.commit("more.fake", "t1b\n")  # renamed
+        self.commit("base.fake", "b1b\n")  # renamed
+        r = self.run_tests("owners")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "fake:b1  base  (no longer listed)",
+            "fake:t1  #7  chain/x  api  (no longer listed)",
+            "2 tests",
+        ])
+        rows = {row["id"]: row for row in json.loads(self.run_tests("owners", "--json").stdout)}
+        self.assertEqual(rows["fake:t1"], {"id": "fake:t1", "task": 7, "chain": "chain/x", "areas": ["api"],
+                                           "listed": False})
+        self.assertEqual(rows["fake:b1"], {"id": "fake:b1", "task": None, "chain": None, "areas": [],
+                                           "listed": False})
+        self.assertNotIn("no longer listed", self.run_tests("owners", "--task", "8").stdout)
+
+    def test_owners_base_drops_ids_no_longer_listed_from_base_json(self):
+        """`owners base` adds unowned listed tests and drops base.json's gone ids; other catalog files stay."""
+        self.seed_owners()
+        self.commit("more.fake", "t1\n")
+        self.record("7", "--chain", "chain/x")
+        self.commit("base.fake", "b1b\n")  # renamed
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1b"]})
+        self.assertEqual(self.owners_file("7")["tests"], ["fake:t1"])
+        self.assertIn(f"owners: 1 test(s) into {OWNERS}/base.json (no owner); 1 test(s) no longer listed out of "
+                      f"{OWNERS}/base.json; commit it", r.stdout)
+        self.commit("base.fake", "")  # only base.json's test is gone now
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": []})
+        self.assertIn(f"owners: 1 test(s) no longer listed out of {OWNERS}/base.json; commit it", r.stdout)
+
+    def test_a_failing_adapter_is_not_gone_and_drops_nothing(self):
+        """Discovery that failed is an error: owners does not mark ids gone and base.json stays as it was."""
+        self.seed_owners()
+        self.local(adapters={"broken": "broken:adapter"}, files={"_echo/local/src/broken.py": BROKEN})
+        r = self.run_tests("owners")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("adapter broken", r.stderr)
+        self.assertNotIn("no longer listed", r.stdout)
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("adapter broken", r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
+        self.assertEqual(git_status(self.repo), "")
 
     def test_a_torn_catalog_file_is_named(self):
         self.seed_owners()

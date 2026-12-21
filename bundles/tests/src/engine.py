@@ -31,10 +31,13 @@
                             call is bounded (list 15s, the test the very-slow limit plus a minute) and its whole
                             tree killed at the bound
   owners [--task N] [--chain C] [--area A] [--json]
-                            each test's owner from the catalog (nothing is listed or run): the task that added it,
-                            its chain and areas, or `base` (it was there before the catalog); the filters together
+                            each test's owner from the catalog (nothing is run; the adapters are listed only to know
+                            which ids still exist): the task that added it, its chain and areas, or `base` (it was
+                            there before the catalog); an id no adapter lists any more is marked `(no longer listed)`
+                            (`listed: false` in --json); the filters together
   owners base               every listed test in no catalog file goes into base.json (once, on the dev branch, when
-                            the catalog ships; again only for tests that came in without an owner)
+                            the catalog ships; again only for tests that came in without an owner); base.json ids the
+                            adapters no longer list leave it (an adapter error drops nothing)
   owners record --task N [--chain C] [--area A ...] [--base REF]
                             the tests listed now that are in no catalog file and in a file the branch changed
                             since its base (--base, else the dev branch) are the task's: added to its file,
@@ -206,8 +209,10 @@ a file the branch changed since its base (--base, else the dev branch) are new a
 echo commits there; it travels with the branch into dev like any change. Any other id in no catalog file (a record
 that failed, a branch from before the catalog) is not this task's: it stays unowned, named in the output (`owners:
 unowned ...`), until `owners base` takes it. A renamed test is a new id. Nothing is read from test code: an adapter
-only lists an id and its file. Without base.json `record` refuses (every test would be new): `owners base` on the dev
-branch first. --task: the tests of each catalog file (not base.json) that changed between the branch's fork from the
+only lists an id and its file. `owners` reads the adapters' list to mark catalog ids they no longer list `(no longer
+listed)` (`listed: false` in --json); a failing adapter fails the command, its ids are not gone. `owners base` also
+drops base.json's ids no longer listed. Without base.json `record` refuses (every test would be new): `owners base` on
+the dev branch first. --task: the tests of each catalog file (not base.json) that changed between the branch's fork from the
 dev branch and HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file and those merged into
 the chain's branch before it), plus the new tests `record` would take now. Areas are recorded only; no selection
 reads them. Without base.json every test is unrecorded, so only that new-test rule decides: --task is then the tests
@@ -2118,8 +2123,10 @@ def cmd_owners_bind(tests: list[Test], task: int, chain: str | None, ids: list[s
     return 0
 
 
-def cmd_owners(task: int | None, chain: str | None, areas: list[str], as_json: bool) -> int:
-    """Each test's owner as the catalog holds it; a filter (all of them together) leaves base.json's tests out."""
+def cmd_owners(tests: list[Test], task: int | None, chain: str | None, areas: list[str], as_json: bool) -> int:
+    """Each test's owner as the catalog holds it, marked when adapters no longer list the id; a filter (all of them
+    together) leaves base.json's tests out."""
+    listed = {t.id for t in tests}
     rows = []
     for name, rec in catalog().items():
         mine = name != BASE
@@ -2130,29 +2137,37 @@ def cmd_owners(task: int | None, chain: str | None, areas: list[str], as_json: b
         if areas and not (mine and all(a in (rec.get("areas") or []) for a in areas)):
             continue
         rows += [{"id": tid, "task": rec.get("task") if mine else None, "chain": rec.get("chain") if mine else None,
-                  "areas": list(rec.get("areas") or []) if mine else []} for tid in rec["tests"]]
+                  "areas": list(rec.get("areas") or []) if mine else [], "listed": tid in listed}
+                 for tid in rec["tests"]]
     rows.sort(key=lambda r: (r["id"], r["task"] or 0))
     if as_json:
-        print(json.dumps(rows))
+        print(json.dumps([{k: v for k, v in r.items() if k != "listed" or not v} for r in rows]))
         return 0
     if not (owners_dir() / f"{BASE}.json").exists():
         print(f"no owner catalog in {rel(owners_dir())}/ yet: `{CMD} owners base` starts it", file=sys.stderr)
     for r in rows:
         print(f"{r['id']}  " + (f"#{r['task']}  {r['chain'] or '-'}  {', '.join(r['areas']) or '-'}"
-                                if r["task"] is not None else "base"))
+                                if r["task"] is not None else "base")
+              + ("" if r["listed"] else "  (no longer listed)"))
     print(f"{len(rows)} test{'s' * (len(rows) != 1)}")
     return 0
 
 
 def cmd_owners_base(tests: list[Test]) -> int:
-    """Every listed test in no catalog file into base.json: no owner. Not committed: run on the dev branch, by hand."""
+    """Every listed test in no catalog file into base.json: no owner; base.json ids no adapter lists any more leave it.
+    Not committed: run on the dev branch, by hand."""
     cat = catalog()
-    new = {t.id for t in tests} - owned(cat)
-    if not new:
+    listed = {t.id for t in tests}
+    new = listed - owned(cat)
+    base = cat.get(BASE, {}).get("tests", [])
+    gone = set(base) - listed
+    if not new and not gone:
         print("owners: every listed test is in the catalog already")
         return 0
-    path = write_owners(BASE, {**cat.get(BASE, {}), "tests": sorted(set(cat.get(BASE, {}).get("tests", [])) | new)})
-    print(f"owners: {len(new)} test(s) into {rel(path)} (no owner); commit it")
+    path = write_owners(BASE, {**cat.get(BASE, {}), "tests": sorted((set(base) - gone) | new)})
+    what = ([f"{len(new)} test(s) into {rel(path)} (no owner)"] if new else [])
+    what += [f"{len(gone)} test(s) no longer listed out of {rel(path)}"] if gone else []
+    print(f"owners: {'; '.join(what)}; commit it")
     return 0
 
 

@@ -16,28 +16,35 @@ from .host import python_m
 EXIT_REFUSED = 2
 
 
-def errors(call) -> int:
-    """Call mapping the client's expected failures to its messages and exit codes."""
-    try:
-        return call() or 0
-    except Refused as e:
+def error(e: BaseException) -> int:
+    """The client's report for one failure: expected failures one line; anything else its traceback."""
+    if isinstance(e, Refused):
         print(f"echo: {e.point} refused:\n{e}", file=sys.stderr)
         return EXIT_REFUSED
-    except EchoError as e:
+    if isinstance(e, EchoError):
         print(f"echo: {e}", file=sys.stderr)
         return 1
-    except KeyboardInterrupt:
+    if isinstance(e, KeyboardInterrupt):
         return 130
-    except SystemExit as e:
+    if isinstance(e, SystemExit):
         if e.code is None:
             return 0
         if isinstance(e.code, int):
             return e.code
         print(e.code, file=sys.stderr)
         return 1
-    except Exception:
-        traceback.print_exc()
-        return 1
+    traceback.print_exception(type(e), e, e.__traceback__)
+    return 1
+
+
+def errors(call) -> int:
+    """Call mapping the client's expected failures to its messages and exit codes."""
+    try:
+        return call() or 0
+    except BaseException as e:
+        if isinstance(e, (Refused, EchoError, KeyboardInterrupt, SystemExit, Exception)):
+            return error(e)
+        raise
 
 
 def run(rt, argv: list[str]) -> int:
@@ -54,17 +61,16 @@ def main(root: Path, set_path: Path, argv: list[str]) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError):
             pass
-    from . import commands
     from .runtime import Runtime
     rt = None
-
-    def go():
-        nonlocal rt
-        rt = Runtime(root, set_path)
-        return commands.dispatch(rt, argv)
-
     try:
-        return errors(go)
+        try:
+            rt = Runtime(root, set_path)
+        except BaseException as e:
+            if isinstance(e, (Refused, EchoError, KeyboardInterrupt, SystemExit, Exception)):
+                return error(e)
+            raise
+        return run(rt, argv)
     finally:
         if rt is not None:
             rt.close()

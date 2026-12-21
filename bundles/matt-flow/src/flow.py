@@ -315,20 +315,13 @@ def _in_process(args: tuple[str, ...], where: Path, env: dict):
     if u is None or args[1] not in u.commands:  # the client gives its own message for a name it does not know
         return None
     try:
-        same = os.path.normcase(str(Path(where).resolve())) == os.path.normcase(str(Path(rt.root).resolve()))
-    except OSError:
-        same = False
-    scope = None
-    if not same:
-        try:
-            scope = API.scope(where)
-        except API.EchoError:
-            return None
+        scope = API.scope(where)
+    except API.EchoError:
+        return None
     try:
         out_file, err_file = tempfile.TemporaryFile(buffering=0), tempfile.TemporaryFile(buffering=0)
     except OSError:
-        if scope is not None:
-            scope.close()
+        scope.close()
         return None
     out_wrap = err_wrap = None
     saved_fds = []
@@ -398,8 +391,7 @@ def _in_process(args: tuple[str, ...], where: Path, env: dict):
                 err = err_file.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
             finally:
                 err_file.close()
-            if scope is not None:
-                scope.close()
+            scope.close()
     return subprocess.CompletedProcess(list(args), rc, out, err)
 
 

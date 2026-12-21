@@ -740,7 +740,8 @@ class EchoInProcessTests(TestCase):
                               local={"requires": {"matt-flow": ">=1"}, "commands": {"probe": "probe:run"}},
                               files={"_echo/local/src/probe.py": PROBE})
         self.flow = fresh("flow")
-        self.flow.bind(self.p.api("matt-flow"))
+        self.api = self.p.api("matt-flow")
+        self.flow.bind(self.api)
 
     def assert_client_same(self, args, **kw):
         """The flow's echo and the project's client give the same output and exit code."""
@@ -775,9 +776,23 @@ class EchoInProcessTests(TestCase):
         with self.assertRaises(self.flow.FlowError) as e:
             self.flow.echo("local", "probe", "refuse")
         self.assertEqual(str(e.exception), "local probe: echo: local:probe refused:\nlocal:no: not allowed")
+        crash_client = self.p.run("local", "probe", "crash")
         crash = self.flow.echo("local", "probe", "crash", check=False)
-        self.assertEqual(crash.returncode, 1)
+        core_store = next((self.p.home / "store" / "core").iterdir()) / "py"
+        core_here = Path(sys.modules["echo"].__file__).resolve().parent.parent
+        self.assertEqual((crash.returncode, crash.stdout),
+                         (crash_client.returncode, crash_client.stdout))
+        self.assertEqual(crash.stderr.replace(str(core_here), "<core>"),
+                         crash_client.stderr.replace(str(core_store), "<core>"))
         self.assertIn("RuntimeError: broken", crash.stderr)
+        bad = self.p.tmp / "bad-ids"
+        bad.write_bytes(b"\xff\xfe\xfd")
+        args = ("tests", "list", "--ids-file", str(bad))
+        client = self.p.run(*args)
+        got = self.flow.echo(*args, check=False)
+        self.assertEqual((got.returncode, got.stdout), (client.returncode, client.stdout))
+        self.assertEqual(got.stderr.replace(str(core_here), "<core>"),
+                         client.stderr.replace(str(core_store), "<core>"))
 
     def test_a_unit_missing_from_the_set_falls_back_to_the_client(self):
         client = self.p.run("nosuch", "cmd")
@@ -841,6 +856,53 @@ class EchoInProcessTests(TestCase):
         self.assertIn("variant=slot; scheme=counter", in_slot.stdout)
         main_again = self.flow.echo("local", "probe")
         self.assertIn("variant=main; scheme=semver", main_again.stdout)  # its modules and settings are back
+
+    def test_a_same_root_call_reloads_local_its_settings_and_handlers(self):
+        self.flow.echo("local", "probe")  # loads and caches the local files
+        local_json = self.p.root / "_echo/local/unit.json"
+        doc = json.loads(local_json.read_text(encoding="utf-8"))
+        doc["configure"] = {"versions": {"scheme": "counter"}}
+        local_json.write_text(json.dumps(doc), encoding="utf-8")
+        (self.p.root / "_echo/local/src/probe.py").write_text(
+            PROBE.replace('VARIANT = "main"', 'VARIANT = "reloaded"'), encoding="utf-8")
+        got = self.flow.echo("local", "probe")
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn("variant=reloaded; scheme=counter", got.stdout)
+
+    def test_scope_refuses_a_subdirectory_and_blocks_a_parent_local_package(self):
+        slot = self.p.tmp / "slot"
+        self.p.git("worktree", "add", "-q", "--detach", str(slot))
+        sub = slot / "sub"
+        sub.mkdir()
+        with self.assertRaisesRegex(self.api.EchoError, "not a worktree of this clone"):
+            self.api.scope(sub)
+        importlib.import_module("echo_ext.local.probe")  # the parent local package is cached and imported
+        pkg = sys.modules["echo_ext.local"]
+        (slot / "_echo/local").rename(slot / "_elsewhere")
+        scope = self.api.scope(slot)
+        try:
+            with self.assertRaises(ModuleNotFoundError):
+                importlib.import_module("echo_ext.local")
+            with self.assertRaises(ImportError):
+                exec("from echo_ext import local", {})
+        finally:
+            scope.close()
+        self.assertIs(sys.modules["echo_ext.local"], pkg)
+        self.assertIs(__import__("echo_ext", fromlist=["local"]).local, pkg)
+
+    def test_scope_settings_defaults_are_not_shared_mutably(self):
+        slot = self.p.tmp / "slot"
+        self.p.git("worktree", "add", "-q", "--detach", str(slot))
+        parent = self.api.of("tests").settings
+        scope = self.api.scope(slot)
+        try:
+            scoped = scope.settings("tests")
+            scoped["ignore"].append("marker")
+            self.assertNotIn("marker", parent["ignore"])
+            self.assertNotIn("marker", self.api.of("tests").settings["ignore"])
+        finally:
+            scope.close()
+        self.assertNotIn("marker", self.api.of("tests").settings["ignore"])
 
 
 class HeartbeatTests(TestCase):

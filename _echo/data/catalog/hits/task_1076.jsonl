@@ -1,1 +1,5 @@
 {"time": "2026-12-21T14:29:40.353288+00:00", "sha": "a1622892514240c74ec7fe1c41693410d45883da", "areas": ["tasks", "bundles"], "tags": ["code", "feature", "tests"], "served": [["*", "code"], ["*", "tests"], ["tasks", null], ["bundles", null], ["bundles", "code"]], "missing": [["tasks", "feature"], ["bundles", "feature"]]}
+{"time": "2026-12-21T14:44:31.995561+00:00", "sha": "fcbe8e44df7c77476cdaa78478a7771b690a8d05", "areas": ["tasks", "bundles"], "tags": ["merge", "tests"], "served": [["*", "merge"], ["*", "tests"], ["tasks", null], ["bundles", null]], "missing": []}
+{"time": "2026-12-21T14:45:02.183192+00:00", "sha": "fcbe8e44df7c77476cdaa78478a7771b690a8d05", "areas": ["tasks"], "tags": ["merge"], "served": [["*", "merge"], ["tasks", null]], "missing": []}
+{"time": "2026-12-21T14:45:06.134118+00:00", "sha": "fcbe8e44df7c77476cdaa78478a7771b690a8d05", "areas": ["tasks"], "tags": ["merge"], "served": [["*", "merge"], ["tasks", null]], "missing": []}
+{"time": "2026-12-21T14:56:34.226596+00:00", "sha": "dd900b0bfee8900c39088c93695245060f058294", "areas": ["tasks"], "tags": ["code"], "served": [["*", "code"], ["tasks", null]], "missing": []}

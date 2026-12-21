@@ -142,7 +142,13 @@ class SetTests(Tmp):
                 paths = list(pool.map(lambda _: sets.write(doc, self.tmp), range(2)))
         self.assertEqual(paths, [expected, expected])
         self.assertEqual(sets.read(expected), doc)
-        self.assertEqual([p.name for p in expected.parent.iterdir()], [expected.name])
+        self.assertEqual(list(expected.parent.iterdir()), [expected])  # no temp files left behind
+
+    def test_an_invalid_set_document_is_refused_before_any_write(self):
+        doc = {"set": 1, "core": {"from": "tree:x", "api": 1, "hash": "not-a-hash"}, "units": {}}
+        with self.assertRaisesRegex(EchoError, "set document is not valid"):
+            sets.write(doc, self.tmp)
+        self.assertFalse((self.tmp / "sets").exists())
 
 
 GREETER = {

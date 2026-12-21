@@ -279,8 +279,8 @@ class Supervisor:
             if deadline and now >= deadline:
                 raise subprocess.TimeoutExpired(proc.args, self.job["timeout"])
             if linger is not None and now >= linger:
-                self.event("lingered_after_answer")
                 process.stop(proc)
+                self.event("lingered_after_answer")
                 return 0
             until = deadline if linger is None else min(deadline, linger) if deadline else linger
             try:

@@ -976,8 +976,7 @@ if step == "finish":
         self.assertIn("no activity for 35 min", prompt)
         self.assertIn("stopped after 35 min", prompt)
         self.assertIn("The last command still running was:", prompt)
-        self.assertIn("    cargo test --release --all-targets", prompt)
-        self.assertIn("Running it again as it is will hang again", prompt)
+        self.assertIn("    cargo test --release --all-targets\n\nRunning it again as it is will hang again", prompt)
         self.assertIn("tests run --id ID", prompt)
         self.assertIn("test_timeout", prompt)
 
@@ -1026,6 +1025,136 @@ if step == "finish":
                 {"type": "tool_use", "id": "read", "name": "Read", "input": {"file_path": "a"}}]}},
         ]) + "\n", encoding="utf-8")
         self.assertIsNone(loop.pending_command(transcript))
+
+    def test_stuck_scans_the_active_turn_beyond_the_tail_window(self):
+        self.configure(command_hours=0.5)
+        self.add("A")
+        self.tasks("release", "1")
+        r = self.runner()
+        r.store.move(1, "work")
+        log = r.logs / "1.log"
+        log.write_text("", encoding="utf-8")
+        rid = r.runs.add_run(1, log=str(log), chat=str(log), session="a" * 32, backend="claude",
+                             model="medium", request="{}")
+        old = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat(timespec="seconds")
+        transcript = self.tmp / "big-native.jsonl"
+        transcript.write_text("\n".join(json.dumps(row) for row in [
+            {"type": "user", "timestamp": old, "message": {"role": "user", "content": "run the tests"}},
+            {"type": "assistant", "timestamp": old, "message": {"content": [
+                {"type": "tool_use", "id": "cargo", "name": "Bash",
+                 "input": {"command": "cargo test --release"}}]}},
+            {"type": "assistant", "timestamp": old, "message": {"content": [
+                {"type": "tool_use", "id": "big", "name": "Bash",
+                 "input": {"command": "cat log"}}]}},
+            {"type": "user", "timestamp": old, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "big", "content": "x" * 530000}]}},
+        ]) + "\n", encoding="utf-8")
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.returncode = 0
+        r.active[rid] = loop.Active(rid, 1, proc, {"log": str(log)}, r.logs / "1.client.jsonl", {})
+        with mock.patch.object(loop.client, "activity", return_value=(str(transcript), None)):
+            stuck = r.stuck(r.active[rid])
+        self.assertIsNotNone(stuck)
+        self.assertEqual((stuck.command, stuck.last), ("cargo test --release", None))
+        self.assertAlmostEqual(stuck.minutes, 45, delta=0.2)
+        self.assertIn("stopped after 45 min", loop.stuck_message(stuck))
+        self.assertIn("    cargo test --release\n\nRunning it again", loop.stuck_message(stuck))
+
+    def test_pending_calls_follow_codex_process_session_across_polls(self):
+        transcript = self.tmp / "process.jsonl"
+        rows = [
+            {"type": "response_item", "timestamp": "2026-01-01T00:00:00+00:00",
+             "payload": {"type": "function_call", "name": "exec_command",
+                         "arguments": json.dumps({"cmd": "cargo test --release"}), "call_id": "start"}},
+            {"type": "response_item", "timestamp": "2026-01-01T00:00:01+00:00",
+             "payload": {"type": "function_call_output", "call_id": "start",
+                         "output": "Process running with session ID 12345\nwaiting"}},
+            {"type": "response_item", "timestamp": "2026-01-01T00:00:02+00:00",
+             "payload": {"type": "function_call", "name": "write_stdin",
+                         "arguments": json.dumps({"session_id": 12345, "chars": ""}), "call_id": "poll"}},
+        ]
+        transcript.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+        calls = loop.pending_calls(transcript)
+        self.assertEqual([(c.key, c.command, c.timestamp, c.session) for c in calls],
+                         [("poll", "cargo test --release", "2026-01-01T00:00:00+00:00", "12345")])
+        rows.append({"type": "response_item", "timestamp": "2026-01-01T00:00:03+00:00",
+                     "payload": {"type": "function_call_output", "call_id": "poll",
+                                 "output": "Process exited with code 0"}})
+        transcript.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+        self.assertEqual(loop.pending_calls(transcript), [])
+        self.assertIsNone(loop.pending_command(transcript))
+
+    def test_pending_calls_discard_aborted_turns(self):
+        transcript = self.tmp / "aborted.jsonl"
+        transcript.write_text("\n".join(json.dumps(row) for row in [
+            {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                                  "content": [{"type": "input_text", "text": "first"}]}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "exec_command",
+                                                  "arguments": json.dumps({"cmd": "cargo test"}), "call_id": "old"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                                  "content": [{"type": "input_text", "text": "second"}]}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "read_file",
+                                                  "arguments": "{}", "call_id": "new"}},
+        ]) + "\n", encoding="utf-8")
+        self.assertIsNone(loop.pending_command(transcript))
+        self.assertEqual([call.key for call in loop.pending_calls(transcript)], ["new"])
+
+    def test_stuck_distinguishes_the_oldest_command_from_the_last_running(self):
+        self.configure(command_hours=0.5)
+        self.add("A")
+        self.tasks("release", "1")
+        r = self.runner()
+        r.store.move(1, "work")
+        log = r.logs / "1.log"
+        log.write_text("", encoding="utf-8")
+        rid = r.runs.add_run(1, log=str(log), chat=str(log), session="a" * 32, backend="claude",
+                             model="medium", request="{}")
+        old = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat(timespec="seconds")
+        fresh = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        transcript = self.tmp / "parallel.jsonl"
+        transcript.write_text("\n".join(json.dumps(row) for row in [
+            {"type": "assistant", "timestamp": old, "message": {"content": [
+                {"type": "tool_use", "id": "slow", "name": "Bash",
+                 "input": {"command": "cargo test --release"}}]}},
+            {"type": "assistant", "timestamp": fresh, "message": {"content": [
+                {"type": "tool_use", "id": "fast", "name": "Bash",
+                 "input": {"command": "git status"}}]}},
+        ]) + "\n", encoding="utf-8")
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.returncode = 0
+        r.active[rid] = loop.Active(rid, 1, proc, {"log": str(log)}, r.logs / "1.client.jsonl", {})
+        with mock.patch.object(loop.client, "activity", return_value=(str(transcript), None)):
+            stuck = r.stuck(r.active[rid])
+        self.assertIsNotNone(stuck)
+        self.assertEqual((stuck.command, stuck.last), ("cargo test --release", "git status"))
+        message = loop.stuck_message(stuck)
+        self.assertIn("The command that exceeded the limit was:\n\n    cargo test --release", message)
+        self.assertIn("The last command still running was:\n\n    git status", message)
+        self.assertIn("stopped after 45 min", message)
+
+    def test_stuck_message_survives_restart_while_the_chain_is_suspended(self):
+        self.configure(stuck_minutes=0.03)
+        self.add("A", "--field", "mode=silent")
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: self.calls(), "the agent to start")
+        self.tasks("chain", "1", "suspend")
+        self.wait(lambda: "stuck" in self.events_now(1), "the stuck stop")
+        self.stop(p)
+        self.bg("--once").wait(timeout=RUN_SECONDS)  # recovers while suspended, starts nothing
+        self.assertEqual(len(self.calls()), 1)
+        self.tasks("field", "1", "mode", "ok")
+        self.tasks("chain", "1", "resume")
+        self.bg("--once").wait(timeout=RUN_SECONDS)
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["resume"], calls[0]["session"])
+        self.assertIn("stopped after", calls[1]["prompt"])
+        self.assertIn("will hang again", calls[1]["prompt"])
+        self.assertNotIn("previous run stopped unfinished", calls[1]["prompt"])
+        self.assertEqual(self.task(1)["status"], "done")
 
     def test_cancel_stops_the_agent(self):
         self.add("A", "--field", "mode=silent")

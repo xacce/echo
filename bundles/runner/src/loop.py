@@ -32,7 +32,7 @@ MESSAGES = {
     "restarted": "Your previous run stopped unfinished (the runner restarted). Look at what was done and continue "
                  "the task.",
     "stuck": ("Nothing happened in your session for a long time ({why}). It was stopped after {minutes:.0f} min. "
-              "{hung} Running it again as it is will hang again. Tests are run only with `{client} tests run --id ID` "
+              "{hung}\n\nRunning it again as it is will hang again. Tests are run only with `{client} tests run --id ID` "
               "(bounded by test_timeout). Continue the task."),
     "unfinished": "The task is still in work. Finish it and move it to done, or to blocked with the reason.",
     "limited": "Your previous run stopped: the agent hit its usage limit, which has reset now. Continue the task.",
@@ -55,10 +55,12 @@ class Active:
 
 @dataclass
 class Stuck:
-    """Why a session was stopped: its note, how long it ran, and the command still running when it was stopped."""
+    """Why a session was stopped: its note, how long it ran, the command that exceeded the limit (or was still
+    running in the inactivity branch), and the last running command when it differs."""
     why: str
     minutes: float
     command: str | None = None
+    last: str | None = None
 
 
 @dataclass
@@ -159,6 +161,18 @@ def read_client(path: Path) -> dict:
 SHELL_TOOLS = frozenset({"bash", "shell", "shell_command", "exec_command", "local_shell_call",
                          "run_shell_command", "powershell", "cmd", "sh"})
 COMMAND_CHARS = 1000
+PROCESS_RUNNING = re.compile(r"Process running with session ID\s+([A-Za-z0-9_-]+)", re.IGNORECASE)
+CALL_KINDS = ("function_call", "custom_tool_call", "local_shell_call")
+OUTPUT_KINDS = tuple(kind + "_output" for kind in CALL_KINDS)
+
+
+@dataclass
+class PendingCall:
+    """A tool call still unanswered in the active turn of a native transcript."""
+    key: str
+    timestamp: str | None
+    command: str | None
+    session: str | None = None
 
 
 def command_text(name, args) -> str | None:
@@ -180,60 +194,185 @@ def command_text(name, args) -> str | None:
     return None
 
 
-def tool_entries(entry: dict):
-    """(opened, key, command) of a native Claude or Codex transcript line's tool calls and results."""
-    if entry.get("type") in ("assistant", "user"):
-        content = (entry.get("message") or {}).get("content")
+def parsed_args(args) -> dict | None:
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return None
+    return args if isinstance(args, dict) else None
+
+
+def session_arg(args) -> str | None:
+    args = parsed_args(args)
+    if args is None:
+        return None
+    for key in ("session_id", "sessionId", "session"):
+        value = args.get(key)
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+            return str(value)
+    return None
+
+
+def output_text(output) -> str:
+    if isinstance(output, str):
+        return output
+    if output is None:
+        return ""
+    try:
+        return json.dumps(output, ensure_ascii=False)
+    except TypeError:
+        return str(output)
+
+
+def turn_boundary(entry: dict) -> bool:
+    """Whether a native transcript line starts a new user turn (so pending calls of the old turn are aborted)."""
+    if entry.get("type") == "user":
+        message = entry.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            return bool(content.strip())
         if isinstance(content, list):
+            return any(isinstance(part, dict) and part.get("type") != "tool_result" for part in content)
+    elif entry.get("type") == "response_item":
+        payload = entry.get("payload")
+        return (isinstance(payload, dict) and payload.get("type") == "message"
+                and payload.get("role") == "user")
+    elif entry.get("type") == "event_msg":
+        payload = entry.get("payload")
+        return isinstance(payload, dict) and payload.get("type") in ("user_message", "task_started", "turn_started")
+    return False
+
+
+def reverse_lines(path: Path, block: int = 64 * 1024):
+    with path.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        pos, tail = stream.tell(), b""
+        while pos > 0:
+            size = min(block, pos)
+            pos -= size
+            stream.seek(pos)
+            lines = (stream.read(size) + tail).split(b"\n")
+            tail = lines.pop(0)
+            yield from reversed(lines)
+        if tail:
+            yield tail
+
+
+def active_turn_entries(path: Path) -> list[dict]:
+    """The JSON lines from the last user turn boundary to the end of the transcript."""
+    found = []
+    for raw in reverse_lines(path):
+        if not raw.strip():
+            continue
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        found.append(entry)
+        if turn_boundary(entry):
+            break
+    found.reverse()
+    return found
+
+
+def pending_calls(transcript: Path | None) -> list[PendingCall] | None:
+    """Pending tool calls of the active turn, matched by call ID; None when the transcript cannot be read."""
+    if transcript is None:
+        return None
+    try:
+        entries = active_turn_entries(transcript)
+    except OSError:
+        return None
+    pending: dict[str, PendingCall] = {}
+    processes: dict[str, tuple[str | None, str | None]] = {}  # Codex session ID -> (command, started)
+
+    def result(key: str, output, timestamp: str | None) -> None:
+        call = pending.pop(key, None)
+        if call is None:
+            return
+        running = PROCESS_RUNNING.search(output_text(output))
+        if running:
+            session = running.group(1)
+            if call.command and session not in processes:
+                processes[session] = (call.command, call.timestamp or timestamp)
+            elif call.command:
+                old_command, old_started = processes[session]
+                processes[session] = (call.command or old_command, old_started or call.timestamp or timestamp)
+        elif call.session in processes:
+            processes.pop(call.session, None)
+
+    def aborted(entry: dict) -> bool:
+        if entry.get("type") != "event_msg":
+            return False
+        payload = entry.get("payload")
+        return isinstance(payload, dict) and payload.get("type") in ("turn_aborted", "turn_canceled",
+                                                                     "turn_failed")
+
+    for entry in entries:
+        if aborted(entry):
+            pending.clear()
+            continue
+        if entry.get("type") in ("assistant", "user"):
+            message = entry.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
             for part in content:
                 if not isinstance(part, dict):
                     continue
-                if part.get("type") == "tool_use":
-                    yield True, part.get("id"), command_text(part.get("name"), part.get("input"))
-                elif part.get("type") == "tool_result":
-                    yield False, part.get("tool_use_id"), None
-    elif entry.get("type") == "response_item":
-        item = entry.get("payload")
-        if isinstance(item, dict):
+                if part.get("type") == "tool_use" and part.get("id"):
+                    key = str(part["id"])
+                    pending[key] = PendingCall(key, entry.get("timestamp"),
+                                               command_text(part.get("name"), part.get("input")))
+                elif part.get("type") == "tool_result" and part.get("tool_use_id"):
+                    result(str(part["tool_use_id"]), part.get("content"), entry.get("timestamp"))
+        elif entry.get("type") == "response_item":
+            item = entry.get("payload")
+            if not isinstance(item, dict):
+                continue
             kind = item.get("type")
-            for name in ("function_call", "custom_tool_call", "local_shell_call"):
-                if kind == name:
-                    args = item.get("arguments", item.get("input", item.get("action")))
-                    yield True, item.get("call_id"), command_text(item.get("name") or kind, args)
-                elif kind == name + "_output":
-                    yield False, item.get("call_id"), None
+            timestamp = entry.get("timestamp")
+            if kind in CALL_KINDS and (item.get("call_id") or item.get("id")):
+                key = str(item.get("call_id") or item.get("id"))
+                args = item.get("arguments", item.get("input", item.get("action")))
+                command = command_text(item.get("name") or kind, args)
+                session = session_arg(args)
+                if command is None and session in processes:
+                    command, started = processes[session]
+                    timestamp = started or timestamp
+                pending[key] = PendingCall(key, timestamp, command, session)
+            elif kind in OUTPUT_KINDS and item.get("call_id"):
+                result(str(item["call_id"]), item.get("output", item.get("result")), timestamp)
+    return list(pending.values())
 
 
 def pending_command(transcript: Path | None) -> str | None:
     """The last command still running in a native transcript; None when the transcript does not show one."""
-    if transcript is None:
+    calls = pending_calls(transcript)
+    if not calls:
         return None
-    pending: dict[str, str | None] = {}
-    try:
-        with transcript.open("rb") as stream:
-            stream.seek(max(0, transcript.stat().st_size - 512 * 1024))
-            for raw in stream:
-                try:
-                    entry = json.loads(raw)
-                    for opened, key, command in tool_entries(entry):
-                        if not key:
-                            continue
-                        if opened:
-                            pending[key] = command
-                        else:
-                            pending.pop(key, None)
-                except (ValueError, TypeError, AttributeError, KeyError):
-                    continue
-    except OSError:
-        return None
-    return next((command for command in reversed(pending.values()) if command), None)
+    return next((call.command for call in reversed(calls) if call.command), None)
 
 
-def hung_text(command: str | None) -> str:
-    if command:
-        block = "\n".join("    " + line for line in command.splitlines())
-        return f"The last command still running was:\n\n{block}"
+def command_block(command: str) -> str:
+    return "\n".join("    " + line for line in command.splitlines())
+
+
+def hung_text(command: str | None, last: str | None = None) -> str:
+    if command and last and last != command:
+        return (f"The command that exceeded the limit was:\n\n{command_block(command)}\n\n"
+                f"The last command still running was:\n\n{command_block(last)}")
+    if command or last:
+        return f"The last command still running was:\n\n{command_block(command or last)}"
     return "The transcript does not show which command was still running."
+
+
+def stuck_message(stuck: Stuck) -> str:
+    return MESSAGES["stuck"].format(why=stuck.why, minutes=stuck.minutes,
+                                    hung=hung_text(stuck.command, stuck.last), client=CLIENT)
 
 
 PIN_FROM = re.compile(r"^(release:[0-9]+\.[0-9]+\.[0-9]+|git:[^@\s]+@[0-9a-f]{40}(#[^\s]+)?)$")
@@ -782,20 +921,35 @@ class Runner:
         if transcript and transcript != run["chat"]:
             self.runs.update_run(a.rid, chat=transcript)
         chat = Path(transcript or a.job["log"])
-        if since_cmd:
-            minutes = ago(since_cmd) / 60
+        calls = pending_calls(Path(transcript) if transcript else None)
+        if calls is None:  # no native transcript: the adapter's timestamp is all there is
+            calls, since = [], since_cmd
+        else:
+            timed = [call for call in calls if call.timestamp]
+            since = min((call.timestamp for call in timed), default=None)
+            if calls and not since:
+                since = since_cmd
+        if since:
+            minutes = ago(since) / 60
             hours = minutes / 60
             if hours <= self.cfg["command_hours"]:
                 return None
-            return Stuck(f"one command has run for {hours:.1f} h", minutes,
-                         pending_command(Path(transcript) if transcript else None))
+            timed = [call for call in calls if call.timestamp]
+            oldest = min(timed, key=lambda call: call.timestamp) if timed else None
+            exceeded = oldest.command if oldest else None
+            last = next((call.command for call in reversed(calls) if call.command), None)
+            if not exceeded:
+                exceeded, last = last, None
+            elif last == exceeded:
+                last = None
+            return Stuck(f"one command has run for {hours:.1f} h", minutes, exceeded, last)
         activity = min([ago(run["started"])] + [time.time() - p.stat().st_mtime
                                                  for p in {chat, Path(a.job["log"])} if p.exists()])
         minutes = activity / 60
         if minutes <= self.cfg["stuck_minutes"]:
             return None
-        return Stuck(f"no activity for {minutes:.0f} min", minutes,
-                     pending_command(Path(transcript) if transcript else None))
+        last = next((call.command for call in reversed(calls) if call.command), None)
+        return Stuck(f"no activity for {minutes:.0f} min", minutes, last)
 
     def watch(self) -> None:
         for rid, a in list(self.active.items()):
@@ -824,8 +978,12 @@ class Runner:
                 if self.runs.recent(a.task, 2) == ["stuck", "stuck"]:
                     self.block(a.task, f"the agent got stuck twice ({why})")
                 else:
-                    self.pending.append((a.task, MESSAGES["stuck"].format(
-                        why=why, minutes=stuck.minutes, hung=hung_text(stuck.command), client=CLIENT)))
+                    message = stuck_message(stuck)
+                    run = self.runs.run(a.rid)
+                    request = self.runs.request(run)
+                    request["stuck_message"] = message
+                    self.runs.update_run(a.rid, request=json.dumps(request, ensure_ascii=False))
+                    self.pending.append((a.task, message))
 
     def handed(self, a: Active) -> bool:
         """Whether the agent handed its task in during this run; logged once, when first seen."""
@@ -1115,8 +1273,9 @@ class Runner:
             if last and last["state"] in CLIENT_WAITS:
                 self.restore_wait(last)
             elif last and last["state"] in ("interrupted", "unfinished", "stuck"):
+                saved = self.runs.request(last).get("stuck_message") if last["state"] == "stuck" else None
                 key = "unfinished" if last["state"] == "unfinished" else "restarted"
-                self.pending.append((t["id"], MESSAGES[key]))
+                self.pending.append((t["id"], saved or MESSAGES[key]))
                 self.event("recover", t["id"], last["id"])
 
     def prune(self) -> None:

@@ -389,6 +389,50 @@ class Calls(TestCase):
         self.assertEqual((moved["outcome"], moved["free_at"], moved["why"]),
                          ("no_candidate", None, "session instance i does not match tags matt-flow"))
 
+    def test_wait_keeps_unconfirmed_rejected_network_and_modelless_reasons(self):
+        reset = datetime(2030, 1, 1, 14, 5, tzinfo=timezone.utc)
+        later = datetime(2030, 1, 1, 15, 0, tzinfo=timezone.utc)
+
+        def invocation():
+            return client.Invocation(mock.Mock(deadline=None), {}, None, {}, None)
+
+        inv = invocation()
+        inv.set_source({"why_reasons": [{"instance": "a", "reason": "limit", "until": reset.isoformat()}]})
+        inv.wait_until = reset.isoformat()
+        inv.add_source({"why_reasons": [{"instance": "b", "reason": "limit", "until": later.isoformat()}]})
+        inv.earliest_wait(later.isoformat())
+        self.assertEqual(inv.wait_until, reset.isoformat())
+        self.assertEqual(inv.wait_why(), "limit: a until 14:05, b until 15:00")
+
+        inv = invocation()
+        inv.set_source({"why_reasons": [{"instance": "a", "reason": "busy", "text": "a 1/1 (max_parallel)"}]})
+        inv.skipped.add("b")
+        inv.add_rejected("b", {"why_reasons": [{"instance": "b", "reason": "limit", "until": later.isoformat()}]})
+        inv.wait_until = later.isoformat()
+        inv.set_alternatives({"why": "", "why_reasons": []})
+        self.assertEqual(inv.wait_why(), "limit: b until 15:00; busy: a 1/1 (max_parallel)")
+
+        inv = invocation()
+        inv.set_alternatives({"why_reasons": [{"instance": "b", "reason": "limit", "until": later.isoformat()}]})
+        inv.network_until = {"a": reset.isoformat()}
+        self.assertEqual(inv.wait_why(), "limit: b until 15:00; network: a until 14:05")
+        inv.network_until = {"a": "2000-01-01T00:00:00Z"}
+        self.assertEqual(inv.wait_why(), "limit until 15:00")
+        self.assertEqual(inv.network_until, {})
+
+        command = stand_in(self.p, "plainmatch", "print('plain')")
+        api = self.configure({"plain": {"type": "script", "command": command, "home": str(self.p.home),
+                                        "tags": ["local", "work"]}},
+                             {"tagged": {"tags": {"high": 1}, "runs_on": {"script": {"model": "x"}}}})
+        none = client.call(self.config, api=api)
+        self.assertEqual((none["outcome"], none["free_at"], none["why"]),
+                         ("no_candidate", None, "no instance runs model tag high"))
+        first = client.call(dict(self.config, model_tag=None), api=api)
+        self.assertEqual((first["outcome"], first["instance"]), ("done", "plain"))
+        pinned = client.call(dict(self.config, session=first["session"]), api=api)
+        self.assertEqual((pinned["outcome"], pinned["free_at"], pinned["why"]),
+                         ("no_candidate", None, "session instance plain has no model with tag high"))
+
     def test_health_threshold_reservation_and_first_release(self):
         future = datetime.now(timezone.utc) + timedelta(hours=2)
         first = (future - timedelta(hours=1)).isoformat()

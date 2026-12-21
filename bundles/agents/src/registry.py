@@ -126,6 +126,14 @@ class Registry:
             return "provider quota unavailable without a compatible model"
         return None
 
+    def model_keys(self, name, tag):
+        """Models a non-modelless instance `name` can actually run for `tag`."""
+        if getattr(self.adapters[name], "modelless", False):
+            return []
+        inst = self.instances[name]
+        return [key for key, model in self.models.items()
+                if tag in model_tags(model) and inst["type"] in model["runs_on"]]
+
     def candidates(self, config, session=None):
         required = set(config.get("agent_tags", []))
         tag = config.get("model_tag")
@@ -138,9 +146,8 @@ class Registry:
                 if tag is None:
                     yield name, None
             elif tag is not None:
-                for key, model in self.models.items():
-                    if tag in model_tags(model) and inst["type"] in model["runs_on"]:
-                        yield name, key
+                for key in self.model_keys(name, tag):
+                    yield name, key
 
     def unmatched(self, config, only=None):
         """Why the hard filters leave no candidate pair, when they do. `only`: explain that pinned session instance."""
@@ -155,9 +162,7 @@ class Registry:
                     return f"session instance {only} does not match tags " + ", ".join(sorted(required))
                 return f"session instance {only} does not match the call"
             if tag is not None:
-                models = [key for key, model in self.models.items()
-                          if tag in model_tags(model) and inst["type"] in model["runs_on"]]
-                if not models:
+                if not self.model_keys(only, tag):
                     if not any(tag in model_tags(model) for model in self.models.values()):
                         return f"no model has tag {tag}"
                     return f"session instance {only} has no model with tag {tag}"
@@ -170,11 +175,9 @@ class Registry:
                 return "no instance has tags " + ", ".join(sorted(required))
             return "no instance is configured"
         if tag is not None:
-            models = [key for key, model in self.models.items() if tag in model_tags(model)]
-            if not models:
+            if not any(tag in model_tags(model) for model in self.models.values()):
                 return f"no model has tag {tag}"
-            if not any(self.instances[name]["type"] in self.models[key]["runs_on"]
-                       for name in names for key in models):
+            if not any(self.model_keys(name, tag) for name in names):
                 return f"no instance runs model tag {tag}"
         elif not any(getattr(self.adapters[name], "modelless", False) for name in names):
             return ("no instance has tags " + ", ".join(sorted(required)) + " without a model tag"

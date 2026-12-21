@@ -132,6 +132,7 @@ class Invocation:
         self.deadline = channel.deadline
         self.source_entries, self.source_raw = [], []
         self.alternative_entries, self.alternative_raw = [], []
+        self.rejected_entries = {}
 
     def announce(self):
         if self.progress:
@@ -175,6 +176,8 @@ class Invocation:
         self.wait_until = None
         self.source_entries, self.source_raw = [], []
         self.alternative_entries, self.alternative_raw = [], []
+        self.rejected_entries = {}
+        self.rejected_entries = {}
 
     @staticmethod
     def _entries(answer):
@@ -204,18 +207,44 @@ class Invocation:
             else:
                 self._add_raw(self.source_raw, answer)
 
+    def add_source(self, answer):
+        """Keep prior source reasons through an unconfirmed exit, combining its own reason."""
+        entries = self._entries(answer)
+        if entries:
+            self.source_entries.extend(entries)
+        elif isinstance(answer, dict):
+            self._add_raw(self.source_raw, answer.get("why"))
+        else:
+            self._add_raw(self.source_raw, answer)
+
     def set_alternatives(self, answer):
         entries = self._entries(answer)
         self.alternative_entries = entries or []
         self.alternative_raw = []
+        for name in {entry.get("instance") for entry in self.alternative_entries}:
+            if isinstance(name, str):
+                self.rejected_entries.pop(name, None)
         if not entries:
             if isinstance(answer, dict):
                 self._add_raw(self.alternative_raw, answer.get("why"))
             else:
                 self._add_raw(self.alternative_raw, answer)
 
+    def add_rejected(self, name, answer):
+        entries = self._entries(answer)
+        if entries:
+            own = [entry for entry in entries if entry.get("instance") in (name, None)]
+            self.rejected_entries[name] = own or entries
+
     def wait_why(self):
-        text = selection.format_reasons(self.source_entries + self.alternative_entries)
+        now = selection.now()
+        self.network_until = {name: end for name, end in self.network_until.items()
+                              if selection.timestamp(end) > now}
+        network = [{"instance": name, "reason": "network", "until": end}
+                   for name, end in self.network_until.items()]
+        rejected = [entry for name, entries in self.rejected_entries.items()
+                    if name in self.skipped for entry in entries]
+        text = selection.format_reasons(self.source_entries + self.alternative_entries + rejected + network)
         raw = []
         for part in [*self.source_raw, *self.alternative_raw]:
             if part not in raw and part != text:
@@ -310,7 +339,7 @@ class Invocation:
                 reason = str(exc) if isinstance(exc, Rejected) else type(exc).__name__
                 self.channel.event("target_lost", instance=name, reason=reason)
                 if isinstance(exc, Rejected) and (exc.why or getattr(exc, "why_reasons", None)):
-                    self.set_alternatives({"why": exc.why, "why_reasons": exc.why_reasons})
+                    self.add_rejected(name, {"why": exc.why, "why_reasons": exc.why_reasons})
                 self.earliest_wait(getattr(exc, "free_at", None))
                 if self.active != key:
                     # Y was admitted but never started. Its incoming lease
@@ -414,8 +443,6 @@ class Invocation:
         if kind == "network":
             if not self.wait_until:
                 self.wait_until = selection.retry_time(selection.now(), choice.registry.retry_seconds)
-            if not self.wait_why():
-                self._add_raw(self.source_raw, "network")
             # Distinguish an exhausted network retry budget on every route
             # from a wait for a busy or quota-limited alternative.
             if all(agent in self.network_until for agent, _ in choice.registry.candidates(self.job)):

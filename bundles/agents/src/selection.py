@@ -347,7 +347,7 @@ def format_reasons(entries):
                                if isinstance(entry.get("instance"), str)))
     many = len(names) > 1
     health, busy = [], []
-    limits, reserved = {}, {}
+    limits, reserved, network = {}, {}, {}
     for entry in entries:
         name, reason = entry.get("instance"), entry.get("reason")
         if not isinstance(name, str) or not name:
@@ -365,6 +365,9 @@ def format_reasons(entries):
         elif reason == "reserved":
             at = _iso(entry.get("until"))
             reserved.setdefault(name, {})[at] = at
+        elif reason == "network":
+            at = _iso(entry.get("until"))
+            network.setdefault(name, {})[at] = at
 
     def times_text(values):
         out = []
@@ -408,6 +411,12 @@ def format_reasons(entries):
             parts.append("reserved until " + ", ".join(clocks) if clocks and clocks != ["unknown"] else "reserved")
         else:
             parts.append("reserved: " + ", ".join(named_entries(reserved)))
+    if network:
+        if not many:
+            clocks = times_text(next(iter(network.values())))
+            parts.append("network until " + ", ".join(clocks) if clocks and clocks != ["unknown"] else "network")
+        else:
+            parts.append("network: " + ", ".join(named_entries(network)))
     return "; ".join(parts)
 
 

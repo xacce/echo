@@ -253,17 +253,25 @@ def releasable(root: Path, rev: str, tmp: Path, below: str | None = None) -> tup
     return tree, found, prev_tag, found_notes, changed
 
 
+def checked(root: Path, rev: str = "HEAD", since: str | None = None) -> tuple[list[str], list[dict]]:
+    """What `release check` reads: the changed units and the notes added or changed since the last release (with
+    `since`: since its merge base with BASE). EchoError when REV may not be released."""
+    _echo_repo(root)
+    rev = git(root, "rev-parse", rev)
+    with tempfile.TemporaryDirectory(prefix="echo-release-check-") as tmp:
+        if since is None:
+            _, _, _, found_notes, changed = releasable(root, rev, Path(tmp))
+        else:
+            _, _, found_notes, changed = compared(root, rev, Path(tmp), git(root, "merge-base", since, rev), since)
+    return changed, found_notes
+
+
 def check(root: Path, rev: str = "HEAD", since: str | None = None) -> list[str]:
     """`release check [REV] [--since BASE]`: may REV be the next release (versions:new-version of the echo repo asks
     it before the tag)? With `since`: does REV's change over its merge base with BASE hold together (a note for each
     changed unit, a bigger api for a changed contract; no change is fine), as a PR into BASE must. The changed units;
     EchoError when not."""
-    _echo_repo(root)
-    rev = git(root, "rev-parse", rev)
-    with tempfile.TemporaryDirectory(prefix="echo-release-check-") as tmp:
-        if since is None:
-            return releasable(root, rev, Path(tmp))[4]
-        return compared(root, rev, Path(tmp), git(root, "merge-base", since, rev), since)[3]
+    return checked(root, rev, since)[0]
 
 
 def make(rt, argv: list[str], confirm=owner_confirm) -> int:
@@ -282,8 +290,10 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
                 raise EchoError(USAGE)
         if len(rest) > 1:
             raise EchoError(USAGE)
-        changed = check(root, rest[0] if rest else "HEAD", since)
+        changed, found_notes = checked(root, rest[0] if rest else "HEAD", since)
         print(f"release check: {'holds together' if since else 'releasable'}, changed: {', '.join(changed) or 'none'}")
+        for n in found_notes:
+            print(f"  note {n['path']}: {(n['text'].splitlines() or ['-'])[0]} ({n['bump']})")
         return 0
     if len(argv) > 1:
         raise EchoError(USAGE)

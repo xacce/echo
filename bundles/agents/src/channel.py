@@ -82,7 +82,7 @@ class Channel:
                 self.drain(exc)
                 answer = self.exchange(request, prepared)
         if "error" in answer:
-            raise Rejected(answer["error"], answer.get("free_at"), answer.get("why"))
+            raise Rejected(answer["error"], answer.get("free_at"), answer.get("why"), answer.get("why_reasons"))
         return answer
 
     def exchange(self, request, prepared):

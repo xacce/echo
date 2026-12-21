@@ -130,7 +130,8 @@ class Invocation:
         self.active = None
         self.redirect = self.grant = self.target = self.transfer = self.wait_until = None
         self.deadline = channel.deadline
-        self.wait_reasons = []
+        self.source_entries, self.source_raw = [], []
+        self.alternative_entries, self.alternative_raw = [], []
 
     def announce(self):
         if self.progress:
@@ -172,26 +173,62 @@ class Invocation:
         self.transfer.commit()
         self.skipped = {name}
         self.wait_until = None
-        self.wait_reasons.clear()
+        self.source_entries, self.source_raw = [], []
+        self.alternative_entries, self.alternative_raw = [], []
 
-    def add_why(self, why):
-        """Keep each distinct short reason from every decision that led to the wait."""
+    @staticmethod
+    def _entries(answer):
+        if not isinstance(answer, dict):
+            return None
+        entries = answer.get("why_reasons")
+        if isinstance(entries, list):
+            return [dict(entry) for entry in entries if isinstance(entry, dict)]
+        return None
+
+    @staticmethod
+    def _add_raw(target, why):
         if not isinstance(why, str):
             return
         for part in why.split("; "):
             part = part.strip()
-            if part and part not in self.wait_reasons:
-                self.wait_reasons.append(part)
+            if part and part not in target:
+                target.append(part)
+
+    def set_source(self, answer):
+        entries = self._entries(answer)
+        self.source_entries = entries or []
+        self.source_raw = []
+        if not entries:
+            if isinstance(answer, dict):
+                self._add_raw(self.source_raw, answer.get("why"))
+            else:
+                self._add_raw(self.source_raw, answer)
+
+    def set_alternatives(self, answer):
+        entries = self._entries(answer)
+        self.alternative_entries = entries or []
+        self.alternative_raw = []
+        if not entries:
+            if isinstance(answer, dict):
+                self._add_raw(self.alternative_raw, answer.get("why"))
+            else:
+                self._add_raw(self.alternative_raw, answer)
 
     def wait_why(self):
-        return "; ".join(self.wait_reasons) or None
+        text = selection.format_reasons(self.source_entries + self.alternative_entries)
+        raw = []
+        for part in [*self.source_raw, *self.alternative_raw]:
+            if part not in raw and part != text:
+                raw.append(part)
+        return "; ".join([part for part in (text, *raw) if part]) or None
 
     def earliest_wait(self, available, why=None):
-        """Keep the earliest release time, and every short why from every decision that produced a wait."""
+        """Keep the earliest release time; the reasons themselves come from the source and latest reservation."""
         if available and (self.wait_until is None
                           or selection.timestamp(available) < selection.timestamp(self.wait_until)):
             self.wait_until = available
-        self.add_why(why)
+        if why:
+            self._add_raw(self.source_raw, why)
         return self.wait_until
 
     def expired(self):
@@ -215,14 +252,16 @@ class Invocation:
                                     redirect=None if key else self.redirect, refresh=bool(key and len(self.result["hops"]) > 1))
         except Rejected as exc:
             self.channel.event("reservation_failed", instance=source, reason=str(exc))
-            return exc.free_at, exc.why
+            self.set_alternatives({"why": exc.why, "why_reasons": getattr(exc, "why_reasons", None)})
+            return exc.free_at
         self.grant = answer.get("reservation")
         if self.grant:
             self.target = choice
-            return None, None
-        self.add_why(answer.get("why"))
-        return earliest((answer.get("free_at"), answer.get("why")),
-                        *((end, "network") for end in self.network_until.values()))
+            self.set_alternatives(None)
+            return None
+        self.set_alternatives(answer)
+        return earliest((answer.get("free_at"), None),
+                        *((end, None) for end in self.network_until.values()))[0]
 
     def recipient(self, key, directory):
         grant = self.grant
@@ -259,9 +298,9 @@ class Invocation:
         expired = set()
         while not self.expired():
             if not self.grant:
-                available, why = self.reserve(source, key)
+                available = self.reserve(source, key)
                 if not self.grant:
-                    self.earliest_wait(available, why)
+                    self.earliest_wait(available)
                     return None
             name = self.grant["instance"]
             try:
@@ -270,7 +309,9 @@ class Invocation:
             except (OSError, ValueError, RuntimeError) as exc:
                 reason = str(exc) if isinstance(exc, Rejected) else type(exc).__name__
                 self.channel.event("target_lost", instance=name, reason=reason)
-                self.earliest_wait(getattr(exc, "free_at", None), getattr(exc, "why", None))
+                if isinstance(exc, Rejected) and (exc.why or getattr(exc, "why_reasons", None)):
+                    self.set_alternatives({"why": exc.why, "why_reasons": exc.why_reasons})
+                self.earliest_wait(getattr(exc, "free_at", None))
                 if self.active != key:
                     # Y was admitted but never started. Its incoming lease
                     # authorizes reselection with the untouched X packet.
@@ -295,11 +336,11 @@ class Invocation:
             self.own(answer)
             return Admission(choice, answer, job, session.get("native") if session else None)
         self.wait_until = answer["free_at"]
-        self.add_why(answer.get("why"))
+        self.set_source(answer)
         if session and job.get("model_tag") and session.get("filters") == selection.filters(job):
             self.redirect = answer.get("redirect")
             self.skipped.add(session["instance"])
-            self.earliest_wait(*self.reserve(session["instance"], None))
+            self.earliest_wait(self.reserve(session["instance"], None))
         if not self.grant:
             if choice.binding_error:
                 raise Rejected(choice.binding_error)
@@ -359,7 +400,7 @@ class Invocation:
             return None
         self.result["stage"] = "handoff"
         if not self.grant:
-            self.earliest_wait(*self.reserve(name, key))
+            self.earliest_wait(self.reserve(name, key))
         if run.confirmed and not self.expired():
             self.transfer.capture(inst, run.adapter, run.sid, run.note.written, choice.registry.output_chars)
             # If nobody can take over, checkpoint X without changing the next
@@ -373,8 +414,8 @@ class Invocation:
         if kind == "network":
             if not self.wait_until:
                 self.wait_until = selection.retry_time(selection.now(), choice.registry.retry_seconds)
-            if not self.wait_reasons:
-                self.add_why("network")
+            if not self.wait_why():
+                self._add_raw(self.source_raw, "network")
             # Distinguish an exhausted network retry budget on every route
             # from a wait for a busy or quota-limited alternative.
             if all(agent in self.network_until for agent, _ in choice.registry.candidates(self.job)):

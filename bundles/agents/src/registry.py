@@ -142,10 +142,28 @@ class Registry:
                     if tag in model_tags(model) and inst["type"] in model["runs_on"]:
                         yield name, key
 
-    def unmatched(self, config):
-        """Why the hard filters leave no candidate pair, when they do."""
+    def unmatched(self, config, only=None):
+        """Why the hard filters leave no candidate pair, when they do. `only`: explain that pinned session instance."""
         required = set(config.get("agent_tags", []))
         tag = config.get("model_tag")
+        if only is not None:
+            inst = self.instances.get(only)
+            if inst is None:
+                return f"session instance {only} is no longer configured"
+            if not required.issubset(inst["tags"]):
+                if required:
+                    return f"session instance {only} does not match tags " + ", ".join(sorted(required))
+                return f"session instance {only} does not match the call"
+            if tag is not None:
+                models = [key for key, model in self.models.items()
+                          if tag in model_tags(model) and inst["type"] in model["runs_on"]]
+                if not models:
+                    if not any(tag in model_tags(model) for model in self.models.values()):
+                        return f"no model has tag {tag}"
+                    return f"session instance {only} has no model with tag {tag}"
+            elif not getattr(self.adapters[only], "modelless", False):
+                return f"session instance {only} cannot run without a model tag"
+            return None
         names = [name for name, inst in self.instances.items() if required.issubset(inst["tags"])]
         if not names:
             if required:

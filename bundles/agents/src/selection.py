@@ -311,45 +311,77 @@ def _clock(when):
     return when.astimezone(timezone.utc).strftime("%H:%M")
 
 
-def explain(facts, filters=None, unmatched=None):
-    """A short why no candidate could take the call, for people reading a task or runner."""
-    if not facts:
-        if unmatched is not None:
-            return unmatched
-        filters = filters or {}
-        tags = filters.get("agent_tags") or []
-        tag = filters.get("model_tag")
-        if tags:
-            return "no instance has tags " + ", ".join(tags)
-        if tag:
-            return f"no instance has model tag {tag}"
-        return "no instance matches the call"
-    names = list(dict.fromkeys(fact["name"] for fact in facts))
-    many = len(names) > 1
-    health = list(dict.fromkeys(fact["name"] for fact in facts if "health" in fact["reasons"]))
-    limits, reserved, busy = {}, {}, []
+def _iso(at):
+    if at is None:
+        return None
+    if isinstance(at, str):
+        try:
+            return timestamp(at).isoformat()
+        except (TypeError, ValueError):
+            return at
+    return at.isoformat()
+
+
+def reason_entries(facts):
+    """Structured short reasons from choose facts, for combining and formatting in one place."""
+    entries = []
     for fact in facts:
         name, reasons = fact["name"], fact["reasons"]
+        if "health" in reasons:
+            entries.append({"instance": name, "reason": "health"})
         if "limit" in reasons:
-            at = fact["limit_at"]
-            limits.setdefault(name, {}).setdefault(at.isoformat() if at else None, at)
-        if "busy" in reasons and fact["busy"] and fact["busy"] not in busy:
-            busy.append(fact["busy"])
+            entries.append({"instance": name, "reason": "limit", "until": _iso(fact.get("limit_at"))})
+        if "busy" in reasons and fact.get("busy"):
+            entries.append({"instance": name, "reason": "busy", "text": fact["busy"]})
         if "reserved" in reasons:
-            at = fact["reserved_at"]
-            reserved.setdefault(name, {}).setdefault(at.isoformat() if at else None, at)
+            entries.append({"instance": name, "reason": "reserved", "until": _iso(fact.get("reserved_at"))})
+    return entries
 
-    def times_text(entries):
+
+def format_reasons(entries):
+    """Format combined per-instance reasons once: named reasons, deduplicated per instance, quota times kept."""
+    entries = [entry for entry in entries or [] if isinstance(entry, dict)]
+    if not entries:
+        return ""
+    names = list(dict.fromkeys(entry.get("instance") for entry in entries
+                               if isinstance(entry.get("instance"), str)))
+    many = len(names) > 1
+    health, busy = [], []
+    limits, reserved = {}, {}
+    for entry in entries:
+        name, reason = entry.get("instance"), entry.get("reason")
+        if not isinstance(name, str) or not name:
+            continue
+        if reason == "health":
+            if name not in health:
+                health.append(name)
+        elif reason == "limit":
+            at = _iso(entry.get("until"))
+            limits.setdefault(name, {})[at] = at
+        elif reason == "busy":
+            text = entry.get("text") or (f"{name} {entry.get('detail')}" if entry.get("detail") else name)
+            if text not in busy:
+                busy.append(text)
+        elif reason == "reserved":
+            at = _iso(entry.get("until"))
+            reserved.setdefault(name, {})[at] = at
+
+    def times_text(values):
         out = []
-        for at in entries.values():
-            clock = _clock(at) if at else "unknown"
+        for at in values.values():
+            clock = "unknown"
+            if at:
+                try:
+                    clock = _clock(timestamp(at))
+                except (TypeError, ValueError, AttributeError):
+                    clock = str(at)
             if clock not in out:
                 out.append(clock)
         return out
 
-    def named_entries(entries):
+    def named_entries(group):
         out = []
-        for name, values in entries.items():
+        for name, values in group.items():
             clocks = times_text(values)
             if not clocks:
                 out.append(name)
@@ -376,10 +408,27 @@ def explain(facts, filters=None, unmatched=None):
             parts.append("reserved until " + ", ".join(clocks) if clocks and clocks != ["unknown"] else "reserved")
         else:
             parts.append("reserved: " + ", ".join(named_entries(reserved)))
-    return "; ".join(parts) or unmatched or "no instance can take the call"
+    return "; ".join(parts)
 
 
-def choose(candidates, state, info, when, token=None, filters=None, unmatched=None):
+def explain(facts, filters=None, unmatched=None):
+    """A short why no candidate could take the call, for people reading a task or runner."""
+    entries = reason_entries(facts)
+    if entries:
+        return format_reasons(entries)
+    if unmatched is not None:
+        return unmatched
+    filters = filters or {}
+    tags = filters.get("agent_tags") or []
+    tag = filters.get("model_tag")
+    if tags:
+        return "no instance has tags " + ", ".join(tags)
+    if tag:
+        return f"no instance has model tag {tag}"
+    return "no instance matches the call"
+
+
+def choose_reasons(candidates, state, info, when, token=None, filters=None, unmatched=None):
     ranked, rows, times, facts = [], [], [], []
     for candidate in candidates:
         name, key = candidate.name, candidate.model
@@ -435,4 +484,12 @@ def choose(candidates, state, info, when, token=None, filters=None, unmatched=No
             ranked.append((priority, -left if left is not None else 1, inst["priority"], name, key))
     options = [(name, key) for *_, name, key in sorted(ranked)]
     free = min(times).isoformat() if times else None
-    return options, rows, free, explain(facts, filters, unmatched)
+    entries = reason_entries(facts)
+    why = format_reasons(entries) if entries else explain((), filters, unmatched)
+    return options, rows, free, why, entries
+
+
+def choose(candidates, state, info, when, token=None, filters=None, unmatched=None):
+    options, rows, free, why, _ = choose_reasons(candidates, state, info, when, token, filters, unmatched)
+    return options, rows, free, why
+

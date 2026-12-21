@@ -327,7 +327,7 @@ class Calls(TestCase):
             follow = client.call(dict(self.config, session=first["session"]), api=api)
             self.assertEqual((follow["outcome"], follow["free_at"], follow["why"]),
                              ("no_candidate", reset.isoformat(),
-                              f"busy: a 1/1 (max_parallel); limit until {clock}"))
+                              f"limit: b until {clock}; busy: a 1/1 (max_parallel)"))
 
         # Both full: neither named reason is lost merely because it has no release time.
         api = self.configure({"c": self.instance("c", .9), "d": self.instance("d", .8)})
@@ -339,7 +339,8 @@ class Calls(TestCase):
                 leases.enter_context(channel.lease(answer["key"]))
             follow = client.call(dict(self.config, session=first["session"]), api=api)
             self.assertEqual((follow["outcome"], follow["free_at"], follow["why"]),
-                             ("no_candidate", None, "busy: c 1/1 (max_parallel); busy: d 1/1 (max_parallel)"))
+                             ("no_candidate", None,
+                              "busy: c 1/1 (max_parallel), d 1/1 (max_parallel)"))
 
         # Two matching models on one full instance are one named reason, not two.
         models = {**self.models, "other": {"tags": {"high": 1}, "runs_on": {"demo": self.binding}}}
@@ -357,6 +358,36 @@ class Calls(TestCase):
                  datetime(2030, 1, 1, 15, 0, tzinfo=timezone.utc)]
         self.assertEqual(selection.explain([{**fact, "limit_at": at} for at in times]),
                          "limit until 14:05, 15:00")
+
+    def test_resume_pinned_session_and_limit_exit_keep_only_their_own_named_reasons(self):
+        reset = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(minute=5, second=0, microsecond=0)
+        later = reset + timedelta(hours=1)
+        clock, later_clock = reset.strftime("%H:%M"), later.strftime("%H:%M")
+        job = client.normalize(self.config, self.p.root)
+
+        # Both limited: each limit keeps its instance name and its own reset.
+        api = self.configure({"e": self.instance("e", limits={"resets_at": reset.isoformat()}),
+                              "f": self.instance("f", limits={"resets_at": later.isoformat()})})
+        both = client.call(self.config, api=api)
+        self.assertEqual((both["outcome"], both["free_at"], both["why"]),
+                         ("no_candidate", reset.isoformat(), f"limit: e until {clock}, f until {later_clock}"))
+
+        # A hits its limit: the exit names only A, the reservation names B once, with no stale probe.
+        hit = {"kind": "limit", "resets_at": reset.isoformat()}
+        api = self.configure({"g": self.instance("g", .9, classification=hit),
+                              "h": self.instance("h", limits={"resets_at": later.isoformat()})})
+        waited = client.call(self.config, api=api)
+        self.assertEqual((waited["outcome"], waited["free_at"], waited["why"]),
+                         ("limited_wait", reset.isoformat(), f"limit: g until {clock}, h until {later_clock}"))
+
+        # A session pinned to i cannot move to j just because only j has the new tag.
+        api = self.configure({"i": self.instance("i", .9),
+                              "j": dict(self.instance("j", 1), tags=["matt-flow"])})
+        first = client.call(dict(self.config, agent_tags=["local", "work"]), api=api)
+        self.assertEqual((first["outcome"], first["instance"]), ("done", "i"))
+        moved = client.call(dict(self.config, session=first["session"], agent_tags=["matt-flow"]), api=api)
+        self.assertEqual((moved["outcome"], moved["free_at"], moved["why"]),
+                         ("no_candidate", None, "session instance i does not match tags matt-flow"))
 
     def test_health_threshold_reservation_and_first_release(self):
         future = datetime.now(timezone.utc) + timedelta(hours=2)

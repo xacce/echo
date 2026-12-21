@@ -90,8 +90,9 @@ class SweepTests(TestCase):
         self.head = HEAD
         self.rows, self.works, self.made, self.reqs, self.listings = [], [], [], {}, {}
         self.keys, self.task_keys = {}, {}  # ARC's and the tasks store's: key -> the request / (the task, its payload)
+        self.last = 0  # ARC's last number given: never given again, a taken request's neither
         self.echoed, self.calls = [], []
-        self.stop_after = None  # "arc request", "arc rows --drop", "tasks add" or "tasks release": the runner stops
+        self.stop_after = None  # "arc request", "arc take", "tasks add" or "tasks release": the runner stops
         # right after it
         self.stop_before = None  # "tasks release": the runner stops right before it
         self.sweep = self.load()
@@ -123,7 +124,7 @@ class SweepTests(TestCase):
             key = opt(a, "--key")
             n = self.keys.get(key)
             if n is None or (self.reqs.get(n) or {}).get("key") != key:  # ARC keeps one request a key
-                n = max(self.reqs, default=0) + 1
+                self.last = n = self.last + 1
                 self.keys[key] = n
                 self.reqs[n] = {"id": n, "key": key, "state": "queued", "commit": opt(a, "--commit"),
                                 "tests": ids_of(a), "list": "--list" in a, "background": "--background" in a,
@@ -146,15 +147,19 @@ class SweepTests(TestCase):
                 return out("", 1, "arc: no such request")
             if not req["list"] or req["state"] != "done" or req["error"] or req["listed"] is None:
                 return out("", 1, f"arc: request {n} is no finished listing")
-            if "--drop" in a:
-                req["dropped"] = True
-                self.listings.pop(n, None)
-                if self.stop_after == "arc rows --drop":
-                    raise Stop()
-                return out(json.dumps({"id": n, "dropped": True}))
-            if req.get("dropped"):
-                return out("", 1, f"arc: request {n}: its rows were dropped")
             return out(json.dumps(self.listings[n]))
+        if a[:2] == ("arc", "take"):  # the answer, then the request is gone with its rows and key
+            n = int(a[2])
+            req = self.reqs.get(n)
+            if req is None:
+                return out("", 1, "arc: no such request")
+            if req["state"] != "done":
+                return out("", 1, f"arc: request {n} is not finished ({req['state']}): take it once it is done")
+            del self.reqs[n]
+            self.listings.pop(n, None)
+            if self.stop_after == "arc take":
+                raise Stop()
+            return out(json.dumps(req))
         raise AssertionError(f"unexpected command {a}")
 
     def tasks(self, *a):
@@ -215,8 +220,8 @@ class SweepTests(TestCase):
     def batch_requests(self) -> list[tuple]:
         return [e for e in self.requests() if "--list" not in e]
 
-    def drops(self) -> list[tuple]:
-        return [e for e in self.echoed if e[:2] == ("arc", "rows") and "--drop" in e]
+    def takes(self) -> list[tuple]:
+        return [e for e in self.echoed if e[:2] == ("arc", "take")]
 
     def finish(self, n: int, **results) -> None:
         """ARC ran request N: these results, with the explicit report's proof."""
@@ -271,10 +276,10 @@ class SweepTests(TestCase):
         state = self.state()
         cur = state["current"]
         self.assertEqual(cur["tests"], ["py:b", "py:c", "py:a"])
-        self.assertEqual((cur["listing"]["done"], cur["listing"]["dropped"]), (True, True))
+        self.assertEqual((cur["listing"]["done"], cur["listing"]["spent"]), (True, None))
         self.assertEqual(state["skip"], [])  # left out of this selection only
-        self.assertEqual(self.drops(), [("arc", "rows", "1", "--drop")])  # taken and saved: ARC keeps them no more
-        self.assertNotIn(1, self.listings)
+        self.assertEqual(self.takes(), [("arc", "take", "1")])  # its tests saved: ARC keeps it no more
+        self.assertNotIn(1, self.reqs)
         (req,) = self.batch_requests()
         self.assertEqual(req[:4], ("arc", "request", "--commit", HEAD))
         self.assertEqual(ids_of(req), ["py:b", "py:c", "py:a"])
@@ -534,25 +539,48 @@ class SweepTests(TestCase):
         self.rounds(1)
         self.assertEqual(self.state()["current"]["tests"], ["py:a"])
 
-    def test_a_listing_s_rows_are_dropped_once_the_tests_taken_are_saved_also_across_a_stop(self):
+    def test_a_finished_request_is_taken_from_arc_once_its_outcome_is_saved_also_across_a_stop(self):
+        self.rows = [row("py:a"), row("py:b")]
+        self.rounds(1)
+        self.list_done(1)
+        self.rounds(1)  # taken and saved; the request not taken from ARC yet
+        self.assertEqual(self.state()["current"]["listing"]["spent"], 1)
+        self.assertIn(1, self.reqs)
+        self.sweep = self.load()  # stopped before the take: the next process takes it
+        self.stop_after = "arc take"
+        with self.assertRaises(Stop):
+            self.rounds(1)  # ARC removed it, the runner stopped before saving so
+        self.stop_after = None
+        self.assertNotIn(1, self.reqs)
+        self.assertEqual(self.state()["current"]["listing"]["spent"], 1)
+        self.sweep = self.load()
+        self.rounds(2)  # taken once more (ARC: no such request, nothing to do), then never again; the batch asked
+        self.assertEqual(len(self.takes()), 2)
+        self.assertEqual(self.state()["current"]["listing"]["spent"], None)
+        self.assertEqual(len(self.batch_requests()), 1)
+        n = self.state()["current"]["batches"][0]["request"]
+        self.finish(n, **{"py:a": "passed", "py:b": "failed"})
+        self.rounds(1)  # read: its outcomes saved with the request to take
+        cur = self.state()["current"]
+        self.assertEqual((cur["results"], cur["batches"][0]["spent"]), ({"py:a": "passed", "py:b": "failed"}, n))
+        self.assertIn(n, self.reqs)
+        self.rounds(1)
+        self.assertNotIn(n, self.reqs)  # nothing of the sweep's stays in ARC
+        self.assertEqual(self.takes()[-1], ("arc", "take", str(n)))
+        self.assertEqual(self.reqs, {})
+
+    def test_a_listing_an_older_sweep_left_undropped_is_taken(self):
         self.rows = [row("py:a")]
         self.rounds(1)
         self.list_done(1)
-        self.rounds(1)  # taken and saved; the rows not dropped yet
-        self.assertIs(self.state()["current"]["listing"]["dropped"], False)
-        self.assertIn(1, self.listings)
-        self.sweep = self.load()  # stopped before the drop: the next process drops them
-        self.stop_after = "arc rows --drop"
-        with self.assertRaises(Stop):
-            self.rounds(1)  # ARC dropped them, the runner stopped before saving so
-        self.stop_after = None
-        self.assertNotIn(1, self.listings)
-        self.assertIs(self.state()["current"]["listing"]["dropped"], False)
-        self.sweep = self.load()
-        self.rounds(2)
-        self.assertEqual(len(self.drops()), 2)  # once more after the stop (ARC: nothing more), then never again
-        self.assertIs(self.state()["current"]["listing"]["dropped"], True)
-        self.assertEqual([ids_of(r) for r in self.batch_requests()], [["py:a"]])
+        self.rounds(1)
+        state = self.state()  # as an older sweep saved it: the rows still to drop, no request to take
+        state["current"]["listing"].update(spent=None, dropped=False)
+        self.save(state)
+        self.rounds(1)
+        self.assertEqual(self.takes(), [("arc", "take", "1")])
+        self.assertNotIn("dropped", self.state()["current"]["listing"])
+        self.assertNotIn(1, self.reqs)
 
     def test_a_retry_waits_its_backoff_and_sweep_says_why(self):
         self.rows = [row("py:a")]
@@ -884,9 +912,9 @@ class CommandTests(TestCase):
         batch = arc_.load(arc_api, 2)
         self.assertEqual((batch["commit"], batch["tests"], batch["explicit"], batch["background"], batch["budget"]),
                          (dev, ["listing:a"], True, True, "auto"))
-        self.assertFalse(arc_.rows_file(arc_api, 1).exists())  # its rows dropped once the tests taken were saved
+        self.assertIsNone(arc_.load(arc_api, 1))  # taken (`arc take`) once the tests taken were saved: gone
+        self.assertFalse(arc_.rows_file(arc_api, 1).exists())  # with its rows
         self.assertEqual(p.git("rev-parse", "HEAD"), main)  # the main checkout untouched
-        self.assertIsNone(arc_.load(arc_api, 1)["slot"])  # ARC gave its slot back
 
     def test_the_service_is_contributed_and_sweep_says_it_is_off_by_default(self):
         p = self.project(units=["tests-repair"], local={"requires": {"tests-repair": ">=1"}})

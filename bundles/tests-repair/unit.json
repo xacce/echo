@@ -2,7 +2,7 @@
  "name": "tests-repair",
  "description": "Red tests fixed by a chain: a tests-repair task reruns its reds through ARC at the dev head and plans the still red ones; the test sweep service feeds it the reds of the stalest tests.",
  "api": 3,
- "requires": {"arc": ">=5", "matt-flow": ">=3", "tests": ">=4", "tasks": ">=4", "catalog": ">=1", "runner": ">=3", "versions": ">=1"},
+ "requires": {"arc": ">=6", "matt-flow": ">=3", "tests": ">=4", "tasks": ">=4", "catalog": ">=1", "runner": ">=3", "versions": ">=1"},
  "commands": {"step": "cli:step_", "session": "cli:session_", "serve": "cli:serve", "sweep": "cli:sweep_"},
  "contrib": {
   "tasks:types": [{"id": "tests-repair", "value": {"type": "tests-repair", "command": "step", "agent_tags": ["tests-repair"], "exclusive": ["dev"]}}],

@@ -23,6 +23,10 @@ The task answers `wait` while the request is not done; an error of the
 request blocks the task (the field goes, opened again it asks anew); if the dev branch moved while it waited,
 actualization starts again at the new head (unless a publication was already completed, recovered from the remote
 branch head). Then a slot on its own branch repair/<id> at the dev branch's head.
+The task takes its request (`arc take`: ARC removes it, only the one its selection names) once it is done with it:
+when the task is done, and when the field goes (an error, a refused or stale request, a restart). A request ARC no
+longer has (its backstop removes a finished one nobody took for a day) is asked anew; the session actualizes again
+then, unless its plan is published (that one needs the request no more).
 The session (`tests-repair session`, a script agent) works at the request's commit (never a newer dev): it reads the
 perma red marks and test discovery there, revalidates that dev is still that commit before planning and before
 publishing (else actualization starts again on the new head and unfinished drafts are dropped), and sorts what the
@@ -57,6 +61,7 @@ to matt-flow's api.
 import contextlib
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -69,6 +74,7 @@ UNIT = ("The given red tests pass again. Each failed outside the responsibility 
         "may be rewritten, deleted when it checks nothing that still exists, or joined by new ones.")
 PASSED, MISSING = "passed", "missing"
 SELECTION = "request_selection"  # the task's field: what the stored ARC request was selected from
+NO_REQUEST = "no such request"  # ARC's answer for a request it does not have (taken, removed, never made)
 RED = ("failed", "too-slow", "timeout")  # the outcomes that go into the chain; skipped/unknown are not confirmed
 STATE = "repair_state"  # the task's field: the persisted intent/plan/publication state, resumed on a retry
 REPORT_VERSION = 1  # the completed report proof an explicit ARC executor stamps
@@ -108,9 +114,13 @@ def ids_file(ids: list[str]):
         yield path
 
 
-def read_json(*args: str, label: str | None = None, cwd: Path | None = None, env: dict | None = None):
-    """A unit command's JSON stdout; a failed or non-JSON answer is a FlowError naming the command."""
+def read_json(*args: str, label: str | None = None, cwd: Path | None = None, env: dict | None = None,
+              none_if: str | None = None):
+    """A unit command's JSON stdout; a failed or non-JSON answer is a FlowError naming the command. NONE_IF: a failure
+    whose output says it is None (as ARC's "no such request")."""
     r = flow.echo(*args, cwd=cwd, env=env, check=False)
+    if r.returncode and none_if is not None and none_if in r.stdout + r.stderr:
+        return None
     try:
         if r.returncode:
             raise ValueError
@@ -222,6 +232,8 @@ def stale(task: dict, req: dict) -> str | None:
 
 
 def forget_request(tid: int | str, fields: dict) -> None:
+    """The task is done with its ARC request: taken (take_request), then its fields go."""
+    take_request(fields)
     for key in ("request", SELECTION):
         flow.tasks("field", str(tid), key, "--remove")
         fields.pop(key, None)
@@ -300,10 +312,33 @@ def restart(tid: int, cwd: Path, commit: str, current: str, task: dict | None = 
 # --- actualize: the reds through ARC at the dev branch's head ---
 
 def arc_request(n) -> dict | None:
-    """The ARC request N (`arc show`); None for a field that is no request number."""
+    """The ARC request N (`arc show`); None for a field that is no request number, or a request ARC no longer has
+    (taken, or removed by ARC's backstop: nobody took it for a day)."""
     if not str(n or "").isdigit():
         return None
-    return read_json("arc", "show", str(n), label=f"arc show {n}")
+    return read_json("arc", "show", str(n), label=f"arc show {n}", none_if=NO_REQUEST)
+
+
+def take_request(fields: dict) -> None:
+    """The task is done with its ARC request (the field `request`): taken (`arc take`: ARC removes it) when it is the
+    task's own, the one its saved selection names (number and tests). A failure is said, never the task's: ARC's
+    backstop removes a finished request nobody took (a request not finished yet is one)."""
+    n, kept = fields.get("request"), fields.get(SELECTION)
+    if isinstance(kept, str):
+        try:
+            kept = json.loads(kept)
+        except ValueError:
+            kept = None
+    if not str(n or "").isdigit() or not isinstance(kept, dict) or kept.get("request") != int(n):
+        return
+    try:
+        req = arc_request(n)
+        if req is None or sorted(req.get("tests") or []) != kept.get("tests"):
+            return  # gone already, or not the one selected
+        read_json("arc", "take", str(n), label=f"arc take {n}", none_if=NO_REQUEST)
+    except flow.FlowError as e:
+        print(f"tests-repair: ARC request {n} not taken (ARC's backstop removes it): {e}", file=sys.stderr,
+              flush=True)
 
 
 def remote_head(chain: str, cwd: Path) -> str:
@@ -878,18 +913,25 @@ def run(tid: int) -> None:
     fields = task["fields"]
     cwd = Path(fields["slot"])
     req = arc_request(fields.get("request"))
-    if req is None:
+    if req is None and not str(fields.get("request") or "").isdigit():
         flow.tasks("section", str(tid), "result", "No red test to take: none, or each one is given to a work task "
                    "already.")
         return finish(tid, cwd, fields)
-    check_request(task, req)
-    commit = req["commit"]
     state = state_of(task)
     if state is not None:
         state = recover_published(tid, state)
-    why = stale(task, req)
-    if why and not (state is not None and state.get("published")):  # a published plan finishes as published
-        return restart(tid, cwd, commit, commit, task, state, why=f"{why}: actualizing again.")
+    published = state is not None and bool(state.get("published"))
+    if req is None:  # ARC no longer has it (its backstop: the task waited a day): a published plan needs it no more
+        if not published:
+            return restart(tid, cwd, "", "", task, state, why=f"ARC request {fields['request']} is gone (removed by "
+                                                              "ARC's backstop?): actualizing again.")
+        commit = state["commit"]
+    else:
+        check_request(task, req)
+        commit = req["commit"]
+        why = stale(task, req)
+        if why and not published:  # a published plan finishes as published
+            return restart(tid, cwd, commit, commit, task, state, why=f"{why}: actualizing again.")
     if state is not None and state.get("commit") != commit:
         return restart(tid, cwd, state.get("commit") or commit, commit, task, state,
                        why=f"The repair state was for another commit than ARC request {req['id']}: actualizing again.")
@@ -930,3 +972,4 @@ def run(tid: int) -> None:
 def finish(tid: int, cwd: Path, fields: dict | None = None) -> None:
     cleanup(tid, fields if fields is not None else {"slot": str(cwd)}, cwd)
     flow.tasks("move", str(tid), "done")
+    take_request(fields or {})  # after: a stop before it leaves the request to ARC's backstop, never a task to redo

@@ -69,6 +69,7 @@ class TestsRepairTests(TestCase):
         self.dirty = " M perma"  # what `git status` says of the perma file after a clear
         self.req = None  # the ARC request `arc show` answers
         self.next_req = 5  # the next request number `arc request` makes
+        self.taken = []  # the requests `arc take` took (ARC removed them)
         self.release_calls, self.fail_release = 0, 0
         self.fail_plan = False
         self.plan_attempts = 0
@@ -176,6 +177,15 @@ class TestsRepairTests(TestCase):
             return out(json.dumps(self.req))
         if a[:2] == ("arc", "show"):
             return out(json.dumps(self.req)) if self.req else out("", 1, "no such request")
+        if a[:2] == ("arc", "take"):  # the answer, then the request is gone; its number is never given again
+            if not self.req or str(self.req["id"]) != a[2]:
+                return out("", 1, "arc: no such request")
+            if self.req["state"] != "done":
+                return out("", 1, f"arc: request {a[2]} is not finished ({self.req['state']}): take it once it is done")
+            req, self.req = self.req, None
+            self.taken.append(req["id"])
+            self.next_req = max(self.next_req, req["id"] + 1)
+            return out(json.dumps(req))
         if a[:3] == ("tests", "perma", "clear"):
             self.marks = [r for r in self.marks if r["id"] not in a[3:]]
             return out("perma red: cleared")
@@ -283,6 +293,31 @@ class TestsRepairTests(TestCase):
         self.assertIn(("section", "12", "result", "chain/repair-12: 2 work task(s) for 3 red test(s), released "
                                                   "(#40)."), self.calls)
         self.assertEqual(self.calls[-1], ("move", "12", "done"))
+        self.assertEqual((self.taken, self.req), ([5], None))  # done: its request taken from ARC, gone
+
+    def test_a_request_arc_no_longer_has_is_asked_anew_unless_the_plan_is_published(self):
+        self.arc(**{"py:a": "failed"})
+        self.files = {"py:a": "tests/a.py"}
+        self.req, self.next_req = None, 6  # ARC's backstop removed it (the task waited past a day); 5 never again
+        self.repair.run(12)
+        self.assertEqual(self.plans, [])
+        self.assertIn(("field", "12", "request", "--remove"), self.calls)
+        self.assertEqual(self.calls[-1], ("move", "12", "open"))  # prepared again: a new request at dev's head
+        self.assertIn("ARC request 5 is gone", self.result())
+        self.assertEqual(self.prepare(), {"wait": "ARC request 6 queued"})
+
+    def test_a_published_plan_finishes_without_its_request(self):
+        self.arc(**{"py:a": "failed"})
+        self.files = {"py:a": "tests/a.py"}
+        self.mark("py:a")
+        self.fail_release = 1
+        self.flow.run_as_agent(12, {self.repair.TYPE: self.repair.run})
+        self.assertTrue(self.task["fields"]["repair_state"]["published"])
+        self.req = None  # removed by ARC's backstop while the task was blocked
+        self.repair.run(12)  # the published plan needs it no more: released, done
+        self.assertEqual((len(self.plans), self.release_calls), (1, 2))
+        self.assertEqual(self.calls[-1], ("move", "12", "done"))
+        self.assertEqual(self.taken, [])
 
     def test_a_red_that_passes_is_flaky_recorded_and_left_out_of_the_chain(self):
         self.task["fields"].update(tests=["py:a.T.x", "py:b.T.y", "py:f1", "py:f2"], commit=RED_AT)
@@ -716,6 +751,7 @@ class TestsRepairTests(TestCase):
         self.assertEqual(self.task["fields"]["request_selection"]["request"], 8)
         self.assertEqual(self.prepare(), {"wait": "ARC request 8 queued"})  # now it is the task's: waited for
         self.assertFalse([c for c in self.calls if c[0] == "move"])  # never blocked for it
+        self.assertEqual(self.taken, [5])  # its own old one taken; another's number (6) and an unselected one never
 
     def test_a_source_edited_before_the_session_restarts_actualization(self):
         self.task["fields"]["tests"] = ["py:a"]
@@ -858,6 +894,7 @@ class TestsRepairTests(TestCase):
         self.selected()
         self.assertEqual(self.prepare(), {"block": f"ARC request 5 at {HEAD[:10]}: the run was lost 3 times"})
         self.assertIn(("field", "12", "request", "--remove"), self.calls)
+        self.assertEqual(self.taken, [5])  # the task is done with it: taken from ARC
         self.assertEqual(self.prepare(), {"wait": "ARC request 6 queued"})  # the stored field went; a new request
         self.assertIn(("arc", "request", "--commit", HEAD, "--id", "py:a",
                        "--explicit", "--budget", "auto", "--json"), self.echoed)

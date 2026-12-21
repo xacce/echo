@@ -734,8 +734,9 @@ def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None
     compares with (default: the dev branch). fill: the filler takes the time the budget has left."""
     if not has_tests():
         return 0, ""
-    env = {**({"ECHO_TESTS_NOT": ",".join(never)} if never else {}), **({"ECHO_PR_BASE": base} if base else {})}
-    args = (*select, *(("--budget", f"{budget:g}") if budget else ()), *(("--fill",) if fill else ()))
+    env = {"ECHO_TESTS_NOT": ",".join(never)} if never else {}
+    args = (*select, *(("--base", base) if base else ()), *(("--budget", f"{budget:g}") if budget else ()),
+            *(("--fill",) if fill else ()))
     r = tests_cli("run", *args, cwd=cwd, env=env, check=False)
     out = (r.stdout + r.stderr).strip()
     return r.returncode, out if whole else out[-TAIL:]
@@ -800,8 +801,8 @@ def record_owners(task: dict, cwd: Path) -> None:
         return
     tid, chain = str(task["id"]), task["fields"]["chain"]
     areas = [a for x in task.get("areas") or [] for a in ("--area", x)]
-    r = tests_cli("owners", "record", "--task", tid, "--chain", chain, *areas, cwd=cwd,
-             env={"ECHO_PR_BASE": chain_base(cwd, chain)}, check=False)
+    r = tests_cli("owners", "record", "--task", tid, "--chain", chain, *areas, "--base", chain_base(cwd, chain),
+                  cwd=cwd, check=False)
     if r.returncode:
         tasks("section", tid, "owners", "echo could not record the owners of this task's new tests "
               "(not your work to fix, the hand-in goes on):\n" + (r.stdout + r.stderr).strip()[-TAIL:])
@@ -868,7 +869,7 @@ def group_note(work: dict, cwd: Path, base: str) -> None:
     filter as a run's print) with the time they take to prepare. A note, never red; a note of an earlier round that
     has no numbers now goes. The agent reads it when the work comes back (red); after a green round the owner check
     reads it with the work."""
-    r = tests_cli("groups", "--task", cwd=cwd, env={"ECHO_PR_BASE": base}, check=False)
+    r = tests_cli("groups", "--task", "--base", base, cwd=cwd, check=False)
     text = r.stdout.strip() if r.returncode == 0 else ""
     if text:
         tasks("section", str(work["id"]), "group cost",
@@ -1347,7 +1348,7 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = No
     budget = float(settings().get("budget_end", BUDGET_END))
     on = deep()  # off: no budget kills the chain's tests (test_timeout bounds each); budget_end is the filler's
     clock = Clean(budget if on else None)
-    base = chain_base(cwd, dev_branch()) if has_tests() else ""  # named: an ECHO_PR_BASE around must not move --task
+    base = chain_base(cwd, dev_branch()) if has_tests() else ""  # named, explicit for --task
     # passed ones are not run again: only what the agent changed, or still fails
     rc, out = clock.run(cwd, "--task", base=base, never=END_NOT, whole=True)
     slow_only = False

@@ -220,3 +220,37 @@ class RedMarkTaskRoundTests(TestsProject, TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.ran()[before:], [])
         self.assertIn("1 marked test(s) left out", r.stdout)
+
+    def test_a_second_task_same_file_does_not_inherit_a_mark_its_owner_record_failed_to_catalogue(self):
+        """The actual flow arguments (--task --base CHAIN): inherited uncatalogued marks stay out even when task 2
+        edits the same test file; the omission count says one."""
+        git(self.repo, "switch", "-q", "-c", "chain/c", "main")
+        git(self.repo, "switch", "-q", "-c", "task/1")
+        self.commit("shared.fake", "x1\n")
+        self.mark("fake:x1")  # no owner record: uncatalogued
+        git(self.repo, "switch", "-q", "chain/c")
+        git(self.repo, "merge", "-q", "task/1")
+        git(self.repo, "switch", "-q", "-c", "task/2")
+        self.commit("shared.fake", "x1\ny1\n")  # task 2 edits the same test file
+        before = len(self.ran())
+        r = self.run_tests("run", "--task", "--base", "chain/c")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran()[before:], ["y1"])  # only task 2's own y1; task 1's marked x1 stays out
+        self.assertIn("1 marked test(s) left out", r.stdout)
+
+    def test_sync_on_a_task_branch_against_dev_still_leaves_an_inherited_mark_out(self):
+        """flow's sync check passes --task --base DEV on an in-progress task branch; an inherited uncatalogued mark
+        is still known by its chain fork."""
+        git(self.repo, "switch", "-q", "-c", "chain/c", "main")
+        git(self.repo, "switch", "-q", "-c", "task/1")
+        self.commit("one.fake", "x1\n")
+        self.mark("fake:x1")
+        git(self.repo, "switch", "-q", "chain/c")
+        git(self.repo, "merge", "-q", "task/1")
+        git(self.repo, "switch", "-q", "-c", "task/2")
+        self.commit("code.txt", "production only\n")
+        before = len(self.ran())
+        r = self.run_tests("run", "--task", "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran()[before:], [])
+        self.assertIn("1 marked test(s) left out", r.stdout)

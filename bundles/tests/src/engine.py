@@ -536,6 +536,30 @@ def fork_point() -> str:
     return git("merge-base", BASE_REF or dev_base(), "HEAD", check=False)
 
 
+def is_ancestor(commit: str, of: str) -> bool:
+    """True when commit is an ancestor of `of` (or the same commit)."""
+    return subprocess.run(["git", "merge-base", "--is-ancestor", commit, of], cwd=ROOT,
+                          capture_output=True).returncode == 0
+
+
+def chain_forks() -> list[str]:
+    """Where HEAD forked from a chain branch (local or origin's): merge bases with refs under chain/."""
+    refs = lines_of(git("for-each-ref", "--format=%(refname:short)", "refs/heads/chain/", "refs/remotes/origin/chain/",
+                        check=False))
+    return [mb for ref in refs if (mb := git("merge-base", ref, "HEAD", check=False))]
+
+
+def mark_forks() -> list[str]:
+    """The commits a mark made before this branch's task started is an ancestor of: the base fork and chain forks."""
+    return [mb for mb in [fork_point(), *chain_forks()] if mb]
+
+
+def inherited_mark(entry: dict, forks: list[str]) -> bool:
+    """True when the marked test's `since` commit predates this branch's task fork (a mark inherited from the chain)."""
+    since = entry.get("since") if isinstance(entry, dict) else None
+    return bool(since) and any(is_ancestor(since, fork) for fork in forks)
+
+
 def task_files() -> set[str]:
     mb = fork_point()
     return set(lines_of(git("diff", "--name-only", mb, "HEAD"))) if mb else set()
@@ -597,7 +621,13 @@ def left_out_marked(picked: list[Test], new: set[str]) -> tuple[list[Test], list
     marks = marked_red()
     if not marks:
         return picked, []
-    allowed = new | task_round_owned(catalog()) if current_task() is not None else set()
+    cur = current_task()
+    owner = task_round_owned(catalog()) if cur is not None else set()
+    allowed = set(owner)
+    if cur is not None and new:
+        forks = mark_forks()
+        inherited = {tid for tid in new if tid in marks and inherited_mark(marks[tid], forks)}
+        allowed |= new - inherited
     left = [t for t in picked if t.id in marks and t.id not in allowed]
     if not left:
         return picked, []

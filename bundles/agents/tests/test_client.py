@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
@@ -276,6 +276,162 @@ class Calls(TestCase):
                 machine.save(state)
             self.assertEqual(client.call(self.config, api=api)["outcome"], "done")
         self.assertEqual((self.p.root / "one.poll").read_text().splitlines(), ["poll", "poll"])
+
+    def test_client_result_carries_short_why_for_busy_limit_and_unmatched_tags(self):
+        reset = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(minute=5, second=0, microsecond=0)
+        limited_api = self.configure({"one": self.instance("one", limits={"resets_at": reset.isoformat()})})
+        limited = client.call(self.config, api=limited_api)
+        self.assertEqual((limited["outcome"], limited["free_at"], limited["why"]),
+                         ("no_candidate", reset.isoformat(), f"limit until {reset.strftime('%H:%M')}"))
+        api = self.configure({"matt-flow": self.instance("matt-flow", 1)})
+        job = client.normalize(self.config, self.p.root)
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(api, job, "holder")
+            self.assertEqual(answer["chosen"], ["matt-flow", "base"])
+            leases.enter_context(channel.lease(answer["key"]))
+            busy = client.call(self.config, api=api)
+            self.assertEqual((busy["outcome"], busy["free_at"], busy["why"]),
+                             ("no_candidate", None, "busy: matt-flow 1/1 (max_parallel)"))
+        unmatched = client.call(dict(self.config, agent_tags=["matt-flow"]), api=api)
+        self.assertEqual((unmatched["outcome"], unmatched["free_at"], unmatched["why"]),
+                         ("no_candidate", None, "no instance has tags matt-flow"))
+        hit = {"kind": "limit", "resets_at": reset.isoformat()}
+        limited_api = self.configure({"hit": self.instance("hit", .9, classification=hit)})
+        waited = client.call(self.config, api=limited_api)
+        self.assertEqual((waited["outcome"], waited["free_at"], waited["why"]),
+                         ("limited_wait", reset.isoformat(), f"limit until {reset.strftime('%H:%M')}"))
+        both_api = self.configure({"a-busy": self.instance("a-busy", 1),
+                                   "b-limit": self.instance("b-limit", limits={"resets_at": reset.isoformat()})})
+        job = client.normalize(self.config, self.p.root)
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(both_api, job, "both-holder")
+            self.assertEqual(answer["chosen"], ["a-busy", "base"])
+            leases.enter_context(channel.lease(answer["key"]))
+            both = client.call(self.config, api=both_api)
+            self.assertEqual((both["outcome"], both["why"]),
+                             ("no_candidate", f"limit: b-limit until {reset.strftime('%H:%M')}; "
+                                              "busy: a-busy 1/1 (max_parallel)"))
+
+    def test_resume_combines_source_and_alternative_reasons_and_dedupes_models(self):
+        reset = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(minute=5, second=0, microsecond=0)
+        clock = reset.strftime("%H:%M")
+        job = client.normalize(self.config, self.p.root)
+        api = self.configure({"a": self.instance("a", .9),
+                              "b": self.instance("b", limits={"resets_at": reset.isoformat()})})
+        first = client.call(self.config, api=api)
+        self.assertEqual((first["outcome"], first["instance"]), ("done", "a"))
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(api, job, "resume-holder")
+            self.assertEqual(answer["chosen"], ["a", "base"])
+            leases.enter_context(channel.lease(answer["key"]))
+            follow = client.call(dict(self.config, session=first["session"]), api=api)
+            self.assertEqual((follow["outcome"], follow["free_at"], follow["why"]),
+                             ("no_candidate", reset.isoformat(),
+                              f"limit: b until {clock}; busy: a 1/1 (max_parallel)"))
+
+        # Both full: neither named reason is lost merely because it has no release time.
+        api = self.configure({"c": self.instance("c", .9), "d": self.instance("d", .8)})
+        first = client.call(self.config, api=api)
+        with ExitStack() as leases:
+            for name in ("holder-c", "holder-d"):
+                channel, answer = self.decide_call(api, job, name)
+                self.assertEqual(answer["chosen"][0], name[-1])
+                leases.enter_context(channel.lease(answer["key"]))
+            follow = client.call(dict(self.config, session=first["session"]), api=api)
+            self.assertEqual((follow["outcome"], follow["free_at"], follow["why"]),
+                             ("no_candidate", None,
+                              "busy: c 1/1 (max_parallel), d 1/1 (max_parallel)"))
+
+        # Two matching models on one full instance are one named reason, not two.
+        models = {**self.models, "other": {"tags": {"high": 1}, "runs_on": {"demo": self.binding}}}
+        api = self.configure({"m": self.instance("m", 1)}, models)
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(api, job, "model-holder")
+            self.assertEqual(answer["chosen"][0], "m")
+            leases.enter_context(channel.lease(answer["key"]))
+            busy = client.call(self.config, api=api)
+            self.assertEqual((busy["outcome"], busy["why"]),
+                             ("no_candidate", "busy: m 1/1 (max_parallel)"))
+        fact = {"name": "m", "reasons": ["limit"], "problem": None, "busy": None, "reserved_at": None}
+        times = [datetime(2030, 1, 1, 14, 5, tzinfo=timezone.utc),
+                 datetime(2030, 1, 1, 14, 5, tzinfo=timezone.utc),
+                 datetime(2030, 1, 1, 15, 0, tzinfo=timezone.utc)]
+        self.assertEqual(selection.explain([{**fact, "limit_at": at} for at in times]),
+                         "limit until 14:05, 15:00")
+
+    def test_resume_pinned_session_and_limit_exit_keep_only_their_own_named_reasons(self):
+        reset = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(minute=5, second=0, microsecond=0)
+        later = reset + timedelta(hours=1)
+        clock, later_clock = reset.strftime("%H:%M"), later.strftime("%H:%M")
+        job = client.normalize(self.config, self.p.root)
+
+        # Both limited: each limit keeps its instance name and its own reset.
+        api = self.configure({"e": self.instance("e", limits={"resets_at": reset.isoformat()}),
+                              "f": self.instance("f", limits={"resets_at": later.isoformat()})})
+        both = client.call(self.config, api=api)
+        self.assertEqual((both["outcome"], both["free_at"], both["why"]),
+                         ("no_candidate", reset.isoformat(), f"limit: e until {clock}, f until {later_clock}"))
+
+        # A hits its limit: the exit names only A, the reservation names B once, with no stale probe.
+        hit = {"kind": "limit", "resets_at": reset.isoformat()}
+        api = self.configure({"g": self.instance("g", .9, classification=hit),
+                              "h": self.instance("h", limits={"resets_at": later.isoformat()})})
+        waited = client.call(self.config, api=api)
+        self.assertEqual((waited["outcome"], waited["free_at"], waited["why"]),
+                         ("limited_wait", reset.isoformat(), f"limit: g until {clock}, h until {later_clock}"))
+
+        # A session pinned to i cannot move to j just because only j has the new tag.
+        api = self.configure({"i": self.instance("i", .9),
+                              "j": dict(self.instance("j", 1), tags=["matt-flow"])})
+        first = client.call(dict(self.config, agent_tags=["local", "work"]), api=api)
+        self.assertEqual((first["outcome"], first["instance"]), ("done", "i"))
+        moved = client.call(dict(self.config, session=first["session"], agent_tags=["matt-flow"]), api=api)
+        self.assertEqual((moved["outcome"], moved["free_at"], moved["why"]),
+                         ("no_candidate", None, "session instance i does not match tags matt-flow"))
+
+    def test_wait_keeps_unconfirmed_rejected_network_and_modelless_reasons(self):
+        reset = datetime(2030, 1, 1, 14, 5, tzinfo=timezone.utc)
+        later = datetime(2030, 1, 1, 15, 0, tzinfo=timezone.utc)
+
+        def invocation():
+            return client.Invocation(mock.Mock(deadline=None), {}, None, {}, None)
+
+        inv = invocation()
+        inv.set_source({"why_reasons": [{"instance": "a", "reason": "limit", "until": reset.isoformat()}]})
+        inv.wait_until = reset.isoformat()
+        inv.add_source({"why_reasons": [{"instance": "b", "reason": "limit", "until": later.isoformat()}]})
+        inv.earliest_wait(later.isoformat())
+        self.assertEqual(inv.wait_until, reset.isoformat())
+        self.assertEqual(inv.wait_why(), "limit: a until 14:05, b until 15:00")
+
+        inv = invocation()
+        inv.set_source({"why_reasons": [{"instance": "a", "reason": "busy", "text": "a 1/1 (max_parallel)"}]})
+        inv.skipped.add("b")
+        inv.add_rejected("b", {"why_reasons": [{"instance": "b", "reason": "limit", "until": later.isoformat()}]})
+        inv.wait_until = later.isoformat()
+        inv.set_alternatives({"why": "", "why_reasons": []})
+        self.assertEqual(inv.wait_why(), "limit: b until 15:00; busy: a 1/1 (max_parallel)")
+
+        inv = invocation()
+        inv.set_alternatives({"why_reasons": [{"instance": "b", "reason": "limit", "until": later.isoformat()}]})
+        inv.network_until = {"a": reset.isoformat()}
+        self.assertEqual(inv.wait_why(), "limit: b until 15:00; network: a until 14:05")
+        inv.network_until = {"a": "2000-01-01T00:00:00Z"}
+        self.assertEqual(inv.wait_why(), "limit until 15:00")
+        self.assertEqual(inv.network_until, {})
+
+        command = stand_in(self.p, "plainmatch", "print('plain')")
+        api = self.configure({"plain": {"type": "script", "command": command, "home": str(self.p.home),
+                                        "tags": ["local", "work"]}},
+                             {"tagged": {"tags": {"high": 1}, "runs_on": {"script": {"model": "x"}}}})
+        none = client.call(self.config, api=api)
+        self.assertEqual((none["outcome"], none["free_at"], none["why"]),
+                         ("no_candidate", None, "no instance runs model tag high"))
+        first = client.call(dict(self.config, model_tag=None), api=api)
+        self.assertEqual((first["outcome"], first["instance"]), ("done", "plain"))
+        pinned = client.call(dict(self.config, session=first["session"]), api=api)
+        self.assertEqual((pinned["outcome"], pinned["free_at"], pinned["why"]),
+                         ("no_candidate", None, "session instance plain has no model with tag high"))
 
     def test_health_threshold_reservation_and_first_release(self):
         future = datetime.now(timezone.utc) + timedelta(hours=2)
@@ -659,6 +815,15 @@ def start(inst, model, call):
             return
         with channel.lease(answer["key"]):
             yield tuple(answer["chosen"]), channel, answer["key"]
+
+    def decide_call(self, api, job, name):
+        info = {"call": name, "session": name, "task": 7, "unit": None,
+                "project": str(api.project.common_dir)}
+        channel = client.Channel(api, info)
+        log = str(self.p.root / (name + ".log"))
+        channel.event("call", config={"log": log})
+        _, answer = client.decide(channel, dict(job, log=log))
+        return channel, answer
 
     def test_dead_socket_with_live_pid_cannot_discard_offline_preparation(self):
         api = self.configure({"one": self.instance("one", .8)})
@@ -1141,7 +1306,7 @@ while not Path('release').exists():
     time.sleep(.025)
 Path('ended').touch()
 """)
-        one = {"type": "script", "command": cmd, "home": str(self.p.home), "tags": ["first"]}
+        one = {"type": "script", "command": cmd, "home": str(self.p.home), "tags": ["first"], "max_parallel": 1}
         api = self.configure({"one": one, "two": dict(one, tags=["second"])}, {})
         config = {"prompt_file": self.prompt, "log": str(self.p.root / "shared.log"), "agent_tags": ["first"],
                   "timeout": 12}
@@ -1256,7 +1421,8 @@ Path('wrapper.pid').write_text(str(os.getpid()))
 subprocess.Popen([sys.executable, 'descendant.py'], stdin=subprocess.DEVNULL,
                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 """)
-        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home)}}, {})
+        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home),
+                                      "max_parallel": 1}}, {})
         job = {"prompt_file": self.prompt, "timeout": 12}
         proc = subprocess.Popen(api.command("agents", "call", ["--config", str(self.p.write("job", json.dumps(job)))]),
                                 cwd=self.p.root, env=api.env(), stdout=subprocess.DEVNULL)
@@ -1294,7 +1460,8 @@ Path('running').touch()
 while not Path('release').exists():
     time.sleep(.025)
 """)
-        api = self.configure({"one": {"type": "script", "command": cmd, "home": str(self.p.home)}}, {})
+        api = self.configure({"one": {"type": "script", "command": cmd, "home": str(self.p.home),
+                                      "max_parallel": 1}}, {})
         config = {"prompt_file": self.prompt, "timeout": 15, "task": 7}
         path = self.p.write("call.json", json.dumps(config))
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -1310,6 +1477,83 @@ while not Path('release').exists():
             finally:
                 self.p.write("release", "")
             self.assertEqual(first.result().returncode, 0)
+
+    def test_script_without_max_parallel_runs_two_calls_at_once(self):
+        cmd = stand_in(self.p, "both", """from pathlib import Path
+import sys, time
+name = sys.stdin.read().strip()
+Path("seen-" + name).touch()
+end = time.monotonic() + 8
+while not (Path("seen-a").exists() and Path("seen-b").exists()):
+    if time.monotonic() >= end:
+        sys.exit(1)
+    time.sleep(.025)
+print("ran-" + name)
+""")
+        api = self.configure({"one": {"type": "script", "command": cmd, "home": str(self.p.home)}}, {})
+        configs = {name: self.p.write("call-" + name + ".json", json.dumps(
+            {"prompt_file": str(self.p.write("prompt-" + name, name)), "task": 7, "timeout": 15}))
+            for name in ("a", "b")}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = {name: pool.submit(self.p.run, "agents", "call", "--config", str(path))
+                     for name, path in configs.items()}
+            results = {name: future.result() for name, future in calls.items()}
+        for name in ("a", "b"):
+            proc = results[name]
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            result = json.loads(proc.stdout)
+            self.assertEqual((result["outcome"], result["reply"]), ("done", "ran-" + name))
+
+    def test_instance_types_default_parallel_limits(self):
+        command = stand_in(self.p, "defaults", "print('defaults')")
+        api = self.configure({"script": {"type": "script", "command": command, "home": str(self.p.home)},
+                              "capped": {"type": "script", "command": command, "home": str(self.p.home),
+                                         "max_parallel": 2},
+                              "model": self.instance("model")})
+        status = self.p.run("agents", "status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        rows = json.loads(status.stdout)
+        self.assertEqual({name: row["max_parallel"] for name, row in rows.items()},
+                         {"script": None, "capped": 2, "model": 1})
+
+    def test_script_without_max_parallel_admits_many_calls_at_once(self):
+        command = stand_in(self.p, "many", "print('many')")
+        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home)}}, {})
+        job = client.normalize({"prompt_file": self.prompt, "task": 7, "tools": False}, self.p.root)
+        with ExitStack() as leases:
+            for index in range(5):
+                channel, answer = self.decide_call(api, job, "call" + str(index))
+                self.assertEqual(answer["chosen"], ["one", None])
+                leases.enter_context(channel.lease(answer["key"]))
+
+    def test_script_max_parallel_two_makes_the_third_call_busy(self):
+        command = stand_in(self.p, "capped", "print('capped')")
+        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home),
+                                      "max_parallel": 2}}, {})
+        job = client.normalize({"prompt_file": self.prompt, "task": 7, "tools": False}, self.p.root)
+        with ExitStack() as leases:
+            for index in range(2):
+                channel, answer = self.decide_call(api, job, "call" + str(index))
+                self.assertEqual(answer["chosen"], ["one", None])
+                leases.enter_context(channel.lease(answer["key"]))
+            channel, answer = self.decide_call(api, job, "third")
+            self.assertIsNone(answer["chosen"])
+            self.assertIsNone(answer["free_at"])
+        event = next(e for e in self.events(1) if e["event"] == "selection")
+        self.assertEqual([row["reasons"] for row in event["candidates"]], [["busy"]])
+
+    def test_model_instance_without_max_parallel_still_admits_one(self):
+        api = self.configure({"one": self.instance("one", .8)})
+        job = client.normalize(self.config, self.p.root)
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(api, job, "first")
+            self.assertEqual(answer["chosen"], ["one", "base"])
+            leases.enter_context(channel.lease(answer["key"]))
+            channel, answer = self.decide_call(api, job, "second")
+            self.assertIsNone(answer["chosen"])
+            self.assertIsNone(answer["free_at"])
+        event = next(e for e in self.events(1) if e["event"] == "selection")
+        self.assertEqual([row["reasons"] for row in event["candidates"]], [["busy"]])
 
 
 HANDOFF = CUSTOM + r'''
@@ -1585,7 +1829,7 @@ def final_event(inst, log):
 def notify(inst, session, command):
     with Path(inst["_call"]["log"]).open("a") as out:
         out.write("answer\\n")
-""", note_seconds=2)
+""", note_seconds=10)
         with mock.patch.object(supervision, "LINGER_SECONDS", .2):
             result = self.invoke(timeout=None)
         self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))

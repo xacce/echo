@@ -232,6 +232,19 @@ class Api:
         kw.setdefault("cwd", self._worktree(root))
         return subprocess.run(argv, **kw)
 
+    def scope(self, root: Path | str):
+        """A runtime of this set scoped to the worktree at `root` (another worktree of this clone): installed units
+        reused, its `_echo/local` unit, settings and handlers loaded and isolated. The caller owns it: call
+        `close()` when done (spec/api.md)."""
+        return self._rt.scope(root)
+
+    def dispatch(self, argv, runtime=None) -> int:
+        """A command in this process on `runtime` (default: this runtime), with the client's error mapping: stdout
+        and stderr are this process's streams; returns the exit code (Refused 2, EchoError 1, KeyboardInterrupt 130,
+        an unexpected error its traceback and 1). The runtime is never closed here (spec/api.md)."""
+        from .boot import run
+        return run(runtime or self._rt, list(argv))
+
     def detach(self, argv: list[str], cwd: Path | None = None, log: Path | None = None) -> str:
         """`argv` as a process that outlives this one and its session, on this set's environment; output appended
         to `log`. "" or a warning: the process could not leave the session's job and dies with it."""

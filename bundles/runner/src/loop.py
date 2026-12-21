@@ -31,7 +31,9 @@ CLIENT = "python _echo/client/echo.py"
 MESSAGES = {
     "restarted": "Your previous run stopped unfinished (the runner restarted). Look at what was done and continue "
                  "the task.",
-    "stuck": "Nothing happened in your session for a long time ({why}). Continue the task.",
+    "stuck": ("Nothing happened in your session for a long time ({why}). It was stopped after {minutes:.0f} min. "
+              "{hung}\n\nRunning it again as it is will hang again. Tests are run only with `{client} tests run --id ID` "
+              "(bounded by test_timeout). Continue the task."),
     "unfinished": "The task is still in work. Finish it and move it to done, or to blocked with the reason.",
     "limited": "Your previous run stopped: the agent hit its usage limit, which has reset now. Continue the task.",
     "network": "Your previous run stopped on a network error. Look at what was done and continue the task.",
@@ -49,6 +51,19 @@ class Active:
     prepared: dict
     announced: dict | None = None
     handed: float | None = None  # when the runner saw the agent hand the task in
+    row_file: tuple[int, int] | None = None  # the last client output file's (mtime_ns, size)
+    row: dict | None = None
+    stuck_at: float = 0.0  # when `stuck` was checked last
+
+
+@dataclass
+class Stuck:
+    """Why a session was stopped: its note, how long it ran, the command that exceeded the limit (or was still
+    running in the inactivity branch), and the last running command when it differs."""
+    why: str
+    minutes: float
+    command: str | None = None
+    last: str | None = None
 
 
 @dataclass
@@ -144,6 +159,359 @@ def read_client(path: Path) -> dict:
         except ValueError:
             continue
     return {}
+
+
+SHELL_TOOLS = frozenset({"bash", "shell", "shell_command", "exec_command", "local_shell_call",
+                         "run_shell_command", "powershell", "cmd", "sh"})
+COMMAND_CHARS = 1000
+PROCESS_RUNNING = re.compile(r"Process running with session ID\s+([A-Za-z0-9_-]+)", re.IGNORECASE)
+CODEX_EXITED = re.compile(r"Process\s+(?:exited|terminated|killed|cancelled|canceled|stopped)\b", re.IGNORECASE)
+CODEX_PROCESS_TOOLS = frozenset({"exec_command", "write_stdin"})
+STOP_TOOLS = frozenset({"taskstop", "task_stop", "task-stop", "killshell", "kill_shell", "kill_bash", "killbash"})
+BACKGROUND_ID = (
+    re.compile(r"background[^\n]{0,60}?\b(?:ID|Id|id)\b\s*[:=]\s*[\"']?([A-Za-z0-9_-]+)", re.IGNORECASE),
+    re.compile(r"\b(?:task_id|taskId|shell_id|shellId|backgroundTaskId|background_task_id)\b[\"']?\s*[:=]\s*[\"']?"
+               r"([A-Za-z0-9_-]+)", re.IGNORECASE),
+    re.compile(r"\b(?:task|shell)\s+(?:ID|Id|id)\s*[:=]\s*[\"']?([A-Za-z0-9_-]+)", re.IGNORECASE),
+    re.compile(r"<(?:task|shell)_id>\s*([A-Za-z0-9_-]+)\s*</(?:task|shell)_id>", re.IGNORECASE),
+)
+TASK_STATUS = re.compile(
+    r"(?:<status>\s*([A-Za-z_-]+)\s*</status>|(?:^|[{,:])\s*\"status\"\s*:\s*\"([A-Za-z_-]+)\"|"
+    r"(?<![A-Za-z_])status\s*[:=]\s*[\"']?([A-Za-z_-]+))", re.IGNORECASE | re.MULTILINE)
+TASK_RUNNING_STATES = frozenset({"running", "in_progress", "pending", "started", "active", "timeout"})
+TASK_DONE_STATES = frozenset({"completed", "complete", "success", "succeeded", "failed", "error", "cancelled",
+                              "canceled", "killed", "stopped", "terminated", "exited", "done"})
+TASK_DONE_TEXT = re.compile(
+    r"(?im)^\s*(?:status\s*[:=]\s*)?(?:completed|complete|failed|error|cancelled|canceled|killed|terminated|"
+    r"stopped|exited|interrupted|aborted)\b|\b(?:task|command|process|background task)\s+(?:has\s+)?(?:completed|"
+    r"finished|failed|exited|cancelled|canceled|killed|terminated|stopped|was\s+(?:cancelled|canceled|killed|"
+    r"terminated|stopped|interrupted|aborted))\b|exit[ _]?code\s*[:=]?\s*-?\d+")
+TASK_RUNNING_TEXT = re.compile(
+    r"\b(?:still running|is running|task is running|process is running|running in background|retrieval_status[^\n]*"
+    r"timeout)\b", re.IGNORECASE)
+CALL_KINDS = ("function_call", "custom_tool_call", "local_shell_call")
+OUTPUT_KINDS = tuple(kind + "_output" for kind in CALL_KINDS)
+
+
+@dataclass
+class PendingCall:
+    """A tool call still unanswered in the active turn of a native transcript."""
+    key: str
+    timestamp: str | None
+    command: str | None
+    session: str | None = None
+    tool: str | None = None
+    run_in_background: bool = False
+    background: bool = False  # a Codex/Claude background process still running between polls
+
+
+def parsed_time(value: str | None) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def before(timestamp: str | None, started: str | None) -> bool:
+    """Whether `timestamp` is earlier than the run's start (a call left from a previous run of the same session)."""
+    left, right = parsed_time(timestamp), parsed_time(started)
+    return left is not None and right is not None and left < right
+
+
+def command_text(name, args) -> str | None:
+    """The shell command of a tool call, when its tool and arguments show one."""
+    if isinstance(args, str):
+        raw = args.strip()
+        try:
+            args = json.loads(raw)
+        except ValueError:
+            return raw[:COMMAND_CHARS] if raw and str(name or "").lower() in SHELL_TOOLS else None
+    if not isinstance(args, dict):
+        return None
+    for key in ("command", "cmd", "script"):
+        value = args.get(key)
+        if isinstance(value, list):
+            value = " ".join(str(v) for v in value)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:COMMAND_CHARS]
+    return None
+
+
+def parsed_args(args) -> dict | None:
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return None
+    return args if isinstance(args, dict) else None
+
+
+def session_arg(args) -> str | None:
+    args = parsed_args(args)
+    if args is None:
+        return None
+    for key in ("session_id", "sessionId", "session", "task_id", "taskId", "shell_id", "shellId",
+                "background_task_id", "backgroundTaskId"):
+        value = args.get(key)
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+            return str(value)
+    return None
+
+
+def output_text(output) -> str:
+    if isinstance(output, str):
+        return output
+    if output is None:
+        return ""
+    try:
+        return json.dumps(output, ensure_ascii=False)
+    except TypeError:
+        return str(output)
+
+
+def result_text(output) -> str:
+    if isinstance(output, list):
+        parts = []
+        for part in output:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+            else:
+                parts.append(output_text(part))
+        return "\n".join(parts)
+    if isinstance(output, dict) and isinstance(output.get("text"), str):
+        return output["text"]
+    return output_text(output)
+
+
+def background_id(text: str) -> str | None:
+    for pattern in BACKGROUND_ID:
+        match = pattern.search(text)
+        if match:
+            return match.group(1)
+    return None
+
+
+def codex_status(tool: str | None, text: str) -> tuple[str, str | None] | None:
+    """The Codex exec_command/write_stdin status header, before its Output body."""
+    if str(tool or "").lower() not in CODEX_PROCESS_TOOLS:
+        return None
+    header = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == "Output" or stripped.startswith("Output:"):
+            break
+        header.append(line)
+    head = "\n".join(header)
+    if CODEX_EXITED.search(head):
+        return "exited", None
+    running = PROCESS_RUNNING.search(head)
+    return ("running", running.group(1)) if running else None
+
+
+def task_status(text: str) -> str | None:
+    """Whether a Claude TaskOutput result reports its background task still running or finished."""
+    match = TASK_STATUS.search(text)
+    if match:
+        state = next((value for value in match.groups() if value), "").lower()
+        if state in TASK_RUNNING_STATES:
+            return "running"
+        if state in TASK_DONE_STATES:
+            return "done"
+    if TASK_DONE_TEXT.search(text):
+        return "done"
+    if TASK_RUNNING_TEXT.search(text):
+        return "running"
+    return None
+
+
+def turn_boundary(entry: dict) -> bool:
+    """Whether a native transcript line starts a new user turn (so pending calls of the old turn are aborted)."""
+    if entry.get("type") == "user":
+        message = entry.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            return bool(content.strip())
+        if isinstance(content, list):
+            return any(isinstance(part, dict) and part.get("type") != "tool_result" for part in content)
+    elif entry.get("type") == "response_item":
+        payload = entry.get("payload")
+        return (isinstance(payload, dict) and payload.get("type") == "message"
+                and payload.get("role") == "user")
+    elif entry.get("type") == "event_msg":
+        payload = entry.get("payload")
+        return isinstance(payload, dict) and payload.get("type") in ("user_message", "task_started", "turn_started")
+    return False
+
+
+def reverse_lines(path: Path, block: int = 64 * 1024):
+    with path.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        pos, tail = stream.tell(), b""
+        while pos > 0:
+            size = min(block, pos)
+            pos -= size
+            stream.seek(pos)
+            lines = (stream.read(size) + tail).split(b"\n")
+            tail = lines.pop(0)
+            yield from reversed(lines)
+        if tail:
+            yield tail
+
+
+def active_turn_entries(path: Path) -> list[dict]:
+    """The JSON lines from the last user turn boundary to the end of the transcript."""
+    found = []
+    for raw in reverse_lines(path):
+        if not raw.strip():
+            continue
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        found.append(entry)
+        if turn_boundary(entry):
+            break
+    found.reverse()
+    return found
+
+
+def pending_calls(transcript: Path | None) -> list[PendingCall] | None:
+    """Pending tool calls of the active turn, matched by call ID; None when the transcript cannot be read."""
+    if transcript is None:
+        return None
+    try:
+        entries = active_turn_entries(transcript)
+    except OSError:
+        return None
+    pending: dict[str, PendingCall] = {}
+    processes: dict[str, tuple[str | None, str | None]] = {}  # Codex session ID -> (command, started)
+
+    def result(key: str, output, timestamp: str | None) -> None:
+        call = pending.pop(key, None)
+        if call is None:
+            return
+        text = result_text(output)
+        tool = (call.tool or "").lower()
+        if tool in CODEX_PROCESS_TOOLS:
+            status = codex_status(call.tool, text)
+            if status:
+                state, session = status
+                if state == "exited":
+                    if call.session:
+                        processes.pop(call.session, None)
+                elif call.command and session not in processes:
+                    processes[session] = (call.command, call.timestamp or timestamp)
+                elif call.command:
+                    old_command, old_started = processes[session]
+                    processes[session] = (call.command or old_command, old_started or call.timestamp or timestamp)
+            return
+        if tool in STOP_TOOLS:
+            if call.session:
+                processes.pop(call.session, None)
+            return
+        if tool.startswith("taskoutput") or tool.startswith("task_output"):
+            if call.session and task_status(text) == "done":
+                processes.pop(call.session, None)
+            return
+        if call.run_in_background and call.command:
+            task = background_id(text)
+            if task and task not in processes:
+                processes[task] = (call.command, call.timestamp or timestamp)
+
+    def aborted(entry: dict) -> bool:
+        if entry.get("type") != "event_msg":
+            return False
+        payload = entry.get("payload")
+        return isinstance(payload, dict) and payload.get("type") in ("turn_aborted", "turn_canceled",
+                                                                     "turn_failed")
+
+    for entry in entries:
+        if aborted(entry):
+            pending.clear()
+            processes.clear()
+            continue
+        if entry.get("type") in ("assistant", "user"):
+            message = entry.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "tool_use" and part.get("id"):
+                    key = str(part["id"])
+                    args = part.get("input")
+                    tool = str(part.get("name") or "")
+                    session = session_arg(args)
+                    command = command_text(tool, args)
+                    timestamp = entry.get("timestamp")
+                    if command is None and session in processes and tool.lower() not in STOP_TOOLS:
+                        command, started = processes[session]
+                        timestamp = started or timestamp
+                    args_dict = parsed_args(args)
+                    flag = args_dict.get("run_in_background") if args_dict else None
+                    detached = flag is True or (isinstance(flag, str) and flag.lower() == "true")
+                    pending[key] = PendingCall(key, timestamp, command, session, tool, detached)
+                elif part.get("type") == "tool_result" and part.get("tool_use_id"):
+                    result(str(part["tool_use_id"]), part.get("content"), entry.get("timestamp"))
+        elif entry.get("type") == "response_item":
+            item = entry.get("payload")
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            timestamp = entry.get("timestamp")
+            if kind in CALL_KINDS and (item.get("call_id") or item.get("id")):
+                key = str(item.get("call_id") or item.get("id"))
+                args = item.get("arguments", item.get("input", item.get("action")))
+                tool = str(item.get("name") or kind)
+                command = command_text(tool, args)
+                session = session_arg(args)
+                if command is None and session in processes and tool.lower() not in STOP_TOOLS:
+                    command, started = processes[session]
+                    timestamp = started or timestamp
+                pending[key] = PendingCall(key, timestamp, command, session, tool)
+            elif kind in OUTPUT_KINDS and item.get("call_id"):
+                result(str(item["call_id"]), item.get("output", item.get("result")), timestamp)
+    calls = list(pending.values())
+    represented = {call.session for call in calls if call.session and call.command}
+    for session, (command, started) in processes.items():
+        if session not in represented:
+            calls.append(PendingCall(f"process:{session}", started, command, session, background=True))
+    calls.sort(key=lambda call: call.timestamp or "")
+    return calls
+
+
+def pending_command(transcript: Path | None) -> str | None:
+    """The last command still running in a native transcript; None when the transcript does not show one."""
+    calls = pending_calls(transcript)
+    if not calls:
+        return None
+    return next((call.command for call in reversed(calls) if call.command), None)
+
+
+def command_block(command: str) -> str:
+    return "\n".join("    " + line for line in command.splitlines())
+
+
+def hung_text(command: str | None, last: str | None = None) -> str:
+    if command and last and last != command:
+        return (f"The command that exceeded the limit was:\n\n{command_block(command)}\n\n"
+                f"The last command still running was:\n\n{command_block(last)}")
+    if command or last:
+        return f"The last command still running was:\n\n{command_block(command or last)}"
+    return "The transcript does not show which command was still running."
+
+
+def stuck_message(stuck: Stuck) -> str:
+    return MESSAGES["stuck"].format(why=stuck.why, minutes=stuck.minutes,
+                                    hung=hung_text(stuck.command, stuck.last), client=CLIENT)
 
 
 PIN_FROM = re.compile(r"^(release:[0-9]+\.[0-9]+\.[0-9]+|git:[^@\s]+@[0-9a-f]{40}(#[^\s]+)?)$")
@@ -557,12 +925,14 @@ class Runner:
         self.event("started", tid, rid, **filters, session=session)
         return True
 
-    def defer(self, tid: int, state: str, until: str | None, message: str) -> None:
+    def defer(self, tid: int, state: str, until: str | None, message: str, why: str | None = None) -> None:
         if until:
             self.deadlines[tid] = datetime.fromisoformat(until.replace("Z", "+00:00")).timestamp()
         else:
             self.deadlines[tid] = time.time() + self.cfg["wait_seconds"]
-        self.wait(tid, state + (f" until {until}" if until else " (release time unknown)"), state=state, free_at=until)
+        timing = f"until {until}" if until else "(release time unknown)"
+        text = f"{state}: {why} {timing}" if why else f"{state} {timing}"
+        self.wait(tid, text, state=state, free_at=until, **({"reason": why} if why else {}))
         self.pending.append((tid, message))
 
     def resting(self, tid: int) -> bool:
@@ -599,12 +969,27 @@ class Runner:
 
     def take(self) -> None:
         free = self.cfg["threads"] - len(self.active) - len(self.finishing)  # a `finish` runs tests: it takes a place
+        if free <= 0:  # no place: keep the pending queue (first message per task), start nothing and read nothing else
+            kept, seen = [], set()
+            for tid, msg in self.pending:
+                if tid not in seen:
+                    seen.add(tid)
+                    kept.append((tid, msg))
+            self.pending = kept
+            return
         running = self.busy_tasks()
         held = self.store.suspended_tasks()  # a suspended chain starts no task and no next step
         # Use the same snapshot when requeuing. A deadline may pass inside this loop.
         resting = {t for t in self.waiting if self.resting(t)}
         busy = running | held | resting
-        ex = self.store.exclusion()  # read again after every start: the started task holds its keys from then on
+        ex = None  # read on the first task that needs exclusion, again after every start
+
+        def exclusion():
+            nonlocal ex
+            if ex is None:
+                ex = self.store.exclusion()
+            return ex
+
         pending, self.pending = self.pending, []
         later, seen = [], set()
         for tid, msg in pending:
@@ -623,7 +1008,7 @@ class Runner:
             if stopped or tid in resting or tid in running:
                 later.append((tid, msg))
                 continue
-            if self.excludes(ex, tid, busy):
+            if self.excludes(exclusion(), tid, busy):
                 later.append((tid, msg))
                 continue
             if self.launch(tid, self.with_notes(tid, msg), resume=True):
@@ -636,7 +1021,7 @@ class Runner:
         for t in self.store.find(statuses=["repeat"]):
             if free <= 0:
                 return
-            if t["id"] in busy or t["id"] in self.store.suspended_tasks() or self.excludes(ex, t["id"], busy):
+            if t["id"] in busy or t["id"] in self.store.suspended_tasks() or self.excludes(exclusion(), t["id"], busy):
                 continue
             last = self.runs.last_run(t["id"])
             notes = new_notes(self.store, t, last["started"] if last else None)
@@ -656,7 +1041,7 @@ class Runner:
                 continue
             if any(d in running for d in t["deps"]):
                 continue  # a dependency moved itself to done, but its session or `finish` has not ended yet
-            if t["id"] not in busy and self.excludes(ex, t["id"], skip):
+            if t["id"] not in busy and self.excludes(exclusion(), t["id"], skip):
                 continue
             if t["id"] not in busy and self.store.claim(t["id"]):
                 if t["id"] in self.store.suspended_tasks():  # suspended between the list and the claim: give it back
@@ -686,23 +1071,57 @@ class Runner:
             cols["spend"] = json.dumps(result["spend"])
         return cols
 
-    def stuck(self, a: Active) -> str | None:
+    def stuck(self, a: Active) -> Stuck | None:
         run = self.runs.run(a.rid)
+        started = run["started"]
         transcript, since_cmd = client.activity(self.api, a.task, run["session"])
         if transcript and transcript != run["chat"]:
             self.runs.update_run(a.rid, chat=transcript)
         chat = Path(transcript or a.job["log"])
-        if since_cmd:
-            hours = ago(since_cmd) / 3600
-            return f"one command has run for {hours:.1f} h" if hours > self.cfg["command_hours"] else None
+        calls = pending_calls(Path(transcript) if transcript else None)
+        fallback = since_cmd if since_cmd and not before(since_cmd, started) else None
+        if calls is None:  # no native transcript: the adapter's timestamp is all there is
+            calls, since = [], fallback
+        else:
+            calls = [call for call in calls if not before(call.timestamp, started)]
+            timed = [call for call in calls if call.timestamp and not call.background]
+            since = min((call.timestamp for call in timed), default=None)
+            if calls and not since:
+                since = fallback
+        if since:
+            minutes = ago(since) / 60
+            hours = minutes / 60
+            if hours <= self.cfg["command_hours"]:
+                return None
+            timed = [call for call in calls if call.timestamp and not call.background]
+            oldest = min(timed, key=lambda call: call.timestamp) if timed else None
+            exceeded = oldest.command if oldest else None
+            last = next((call.command for call in reversed(calls) if call.command), None)
+            if not exceeded:
+                exceeded, last = last, None
+            elif last == exceeded:
+                last = None
+            return Stuck(f"one command has run for {hours:.1f} h", minutes, exceeded, last)
         activity = min([ago(run["started"])] + [time.time() - p.stat().st_mtime
                                                  for p in {chat, Path(a.job["log"])} if p.exists()])
         minutes = activity / 60
-        return f"no activity for {minutes:.0f} min" if minutes > self.cfg["stuck_minutes"] else None
+        if minutes <= self.cfg["stuck_minutes"]:
+            return None
+        last = next((call.command for call in reversed(calls) if call.command), None)
+        return Stuck(f"no activity for {minutes:.0f} min", minutes, last)
 
     def watch(self) -> None:
         for rid, a in list(self.active.items()):
-            row = read_client(a.output)
+            try:
+                stat = a.output.stat()
+                stamp = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                stamp = None
+            if stamp is None or stamp != a.row_file:
+                row = read_client(a.output)
+                a.row_file, a.row = stamp, row
+            else:
+                row = a.row or {}
             if row.get("instance") and "outcome" not in row and row != a.announced:
                 a.job["log"] = row["log"]
                 self.runs.update_run(a.rid, **self.client_columns(a.task, row))
@@ -711,7 +1130,7 @@ class Runner:
             if code is not None:
                 self.finished(a, code)
                 continue
-            if self.store.get(a.task)["status"] == "dropped":
+            if self.store.status_of(a.task) == "dropped":
                 self.stop(a, "cancelled", "the task was dropped")
                 continue
             if self.handed(a):
@@ -719,14 +1138,24 @@ class Runner:
                     client.cancel(a.proc)
                     self.finished(a, a.proc.returncode)
                 continue
-            why = self.stuck(a)
-            if why:
+            now = time.time()
+            if now < a.stuck_at:
+                continue
+            a.stuck_at = now + max(0.25, self.cfg["poll_seconds"])
+            stuck = self.stuck(a)
+            if stuck:
+                why = stuck.why
                 if not self.stop(a, "stuck", why):
                     continue
                 if self.runs.recent(a.task, 2) == ["stuck", "stuck"]:
                     self.block(a.task, f"the agent got stuck twice ({why})")
                 else:
-                    self.pending.append((a.task, MESSAGES["stuck"].format(why=why)))
+                    message = stuck_message(stuck)
+                    run = self.runs.run(a.rid)
+                    request = self.runs.request(run)
+                    request["stuck_message"] = message
+                    self.runs.update_run(a.rid, request=json.dumps(request, ensure_ascii=False))
+                    self.pending.append((a.task, message))
 
     def handed(self, a: Active) -> bool:
         """Whether the agent handed its task in during this run; logged once, when first seen."""
@@ -784,9 +1213,11 @@ class Runner:
                 request = self.runs.request(run)
                 message = MESSAGES["limited"] if outcome == "limited_wait" else request.get("message", "")
                 until = result.get("free_at")
+                why = result.get("why")
+                why = why.strip() if isinstance(why, str) and why.strip() else None
                 self.runs.end_wait(rid, outcome, code, until, message, **cols)
-                self.event(outcome, tid, rid, free_at=until)
-                self.restore_wait(self.runs.run(rid), prepared)
+                self.event(outcome, tid, rid, free_at=until, **({"why": why} if why else {}))
+                self.restore_wait(self.runs.run(rid), prepared, why)
                 return
             reason = result.get("reason") or result.get("error")
             if reason == "network" and not exhausted and self.retries.get(tid, 0) < self.cfg["network_retries"]:
@@ -813,7 +1244,7 @@ class Runner:
             self.runs.end_run(rid, "ended", code, **cols)
             self.start_finish(task, rid, code)
 
-    def restore_wait(self, run: dict, prepared: dict | None = None) -> None:
+    def restore_wait(self, run: dict, prepared: dict | None = None, why: str | None = None) -> None:
         tid = run["task"]
         wait = self.runs.wait_info(run)
         request = self.runs.request(run)
@@ -826,7 +1257,13 @@ class Runner:
                 prepared = dict(request["prepared"], input=text)
         if prepared is not None:
             self.prepared[tid] = prepared
-        self.defer(tid, run["state"], wait.free_at, wait.message)
+        if why is None and run["state"] in CLIENT_WAITS:
+            saved = read_client(self.logs / f"{run['id']}.client.jsonl")
+            if not saved and run["log"]:
+                saved = read_client(Path(run["log"]).with_suffix(".client.jsonl"))
+            why = saved.get("why")
+            why = why.strip() if isinstance(why, str) and why.strip() else None
+        self.defer(tid, run["state"], wait.free_at, wait.message, why)
 
     # --- finish: in the background, the loop goes on ---
 
@@ -1016,8 +1453,9 @@ class Runner:
             if last and last["state"] in CLIENT_WAITS:
                 self.restore_wait(last)
             elif last and last["state"] in ("interrupted", "unfinished", "stuck"):
+                saved = self.runs.request(last).get("stuck_message") if last["state"] == "stuck" else None
                 key = "unfinished" if last["state"] == "unfinished" else "restarted"
-                self.pending.append((t["id"], MESSAGES[key]))
+                self.pending.append((t["id"], saved or MESSAGES[key]))
                 self.event("recover", t["id"], last["id"])
 
     def prune(self) -> None:
@@ -1070,10 +1508,39 @@ class Runner:
         return 0
 
 
+def waiting_reasons(runs: Runs, r, limits: dict[str, str]) -> dict[str, str]:
+    """Short why of each current client wait, from this runner's own waiting events. Only tasks still in
+    work whose latest run is a client wait count, as for dated waits in Runs.waits."""
+    if not r or r["pid"] is None or not runs.alive():
+        return {}
+    waiting = {str(row[0]) for row in runs.db.execute(
+        "SELECT r.task FROM runs r JOIN tasks t ON t.id=r.task WHERE t.status='work' "
+        f"AND r.state IN ({','.join('?' * len(CLIENT_WAITS))}) "
+        "AND r.id=(SELECT MAX(id) FROM runs WHERE task=r.task)", CLIENT_WAITS)}
+    if not waiting:
+        return {}
+    out = {}
+    for tid, (event, data) in runs.latest_events(None, r["events"]).items():
+        if event != "waiting" or str(tid) not in waiting:
+            continue
+        try:
+            details = json.loads(data)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        why = details.get("reason")
+        if not isinstance(why, str) or not why.strip():
+            continue
+        if details.get("free_at") and str(tid) not in limits:
+            continue
+        out[str(tid)] = why.strip().splitlines()[0]
+    return out
+
+
 def status(store: Store) -> dict:
     """The runner as `status --json` gives it (Studio reads it)."""
     runs = Runs(store)
     r = runs.row()
+    limits = runs.waits()
     out = []
     for run in runs.open_runs():
         t = store.get(run["task"])
@@ -1093,6 +1560,7 @@ def status(store: Store) -> dict:
     return {"alive": runs.alive(), "pid": r["pid"] if r else None, "host": r["host"] if r else None,
             "started": r["started"] if r else None, "heartbeat": r["heartbeat"] if r else None,
             "threads": r["threads"] if r else None, "runs": out, "finishing": finishing,
-            "limits": runs.waits(), "suspended": {str(root): sorted(held) for root, held in store.suspended().items()},
+            "limits": limits, "waiting": waiting_reasons(runs, r, limits),
+            "suspended": {str(root): sorted(held) for root, held in store.suspended().items()},
             "exclusive": store.exclusion().table(),
             "syncs": {str(root): task for root, task in store.syncs().items()}}

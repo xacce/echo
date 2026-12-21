@@ -38,6 +38,12 @@ Priority (optional, an integer from -10 to 10, default 0; the runner takes a hig
 the plan (`{..., "priority": 1}`) is for every task without its own; a task's own (`"priority": 3`) is for its work,
 tests and owner-check tasks; the chain-end, merge-dev, post-merge-tests and land tasks take the highest of them all,
 so an urgent chain does not wait at the finish.
+Exclusion keys (optional, the tasks unit's: never run together): "exclusive" of the plan (`{..., "exclusive": ["db"]}`)
+is a key or a list of keys the chain holds from the first start of one of its tasks until the land task is done or
+dropped; a task's own (`"exclusive": ["schema"]`) goes into the field `exclusive` of its work, tests and owner-check
+tasks, which hand the keys over to each other with no gap (and on to the next plan task with the same key that comes
+`after` it). Nothing else holding one of those keys runs at the same time. A key with spaces, commas or a NUL
+character is refused before any task is made.
 
 Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -51,21 +57,45 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
 - tests: no model; the session (`matt-flow session`) runs as the agent in the work's slot: the work's own tests
   (`tests run --task`: those its chain owns in the owner catalog and its new ones, every speed), within the
   budget (5 min); then the project's tests but slow and very-slow (measured; an unmeasured test counts as very-slow
-  outside its task), within the budget too; a work with given tests (`repair_tests`) runs only its own. Every
+  outside its task), within the budget too; a work with given tests (`repair_tests`) runs only its own. The project's
+  follow-up selection (the fast and medium run or the picked tests) leaves marked red tests out (`--no-marked`): they
+  ran in the task's own round, if at all. Every
   test also has the time limit of its measured speed (the tests unit). It runs after the owner check, on the commit
-  the check read (prepare waits for the work and the check to be done). The work's own tests over the budget: a
-  failure (make them faster). The project's tests over the budget are not the agent's fault: it chooses the tests that
-  matter (`matt-flow pick`) and from then on those run instead, within budget_pick (3 min). Other tests too-slow: each
-  runs again alone in what the budget has left (one run over its limit can be the load's); passed alone, it is not
-  bad. Other tests red with the
-  an ARC unit (the provider of matt-flow:arc): the tests that failed and are not the work's own (not of its `--task`) go to an `arc`
-  task (the ARC unit's type) that takes this task's place (`tasks spawn`: what waited for it waits for the ARC task) and runs
-  them on the commit the work started from (the merge-base of its branch and the chain's); this task is done. The
-  ARC task's callback (`matt-flow arc-result`): a test that passed there failed by the work's change; one that
-  was too-slow there too is not the work's and not red (nothing is done); one that
-  failed there too is not the work's: perma red (`tests perma add`, committed on the work's branch, so it leaves the
-  selection there and the dev branch's with the chain's merge). Then a new tests task takes the ARC task's place
-  (the work's field `tests` names it).
+  the check read (prepare waits for the work and the check to be done). Each run is read by its report (`tests run
+  --report`): every test's own result by its full id, a marked red test as the tests unit expects it; a run again
+  that does not report each of its tests is the flow's error, never a verdict. The work's own run over the budget:
+  what finished in it is judged all the same; when a test of another task of the chain went bad or was cut in it,
+  the work's own tests run again alone within the budget and the chain's ones the budget cut alone, bounded by
+  test_timeout only, and the round goes on with their results; over again, or no such test: a failure (make them
+  faster), in one answer with the round's other bad tests. The project's tests
+  over the budget are not the agent's fault (the bad ones that finished are judged first): it chooses the tests that
+  matter (`matt-flow pick`) and from then on those run instead, within budget_pick (3 min). Other tests too-slow:
+  each runs again alone in what the budget has left (one run over its limit can be the load's); passed alone, it is
+  not bad. Whose a red test is, in any of these runs, the owner catalog says (`tests owners --chain`), all in the
+  same round: the work's (its catalog file; in its `--task` run also a test in no file, its new one) goes back to it.
+  Another task's of the chain is run on the commit the work started from (the merge-base of its branch and the
+  chain's): as the tests unit expects it there (passed; marked red, red), the work broke it and it goes back naming
+  its owner task, in one answer with the work's own; bad there too, or unchecked there (skipped, missing, cut, not
+  runnable: a verdict needs an actual pass), it is not the work's: it never goes back, it is a finding of the work
+  (`tasks finding`, naming its owner; the chain end reads the chain's findings) and the tests task's field
+  `chain_red` {commit, tests} keeps it, so later rounds at that commit leave it out of their runs (`tests run
+  --skip-id`) and do not judge it again (the chain moved: again); the work goes on, and its PR's check excuses those
+  tests (ECHO_TESTS_EXCUSED, pinned to the HEAD the tests ran on and that commit; the chain end's PR excuses none). It
+  is never perma red: the chain owns it. An answer lists the round's bad tests that are not the work's apart (owner,
+  why) and takes their result lines out of the run's output it carries. A timeout is named so in every answer ("timed
+  out at test_timeout Ns"). Other red tests (the project's) and the chain's, with an
+  ARC unit (the provider of matt-flow:arc), go to an `arc` task (the ARC unit's type; explicit where the unit takes
+  it: each test's outcome from the run's report) that takes this task's place (`tasks spawn`: what waited for it
+  waits for the ARC task) and runs them on that commit; this task is done. Without one the chain's run there in the
+  work's slot (checked out at the commit, `--allow-missing`: an id it does not list is missing, the others run; then
+  back on the work's branch) and the project's go back to the work. The ARC task's callback (`matt-flow
+  arc-result`): a test as expected there failed by the work's change; the chain's other ones are as above; a
+  project's one that was too-slow there too is not the work's and not red (nothing is done); one bad there too is not
+  the work's: perma red (`tests perma add`, committed on the work's branch, so it leaves the selection there and the
+  dev branch's with the chain's merge); one unchecked there goes back to the work, said so. A request that ended with
+  an error (the comparison failed: the arc task asks again a few times, then hands it over with `error`) leaves every
+  test unchecked, said with the error; the work's own red tests of the round go back all the same. Then a new tests
+  task takes the ARC task's place (the work's field `tests` names it).
   Before the tests the chain's branch is merged into the work's (tasks merged into the chain since this one
   started; the setting `merge`'s rules resolve what they can): the tests run on what the PR merges and the PR merges
   clean; a conflict left stays under way in the work's folder and goes back as the answer. The chain moved during the
@@ -102,7 +132,14 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   resolve, keeping both sides. finish: the merge concluded (no merge under way, nothing uncommitted, dev's commit
   inside, no conflict marker in the files that were in conflict) and no change lost, the chain's or dev's (a file one
   side changed may not end as the other's version, every line either side added must still be there; a file the agent
-  names in `changed_on_purpose` is spared), or back to the agent. The slot stays for the two tasks after it.
+  names in `changed_on_purpose` is spared), or back to the agent; then, when the project has a tests unit,
+  `tests owners base` runs on the chain's branch and base.json (with its store stamp) is committed there with the
+  merge, so every test in no catalog file on either side is base and no later hand-in names it unowned; nothing
+  without a tests unit. A base.json conflict unions both sides' records, never taking one side (no discovery there;
+  merge-dev refreshes it from the merged tree at its finish and after every clean dev advance before the tests). The
+  refresh keeps the tests it takes out of the chain's task selection in `owners_required`, so its required run still
+  runs them, and advances `merge_head` only over its own commit (an agent's commits past the merge stay the agent's).
+  The slot stays for the two tasks after it.
   On the merge rail first (see the rail's functions, sync rides it too): after the merge, rules from the setting `merge` resolve what they
   can (`union`: both sides' lines; `version`: a lone `"version": "N"` conflict takes the higher plus one;
   `regenerate`: files made again by commands once nothing else is open). Nothing left: the merge is committed, the
@@ -187,6 +224,7 @@ does not; without a load sample the wall time counts in full); one budget over s
 reruns alone, the release's three runs) spends what each run's `budget:` line says.
 """
 import fnmatch
+import io
 import json
 import math
 import os
@@ -201,6 +239,7 @@ from typing import NamedTuple
 
 from echo_ext.pr import branches, gh as prgh, pr
 from echo_ext.slots import slots, state
+from echo_ext.tasks.exclusion import keys_of, keys_problem
 from echo_ext.tasks.runs import Runs
 from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, Workflow, priority_problem, selection
 from echo_ext.tests import engine as tests_engine
@@ -258,14 +297,17 @@ def settings() -> dict:
 
 def tests_info() -> dict | None:
     """The tests unit for the flow: {unit (whose commands run the project's tests), perma (the file `tests perma add`
-    writes, from the project's root), marks (the folder of `tests red add`'s marks, from the root)}; None: no test
-    adapter in the set (nothing to run), the flow is the check and the PR."""
+    writes, from the project's root), marks (the folder of `tests red add`'s marks, from the root), base (base.json of
+    the owner catalog, from the root)}; None: no test adapter in the set (nothing to run), the flow is the check and
+    the PR."""
     if not API.point("tests:adapters").values():
         return None
     unit = API.of("tests")
     perma = unit.store("perma").path / tests_engine.PERMA
+    base = unit.store("owners").path / f"{tests_engine.BASE}.json"
     return {"unit": "tests", "perma": perma.relative_to(API.project.root).as_posix(),
-            "marks": unit.store("marks").path.relative_to(API.project.root).as_posix()}
+            "marks": unit.store("marks").path.relative_to(API.project.root).as_posix(),
+            "base": base.relative_to(API.project.root).as_posix()}
 
 
 def deep() -> bool:
@@ -295,14 +337,109 @@ def ignored() -> tuple[str, ...]:
         return ()
 
 
+def _in_process(args: tuple[str, ...], where: Path, env: dict):
+    """A unit command of the flow's own set in this process, in the worktree at `where`; None: the client starts it
+    (a unit or command not in the set, no runtime, or a folder that is not a worktree). Returns what a client call
+    does: stdout, stderr and the exit code, with core's dispatch and error mapping."""
+    global API
+    rt = getattr(API, "_rt", None)
+    if rt is None or len(args) < 2:
+        return None
+    u = rt.by.get(args[0])
+    if u is None or args[1] not in u.commands:  # the client gives its own message for a name it does not know
+        return None
+    try:
+        scope = API.scope(where)
+    except (API.EchoError, OSError):
+        return None
+    try:
+        out_file, err_file = tempfile.TemporaryFile(buffering=0), tempfile.TemporaryFile(buffering=0)
+    except OSError:
+        scope.close()
+        return None
+    out_wrap = err_wrap = None
+    saved_fds = []
+    saved_api = API
+    saved_env, saved_cwd = os.environ.copy(), os.getcwd()
+    saved_out, saved_err, saved_argv = sys.stdout, sys.stderr, sys.argv
+    rc, out, err = 1, "", ""
+    try:
+        for stream in (saved_out, saved_err):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        out_wrap = io.TextIOWrapper(out_file, encoding="utf-8", errors="replace", newline="\n",
+                                    line_buffering=bool(getattr(saved_out, "line_buffering", False)))
+        err_wrap = io.TextIOWrapper(err_file, encoding="utf-8", errors="replace", newline="\n",
+                                    line_buffering=bool(getattr(saved_err, "line_buffering", False)))
+        for fd, target in ((1, out_file), (2, err_file)):  # children inherit the capture too
+            try:
+                saved = os.dup(fd)
+            except OSError:
+                continue
+            saved_fds.append((fd, saved))
+            try:
+                os.dup2(target.fileno(), fd)
+            except OSError:
+                pass
+        sys.stdout, sys.stderr = out_wrap, err_wrap
+        os.chdir(where)
+        os.environ.clear()
+        os.environ.update(env)
+        sys.argv = [str(Path(where) / "_echo" / "client" / "echo.py"), *args]
+        try:
+            rc = API.dispatch(args, scope)
+        finally:
+            for stream in (out_wrap, err_wrap):
+                try:
+                    stream.flush()
+                except Exception:
+                    pass
+    finally:
+        sys.stdout, sys.stderr, sys.argv = saved_out, saved_err, saved_argv
+        API = saved_api
+        try:
+            os.chdir(saved_cwd)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+            for fd, saved in reversed(saved_fds):
+                try:
+                    os.dup2(saved, fd)
+                finally:
+                    os.close(saved)
+            for wrap in (out_wrap, err_wrap):
+                if wrap is not None:
+                    try:
+                        wrap.detach()
+                    except Exception:
+                        pass
+            try:
+                out_file.seek(0)
+                out = out_file.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            finally:
+                out_file.close()
+            try:
+                err_file.seek(0)
+                err = err_file.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            finally:
+                err_file.close()
+            scope.close()
+    return subprocess.CompletedProcess(list(args), rc, out, err)
+
+
 def echo(*args: str, cwd: Path | None = None, env: dict | None = None, check: bool = True):
-    """A unit's command (`UNIT COMMAND ARGS`) by the client of the folder (default: the main checkout), on this set; out
-    of the task's scope (a step acts for the flow, not as the task's agent)."""
+    """A unit's command (`UNIT COMMAND ARGS`) in the flow's own set in process, scoped to the folder's worktree
+    (default: the main checkout), out of the task's scope (a step acts for the flow, not as the task's agent); a unit
+    or command not in the set runs by the client of the folder."""
     e = {**API.env(), "PYTHONIOENCODING": "utf-8", **(env or {})}
     e.pop(SCOPE_ENV, None)
     where = cwd or root()
-    r = subprocess.run([sys.executable, str(where / "_echo" / "client" / "echo.py"), *args], cwd=where,
-                       capture_output=True, text=True, encoding="utf-8", env=e)
+    r = _in_process(args, where, e)
+    if r is None:
+        r = subprocess.run([sys.executable, str(where / "_echo" / "client" / "echo.py"), *args], cwd=where,
+                           capture_output=True, text=True, encoding="utf-8", env=e)
     if check and r.returncode != 0:
         raise FlowError(f"{' '.join(args[:2])}: {(r.stdout + r.stderr).strip()}")
     return r
@@ -358,6 +495,20 @@ def plan_priority(item: dict, what: str, default: int = 0) -> int:
     return item["priority"]
 
 
+def plan_keys(item: dict, what: str) -> list[str]:
+    """The exclusion keys a plan file gives `item` (a task or the plan): a key or a list of keys; refused when bad."""
+    if "exclusive" not in item:
+        return []
+    problem = keys_problem(item["exclusive"])
+    if problem:
+        raise FlowError(f"{what}: {problem}")
+    keys = keys_of(item["exclusive"])
+    if any("\x00" in k for k in keys):
+        raise FlowError(f"{what}: exclusive: an exclusion key must not contain a NUL character: "
+                        f"got {json.dumps(item['exclusive'])}")
+    return keys
+
+
 def plan(path: Path) -> dict:
     if not path.is_file():
         raise FlowError(f"plan file not found: {path}")
@@ -390,8 +541,13 @@ def plan(path: Path) -> dict:
             if k not in keys:
                 raise FlowError(f"task {t['key']!r}: unknown `after` key {k!r}")
     default = plan_priority(p, "plan")
+    chain_keys = plan_keys(p, "plan")
+    if chain_keys and os.environ.get(SCOPE_ENV):
+        raise FlowError("plan: a chain's exclusion keys are the user's call, not set from a task run; "
+                        "remove `exclusive` from the plan (a task's own is allowed)")
     for t in items:
         plan_priority(t, f"task {t['key']!r}")  # refused before anything is made
+        plan_keys(t, f"task {t['key']!r}")
     order, seen = [], set()
 
     def visit(k, path=()):
@@ -417,6 +573,9 @@ def plan(path: Path) -> dict:
         t = next(x for x in items if x["key"] == k)
         prio = plan_priority(t, f"task {k!r}", default)
         extra = ["--field", f"priority={prio}"] if prio else []
+        task_keys = plan_keys(t, f"task {k!r}")
+        if task_keys:  # its work, owner check and tests hold them in a row: each hands them over to the next
+            extra += ["--field", "exclusive=" + json.dumps(task_keys)]
         args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra,
                 *token_args]
         temp = []
@@ -474,6 +633,9 @@ def plan(path: Path) -> dict:
                  "--body", LAND_BODY.format(chain=chain))["id"]
     tasks("field", str(merge), "post_merge", str(tested))  # the new shape: its tests and its landing are tasks of their
     tasks("field", str(merge), "land", str(land))  # own; `land` last, the mark of that shape (split)
+    if chain_keys:  # the chain's root is the land task: its keys hold until it is done or dropped
+        # -- before the keys: one may start with `-`; --json goes before it (tasks' helper would put it after `--`)
+        echo("tasks", "chain", "--json", str(land), "exclusive", "--", *chain_keys)
     return {"chain": chain, "end": end, "merge": merge, "post_merge": tested, "land": land, "tasks": made,
             "release": f"{CLIENT} tasks release {land}"}
 
@@ -556,7 +718,7 @@ def dirty(cwd: Path) -> list[str]:
 def chain_findings(task: dict) -> list[str]:
     chain = task["fields"].get("chain")
     out = []
-    for t in tasks("list", "--label", f"chain:{chain.split('/', 1)[1]}") if chain else []:
+    for t in (tasks("list", "--label", f"chain:{chain.split('/', 1)[1]}") or []) if chain else []:
         if t["id"] != task["id"]:
             out += [f"(task #{t['id']}) {f['text']}" for f in t["findings"]]
     return out
@@ -724,27 +886,40 @@ class Clean:
         self.spent += spent(out, time.monotonic() - began)
         return rc, out
 
+    def ran(self, cwd: Path, *select: str, **kw) -> "Ran":
+        """reported() within what is left, as run()."""
+        began = time.monotonic()
+        got = reported(cwd, *select, budget=None if self.seconds is None else self.left(), **kw)
+        self.spent += spent(got.out, time.monotonic() - began)
+        return got
+
 
 def suite(cwd: Path, *select: str, base: str | None = None, budget: float | None = None,
-          never: tuple[str, ...] = (NEVER,), fill: bool = False, whole: bool = False) -> tuple[int, str]:
+          never: tuple[str, ...] = (NEVER,), fill: bool = False, whole: bool = False,
+          report: Path | None = None) -> tuple[int, str]:
     """`tests run SELECT` in the folder, never the speeds in `never` (ECHO_TESTS_NOT, which the pre-pr check reads
     too): (its exit code: 0 passed, OVER over the budget; the output's tail, whole=True: all of it). base: what --task
-    compares with (default: the dev branch). fill: the filler takes the time the budget has left."""
+    compares with (default: the dev branch). fill: the filler takes the time the budget has left. report: the file
+    the run writes each selected test's outcome to (`reported` reads it)."""
     if not has_tests():
         return 0, ""
-    env = {**({"ECHO_TESTS_NOT": ",".join(never)} if never else {}), **({"ECHO_PR_BASE": base} if base else {})}
-    args = (*select, *(("--budget", f"{budget:g}") if budget else ()), *(("--fill",) if fill else ()))
+    env = {"ECHO_TESTS_NOT": ",".join(never)} if never else {}
+    args = (*select, *(("--base", base) if base else ()), *(("--budget", f"{budget:g}") if budget else ()),
+            *(("--fill",) if fill else ()), *(("--report", str(report)) if report else ()))
     r = tests_cli("run", *args, cwd=cwd, env=env, check=False)
     out = (r.stdout + r.stderr).strip()
     return r.returncode, out if whole else out[-TAIL:]
 
 
-def open_pr(task: dict, cwd: Path, keep_slot: bool, never: tuple[str, ...] = (NEVER,)) -> str | None:
+def open_pr(task: dict, cwd: Path, keep_slot: bool, never: tuple[str, ...] = (NEVER,),
+            excused: dict | None = None) -> str | None:
     """The PR of the folder's branch: None when it is open (its url in the task's fields), else why not. never: the
-    speeds the pre-pr check skips (what never ran before it)."""
+    speeds the pre-pr check skips (what never ran before it). excused: ECHO_TESTS_EXCUSED for the pre-pr check
+    (`excusal`: a work's PR only; the chain end's has none)."""
     tid = task["id"]
     body = section(task, "result") or task["title"]
-    env = {"ECHO_TESTS_NOT": ",".join(never), **(KEEP if keep_slot else {})}
+    env = {"ECHO_TESTS_NOT": ",".join(never), **(KEEP if keep_slot else {}),
+           **({tests_engine.EXCUSED_ENV: json.dumps(excused)} if excused else {})}
     r = echo("pr", "open", "--title", f"#{tid} {task['title']}", "--body", body, cwd=cwd, env=env, check=False)
     if r.returncode != 0:
         return (r.stdout + r.stderr).strip()[-3000:]
@@ -798,8 +973,8 @@ def record_owners(task: dict, cwd: Path) -> None:
         return
     tid, chain = str(task["id"]), task["fields"]["chain"]
     areas = [a for x in task.get("areas") or [] for a in ("--area", x)]
-    r = tests_cli("owners", "record", "--task", tid, "--chain", chain, *areas, cwd=cwd,
-             env={"ECHO_PR_BASE": chain_base(cwd, chain)}, check=False)
+    r = tests_cli("owners", "record", "--task", tid, "--chain", chain, *areas, "--base", chain_base(cwd, chain),
+                  cwd=cwd, check=False)
     if r.returncode:
         tasks("section", tid, "owners", "echo could not record the owners of this task's new tests "
               "(not your work to fix, the hand-in goes on):\n" + (r.stdout + r.stderr).strip()[-TAIL:])
@@ -866,7 +1041,7 @@ def group_note(work: dict, cwd: Path, base: str) -> None:
     filter as a run's print) with the time they take to prepare. A note, never red; a note of an earlier round that
     has no numbers now goes. The agent reads it when the work comes back (red); after a green round the owner check
     reads it with the work."""
-    r = tests_cli("groups", "--task", cwd=cwd, env={"ECHO_PR_BASE": base}, check=False)
+    r = tests_cli("groups", "--task", "--base", base, cwd=cwd, check=False)
     text = r.stdout.strip() if r.returncode == 0 else ""
     if text:
         tasks("section", str(work["id"]), "group cost",
@@ -888,45 +1063,399 @@ def fix() -> str:
 
 
 
+class Ran(NamedTuple):
+    """A `tests run --report`: its exit code, its whole output and each selected test's entry in the run's report
+    ({result, started?, listed?, cached?}, by its full id; empty: the run wrote none, it broke)."""
+    rc: int
+    out: str
+    report: dict[str, dict]
+
+
+def reported(cwd: Path, *select: str, **kw) -> Ran:
+    """suite() with --report: each selected test's own outcome, read by its full id (an id may hold spaces), never
+    from the output's lines."""
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "report.json"
+        rc, out = suite(cwd, *select, report=path, whole=True, **kw)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+    entries = {t: e for t, e in data.items() if isinstance(e, dict)} if isinstance(data, dict) else {}
+    return Ran(rc, out, entries)
+
+
+def by_id(ids) -> list[str]:
+    return [a for i in ids for a in ("--id", i)]
+
+
+def marked_at(cwd: Path, commit: str) -> set[str]:
+    """The tests marked red on purpose at `commit` (`tests red`, in git): red is what the tests unit expects of them,
+    passed or skipped is a failure."""
+    info = tests_info()
+    if not info:
+        return set()
+    text = git("show", f"{commit}:{info['marks']}/{tests_engine.MARKS}", cwd=cwd, check=False)
+    try:
+        data = json.loads(text) if text else {}
+    except ValueError:
+        return set()
+    return set(data) if isinstance(data, dict) else set()
+
+
+def cut(entry: dict) -> bool:
+    """Killed by the run's budget (a timeout the report says started or not): no verdict on the test itself; a
+    timeout without that is the test's own, stopped at test_timeout."""
+    return entry.get("result") == "timeout" and "started" in entry
+
+
+def bad_of(ran: Ran, marked: set[str]) -> dict[str, str]:
+    """The tests of a run not as the tests unit expects them (passed or skipped; a test marked red: failed), each with
+    its result in words; the ones the budget cut are not here."""
+    bad = {}
+    for t, e in ran.report.items():
+        res = str(e.get("result"))
+        if not cut(e) and not tests_engine.as_expected(res, t in marked):
+            bad[t] = f"{res}, though marked red" if t in marked and res in tests_engine.OK else res
+    return bad
+
+
+def at_start(entry: dict | None) -> str:
+    """A report entry of the run at the start commit as one word: its result, `incomplete` (the budget cut it, or
+    listed and not reported), `missing` (the commit does not list it), `no result`."""
+    if not entry:
+        return "no result"
+    res = str(entry.get("result"))
+    if cut(entry) or (res == "missing" and entry.get("listed") is not False):
+        return "incomplete"
+    return res
+
+
+FINE, BEFORE, UNCHECKED = "fine", "before", "unchecked"  # a test at the commit the work started from
+RED_THERE = ("failed", "timeout", "too-slow")  # results that say an unmarked test was bad
+
+
+def verdict(result: str | None, marked: bool) -> str:
+    """A red test's result at the commit the work started from (marked: marked red there): FINE, as the tests unit
+    expects it there (passed; marked, failed): the work broke it; BEFORE, bad there too: not the work's;
+    UNCHECKED, nothing says (skipped, missing, incomplete, unknown, no result): an actual pass is needed for a verdict."""
+    if result == "passed":
+        return BEFORE if marked else FINE
+    if result in tests_engine.RED and marked:
+        return FINE
+    return BEFORE if result in RED_THERE else UNCHECKED
+
+
 class Arc(NamedTuple):
-    """Other tests red with an ARC unit in the set (matt-flow:arc): ARC decides whose they are."""
+    """Red tests that may not be the work's, with an ARC unit in the set (matt-flow:arc): ARC runs them on the commit
+    the work started from and decides. owners: those of another task of the chain, each with its owner task (never
+    perma red); bad: each test's result in the work's run; mine: the work's own red tests of the same round and over:
+    its own budget failure ("" none), which go back with what ARC proves the work broke."""
     ids: list[str]
     out: str
     base: str
+    owners: dict[str, int]
+    bad: dict[str, str]
+    mine: dict[str, str] = {}
+    over: str = ""
 
 
-def tests_failed(work: dict, cwd: Path) -> str | Arc:
-    """The tests step's runs in the work's folder: the work's own tests, then the project's (but slow and very-slow)
-    or the agent's pick; "" when they pass, else the note for the agent, or Arc for `to_arc`."""
+OWN_RED = "The tests of your task fail. "
+OTHERS_RED = "Your task's tests pass, but other tests of the project fail now: your change broke them. "
+FILLER_RED = ("Your task's tests pass, but other tests of the project fail now on your code (the filler ran them): "
+              "your change broke them. ")
+PROJECT_RED = "Other tests of the project fail too: your change broke them. "  # beside the work's own red tests
+CHAIN_BROKE = ("Tests of other tasks of this chain fail with your change and pass without it (at {}, where your task "
+               "started): your change broke them; each names the task that owns it. ")
+CHAIN_RED = "chain_red"  # the tests task's field {commit, tests {ID: owner}}: other tasks' tests not the work's there
+ASIDE = ("Not yours, leave them (red before your change or not checkable there: each is a finding for its owner, "
+         "the chain end runs it; their lines are out of the output below):\n")
+
+
+def hang_bound() -> float:
+    """The tests unit's setting test_timeout: the seconds one test may run before it is stopped as timeout (0: none)."""
+    try:
+        return float(API.of("tests").settings.get("test_timeout", 300) or 0)
+    except Exception:  # no tests unit: nothing runs anyway
+        return 0.0
+
+
+def said(result: str) -> str:
+    """A test's result in the words of an answer: a timeout is named as one, at the tests unit's test_timeout (a test
+    stopped there says nothing of its code but that it did not end in time)."""
+    if result != "timeout":
+        return result
+    bound = hang_bound()
+    return f"timed out at test_timeout {bound:g}s" if bound else "timed out"
+
+
+def named(bad: dict[str, str], owners: dict[str, int] | None = None, notes: dict[str, str] | None = None) -> str:
+    """One line a bad test: its id, its result in words and, a test of another task of the chain, its owner (notes:
+    what else a test's line says)."""
+    def more(t: str) -> list[str]:
+        return ([f"a test of #{owners[t]}"] if owners and t in owners else []) + ([notes[t]] if notes and t in notes
+                                                                                   else [])
+    return "".join(f"- {t}: {said(r)}" + (f" ({'; '.join(more(t))})" if more(t) else "") + "\n"
+                   for t, r in sorted(bad.items()))
+
+
+def without(out: str, ids) -> str:
+    """A run's output without the result lines of `ids` (`RESULT: ID`, maybe followed by ` (why)`, as `tests run`
+    prints them): what is not the work's never reads as its failure."""
+    gone = set(ids)
+    if not gone:
+        return out
+
+    def theirs(line: str) -> bool:
+        _, sep, rest = line.partition(": ")
+        return bool(sep) and any(rest == t or rest.startswith(t + " (") for t in gone)
+    return "\n".join(line for line in out.splitlines() if not theirs(line))
+
+
+def chain_owners(work: dict, cwd: Path) -> dict[str, int]:
+    """The tests the tasks of the work's chain own, by the owner catalog on its branch (`tests owners --chain`):
+    {id: task}. A test two tasks hold (both bound it) is the work's when the work is one of them, else the earliest
+    task's: the work's own red never passes for another's."""
+    r = tests_cli("owners", "--chain", work["fields"]["chain"], "--json", cwd=cwd, check=False)
+    if r.returncode:
+        raise FlowError("`tests owners --chain` failed: " + (r.stdout + r.stderr).strip()[-TAIL:])
+    held: dict[str, set[int]] = {}
+    for row in json.loads(r.stdout or "[]"):
+        if row.get("task") is not None:
+            held.setdefault(row["id"], set()).add(int(row["task"]))
+    return {t: work["id"] if work["id"] in by else min(by) for t, by in held.items()}
+
+
+def start_commit(cwd: Path, base: str) -> str:
+    """The commit the work started from: the merge-base of its branch and the chain's (after the chain's branch was
+    merged in, the chain's head: the work's code without its change)."""
+    return git("merge-base", "HEAD", base, cwd=cwd)
+
+
+def judged_red(task: dict, start: str) -> dict[str, int]:
+    """The tests of other tasks of the chain this tests task judged not the work's at `start` (its field chain_red),
+    each with its owner; they are not judged again while the work starts there (the chain moved: judged again)."""
+    known = task["fields"].get(CHAIN_RED) or {}
+    return {t: int(o) for t, o in (known.get("tests") or {}).items()} if known.get("commit") == start else {}
+
+
+def skipped(task: dict, cwd: Path, base: str) -> list[str]:
+    """`--skip-id` for each test `judged_red` holds: the step's runs leave them out (a hang among them would spend a
+    budget on what is not the work's); the work's PR check excuses them (`excusal`)."""
+    if not task["fields"].get(CHAIN_RED):
+        return []
+    return [a for t in sorted(judged_red(task, start_commit(cwd, base))) for a in ("--skip-id", t)]
+
+
+def with_chain_red(fields: dict, start: str, theirs: dict[str, int]) -> dict:
+    """The field chain_red with `theirs` (not the work's at `start`) added; one of another commit is replaced."""
+    known = fields.get(CHAIN_RED) or {}
+    tests = dict(known.get("tests") or {}) if known.get("commit") == start else {}
+    return {"commit": start, "tests": {**tests, **theirs}}
+
+
+def not_the_work_s(task: dict | None, work: dict, start: str, theirs: dict[str, int], bad: dict[str, str],
+                   there: dict[str, str] | str, marked: set[str]) -> tuple[str, dict[str, str]]:
+    """Tests of other tasks of the chain bad at `start` too, or that could not be checked there (there: each one's
+    result at `start`, judged by `verdict` with `marked`, the marks there; or why none could run there): not the
+    work's, they never go back to it. Each is a finding of the work (`tasks finding`: the chain's later tasks and its
+    end read it) naming its owner; `task` (the tests task; None: the caller keeps the field) keeps them in its field
+    chain_red, which the work's PR check excuses (`excusal`). -> (the line for a result, each one's note for the
+    answer's list of what is not the work's)."""
+    wid = work["id"]
+    notes = {}
+    for t, owner in sorted(theirs.items()):
+        got = there if isinstance(there, str) else there.get(t) or "no result"
+        if not isinstance(there, str) and verdict(got, t in marked) == BEFORE:
+            short = f"{said(got)}{', though marked red' if got == 'passed' else ''} at {start[:10]} too"
+            then = f"{short}, where #{wid} started: not #{wid}'s change"
+        else:
+            why = got if isinstance(there, str) else f"its run there: {said(got)}"
+            short = f"could not be checked at {start[:10]}: {why}"
+            then = (f"it could not be checked at {start[:10]}, where #{wid} started ({why}): whether #{wid}'s change "
+                    "broke it is unknown")
+        notes[t] = short
+        tasks("finding", str(wid), f"Test {t} of #{owner} is red on the branch of #{wid} "
+              f"({said(bad.get(t, 'failed'))}); {then}. #{wid} went on; the test is #{owner}'s to fix, the chain "
+              "end runs it.")
+    if task is not None:
+        value = with_chain_red(task["fields"], start, theirs)
+        tasks("field", str(task["id"]), CHAIN_RED, json.dumps(value))
+        task["fields"][CHAIN_RED] = value
+    return (f"not #{wid}'s, tests of other tasks of the chain red or unchecked at {start[:10]} (findings): "
+            + ", ".join(f"{t} (#{o})" for t, o in sorted(theirs.items()))), notes
+
+
+def at_commit(cwd: Path, commit: str, ids: list[str]) -> dict[str, str] | str:
+    """No ARC unit: `ids` run here, in the work's slot, at `commit`, the slot's branch checked out again after (a
+    failure to do that is the flow's error: the slot must hold the work's branch). They run afresh (--force: a pass
+    the journal holds for that code, from when their owner merged, says nothing of now). Each test's own outcome comes
+    from the run's report (`at_start`); an id the commit does not list is `missing` there and the others run all the
+    same (--allow-missing). -> {id: result there}, or why none could run there."""
+    if dirty(cwd):
+        return "the slot has uncommitted changes"
+    branch = git("symbolic-ref", "-q", "--short", "HEAD", cwd=cwd, check=False)
+    if not branch:
+        return "the slot holds no branch"
+    r = subprocess.run(["git", "checkout", "-q", "--detach", commit], cwd=cwd, capture_output=True, text=True,
+                       encoding="utf-8")
+    if r.returncode:
+        return f"git checkout {commit[:10]} failed: {(r.stderr or r.stdout).strip()[-300:]}"
+    try:
+        ran = reported(cwd, "--force", "--allow-missing", *by_id(ids), never=())
+    finally:
+        git("checkout", "-q", branch, cwd=cwd)
+    if not ran.report:
+        return f"the run there wrote no report (exit {ran.rc}): " + ran.out[-300:]
+    return {i: at_start(ran.report.get(i)) for i in ids}
+
+
+def failure(start: str, mine: dict[str, str], broke: dict[str, str], project: dict[str, str], owners: dict[str, int],
+            lead: str, out: str, notes: dict[str, str] | None = None, aside: dict[str, str] | None = None,
+            over: str = "") -> str:
+    """One answer for what of a round goes back: the work's own bad tests, the chain's it broke (owner named), the
+    project's (`lead` says why they go back) and its own budget failure (`over`); "" none. aside: the round's bad
+    tests that are not the work's ({id: result}, the chain's with their owner, `notes` saying why): listed apart, and
+    their lines are taken out of the run's output, which stays for what goes back."""
+    if not (mine or broke or project or over):
+        return ""
+    aside = aside or {}
+    apart = (ASIDE + named(aside, {t: owners[t] for t in aside if t in owners}, notes)) if aside else ""
+    tail = without(out, aside)
+    if not (mine or broke or project):  # only the budget
+        return over + "Commit, then move the task to done again:\n" + apart + "\n" + tail
+    why = (over + (OWN_RED if mine else "") + (CHAIN_BROKE.format(start[:10]) if broke else "")
+           + (lead if project else ""))
+    return (why + fix() + named({**mine, **broke, **project}, {t: owners[t] for t in broke if t in owners}, notes)
+            + apart + "\n" + tail)
+
+
+def judge(task: dict, work: dict, cwd: Path, base: str, bad: dict[str, str], out: str, own_run: bool,
+          lead: str, over: str = "") -> str | Arc:
+    """Whose the bad tests of a run of the tests step are, by the owner catalog, all of them in the same round:
+    - the work's (its catalog file; in its own run, `--task`, also a test in no catalog file: its new one) go back;
+    - another task's of the chain are run on the commit the work started from: passed there (as the tests unit
+      expects there), the work broke them and they go back naming their owner; bad there too, or unchecked, they are
+      not the work's (`not_the_work_s`); one this tests task judged so already at that commit is not judged again;
+    - the project's (outside the work's own run): ARC's to judge, without ARC they go back with `lead`.
+    What goes back goes as one answer, with the work's own budget failure (`over`) and, apart, what is not the work's.
+    With an ARC unit the chain's and the project's go to it together, with the work's own. -> the answer ("" none goes
+    back), or Arc."""
+    owners = chain_owners(work, cwd)
+    start = start_commit(cwd, base)
+    known = judged_red(task, start)
+    mine = {t: r for t, r in bad.items() if owners.get(t) == work["id"] or (own_run and t not in owners)}
+    theirs = {t: owners[t] for t in bad if t not in mine and t in owners and t not in known}
+    project = {t: r for t, r in bad.items() if t not in mine and t not in owners}
+    if (theirs or project) and arc_type():
+        return Arc(sorted([*theirs, *project]), out, base, theirs, bad, mine, over)
+    broke, notes = {}, {t: f"judged at {start[:10]} already: not your change" for t in bad if t in known}
+    if theirs:
+        there = at_commit(cwd, start, sorted(theirs))
+        marked = marked_at(cwd, start)
+        broke = {t: bad[t] for t in theirs if isinstance(there, dict) and verdict(there[t], t in marked) == FINE}
+        rest = {t: o for t, o in theirs.items() if t not in broke}
+        if rest:
+            notes.update(not_the_work_s(task, work, start, rest, bad, there, marked)[1])
+    aside = {t: bad[t] for t in notes}
+    return failure(start, mine, broke, project, owners, PROJECT_RED if mine else lead, out, notes, aside, over)
+
+
+def budget_failure(budget: float) -> str:
+    """The work's own tests spent the budget: the lead of its answer (`failure`)."""
+    return (f"The tests of your task took over {budget:g}s of budget together ({BUDGET_RULE}) and were killed. "
+            "Make them faster (each test also stays within the limit of its measured speed). ")
+
+
+def complete(ran: Ran, ids: list[str], what: str) -> Ran:
+    """A run of the step that must say something of each of `ids`: its report holds every one, else the run broke
+    and that is the flow's error (no verdict is made of a run that did not report)."""
+    lost = [t for t in ids if t not in ran.report]
+    if lost:
+        raise FlowError(f"{what} reported nothing of {', '.join(lost[:5])}{', ...' if len(lost) > 5 else ''} "
+                        f"(exit {ran.rc}): {ran.out[-TAIL:]}")
+    return ran
+
+
+def finished(ran: Ran, ids=None) -> dict[str, dict]:
+    """The report entries of a run the budget did not cut (of `ids` only, when given)."""
+    return {t: e for t, e in ran.report.items() if not cut(e) and (ids is None or t in ids)}
+
+
+def task_over(work: dict, cwd: Path, base: str, ran: Ran, budget: float, marked: set[str]) -> tuple[Ran, str]:
+    """The work's run (`--task`) spent its budget. Whatever finished in it is judged all the same, in this round: a
+    test that completed bad there stays bad, whatever a run again says. A test of another task of the chain that went
+    bad or was cut (a hang, a slow one) may have taken the time: then the work's own tests that ran in this round
+    (not the cached ones: they took no time) run again alone and afresh (--force: a pass of this round must not be
+    taken from the journal) within the budget, which says whether they fit it and fills in the ones the budget cut;
+    the chain's ones the budget cut run alone, bounded by test_timeout only. The work's own tests over the budget
+    (none such test, or over again alone): the budget failure is the work's, the round's finished results go with
+    it. Each run again must report every test it ran (`complete`). -> (the run to judge, the budget failure or
+    "")."""
+    owners = chain_owners(work, cwd)
+    own = [t for t in ran.report if owners.get(t, work["id"]) == work["id"]]
+    others = [t for t in ran.report if t not in own]
+    bad = bad_of(ran, marked)
+    stays = {t: ran.report[t] for t in bad}  # completed bad in this round: no run again clears them
+    if not any(t in bad or cut(ran.report[t]) for t in others):
+        return Ran(1, ran.out, finished(ran)), budget_failure(budget)
+    spent = [t for t in own if not ran.report[t].get("cached")]
+    alone = complete(reported(cwd, "--force", *by_id(spent), budget=budget, never=()), spent,
+                     "your task's tests run again alone") if spent else Ran(0, "", {})
+    out = ran.out[-TAIL:] + "\n\nover the budget: your task's tests ran again alone within it:\n" + alone.out.strip()
+    if alone.rc == OVER:
+        return Ran(1, out, {**finished(ran), **finished(alone), **stays}), budget_failure(budget)
+    unfinished = [t for t in others if cut(ran.report[t])]
+    again = complete(reported(cwd, *by_id(unfinished), never=()), unfinished,
+                     "the chain's tests the budget cut, run again alone") if unfinished else Ran(0, "", {})
+    if unfinished:
+        out += ("\n\nand those of other tasks of the chain the budget cut alone, bounded by test_timeout only:\n"
+                + again.out.strip())
+    together = Ran(0, "", {**finished(ran), **alone.report, **again.report, **stays})
+    return Ran(1 if bad_of(together, marked) else 0, out, together.report), ""
+
+
+def tests_failed(task: dict, work: dict, cwd: Path) -> str | Arc:
+    """The tests step's runs in the work's folder: the work's own tests (`--task`: every task's of its chain and its
+    new ones), then the project's (but slow and very-slow) or the agent's pick; "" when they pass or what failed is not
+    the work's (`judge`), else the note for the agent, or Arc for `to_arc`. Each run is read by its report: every
+    test's own result by its full id. The chain's tests judged not the work's already are left out (`skipped`)."""
     if not has_tests():
         return ""
     cfg = settings()
     base = chain_base(cwd, work["fields"]["chain"])
+    skip = skipped(task, cwd, base)
     if not deep():
-        return task_tests_plain(work, cwd, base, float(cfg.get("budget_fill", BUDGET_FILL)))
+        return task_tests_plain(task, work, cwd, base, float(cfg.get("budget_fill", BUDGET_FILL)), skip)
     budget, budget_pick = float(cfg.get("budget", BUDGET)), float(cfg.get("budget_pick", BUDGET_PICK))
-    rc, out = suite(cwd, "--task", base=base, budget=budget, never=())
-    if rc == OVER:  # killed: no new numbers for the note
-        return (f"The tests of your task took over {budget:g}s of budget together ({BUDGET_RULE}) and were killed. "
-                "Make them faster (each test also stays within the limit of its measured speed), commit, then move "
-                "the task to done again:\n" + out)
-    group_note(work, cwd, base)
-    if rc:
-        return "The tests of your task fail. " + fix() + out
+    marked = marked_at(cwd, "HEAD")
+    ran, over = reported(cwd, "--task", *skip, base=base, budget=budget, never=()), ""
+    if ran.rc == OVER:  # killed: no new numbers for the note
+        ran, over = task_over(work, cwd, base, ran, budget, marked)
+    else:
+        group_note(work, cwd, base)
+    if ran.rc or over:
+        red = task_red(task, work, cwd, base, ran, marked, over)
+        if red:
+            return red
     picked = work["fields"].get("tests_pick") or []
     if work["fields"].get("repair_tests"):  # it works on given tests: those and its new ones ran, nothing else
         return ""
     clock = Clean(budget_pick if picked else budget)
+    skip = skipped(task, cwd, base)  # with what the work's run judged just now
     if picked:
-        rc, out = clock.run(cwd, *(a for i in picked for a in ("--id", i)), whole=True)
+        ran = clock.ran(cwd, "--no-marked", *by_id(picked), *skip)
     else:
-        rc, out = clock.run(cwd, *FAST, base=base, never=(), whole=True)
-    bad = bad_tests(out) if rc and rc != OVER else {}
+        ran = clock.ran(cwd, "--no-marked", *FAST, *skip, base=base, never=())
+    bad = bad_of(ran, marked)
     if bad:
-        rc, out, bad = slow_again(cwd, base, rc, out, bad, clock)
-    failed = sorted(bad)
-    out = out[-TAIL:]
-    if rc == OVER:
+        ran, bad = slow_again(cwd, base, ran, bad, clock)
+    out = ran.out[-TAIL:]
+    if bad:  # finished bad tests are judged first: a sibling's hang that took the budget is not the work's
+        red = judge(task, work, cwd, base, bad, out, own_run=False, lead=OTHERS_RED)
+        if red:
+            return red
+    if ran.rc == OVER:
         return ((f"The tests you chose took over {budget_pick:g}s of budget and were killed: choose fewer"
                  if picked else f"The project's tests (but slow and very-slow) took over {budget:g}s of budget and "
                  "were killed; "
@@ -935,56 +1464,63 @@ def tests_failed(work: dict, cwd: Path) -> str | Arc:
                 f" (`{CLIENT} {tests_unit()} list` shows them; do not run them) and give them: "
                 f"`{CLIENT} matt-flow pick {work['id']} ID ID ...`; they must run within "
                 f"{budget_pick:g}s. Then move the task to done again. What ran before the kill:\n" + out)
-    if failed and arc_type():
-        return Arc(failed, out, base)
-    if rc:
-        return "Your task's tests pass, but other tests of the project fail now: your change broke them. " + fix() + out
+    if ran.rc and not ran.report:  # the run itself broke
+        return OTHERS_RED + fix() + out
     return ""
 
 
-def task_tests_plain(work: dict, cwd: Path, base: str, window: float) -> str | Arc:
+def task_red(task: dict, work: dict, cwd: Path, base: str, ran: Ran, marked: set[str], over: str = "") -> str | Arc:
+    """The work's own run (`--task`) failed, or spent its budget (`over`): whose its bad tests are (`judge`); a
+    failure its report names no bad test of (the run itself broke) is the work's to answer."""
+    bad = bad_of(ran, marked)
+    if not bad and not over:
+        return OWN_RED + fix() + ran.out[-TAIL:]
+    return judge(task, work, cwd, base, bad, ran.out[-TAIL:], own_run=True, lead=OWN_RED, over=over)
+
+
+FILLER_FAILED = "failed: "  # a line of the filler's section: the full id follows
+
+
+def task_tests_plain(task: dict, work: dict, cwd: Path, base: str, window: float, skip: list[str]) -> str | Arc:
     """tests_failed with test_deep_performance off: the work's own tests (`--task`, no budget: a hung test stops at
-    the tests unit's test_timeout); green, the filler in `window` seconds on the same code (tests the dev branch ran
-    longest ago). A test the filler finds failed is the change's to answer: ARC decides whose (matt-flow:arc), else it
-    goes back to the agent. A repair (given tests) runs only its own."""
-    rc, out = suite(cwd, "--task", base=base, never=())
-    if rc:
-        return "The tests of your task fail. " + fix() + out
+    the tests unit's test_timeout); green (or red only by tests not the work's), the filler in `window` seconds on the
+    same code (tests the dev branch ran longest ago). A test the filler finds failed is the change's to answer, whose
+    it is decides as in the work's run (`judge`). A repair (given tests) runs only its own. skip: the chain's tests
+    judged not the work's already, left out of both."""
+    ran = reported(cwd, "--task", *skip, base=base, never=())
+    if ran.rc:
+        red = task_red(task, work, cwd, base, ran, marked_at(cwd, "HEAD"))
+        if red:
+            return red
     if work["fields"].get("repair_tests"):
         return ""
-    rc, out = suite(cwd, "--task", base=base, budget=max(window, 1.0), never=(), fill=True, whole=True)
+    skip = skipped(task, cwd, base)  # with what the work's run judged just now
+    rc, out = suite(cwd, "--task", *skip, base=base, budget=max(window, 1.0), never=(), fill=True, whole=True)
     found = filler_found(out)
-    failed = sorted({line.partition(": ")[2].split(" ", 1)[0] for line in (found[1] if found else [])
-                     if line.startswith("failed: ")})
-    if failed and arc_type():
-        return Arc(failed, out[-TAIL:], base)
+    failed = {line[len(FILLER_FAILED):]: "failed" for line in (found[1] if found else [])
+              if line.startswith(FILLER_FAILED)}
     if failed:
-        return ("Your task's tests pass, but other tests of the project fail now on your code (the filler ran them): "
-                "your change broke them. " + fix() + out[-TAIL:])
+        return judge(task, work, cwd, base, failed, out[-TAIL:], own_run=False, lead=FILLER_RED)
     return ""
 
 
-def slow_again(cwd: Path, base: str, rc: int, out: str, bad: dict[str, str],
-               clock: Clean) -> tuple[int, str, dict[str, str]]:
+def slow_again(cwd: Path, base: str, ran: Ran, bad: dict[str, str], clock: Clean) -> tuple[Ran, dict[str, str]]:
     """The other tests' run named bad tests: each too-slow one runs again alone (one run over its limit can be the
     load's), within what the clock has left (less than RERUN_FLOOR: it stays too-slow). Passed alone: not bad. ->
-    (exit code: 0 when none is left and the run failed by them alone, the output with the runs alone, the bad tests
-    left)."""
-    left = dict(bad)
+    (the run with the runs alone in its output, the bad tests left)."""
+    left, out = dict(bad), ran.out
     for test in [t for t, r in bad.items() if r == "too-slow"]:
         if clock.left() < RERUN_FLOOR:
             break
-        code, again = clock.run(cwd, "--id", test, base=base, never=(), whole=True)
-        if code == OVER:
+        again = clock.ran(cwd, "--id", test, base=base, never=())
+        if again.rc == OVER:
             break
-        out += f"\n\nrun again alone, {test}: " + ("passed" if not code else "\n" + again)
-        if not code:
+        out += f"\n\nrun again alone, {test}: " + ("passed" if not again.rc else "\n" + again.out[-TAIL:])
+        if not again.rc:
             del left[test]
         else:
-            left[test] = bad_tests(again).get(test, left[test])
-    counted = BAD_COUNT.findall(out)
-    whole = bool(counted) and int(counted[0]) == len(bad)  # the run failed by its named tests alone
-    return (0 if whole and not left else rc), out, left
+            left[test] = str((again.report.get(test) or {}).get("result") or left[test])
+    return Ran(ran.rc, out, ran.report), left
 
 
 def review_changes(check: dict) -> str:
@@ -1064,6 +1600,20 @@ def chain_moved(work: dict, cwd: Path) -> bool:
     return not contains(cwd, git("rev-parse", chain_base(cwd, work["fields"]["chain"]), cwd=cwd))
 
 
+def excusal(task: dict, work: dict, cwd: Path) -> dict | None:
+    """ECHO_TESTS_EXCUSED for the work's PR check: the tests of other tasks of the chain this tests task judged not
+    the work's (its field chain_red) at the commit the work started from, pinned to that commit and to the HEAD its
+    tests just ran on: the tests unit lets them be red there and nowhere else; None: none."""
+    start = start_commit(cwd, chain_base(cwd, work["fields"]["chain"]))
+    known = judged_red(task, start)
+    if not known:
+        return None
+    wid = work["id"]
+    return {"head": git("rev-parse", "HEAD", cwd=cwd), "start": start,
+            "tests": {t: f"a test of #{o}, red or unchecked at {start[:10]} where #{wid} started: not #{wid}'s "
+                      f"change (a finding of #{wid})" for t, o in sorted(known.items())}}
+
+
 def run_tests(tid: int) -> None:
     """After the owner check: the chain's branch merged into the work's, the tests; then one answer to the work (the
     check's notes, the merge's conflicts or the tests' failures), or, when the check has nothing to change and the
@@ -1072,9 +1622,9 @@ def run_tests(tid: int) -> None:
     work = work_of(task)
     check = check_of(task, work)
     cwd = Path(work["fields"]["slot"])
-    failed = bring_chain(work, cwd) or tests_failed(work, cwd)
+    failed = bring_chain(work, cwd) or tests_failed(task, work, cwd)
     if isinstance(failed, Arc):
-        to_arc(task, work, cwd, failed.base, failed.ids, failed.out)
+        to_arc(task, work, cwd, failed)
         return
     changes = review_changes(check)
     if changes or failed:
@@ -1086,7 +1636,7 @@ def run_tests(tid: int) -> None:
         return
     for old in ("tests", "other tests", "pick tests", "owner notes", "answer"):
         settled(work, old)
-    why = open_pr(work, cwd, keep_slot=True)
+    why = open_pr(work, cwd, keep_slot=True, excused=excusal(task, work, cwd))
     if why:
         if refused(work, why):
             tasks("move", str(tid), "blocked", "--reason", f"the PR of #{work['id']} was refused {MAX_PR} times")
@@ -1103,66 +1653,111 @@ def run_tests(tid: int) -> None:
 ARC_CALLBACK = ["matt-flow", "arc-result"]  # a unit command: the ARC unit runs it with the results on stdin
 
 
+def arc_unit() -> dict | None:
+    """The ARC unit's answer on matt-flow:arc ({type, explicit?}); None without one."""
+    provide = API.point("matt-flow:arc").provider()
+    return provide({}) if provide else None
+
+
 def arc_type() -> str | None:
     """The type of the ARC unit's task (the provider of matt-flow:arc); None without one."""
-    provide = API.point("matt-flow:arc").provider()
-    return provide({})["type"] if provide else None
+    unit = arc_unit()
+    return unit["type"] if unit else None
 
 
-def to_arc(task: dict, work: dict, cwd: Path, base: str, ids: list[str], out: str) -> None:
-    """The other tests that failed (not the work's own): an ARC task in this task's place runs them on the commit the
-    work started from; this task is done. Its callback is `arc_result`."""
-    clean = git("merge-base", "HEAD", base, cwd=cwd)
+def to_arc(task: dict, work: dict, cwd: Path, arc: Arc) -> None:
+    """Red tests that may not be the work's: an ARC task in this task's place runs them on the commit the work started
+    from; this task is done. The task is explicit where the unit takes it (each test's outcome from the run's report,
+    an id the commit does not list `missing`, the others run). Its callback is `arc_result`, its data what that needs:
+    whose of the chain they are, each one's result in the work's run, the work's own red tests and budget failure of
+    the round."""
+    clean = start_commit(cwd, arc.base)
     labels = [a for label in task["labels"] for a in ("--label", label)]
-    data = {"work": work["id"], "tests_task": task["id"], "out": out}
-    arc = tasks("spawn", str(task["id"]), f"ARC: other tests of #{work['id']}", "--type", arc_type(), *labels,
-                "--field", f"chain={work['fields']['chain']}", "--field", "tests=" + json.dumps(ids),
-                "--field", f"commit={clean}", "--field", "callback=" + json.dumps(ARC_CALLBACK),
-                "--field", "data=" + json.dumps(data))["id"]
-    tasks("section", str(task["id"]), "result", f"Other tests failed ({', '.join(ids)}): ARC #{arc} runs them on "
-          f"{clean[:10]}, where #{work['id']} started")
+    data = {"work": work["id"], "tests_task": task["id"], "out": arc.out, "owners": arc.owners, "bad": arc.bad,
+            "mine": arc.mine, "over": arc.over}
+    explicit = ["--field", "explicit=true"] if (arc_unit() or {}).get("explicit") else []
+    made = tasks("spawn", str(task["id"]), f"ARC: other tests of #{work['id']}", "--type", arc_type(), *labels,
+                 "--field", f"chain={work['fields']['chain']}", "--field", "tests=" + json.dumps(arc.ids),
+                 "--field", f"commit={clean}", "--field", "callback=" + json.dumps(ARC_CALLBACK),
+                 "--field", "data=" + json.dumps(data), *explicit)["id"]
+    tasks("section", str(task["id"]), "result", f"Other tests failed ({', '.join(arc.ids)}): ARC #{made} runs them "
+          f"on {clean[:10]}, where #{work['id']} started")
     tasks("move", str(task["id"]), "done")
 
 
 def arc_result(data: dict) -> str:
-    """The callback of an ARC task `to_arc` made, with its results. A test that passed on the commit the work started
-    from failed by the work's change; one that failed there too is not the work's: perma red, committed on the work's
-    branch. A new tests task takes the ARC task's place. The work goes back with one answer (the owner check's notes
-    and the tests it broke) when there is either; else the new tests task runs the tests again."""
+    """The callback of an ARC task `to_arc` made, with its results, each judged by `verdict` with the marks at that
+    commit. A test as the tests unit expects it there (passed) failed by the work's change. One bad there too is not
+    the work's: a test of another task of the chain is a finding naming its owner and the new tests task's field
+    chain_red (never perma red: the chain owns it, its end must make it pass); any other is perma red, committed on
+    the work's branch (too-slow there too: nothing). One ARC could not check (skipped, missing, incomplete there, or
+    every one when its request ended with an error: the comparison failed, the error says why): a chain's is a finding
+    as one bad there; a project's goes back to the work, said unchecked. A new tests task takes the ARC task's place.
+    The work goes back with one answer (the owner check's notes, its own red tests and budget failure of the round,
+    the tests it broke and, apart, those not its own) when there is any; else the new tests task runs the tests
+    again."""
     arc, req = data["task"], data["request"]
     given = arc["fields"]["data"]
     work = tasks("show", str(given["work"]))
     old = tasks("show", str(given["tests_task"]))
     check = check_of(old, work)
     cwd = Path(work["fields"]["slot"])
-    res = req.get("results") or {}
-    broke = [t for t in req["tests"] if res.get(t) == "passed"]
-    before = [t for t in req["tests"] if res.get(t) not in ("passed", "too-slow")]  # failed before the change
-    slow = [t for t in req["tests"] if res.get(t) == "too-slow"]  # slow before it too: not the work's, not red
-    said = [f"too-slow at {req['commit'][:10]} too, not #{work['id']}'s: {', '.join(slow)}"] if slow else []
+    owners = {t: int(o) for t, o in (given.get("owners") or {}).items()}
+    now, mine = given.get("bad") or {}, given.get("mine") or {}
+    error = req.get("error")
+    res = {} if error else req.get("results") or {}
+    start = req["commit"]
+    marked = marked_at(cwd, start)
+    judged = {t: verdict(res.get(t), t in marked) for t in req["tests"]}
+    broke = [t for t in req["tests"] if judged[t] == FINE]
+    theirs = {t: owners[t] for t in req["tests"] if t in owners and t not in broke}  # the chain's: never perma red
+    project = [t for t in req["tests"] if t not in owners and t not in broke]
+    before = [t for t in project if judged[t] == BEFORE and res.get(t) != "too-slow"]  # bad before the change
+    slow = [t for t in project if judged[t] == BEFORE and res.get(t) == "too-slow"]  # not the work's, not red
+    unchecked = [t for t in project if judged[t] == UNCHECKED]
+    said_ = [f"the comparison at {start[:10]} failed (ARC #{arc['id']}): {error}"] if error else []
+    said_ += [f"too-slow at {start[:10]} too, not #{work['id']}'s: {', '.join(slow)}"] if slow else []
+    notes = {}
     if before:
-        why = f"failed at {req['commit'][:10]}, before the change of #{work['id']} (ARC #{arc['id']})"
+        why = f"failed at {start[:10]}, before the change of #{work['id']} (ARC #{arc['id']})"
         r = tests_cli("perma", "add", *before, "--why", why, cwd=cwd, check=False)
         if r.returncode:
             raise FlowError("`tests perma add` failed: " + (r.stdout + r.stderr).strip()[-TAIL:])
         git("add", "--", tests_info()["perma"], cwd=cwd)
         git("commit", "-q", "-m", f"#{work['id']} tests: {len(before)} test(s) perma red, failing before its change "
             f"(ARC #{arc['id']})", cwd=cwd)
-        said.append(f"perma red on {work['fields']['chain']}'s task/{work['id']}: {', '.join(before)}")
+        said_.append(f"perma red on {work['fields']['chain']}'s task/{work['id']}: {', '.join(before)}")
     keep = {k: v for k, v in old["fields"].items() if k != "session"}
+    if theirs:
+        there = f"the comparison failed: {error}" if error else {t: res.get(t) or "no result" for t in theirs}
+        line, why_not = not_the_work_s(None, work, start, theirs, now, there, marked)
+        said_.append(line)
+        notes.update(why_not)
+        keep[CHAIN_RED] = with_chain_red(old["fields"], start, theirs)
     fields = [a for k, v in keep.items() for a in ("--field", f"{k}={json.dumps(v)}")]
     labels = [a for label in old["labels"] for a in ("--label", label)]
     new = tasks("spawn", str(arc["id"]), old["title"], "--type", "tests", *labels, *fields)["id"]
     tasks("field", str(work["id"]), "tests", str(new))
-    said.append(f"tests again: #{new}")
-    failed = ("Your task's tests pass, but other tests fail with your change and pass without it (at "
-              f"{req['commit'][:10]}, where your task started): your change broke them: {', '.join(broke)}. "
-              + fix() + given.get("out", "")) if broke else ""
+    said_.append(f"tests again: #{new}")
+    notes.update({t: f"could not be checked at {start[:10]}, where your task started: "
+                     + (f"the comparison failed: {error}" if error else f"{said(res.get(t) or 'no result')} there")
+                  for t in unchecked})
+    gone = [t for t in broke if t not in owners]
+    lead = ((f"Your change makes tests of the project fail that pass without it (at {start[:10]}, where your task "
+             "started): your change broke them. " if gone else "") +
+            ("Tests of the project fail with your change that could not be checked without it: they are yours to "
+             "answer until they pass (each says why). " if unchecked else ""))
+    aside = {t: now.get(t, "failed") for t in theirs}  # listed apart; the project's not the work's: only out
+    failed = failure(start, mine, {t: now.get(t, "failed") for t in broke if t in owners},
+                     {t: now.get(t, "failed") for t in [*gone, *unchecked]}, owners, lead,
+                     without(given.get("out", ""), [*before, *slow]), notes, aside, given.get("over") or "")
     changes = review_changes(check)
     if failed or changes:
         back_to_work(tasks("show", str(new)), work, check, changes, failed)
-        said.append(f"back to #{work['id']}" + (f": {', '.join(broke)}" if broke else ": the owner check's notes"))
-    return "; ".join(said)
+        back = [*mine, *broke, *unchecked]
+        said_.append(f"back to #{work['id']}" + (f": {', '.join(back)}" if back else
+                                                 ": its budget" if given.get("over") else ": the owner check's notes"))
+    return "; ".join(said_)
 
 
 # --- type: owner-check ---
@@ -1311,6 +1906,9 @@ def prepare_end(data: dict) -> dict:
     for s in task["sections"]:
         if s["name"] != "description":
             text += f"\n## {s['name']}\n{s['text'].rstrip()}\n"
+    found = chain_findings(task)
+    if found:  # all of them: the end answers for the whole chain (a test red before a task's change is one)
+        text += "\n## findings\nNotes the tasks of this feature left:\n" + "\n".join(f"- {f}" for f in found) + "\n"
     return {"cwd": str(cwd), "env": KEEP, "input": text}
 
 
@@ -1336,7 +1934,8 @@ def finish_end(data: dict) -> None:
 
 def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = None) -> bool:
     """The hand-in rules (chain-end's, and post-merge-tests' after a merge changed the chain): the chain's tests
-    (`--task` against the dev branch, named), fast and medium only, within budget_end; only too-slow: each runs again
+    (`--task` against the dev branch, named), fast and medium only, within budget_end; plus the tests a base.json
+    refresh took out of that selection (`owners_required`, on the merge task), named; only too-slow: each runs again
     alone; over the budget, too-slow alone or red: back to the agent of `to` (default: `task`; post-merge-tests: its
     merge-dev, give_back); red: `task` blocked after its rounds (counted on `task`). Green: the filler in the time
     left (fill=False: none). True when green."""
@@ -1345,12 +1944,27 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = No
     budget = float(settings().get("budget_end", BUDGET_END))
     on = deep()  # off: no budget kills the chain's tests (test_timeout bounds each); budget_end is the filler's
     clock = Clean(budget if on else None)
-    base = chain_base(cwd, dev_branch()) if has_tests() else ""  # named: an ECHO_PR_BASE around must not move --task
+    base = chain_base(cwd, dev_branch()) if has_tests() else ""  # named, explicit for --task
+    preserved = sorted(set(to["fields"].get("owners_required") or [])
+                       | set(task["fields"].get("owners_required") or []))
+    selections = [("--task",)]
+    ids_paths = []
+    if preserved:
+        ids_paths.append(temp_text("".join(i + "\n" for i in preserved)))
+        selections.append(("--ids-file", str(ids_paths[-1]), "--allow-missing", "--own"))
     # passed ones are not run again: only what the agent changed, or still fails
-    rc, out = clock.run(cwd, "--task", base=base, never=END_NOT, whole=True)
-    slow_only = False
-    if rc and rc != OVER:
-        rc, out, slow_only = alone(cwd, base, rc, out, clock)
+    rc, out, slow_only = 0, "", False
+    try:
+        for select in selections:
+            rc, out = clock.run(cwd, *select, base=base, never=END_NOT, whole=True)
+            slow_only = False
+            if rc and rc != OVER:
+                rc, out, slow_only = alone(cwd, base, rc, out, clock)
+            if rc:
+                break
+    finally:
+        for path in ids_paths:
+            path.unlink(missing_ok=True)
     if rc == OVER:
         give_back(to, "tests", f"The chain's tests (fast and medium) took over {budget:g}s of budget together "
                   f"({BUDGET_RULE}) and were killed. The chain owns its tests: make them (or the code they run) "
@@ -1530,16 +2144,34 @@ def contains(cwd: Path, commit: str) -> bool:
                           capture_output=True).returncode == 0
 
 
+def union_base_files(cwd: Path, files: list[str]) -> tuple[list[str], bool]:
+    """A base.json conflict is never left to an agent: its two sides' records are unioned, staged, and the remaining
+    conflicts returned (no discovery here: no new test is claimed before its task records it). The bool says this
+    call resolved a base.json conflict."""
+    if stopped(files):
+        return files, False
+    info = tests_info()
+    base = info.get("base") if info else None
+    if base and base in files:
+        write_base_union(cwd, base)
+        return unmerged(cwd), True
+    return files, False
+
+
 def bring_dev(task: dict, cwd: Path) -> list[str]:
     """Merges the dev branch into the chain's branch in the folder (a merge commit, never a rebase: what the chain
     holds stays as it is). -> the files in conflict, left to the agent ([]: clean, or nothing new on dev). The task's
     fields: `before` (the chain's commit before its first merge: the tests run again when the chain moved from it),
     `dev_at` (the dev commit merged), `merge_head` (HEAD after a merge without conflicts, or with nothing new: past it
     the agent changed something), `conflicts` (once true it stays: the actuality merge decays more) and
-    `conflict_files`. A merge already under way is the agent's: its files in conflict, nothing merged again."""
+    `conflict_files`. A merge already under way is the agent's: its files in conflict, nothing merged again; only a
+    base.json conflict this call resolved is committed, another pending merge stays for the agent."""
     tid, chain = str(task["id"]), task["fields"]["chain"]
     if merging(cwd):
-        return unmerged(cwd)
+        files, resolved = union_base_files(cwd, unmerged(cwd))
+        if resolved and not files and merging(cwd):
+            git("commit", "--no-edit", "-q", cwd=cwd)
+        return files
     if has_origin(cwd) and not dirty(cwd):
         git("pull", "-q", "--ff-only", "origin", chain, cwd=cwd, check=False)  # a reused folder may lag behind
     # Taken once, also when a blocked task is prepared again: a fresh merge of dev still compares with what the chain
@@ -1553,6 +2185,7 @@ def bring_dev(task: dict, cwd: Path) -> list[str]:
             set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
         return []
     files = start_merge(cwd, at, f"Merge {dev_branch()} into {chain}")
+    files, resolved = union_base_files(cwd, files)
     if stopped(files):
         return files
     if files:
@@ -1560,12 +2193,24 @@ def bring_dev(task: dict, cwd: Path) -> list[str]:
         task["fields"]["conflicts"] = True
         set_field(task, "conflict_files", sorted(set(task["fields"].get("conflict_files") or []) | set(files)))
     else:
+        if resolved and merging(cwd):
+            git("commit", "--no-edit", "-q", cwd=cwd)
         set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
     return files
 
 
 def set_field(task: dict, name: str, value) -> None:
     tasks("field", str(task["id"]), name, json.dumps(value))
+    task["fields"][name] = value
+
+
+def set_field_file(task: dict, name: str, value) -> None:
+    """A task field written from a temp file: a long value (a test id list) never goes on the command line."""
+    path = temp_text(json.dumps(value))
+    try:
+        tasks("field", str(task["id"]), name, "--from-file", str(path))
+    finally:
+        path.unlink(missing_ok=True)
     task["fields"][name] = value
 
 
@@ -1666,11 +2311,57 @@ def version(parts: list) -> str | None:
     return "".join(out)
 
 
+def base_ids(text: str, where: str) -> list[str]:
+    """The test ids in a base.json version, read as the catalog reads it (a BOM allowed, a record checked)."""
+    try:
+        data = json.loads(text.lstrip("\ufeff"))
+    except ValueError as e:
+        raise FlowError(f"{where}: not JSON ({e}); fix the file, the owner catalog is read whole")
+    if not (isinstance(data, dict) and isinstance(data.get("tests"), list)
+            and all(isinstance(t, str) for t in data["tests"])):
+        raise FlowError(f"{where}: no owner record ({{\"tests\": [ID, ...]}}); fix the file, the owner catalog is "
+                        "read whole")
+    return list(data["tests"])
+
+
+def base_blob(cwd: Path, ref: str, where: str) -> list[str] | None:
+    """A base.json version at a git ref (a stage or COMMIT:path); None when that ref has no file. A read or parse
+    failure is an error, never an empty side."""
+    code, sha, said = git_code("rev-parse", "--verify", "--quiet", ref, cwd=cwd)
+    if code == 1:  # no such file at that ref (one side deleted it)
+        return None
+    if code:
+        raise FlowError(f"git rev-parse {ref}: {said}")
+    code, text, said = git_code("cat-file", "-p", sha, cwd=cwd)
+    if code:
+        raise FlowError(f"git cat-file {ref}: {said}")
+    return base_ids(text, where)
+
+
+def write_base_union(cwd: Path, f: str) -> None:
+    """base.json conflicted: both sides' ids written as a valid base, staged (never one side's version)."""
+    ours = base_blob(cwd, f":2:{f}", f"{f} (stage 2)")
+    theirs = base_blob(cwd, f":3:{f}", f"{f} (stage 3)")
+    if ours is None and theirs is None:
+        raise FlowError(f"{f}: neither side has a base record to union")
+    path = cwd / f
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"tests": sorted(set(ours or []) | set(theirs or []))}, indent=1) + "\n",
+                    encoding="utf-8", newline="\n")
+    git("add", "--", f, cwd=cwd)
+
+
 def resolve_mechanically(cwd: Path, files: list[str], cfg: dict) -> tuple[list[str], list[str], list[str]]:
     """The conflicts a rule resolves, staged. -> (files left, lines saying what was done, files changed on purpose:
-    a version both sides bumped, a file made again)."""
+    a version both sides bumped, a file made again). base.json is a generated file: a conflict in it unions both
+    sides' records, never one side's (no discovery here: a work task's new tests are not claimed by a sync or merge)."""
     done, left, purpose = [], [], []
+    info = tests_info()
+    base = info.get("base") if info else None
+    base_here = base if base and base in files else None
     for f in files:
+        if f == base_here:
+            continue
         path = cwd / f
         parts = blocks(path.read_text(encoding="utf-8", errors="replace")) if path.is_file() else None
         text, how = None, ""
@@ -1685,6 +2376,8 @@ def resolve_mechanically(cwd: Path, files: list[str], cfg: dict) -> tuple[list[s
         path.write_bytes(text.encode("utf-8"))
         git("add", "--", f, cwd=cwd)
         done.append(f"- {f}: {how}")
+    if base_here:
+        write_base_union(cwd, base_here)  # valid at once, so the agent never sees base.json in conflict
     regen = cfg["regenerate"] or {}
     made = [f for f in left if matches(f, regen.get("paths"))]
     for f in made:  # one side, never conflict markers: the commands that make them again read them, the agent's
@@ -1701,6 +2394,8 @@ def resolve_mechanically(cwd: Path, files: list[str], cfg: dict) -> tuple[list[s
         purpose += [f for f in made if f not in left]
         run = "; ".join(" ".join(a) for a in regen.get("run") or [])
         done += [f"- {f}: made again ({run})" for f in made if f not in left]
+    if base_here:
+        done.append(f"- {base_here}: regenerated (both sides' tests kept)")
     return left, done, purpose
 
 
@@ -1940,7 +2635,24 @@ def lost_changes(task: dict, cwd: Path) -> list[str]:
         return []
     old, mine, dev, now = tree(cwd, base), tree(cwd, before), tree(cwd, at), tree(cwd, "HEAD")
     spared = set(task["fields"].get("changed_on_purpose") or [])
-    return (lost_side(cwd, base, before, "the chain", old, mine, "the dev branch", dev, now, spared)
+    extra = []
+    info = tests_info()
+    catalog = info.get("base") if info else None
+    if catalog:  # generated: exempt only when the committed base still holds both parents' ids
+        try:
+            want = set(base_blob(cwd, f"{before}:{catalog}", f"{catalog} (the chain)") or [])
+            want |= set(base_blob(cwd, f"{at}:{catalog}", f"{catalog} (the dev branch)") or [])
+            have = set(base_blob(cwd, f"HEAD:{catalog}", f"{catalog} (HEAD)") or [])
+        except FlowError as e:
+            extra.append(str(e))
+        else:
+            missing = sorted(want - have)
+            if missing:
+                extra.append(f"{catalog}: tests both sides had are gone: " + ", ".join(missing[:10])
+                             + (f" (and {len(missing) - 10} more)" if len(missing) > 10 else ""))
+            else:
+                spared.add(catalog)
+    return (extra + lost_side(cwd, base, before, "the chain", old, mine, "the dev branch", dev, now, spared)
             + lost_side(cwd, base, at, "the dev branch", old, dev, "the chain", mine, now, spared))
 
 
@@ -2075,7 +2787,79 @@ def finish_merge(data: dict) -> None:
         tasks("move", tid, "blocked", "--reason", f"no folder of the merge (field slot): the merge of {chain} is "
               f"not to be found; a person decides (`{CLIENT} tasks move {tid} open` merges again)")
         return
-    merge_ready(task, Path(slot))
+    cwd = Path(slot)
+    info = tests_info()
+    base = info.get("base") if info else None
+    if base and base in unmerged(cwd):  # base.json is generated: never left to a side
+        write_base_union(cwd, base)
+        if not unmerged(cwd) and merging(cwd):
+            git("commit", "--no-edit", "-q", cwd=cwd)
+    if merge_ready(task, cwd):
+        refresh_owners_base(task, cwd)
+
+
+def refresh_owners_base(task: dict, cwd: Path) -> None:
+    """At the merge into dev: every listed test in no catalog file goes into base.json (`tests owners base`) and is
+    committed on the chain's branch with the merge, so later hand-ins of other chains find it owned; nothing without
+    a tests unit, and no commit when base.json changed nothing. The first `tests list --task` must succeed (else
+    nothing changes ownership); the tests it selects are persisted in `owners_required` before `owners base` runs,
+    so the required run still includes them and a failed listing or retry cannot erase them. The field `owners_head`
+    records the tree the refresh succeeded on; merge_head moves only when it was HEAD before the refresh (an agent's
+    commits past the merge stay visible as the agent's)."""
+    info = tests_info()
+    if not info:
+        return
+    base = info.get("base") or f"_echo/data/tests/owners/{tests_engine.BASE}.json"
+    stamp = (Path(base).parent / ".format").as_posix()
+    ref = chain_base(cwd, dev_branch())
+    before = task_test_ids(cwd, ref)
+    if before is None:
+        raise FlowError(f"`tests list --task` failed in {cwd}: base.json was not refreshed")
+    prior = set(task["fields"].get("owners_required") or [])
+    if prior | before != prior:
+        set_field_file(task, "owners_required", sorted(prior | before))  # kept before ownership changes
+    head_before = git("rev-parse", "HEAD", cwd=cwd)
+    tests_cli("owners", "base", cwd=cwd)
+    if not git("status", "--porcelain", "--", base, cwd=cwd):
+        if git("status", "--porcelain", "--", stamp, cwd=cwd).startswith("??"):
+            (cwd / stamp).unlink(missing_ok=True)  # a fresh empty store's stamp alone is no record
+        if task["fields"].get("owners_required") != sorted(prior):
+            set_field_file(task, "owners_required", sorted(prior))
+        set_field(task, "owners_head", git("rev-parse", "HEAD", cwd=cwd))
+        return
+    files = [base] + ([stamp] if (cwd / stamp).exists() else [])
+    git("add", "--", *files, cwd=cwd)
+    git("commit", "-q", "-m", f"#{task['id']} tests: owners base", "--", *files, cwd=cwd)
+    if task["fields"].get("merge_head") == head_before:
+        set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
+    after = task_test_ids(cwd, ref)
+    if after is not None:  # failed after listing keeps the persisted selection: never erase the evidence
+        set_field_file(task, "owners_required", sorted((prior | before) - after))
+    set_field(task, "owners_head", git("rev-parse", "HEAD", cwd=cwd))
+
+
+def task_test_ids(cwd: Path, base: str) -> set[str] | None:
+    """The ids `tests list --task` selects in the folder; None when the tests unit could not tell."""
+    r = tests_cli("list", "--task", "--json", "--base", base, cwd=cwd, check=False)
+    if r.returncode:
+        return None
+    try:
+        rows = json.loads(r.stdout)
+        return {str(x["id"]) for x in rows if isinstance(x, dict) and "id" in x}
+    except (ValueError, TypeError):
+        return None
+
+
+def bring_dev_refreshed(task: dict, cwd: Path) -> list[str]:
+    """bring_dev, then `tests owners base` refreshed when the tree was not refreshed successfully yet (a late dev
+    advance during the tests or landing, or a refresh that failed and is retried), before the new tree is tested or
+    landed; a conflict is returned for the agent as bring_dev says."""
+    files = bring_dev(task, cwd)
+    if files:
+        return files
+    if tests_info() and task["fields"].get("owners_head") != git("rev-parse", "HEAD", cwd=cwd):
+        refresh_owners_base(task, cwd)
+    return files
 
 
 def tested_on_dev(task: dict, cwd: Path, tester: dict | None = None) -> bool:
@@ -2087,7 +2871,7 @@ def tested_on_dev(task: dict, cwd: Path, tester: dict | None = None) -> bool:
     post-merge-tests task: the rounds and the retries are its own; default: `task`)."""
     tester = tester or task
     for _ in range(MAX_DEV_ROUNDS):
-        files = bring_dev(task, cwd)
+        files = bring_dev_refreshed(task, cwd)
         if files:
             give_back(task, "merge", f"{dev_branch()} moved on and is merged into the chain again, with conflicts "
                       "in:\n" + "\n".join(files) + "\n" + RESOLVE + "Build, lint, commit, then move the task to done "
@@ -2180,7 +2964,7 @@ def merge_refused(task: dict, cwd: Path, url: str, why: str, merge: dict | None 
         tasks("move", tid, "blocked", "--reason", "the merge was refused for a reason a person fixes (see `merge`)")
         return
     try:
-        files = bring_dev(merge, cwd)
+        files = bring_dev_refreshed(merge, cwd)
     except FlowError as e:
         later(task, f"{why}\n{e}")
         return
@@ -2536,7 +3320,7 @@ def run_land(tid: int) -> None:
         if state != "MERGED":
             cwd = Path(merge["fields"]["slot"])
             try:
-                files = bring_dev(merge, cwd)
+                files = bring_dev_refreshed(merge, cwd)
                 if files:
                     back_to_merge(merge, "merge", f"{dev_branch()} moved on after the chain's tests and is merged into "
                                   "the chain again, with conflicts in:\n" + "\n".join(files) + "\n" + RESOLVE +
@@ -2656,7 +3440,7 @@ def release_input(task: dict, cwd: Path, dev: str, staging: str, conflicts: list
                  "conflicts in:\n" + "\n".join(f"- {f}" for f in conflicts) + "\n" + RESOLVE +
                  "Then conclude the merge with a commit.\n")
     return text + (
-        f"Read what came into {dev} since the last version (`git log` from the last `v*` tag, the migrations or "
+        f"Read what came into {dev} since the last version (`git log` from the last `v*` tag, the release notes or "
         f"changelog the project keeps). Build the project, run its checks and `{CLIENT} {tests_unit()} "
         "lint`; fix what is broken and commit. When the project's versioning (versions' setting `scheme`) "
         f"is semver without a bump script, choose the bump from what came in: `{run} field {tid} bump patch` (or "
@@ -2693,6 +3477,9 @@ def prepare_release(data: dict) -> dict:
     for s in task["sections"]:
         if s["name"] != "description":
             text += f"\n## {s['name']}\n{s['text'].rstrip()}\n"
+    found = chain_findings(task)
+    if found:  # all of them: the end answers for the whole chain (a test red before a task's change is one)
+        text += "\n## findings\nNotes the tasks of this feature left:\n" + "\n".join(f"- {f}" for f in found) + "\n"
     return {"cwd": str(cwd), "env": KEEP, "input": text}
 
 

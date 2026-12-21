@@ -1275,7 +1275,25 @@ class Store:
         work with (`list --backlog`)."""
         out = []
         suspended, exclusion = self.suspended(), self.exclusion() if exclusion else False
-        for tid in self.ids(backlog):
+        where, args = [], []
+        if statuses:
+            statuses = list(statuses)
+            where.append(f"status IN ({','.join('?' * len(statuses))})")
+            args += statuses
+        if types:
+            types = list(types)
+            where.append(f"type IN ({','.join('?' * len(types))})")
+            args += types
+        if ready:  # the cheap checks before get(): open, not backlog, every dependency done
+            where += ["status = ?", "id NOT IN (SELECT task FROM labels WHERE label = ?)",
+                      "NOT EXISTS (SELECT 1 FROM deps d JOIN tasks dt ON dt.id = d.on_task "
+                      "WHERE d.task = tasks.id AND dt.status != 'done')"]
+            args += [POOL, BACKLOG]
+        query = "SELECT id FROM tasks" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id"
+        vis = self.readable() if backlog else self.listed()
+        for (tid,) in self.db.execute(query, args):
+            if vis is not None and tid not in vis:
+                continue
             t = self.get(tid, all_sections=True, suspended=suspended, exclusion=exclusion)
             if statuses and t["status"] not in statuses or types and t["type"] not in types:
                 continue

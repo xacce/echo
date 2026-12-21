@@ -1,11 +1,8 @@
 """analysis: records validated and merged, code split into units, profiles of the set, the PR gate on pr:before."""
 import json
 import subprocess
-import tempfile
-import unittest
 from pathlib import Path
 
-from echo.host import remove_tree
 from echo.testkit import stand_registry, STAND_COMMANDS, STAND_PY, TestCase, module
 
 analysis = module("analysis.analysis")
@@ -62,10 +59,9 @@ def jsonl(*recs) -> str:
     return "".join(json.dumps(r) + "\n" for r in recs)
 
 
-class Tmp(unittest.TestCase):
+class Tmp(TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="echo-analysis-"))
-        self.addCleanup(remove_tree, self.root)
+        self.root = self.temp_root()
 
 
 class MergeTest(Tmp):
@@ -170,8 +166,7 @@ class GateTest(TestCase):
     """pr open on a task branch: analysis:gate on pr:before runs the configured analyses on the PR's changes."""
 
     def proj(self, **settings):
-        tmp = Path(tempfile.mkdtemp(prefix="echo-gate-"))
-        self.addCleanup(remove_tree, tmp)
+        tmp = self.temp_root()
         self.gh = tmp / "fake_gh.py"
         self.gh.write_text(FAKE_GH, encoding="utf-8")
         cfg = {"models": [{"model_tag": "audit"}],

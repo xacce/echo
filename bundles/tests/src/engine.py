@@ -6,7 +6,7 @@
                             (NAME:GROUP, the test's own id when it has none) and its size, and its last run (result,
                             commit, time) in the journal: any commit, any branch of the clone
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
-  run   [SELECT] [--force] [--budget SECONDS] [--fill] [--report FILE] [--parallel N]
+  run   [SELECT] [--skip-id ID ...] [--force] [--budget SECONDS] [--fill] [--report FILE] [--parallel N]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
                             In a task's session (ECHO_TASK_SCOPE set: an agent at work) only --id: the tests the
                             agent fixes; the workflow runs the rest after it hands in.
@@ -17,9 +17,15 @@
                             too-slow bound, each group's preparation once and a minute (a caller that cannot know
                             the tests at the commit, e.g. ARC's explicit runs)
                             --fill (needs --budget): the time the budget has left after them goes to the filler
+                            --skip-id: leave this test out of the selection and the filler's pool (a caller that
+                            judged it already, e.g. a sibling's test red before a work's change)
                             --report: write every selected test's outcome as JSON {ID: {result, seconds}} (a
                             missing or skipped test is its own outcome, never passed)
-  check [SELECT]            every selected test is classified and passed on HEAD (pr:before runs `check --task`)
+  check [SELECT]            every selected test is classified and passed on HEAD (pr:before runs `check --task`);
+                            ECHO_TESTS_EXCUSED={"head": SHA, "start": SHA, "tests": {ID: WHY}} (a pipeline that
+                            judged those tests red before the branch's change, at `start`): they do not hold the check
+                            and are listed with their why, only while HEAD is `head` and the branch left its base
+                            (--base) at `start`; another HEAD or fork point, and the excusal counts for nothing
   lint  [--staged]          every test is classified and has no speed tag (only tests in staged files with --staged;
                             the git pre-commit runs it)
   merged BRANCH --into B [--conflicts] [--no-decay]
@@ -31,10 +37,13 @@
                             call is bounded (list 15s, the test the very-slow limit plus a minute) and its whole
                             tree killed at the bound
   owners [--task N] [--chain C] [--area A] [--json]
-                            each test's owner from the catalog (nothing is listed or run): the task that added it,
-                            its chain and areas, or `base` (it was there before the catalog); the filters together
-  owners base               every listed test in no catalog file goes into base.json (once, on the dev branch, when
-                            the catalog ships; again only for tests that came in without an owner)
+                            each test's owner from the catalog (nothing is run; the adapters are listed only to know
+                            which ids still exist): the task that added it, its chain and areas, or `base` (it was
+                            there before the catalog); an id no adapter lists any more is marked `(no longer listed)`
+                            (`listed: false` in --json); the filters together
+  owners base               every listed test in no catalog file goes into base.json (matt-flow runs it when a chain
+                            is merged into dev and commits base.json with the merge; by hand when the catalog ships);
+                            base.json ids the adapters no longer list leave it (an adapter error drops nothing)
   owners record --task N [--chain C] [--area A ...] [--base REF]
                             the tests listed now that are in no catalog file and in a file the branch changed
                             since its base (--base, else the dev branch) are the task's: added to its file,
@@ -51,9 +60,15 @@
   perma clear ID ...        take the mark off (not committed)
   red [--json]              the tests marked red on purpose (a chain's test written before the code it proves)
   red add ID ... --why TEXT mark them red (store tests:marks, _echo/data/tests/marks/, in git; not committed): a
-                            run and a check expect them red: red is as expected, passed or skipped is a failure
-                            (`failed: ID (marked red, but it passed)`); the filler never picks them. matt-flow's
-                            chain end takes every mark off before its tests: there only green passes
+                            run and a check expect them red: failed is as expected, passed or skipped is a failure
+                            (`failed: ID (marked red, but it passed)`), and a timeout is a failure too (`marked red but
+                            timed out: it proves nothing; make it fail within test_timeout`) unless the run's budget
+                            killed it or stopped it before it started; the filler never picks them. Under --task a
+                            marked test runs only in its owner task's round: its owner catalog file's task on branch
+                            task/N, or a new unrecorded test of the branch; other tasks' rounds and chain branches
+                            leave it out and say how many. --no-marked leaves every marked test out of a selection
+                            (even a named --id), for an ordinary project run. matt-flow's chain end takes every mark
+                            off before its tests: there only green passes
   red clear ID ...          take the mark off (not committed)
   flaky [--json]            the flaky tests: each with the records the journal keeps of it
   flaky add ID ... --passed COMMIT [--red COMMIT] --source TEXT
@@ -63,10 +78,13 @@
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (the task's tests by the owner catalog
 below: its chain's and its new ones not recorded yet; a test it only edited that another task or base.json owns is
-not the task's; without base.json it says so on stderr), --id ID (only these tests, NAME:ID as `list` prints them;
+not the task's; without base.json it says so on stderr), --no-marked (leave out every test marked red, even one
+named with --id: for a caller that runs an ordinary project selection where a mark must not count), --id ID (only these tests, NAME:ID as `list` prints them;
 --ids-file FILE reads a long selection off the command line, one id a line; --allow-missing leaves ids discovery does
 not list out and `run` reports them `missing` instead of refusing the batch; an unknown id is an error otherwise),
---base REF (where the branch's own changes start, for --task: the PR's base; default the dev branch),
+--own (the named ids count as the task's own tests for speed selection: an unmeasured first run is not hidden, a
+measured slow test is still excluded), --base REF (where the branch's own changes start, for --task: the PR's base;
+default the dev branch),
 ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs some speed, e.g. very-slow, sets it for the PR
 check; it holds for --id too). A speed selects by the measured speed below. --unmeasured: only the tests without a
 measured run, each with the very-slow limit (a fresh clone measures them once); a selection that leaves unmeasured
@@ -148,8 +166,11 @@ Actuality: a number 0..1 per test and branch, kept in the journal (actuality.jso
 test (passed, failed or too-slow) sets it to 1 on the current branch; a test killed by the budget, skipped or missing,
 a run that is not recorded (uncommitted changes) and a detached HEAD (no branch) change nothing. A test the file does
 not hold is at 0. Like the runs it is local to the clone: another clone, a colleague's or CI's, has its own. `merged
-BRANCH --into B` (called by whoever merged: a squash merge leaves no ancestry to read): each test that ran on BRANCH
-since its last merge is at the higher of the two on B; when B is the dev branch every other test then loses 0.1, 0.2
+BRANCH --into B` (called by whoever merged): git ancestry says which commits of BRANCH are in B (matt-flow merges with
+--merge, a merge commit), but which tests ran on BRANCH, their results and the per-branch actuality come only from this
+clone's journal, so the merge is handed in from there (a squash merge has no ancestry to read, but needs the same
+hand-in); each test that ran on BRANCH since its last merge is at the higher of the two on B; when B is the dev branch
+every other test then loses 0.1, 0.2
 with --conflicts, floor 0 (--no-decay: nothing is lost, for BRANCH that merged no code, such as a refresh run on its
 own branch). Merges into other branches never decay; they hand BRANCH's runs on to B (a task's runs count for its
 chain), but a merge out of the dev or staging branch (bringing a branch up to date) hands none on. Then BRANCH's
@@ -181,8 +202,13 @@ NAME, "command": C}, C a command of the contributing unit (tests-python, tests-d
 local unit). A name is one adapter's: two contributions of one name are an error naming both. Test ids are NAME:ID.
 echo calls `<unit> C ...` on its set, in the folder (the worktree or a borrowed slot) it names:
   C list FOLDER             stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": G}, ...]
+                            or {"tests": [...], "incomplete": WHY}: a listing that could not discover every test
+                            says so (an item may carry `"incomplete": true|WHY`, e.g. a module that failed to import
+                            stays a runnable failing test); the object form needs WHY (true or a nonblank string);
+                            owners/base/record refuse to mark or drop ids on an incomplete listing
                             id: unique in the adapter; file: the test's file from FOLDER, forward slashes
-                            ("tests/test_x.py"); group: optional, a name of the group inside the adapter
+                            ("tests/test_x.py"); group: optional, a name of the group inside the adapter;
+                            stdout is strict UTF-8 (invalid bytes are bad list output, never replaced)
   C run FOLDER IDS REPORT   IDS: a file, one ID per line, in the order to run them (as far as the framework can
                             order tests: the filler's order is shuffled). Writes REPORT: JSON {ID: {"result":
                             "passed" | "failed" | "skipped", "seconds": N}}. A test missing from the report did not
@@ -194,6 +220,9 @@ echo calls `<unit> C ...` on its set, in the folder (the worktree or a borrowed 
                             Optional per test: "load": machine_load.between() over the test itself, in its
                             process; null: the adapter could not measure it (psutil missing). Without a load
                             the test's limit is not scaled.
+                            Env: ECHO_TEST_TIMEOUT (test_timeout, seconds); ECHO_TEST_SLOTS: the slots this run
+                            borrowed when it split the tests over this folder and them (0: this folder alone),
+                            so the adapter shares the machine's cores among the parts.
 An adapter with no test yet is fine (`list` prints `[]`). `adapter NAME` bounds both calls: list 15s, the one test
 the very-slow limit plus a minute; the whole process tree is killed at the bound (an adapter that starts a build
 holds the pipes, so the kill comes first and the reading after) and the timeout is the problem it names.
@@ -205,14 +234,20 @@ Owners: a catalog in git, the store tests:owners (_echo/data/tests/owners/): a f
 a file the branch changed since its base (--base, else the dev branch) are new and go into the task's file, which
 echo commits there; it travels with the branch into dev like any change. Any other id in no catalog file (a record
 that failed, a branch from before the catalog) is not this task's: it stays unowned, named in the output (`owners:
-unowned ...`), until `owners base` takes it. A renamed test is a new id. Nothing is read from test code: an adapter
-only lists an id and its file. Without base.json `record` refuses (every test would be new): `owners base` on the dev
-branch first. --task: the tests of each catalog file (not base.json) that changed between the branch's fork from the
-dev branch and HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file and those merged into
-the chain's branch before it), plus the new tests `record` would take now. Areas are recorded only; no selection
-reads them. Without base.json every test is unrecorded, so only that new-test rule decides: --task is then the tests
-in the files the branch changed, the old rule, and says so on stderr each time; `owners base` on the dev branch
-starts the catalog.
+unowned ...`), until `owners base` takes it: matt-flow runs it when a chain is merged into dev (on the chain's branch,
+base.json committed with the merge), so tests other chains brought into dev stop being unowned. A renamed test is a
+new id. Nothing is read from test code: an adapter only lists an id and its file. `owners` reads the adapters' list to
+mark catalog ids they no longer list `(no longer listed)` (`listed: false` in --json); invalid adapter output and a
+failing adapter fail the command, and an incomplete listing (an adapter says some tests could not be discovered) is
+refused: no id is known to be gone. `owners base` also drops base.json's ids no longer listed when discovery is
+complete; `owners record` and `owners` refuse too, while `owners bind` still adds the explicit listed ids it is given.
+Without base.json `record` refuses (every test would be new): `owners base` on the dev branch first (matt-flow's next
+merge into dev runs it). --task: the tests of each catalog file (not base.json) that changed between the branch's fork
+from the dev branch and HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file and those
+merged into the chain's branch before it), plus the new tests `record` would take now. Areas are recorded only; no
+selection reads them. Without base.json every test is unrecorded, so only that new-test rule decides: --task is then
+the tests in the files the branch changed, the old rule, and says so on stderr each time; `owners base` on the dev
+branch starts the catalog (matt-flow's merge into dev runs it too).
 
 versions:report: the journal's verdict at the dev and staging heads for `versions status`: green when every test the
 last discovery listed passed on that code, red when some failed, stale when a test has no run at it; holds the
@@ -276,7 +311,7 @@ HEADROOM = 4  # a run is too-slow over the next speed's limit, at most this time
 LOADS = ("cpu", "gpu", "disk")
 LEVELS = ("low", "mid", "high")
 OK = ("passed", "skipped")
-RED = ("failed", "timeout")  # a marked test's results that are as expected
+RED = ("failed",)  # a marked test's only result as expected: a timeout proves nothing
 GROUPS_KEY = "$groups"  # in an adapter's report: the groups' times
 ORDERED_KEY = "$ordered"  # in an adapter's report: true when the tests ran in the order of the ids
 GROUP_SHOWN, GROUPS_SHOWN = 1.0, 10  # a run prints the costliest groups, those with this many seconds of preparation
@@ -462,25 +497,119 @@ def adapters() -> list[Adapter]:
     return [found[k] for k in sorted(found)]
 
 
+class Discovered(list):
+    """The tests discovery lists, and the reasons an adapter's listing was incomplete (a module that failed to
+    import): a list, so callers that only run tests keep working; owner marking and pruning refuse on it."""
+
+    def __init__(self, tests=(), incomplete=()):
+        super().__init__(tests)
+        self.incomplete = list(incomplete)
+
+
+def inspect_list(text: str, check_files: bool = False) -> tuple[list[dict], list[str], list[str]]:
+    """Parse and validate an adapter's `list` stdout: (its test objects, the reasons the listing is incomplete, what
+    breaks the contract). The JSON is a list of tests (a complete listing), or {"tests": [TEST, ...], "incomplete":
+    WHY} (incomplete: WHY true or a nonblank string, required for that form); a TEST has a nonblank string id and file,
+    tags a list of strings and group a string; an id names one test. A test marked `incomplete` (true or WHY) says
+    some tests could not be discovered; the test itself stays runnable (a module that failed to import). check_files:
+    the files must exist in the repo (the adapter checker; discover only uses the rows)."""
+    try:
+        printed = json.loads(text)
+    except ValueError as e:
+        return [], [], [f"stdout is not JSON: {e}"]
+    reasons: list[str] = []
+    problems: list[str] = []
+    if isinstance(printed, dict):
+        if not isinstance(printed.get("tests"), list):
+            return [], [], ["JSON object with no tests list"]
+        raw = printed["tests"]
+        reason = printed.get("incomplete")
+        if not (reason is True or (isinstance(reason, str) and reason.strip())):
+            problems.append('JSON object without an incomplete reason: {"tests": [...], "incomplete": true|WHY}')
+        else:
+            reasons.append("listing incomplete" if reason is True else reason.strip())
+    elif isinstance(printed, list):
+        raw = printed
+    else:
+        return [], [], [f"JSON is {type(printed).__name__}, not a list of tests"]
+    items = [it for it in raw if isinstance(it, dict)]
+    if len(items) != len(raw):
+        problems.append(f"{len(raw) - len(items)} item(s) are not objects")
+    ids: list[str] = []
+    for i, it in enumerate(raw):
+        if not isinstance(it, dict):
+            continue
+        tid = it.get("id")
+        if not isinstance(tid, str) or not tid.strip():
+            problems.append(f"item {i} has no id")
+            continue
+        ids.append(tid)
+        f = it.get("file")
+        if not isinstance(f, str) or not f.strip():
+            problems.append(f"{tid}: no file (the test's file from the repo root)")
+        elif Path(f).is_absolute() or f.startswith("/") or "\\" in f or Path(f).as_posix() != f:
+            problems.append(f"{tid}: file {f!r} is not repo-relative with forward slashes (e.g. 'tests/test_x.py')")
+        elif check_files and not (ROOT / f).exists():
+            problems.append(f"{tid}: no such file: {f}")
+        if "tags" in it and not (isinstance(it["tags"], list) and all(isinstance(t, str) for t in it["tags"])):
+            problems.append(f"{tid}: tags must be a list of strings")
+        if "group" in it and not isinstance(it["group"], str):
+            problems.append(f"{tid}: group must be a string")
+        inc = it.get("incomplete")
+        if inc is not None and inc is not False:
+            if not (inc is True or (isinstance(inc, str) and inc.strip())):
+                problems.append(f"{tid}: incomplete is not true or a nonempty string")
+            else:
+                reasons.append(f"{tid}: {'incomplete' if inc is True else inc.strip()}")
+    for dup in sorted({i for i in ids if ids.count(i) > 1}):
+        problems.append(f"id {dup} is listed {ids.count(dup)} times; an id names one test")
+    return items, reasons, problems
+
+
+def parse_list(a: Adapter, text: str) -> tuple[list[dict], list[str]]:
+    """An adapter's `list` stdout validated for discovery: (the test objects, the reasons the listing is incomplete);
+    invalid output is an error before anything is marked or written."""
+    items, reasons, problems = inspect_list(text)
+    if problems:
+        raise TestsError(f"adapter {a.name} ({a.cid}): bad list output: {problems[0]}")
+    return items, reasons
+
+
 def discover() -> list[Test]:
-    tests = []
+    tests = Discovered()
+    reasons: list[str] = []
     for a in adapters():
-        r = subprocess.run(a.argv("list", ROOT), cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", env=API.env())
+        r = subprocess.run(a.argv("list", ROOT), cwd=ROOT, capture_output=True, env=API.env())
         if r.returncode != 0:
-            raise TestsError(f"adapter {a.name} ({a.cid}): list failed: {(r.stderr or r.stdout).strip()}")
-        try:
-            items = json.loads(r.stdout)
-            tests += [Test(f"{a.name}:{t['id']}", a.name, t["file"], frozenset(t.get("tags", [])),
-                           group=str(t.get("group") or "")) for t in items]
-        except (ValueError, KeyError, TypeError) as e:
-            raise TestsError(f"adapter {a.name} ({a.cid}): bad list output: {e}")
+            detail = (r.stderr or r.stdout)
+            if isinstance(detail, bytes):
+                detail = detail.decode("utf-8", errors="replace")
+            raise TestsError(f"adapter {a.name} ({a.cid}): list failed: {detail.strip()}")
+        out = r.stdout
+        if isinstance(out, bytes):
+            try:
+                out = out.decode("utf-8")
+            except UnicodeDecodeError as e:
+                raise TestsError(f"adapter {a.name} ({a.cid}): bad list output: stdout is not UTF-8: {e}")
+        items, why = parse_list(a, out)
+        reasons += [f"adapter {a.name}: {w}" for w in why]
+        tests += [Test(f"{a.name}:{t['id']}", a.name, t["file"], frozenset(t.get("tags", [])),
+                       group=str(t.get("group") or "")) for t in items]
     sizes: dict[str, int] = {}
     for t in tests:
         sizes[t.group_id] = sizes.get(t.group_id, 0) + 1
     for t in tests:
         t.group_size = sizes[t.group_id]
+    tests.incomplete = reasons
     return tests
+
+
+def require_complete_discovery(tests: list[Test]) -> None:
+    """Owner commands act on the listed ids: an incomplete listing (a module that failed to import) cannot tell a
+    missing test from one not discovered, so refuse before marking or dropping any id."""
+    incomplete = getattr(tests, "incomplete", [])
+    if incomplete:
+        raise TestsError("incomplete test discovery; no id is known to be gone: " + "; ".join(incomplete))
 
 
 def journal():
@@ -529,6 +658,30 @@ def fork_point() -> str:
     return git("merge-base", BASE_REF or dev_base(), "HEAD", check=False)
 
 
+def is_ancestor(commit: str, of: str) -> bool:
+    """True when commit is an ancestor of `of` (or the same commit)."""
+    return subprocess.run(["git", "merge-base", "--is-ancestor", commit, of], cwd=ROOT,
+                          capture_output=True).returncode == 0
+
+
+def chain_forks() -> list[str]:
+    """Where HEAD forked from a chain branch (local or origin's): merge bases with refs under chain/."""
+    refs = lines_of(git("for-each-ref", "--format=%(refname:short)", "refs/heads/chain/", "refs/remotes/origin/chain/",
+                        check=False))
+    return [mb for ref in refs if (mb := git("merge-base", ref, "HEAD", check=False))]
+
+
+def mark_forks() -> list[str]:
+    """The commits a mark made before this branch's task started is an ancestor of: the base fork and chain forks."""
+    return [mb for mb in [fork_point(), *chain_forks()] if mb]
+
+
+def inherited_mark(entry: dict, forks: list[str]) -> bool:
+    """True when the marked test's `since` commit predates this branch's task fork (a mark inherited from the chain)."""
+    since = entry.get("since") if isinstance(entry, dict) else None
+    return bool(since) and any(is_ancestor(since, fork) for fork in forks)
+
+
 def task_files() -> set[str]:
     mb = fork_point()
     return set(lines_of(git("diff", "--name-only", mb, "HEAD"))) if mb else set()
@@ -560,10 +713,48 @@ def unrecorded(tests: list[Test], cat: dict[str, dict]) -> tuple[set[str], list[
     return new, sorted(set(unowned) - new)
 
 
+def task_scope(tests: list[Test]) -> tuple[set[str], set[str]]:
+    """--task: (the tests of the chain's catalog files and the branch's new tests not recorded yet; the new ones)."""
+    cat = catalog()
+    new = unrecorded(tests, cat)[0]
+    return {t for name in chain_records() & set(cat) for t in cat[name]["tests"]} | new, new
+
+
 def task_tests(tests: list[Test]) -> set[str]:
     """--task: the tests of the chain's catalog files and the branch's new tests not recorded yet."""
-    cat = catalog()
-    return {t for name in chain_records() & set(cat) for t in cat[name]["tests"]} | unrecorded(tests, cat)[0]
+    return task_scope(tests)[0]
+
+
+def task_round_owned(cat: dict[str, dict]) -> set[str]:
+    """The test ids owned by this task's round: the catalog files of the task whose branch this is (`task/N`,
+    matt-flow's work branch). Another branch (a chain branch during sync, a refresh or release branch) has no
+    task-owned marks: a merged task's marked test does not become the chain's."""
+    cur = current_task()
+    if cur is None:
+        return set()
+    return {tid for name, rec in cat.items() if name != BASE
+            and (name == cur or str(rec.get("task")) == cur) for tid in rec["tests"]}
+
+
+def left_out_marked(picked: list[Test], new: set[str]) -> tuple[list[Test], list[Test]]:
+    """Under --task, a marked test runs only in its owner task's round: on a task branch (`task/N`) its catalog file's
+    task, or a new unrecorded test of that branch. Other tasks' rounds and branches with no task round (a chain branch
+    during sync) leave every marked test out. -> (picked without them, those left out)."""
+    marks = marked_red()
+    if not marks:
+        return picked, []
+    cur = current_task()
+    owner = task_round_owned(catalog()) if cur is not None else set()
+    allowed = set(owner)
+    if cur is not None and new:
+        forks = mark_forks()
+        inherited = {tid for tid in new if tid in marks and inherited_mark(marks[tid], forks)}
+        allowed |= new - inherited
+    left = [t for t in picked if t.id in marks and t.id not in allowed]
+    if not left:
+        return picked, []
+    gone = {t.id for t in left}
+    return [t for t in picked if t.id not in gone], left
 
 
 def moved_here(tests: list[Test], runs: "Runs") -> list[str]:
@@ -885,6 +1076,12 @@ def current_branch() -> str:
     return git("symbolic-ref", "--short", "-q", "HEAD", check=False)
 
 
+def current_task() -> str | None:
+    """The task whose round this folder is: the N of a `task/N` branch; None elsewhere."""
+    branch = current_branch()
+    return branch[5:] if branch.startswith("task/") and branch[5:].isdigit() else None
+
+
 def dev_branch(which: str = "dev") -> str:
     """The project's dev branch (which: or its staging branch), unit pr's setting."""
     return branches.role(API, which)
@@ -904,18 +1101,20 @@ def require_known(tests: list[Test], ids: list[str]) -> None:
 
 
 def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
-           ids: list[str] | None = None, new_free: bool = False, perma: set[str] = frozenset()) -> list[Test]:
+           ids: list[str] | None = None, new_free: bool = False, perma: set[str] = frozenset(),
+           own: bool = False) -> list[Test]:
     """mine: only the task's tests (--task: task_tests), None: no such filter. ids None: no id filter; an explicit
     empty list selects nothing. new_free: an unmeasured test has no speed (as the task's own tests), so no speed
-    selection hides it. perma: perma red tests, left out unless the task's own or named with --id."""
+    selection hides it. perma: perma red tests, left out unless the task's own or named with --id. own: the named
+    ids count as the task's own tests (the preserved merge selection: first run not hidden, measured slow still is)."""
     if ids is not None:
         require_known(tests, ids)
     if not deep():  # speeds select nothing: a speed in --tag / --not / ECHO_TESTS_NOT is left out
         tags, nots, new_free = [x for x in tags if x not in SPEED], [x for x in nots if x not in SPEED], True
     out = []
     for t in tests:
-        eff = t.effective_tags(own=new_free or (mine is not None and t.id in mine))
         named = ids is not None and t.id in ids
+        eff = t.effective_tags(own=new_free or (own and named) or (mine is not None and t.id in mine))
         if all(x in eff for x in tags) and not any(x in eff for x in nots) and (mine is None or t.id in mine) \
                 and (ids is None or named) and (t.id not in perma or t.id in (mine or ()) or named):
             out.append(t)
@@ -923,10 +1122,10 @@ def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] |
 
 
 def hidden_new(tests: list[Test], chosen: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
-               ids: list[str] | None, perma: set[str] = frozenset()) -> str:
+               ids: list[str] | None, perma: set[str] = frozenset(), own: bool = False) -> str:
     """The line for unmeasured tests the selection left out only for counting as very-slow; empty when none."""
     picked = {t.id for t in chosen}
-    new = [t for t in select(tests, tags, nots, mine, ids, new_free=True, perma=perma)  # --id may name measured ones
+    new = [t for t in select(tests, tags, nots, mine, ids, new_free=True, perma=perma, own=own)  # --id may name measured ones
            if t.speed.name is None and t.id not in picked]
     if not new:
         return ""
@@ -1011,16 +1210,18 @@ class Run:
             self.procs.add(p)
             return p
 
-    def call(self, folder: Path, adapter: str, tests: list[Test]) -> tuple[dict[str, dict], dict[str, dict]]:
+    def call(self, folder: Path, adapter: str, tests: list[Test],
+             slots: int = 0) -> tuple[dict[str, dict], dict[str, dict]]:
         """The adapter of `folder` on the tests: (the tests' results, the groups' times by group id). Over the budget:
-        killed, the tests it did not report time out."""
+        killed, the tests it did not report time out. slots: the borrowed slots the run is split over (0: solo), so
+        the adapter sizes its processes to its share of the cores."""
         got, started, hung = {}, False, False
         if not self.over.is_set():
             with tempfile.TemporaryDirectory() as d:
                 ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
                 ids.write_text("".join(t.local_id + "\n" for t in tests), encoding="utf-8")
                 extra = {} if os.name == "nt" else {"start_new_session": True}
-                env = {**API.env(), TIMEOUT_ENV: f"{self.timeout:g}"}
+                env = {**API.env(), TIMEOUT_ENV: f"{self.timeout:g}", SLOTS_ENV: str(slots)}
                 p = self.start(KNOWN[adapter].argv("run", folder, ids, report), folder, env=env, **extra)
                 if p is not None:
                     started = True
@@ -1194,6 +1395,7 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
     want = cap if clean and total > PARALLEL_FROM else 0
     # a part is worth a slot only while the longest group leaves room for it
     extra = borrow(min(want, len(groups) - 1, math.ceil(total / longest) - 1 if longest else 0))
+    slots = len(extra)
     results: dict[str, dict] = {}
     walls: dict[str, dict] = {}
     lock = threading.Lock()
@@ -1208,7 +1410,7 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
 
         def part(folder: Path, tests: list[Test]) -> None:
             for adapter, group in batches(tests):
-                took(run.call(folder, adapter, group))
+                took(run.call(folder, adapter, group, slots=slots))
         threads = [threading.Thread(target=part, args=(f, p))
                    for f, p in zip([ROOT, *extra], split(shared, 1 + len(extra), cost))]
         for th in threads:
@@ -1522,6 +1724,7 @@ def write_report(path: str | Path | None, results: dict[str, dict]) -> None:
 
 AUTO = "auto"  # run --budget auto: sized by the tests the run takes
 TIMEOUT_ENV = "ECHO_TEST_TIMEOUT"  # the adapter's env: setting test_timeout, one test's hard bound in seconds (0: none)
+SLOTS_ENV = "ECHO_TEST_SLOTS"  # the adapter's env: the borrowed slots a split run shares the cores over (0: solo)
 RUN_MARGIN = 60.0  # seconds an auto budget has beyond the tests' bounds and preparation: adapters' start, discovery
 
 
@@ -1620,8 +1823,14 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
             print(f"failed: {tid} (marked red, but it {r['result']}: make it catch what it is for, or take the mark "
                   f"off: `{CMD} red clear {tid}`)")
             continue
-        print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}"
-              + (" (marked red)" if tid in marks else ""))
+        if tid in marks and r["result"] == TIMEOUT and r.get("hard"):
+            print(f"timeout: {tid} (marked red but timed out: it proves nothing; make it fail within test_timeout)")
+            continue
+        suffix = " (marked red)" if tid in marks else ""
+        if r["result"] == TIMEOUT and not r.get("hard"):  # the run's budget, not test_timeout
+            suffix = (" (the run's budget ran out before it started" if r.get("started") is False
+                      else " (the run's budget killed it") + ("; marked red)" if tid in marks else ")")
+        print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}{suffix}")
     if any(r["result"] == TOO_SLOW for r in bad.values()):
         print("note: too-slow is over the limit of the speed after the test's measured one. One run over it can be "
               "noise (the speed did not move): run it again. When it stays over, make the test (or the code it "
@@ -1686,13 +1895,53 @@ def close(prefix: str) -> None:
         problems.close(API, ids)
 
 
+EXCUSED_ENV = "ECHO_TESTS_EXCUSED"  # check: tests a pipeline judged red before the branch's change (see `check`)
+
+
+def excused() -> tuple[dict[str, str], str]:
+    """ECHO_TESTS_EXCUSED for this HEAD and fork point: ({ID: why}, ""), or ({}, why it counts for nothing); none
+    set: ({}, "")."""
+    raw = os.environ.get(EXCUSED_ENV, "").strip()
+    if not raw:
+        return {}, ""
+    try:
+        given = json.loads(raw)
+        head, start, ids = given["head"], given["start"], given["tests"]
+        if not (isinstance(head, str) and isinstance(start, str) and isinstance(ids, dict)
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in ids.items())):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return {}, f"{EXCUSED_ENV} is not {{\"head\": SHA, \"start\": SHA, \"tests\": {{ID: WHY}}}}: ignored"
+    here, fork = git("rev-parse", "HEAD", check=False), fork_point()
+    if here != head or fork != start:
+        return {}, (f"{EXCUSED_ENV} ignored: it is for HEAD {head[:10]} left at {start[:10]}, this is HEAD "
+                    f"{here[:10]} left at {fork[:10] or 'unknown'}")
+    return ids, ""
+
+
 def cmd_check(tests: list[Test], runs: Runs, argv: list[str]) -> int:
     errors = unclassified(tests)
     if errors:
         errors = ["tests without classification; tag them:"] + [f"  {e}" for e in errors]
     marks = marked_red()
-    pending = [f"  {t.id}: {runs.state(t.id)}" + (", but marked red" if t.id in marks else "")
-               for t in tests if not as_expected(runs.state(t.id), t.id in marks)]
+    excuse, ignored = excused()
+    bad = [t for t in tests if not as_expected(runs.state(t.id), t.id in marks)]
+    let = [t for t in bad if t.id in excuse]
+    if let:  # not red: shown so the PR's reviewer sees what this branch leaves red, and why
+        print("\n".join(["tests red before this branch's change, not its own (excused):"]
+                         + [f"  {t.id}: {runs.state(t.id)}; {excuse[t.id]}" for t in let]))
+    pending = []
+    for t in bad:
+        if t.id in excuse:
+            continue
+        state = runs.state(t.id)
+        if t.id in marks and state == TIMEOUT:
+            pending.append(f"  {t.id}: timeout (marked red but timed out: it proves nothing; make it fail within "
+                           "test_timeout)")
+        else:
+            pending.append(f"  {t.id}: {state}" + (", but marked red" if t.id in marks else ""))
+    if pending and ignored:
+        errors.append(ignored)
     if pending:
         cmd = shlex.join(["python", "_echo/client/echo.py", "tests", "run", *argv])
         errors += ["tests not passed on this commit:"] + pending + [
@@ -1752,43 +2001,16 @@ def cmd_adapter_check(name: str) -> int:
     a = found[0]
     problems: list[str] = []
     items: list[dict] = []
+    reasons: list[str] = []
     listed = bounded(a.argv("list", ROOT), LIST_TIMEOUT)
     if listed is None:
         problems.append(f"list: no answer in {LIST_TIMEOUT:g}s (a list that waits on stdin, on a lock or on a build?)")
     elif listed[0] != 0:
         problems.append(f"list: exit {listed[0]}: {(listed[2] or listed[1]).strip()}")
     else:
-        try:
-            printed = json.loads(listed[1])
-        except ValueError as e:
-            problems.append(f"list: stdout is not JSON: {e}")
-            printed = None
-        if printed is not None and not isinstance(printed, list):
-            problems.append(f"list: JSON is {type(printed).__name__}, not a list of tests")
-        items = [it for it in printed if isinstance(it, dict)] if isinstance(printed, list) else []
-        if isinstance(printed, list) and len(items) != len(printed):
-            problems.append(f"list: {len(printed) - len(items)} item(s) are not objects")
-    ids: list[str] = []
-    for i, it in enumerate(items):
-        tid = it.get("id")
-        if not isinstance(tid, str) or not tid.strip():
-            problems.append(f"list: item {i} has no id")
-            continue
-        ids.append(tid)
-        f = it.get("file")
-        if not isinstance(f, str) or not f.strip():
-            problems.append(f"list: {tid}: no file (the test's file from the repo root)")
-        elif Path(f).is_absolute() or f.startswith("/") or "\\" in f or Path(f).as_posix() != f:
-            problems.append(f"list: {tid}: file {f!r} is not repo-relative with forward slashes (e.g. "
-                            "'tests/test_x.py')")
-        elif not (ROOT / f).exists():
-            problems.append(f"list: {tid}: no such file: {f}")
-        if "tags" in it and not (isinstance(it["tags"], list) and all(isinstance(t, str) for t in it["tags"])):
-            problems.append(f"list: {tid}: tags must be a list of strings")
-        if "group" in it and not isinstance(it["group"], str):
-            problems.append(f"list: {tid}: group must be a string")
-    for dup in sorted({i for i in ids if ids.count(i) > 1}):
-        problems.append(f"list: id {dup} is listed {ids.count(dup)} times; an id names one test")
+        items, reasons, found = inspect_list(listed[1], check_files=True)
+        problems += [f"list: {p}" for p in found]
+    ids = [it["id"] for it in items if isinstance(it.get("id"), str) and it["id"].strip()]
     ran = ""
     if items and ids:
         problems += check_run(a, ids[0])
@@ -1797,7 +2019,8 @@ def cmd_adapter_check(name: str) -> int:
         for p in problems:
             print(f"adapter {name} ({a.cid}): {p}", file=sys.stderr)
         return 1
-    print(f"adapter {name} ({a.cid}): list {len(ids)} test(s){ran}: the contract holds")
+    incomplete = f", incomplete: {'; '.join(reasons)}" if reasons else ""
+    print(f"adapter {name} ({a.cid}): list {len(ids)} test(s){incomplete}{ran}: the contract holds")
     return 0
 
 
@@ -2118,8 +2341,11 @@ def cmd_owners_bind(tests: list[Test], task: int, chain: str | None, ids: list[s
     return 0
 
 
-def cmd_owners(task: int | None, chain: str | None, areas: list[str], as_json: bool) -> int:
-    """Each test's owner as the catalog holds it; a filter (all of them together) leaves base.json's tests out."""
+def cmd_owners(tests: list[Test], task: int | None, chain: str | None, areas: list[str], as_json: bool) -> int:
+    """Each test's owner as the catalog holds it, marked when adapters no longer list the id; a filter (all of them
+    together) leaves base.json's tests out."""
+    require_complete_discovery(tests)
+    listed = {t.id for t in tests}
     rows = []
     for name, rec in catalog().items():
         mine = name != BASE
@@ -2130,39 +2356,50 @@ def cmd_owners(task: int | None, chain: str | None, areas: list[str], as_json: b
         if areas and not (mine and all(a in (rec.get("areas") or []) for a in areas)):
             continue
         rows += [{"id": tid, "task": rec.get("task") if mine else None, "chain": rec.get("chain") if mine else None,
-                  "areas": list(rec.get("areas") or []) if mine else []} for tid in rec["tests"]]
+                  "areas": list(rec.get("areas") or []) if mine else [], "listed": tid in listed}
+                 for tid in rec["tests"]]
     rows.sort(key=lambda r: (r["id"], r["task"] or 0))
     if as_json:
-        print(json.dumps(rows))
+        print(json.dumps([{k: v for k, v in r.items() if k != "listed" or not v} for r in rows]))
         return 0
     if not (owners_dir() / f"{BASE}.json").exists():
         print(f"no owner catalog in {rel(owners_dir())}/ yet: `{CMD} owners base` starts it", file=sys.stderr)
     for r in rows:
         print(f"{r['id']}  " + (f"#{r['task']}  {r['chain'] or '-'}  {', '.join(r['areas']) or '-'}"
-                                if r["task"] is not None else "base"))
+                                if r["task"] is not None else "base")
+              + ("" if r["listed"] else "  (no longer listed)"))
     print(f"{len(rows)} test{'s' * (len(rows) != 1)}")
     return 0
 
 
 def cmd_owners_base(tests: list[Test]) -> int:
-    """Every listed test in no catalog file into base.json: no owner. Not committed: run on the dev branch, by hand."""
+    """Every listed test in no catalog file into base.json: no owner; base.json ids no adapter lists any more leave it.
+    Not committed: matt-flow's merge into dev runs it on the chain's branch and commits base.json with the merge; by
+    hand when the catalog ships."""
+    require_complete_discovery(tests)
     cat = catalog()
-    new = {t.id for t in tests} - owned(cat)
-    if not new:
+    listed = {t.id for t in tests}
+    new = listed - owned(cat)
+    base = cat.get(BASE, {}).get("tests", [])
+    gone = set(base) - listed
+    if not new and not gone:
         print("owners: every listed test is in the catalog already")
         return 0
-    path = write_owners(BASE, {**cat.get(BASE, {}), "tests": sorted(set(cat.get(BASE, {}).get("tests", [])) | new)})
-    print(f"owners: {len(new)} test(s) into {rel(path)} (no owner); commit it")
+    path = write_owners(BASE, {**cat.get(BASE, {}), "tests": sorted((set(base) - gone) | new)})
+    what = ([f"{len(new)} test(s) into {rel(path)} (no owner)"] if new else [])
+    what += [f"{len(gone)} test(s) no longer listed out of {rel(path)}"] if gone else []
+    print(f"owners: {'; '.join(what)}; commit it")
     return 0
 
 
 def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: list[str]) -> int:
     """The listed tests in no catalog file whose file the branch changed since its base are the task's: into its file,
     committed on the current branch. Any other id in no catalog file is not the task's: it stays unowned, named."""
+    require_complete_discovery(tests)
     cat = catalog()
     if BASE not in cat:
         raise TestsError(f"no {rel(owners_dir())}/{BASE}.json: every test would be new; run `{CMD} owners base` on "
-                         "the dev branch and commit it first")
+                         "the dev branch and commit it first (matt-flow does when a chain is merged into dev)")
     if not fork_point():
         raise TestsError("no base to compare the branch with (--base or the dev branch): without it no new test can "
                          "be told from an unowned one")
@@ -2194,7 +2431,8 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
             print(f"owners: {len(cleared)} test(s) of #{task} out of perma red, committed: " + ", ".join(cleared))
     if others:
         print(f"{UNOWNED}{len(others)} test(s) in no catalog file and in no file this branch changed, so not "
-              f"#{task}'s: {', '.join(others)}; `{CMD} owners base` on the dev branch gives them to {BASE}.json")
+              f"#{task}'s: {', '.join(others)}; `{CMD} owners base` on the dev branch (or matt-flow's next merge into "
+              f"dev) gives them to {BASE}.json")
     return 0
 
 
@@ -2219,11 +2457,12 @@ def resolve_ids(tests: list[Test], ids: list[str], allow_missing: bool = False) 
 
 
 def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str] | None, unmeasured: bool,
-           allow_missing: bool = False) -> Chosen:
+           allow_missing: bool = False, own: bool = False, no_marked: bool = False) -> Chosen:
     """The selection of list, groups, run and check: tags, --not (and ECHO_TESTS_NOT), --task, --id (None: no id
     filter; an explicit empty selection selects nothing; --allow-missing: ids discovery does not list are left out and
-    returned as missing), --unmeasured. A new test a selection hides is said, never silent: a fresh clone would
-    otherwise select nothing and pass."""
+    returned as missing), --unmeasured, --own (named ids count as the task's own tests for speed selection),
+    --no-marked (every test marked red is left out, even one named with --id). A new test a selection hides is said,
+    never silent: a fresh clone would otherwise select nothing and pass."""
     tests = discover()
     if not KNOWN:
         print(NO_ADAPTERS, file=sys.stderr)
@@ -2238,12 +2477,21 @@ def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str
     base = owners_dir() / f"{BASE}.json"
     if task and not base.exists():  # the fallback is the old rule: never silent
         print(NO_CATALOG.format(rel(base)), file=sys.stderr)
-    mine = task_tests(tests) if task else None
+    mine, new = task_scope(tests) if task else (None, set())
     perma = set(perma_red())
     present = {t.id for t in tests}
     wanted = None if ids is None else [i for i in known_ids if i in present]
-    picked = select(tests, tags, nots, mine, wanted, new_free=unmeasured, perma=perma)
-    hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, wanted, perma)
+    picked = select(tests, tags, nots, mine, wanted, new_free=unmeasured, perma=perma, own=own)
+    hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, wanted, perma, own=own)
+    if no_marked:
+        marks = marked_red()
+        picked = [t for t in picked if t.id not in marks]
+    if task:
+        picked, left = left_out_marked(picked, new)
+        if left:
+            line = (f"{len(left)} marked test(s) left out of this task's round: another task owns them, they run in "
+                    "their own round (the marks come off at the chain end)")
+            print(line, file=sys.stderr if cmd in ("list", "groups") else sys.stdout)
     if hidden:
         print(hidden, file=sys.stderr if cmd == "list" else sys.stdout)
     return Chosen(picked, everything, runs, perma, missing)

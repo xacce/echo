@@ -43,6 +43,24 @@ class RedMarkTests(TestsProject, TestCase):
         self.assertEqual(check.returncode, 1)
         self.assertIn("fake:t1: passed, but marked red", check.stdout)
 
+    def test_a_marked_test_that_times_out_fails(self):
+        """A timeout proves nothing: a marked test that times out is a failure, not its expected red."""
+        self.mark("fake:t1")
+        r = self.run_tests("run", "--id", "fake:t1", FAKE_TIMEOUT="t1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("timeout: fake:t1 (marked red but timed out: it proves nothing; make it fail within "
+                      "test_timeout)", r.stdout)
+        self.assertIn("1 failed or not run", r.stdout)
+        self.assertNotIn("red as marked", r.stdout)
+        check = self.run_tests("check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("fake:t1: timeout (marked red but timed out: it proves nothing; make it fail within "
+                      "test_timeout)", check.stdout)
+        r = self.run_tests("run", "--id", "fake:t1", FAKE_TIMEOUT="t1")  # the timeout is no proof: not cached
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("already passed on this code", r.stdout)
+        self.assertIn("timeout: fake:t1 (marked red but timed out", r.stdout)
+
     def test_a_cleared_mark_makes_it_a_plain_test_again(self):
         self.mark("fake:t1", "fake:t2")
         self.assertEqual([r["id"] for r in json.loads(self.run_tests("red", "--json").stdout)],
@@ -62,3 +80,89 @@ class RedMarkTests(TestsProject, TestCase):
         pool = [types.SimpleNamespace(id=i, speed=speed, problems=lambda: []) for i in ("fake:t1", "fake:t2")]
         engine = module("tests.engine")
         self.assertEqual([t.id for t in engine.filler_pool(pool, [], {"fake:t1"})], ["fake:t2"])
+
+
+class RedMarkTaskRoundTests(TestsProject, TestCase):
+    """Under `--task`, a marked test runs only in its owner task's round: its owner catalog file's task, or a new
+    unrecorded test of this branch; other tasks' rounds leave it out and say how many."""
+    tags = ("cpu-low", "disk-low")
+
+    def setUp(self):
+        super().setUp()
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "add", "_echo/data/tests/owners")
+        git(self.repo, "commit", "-q", "-m", "owners base")
+        git(self.repo, "push", "-q", "origin", "main")
+
+    def mark(self, *ids: str) -> None:
+        r = self.run_tests("red", "add", *ids, "--why", "the code comes in a later task")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.repo, "add", "_echo/data/tests/marks")
+        git(self.repo, "commit", "-q", "-m", "marks")
+
+    def record(self, task: str, *names: tuple[str, str]) -> None:
+        for name, text in names:
+            self.commit(name, text)
+        r = self.run_tests("owners", "record", "--task", task, "--chain", "chain/c", "--base", "chain/c")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def task_one_chain(self) -> None:
+        """main with its catalog; chain/c; task/1 with x1 marked red and recorded to task 1, merged into chain/c."""
+        git(self.repo, "switch", "-q", "-c", "chain/c", "main")
+        git(self.repo, "switch", "-q", "-c", "task/1")
+        self.record("1", ("one.fake", "x1\n"))
+        self.mark("fake:x1")
+
+    def test_another_task_s_round_leaves_out_a_marked_test_and_says_how_many(self):
+        self.task_one_chain()
+        r = self.run_tests("run", "--task", "--base", "chain/c", FAKE_FAIL="x1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran(), ["x1"])
+        self.assertIn("red as marked: fake:x1", r.stdout)
+
+        git(self.repo, "switch", "-q", "chain/c")
+        git(self.repo, "merge", "-q", "task/1")
+        git(self.repo, "switch", "-q", "-c", "task/2")
+        self.commit("two.fake", "y1\n")
+        self.mark("fake:y1")  # new and unrecorded on this branch: its round's own
+
+        before = len(self.ran())
+        r = self.run_tests("run", "--task", "--base", "chain/c", FAKE_FAIL="x1,y1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran()[before:], ["y1"])  # task 1's marked x1 never ran
+        self.assertIn("1 marked test(s) left out", r.stdout)
+        self.assertIn("red as marked: fake:y1", r.stdout)
+        self.assertNotIn("fake:x1", r.stdout)
+
+        listed = self.run_tests("list", "--task", "--base", "chain/c", "--json")
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+        self.assertEqual([t["id"] for t in json.loads(listed.stdout)], ["fake:y1"])
+        self.assertIn("1 marked test(s) left out", listed.stderr)
+
+        r = self.run_tests("owners", "record", "--task", "2", "--chain", "chain/c", "--base", "chain/c")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        before = len(self.ran())
+        r = self.run_tests("run", "--task", "--base", "chain/c", "--force", FAKE_FAIL="x1,y1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # recorded to task 2: still its round's
+        self.assertEqual(self.ran()[before:], ["y1"])
+        self.assertIn("1 marked test(s) left out", r.stdout)
+
+        self.run_tests("red", "clear", "fake:x1", "fake:y1")  # the chain end's marks off: both plain tests now
+        git(self.repo, "add", "_echo/data/tests/marks")
+        git(self.repo, "commit", "-q", "-m", "marks off")
+        before = len(self.ran())
+        r = self.run_tests("run", "--task", "--base", "chain/c", FAKE_FAIL="x1,y1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(sorted(" ".join(self.ran()[before:]).split()), ["x1", "y1"])
+        self.assertNotIn("left out", r.stdout)
+        self.assertIn("failed: fake:x1", r.stdout)
+        self.assertIn("failed: fake:y1", r.stdout)
+
+    def test_a_marked_test_that_times_out_fails_its_owner_task_s_round(self):
+        self.task_one_chain()
+        r = self.run_tests("run", "--task", "--base", "chain/c", FAKE_TIMEOUT="x1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("timeout: fake:x1 (marked red but timed out: it proves nothing; make it fail within "
+                      "test_timeout)", r.stdout)
+        self.assertIn("1 failed or not run", r.stdout)

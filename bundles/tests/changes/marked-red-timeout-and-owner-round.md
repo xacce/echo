@@ -1,0 +1,2 @@
+bump: patch
+A marked red test that times out is a failure (`timeout: ID (marked red but timed out: it proves nothing; make it fail within test_timeout)`), not an expected red. Under `--task`, a marked test runs only in its owner task's round (the task of the owner catalog file holding it, or a new unrecorded test of this branch); other tasks' rounds leave it out and say how many. The chain end still takes the marks off and runs them all.

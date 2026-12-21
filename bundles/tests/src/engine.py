@@ -51,9 +51,13 @@
   perma clear ID ...        take the mark off (not committed)
   red [--json]              the tests marked red on purpose (a chain's test written before the code it proves)
   red add ID ... --why TEXT mark them red (store tests:marks, _echo/data/tests/marks/, in git; not committed): a
-                            run and a check expect them red: red is as expected, passed or skipped is a failure
-                            (`failed: ID (marked red, but it passed)`); the filler never picks them. matt-flow's
-                            chain end takes every mark off before its tests: there only green passes
+                            run and a check expect them red: failed is as expected, passed or skipped is a failure
+                            (`failed: ID (marked red, but it passed)`), and a timeout is a failure too (`marked red but
+                            timed out: it proves nothing; make it fail within test_timeout`); the filler never picks
+                            them. Under --task a marked test runs only in its owner task's round: its owner catalog
+                            file's task, or a new unrecorded test of the branch; other tasks' rounds leave it out and
+                            say how many. matt-flow's chain end takes every mark off before its tests: there only
+                            green passes
   red clear ID ...          take the mark off (not committed)
   flaky [--json]            the flaky tests: each with the records the journal keeps of it
   flaky add ID ... --passed COMMIT [--red COMMIT] --source TEXT
@@ -276,7 +280,7 @@ HEADROOM = 4  # a run is too-slow over the next speed's limit, at most this time
 LOADS = ("cpu", "gpu", "disk")
 LEVELS = ("low", "mid", "high")
 OK = ("passed", "skipped")
-RED = ("failed", "timeout")  # a marked test's results that are as expected
+RED = ("failed",)  # a marked test's only result as expected: a timeout proves nothing
 GROUPS_KEY = "$groups"  # in an adapter's report: the groups' times
 ORDERED_KEY = "$ordered"  # in an adapter's report: true when the tests ran in the order of the ids
 GROUP_SHOWN, GROUPS_SHOWN = 1.0, 10  # a run prints the costliest groups, those with this many seconds of preparation
@@ -560,10 +564,42 @@ def unrecorded(tests: list[Test], cat: dict[str, dict]) -> tuple[set[str], list[
     return new, sorted(set(unowned) - new)
 
 
+def task_scope(tests: list[Test]) -> tuple[set[str], set[str]]:
+    """--task: (the tests of the chain's catalog files and the branch's new tests not recorded yet; the new ones)."""
+    cat = catalog()
+    new = unrecorded(tests, cat)[0]
+    return {t for name in chain_records() & set(cat) for t in cat[name]["tests"]} | new, new
+
+
 def task_tests(tests: list[Test]) -> set[str]:
     """--task: the tests of the chain's catalog files and the branch's new tests not recorded yet."""
-    cat = catalog()
-    return {t for name in chain_records() & set(cat) for t in cat[name]["tests"]} | unrecorded(tests, cat)[0]
+    return task_scope(tests)[0]
+
+
+def task_round_owned(cat: dict[str, dict]) -> set[str]:
+    """The test ids owned by this task's round. A branch `task/N` (matt-flow's work branch) names its task; elsewhere
+    the catalog files the branch changed since its base do."""
+    cur = current_task()
+    if cur is not None:
+        return {tid for name, rec in cat.items() if name != BASE
+                and (name == cur or str(rec.get("task")) == cur) for tid in rec["tests"]}
+    own = {Path(f).stem for f in task_files()
+           if f.startswith(rel(owners_dir()) + "/") and f.endswith(".json")} - {BASE}
+    return {tid for name in own & set(cat) for tid in cat[name]["tests"]}
+
+
+def left_out_marked(picked: list[Test], new: set[str]) -> tuple[list[Test], list[Test]]:
+    """Under --task, a marked test runs only in its owner task's round: its catalog file's task, or a new unrecorded
+    test of this branch. -> (picked without the marked tests of another task, those left out)."""
+    marks = marked_red()
+    if not marks:
+        return picked, []
+    allowed = new | task_round_owned(catalog())
+    left = [t for t in picked if t.id in marks and t.id not in allowed]
+    if not left:
+        return picked, []
+    gone = {t.id for t in left}
+    return [t for t in picked if t.id not in gone], left
 
 
 def moved_here(tests: list[Test], runs: "Runs") -> list[str]:
@@ -883,6 +919,12 @@ def is_branch(name: str) -> bool:
 def current_branch() -> str:
     """The checked-out branch; empty on a detached HEAD."""
     return git("symbolic-ref", "--short", "-q", "HEAD", check=False)
+
+
+def current_task() -> str | None:
+    """The task whose round this folder is: the N of a `task/N` branch; None elsewhere."""
+    branch = current_branch()
+    return branch[5:] if branch.startswith("task/") and branch[5:].isdigit() else None
 
 
 def dev_branch(which: str = "dev") -> str:
@@ -1620,6 +1662,9 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
             print(f"failed: {tid} (marked red, but it {r['result']}: make it catch what it is for, or take the mark "
                   f"off: `{CMD} red clear {tid}`)")
             continue
+        if tid in marks and r["result"] == TIMEOUT:
+            print(f"timeout: {tid} (marked red but timed out: it proves nothing; make it fail within test_timeout)")
+            continue
         print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}"
               + (" (marked red)" if tid in marks else ""))
     if any(r["result"] == TOO_SLOW for r in bad.values()):
@@ -1691,8 +1736,16 @@ def cmd_check(tests: list[Test], runs: Runs, argv: list[str]) -> int:
     if errors:
         errors = ["tests without classification; tag them:"] + [f"  {e}" for e in errors]
     marks = marked_red()
-    pending = [f"  {t.id}: {runs.state(t.id)}" + (", but marked red" if t.id in marks else "")
-               for t in tests if not as_expected(runs.state(t.id), t.id in marks)]
+    pending = []
+    for t in tests:
+        state = runs.state(t.id)
+        if as_expected(state, t.id in marks):
+            continue
+        if t.id in marks and state == TIMEOUT:
+            pending.append(f"  {t.id}: timeout (marked red but timed out: it proves nothing; make it fail within "
+                           "test_timeout)")
+        else:
+            pending.append(f"  {t.id}: {state}" + (", but marked red" if t.id in marks else ""))
     if pending:
         cmd = shlex.join(["python", "_echo/client/echo.py", "tests", "run", *argv])
         errors += ["tests not passed on this commit:"] + pending + [
@@ -2238,12 +2291,18 @@ def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str
     base = owners_dir() / f"{BASE}.json"
     if task and not base.exists():  # the fallback is the old rule: never silent
         print(NO_CATALOG.format(rel(base)), file=sys.stderr)
-    mine = task_tests(tests) if task else None
+    mine, new = task_scope(tests) if task else (None, set())
     perma = set(perma_red())
     present = {t.id for t in tests}
     wanted = None if ids is None else [i for i in known_ids if i in present]
     picked = select(tests, tags, nots, mine, wanted, new_free=unmeasured, perma=perma)
     hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, wanted, perma)
+    if task:
+        picked, left = left_out_marked(picked, new)
+        if left:
+            line = (f"{len(left)} marked test(s) left out of this task's round: another task owns them, they run in "
+                    "their own round (the marks come off at the chain end)")
+            print(line, file=sys.stderr if cmd == "list" else sys.stdout)
     if hidden:
         print(hidden, file=sys.stderr if cmd == "list" else sys.stdout)
     return Chosen(picked, everything, runs, perma, missing)

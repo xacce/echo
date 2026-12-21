@@ -66,7 +66,9 @@ below: its chain's and its new ones not recorded yet; a test it only edited that
 not the task's; without base.json it says so on stderr), --id ID (only these tests, NAME:ID as `list` prints them;
 --ids-file FILE reads a long selection off the command line, one id a line; --allow-missing leaves ids discovery does
 not list out and `run` reports them `missing` instead of refusing the batch; an unknown id is an error otherwise),
---base REF (where the branch's own changes start, for --task: the PR's base; default the dev branch),
+--own (the named ids count as the task's own tests for speed selection: an unmeasured first run is not hidden, a
+measured slow test is still excluded), --base REF (where the branch's own changes start, for --task: the PR's base;
+default the dev branch),
 ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs some speed, e.g. very-slow, sets it for the PR
 check; it holds for --id too). A speed selects by the measured speed below. --unmeasured: only the tests without a
 measured run, each with the very-slow limit (a fresh clone measures them once); a selection that leaves unmeasured
@@ -906,10 +908,12 @@ def require_known(tests: list[Test], ids: list[str]) -> None:
 
 
 def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
-           ids: list[str] | None = None, new_free: bool = False, perma: set[str] = frozenset()) -> list[Test]:
+           ids: list[str] | None = None, new_free: bool = False, perma: set[str] = frozenset(),
+           own: bool = False) -> list[Test]:
     """mine: only the task's tests (--task: task_tests), None: no such filter. ids None: no id filter; an explicit
     empty list selects nothing. new_free: an unmeasured test has no speed (as the task's own tests), so no speed
-    selection hides it. perma: perma red tests, left out unless the task's own or named with --id."""
+    selection hides it. perma: perma red tests, left out unless the task's own or named with --id. own: the named
+    ids count as the task's own tests (the preserved merge selection: first run not hidden, measured slow still is)."""
     if ids is not None:
         require_known(tests, ids)
     if not deep():  # speeds select nothing: a speed in --tag / --not / ECHO_TESTS_NOT is left out
@@ -917,7 +921,7 @@ def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] |
     out = []
     for t in tests:
         named = ids is not None and t.id in ids
-        eff = t.effective_tags(own=new_free or named or (mine is not None and t.id in mine))
+        eff = t.effective_tags(own=new_free or (own and named) or (mine is not None and t.id in mine))
         if all(x in eff for x in tags) and not any(x in eff for x in nots) and (mine is None or t.id in mine) \
                 and (ids is None or named) and (t.id not in perma or t.id in (mine or ()) or named):
             out.append(t)
@@ -925,10 +929,10 @@ def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] |
 
 
 def hidden_new(tests: list[Test], chosen: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
-               ids: list[str] | None, perma: set[str] = frozenset()) -> str:
+               ids: list[str] | None, perma: set[str] = frozenset(), own: bool = False) -> str:
     """The line for unmeasured tests the selection left out only for counting as very-slow; empty when none."""
     picked = {t.id for t in chosen}
-    new = [t for t in select(tests, tags, nots, mine, ids, new_free=True, perma=perma)  # --id may name measured ones
+    new = [t for t in select(tests, tags, nots, mine, ids, new_free=True, perma=perma, own=own)  # --id may name measured ones
            if t.speed.name is None and t.id not in picked]
     if not new:
         return ""
@@ -2223,11 +2227,11 @@ def resolve_ids(tests: list[Test], ids: list[str], allow_missing: bool = False) 
 
 
 def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str] | None, unmeasured: bool,
-           allow_missing: bool = False) -> Chosen:
+           allow_missing: bool = False, own: bool = False) -> Chosen:
     """The selection of list, groups, run and check: tags, --not (and ECHO_TESTS_NOT), --task, --id (None: no id
     filter; an explicit empty selection selects nothing; --allow-missing: ids discovery does not list are left out and
-    returned as missing), --unmeasured. A new test a selection hides is said, never silent: a fresh clone would
-    otherwise select nothing and pass."""
+    returned as missing), --unmeasured, --own (named ids count as the task's own tests for speed selection). A new
+    test a selection hides is said, never silent: a fresh clone would otherwise select nothing and pass."""
     tests = discover()
     if not KNOWN:
         print(NO_ADAPTERS, file=sys.stderr)
@@ -2246,8 +2250,8 @@ def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str
     perma = set(perma_red())
     present = {t.id for t in tests}
     wanted = None if ids is None else [i for i in known_ids if i in present]
-    picked = select(tests, tags, nots, mine, wanted, new_free=unmeasured, perma=perma)
-    hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, wanted, perma)
+    picked = select(tests, tags, nots, mine, wanted, new_free=unmeasured, perma=perma, own=own)
+    hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, wanted, perma, own=own)
     if hidden:
         print(hidden, file=sys.stderr if cmd == "list" else sys.stdout)
     return Chosen(picked, everything, runs, perma, missing)

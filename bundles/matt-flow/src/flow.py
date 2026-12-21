@@ -1392,17 +1392,23 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = No
     preserved = sorted(set(to["fields"].get("owners_required") or [])
                        | set(task["fields"].get("owners_required") or []))
     selections = [("--task",)]
+    ids_paths = []
     if preserved:
-        selections.append(tuple(a for i in preserved for a in ("--id", i)) + ("--allow-missing",))
+        ids_paths.append(temp_text("".join(i + "\n" for i in preserved)))
+        selections.append(("--ids-file", str(ids_paths[-1]), "--allow-missing", "--own"))
     # passed ones are not run again: only what the agent changed, or still fails
     rc, out, slow_only = 0, "", False
-    for select in selections:
-        rc, out = clock.run(cwd, *select, base=base, never=END_NOT, whole=True)
-        slow_only = False
-        if rc and rc != OVER:
-            rc, out, slow_only = alone(cwd, base, rc, out, clock)
-        if rc:
-            break
+    try:
+        for select in selections:
+            rc, out = clock.run(cwd, *select, base=base, never=END_NOT, whole=True)
+            slow_only = False
+            if rc and rc != OVER:
+                rc, out, slow_only = alone(cwd, base, rc, out, clock)
+            if rc:
+                break
+    finally:
+        for path in ids_paths:
+            path.unlink(missing_ok=True)
     if rc == OVER:
         give_back(to, "tests", f"The chain's tests (fast and medium) took over {budget:g}s of budget together "
                   f"({BUDGET_RULE}) and were killed. The chain owns its tests: make them (or the code they run) "
@@ -1639,6 +1645,16 @@ def bring_dev(task: dict, cwd: Path) -> list[str]:
 
 def set_field(task: dict, name: str, value) -> None:
     tasks("field", str(task["id"]), name, json.dumps(value))
+    task["fields"][name] = value
+
+
+def set_field_file(task: dict, name: str, value) -> None:
+    """A task field written from a temp file: a long value (a test id list) never goes on the command line."""
+    path = temp_text(json.dumps(value))
+    try:
+        tasks("field", str(task["id"]), name, "--from-file", str(path))
+    finally:
+        path.unlink(missing_ok=True)
     task["fields"][name] = value
 
 
@@ -2245,14 +2261,14 @@ def refresh_owners_base(task: dict, cwd: Path) -> None:
         raise FlowError(f"`tests list --task` failed in {cwd}: base.json was not refreshed")
     prior = set(task["fields"].get("owners_required") or [])
     if prior | before != prior:
-        set_field(task, "owners_required", sorted(prior | before))  # kept before ownership changes
+        set_field_file(task, "owners_required", sorted(prior | before))  # kept before ownership changes
     head_before = git("rev-parse", "HEAD", cwd=cwd)
     tests_cli("owners", "base", cwd=cwd)
     if not git("status", "--porcelain", "--", base, cwd=cwd):
         if git("status", "--porcelain", "--", stamp, cwd=cwd).startswith("??"):
             (cwd / stamp).unlink(missing_ok=True)  # a fresh empty store's stamp alone is no record
         if task["fields"].get("owners_required") != sorted(prior):
-            set_field(task, "owners_required", sorted(prior))
+            set_field_file(task, "owners_required", sorted(prior))
         set_field(task, "owners_head", git("rev-parse", "HEAD", cwd=cwd))
         return
     files = [base] + ([stamp] if (cwd / stamp).exists() else [])
@@ -2262,7 +2278,7 @@ def refresh_owners_base(task: dict, cwd: Path) -> None:
         set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
     after = task_test_ids(cwd, ref)
     if after is not None:  # failed after listing keeps the persisted selection: never erase the evidence
-        set_field(task, "owners_required", sorted((prior | before) - after))
+        set_field_file(task, "owners_required", sorted((prior | before) - after))
     set_field(task, "owners_head", git("rev-parse", "HEAD", cwd=cwd))
 
 

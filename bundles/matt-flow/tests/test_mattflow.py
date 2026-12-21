@@ -2405,6 +2405,7 @@ class AfterMergeTests(FlowFixture, TestCase):
     def test_the_required_run_includes_the_tests_owners_base_took_out_of_the_task_selection(self):
         f = load_flow()  # the real hand_in_tests: FlowFixture's stand-in replaces it on self.flow
         selections = []
+        contents, paths = [], []
         f.tests_info = lambda: TESTS
         f.settings = lambda: {}
         f.deep = lambda: False
@@ -2413,12 +2414,22 @@ class AfterMergeTests(FlowFixture, TestCase):
         f.marks_off = lambda cwd: []
         f.tasks = lambda *a: None
         f.fill_end = lambda *a: None
-        f.suite = lambda cwd, *select, **kw: selections.append((select, kw)) or (0, "")
+        def suite(cwd, *select, **kw):
+            selections.append((select, kw))
+            if select[:1] == ("--ids-file",):
+                paths.append(Path(select[1]))
+                contents.append(Path(select[1]).read_text(encoding="utf-8").split())
+            return 0, ""
+        f.suite = suite
         post = {"id": 9, "fields": {}, "sections": []}
         merge = {"id": 8, "fields": {"owners_required": ["t:new"]}, "sections": []}
         self.assertTrue(f.hand_in_tests(post, Path(self.slot), fill=False, to=merge))
-        self.assertEqual([s for s, _ in selections], [("--task",), ("--id", "t:new", "--allow-missing")])
+        self.assertEqual(selections[0][0], ("--task",))
         self.assertEqual(selections[0][1]["base"], "origin/develop")
+        self.assertEqual(selections[1][0][:1], ("--ids-file",))
+        self.assertEqual(selections[1][0][2:], ("--allow-missing", "--own"))
+        self.assertEqual(contents, [["t:new"]])
+        self.assertFalse(paths[0].exists())  # the temp ids file is cleaned up
 
     def test_a_late_clean_dev_advance_refreshes_until_the_tree_is_refreshed(self):
         called = []

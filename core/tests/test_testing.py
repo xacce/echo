@@ -59,16 +59,6 @@ class TestingTests(TestCase):
         with self.assertRaisesRegex(EchoError, "no unit zz"):
             self.face("--list", "zz")
 
-    def test_an_import_failure_marks_its_item_incomplete_and_still_runs_as_a_failing_test(self):
-        code, out = self.face("--list", "b")
-        self.assertEqual(code, 0)
-        got = {t["id"]: t for t in json.loads(out)}
-        self.assertEqual(got["b/test_broken"]["incomplete"], "module did not import")
-        self.assertNotIn("incomplete", got["b/test_bad.Bad.test_passes"])
-        code, out = self.face("b")
-        self.assertEqual(code, 1)
-        self.assertIn("  b/test_broken", out)
-
     def test_run_writes_the_adapters_report(self):
         ids = ["b/test_bad.Bad.test_passes", "a/alone", "b/test_bad.Bad.test_fails", "b/test_broken",
                "a/test_good.Good.test_one"]

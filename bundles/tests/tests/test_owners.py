@@ -303,7 +303,8 @@ class OwnersCatalogTests(TestsProject, TestCase):
         """Bad JSON shape, a non-list and a row without a nonblank id are errors, never an empty or bogus listing."""
         self.seed_owners()
         for listing in ("json.dumps({})", 'json.dumps("")', 'json.dumps([{"id": None, "file": "base.fake"}])',
-                        'json.dumps([{"id": "d"}])'):
+                        'json.dumps([{"id": "d"}])', 'json.dumps({"tests": []})',
+                        'json.dumps({"tests": [{"id": "d", "file": "base.fake"}], "incomplete": False})'):
             with self.subTest(listing=listing):
                 self.local(adapters={"broken": "broken:adapter"},
                            files={"_echo/local/src/broken.py": adapter_source(listing)})
@@ -349,6 +350,22 @@ class OwnersCatalogTests(TestsProject, TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("incomplete test discovery", r.stderr)
         self.assertFalse((self.repo / OWNERS / "7.json").exists())
+        self.assertEqual(git_status(self.repo), "")
+        r = self.run_tests("owners", "bind", "--task", "7", "--id", "fake:broken")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("7"), {"task": 7, "chain": None, "areas": [], "tests": ["fake:broken"]})
+
+    def test_incomplete_listing_object_refuses_owners_marking_and_pruning(self):
+        """The object form's tests list with an incomplete reason is also incomplete: base.json is left alone."""
+        self.seed_owners()
+        listing = ('json.dumps({"tests": [{"id": "broken", "file": "base.fake"}], '
+                   '"incomplete": "module did not import"})')
+        self.local(adapters={"fake": "contract:adapter"},
+                   files={"_echo/local/src/contract.py": adapter_source(listing)})
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("incomplete test discovery", r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
         self.assertEqual(git_status(self.repo), "")
 
     def test_a_torn_catalog_file_is_named(self):

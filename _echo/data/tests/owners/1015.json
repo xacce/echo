@@ -5,6 +5,7 @@
  "tests": [
   "echo:matt-flow/test_mattflow.EchoInProcessTests.test_a_command_of_the_set_runs_in_process_with_the_client_s_answer",
   "echo:matt-flow/test_mattflow.EchoInProcessTests.test_a_same_root_call_reloads_local_its_settings_and_handlers",
+  "echo:matt-flow/test_mattflow.EchoInProcessTests.test_a_scope_setup_oserror_falls_back_to_the_client_before_dispatch",
   "echo:matt-flow/test_mattflow.EchoInProcessTests.test_a_slot_s_local_unit_and_settings_are_its_own_and_do_not_leak_back",
   "echo:matt-flow/test_mattflow.EchoInProcessTests.test_a_unit_missing_from_the_set_falls_back_to_the_client",
   "echo:matt-flow/test_mattflow.EchoInProcessTests.test_errors_and_exit_codes_surface_as_by_the_client",

@@ -26,6 +26,11 @@ def git(repo, *args) -> str:
     return r.stdout.strip()
 
 
+def tags(*names):
+    """Tags of the tests adapter (`@tags` as tests-python reads it), as a decorator on a class or method."""
+    return lambda item: item
+
+
 # gh stand-in: keeps PRs in a state file; `pr merge` really merges the branch into its base on origin (a merge commit).
 FAKE_GH = """import json, os, subprocess, sys
 args = sys.argv[1:]
@@ -3068,6 +3073,74 @@ class PlanModelTests(TestCase):
 
     def show(self, tid) -> dict:
         return json.loads(self.echo("tasks", "show", str(tid), "--json").stdout)
+
+
+class PlanExclusiveTests(TestCase):
+    """`matt-flow plan`'s exclusion keys: the plan's on the chain, a task's on its work, owner check and tests; bad keys
+    are refused before any draft is made."""
+
+    def setUp(self):
+        self.p = self.project(units=["matt-flow"])
+
+    def echo(self, *args) -> subprocess.CompletedProcess:
+        return self.p.run(*args)
+
+    def plan(self, **over) -> subprocess.CompletedProcess:
+        body = {"name": "p", "unit": "u", "tasks": [{"key": "a", "title": "A", "model_tag": "low"}]}
+        body.update(over)
+        self.p.write("plan.json", json.dumps(body))
+        return self.echo("matt-flow", "plan", "plan.json")
+
+    def tasks(self) -> list[dict]:
+        return json.loads(self.echo("tasks", "list", "--json").stdout)
+
+    def show(self, tid) -> dict:
+        return json.loads(self.echo("tasks", "show", str(tid), "--json").stdout)
+
+    @tags("cpu-low", "disk-low")
+    def test_plan_and_task_keys_are_made_into_the_chain_and_its_tasks(self):
+        r = self.plan(exclusive=["db", "deploy"], tasks=[
+            {"key": "a", "title": "A", "model_tag": "low", "exclusive": ["schema", "seed"]},
+            {"key": "b", "title": "B", "model_tag": "low", "after": ["a"], "exclusive": "schema"}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        made = json.loads(r.stdout)
+        drafts = {t["id"]: t for t in self.tasks()}
+        for key, keys in (("a", ["schema", "seed"]), ("b", ["schema"])):
+            for part in ("work", "check", "tests"):
+                self.assertEqual(drafts[made["tasks"][key][part]]["fields"].get("exclusive"), keys, (key, part))
+        for key in ("end", "merge", "post_merge", "land"):
+            self.assertNotIn("exclusive", drafts[made[key]]["fields"])  # the plan's keys are the chain's, no field
+        chain = json.loads(self.echo("tasks", "chain", str(made["land"]), "exclusive", "--json").stdout)
+        self.assertEqual(chain["keys"], ["db", "deploy"])
+        r = self.echo("tasks", "release", str(made["land"]))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.show(made["tasks"]["a"]["work"])["exclusive"]["keys"],
+                         ["db", "deploy", "schema", "seed"])
+        self.assertEqual(self.show(made["tasks"]["b"]["work"])["exclusive"]["keys"], ["db", "deploy", "schema"])
+        self.assertEqual(self.show(made["land"])["exclusive"]["keys"], ["db", "deploy", "dev"])
+
+    @tags("cpu-low", "disk-low")
+    def test_a_single_key_on_the_plan_is_the_chain_s(self):
+        r = self.plan(exclusive="deploy")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        made = json.loads(r.stdout)
+        chain = json.loads(self.echo("tasks", "chain", str(made["land"]), "exclusive", "--json").stdout)
+        self.assertEqual(chain["keys"], ["deploy"])
+
+    @tags("cpu-low", "disk-low")
+    def test_a_bad_key_is_refused_before_any_draft(self):
+        for word in ("two words", "a,b"):
+            r = self.plan(exclusive=word)
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertIn("plan", r.stderr)
+            self.assertIn("exclusive", r.stderr)
+            self.assertIn("no spaces or commas", r.stderr)
+            r = self.plan(tasks=[{"key": "a", "title": "A", "model_tag": "low", "exclusive": word}])
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertIn("task 'a'", r.stderr)
+            self.assertIn("exclusive", r.stderr)
+            self.assertIn("no spaces or commas", r.stderr)
+            self.assertEqual(self.tasks(), [])  # nothing half made
 
 
 class OwnerCheckTests(TestCase):

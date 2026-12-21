@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from . import build, schema, units
+from . import build, schema, stores, units
 from .errors import EchoError
 
 
@@ -164,11 +164,20 @@ def write(doc: dict, root: Path) -> Path:
     if errs:
         raise EchoError("set document is not valid:\n  " + "\n  ".join(errs))
     path = root / "sets" / f"{set_hash(doc)}.json"
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-        tmp.replace(path)
+    if path.exists():
+        return path
+    data = (json.dumps(doc, indent=1, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        stores.write_atomic(path, data)
+    except PermissionError:
+        # Another process may have put the same set in place first: Windows refuses the replace of an existing
+        # file then (WinError 32); a set already holding our document is the one we meant to write.
+        try:
+            same = path.read_bytes() == data
+        except OSError:
+            same = False
+        if not same:
+            raise
     return path
 
 

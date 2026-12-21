@@ -195,3 +195,57 @@ class TempRootTests(TestCase):
             self.assertEqual(testkit.sweep_temp_dirs(base), 1)
         self.assertTrue(locked.exists())
         self.assertFalse(other.exists())
+
+    def test_temp_root_teardown_leaves_a_locked_root_for_the_sweep(self):
+        case = TestCase()
+        with mock.patch.object(testkit, "remove_tree", side_effect=PermissionError(13, "held by another process")):
+            root = case.temp_root()
+            case.doCleanups()
+        self.assertTrue(root.exists())
+        testkit.cleanup_temp_root(root)
+        self.assertFalse(root.exists())
+
+    def test_a_partially_deleted_legacy_root_is_removed_by_the_next_sweep(self):
+        base = self.temp_root()
+        legacy = base / "echo-tests-partial"
+        (legacy / "origin.git").mkdir(parents=True)
+        (legacy / "project").mkdir()
+        (legacy / "project" / "held.txt").write_text("x", encoding="utf-8")
+        old_time = self.old_time()
+        os.utime(legacy, (old_time, old_time))
+        real = testkit.remove_tree
+
+        def partial(path):
+            real(Path(path) / "origin.git")
+            raise PermissionError(13, "held by another process")
+
+        with mock.patch.object(testkit, "remove_tree", partial):
+            self.assertEqual(testkit.sweep_temp_dirs(base), 0)
+        claimed = list(base.glob(testkit.TEMP_PREFIX + "*"))
+        self.assertEqual(len(claimed), 1)
+        self.assertTrue((claimed[0] / "project").is_dir())
+        self.assertFalse((claimed[0] / "origin.git").exists())
+        self.assertEqual(testkit.sweep_temp_dirs(base), 1)
+        self.assertFalse(claimed[0].exists())
+
+    def test_a_failed_probe_of_a_legacy_root_does_not_stop_other_roots(self):
+        base = self.temp_root()
+        blocked = base / "echo-tests-blocked"
+        (blocked / "origin.git").mkdir(parents=True)
+        (blocked / "project").mkdir()
+        other = base / (testkit.TEMP_PREFIX + "other")
+        other.mkdir()
+        old_time = self.old_time()
+        for d in (blocked, other):
+            os.utime(d, (old_time, old_time))
+        real = Path.is_dir
+
+        def denied(self, *args, **kwargs):
+            if self == blocked / "origin.git":
+                raise PermissionError(13, "access denied")
+            return real(self, *args, **kwargs)
+
+        with mock.patch.object(Path, "is_dir", denied):
+            self.assertEqual(testkit.sweep_temp_dirs(base), 1)
+        self.assertTrue(blocked.exists())
+        self.assertFalse(other.exists())

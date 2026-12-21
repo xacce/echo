@@ -10,8 +10,7 @@ from collections import namedtuple
 from pathlib import Path
 from unittest import mock
 
-from echo.host import remove_tree
-from echo.testkit import module, temp_root
+from echo.testkit import cleanup_temp_root, module, temp_root
 from fixture import scripts_api
 
 
@@ -474,7 +473,7 @@ class BudgetRunTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.folder = temp_root()
-        cls.addClassCleanup(remove_tree, cls.folder)
+        cls.addClassCleanup(cleanup_temp_root, cls.folder)
         adapters = cls.folder
         (adapters / "sleeper.py").write_text(SLEEPER, encoding="utf-8")
         (adapters / "spawner.py").write_text(SPAWNER, encoding="utf-8")

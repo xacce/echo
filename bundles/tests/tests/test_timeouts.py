@@ -213,6 +213,15 @@ class TimeoutKillTests(unittest.TestCase):
         self.assertNotIn("fake:b", [t.id for t in got])  # its own bound needs another 2s setup
         self.assertEqual([t.id for t in got], ["fake:a", "fake:x", "fake:y", "fake:z"])
 
+    def test_pick_treats_each_exclusive_test_as_its_own_call(self):
+        tests = [engine.Test(f"fake:{tid}", "fake", "f", frozenset(), engine.Speed("fast", 0.1, 5), "G")
+                 for tid in "abc"]
+        tests.append(engine.Test("fake:d", "fake", "f", frozenset({"exclusive"}), engine.Speed("fast", 0.1, 5), "G"))
+        obs = {t.id: 0.1 + i * 0.1 for i, t in enumerate(tests)}
+        got = engine.pick(tests, obs, lambda t: 1.0, lambda t: 40.0 if t.group == "G" else 0.0, 50.0,
+                          random.Random(0), lambda t: 10.0)
+        self.assertEqual([t.id for t in got], ["fake:a", "fake:b", "fake:c"])  # d needs a second 40s call
+
     def test_fill_window_charges_setup_for_each_bound_call_of_the_picked_group(self):
         tests = [engine.Test(f"fake:{tid}", "fake", "f", frozenset(), engine.Speed("fast", 0.1, 5), "G")
                  for tid in "abc"]

@@ -1526,6 +1526,9 @@ def pick(pool: list[Test], actual: dict[str, float], cost, prep, left: float, rn
     FILL_MIN picked: the next pick is taken whether it fits or not (the window grows for it); group mates over the
     cap make up the minimum only when no other test is left."""
     resolve = bound or (lambda t: None)
+
+    def call_key(t: Test) -> tuple:
+        return ("test", t.id, resolve(t)) if "exclusive" in t.tags else ("group", t.group_id, resolve(t))
     order = sorted(pool, key=lambda t: (actual.get(t.id, 0.0), rng.random()))
     picked, seen, calls = [], set(), set()
     for first in order:
@@ -1536,14 +1539,14 @@ def pick(pool: list[Test], actual: dict[str, float], cost, prep, left: float, rn
         if need > left and len(picked) >= FILL_MIN:
             continue
         picked.append(first)
-        calls.add((first.group_id, resolve(first)))
+        calls.add(call_key(first))
         left -= need
         room = FILL_GROUP * max(left, 0.0)
         for t in order:
             if t.group_id != first.group_id or t.id in seen:
                 continue
             seen.add(t.id)
-            key = (t.group_id, resolve(t))
+            key = call_key(t)
             extra = prep(t) if key not in calls else 0.0
             if cost(t) + extra <= room:
                 picked.append(t)

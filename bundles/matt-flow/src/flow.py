@@ -1504,6 +1504,32 @@ def task_red(task: dict, work: dict, cwd: Path, base: str, ran: Ran, marked: set
 
 
 FILLER_FAILED = "failed: "  # a line of the filler's section: the full id follows
+FILLER_TIMEOUT = "timeout: "  # a line for a test stopped at its own bound (the full id, optional bound suffix)
+
+
+def filler_bad(lines: list[str]) -> dict[str, str]:
+    """The filler's finished bad tests for `judge`: a failure, or a timeout stopped at its own bound (kept with its
+    bound in Bad). A budget kill has no line and stays out."""
+    bad = {}
+    for line in lines:
+        if line.startswith(FILLER_FAILED):
+            bad[line[len(FILLER_FAILED):]] = "failed"
+            continue
+        if not line.startswith(FILLER_TIMEOUT):
+            continue
+        rest = line[len(FILLER_TIMEOUT):]
+        tid = filler_test_id("timeout", rest)
+        bound = None
+        marker = " (its bound "
+        if rest.endswith(")") and (i := rest.rfind(marker)) > 0:
+            text = rest[i + len(marker):-1]
+            if text.endswith(" s"):
+                try:
+                    bound = float(text[:-2])
+                except ValueError:
+                    pass
+        bad[tid] = Bad("timeout", bound) if bound is not None else "timeout"
+    return bad
 
 
 def task_tests_plain(task: dict, work: dict, cwd: Path, base: str, window: float, skip: list[str]) -> str | Arc:
@@ -1522,10 +1548,9 @@ def task_tests_plain(task: dict, work: dict, cwd: Path, base: str, window: float
     skip = skipped(task, cwd, base)  # with what the work's run judged just now
     rc, out = suite(cwd, "--task", *skip, base=base, budget=max(window, 1.0), never=(), fill=True, whole=True)
     found = filler_found(out)
-    failed = {line[len(FILLER_FAILED):]: "failed" for line in (found[1] if found else [])
-              if line.startswith(FILLER_FAILED)}
-    if failed:
-        return judge(task, work, cwd, base, failed, out[-TAIL:], own_run=False, lead=FILLER_RED)
+    bad = filler_bad(found[1] if found else [])
+    if bad:
+        return judge(task, work, cwd, base, bad, out[-TAIL:], own_run=False, lead=FILLER_RED)
     return ""
 
 

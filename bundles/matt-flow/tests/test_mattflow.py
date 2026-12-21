@@ -1691,6 +1691,16 @@ class TimeoutWordsTests(TestCase):
         self.assertEqual(flow.said(bad["py:a"]), "timed out at its bound 2s")
         self.assertIn("- py:a: timed out at its bound 2s\n", flow.named(bad))
 
+    def test_filler_bad_keeps_a_hard_timeout_with_its_full_id_and_bound(self):
+        flow = load_flow()
+        bad = flow.filler_bad(["failed: py:case two", "timeout: py:case one (its bound 2 s)",
+                               "timeout: py:plain"])
+        self.assertEqual(list(bad), ["py:case two", "py:case one", "py:plain"])
+        self.assertEqual(flow.said(bad["py:case two"]), "failed")
+        self.assertEqual(flow.said(bad["py:case one"]), "timed out at its bound 2s")
+        self.assertEqual(bad["py:plain"], "timeout")
+        self.assertIsNone(getattr(bad["py:plain"], "bound", None))
+
 
 class BringChainTests(TestCase):
     """The chain's branch merged into a work's branch before its tests, in a real folder."""

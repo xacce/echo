@@ -706,9 +706,12 @@ class Runner:
         self.retries.pop(tid, None)
         # Keep exclusion keys held from the session through the finish; it starts pending and becomes running only
         # when a place and its chain's set allow.
-        mark = {"finish": "pending", "finish_started": now()} if self.step_of(task) else {}
-        self.runs.end_run(rid, "ended", code, **mark, **cols)
-        self.start_finish(task, rid, code)
+        if self.step_of(task):
+            self.runs.end_run(rid, "ended", code, finish="pending", finish_started=now(), **cols)
+            self.mark_pending(rid, tid, code)
+        else:
+            self.runs.end_run(rid, "ended", code, **cols)
+            self.start_finish(task, rid, code)
 
     def restore_wait(self, run: dict, prepared: dict | None = None) -> None:
         tid = run["task"]
@@ -900,7 +903,7 @@ class Runner:
                                             f"log_days): its finish cannot run; look at it and move it by hand")
                         continue
                     self.event("recover-handin", t["id"], run["id"])
-                    self.start_finish(t, run["id"], run["code"])
+                    self.mark_pending(run["id"], t["id"], run["code"])
                 continue
             last = self.runs.last_run(t["id"])
             if last and last["state"] in CLIENT_WAITS:

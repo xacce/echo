@@ -1,7 +1,7 @@
 {
  "name": "tests",
  "description": "Tests by tag and measured speed, run in borrowed slots within a budget; the journal proves the code at HEAD passed them; the owner catalog says whose a test is; a PR needs its task's tests passed.",
- "api": 6,
+ "api": 7,
  "requires": {"catalog": ">=1", "pr": ">=1", "problems": ">=1", "slots": ">=1", "tasks": ">=2", "versions": ">=1"},
  "exports": {"modules": ["machine_load", "engine"]},
  "commands": {"list": "cli:list_", "groups": "cli:groups_", "run": "cli:run_", "check": "cli:check_",
@@ -30,6 +30,9 @@
               "parallel": {"type": "integer", "minimum": 0, "default": 4, "description": "slots a long run borrows at most (0: none)"},
               "test_deep_performance": {"type": "boolean", "default": false, "description": "speeds judge and select tests: too-slow, selection by speed, draft tasks to make a test faster, load accounting (off, the default: a speed is only measured and shown)"},
               "test_timeout": {"type": "number", "minimum": 0, "default": 300, "description": "seconds one test may run before it is stopped as timeout (0: no bound)"},
+              "test_timeouts": {"type": "object", "default": {}, "additionalProperties": {"type": "number", "minimum": 0},
+                                "propertyNames": {"type": "string", "minLength": 1},
+                                "description": "chosen tests' own hang bound in seconds: {test id or fnmatch glob of ids: seconds}; a test matching none keeps test_timeout; when several match the most specific wins (an exact id over a glob, among globs the longest pattern); 0: no bound for those tests"},
               "ignore": {"type": "array", "items": {"type": "string"}, "default": ["*.md", "_echo/*"],
                          "description": "globs of files whose change keeps a run's proof (the code is the same)"}
              }},

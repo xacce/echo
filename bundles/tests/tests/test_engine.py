@@ -36,7 +36,7 @@ class GroupTests(unittest.TestCase):
                                      actuality=types.SimpleNamespace(of=lambda branch: {}))
         run = types.SimpleNamespace(limits=engine.LIMITS, over=threading.Event(), parallel=parallel, clock=None,
                                     cap=1.0, left=lambda: None, finish=lambda: None, unordered=set(), deep=True,
-                                    timeout=0.0,
+                                    timeout=0.0, timeouts={}, bound=lambda t: 0.0, own_bound=lambda tid: None,
                                     call=lambda folder, adapter, ts, slots=0: ({t.id: {"result": "passed"} for t in ts}, {}))
         return runs, run
 
@@ -102,12 +102,17 @@ class GroupTests(unittest.TestCase):
         walls: dict = {}
         engine.add_walls(walls, {"fake:G": {"seconds": 5.0, "setup": 4.0}})  # the shared call
         engine.add_walls(walls, {"fake:G": {"seconds": 20.0, "setup": 19.0}})  # the exclusive test's call
-        self.assertEqual(walls["fake:G"], {"seconds": 25.0, "setup": 23.0})
+        self.assertEqual(walls["fake:G"], {"seconds": 25.0, "setup": 23.0, "setups": [4.0, 19.0],
+                                           "calls": [{"wall": 5.0, "tests": None, "setup": 4.0},
+                                                     {"wall": 20.0, "tests": None, "setup": 19.0}]})
         results = {"fake:a": {"result": "passed", "seconds": 0.5}, "fake:b": {"result": "passed", "seconds": 0.5}}
         (cost,) = engine.group_costs(results, tests, walls)
         self.assertEqual((cost["wall"], cost["tests"], cost["setup"]), (25.0, 1.0, 23.0))
         engine.add_walls(walls, {"fake:G": {"seconds": 1.0, "setup": None}})  # a call that does not tell its setup
-        self.assertEqual(walls["fake:G"], {"seconds": 26.0, "setup": 23.0})
+        self.assertEqual(walls["fake:G"], {"seconds": 26.0, "setup": 23.0, "setups": [4.0, 19.0],
+                                           "calls": [{"wall": 5.0, "tests": None, "setup": 4.0},
+                                                     {"wall": 20.0, "tests": None, "setup": 19.0},
+                                                     {"wall": 1.0, "tests": None, "setup": None}]})
 
     def test_a_group_with_a_test_that_did_not_pass_has_no_cost(self):
         tests = [make("a", "G"), make("b", "G"), make("c", "H"), make("d", "I")]
@@ -207,7 +212,8 @@ class GroupTests(unittest.TestCase):
     def test_the_filler_window_also_keeps_the_smaller_parallel_cap(self):
         todo = [make(f"s{i}", f"G{i}") for i in range(40)]
 
-        def window_factory(_budget, limits, cap=1.0, clock=None, parallel=None, deep=True, timeout=0.0):
+        def window_factory(_budget, limits, cap=1.0, clock=None, parallel=None, deep=True, timeout=0.0,
+                           timeouts=None):
             _, window = self.fake_run(parallel)
             window.limits, window.cap = limits, cap
             return window

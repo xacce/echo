@@ -364,7 +364,8 @@ def ask(api, commit: str, tests: list[str], explicit: bool = False, background: 
         n = last_id(api) + 1
         req = {"id": n, "key": key, **wanted, "build": str(api.set.path), "tests_api": tests_api, "state": "queued",
                "made": now(), "tries": 0, "slot": None, "path": None, "reservation": None, "cleanup": None,
-               "started": None, "ended": None, "results": {}, "error": None, "waits": None, "log": None}
+               "started": None, "ended": None, "results": {}, "bounds": {}, "error": None, "waits": None,
+               "log": None}
         if key is not None:
             # first: a stop before the request leaves a key to nothing, which the next ask overwrites
             store(api).write(key_file(key), json.dumps({"key": key, "id": n}))
@@ -1018,8 +1019,9 @@ EXPLICIT_REPORT = 1  # the completed report version an explicit executor stamps 
 EXPLICIT_BUDGET = 300.0  # default wall seconds a fresh explicit run gets (setting explicit_budget)
 
 
-def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dict:
-    """{ID: result} from the run's JSON report: each requested test's own result. `missing` only for a discovery miss
+def explicit_results(tests: list[str], code: int, out: str, report: Path, bounds: dict | None = None) -> dict:
+    """{ID: result} from the run's JSON report: each requested test's own result; bounds (given): {ID: seconds} of
+    the applied test_timeouts override for each timeout that had one. `missing` only for a discovery miss
     (`listed: false`); a listed test the adapter omitted is `incomplete`, and so is a timeout of the run's budget (the
     report says `started`, true or false: killed by the budget, or never started; its own bound, test_timeout, says
     neither): the budget says nothing of the test. An unknown value is `unknown`. Exit 3 (budget) is accepted only with
@@ -1041,6 +1043,10 @@ def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dic
             out_map[t], cut = "incomplete", True
         elif res == "timeout":
             out_map[t] = "timeout"
+            if bounds is not None and isinstance(r, dict):
+                b = r.get("bound")
+                if isinstance(b, (int, float)) and not isinstance(b, bool):
+                    bounds[t] = float(b)
         elif res in OUTCOMES:
             out_map[t] = res
         elif res == "missing" and isinstance(r, dict) and r.get("listed") is False:
@@ -1125,8 +1131,8 @@ def drop_rows(api, n: int) -> None:
         rows_file(api, n).unlink(missing_ok=True)
 
 
-def run_tests(api, req: dict, n: int, env: dict, log: Path) -> dict:
-    """A request's `tests run` in its slot: {ID: result}."""
+def run_tests(api, req: dict, n: int, env: dict, log: Path, bounds: dict | None = None) -> dict:
+    """A request's `tests run` in its slot: {ID: result}; bounds (given): the applied timeout bounds of the report."""
     explicit = bool(req.get("explicit"))
     new_tests = int(req.get("tests_api") or 0) >= 3
     if explicit and not new_tests:
@@ -1146,7 +1152,7 @@ def run_tests(api, req: dict, n: int, env: dict, log: Path) -> dict:
                     errors="replace")
         out = r.stdout + r.stderr
         log.write_text(out, encoding="utf-8")
-        return (explicit_results(req["tests"], r.returncode, out, report) if explicit
+        return (explicit_results(req["tests"], r.returncode, out, report, bounds) if explicit
                 else results_of(req["tests"], r.returncode, out))
 
 
@@ -1160,7 +1166,7 @@ def execute(api, n: int) -> int:
             req["state"] = "running"
         slot, reservation = req["slot"], req.get("reservation")
         log = store(api).path / f"{n}.log"
-        error, results, cleanup = None, {}, None
+        error, results, bounds, cleanup = None, {}, {}, None
         explicit, listing = bool(req.get("explicit")), bool(req.get("list"))
         listed = None
         try:
@@ -1168,7 +1174,7 @@ def execute(api, n: int) -> int:
             if listing:
                 listed = list_rows(api, req, n, env, log)
             else:
-                results = run_tests(api, req, n, env, log)
+                results = run_tests(api, req, n, env, log, bounds=bounds)
         except echo_api.EchoError as e:
             error = str(e)
         finally:
@@ -1177,7 +1183,8 @@ def execute(api, n: int) -> int:
         with changing(api, n) as req:
             if req is not None:
                 req.update(state="done", ended=now(), slot=None, path=None, reservation=None,
-                           cleanup=cleanup or req.get("cleanup"), results=results, error=error, log=str(log))
+                           cleanup=cleanup or req.get("cleanup"), results=results, bounds=bounds, error=error,
+                           log=str(log))
                 if explicit and error is None:
                     req["report_version"] = EXPLICIT_REPORT  # proof the new executor ran it explicitly
                 if listing and error is None:

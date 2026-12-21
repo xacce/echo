@@ -899,7 +899,8 @@ class ArcTests(TestCase):
 
     def test_a_request_that_keeps_failing_is_asked_again_a_bounded_number_of_times(self):
         """A run that cannot run at the commit (its listing broke there) never loops: REQUESTS requests, then the
-        explicit task hands the failed comparison to its callback, any other task is blocked."""
+        explicit task hands the failed comparison to its callback, any other task is blocked and, opened again,
+        starts a new series."""
         for explicit, n in ((True, 0), (False, arc_.REQUESTS)):
             tid = self.add_task(explicit=explicit)
             for i in range(1, arc_.REQUESTS + 1):
@@ -918,7 +919,13 @@ class ArcTests(TestCase):
             else:
                 self.assertEqual(t["status"], "blocked")
                 self.assertIn("discovery broke", self.blocked_reason(tid))
-        self.assertEqual(len(arc_.numbers(self.api)), 2 * arc_.REQUESTS)
+                self.assertNotIn("request", t["fields"])
+                self.assertNotIn("errors", t["fields"])
+                self.echo("tasks", "move", str(tid), "work")  # opened again once the cause is fixed: a new series
+                self.step("prepare", tid)
+                self.assertEqual(self.task(tid)["fields"]["request"], n + arc_.REQUESTS + 1)
+                self.assertNotIn("errors", self.task(tid)["fields"])
+        self.assertEqual(len(arc_.numbers(self.api)), 2 * arc_.REQUESTS + 1)
 
     def blocked_reason(self, tid: int) -> str:
         events = json.loads(self.echo("tasks", "log", str(tid), "--json"))

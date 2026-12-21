@@ -1076,11 +1076,16 @@ def without(out: str, ids) -> str:
 
 def chain_owners(work: dict, cwd: Path) -> dict[str, int]:
     """The tests the tasks of the work's chain own, by the owner catalog on its branch (`tests owners --chain`):
-    {id: task}."""
+    {id: task}. A test two tasks hold (both bound it) is the work's when the work is one of them, else the earliest
+    task's: the work's own red never passes for another's."""
     r = tests_cli("owners", "--chain", work["fields"]["chain"], "--json", cwd=cwd, check=False)
     if r.returncode:
         raise FlowError("`tests owners --chain` failed: " + (r.stdout + r.stderr).strip()[-TAIL:])
-    return {row["id"]: row["task"] for row in json.loads(r.stdout or "[]") if row.get("task") is not None}
+    held: dict[str, set[int]] = {}
+    for row in json.loads(r.stdout or "[]"):
+        if row.get("task") is not None:
+            held.setdefault(row["id"], set()).add(int(row["task"]))
+    return {t: work["id"] if work["id"] in by else min(by) for t, by in held.items()}
 
 
 def start_commit(cwd: Path, base: str) -> str:
@@ -1145,9 +1150,10 @@ def not_the_work_s(task: dict | None, work: dict, start: str, theirs: dict[str, 
 
 def at_commit(cwd: Path, commit: str, ids: list[str]) -> dict[str, str] | str:
     """No ARC unit: `ids` run here, in the work's slot, at `commit`, the slot's branch checked out again after (a
-    failure to do that is the flow's error: the slot must hold the work's branch). Each test's own outcome comes from
-    the run's report (`at_start`); an id the commit does not list is `missing` there and the others run all the same
-    (--allow-missing). -> {id: result there}, or why none could run there."""
+    failure to do that is the flow's error: the slot must hold the work's branch). They run afresh (--force: a pass
+    the journal holds for that code, from when their owner merged, says nothing of now). Each test's own outcome comes
+    from the run's report (`at_start`); an id the commit does not list is `missing` there and the others run all the
+    same (--allow-missing). -> {id: result there}, or why none could run there."""
     if dirty(cwd):
         return "the slot has uncommitted changes"
     branch = git("symbolic-ref", "-q", "--short", "HEAD", cwd=cwd, check=False)
@@ -1158,7 +1164,7 @@ def at_commit(cwd: Path, commit: str, ids: list[str]) -> dict[str, str] | str:
     if r.returncode:
         return f"git checkout {commit[:10]} failed: {(r.stderr or r.stdout).strip()[-300:]}"
     try:
-        ran = reported(cwd, "--allow-missing", *by_id(ids), never=())
+        ran = reported(cwd, "--force", "--allow-missing", *by_id(ids), never=())
     finally:
         git("checkout", "-q", branch, cwd=cwd)
     if not ran.report:
@@ -1239,30 +1245,35 @@ def finished(ran: Ran, ids=None) -> dict[str, dict]:
 
 
 def task_over(work: dict, cwd: Path, base: str, ran: Ran, budget: float, marked: set[str]) -> tuple[Ran, str]:
-    """The work's run (`--task`) spent its budget. Whatever finished in it is judged all the same, in this round.
-    A test of another task of the chain that went bad or was cut (a hang, a slow one) may have taken the time: then
-    the work's own tests run alone within the budget, and the chain's ones the budget cut run alone, bounded by
-    test_timeout only; their results join the first run's finished ones. The work's own tests over the budget (none
-    such test, or over again alone): the budget failure is the work's, its finished results go with it. Each run
-    again must report every test it ran (`complete`). -> (the run to judge, the budget failure or "")."""
+    """The work's run (`--task`) spent its budget. Whatever finished in it is judged all the same, in this round: a
+    test that completed bad there stays bad, whatever a run again says. A test of another task of the chain that went
+    bad or was cut (a hang, a slow one) may have taken the time: then the work's own tests that ran in this round
+    (not the cached ones: they took no time) run again alone and afresh (--force: a pass of this round must not be
+    taken from the journal) within the budget, which says whether they fit it and fills in the ones the budget cut;
+    the chain's ones the budget cut run alone, bounded by test_timeout only. The work's own tests over the budget
+    (none such test, or over again alone): the budget failure is the work's, the round's finished results go with
+    it. Each run again must report every test it ran (`complete`). -> (the run to judge, the budget failure or
+    "")."""
     owners = chain_owners(work, cwd)
     own = [t for t in ran.report if owners.get(t, work["id"]) == work["id"]]
     others = [t for t in ran.report if t not in own]
     bad = bad_of(ran, marked)
+    stays = {t: ran.report[t] for t in bad}  # completed bad in this round: no run again clears them
     if not any(t in bad or cut(ran.report[t]) for t in others):
         return Ran(1, ran.out, finished(ran)), budget_failure(budget)
-    alone = complete(reported(cwd, *by_id(own), budget=budget, never=()), own,
-                     "your task's tests run again alone") if own else Ran(0, "", {})
+    spent = [t for t in own if not ran.report[t].get("cached")]
+    alone = complete(reported(cwd, "--force", *by_id(spent), budget=budget, never=()), spent,
+                     "your task's tests run again alone") if spent else Ran(0, "", {})
     out = ran.out[-TAIL:] + "\n\nover the budget: your task's tests ran again alone within it:\n" + alone.out.strip()
     if alone.rc == OVER:
-        return Ran(1, out, {**finished(ran), **finished(alone)}), budget_failure(budget)
+        return Ran(1, out, {**finished(ran), **finished(alone), **stays}), budget_failure(budget)
     unfinished = [t for t in others if cut(ran.report[t])]
     again = complete(reported(cwd, *by_id(unfinished), never=()), unfinished,
                      "the chain's tests the budget cut, run again alone") if unfinished else Ran(0, "", {})
     if unfinished:
         out += ("\n\nand those of other tasks of the chain the budget cut alone, bounded by test_timeout only:\n"
                 + again.out.strip())
-    together = Ran(0, "", {**finished(ran), **alone.report, **again.report})
+    together = Ran(0, "", {**finished(ran), **alone.report, **again.report, **stays})
     return Ran(1 if bad_of(together, marked) else 0, out, together.report), ""
 
 

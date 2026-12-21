@@ -1200,11 +1200,15 @@ class ChainRedTests(TestCase):
         """The work's run went over the budget with a sibling's test hung at test_timeout and another cut: the work's
         own run again alone within the budget, the cut sibling alone with no budget, then judged as one run."""
         self.flow.deep = lambda: True
+        own_c = "py:own.T.test_c"
+        self.owners[own_c] = 7
         self.reports = [{self.OWN: {"result": "timeout", "started": True}, self.SIB: {"result": "timeout"},
-                         self.SIB2: {"result": "timeout", "started": True}},
+                         self.SIB2: {"result": "timeout", "started": True}, own_c: {"result": "passed", "cached": True}},
                         {self.OWN: {"result": "passed"}}, {self.SIB2: {"result": "passed"}}, {}]
         self.step(self.flow.OVER, 0, 0, 0)
-        self.assertEqual([s for s, _ in self.suites[:3]], [("--task",), ("--id", self.OWN), ("--id", self.SIB2)])
+        # the cached own test took no time: not run again; the one the budget cut runs afresh
+        self.assertEqual([s for s, _ in self.suites[:3]],
+                         [("--task",), ("--force", "--id", self.OWN), ("--id", self.SIB2)])
         self.assertEqual(self.suites[1][1]["budget"], 300.0)
         self.assertNotIn("budget", self.suites[2][1])  # bounded by test_timeout only
         self.assertEqual(self.checked, [("5tart0000000", [self.SIB])])
@@ -1232,6 +1236,44 @@ class ChainRedTests(TestCase):
         self.step(self.flow.OVER)  # no sibling bad or cut: the budget is the work's, nothing runs again
         self.assertEqual(len(self.suites), 1)
         self.assertIn("took over 300s of budget together", self.backs[0][1])
+
+    def test_deep_a_completed_own_failure_stays_whatever_its_run_again_says(self):
+        """The work's own test timed out at test_timeout in the round, a sibling was cut: both pass run again alone;
+        the own one goes back all the same (a completed failure of the round is no pass for a run again)."""
+        self.flow.deep = lambda: True
+        self.reports = [{self.OWN: {"result": "timeout"}, self.SIB2: {"result": "timeout", "started": True}},
+                        {self.OWN: {"result": "passed"}}, {self.SIB2: {"result": "passed"}}]
+        self.step(self.flow.OVER, 0, 0)
+        ((_, failed),) = self.backs
+        self.assertTrue(failed.startswith("The tests of your task fail. "), failed)
+        self.assertIn(f"- {self.OWN}: timed out at test_timeout 300s\n", failed)
+        self.assertEqual((self.checked, self.prs), ([], []))
+
+    def test_deep_the_own_tests_that_spent_the_budget_run_again_afresh_and_over_it_alone_is_the_work_s(self):
+        """A pass of the round is in the journal: run again without --force it would be taken from there and only the
+        rest measured against a fresh budget. Every own test that ran in the round runs again, afresh."""
+        self.flow.deep = lambda: True
+        own_b = "py:own.T.test_b"
+        self.owners[own_b] = 7
+        self.reports = [{self.OWN: {"result": "passed"}, own_b: {"result": "timeout", "started": True},
+                         self.SIB2: {"result": "timeout", "started": False}},
+                        {self.OWN: {"result": "passed"}, own_b: {"result": "timeout", "started": True}}]
+        self.step(self.flow.OVER, self.flow.OVER)
+        self.assertEqual(self.suites[1][0], ("--force", "--id", self.OWN, "--id", own_b))
+        ((_, failed),) = self.backs
+        self.assertTrue(failed.startswith("The tests of your task took over 300s of budget together"), failed)
+        self.assertEqual((self.checked, self.prs), ([], []))
+
+    def test_a_test_two_tasks_hold_is_the_work_s_when_it_is_one_of_them(self):
+        """bind gives a test to two tasks of the chain: the owner catalog lists both, by task number. The work's own
+        record wins (its red never passes for another's); held by others only, the earliest one's."""
+        flow = load_flow()
+        rows = [{"id": "py:a.T.x", "task": 7}, {"id": "py:a.T.x", "task": 11}, {"id": "py:a.T.y", "task": 11},
+                {"id": "py:a.T.y", "task": 12}, {"id": "py:a.T.z", "task": None}]
+        flow.tests_cli = lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(rows), "")
+        work = {"id": 7, "fields": {"chain": "chain/x"}}
+        self.assertEqual(flow.chain_owners(work, Path("slot")), {"py:a.T.x": 7, "py:a.T.y": 11})
+        self.assertEqual(flow.chain_owners({**work, "id": 12}, Path("slot")), {"py:a.T.x": 7, "py:a.T.y": 12})
 
     def test_deep_a_run_again_that_reports_nothing_is_the_flow_s_error_never_a_pass(self):
         self.flow.deep = lambda: True
@@ -1295,7 +1337,8 @@ class AtCommitTests(TestCase):
                                "py:a.T.s": "skipped", "py:a.T.cut": "incomplete", "py:a.T.lost": "incomplete",
                                "py:a.T.none": "no result"})
         (seen,) = self.seen
-        self.assertEqual(seen, ("old\n", ("--allow-missing", *[a for i in ids for a in ("--id", i)])))
+        # afresh: a pass the journal holds for that code (from when the owner merged) says nothing of now
+        self.assertEqual(seen, ("old\n", ("--force", "--allow-missing", *[a for i in ids for a in ("--id", i)])))
         self.assertEqual((self.head(), (self.repo / "a.py").read_text(encoding="utf-8")), ("task/7", "new\n"))
 
     def test_a_run_without_a_report_could_not_check(self):

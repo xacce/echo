@@ -63,8 +63,9 @@ commit that is none answer `block`. A request that ended with an error is asked 
 finish hands the results to the callback, JSON {task, request} on stdin: it passes, its output and the summary are the
 task's result and the task is done; it fails, the task is blocked. The last request still has an error: an explicit
 task hands it to the callback all the same (`error` set, no results: the comparison failed, every test unchecked, the
-callback says so and goes on); any other task is blocked (the callback is not called then). Opened again after it was
-blocked, the task queues a new request."""
+callback says so and goes on); any other task is blocked (the callback is not called then). Blocked on a request that
+ended with an error, the task forgets it (fields `request`, `errors`): opened again, it starts a new series of requests;
+blocked on its callback, opened again it hands the same request to the callback again."""
 import contextlib
 import hashlib
 import io
@@ -854,6 +855,9 @@ def finish(api, task: dict) -> None:
         if r.returncode != 0:
             raise ArcError(f"{summary(req)}; the callback {' '.join(cb[:2])} failed: {out[-TAIL:]}")
     except ArcError as e:
+        if req is not None and req.get("error"):  # the series of requests is over: a reopened task asks afresh
+            for key in ("request", "errors"):
+                tasks(api, "field", tid, key, "--remove")
         tasks(api, "move", tid, "blocked", "--reason", str(e)[-500:])
         return
     tasks(api, "section", tid, "result", "-", input=summary(req) + (f"\n\n{out}" if out else ""))

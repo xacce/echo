@@ -54,7 +54,9 @@ missing) has that result, every other one passed; a run that fails naming none o
 slot is freed at the end, only while it still holds the request's reservation.
 
 Task type `arc` (agent tag arc): fields `tests` (ids), `commit`, `callback` (a command `[unit, command,
-args...]`). Its prepare queues the request (field `request`; a foreground one) and answers `wait` while it is not done; bad fields or a
+args...]`), `explicit` (optional, true: the request is explicit with the budget auto, every test's own outcome from
+the run's report; matt-flow:arc's answer says `explicit` where the unit takes it). Its prepare queues the request
+(field `request`; a foreground one) and answers `wait` while it is not done; bad fields or a
 commit that is none answer `block`. Then a script agent runs (`arc show N`: the request into the run's log) and the
 finish hands the results to the callback, JSON {task, request} on stdin: it passes, its output and the summary are the
 task's result and the task is done; it fails, or the request has an error, the task is blocked (the callback is not
@@ -772,8 +774,9 @@ def execute(api, n: int) -> int:
 # --- the task type ---
 
 def provide(api, payload) -> dict:
-    """matt-flow:arc: arc is matt-flow's ARC unit, its tasks of type arc."""
-    return {"type": TYPE}
+    """matt-flow:arc: arc is matt-flow's ARC unit, its tasks of type arc; explicit: an arc task takes the field
+    explicit (each test's outcome from the run's report, never passed by silence)."""
+    return {"type": TYPE, "explicit": True}
 
 
 
@@ -803,7 +806,8 @@ def prepare(api, task: dict) -> dict:
     if req is None or req.get("error"):
         try:
             tests, commit, _ = checked(f)
-            n = request(api, commit, tests)
+            explicit = f.get("explicit") is True
+            n = request(api, commit, tests, explicit=explicit, budget=AUTO if explicit else None)
         except ArcError as e:
             return {"block": str(e)}
         tasks(api, "field", tid, "request", str(n))

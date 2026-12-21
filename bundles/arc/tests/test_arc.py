@@ -862,6 +862,15 @@ class ArcTests(TestCase):
         self.assertIn("2 passed, 0 failed", got["input"])
         self.assertEqual(len(arc_.numbers(self.api)), 1)
 
+    def test_an_explicit_task_queues_an_explicit_request_sized_by_its_tests(self):
+        tid = self.add_task(explicit=True)
+        self.assertEqual(self.step("prepare", tid), {"wait": "ARC request 1 queued"})
+        self.assertEqual((self.req(1)["explicit"], self.req(1)["budget"]), (True, arc_.AUTO))
+        self.assertEqual(arc_.provide(self.api, {}), {"type": "arc", "explicit": True})  # matt-flow:arc says so
+        tid = self.add_task()  # without the field: an ordinary request, as before
+        self.step("prepare", tid)
+        self.assertEqual((self.req(2)["explicit"], self.req(2)["budget"]), (False, None))
+
     def test_arc_is_matt_flow_s_arc_unit_and_its_request_is_what_arc_result_reads(self):
         flow = module("matt-flow.flow")
         flow.bind(self.p.api("matt-flow"))

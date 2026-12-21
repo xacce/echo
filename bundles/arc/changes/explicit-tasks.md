@@ -1,0 +1,2 @@
+bump: minor
+An arc task takes the field `explicit` (true): its prepare queues an explicit request with the budget auto, so each test's outcome comes from the run's report (skipped, missing, incomplete never passed) and ids the commit does not list are `missing` instead of failing the whole run. matt-flow:arc answers `{"type": "arc", "explicit": true}` so its caller knows the field is taken; a task without it queues an ordinary request, as before.

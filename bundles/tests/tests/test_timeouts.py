@@ -1,9 +1,16 @@
 """Per-test hang bounds (setting test_timeouts): matching, splitting adapter calls by bound, list, reporting and
 auto-budget sizing."""
 import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
 
-from echo.testkit import TestCase
-from fixture import TestsProject, logged
+from echo.testkit import TestCase, module
+from fixture import TestsProject, logged, scripts_api
+
+engine = module("tests.engine")
 
 
 class TimeoutTests(TestsProject, TestCase):
@@ -36,11 +43,32 @@ class TimeoutTests(TestsProject, TestCase):
         self.assertEqual(got, {"b1": "300", "t1": "1800", "t2": "1200", "t3": "600", "s1": "0", "s2": "0"})
         self.assertTrue(any(call[1:] == ["s1", "s2"] for call in calls), calls)
 
+    def test_a_test_with_its_own_bound_and_a_common_one_of_a_group_run_in_two_calls(self):
+        self.local(configure={"tests": {"test_timeouts": {"fake:t1": 50}}})
+        self.commit("more.fake", "t1 group=G\nt2 group=G\n")
+        log = self.tmp / "timeouts.log"
+        r = self.run_tests("run", FAKE_TIMEOUT_LOG=str(log))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = [line.split() for line in logged(log)]
+        t1 = [call for call in calls if "t1" in call[1:]]
+        t2 = [call for call in calls if "t2" in call[1:]]
+        self.assertEqual((len(t1), t1[0][0], len(t2), t2[0][0]), (1, "50", 1, "300"))
+        self.assertNotIn("t2", t1[0][1:])
+        self.assertNotIn("t1", t2[0][1:])
+
+    def test_without_test_timeouts_calls_are_as_before(self):
+        self.commit("more.fake", "t1\nt2 exclusive\nt3\n")
+        log = self.tmp / "timeouts.log"
+        r = self.run_tests("run", FAKE_TIMEOUT_LOG=str(log))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([line.split() for line in logged(log)],
+                         [["300", "b1", "t1", "t3"], ["300", "t2"]])
+
     def test_list_shows_a_tests_own_bound(self):
         self.local(configure={"tests": {"test_timeouts": {"fake:t1": 1800, "fake:t*": 900}}})
         self.commit("more.fake", "t1\nt2\n")
         text = self.run_tests("list").stdout
-        by_id = {line.split()[0]: line for line in text.splitlines() if line and not line.startswith(("1 ", "4 "))}
+        by_id = {line.split()[0]: line for line in text.splitlines() if line}
         self.assertIn("its bound 1800 s", by_id["fake:t1"])
         self.assertIn("its bound 900 s", by_id["fake:t2"])
         self.assertNotIn("its bound", by_id["fake:b1"])
@@ -62,9 +90,30 @@ class TimeoutTests(TestsProject, TestCase):
         self.assertEqual(check.returncode, 1)
         self.assertIn("fake:t1: timeout (its bound 1800 s)", check.stdout)
 
-    def test_auto_budget_uses_a_tests_own_bound_when_deep_performance_is_off(self):
-        self.local(configure={"tests": {"test_deep_performance": False, "test_timeouts": {"fake:t1": 1800}}})
-        self.commit("more.fake", "t1\nt2\n")
-        r = self.run_tests("run", "--id", "fake:t1", "--id", "fake:t2", "--budget", "auto")
+    def test_auto_budget_uses_and_sums_tests_own_bounds_when_deep_performance_is_off(self):
+        self.local(configure={"tests": {
+            "test_deep_performance": False,
+            "test_timeouts": {"fake:t1": 1800, "fake:t2": 900},
+        }})
+        self.commit("more.fake", "t1\nt2\nt3\n")
+        r = self.run_tests("run", "--id", "fake:t1", "--id", "fake:t2", "--id", "fake:t3", "--budget", "auto")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("budget auto: 2160s", r.stdout)  # 1800 + 300 + 60
+        self.assertIn("budget auto: 3060s", r.stdout)  # 1800 + 900 + 300 + 60
+
+
+class TimeoutKillTests(unittest.TestCase):
+    tags = ("cpu-low",)
+
+    def test_the_outer_kill_follows_the_calls_bound(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "slow.py").write_text("import time\ntime.sleep(2)\n", encoding="utf-8")
+            t = engine.Test("slow:a", "slow", "f.slow", frozenset())
+            slow = engine.Adapter("slow", "local", "slow", "local:slow")
+            started = time.monotonic()
+            with mock.patch.multiple(engine, API=scripts_api(root), KNOWN={"slow": slow}, RUN_MARGIN=0.05):
+                results, _ = engine.Run(None, dict(engine.LIMITS), timeout=300.0,
+                                        timeouts={"slow:a": 0.2}).call(root, "slow", [t])
+            elapsed = time.monotonic() - started
+        self.assertEqual((results[t.id]["result"], results[t.id]["hard"]), ("timeout", True))
+        self.assertLess(elapsed, 1.5)  # the call's own bound (0.2 + 0.05), not test_timeout 300 + margin

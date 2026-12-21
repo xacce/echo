@@ -38,6 +38,12 @@ Priority (optional, an integer from -10 to 10, default 0; the runner takes a hig
 the plan (`{..., "priority": 1}`) is for every task without its own; a task's own (`"priority": 3`) is for its work,
 tests and owner-check tasks; the chain-end, merge-dev, post-merge-tests and land tasks take the highest of them all,
 so an urgent chain does not wait at the finish.
+Exclusion keys (optional, the tasks unit's: never run together): "exclusive" of the plan (`{..., "exclusive": ["db"]}`)
+is a key or a list of keys the chain holds from the first start of one of its tasks until the land task is done or
+dropped; a task's own (`"exclusive": ["schema"]`) goes into the field `exclusive` of its work, tests and owner-check
+tasks, which hand the keys over to each other with no gap (and on to the next plan task with the same key that comes
+`after` it). Nothing else holding one of those keys runs at the same time. A key with spaces, commas or a NUL
+character is refused before any task is made.
 
 Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -208,6 +214,7 @@ from typing import NamedTuple
 
 from echo_ext.pr import branches, gh as prgh, pr
 from echo_ext.slots import slots, state
+from echo_ext.tasks.exclusion import keys_of, keys_problem
 from echo_ext.tasks.runs import Runs
 from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, Workflow, priority_problem, selection
 from echo_ext.tests import engine as tests_engine
@@ -368,6 +375,20 @@ def plan_priority(item: dict, what: str, default: int = 0) -> int:
     return item["priority"]
 
 
+def plan_keys(item: dict, what: str) -> list[str]:
+    """The exclusion keys a plan file gives `item` (a task or the plan): a key or a list of keys; refused when bad."""
+    if "exclusive" not in item:
+        return []
+    problem = keys_problem(item["exclusive"])
+    if problem:
+        raise FlowError(f"{what}: {problem}")
+    keys = keys_of(item["exclusive"])
+    if any("\x00" in k for k in keys):
+        raise FlowError(f"{what}: exclusive: an exclusion key must not contain a NUL character: "
+                        f"got {json.dumps(item['exclusive'])}")
+    return keys
+
+
 def plan(path: Path) -> dict:
     if not path.is_file():
         raise FlowError(f"plan file not found: {path}")
@@ -400,8 +421,13 @@ def plan(path: Path) -> dict:
             if k not in keys:
                 raise FlowError(f"task {t['key']!r}: unknown `after` key {k!r}")
     default = plan_priority(p, "plan")
+    chain_keys = plan_keys(p, "plan")
+    if chain_keys and os.environ.get(SCOPE_ENV):
+        raise FlowError("plan: a chain's exclusion keys are the user's call, not set from a task run; "
+                        "remove `exclusive` from the plan (a task's own is allowed)")
     for t in items:
         plan_priority(t, f"task {t['key']!r}")  # refused before anything is made
+        plan_keys(t, f"task {t['key']!r}")
     order, seen = [], set()
 
     def visit(k, path=()):
@@ -427,6 +453,9 @@ def plan(path: Path) -> dict:
         t = next(x for x in items if x["key"] == k)
         prio = plan_priority(t, f"task {k!r}", default)
         extra = ["--field", f"priority={prio}"] if prio else []
+        task_keys = plan_keys(t, f"task {k!r}")
+        if task_keys:  # its work, owner check and tests hold them in a row: each hands them over to the next
+            extra += ["--field", "exclusive=" + json.dumps(task_keys)]
         args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra,
                 *token_args]
         temp = []
@@ -484,6 +513,9 @@ def plan(path: Path) -> dict:
                  "--body", LAND_BODY.format(chain=chain))["id"]
     tasks("field", str(merge), "post_merge", str(tested))  # the new shape: its tests and its landing are tasks of their
     tasks("field", str(merge), "land", str(land))  # own; `land` last, the mark of that shape (split)
+    if chain_keys:  # the chain's root is the land task: its keys hold until it is done or dropped
+        # -- before the keys: one may start with `-`; --json goes before it (tasks' helper would put it after `--`)
+        echo("tasks", "chain", "--json", str(land), "exclusive", "--", *chain_keys)
     return {"chain": chain, "end": end, "merge": merge, "post_merge": tested, "land": land, "tasks": made,
             "release": f"{CLIENT} tasks release {land}"}
 

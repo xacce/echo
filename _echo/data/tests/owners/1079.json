@@ -3,11 +3,15 @@
  "chain": "chain/flow-lanes-and-red-tests",
  "areas": [],
  "tests": [
+  "echo:runner/test_runner.RunnerTests.test_a_new_hang_after_a_resume_still_blocks_on_the_second_stuck",
   "echo:runner/test_runner.RunnerTests.test_pending_calls_discard_aborted_turns",
   "echo:runner/test_runner.RunnerTests.test_pending_calls_follow_codex_process_session_across_polls",
+  "echo:runner/test_runner.RunnerTests.test_pending_calls_forget_a_running_codex_process_on_abort",
+  "echo:runner/test_runner.RunnerTests.test_pending_calls_keep_a_running_codex_process_for_inactivity",
   "echo:runner/test_runner.RunnerTests.test_pending_command_reads_claude_and_codex_transcripts",
   "echo:runner/test_runner.RunnerTests.test_resume_after_stuck_names_the_hung_command",
   "echo:runner/test_runner.RunnerTests.test_stuck_distinguishes_the_oldest_command_from_the_last_running",
+  "echo:runner/test_runner.RunnerTests.test_stuck_ignores_calls_and_fallback_before_the_run_started",
   "echo:runner/test_runner.RunnerTests.test_stuck_message_survives_restart_while_the_chain_is_suspended",
   "echo:runner/test_runner.RunnerTests.test_stuck_scans_the_active_turn_beyond_the_tail_window",
   "echo:runner/test_runner.RunnerTests.test_stuck_without_a_transcript_has_generic_text"

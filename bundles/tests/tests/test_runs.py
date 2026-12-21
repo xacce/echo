@@ -529,6 +529,20 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(listed(ECHO_TESTS_NOT="very-slow"), [])  # every other run skips it (b1: still new)
         self.assertEqual(listed("--not", "slow", "--not", "very-slow"), [])
 
+    def test_named_ids_are_the_tasks_own_for_speed_exclusions_but_measured_slow_stays_out(self):
+        """Ordinary named filters are unchanged; --own gives the preserved merge selection the task test's first
+        run (unmeasured is not hidden by very-slow) while a measured slow test is still excluded."""
+        self.commit("more.fake", "t1\nt2\n")
+        r = self.run_tests("run", "--id", "fake:t2", FAKE_SECONDS="t2=20")  # measured very-slow
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        listed = lambda *a, **env: [l.split()[0] for l in self.run_tests("list", *a, **env).stdout.splitlines()[:-1]]  # noqa: E731
+        self.assertEqual(listed("--id", "fake:t1", ECHO_TESTS_NOT="slow,very-slow"), [])  # ordinary: hidden
+        self.assertEqual(listed("--id", "fake:t1", "--tag", "very-slow"), ["fake:t1"])  # ordinary: still very-slow
+        self.assertEqual(listed("--id", "fake:t1", "--own", ECHO_TESTS_NOT="slow,very-slow"), ["fake:t1"])  # first run
+        self.assertEqual(listed("--id", "fake:t2", "--own", ECHO_TESTS_NOT="slow,very-slow"), [])  # measured slow out
+        self.assertEqual(listed("--id", "fake:t1", "--own", ECHO_TESTS_NOT="very-slow"), ["fake:t1"])
+        self.assertEqual(listed("--id", "fake:t2", "--own", ECHO_TESTS_NOT="very-slow"), [])
+
     def test_unmeasured_tests_a_selection_hides_are_said_and_measured_on_demand(self):
         self.commit("more.fake", "t1\n")  # a fresh clone: no runs, every test new
         r = self.run_tests("check", "--not", "very-slow")

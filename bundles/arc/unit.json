@@ -19,7 +19,7 @@
               "explicit_budget": {"type": "number", "exclusiveMinimum": 0, "default": 300,
                                   "description": "wall seconds a fresh explicit run (tests run --budget) gets before it is killed; a timeout goes into the repair chain, a test that never started is unconfirmed"},
               "retention": {"type": "number", "minimum": 0, "default": 604800,
-                            "description": "seconds a finished request is kept after its end, once every caller that held it (arc request --hold, arc hold; task:ID until that task is finished) let go; it goes then with its log, rows and key. A request made with no hold, and the newest one, are kept for good; 0 keeps every request"}
+                            "description": "seconds a finished request is kept after its end, once every caller that held it (arc request --hold, arc hold; task:ID until that task is finished) let go; it goes then with its log, rows and key. A request a caller got with no hold (made, or returned by its key), and the newest one, are kept for good; 0 keeps every request"}
              }}
  }
 }

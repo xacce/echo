@@ -11,7 +11,8 @@
                                                      key: the request made with it is printed, never a second one.
                                                      --hold: who waits for its result (task:ID: that task, while it
                                                      is not finished): the retention keeps it until NAME lets go; a
-                                                     request made with no hold is never removed
+                                                     request made, or returned by --key, with no hold is never
+                                                     removed
   hold N NAME / release N NAME                       NAME waits for request N's result / lets go (a finished request
                                                      whose holds all let go goes once the setting retention passed)
   show N | --key K                                   a request as JSON: state, slot, background, results; --key:

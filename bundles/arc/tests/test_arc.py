@@ -881,8 +881,9 @@ class ArcTests(TestCase):
         root, st = arc_.store(self.api).path, arc_.store(self.api)
         gone = arc_.request(self.api, self.head, ["fake:t1"], explicit=True, background=True, budget=20, key="k1",
                             hold="sweep.b0")
-        kept = arc_.request(self.api, self.head, ["fake:t2"])
-        self.echo("arc", "hold", str(kept), "sweep.b1")  # a caller still waits for it
+        kept = arc_.request(self.api, self.head, ["fake:t2"], hold="sweep.a")
+        self.echo("arc", "hold", str(kept), "sweep.b1")  # another caller still waits for it
+        self.assertTrue(arc_.release(self.api, kept, "sweep.a"))
         over = int(self.echo("arc", "request", "--commit", "HEAD", "--id", "fake:t3", "--hold", "task:999"))
         legacy = arc_.request(self.api, self.head, ["fake:t1"])
         fresh = arc_.request(self.api, self.head, ["fake:t2"], hold="x")
@@ -912,6 +913,124 @@ class ArcTests(TestCase):
             arc_.tick(self.api)
         self.assertEqual(arc_.numbers(self.api), [legacy, fresh, newest])
         self.assertEqual(arc_.request(self.api, self.head, ["fake:t1"], key="k1"), newest + 1)
+
+    def test_a_request_a_caller_got_without_a_hold_is_kept_whatever_holds_come_later(self):
+        """A caller that made a request, or got it by its key, without a hold may read it whenever: another caller's
+        hold and release never opt it into the retention. So is a record of no holds (made before them); the arc
+        task's hold on one opts it in."""
+        first = arc_.request(self.api, self.head, [], listing=True, key="list")  # no hold
+        self.assertEqual(arc_.request(self.api, self.head, [], listing=True, key="list", hold="b"), first)
+        self.assertTrue(arc_.release(self.api, first, "b"))
+        self.assertEqual(arc_.request(self.api, self.head, [], listing=True, key="list"), first)
+        later = arc_.request(self.api, self.head, ["fake:t1"], key="k", hold="a")
+        self.assertEqual(arc_.request(self.api, self.head, ["fake:t1"], key="k"), later)  # got it with no hold
+        self.assertTrue(arc_.release(self.api, later, "a"))
+        old = arc_.request(self.api, self.head, ["fake:t2"])
+        self.put(old, kept=False)  # a record of before holds: no holds, nothing kept it
+        newest = arc_.request(self.api, self.head, ["fake:t3"])
+        for n in (first, later, old):
+            self.put(n, state="done", ended=self.LONG_AGO)
+        self.assertEqual((self.req(first)["kept"], self.req(later)["kept"], self.req(newest)["kept"]), (True,) * 3)
+        with mock.patch.object(arc_, "PRUNE", 0):
+            arc_.tick(self.api)
+            arc_.tick(self.api)
+        self.assertEqual(arc_.numbers(self.api), [first, later, old, newest])
+        self.assertFalse((arc_.store(self.api).path / arc_.FINISHED).exists())  # none is the retention's candidate
+        self.assertTrue(arc_.removable(arc_.hold(self.api, old, "task:7")))  # the arc task adopts one of before
+
+    def test_a_file_held_open_leaves_the_request_whole_and_a_key_left_behind_goes_at_the_next_pass(self):
+        """Its log held open (Windows refuses to delete it): the request stays whole, its record and its key, and an
+        ask with the key gets it; it goes at the next pass. A pass stopped before its key's entry went leaves the
+        entry, cleared at the next pass from the candidate's line."""
+        root, real = arc_.store(self.api).path, Path.unlink
+        a = arc_.request(self.api, self.head, ["fake:t1"], key="ka", hold="x")
+        b = arc_.request(self.api, self.head, ["fake:t2"], key="kb", hold="x")
+        arc_.request(self.api, self.head, ["fake:t3"])  # the newest stays
+        for n in (a, b):
+            arc_.release(self.api, n, "x")
+            self.put(n, state="done", ended=self.LONG_AGO)
+            (root / f"{n}.log").write_text("out", encoding="utf-8")
+        refused = {f"{a}.log", Path(arc_.key_file("kb")).name}
+
+        def unlink(path, missing_ok=False):
+            if path.name in refused:
+                raise PermissionError(13, "in use", str(path))
+            return real(path, missing_ok=missing_ok)
+        with mock.patch.object(Path, "unlink", unlink), mock.patch.object(arc_, "PRUNE", 0):
+            arc_.tick(self.api)
+        self.assertEqual(self.req(a)["key"], "ka")  # whole: record and key
+        self.assertEqual(arc_.by_key(self.api, "ka")["id"], a)
+        self.assertEqual(arc_.request(self.api, self.head, ["fake:t1"], key="ka", hold="y"), a)
+        arc_.release(self.api, a, "y")
+        self.assertIsNone(self.req(b))  # its records went, its key's entry did not
+        self.assertTrue((root / arc_.key_file("kb")).exists())
+        self.assertIsNone(arc_.by_key(self.api, "kb"))  # an entry whose request is gone is no key
+        self.assertEqual(arc_.finished_lines((root / arc_.FINISHED).read_text(encoding="utf-8")),
+                         {a: (self.LONG_AGO, "ka"), b: (self.LONG_AGO, "kb")})
+        with mock.patch.object(arc_, "PRUNE", 0):
+            arc_.tick(self.api)
+        self.assertIsNone(self.req(a))
+        self.assertEqual(list((root / arc_.KEYS).iterdir()), [])
+        self.assertEqual((root / arc_.FINISHED).read_text(encoding="utf-8"), "")
+
+    def test_a_round_writes_the_last_number_so_no_later_round_scans_the_history(self):
+        """No last.json (an ARC before it, or lost), the retention off: the next round writes it under the enqueue
+        lock, so the round after reads no history."""
+        root = arc_.store(self.api).path
+        for t in ("fake:t1", "fake:t2", "fake:t3"):
+            last = arc_.request(self.api, self.head, [t])
+        arc_.tick(self.api)
+        (root / arc_.LAST).unlink()
+        real, scans = arc_.numbers, []
+
+        def numbers(api):
+            scans.append(1)
+            return real(api)
+        with mock.patch.object(arc_, "retention", return_value=None), mock.patch.object(arc_, "numbers", numbers):
+            arc_.tick(self.api)
+            self.assertEqual((len(scans), arc_.given(self.api)), (1, last))
+            arc_.tick(self.api)
+        self.assertEqual(len(scans), 1)
+
+    def test_a_candidate_whose_note_failed_is_noted_again(self):
+        """finished.log refusing the line: a round keeps the request live and notes it at the next round; a hold
+        says the error, and holding again notes it (the hold saved the first time). Both then go."""
+        root = arc_.store(self.api).path
+        seen = arc_.request(self.api, self.head, ["fake:t1"], hold="a")
+        arc_.release(self.api, seen, "a")
+        old = arc_.request(self.api, self.head, ["fake:t2"])
+        self.put(old, kept=False)  # a record of before holds
+        arc_.request(self.api, self.head, ["fake:t3"])  # the newest stays
+        for n in (seen, old):
+            self.put(n, state="done", ended=self.LONG_AGO)
+        kind = type(arc_.store(self.api))
+        real = kind.append
+
+        def append(st, rel, line):
+            if rel == arc_.FINISHED:
+                raise OSError(28, "no space")
+            return real(st, rel, line)
+        full = mock.patch.object(kind, "append", append)
+
+        def candidates():
+            path = root / arc_.FINISHED
+            return set(arc_.finished_lines(path.read_text(encoding="utf-8"))) if path.exists() else set()
+        with full:
+            arc_.tick(self.api)
+        self.assertIn(seen, arc_.Index.of(self.api).live)
+        arc_.tick(self.api)
+        self.assertNotIn(seen, arc_.Index.of(self.api).live)
+        self.assertEqual(candidates(), {seen})
+        with full, self.assertRaisesRegex(arc_.ArcError, "hold it again"):
+            arc_.hold(self.api, old, "b")
+        self.assertEqual(self.req(old)["holds"], {"b": None})
+        self.assertEqual(candidates(), {seen})
+        arc_.hold(self.api, old, "b")
+        self.assertEqual(candidates(), {seen, old})
+        arc_.release(self.api, old, "b")
+        with mock.patch.object(arc_, "PRUNE", 0):
+            arc_.tick(self.api)
+        self.assertEqual((self.req(seen), self.req(old)), (None, None))
 
     def test_a_removal_waits_for_an_ask_with_the_key_so_the_ask_never_answers_a_removed_number(self):
         n = arc_.request(self.api, self.head, ["fake:t1"], key="k1", hold="a")
@@ -1038,6 +1157,7 @@ class ArcTests(TestCase):
 
     def test_the_task_holds_a_request_its_field_named_before_holds(self):
         n = arc_.request(self.api, self.head, ["fake:t1", "fake:t2"])
+        self.put(n, kept=False)  # made before holds: no holds, nothing kept it
         tid = self.add_task(request=n)
         self.assertEqual(self.step("prepare", tid), {"wait": f"ARC request {n} queued"})
         self.assertEqual(self.req(n)["holds"], {f"task:{tid}": None})

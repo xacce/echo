@@ -4,7 +4,8 @@ passed. It knows nothing of who asks or why.
 Requests: the clone's store arc:requests (every worktree sees them), foreground N.json, background v2/N.json and
 v3/N.json (budgeted and listing ones) {id, key, commit, tests, list, build, background, explicit, budget, tests_api,
 state (queued, starting, running, done), made, tries, slot, path, claiming, reservation, cleanup, started, ended,
-results {ID: passed | failed | too-slow | timeout | missing}, listed, error, waits, log}; N.log the run's output.
+results {ID: passed | failed | too-slow | timeout | missing}, listed, error, waits, log, holds, kept}; N.log the
+run's output.
 `reservation` is the borrow's id: releasing the slot (completion, lost recovery, or rollback) checks it and never
 frees a holder that is another reservation or unreadable; a failed cleanup stays in `cleanup` and is retried before
 the request borrows again. `claiming` is that id saved before the borrow (a new uuid, kept while the request waits):
@@ -39,7 +40,8 @@ commit, tests, mode or budget is refused as a conflict.
 
 Numbers: last.json {id} is the last number given (written under the enqueue lock after the request is saved); a new
 request takes the next one above it and above the consecutive top-level N.json an older ARC copy left without it, so a
-number is never given twice, even once its request is gone. The history is scanned once, when last.json is missing.
+number is never given twice, even once its request is gone. The history is scanned once, when last.json is missing:
+each round writes last.json again under the enqueue lock when it says another number (missing, or an older copy's).
 
 Retention, opted into by the caller: `holds` {NAME: released} names who waits for the result (`arc request --hold
 NAME`, also on a request its key returns; `arc hold N NAME`) and when each let go (`arc release N NAME`: the time;
@@ -47,20 +49,26 @@ None while it waits). A hold `task:ID` (ID a task number) lets go by itself once
 or closed, or there is no such task). A finished request (done, no slot left to give back) that ended longer ago than
 the setting `retention` (seconds; 0 keeps everything) goes with all its files (N.json, its v2/v3 record, N.log,
 N.exec.log, N.rows.json, its key's entry when that names it, its lock files) once every hold it has let go; `show N`
-and `show --key K` then say "no such request", as for a number or a key never given. A request no caller declared a
-hold for (made by a caller before holds, or before this ARC) is kept as before, for good: nothing says nobody waits
-for it. The arc task type holds its request (a new one, or one its field names) as `task:ID`. Never the newest
-request: an older ARC copy gives the number above the highest top-level N.json, which therefore always stays. A
-removal takes the enqueue lock, then the request's key: an ask with a key (and its hold) and a removal never cross.
+and `show --key K` then say "no such request", as for a number or a key never given. `kept` (sticky): a caller got
+the number without declaring a hold (it made the request with none, or its key returned it to an ask with none), so
+nothing says that caller stopped reading it: the request is kept for good, whatever holds come later; so is a record
+of no holds (made before them). The arc task type holds its request (a new one, or one its field names) as
+`task:ID`. Never the newest request: an older ARC copy gives the number above the highest top-level N.json, which
+therefore always stays. A removal takes the enqueue lock, then the request's key: an ask with a key (and its hold)
+and a removal never cross. The log, exec log and rows go first: one that cannot go yet (held open) leaves the request
+whole, record and key, for the next pass; then its records, the top-level N.json, and its key's entry last (the
+candidate's line keeps the key, so a pass stopped after the records still clears the entry).
 
 The dispatcher's index (index.json, written only by the holder of `serve`, only when it changed) {seen, live, swept}:
 `seen` the last number it took in, `live` the requests that may still need a dispatcher (not done, or a slot to give
 back), `swept` the retention's last pass. A round reads the live requests and the numbers given since `seen`, never
 the history: every request, an older copy's too, leaves a top-level N.json under the enqueue lock, so the numbers above
 `seen` are all there is new. A missing or unreadable index is built again from the history once. The retention's
-candidates are apart, in finished.log (a line `N ENDED` each, appended under the key `finished` when a held request is
-seen finished or a finished one is held): read only by its pass, at most every PRUNE seconds, which rewrites it with
-the lines it keeps (held, too young, the newest) and those appended meanwhile.
+candidates are apart, in finished.log (a line `N ENDED [KEY]` each, appended under the key `finished` when a request
+the retention may remove is seen finished, or a finished one is held): read only by its pass, at most every PRUNE
+seconds, which rewrites it with the lines it keeps (held, too young, the newest, busy) and those appended meanwhile. An
+append that fails is retried: a round keeps the request live and appends again at the next round; a hold (by
+number, or with a key) says the error and appends again when it is given again.
 
 serve (a runner service, runner:services) holds the store's key `serve` while it runs, and stamps serve.json {pid,
 api, beat} every round: one dispatcher at a time (`arc tick` takes the same key). Each round (`tick`): a request whose run is gone is freed and queued again, TRIES
@@ -79,8 +87,8 @@ missing) has that result, every other one passed; a run that fails naming none o
 slot is freed at the end, only while it still holds the request's reservation.
 
 Task type `arc` (agent tag arc): fields `tests` (ids), `commit`, `callback` (a command `[unit, command,
-args...]`). Its prepare queues the request (field `request`; a foreground one, held `task:ID`) and answers `wait` while it is not done; bad fields or a
-commit that is none answer `block`. Then a script agent runs (`arc show N`: the request into the run's log) and the
+args...]`). Its prepare queues the request (field `request`; a foreground one, held `task:ID`) and answers `wait`
+while it is not done; bad fields or a commit that is none answer `block`. Then a script agent runs (`arc show N`: the request into the run's log) and the
 finish hands the results to the callback, JSON {task, request} on stdin: it passes, its output and the summary are the
 task's result and the task is done; it fails, or the request has an error, the task is blocked (the callback is not
 called then). Opened again after an error, the task queues a new request."""
@@ -231,6 +239,22 @@ def last_id(api) -> int:
     return n
 
 
+def pin_last(api, strict: bool = True) -> int:
+    """The last number given (the caller holds the enqueue lock), written to last.json when that says another (none,
+    or below a number an older copy gave): such a number is never given again once its request is gone, and the next
+    last_id scans no history. A write that fails raises (OSError); not STRICT, it is said and the number returned (the
+    next round writes it)."""
+    n = last_id(api)
+    if given(api) != n:
+        try:
+            store(api).write(LAST, json.dumps({"id": n}))
+        except OSError as e:
+            if strict:
+                raise
+            print(f"arc: {LAST} not written ({n}): {e}", flush=True)
+    return n
+
+
 def key_file(key: str) -> str:
     """The key's index entry: its sha256, so keys differing only in case (or in what a file system folds) never
     share a file."""
@@ -297,23 +321,46 @@ def held(req: dict, name: str) -> bool:
     return True
 
 
+def removable(req: dict) -> bool:
+    """The retention may remove REQ once its holds let go: a caller declared one, and none got its number without."""
+    return bool(holds_of(req)) and not req.get("kept")
+
+
+def finished(req: dict) -> bool:
+    """No dispatcher has to act on REQ again: done, no slot left to give back."""
+    return req.get("state") == "done" and not req.get("cleanup")
+
+
 def note_finished(api, req: dict) -> None:
-    """A held finished request is the retention's candidate: its line in finished.log (a line twice is one)."""
-    if req.get("state") == "done" and holds_of(req):
+    """A finished request the retention may remove is its candidate: a line `N ENDED [KEY]` in finished.log (a line
+    twice is one). OSError when the line could not be appended: the caller appends it again later."""
+    if finished(req) and removable(req):
+        key = req.get("key")
+        line = f"{req['id']} {req.get('ended') or now()}" + (f" {key}" if isinstance(key, str) and KEY_RE.match(key)
+                                                               else "")
         with store(api).lock(key="finished"):
-            store(api).append(FINISHED, f"{req['id']} {req.get('ended') or now()}")
+            store(api).append(FINISHED, line)
+
+
+def noted(api, req: dict) -> None:
+    """note_finished for a caller's hold: a line that could not be appended is the hold's ArcError (the hold is
+    saved; holding again appends it)."""
+    try:
+        note_finished(api, req)
+    except OSError as e:
+        raise ArcError(f"request {req['id']} is held, but {FINISHED} did not take it ({e}): hold it again") from None
 
 
 def hold(api, n: int, name: str) -> dict:
     """Request N held by NAME: the retention keeps it until NAME lets go (`release`; a task's, task:ID, once that
-    task is finished); the request. No such request (never made, or gone): an ArcError."""
+    task is finished); the request. No such request (never made, or gone): an ArcError. A finished one is noted for
+    the retention on every hold, a new one or not, so a hold given again after a failed note notes it."""
     checked_hold(name)
     with changing(api, n) as req:
         if req is None:
             raise ArcError("no such request")
-        changed = held(req, name)
-    if changed:
-        note_finished(api, req)
+        held(req, name)
+    noted(api, req)
     return req
 
 
@@ -338,7 +385,8 @@ def request(api, commit: str, tests: list[str], explicit: bool = False, backgrou
     run lists the commit's tests (tests unit api 4). key: the caller's idempotency key: the request made with it is
     returned (the same commit, tests, mode and budget, else a conflict), never a second one. hold: who waits for its
     result (the retention keeps it until NAME lets go; a task's, task:ID, until that task is finished), on a request
-    returned by its key too; a request made with no hold is never removed."""
+    returned by its key too; a request made with no hold, or returned by its key to an ask with none, is kept for
+    good (`kept`): that caller may read it whenever."""
     tests = list(dict.fromkeys(t for t in tests if t))
     if listing and (tests or explicit or budget is not None):
         raise ArcError("a listing request (--list) takes no tests, --explicit or --budget")
@@ -369,17 +417,20 @@ def request(api, commit: str, tests: list[str], explicit: bool = False, backgrou
                 differs = [k for k, v in wanted.items() if had.get(k, False if k == "list" else None) != v]
                 if differs:
                     raise ArcError(f"the key {key} is request {had['id']}, with another {', '.join(differs)}")
-                if hold is not None:  # a removal takes this lock first: the request is still there
+                if hold is not None or not had.get("kept"):  # a removal takes this lock first: it is still there
                     with changing(api, had["id"]) as cur:
-                        changed = cur is not None and held(cur, hold)
-                    if changed:
-                        note_finished(api, cur)
+                        if cur is not None and hold is not None:
+                            held(cur, hold)
+                        elif cur is not None:
+                            cur["kept"] = True  # this caller got it without a hold: kept for good
+                    if cur is not None and hold is not None:
+                        noted(api, cur)
                 return had["id"]
         n = last_id(api) + 1
         req = {"id": n, "key": key, **wanted, "build": str(api.set.path), "tests_api": tests_api, "state": "queued",
                "made": now(), "tries": 0, "slot": None, "path": None, "reservation": None, "cleanup": None,
                "started": None, "ended": None, "results": {}, "error": None, "waits": None, "log": None,
-               "holds": {hold: None} if hold is not None else {}}
+               "holds": {hold: None} if hold is not None else {}, "kept": hold is None}
         if key is not None:
             # first: a stop before the request leaves a key to nothing, which the next ask overwrites
             store(api).write(key_file(key), json.dumps({"key": key, "id": n}))
@@ -674,13 +725,11 @@ class Index:
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             pass
         with store(api).lock():
-            seen = last_id(api)
+            seen = pin_last(api, strict=False)
         idx = cls(seen)
         for n in numbers(api):
             if n <= seen:
-                req = load(api, n)
-                if idx.take(n, req) is not None and req["state"] == "done" and n not in idx.live:
-                    note_finished(api, req)
+                idx.take(api, n, load(api, n))
         return idx
 
     def write(self, api) -> None:
@@ -689,13 +738,21 @@ class Index:
             store(api).write(INDEX, text)
             self.saved = text
 
-    def take(self, n: int, req: dict | None) -> dict | None:
-        """Request N as just read (REQ) sorted in: live while a dispatcher may still have to act on it (not done, or a
-        slot to give back), else out of the index. REQ."""
-        if req is not None and (req.get("state") != "done" or req.get("cleanup")):
+    def take(self, api, n: int, req: dict | None) -> dict | None:
+        """Request N as just read (REQ), live in the index or new to it, sorted in: live while a dispatcher may still
+        have to act on it (not finished); finished, noted for the retention (note_finished) and out of the index, but
+        a note that fails keeps it live (said), so the next round notes it again; gone, out. REQ."""
+        if req is not None and not finished(req):
             self.live.add(n)
-        else:
-            self.live.discard(n)
+            return req
+        if req is not None:
+            try:
+                note_finished(api, req)
+            except OSError as e:
+                print(f"arc: request {n} finished, not noted in {FINISHED} yet: {e}", flush=True)
+                self.live.add(n)
+                return req
+        self.live.discard(n)
         return req
 
 
@@ -704,7 +761,9 @@ def round_(api) -> None:
     retried and lost runs back in the queue; one snapshot of the queued records (the numbers given since the index's
     `seen` taken in under the enqueue lock, the high-water mark); then the foreground requests in order; then the
     background ones, in order, each only while no foreground request is queued (checked among the consecutive ids
-    allocated after the snapshot). A held request seen finished goes to the retention's candidates. The index is saved
+    allocated after the snapshot). last.json is written again when it says another number than the last given (so no
+    later round scans the history). A request seen finished goes to the retention's candidates when it may be removed
+    (one whose note failed stays live and is noted again). The index is saved
     before the dispatch; then the retention's pass, when due (its failure is said, never the round's)."""
     idx = Index.of(api)
     for n in sorted(idx.live):
@@ -716,17 +775,13 @@ def round_(api) -> None:
         if req["state"] in ("starting", "running"):
             lost(api, n)
     with store(api).lock():
-        last = last_id(api)
+        last = pin_last(api, strict=False)
     idx.live.update(range(idx.seen + 1, last + 1))
     idx.seen = max(idx.seen, last)
     snapshot = []
     for n in sorted(idx.live):
-        req = idx.take(n, load(api, n))
-        if req is None:
-            continue
-        if n not in idx.live:  # finished since the last round
-            note_finished(api, req)
-        elif req["state"] == "queued":
+        req = idx.take(api, n, load(api, n))
+        if req is not None and req["state"] == "queued":
             snapshot.append(req)
     idx.write(api)
     dispatch(api, snapshot, last)
@@ -817,26 +872,31 @@ class Holds:
             self.tasks.close()
 
 
-def finished_lines(text: str) -> dict[int, str]:
-    """finished.log's candidates {N: ended}; a line that is no `N ENDED` is left out, a number twice is one."""
+def finished_lines(text: str) -> dict[int, tuple[str, str | None]]:
+    """finished.log's candidates {N: (ended, key)}; a line that is no `N ENDED [KEY]` is left out, a number twice is
+    one (a key any of its lines names is kept)."""
     out = {}
     for line in text.splitlines():
-        n, _, ended = line.partition(" ")
-        if n.isdigit() and ended:
-            out.setdefault(int(n), ended)
+        parts = line.split()
+        if len(parts) in (2, 3) and parts[0].isdigit():
+            key = parts[2] if len(parts) == 3 and KEY_RE.match(parts[2]) else None
+            ended, had = out.get(int(parts[0]), (parts[1], None))
+            out[int(parts[0])] = (ended, had or key)
     return out
+
+
+def finished_line(n: int, ended: str, key: str | None) -> str:
+    return f"{n} {ended}" + (f" {key}" if key else "") + "\n"
 
 
 def prune(api, idx: Index) -> None:
     """The retention's pass (the caller saw it due): last.json first raised to the last number given, so a gap a
     removal leaves is never given again; then every candidate of finished.log that ended longer than the setting
     retention ago goes (remove), but the newest request. finished.log is then rewritten under its key with the lines
-    kept (held, too young, the newest, not removable yet) and the ones appended during the pass."""
+    kept (held, too young, the newest, busy) and the ones appended during the pass."""
     keep = retention(api)
     with store(api).lock():
-        top = last_id(api)
-        if given(api) != top:
-            store(api).write(LAST, json.dumps({"id": top}))
+        top = pin_last(api)
     path = store(api).path / FINISHED
     with store(api).lock(key="finished"):
         try:
@@ -846,10 +906,10 @@ def prune(api, idx: Index) -> None:
     kept = finished_lines(seen)  # a line goes only once its request is settled: a pass stopped midway loses none
     holds = Holds(api)
     try:
-        for n, ended in sorted(kept.items()):
+        for n, (ended, key) in sorted(kept.items()):
             if n >= top or since(ended) <= keep:
                 continue
-            outcome = remove(api, n, holds)
+            outcome = remove(api, n, holds, key)
             if outcome in ("gone", "kept", "live"):
                 del kept[n]
             if outcome == "live":
@@ -859,22 +919,24 @@ def prune(api, idx: Index) -> None:
         with store(api).lock(key="finished"):
             text = path.read_text(encoding="utf-8") if path.exists() else ""
             later = text[len(seen):] if text.startswith(seen) else text
-            store(api).write(FINISHED, "".join(f"{n} {e}\n" for n, e in sorted(kept.items())) + later)
+            store(api).write(FINISHED, "".join(finished_line(n, *v) for n, v in sorted(kept.items())) + later)
 
 
-def remove(api, n: int, holds: Holds) -> str:
+def remove(api, n: int, holds: Holds, key: str | None = None) -> str:
     """Request N with all its files, under the enqueue lock (an ask with its key never gets a number this removes)
     and its key (a change to it is never lost or brought back): 'gone'; 'held' while someone waits for it, 'kept' when
-    no caller declared a hold (kept for good), 'live' when it is not finished after all, 'busy' when a file could not
-    go yet (held open: tried again at the next pass). The top-level N.json goes last: a stop midway leaves a remnant
-    (no record) the next pass finishes; the key's entry only while it names N."""
+    the retention may not remove it (no hold declared, or a caller got it without one: kept for good), 'live' when it
+    is not finished after all, 'busy' when a file could not go yet (held open: tried again at the next pass). Its log,
+    exec log and rows go first: one that cannot go leaves the request whole, readable by number and by key. Then its
+    records, the top-level N.json last of them, then the key's entry (only while it names N): a stop midway leaves a
+    remnant the next pass finishes, the key known from the candidate's line (KEY) once no record says it."""
     root, st = store(api).path, store(api)
     with st.lock(), st.lock(key=f"req-{n}"):
         req = load(api, n)
         if req is not None:
-            if req.get("state") != "done" or req.get("cleanup"):
+            if not finished(req):
                 return "live"
-            if not holds_of(req):
+            if not removable(req):
                 return "kept"
             if holds.waiting(req):
                 return "held"
@@ -882,22 +944,21 @@ def remove(api, n: int, holds: Holds) -> str:
             top = json.loads((root / f"{n}.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             top = None
-        key = (req or (top if isinstance(top, dict) else None) or {}).get("key")
-        files = [root / f"{n}.log", root / f"{n}.exec.log", rows_file(api, n),
-                 *(root / q / f"{n}.json" for q in QUEUES), root / f"{n}.json"]
+        said = (req or (top if isinstance(top, dict) else None) or {}).get("key") or key
         try:
-            if isinstance(key, str) and KEY_RE.match(key):
-                entry = root / key_file(key)
+            for p in (root / f"{n}.log", root / f"{n}.exec.log", rows_file(api, n),
+                      *(root / q / f"{n}.json" for q in QUEUES), root / f"{n}.json"):
+                p.unlink(missing_ok=True)
+            if isinstance(said, str) and KEY_RE.match(said):
+                entry = root / key_file(said)
                 try:
                     named = json.loads(entry.read_text(encoding="utf-8")).get("id") == n
                 except (OSError, ValueError, AttributeError):
                     named = False
                 if named:
                     entry.unlink(missing_ok=True)
-            for p in files:
-                p.unlink(missing_ok=True)
         except OSError as e:
-            print(f"arc: request {n} not removed yet: {e}")
+            print(f"arc: request {n} not removed yet: {e}", flush=True)
             return "busy"
     for lock in (f"req-{n}", f"run-{n}"):  # after its key is let go; one held open again stays
         with contextlib.suppress(OSError):
@@ -1153,8 +1214,13 @@ def prepare(api, task: dict) -> dict:
             return {"block": str(e)}
         tasks(api, "field", tid, "request", str(n))
         req = load(api, n)
-    elif holds_of(req).get(f"{TASK_HOLD}{tid}", "") is not None:  # one its field names (made before holds): held now
-        req = hold(api, req["id"], f"{TASK_HOLD}{tid}")
+    elif holds_of(req).get(f"{TASK_HOLD}{tid}", "") is not None or finished(req):
+        # one its field names made before holds is held now; a finished one is noted for the retention again (a note
+        # that failed: this prepare answers wait, the next one holds it again)
+        try:
+            req = hold(api, req["id"], f"{TASK_HOLD}{tid}")
+        except ArcError as e:
+            return {"wait": str(e)}
     if req["state"] != "done":
         return {"wait": f"ARC request {req['id']} {req['state']}" + (f": {req['waits']}" if req.get("waits") else "")}
     return {"input": summary(req), "env": {"ECHO_ARC_REQUEST": str(req["id"])}}

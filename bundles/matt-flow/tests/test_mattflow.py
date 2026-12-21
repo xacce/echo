@@ -3414,6 +3414,8 @@ class ReleaseTests(TestCase):
         self.assertIn(("slot_for", "release5", "release/5", "develop"), self.calls)  # its own branch from dev
         self.assertEqual(out["cwd"], self.slot)
         self.assertIn("bump patch", out["input"])
+        self.assertIn("the release notes or changelog", out["input"])
+        self.assertNotIn("migrations", out["input"])
         self.assertIn(("field", "5", "start", '"h1"'), self.calls)
         self.assertIn(("field", "5", "test_count", "3"), self.calls)
         self.assertNotIn("list", [c[0] for c in self.calls])

@@ -46,6 +46,51 @@ class TestingTests(TestCase):
             code = testing.run_tree(self.p.root, common_dir(self.p.root), list(argv))
         return code, out.getvalue()
 
+    def jobs(self, cores: int | None, slots: None | int | str = None) -> int:
+        env = {testing.SLOTS_ENV: str(slots)} if slots is not None else {}
+        with mock.patch.object(testing.os, "cpu_count", return_value=cores), \
+                mock.patch.dict(testing.os.environ, env):
+            if slots is None:
+                testing.os.environ.pop(testing.SLOTS_ENV, None)
+            return testing.jobs()
+
+    def test_jobs_share_the_cores_over_the_slots_a_run_is_split_over(self):
+        for cores, slots, want in ((16, None, 16), (16, 0, 16), (16, 4, 3), (64, None, 16), (64, 4, 12),
+                                   (2, 4, 1), (None, 1, 2), (16, "bad", 16)):
+            with self.subTest(cores=cores, slots=slots):
+                self.assertEqual(self.jobs(cores, slots), want)
+
+    def test_a_run_sizes_its_processes_by_the_machine_and_borrowed_slots(self):
+        groups = [f"a/test_x.G{i}.test_1" for i in range(5)]
+        seen = []
+
+        class FakePool:
+            def __init__(self, max_workers=0, **kwargs):
+                seen.append(max_workers)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def map(self, fn, items):
+                return [fn(item) for item in items]
+
+        tree = object.__new__(testing.Tree)
+        tree.found = {"a": object()}
+        tree.run_part = lambda unit, ids: ({f"{unit}/{i}": {"result": "passed"} for i in ids}, "", {})
+        for slots, cores, want in ((None, 16, 5), (4, 16, 3), (4, 2, 1)):
+            seen.clear()
+            env = {testing.SLOTS_ENV: str(slots)} if slots is not None else {}
+            with mock.patch.object(testing, "ThreadPoolExecutor", FakePool), \
+                    mock.patch.object(testing.os, "cpu_count", return_value=cores), \
+                    mock.patch.dict(testing.os.environ, env):
+                if slots is None:
+                    testing.os.environ.pop(testing.SLOTS_ENV, None)
+                results, _, _ = tree.run(groups)
+            self.assertEqual((seen, len(results)), ([want], len(groups)), (slots, cores))
+
     def test_list_names_each_test_by_its_unit_with_its_group(self):
         code, out = self.face("--list", "a")
         self.assertEqual(code, 0)

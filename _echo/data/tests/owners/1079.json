@@ -1,0 +1,10 @@
+{
+ "task": 1079,
+ "chain": "chain/flow-lanes-and-red-tests",
+ "areas": [],
+ "tests": [
+  "echo:runner/test_runner.RunnerTests.test_pending_command_reads_claude_and_codex_transcripts",
+  "echo:runner/test_runner.RunnerTests.test_resume_after_stuck_names_the_hung_command",
+  "echo:runner/test_runner.RunnerTests.test_stuck_without_a_transcript_has_generic_text"
+ ]
+}

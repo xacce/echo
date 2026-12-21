@@ -499,7 +499,8 @@ class SlotsTest(TestCase):
         slot1 = self.slots / "1"
         doc = json.loads((slot1 / ".codex/hooks.json").read_text(encoding="utf-8"))
         self.assertEqual(doc["hooks"]["SessionStart"], old_group)
-        self.assertEqual(out(slot1, "status", "--porcelain"), "")
+        self.assertEqual(out(slot1, "status", "--porcelain"), "",
+                         out(slot1, "diff", "--", ".codex/hooks.json"))
 
     def test_a_local_edit_of_the_restored_hook_is_still_refused_by_sync(self):
         p, _ = self.old_hook_proj()

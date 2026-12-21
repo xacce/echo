@@ -113,30 +113,68 @@ class TempRootTests(TestCase):
     """The temporary roots testkit hands out, and the sweep of old ones a run leaves behind."""
     tags = ("cpu-low", "disk-low")
 
-    def test_temp_root_is_named_for_testkit_and_removed_with_read_only_files(self):
+    def old_time(self) -> float:
+        return time.time() - testkit.TEMP_MAX_AGE - 60
+
+    def test_temp_root_is_named_for_testkit_and_removed_with_read_only_git_pack_files(self):
         root = self.temp_root()
         self.assertTrue(root.is_dir())
         self.assertTrue(root.name.startswith(testkit.TEMP_PREFIX))
-        read_only = root / "read-only.txt"
-        read_only.write_text("x", encoding="utf-8")
-        os.chmod(read_only, stat.S_IREAD)
+        pack = root / ".git" / "objects" / "pack" / "pack-abc.pack"
+        pack.parent.mkdir(parents=True)
+        pack.write_bytes(b"PACK")
+        idx = pack.with_suffix(".idx")
+        idx.write_bytes(b"IDX")
+        for f in (pack, idx):
+            os.chmod(f, stat.S_IREAD)
         remove_tree(root)
         self.assertFalse(root.exists())
 
-    def test_sweep_removes_old_testkit_roots_and_leaves_fresh_and_foreign_ones(self):
+    def test_sweep_removes_an_old_testkit_root_with_read_only_git_pack_files(self):
         base = self.temp_root()
-        old, fresh, foreign = (base / (testkit.TEMP_PREFIX + "old"), base / (testkit.TEMP_PREFIX + "fresh"),
-                               base / "other-old")
-        for d in (old, fresh, foreign):
-            d.mkdir()
-            (d / "x.txt").write_text("x", encoding="utf-8")
-        read_only = old / "read-only.txt"
-        read_only.write_text("x", encoding="utf-8")
-        os.chmod(read_only, stat.S_IREAD)
-        old_time = time.time() - testkit.TEMP_MAX_AGE - 60
-        for d in (old, foreign):
-            os.utime(d, (old_time, old_time))
+        old = base / (testkit.TEMP_PREFIX + "old")
+        pack = old / ".git" / "objects" / "pack" / "pack-abc.pack"
+        pack.parent.mkdir(parents=True)
+        pack.write_bytes(b"PACK")
+        os.chmod(pack, stat.S_IREAD)
+        old_time = self.old_time()
+        os.utime(old, (old_time, old_time))
         self.assertEqual(testkit.sweep_temp_dirs(base), 1)
         self.assertFalse(old.exists())
+
+    def test_a_dir_younger_than_a_day_survives_the_sweep(self):
+        base = self.temp_root()
+        fresh = base / (testkit.TEMP_PREFIX + "fresh")
+        fresh.mkdir()
+        self.assertEqual(testkit.sweep_temp_dirs(base), 0)
         self.assertTrue(fresh.exists())
+
+    def test_a_dir_without_the_prefix_survives_the_sweep(self):
+        base = self.temp_root()
+        foreign = base / "other-old"
+        foreign.mkdir()
+        old_time = self.old_time()
+        os.utime(foreign, (old_time, old_time))
+        self.assertEqual(testkit.sweep_temp_dirs(base), 0)
         self.assertTrue(foreign.exists())
+
+    def test_a_locked_file_does_not_fail_the_sweep(self):
+        base = self.temp_root()
+        locked, other = base / (testkit.TEMP_PREFIX + "locked"), base / (testkit.TEMP_PREFIX + "other")
+        for d in (locked, other):
+            d.mkdir()
+            (d / "held.txt").write_text("x", encoding="utf-8")
+        old_time = self.old_time()
+        for d in (locked, other):
+            os.utime(d, (old_time, old_time))
+        real = testkit.remove_tree
+
+        def fail_locked(path):
+            if Path(path) == locked:
+                raise PermissionError(13, "held by another process")
+            real(path)
+
+        with mock.patch.object(testkit, "remove_tree", fail_locked):
+            self.assertEqual(testkit.sweep_temp_dirs(base), 1)
+        self.assertTrue(locked.exists())
+        self.assertFalse(other.exists())

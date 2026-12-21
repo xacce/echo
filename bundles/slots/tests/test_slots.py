@@ -403,6 +403,45 @@ class SlotsTest(TestCase):
         for _, err in answers:  # each one is told to wait (the slot held, being prepared or paused)
             self.assertIsNotNone(module("slots.slots").wait_reason(err), err)
 
+    def test_init_leaves_a_slot_a_reserver_is_preparing(self):
+        """init claims a preparation as prepare does: a slot reserved and being prepared is not prepared beside it, so
+        a refusal that comes later is never hidden by a ready mark."""
+        p = self.proj(slots={"count": 1}, origin=False)
+        env = p.env(**self.env(SLOT_FAIL="created", SLOT_SLOW="3"))
+        run = subprocess.Popen([sys.executable, str(p.root / "_echo" / "client" / "echo.py"), "slots", "reserve", "t1"],
+                               cwd=p.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               encoding="utf-8")
+        marker = self.holder(p, 1).with_name("1.preparing")
+        began = time.monotonic()
+        while not marker.exists() and run.poll() is None and time.monotonic() - began < 60:
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), "the reserve never began preparing")
+        r = self.slots_cmd(p, "init")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("(reserved, skipped)", r.stdout)
+        run.communicate(timeout=120)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(self.created_count(), 1)  # only the reserver's
+        self.assertFalse(self.holder(p, 1).with_name("1.ready").exists())
+        self.assertIn("slot 1: free, not prepared (hook:created: failed on purpose; 1 attempt",
+                      self.slots_cmd(p, "status").stdout)
+
+    def test_a_borrow_names_an_unprepared_slot_with_its_reason_and_next_try(self):
+        p = self.proj(slots={"count": 1})
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1", SLOT_FAIL="created").returncode, 1)
+        events = self.log()
+        r = self.slots_cmd(p, "reserve", "arc-1", "--detach", "HEAD")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no slot is free now, the task waits: slot 1 is not prepared (hook:created: failed on purpose; "
+                      f"1 attempt, the last at {self.refusal(p, 1)['time']}), next try at {self.refusal(p, 1)['next']}",
+                      r.stderr)
+        self.assertEqual(self.log(), events)  # a borrow prepares nothing
+        self.pause_over(p, 1)
+        r = self.slots_cmd(p, "reserve", "arc-1", "--detach", "HEAD")
+        self.assertIn("no slot can take the task, none is taken (waiting will not help): slot 1 is not prepared "
+                      "(hook:created", r.stderr)
+        self.assertIn("(a borrow takes only a prepared slot)", r.stderr)
+
     def test_the_pause_doubles_up_to_an_hour(self):
         slots = module("slots.slots")
         self.assertEqual([slots.pause(k) // timedelta(minutes=1) for k in range(1, 7)], [5, 10, 20, 40, 60, 60])

@@ -3154,8 +3154,9 @@ def own_worktree(tid: int, branch: str) -> Path:
 
 
 def sync_folder(tid: int, branch: str) -> Path | str:
-    """The folder of the chain's branch: the one holding it, else a slot, else a worktree of its own (removed when
-    the sync is done or dropped). A str says why to wait."""
+    """The folder of the chain's branch: the one holding it, else a slot, else, when every slot is held, a worktree
+    of its own (removed when the sync is done or dropped). A str says why to wait: a slot unprepared and waiting out
+    its pause (the worktree's own preparation would be refused the same way)."""
     clear_left_syncs()
     cwd = worktree_of(branch)
     if cwd is not None:
@@ -3163,6 +3164,8 @@ def sync_folder(tid: int, branch: str) -> Path | str:
     cwd = slot_for(f"sync{tid}", branch, dev_branch())
     if not isinstance(cwd, str):
         tasks("field", str(tid), "own_slot", "true")
+        return cwd
+    if slots.waits_for_preparation(cwd):
         return cwd
     path = own_worktree(tid, branch)
     tasks("field", str(tid), "own_worktree", "true")

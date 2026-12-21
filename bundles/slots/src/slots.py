@@ -87,6 +87,12 @@ def wait_reason(text: str) -> str | None:
     return m.group(1) if m else None
 
 
+def waits_for_preparation(reason: str) -> bool:
+    """A wait line (wait_reason) naming an unprepared slot that waits out its pause: a preparation elsewhere (another
+    worktree, slots.prepare_worktree) would most likely be refused the same way, so the caller waits too."""
+    return reason.startswith("no slot")
+
+
 def first_line(text: str) -> str:
     line = (text.strip().splitlines() or [""])[0].strip()
     return line if len(line) <= SHOWN else line[:SHOWN - 3] + "..."
@@ -249,7 +255,8 @@ class Slots:
         """slots:created on the slot as it stands; the `preparing` marker keeps a reserve or a second prepare off the
         slot while it runs. The attempt is recorded first, under the slot's guard, as one that did not finish: a
         reserver that reads the record waits out its pause even when this one never comes back. A refusal records
-        its reason; a success clears the record. The caller owns the slot (a reservation, the marker) and does not
+        its reason; a success clears the record. The marker goes only after the outcome (ready, or the record) is
+        written. The caller owns the slot (its reservation, or the marker `claim_preparation` wrote) and does not
         hold its guard."""
         self.ready(n).unlink(missing_ok=True)
         marker = self.preparing(n)
@@ -262,10 +269,10 @@ class Slots:
             if errors:
                 self.record(n, "\n".join(errors), attempts)
                 raise Unprepared(f"slot {n} is not prepared, slots:created refused:\n" + "\n".join(errors))
+            self.ready(n).write_text("", encoding="utf-8")
+            self.refusals(n).unlink(missing_ok=True)
         finally:
             marker.unlink(missing_ok=True)
-        self.ready(n).write_text("", encoding="utf-8")
-        self.refusals(n).unlink(missing_ok=True)
 
     def unprepared(self, n: int) -> str:
         """What `status` and `reserve` say of an unprepared slot: its last refusal and the next try."""
@@ -292,17 +299,46 @@ def prepare_worktree(api, path: Path) -> None:
 
 # commands' work ------------------------------------------------------------------------------------------------------
 
+def claim_preparation(s: Slots, n: int, again: bool, strict: bool = False) -> str | None:
+    """Claim slot n's preparation by hand (`init`, `prepare`): under its guard, the `preparing` marker, which keeps
+    reserve, borrow and every other preparer off the slot until the outcome is written. None: claimed; else why the
+    slot is left (reserved, being prepared, busy, unreadable; prepared already unless AGAIN). STRICT (one slot named):
+    a reserved or unreadable slot is an error."""
+    slot = s.slot(n)
+    try:
+        with slot.locked(wait=0):  # a handler writes the slot under its own guard
+            if slot.read() is not None:
+                if strict:
+                    raise SlotError(f"slot {n} is reserved; prepare it when it is free")
+                return "reserved, skipped"
+            if s.preparing(n).exists():
+                return "being prepared, skipped"
+            if not again and s.ready(n).exists():
+                return "prepared"
+            s.preparing(n).write_text("", encoding="utf-8")
+            return None
+    except state.Unverifiable as e:
+        msg = f"{e}; `{CMD} release --slot {n} --force` recovers it"
+        if strict:
+            raise SlotError(f"slot {n}: {msg}") from None
+        return msg
+    except echo_api.Busy:
+        return "busy, skipped"
+
+
 def init(s: Slots) -> None:
     base = branches.base(s.api)
     failed = []
     for n in range(1, s.count + 1):
-        try:
-            path = s.make(n, base)
-            if not s.ready(n).exists():
+        path = s.make(n, base)
+        left = "prepared" if s.ready(n).exists() else claim_preparation(s, n, again=False)
+        if left is None:
+            try:
                 s.prepare(n)
-            print(f"slot {n}: {path}")
-        except Unprepared as e:
-            failed.append(str(e))
+            except Unprepared as e:
+                failed.append(str(e))
+                continue
+        print(f"slot {n}: {path}" + (f" ({left})" if left and left != "prepared" else ""))
     if failed:
         raise SlotError("\n".join(failed))
 
@@ -313,26 +349,9 @@ def prepare(s: Slots, only: int | None) -> None:
         if not s.made(n):
             print(f"slot {n}: not created, `init` makes it")
             continue
-        slot = s.slot(n)
-        try:
-            with slot.locked(wait=0):  # claim the preparation; a handler writes the slot under its own guard
-                if slot.read() is not None:
-                    if only:
-                        raise SlotError(f"slot {n} is reserved; prepare it when it is free")
-                    print(f"slot {n}: reserved, skipped")
-                    continue
-                if s.preparing(n).exists():
-                    print(f"slot {n}: being prepared, skipped")
-                    continue
-                s.preparing(n).write_text("", encoding="utf-8")
-        except state.Unverifiable as e:
-            msg = f"slot {n}: {e}; `{CMD} release --slot {n} --force` recovers it"
-            if only:
-                raise SlotError(msg) from None
-            print(msg)
-            continue
-        except echo_api.Busy:
-            print(f"slot {n}: busy, skipped")
+        left = claim_preparation(s, n, again=True, strict=bool(only))
+        if left is not None:
+            print(f"slot {n}: {left}")
             continue
         try:
             s.prepare(n)
@@ -494,8 +513,8 @@ def reserve(s: Slots, task: str, branch: str | None, base_branch: str | None = N
 
 def not_reserved(s: Slots, tag: str, numbers: list[int], held: dict[int, str], paused: set[int],
                  unfit: dict[int, str]) -> SlotError:
-    """`reserve`'s answer when no slot took the task; its first line says whether waiting helps (WAITS): some slot is
-    held, or unprepared and tried again after its pause."""
+    """The answer of `reserve` or `borrow` when no slot took the task; its first line says whether waiting helps
+    (WAITS): some slot is held, or unprepared and tried again after its pause."""
     of = "" if tag == WORK_TAG else f" of the tag {tag}"
     if numbers and not held and not paused:
         return SlotError(f"no slot{of} can take the task, none is taken (waiting will not help): "
@@ -531,29 +550,48 @@ def borrow_reserved(s: Slots, task: str, commit: str, tag: str = WORK_TAG,
     find and give back the slot of a borrow it was stopped in; None makes a new one."""
     numbers = s.tag_slots.get(tag, [])
     ident = reservation or state.new_id()
+    held, paused, unfit = {}, set(), {}  # as in reserve: why each slot did not take it
     for n in numbers:
         path = s.path(n)
-        if not s.made(n) or not s.ready(n).exists():
+        if s.preparing(n).exists():
+            held[n] = f"slot {n} is being prepared"
+            continue
+        if not s.made(n) or not s.ready(n).exists():  # a borrow prepares nothing (making one may take long)
+            if s.paused(n):
+                paused.add(n)
+            else:
+                unfit[n] = f"slot {n} is {s.unprepared(n)} (a borrow takes only a prepared slot)"
             continue
         slot = s.slot(n)
         info = {"id": ident, "task": task, "branch": "", "base": commit, "time": now()}
         try:
             with slot.locked(wait=0):
-                if s.preparing(n).exists() or not slot.claim(info):  # claimed before switching: one borrow a tree
+                if s.preparing(n).exists():
+                    held[n] = f"slot {n} is being prepared"
                     continue
-                if s.dirty(n) or subprocess.run(["git", "switch", "-q", "--detach", commit], cwd=path,
-                                                capture_output=True).returncode != 0:
+                if not slot.claim(info):  # claimed before switching: one borrow a tree
+                    held[n] = ""
+                    continue
+                if s.dirty(n):
+                    unfit[n] = f"slot {n} has uncommitted changes"
+                elif subprocess.run(["git", "switch", "-q", "--detach", commit], cwd=path,
+                                    capture_output=True).returncode != 0:
+                    unfit[n] = f"slot {n} cannot switch to {commit}"
+                if n in unfit:
                     slot.drop()
                     continue
         except echo_api.Busy:
+            held[n] = f"slot {n} is busy"
             continue
-        if s.veto("reserved", s.payload(n, path, task=task, branch="", reservation=info["id"])):
+        errors = s.veto("reserved", s.payload(n, path, task=task, branch="", reservation=info["id"]))
+        if errors:
             _rollback(s, slot, info["id"])
+            unfit[n] = f"slot {n}: slots:reserved refused: {first_line(errors[0])}"
             continue
         print(f"reserved slot {n} for {task}: at {commit}")
         print(f"work only in: {path}")
         return path, info["id"]
-    raise none_free(s, tag, numbers, " (no free prepared slot)")
+    raise not_reserved(s, tag, numbers, held, paused, unfit)
 
 
 def release(s: Slots, n: int, force: bool, delete_branch: bool = False, expected: str | None = None,

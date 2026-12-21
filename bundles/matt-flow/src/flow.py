@@ -186,7 +186,6 @@ unit's setting `load_cap` > 1, measured CPU load by other processes discounts it
 does not; without a load sample the wall time counts in full); one budget over several runs (the hand-in and its
 reruns alone, the release's three runs) spends what each run's `budget:` line says.
 """
-import copy
 import fnmatch
 import io
 import json
@@ -198,7 +197,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import traceback
 from pathlib import Path
 from typing import NamedTuple
 
@@ -298,49 +296,10 @@ def ignored() -> tuple[str, ...]:
         return ()
 
 
-def _runtime_at(where: Path):
-    """The flow's runtime scoped to the worktree at `where`: the same set and loaded units, the worktree's project
-    root, git directory and common directory. None when there is no runtime or `where` is not a worktree (the client
-    starts instead)."""
-    rt = getattr(API, "_rt", None)
-    if rt is None:
-        return None
-    try:
-        here = Path(where).resolve()
-        current = Path(rt.root).resolve()
-    except OSError:
-        return None
-    if os.path.normcase(str(here)) == os.path.normcase(str(current)):
-        return rt
-    dot = here / ".git"
-    try:
-        if dot.is_dir():
-            git_dir = dot
-        elif dot.is_file():
-            line = dot.read_text(encoding="utf-8", errors="replace").strip()
-            if not line.startswith("gitdir:"):
-                return None
-            target = Path(line[len("gitdir:"):].strip())
-            git_dir = target if target.is_absolute() else here / target
-        else:
-            return None
-        git_dir = git_dir.resolve()
-        common = git_dir
-        marker = git_dir / "commondir"
-        if marker.is_file():
-            target = Path(marker.read_text(encoding="utf-8", errors="replace").strip())
-            common = (target if target.is_absolute() else git_dir / target).resolve()
-    except OSError:
-        return None
-    scope = copy.copy(rt)
-    scope.root, scope.git_dir, scope.common_dir = here, git_dir, common
-    return scope
-
-
 def _in_process(args: tuple[str, ...], where: Path, env: dict):
     """A unit command of the flow's own set in this process, in the worktree at `where`; None: the client starts it
     (a unit or command not in the set, no runtime, or a folder that is not a worktree). Returns what a client call
-    does: stdout, stderr and the exit code (a refusal 2, an echo error 1, a crash 1 with its traceback)."""
+    does: stdout, stderr and the exit code, with core's dispatch and error mapping."""
     global API
     rt = getattr(API, "_rt", None)
     if rt is None or len(args) < 2:
@@ -348,12 +307,21 @@ def _in_process(args: tuple[str, ...], where: Path, env: dict):
     u = rt.by.get(args[0])
     if u is None or args[1] not in u.commands:  # the client gives its own message for a name it does not know
         return None
-    scope = _runtime_at(where)
-    if scope is None:
-        return None
+    try:
+        same = os.path.normcase(str(Path(where).resolve())) == os.path.normcase(str(Path(rt.root).resolve()))
+    except OSError:
+        same = False
+    scope = None
+    if not same:
+        try:
+            scope = API.scope(where)
+        except API.EchoError:
+            return None
     try:
         out_file, err_file = tempfile.TemporaryFile(buffering=0), tempfile.TemporaryFile(buffering=0)
     except OSError:
+        if scope is not None:
+            scope.close()
         return None
     out_wrap = err_wrap = None
     saved_fds = []
@@ -367,7 +335,6 @@ def _in_process(args: tuple[str, ...], where: Path, env: dict):
                 stream.flush()
             except Exception:
                 pass
-        refused, error = API.Refused, API.EchoError
         out_wrap = io.TextIOWrapper(out_file, encoding="utf-8", errors="replace", newline="\n",
                                     line_buffering=bool(getattr(saved_out, "line_buffering", False)))
         err_wrap = io.TextIOWrapper(err_file, encoding="utf-8", errors="replace", newline="\n",
@@ -388,27 +355,7 @@ def _in_process(args: tuple[str, ...], where: Path, env: dict):
         os.environ.update(env)
         sys.argv = [str(Path(where) / "_echo" / "client" / "echo.py"), *args]
         try:
-            handler = scope.handler(u, u.commands[args[1]])
-            rc = handler(type(API)(scope, u.name), list(args[2:])) or 0
-        except refused as e:
-            print(f"echo: {e.point} refused:\n{e}", file=sys.stderr)
-            rc = 2
-        except error as e:
-            print(f"echo: {e}", file=sys.stderr)
-            rc = 1
-        except KeyboardInterrupt:
-            rc = 130
-        except SystemExit as e:
-            if e.code is None:
-                rc = 0
-            elif isinstance(e.code, int):
-                rc = e.code
-            else:
-                print(e.code, file=sys.stderr)
-                rc = 1
-        except Exception:
-            traceback.print_exc()
-            rc = 1
+            rc = API.dispatch(args, scope)
         finally:
             for stream in (out_wrap, err_wrap):
                 try:
@@ -434,12 +381,18 @@ def _in_process(args: tuple[str, ...], where: Path, env: dict):
                         wrap.detach()
                     except Exception:
                         pass
-            out_file.seek(0)
-            out = out_file.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
-            out_file.close()
-            err_file.seek(0)
-            err = err_file.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
-            err_file.close()
+            try:
+                out_file.seek(0)
+                out = out_file.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            finally:
+                out_file.close()
+            try:
+                err_file.seek(0)
+                err = err_file.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            finally:
+                err_file.close()
+            if scope is not None:
+                scope.close()
     return subprocess.CompletedProcess(list(args), rc, out, err)
 
 

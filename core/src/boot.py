@@ -16,6 +16,37 @@ from .host import python_m
 EXIT_REFUSED = 2
 
 
+def errors(call) -> int:
+    """Call mapping the client's expected failures to its messages and exit codes."""
+    try:
+        return call() or 0
+    except Refused as e:
+        print(f"echo: {e.point} refused:\n{e}", file=sys.stderr)
+        return EXIT_REFUSED
+    except EchoError as e:
+        print(f"echo: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    except SystemExit as e:
+        if e.code is None:
+            return 0
+        if isinstance(e.code, int):
+            return e.code
+        print(e.code, file=sys.stderr)
+        return 1
+    except Exception:
+        traceback.print_exc()
+        return 1
+
+
+def run(rt, argv: list[str]) -> int:
+    """Run `argv` in this process on an existing runtime with the client's error mapping. The runtime stays its
+    owner's: never closed here."""
+    from . import commands
+    return errors(lambda: commands.dispatch(rt, argv))
+
+
 def main(root: Path, set_path: Path, argv: list[str]) -> int:
     sys.dont_write_bytecode = True
     for stream in (sys.stdout, sys.stderr):
@@ -26,20 +57,14 @@ def main(root: Path, set_path: Path, argv: list[str]) -> int:
     from . import commands
     from .runtime import Runtime
     rt = None
-    try:
+
+    def go():
+        nonlocal rt
         rt = Runtime(root, set_path)
-        return commands.dispatch(rt, argv) or 0
-    except Refused as e:
-        print(f"echo: {e.point} refused:\n{e}", file=sys.stderr)
-        return EXIT_REFUSED
-    except EchoError as e:
-        print(f"echo: {e}", file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        return 130
-    except Exception:
-        traceback.print_exc()
-        return 1
+        return commands.dispatch(rt, argv)
+
+    try:
+        return errors(go)
     finally:
         if rt is not None:
             rt.close()

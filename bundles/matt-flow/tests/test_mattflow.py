@@ -159,6 +159,8 @@ print(sys.stdin.read().split("<notes>\\n")[1].split("- ")[1].splitlines()[0])
 # Local command standing in for any unit command the flow calls in process or by the client.
 PROBE = """import os, subprocess, sys
 
+VARIANT = "main"
+
 
 def run(api, argv):
     if argv[:1] == ["refuse"]:
@@ -172,6 +174,7 @@ def run(api, argv):
     print(f"root={api.project.root}")
     print(f"err root={api.project.root}", file=sys.stderr)
     print(f"env={os.environ.get('PROBE_VALUE', '')}; scope={os.environ.get('ECHO_TASK_SCOPE', '')}")
+    print(f"variant={VARIANT}; scheme={api.of('versions').settings['scheme']}")
     if argv[:1] == ["child"]:
         subprocess.run([sys.executable, "-c",
                         "import sys; print('child out'); print('child err', file=sys.stderr)"], check=True)
@@ -815,6 +818,54 @@ class EchoInProcessTests(TestCase):
         self.assertIn("env=call; scope=", got.stdout)
         self.assertEqual((os.environ.get("PROBE_VALUE"), os.environ.get("ECHO_TASK_SCOPE")),
                          (old["PROBE_VALUE"], old["ECHO_TASK_SCOPE"]))
+
+    def test_a_slot_s_local_unit_and_settings_are_its_own_and_do_not_leak_back(self):
+        slot = self.p.tmp / "slot"
+        self.p.git("worktree", "add", "-q", "--detach", str(slot))
+        main_first = self.flow.echo("local", "probe")
+        self.assertIn("variant=main; scheme=semver", main_first.stdout)  # fills the main settings cache
+        local_json = slot / "_echo/local/unit.json"
+        doc = json.loads(local_json.read_text(encoding="utf-8"))
+        doc["configure"] = {"versions": {"scheme": "counter"}}
+        local_json.write_text(json.dumps(doc), encoding="utf-8")
+        (slot / "_echo/local/src/probe.py").write_text(PROBE.replace('VARIANT = "main"', 'VARIANT = "slot"'),
+                                                       encoding="utf-8")
+        in_slot = self.flow.echo("local", "probe", cwd=slot)
+        self.assertEqual(in_slot.returncode, 0, in_slot.stderr)
+        self.assertIn(f"root={slot.resolve()}", in_slot.stdout)
+        self.assertIn("variant=slot; scheme=counter", in_slot.stdout)
+        main_again = self.flow.echo("local", "probe")
+        self.assertIn("variant=main; scheme=semver", main_again.stdout)  # its modules and settings are back
+
+
+class HeartbeatTests(TestCase):
+    """The session heartbeat writes to its own duplicate of stdout, so an in-process command's capture leaves it
+    in the runner's log."""
+
+    tags = ("cpu-low", "disk-low")
+
+    def test_the_heartbeat_writes_to_the_stream_it_is_given(self):
+        cli = module("matt-flow.cli")
+
+        class Once:
+            waits = 0
+
+            def wait(self, seconds):
+                self.waits += 1
+                return self.waits > 1
+
+        out = io.StringIO()
+        cli._beat(Once(), out)
+        self.assertIn("tests running, 0 min", out.getvalue())
+
+    def test_the_heartbeat_stream_is_a_duplicate_of_stdout(self):
+        cli = module("matt-flow.cli")
+        stream, own = cli._heartbeat_stream()
+        if own:
+            self.addCleanup(stream.close)
+            self.assertNotEqual(stream.fileno(), sys.stdout.fileno())
+        else:
+            self.assertIs(stream, sys.stdout)
 
 
 class SlotForTests(TestCase):

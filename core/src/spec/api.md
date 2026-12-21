@@ -43,6 +43,8 @@ The only module of core a unit imports. Everything a unit gets from core is here
 | `api.python_launcher()` | the Python command a generated launcher runs: `python` on Windows, `python3` elsewhere |
 | `api.env(build=None)` | the environment a child must get to stay on this set, or to run on `build` |
 | `api.detach(argv, cwd=None, log=None)` | a process that outlives the caller and its session (Windows: breakaway, else WMI), on `api.env()`; "" or a warning |
+| `api.scope(root)` | a runtime of this set scoped to the worktree `root` (another worktree of this clone): installed units reused, its `_echo/local`, settings and handlers isolated; the caller owns it and calls `close()` |
+| `api.dispatch(argv, runtime=None)` | a command in this process on `runtime` (default: this runtime) with the client's error mapping; stdout/stderr are the process's, returns the exit code; never closes `runtime` |
 
 `build`: the path of another set (a chain's, recorded when it was released): the child runs that set's core and
 units; a set whose file or core is no longer installed is an `EchoError`, never this set instead.

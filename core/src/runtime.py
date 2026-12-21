@@ -1,4 +1,5 @@
 """The runtime: a set loaded for one worktree. Finds artifacts, exposes units' packages, resolves points."""
+import copy
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -43,6 +44,35 @@ def deps_of(members) -> list[str]:
 
 def deps_key(deps: list[str]) -> str:
     return build.sha(build.canonical(sorted(deps)))
+
+
+
+def _worktree_paths(root: Path) -> tuple[Path, Path]:
+    """(git dir, common dir) of the worktree at `root`, without starting git for the usual `.git` directory/file."""
+    dot = root / ".git"
+    if dot.is_dir():
+        gd = dot.resolve()
+    elif dot.is_file():
+        try:
+            line = dot.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError as e:
+            raise EchoError(f"{dot}: {e}") from None
+        if not line.startswith("gitdir:"):
+            raise EchoError(f"{dot}: not a gitdir file")
+        target = Path(line[len("gitdir:"):].strip())
+        gd = (target if target.is_absolute() else root / target).resolve()
+    else:
+        gd = Path(git_dir(root)).resolve()
+    common = gd
+    marker = gd / "commondir"
+    if marker.is_file():
+        try:
+            line = marker.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError as e:
+            raise EchoError(f"{marker}: {e}") from None
+        target = Path(line)
+        common = (target if target.is_absolute() else gd / target).resolve()
+    return gd, common
 
 
 class Runtime:
@@ -258,7 +288,74 @@ class Runtime:
             env["PYTHONPATH"] = os.pathsep.join(p for p in (str(self.pyenv), os.environ.get("PYTHONPATH")) if p)
         return env
 
+    def scope(self, root: Path | str) -> "Runtime":
+        """A runtime of this same set for the worktree at `root` (another worktree of this clone): installed units are
+        reused, the worktree's `_echo/local` unit is loaded and validated, its settings cache is fresh and its local
+        modules are isolated while the scope lives. The caller owns it: `close()` restores this runtime's local
+        modules and never touches its active record."""
+        target = Path(root).resolve()
+        git_dir_, common_dir_ = _worktree_paths(target)
+        if os.path.normcase(str(common_dir_)) != os.path.normcase(str(Path(self.common_dir).resolve())):
+            raise EchoError(f"{target} is not a worktree of this clone ({self.common_dir})")
+        scope = copy.copy(self)
+        scope.root, scope.git_dir, scope.common_dir = target, git_dir_, common_dir_
+        scope._settings = {}
+        installed = [u for u in self.members if u.name != "local"]
+        found = {u.name: u for u in installed}
+        local_dir = target / LOCAL_DIR
+        if (local_dir / "unit.json").is_file():
+            local = units.read(local_dir)
+            if local.name != "local":
+                raise EchoError(f"{local_dir / 'unit.json'}: the project's unit is named local")
+            local.origin = f"tree:{local_dir}"
+            local.extra["pkgdir"] = local_dir / "src"
+            local.extra["source"] = True
+            found["local"] = local
+        order = sets.topo(set(found), {n: set(u.requires) for n, u in found.items()})
+        scope.members = [found[n] for n in order]
+        scope.by = {u.name: u for u in scope.members}
+        sets.check(scope.members)
+        scope._check_local()
+        scope.pkgdirs = {u.package: u.extra["pkgdir"] for u in scope.members if u.name != "core"}
+        scope.pyenv = scope._pyenv()
+        saved = {name: mod for name, mod in sys.modules.items()
+                 if name == "echo_ext.local" or name.startswith("echo_ext.local.")}
+        for name in saved:
+            del sys.modules[name]
+        scope._saved_local = saved
+        scope._scoped, scope._closed, scope._pyenv_added = True, False, False
+        scope._finder = Finder(scope.pkgdirs)
+        sys.meta_path.insert(0, scope._finder)
+        if scope.pyenv and str(scope.pyenv) not in sys.path:
+            sys.path.append(str(scope.pyenv))
+            scope._pyenv_added = True
+        return scope
+
+    def _close_scoped(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._finder in sys.meta_path:
+            sys.meta_path.remove(self._finder)
+        for name in [m for m in sys.modules if m == "echo_ext.local" or m.startswith("echo_ext.local.")]:
+            del sys.modules[name]
+        sys.modules.update(self._saved_local)
+        parent = sys.modules.get("echo_ext")
+        if parent is not None:
+            if "echo_ext.local" in self._saved_local:
+                setattr(parent, "local", self._saved_local["echo_ext.local"])
+            elif hasattr(parent, "local"):
+                delattr(parent, "local")
+        if self._pyenv_added:
+            try:
+                sys.path.remove(str(self.pyenv))
+            except ValueError:
+                pass
+
     def close(self) -> None:
+        if getattr(self, "_scoped", False):
+            self._close_scoped()
+            return
         try:
             self._active.unlink()
         except OSError:

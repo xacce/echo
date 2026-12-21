@@ -553,21 +553,18 @@ def borrow_reserved(s: Slots, task: str, commit: str, tag: str = WORK_TAG,
     held, paused, unfit = {}, set(), {}  # as in reserve: why each slot did not take it
     for n in numbers:
         path = s.path(n)
-        if s.preparing(n).exists():
-            held[n] = f"slot {n} is being prepared"
-            continue
-        if not s.made(n) or not s.ready(n).exists():  # a borrow prepares nothing (making one may take long)
-            if s.paused(n):
-                paused.add(n)
-            else:
-                unfit[n] = f"slot {n} is {s.unprepared(n)} (a borrow takes only a prepared slot)"
-            continue
         slot = s.slot(n)
         info = {"id": ident, "task": task, "branch": "", "base": commit, "time": now()}
         try:
-            with slot.locked(wait=0):
+            with slot.locked(wait=0):  # what the slot is, read under the guard every preparer writes it under
                 if s.preparing(n).exists():
                     held[n] = f"slot {n} is being prepared"
+                    continue
+                if not s.made(n) or not s.ready(n).exists():  # a borrow prepares nothing (making one may take long)
+                    if s.paused(n):
+                        paused.add(n)
+                    else:
+                        unfit[n] = f"slot {n} is {s.unprepared(n)} (a borrow takes only a prepared slot)"
                     continue
                 if not slot.claim(info):  # claimed before switching: one borrow a tree
                     held[n] = ""

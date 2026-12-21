@@ -442,6 +442,42 @@ class SlotsTest(TestCase):
                       "(hook:created", r.stderr)
         self.assertIn("(a borrow takes only a prepared slot)", r.stderr)
 
+    def test_a_borrow_reads_the_slot_under_its_guard(self):
+        """A manual preparation refused between a borrower's first look and its guard: the borrower, under the guard,
+        finds the slot unprepared and in its pause, and leaves it untouched."""
+        p = self.proj(slots={"count": 1})
+        self.assertEqual(self.slots_cmd(p, "init").returncode, 0)
+        slot_dir = self.slots / "1"
+        head = out(slot_dir, "rev-parse", "HEAD")
+        slots = module("slots.slots")
+        s = slots.Slots(p.api("slots"))
+        refused = []
+
+        class Late:
+            """The slot, whose guard is taken only after a manual preparation was refused."""
+
+            def __init__(self, slot):
+                self.slot = slot
+
+            def __getattr__(self, name):
+                return getattr(self.slot, name)
+
+            def locked(self, wait=None):
+                if not refused:
+                    refused.append(test.slots_cmd(p, "prepare", "--slot", "1", SLOT_FAIL="created"))
+                return self.slot.locked(wait)
+
+        test, real = self, s.slot
+        s.slot = lambda n: Late(real(n))
+        with self.assertRaises(slots.SlotError) as e:
+            slots.borrow_reserved(s, "arc-1", "HEAD")
+        self.assertEqual(refused[0].returncode, 1, refused[0].stdout)
+        self.assertIn("no slot is free now, the task waits: slot 1 is not prepared (hook:created: failed on purpose",
+                      str(e.exception))
+        self.assertFalse(self.holder(p, 1).exists())  # never claimed
+        self.assertEqual(out(slot_dir, "rev-parse", "HEAD"), head)  # never switched
+        self.assertNotIn("reserved", [x["point"] for x in self.log()])
+
     def test_the_pause_doubles_up_to_an_hour(self):
         slots = module("slots.slots")
         self.assertEqual([slots.pause(k) // timedelta(minutes=1) for k in range(1, 7)], [5, 10, 20, 40, 60, 60])

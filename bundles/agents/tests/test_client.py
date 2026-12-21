@@ -3750,8 +3750,10 @@ class FakeCLI(TestCase):
         api = self.account("claude")
         for tools in (False, True):
             with self.subTest(tools=tools):
+                (self.p.root / "claude.session").unlink(missing_ok=True)
                 result = client.call(dict(self.job, tools=tools), api=api)
-                self.assertEqual((result["outcome"], result["reply"]), ("done", "private prompt"), result)
+                self.assertEqual(result["outcome"], "done", result)
+                self.assertEqual(result.get("reply"), "private prompt")
 
     def test_every_cli_is_stopped_after_its_answer_lingers(self):
         with mock.patch.object(supervision, "LINGER_SECONDS", .2):

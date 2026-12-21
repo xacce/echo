@@ -131,10 +131,14 @@ class SlotsTest(TestCase):
         old_group = [{"matcher": "startup|resume|clear|compact",
                       "hooks": [{"type": "command", "command": 'old-python -c "old"'}]}]
         (local / "src" / "old.py").write_text(
+            "from echo_ext.agents.session import LINE\n\n"
             "GROUP = " + repr(old_group) + "\n\n"
             "def sync(api, payload):\n"
-            "    return {'fragments': [{'path': '.codex/hooks.json', 'json': ['hooks', 'SessionStart'],\n"
-            "                            'value': GROUP}]}\n", encoding="utf-8", newline="\n")
+            "    return {'fragments':\n"
+            "            [{'path': f, 'marker': 'agents', 'text': LINE} for f in ('CLAUDE.md', 'AGENTS.md')] +\n"
+            "            [{'path': f, 'json': ['hooks', 'SessionStart'], 'value': [GROUP]}\n"
+            "             for f in ('.claude/settings.local.json', '.codex/hooks.json')]}\n",
+            encoding="utf-8", newline="\n")
         codex = p.root / ".codex"
         codex.mkdir(exist_ok=True)
         (codex / "hooks.json").write_text(

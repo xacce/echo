@@ -80,6 +80,7 @@ class RunnerTests(RunnerProject, TestCase):
                   f"python _echo/client/echo.py tasks chain 1 build")
         p = self.bg()
         self.wait(lambda: "waiting" in self.events_now(1), "the chain's build hold")
+        self.wait(lambda: self.task(1)["status"] == "open", "the held task back in open")
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.task(1)["status"], "open")
         self.assertEqual(self.sql("SELECT build FROM chains WHERE root=1")[0][0], old)

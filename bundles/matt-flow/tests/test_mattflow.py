@@ -162,6 +162,31 @@ if os.listdir("."):  # the picker runs in an empty folder, away from the project
 print(sys.stdin.read().split("<notes>\\n")[1].split("- ")[1].splitlines()[0])
 """
 
+# Local command standing in for any unit command the flow calls in process or by the client.
+PROBE = """import os, subprocess, sys
+
+VARIANT = "main"
+
+
+def run(api, argv):
+    if argv[:1] == ["refuse"]:
+        raise api.Refused("local:probe", [("local:no", "not allowed")])
+    if argv[:1] == ["error"]:
+        raise api.EchoError("boom")
+    if argv[:1] == ["crash"]:
+        raise RuntimeError("broken")
+    if argv[:1] == ["code"]:
+        return 3
+    print(f"root={api.project.root}")
+    print(f"err root={api.project.root}", file=sys.stderr)
+    print(f"env={os.environ.get('PROBE_VALUE', '')}; scope={os.environ.get('ECHO_TASK_SCOPE', '')}")
+    print(f"variant={VARIANT}; scheme={api.of('versions').settings['scheme']}")
+    if argv[:1] == ["child"]:
+        subprocess.run([sys.executable, "-c",
+                        "import sys; print('child out'); print('child err', file=sys.stderr)"], check=True)
+    return 0
+"""
+
 
 # no automatic gc or maintenance in the test projects: each started a git process after many commands
 QUIET_GIT = (("gc.auto", "0"), ("maintenance.auto", "false"))
@@ -704,6 +729,231 @@ class MarksOffTests(TestCase):
         self.assertEqual(git(self.repo, "rev-list", "--count", "HEAD"), "1")
         self.flow.tests_info = lambda: None
         self.assertEqual(self.flow.marks_off(self.repo), [])
+
+
+class EchoInProcessTests(TestCase):
+    """echo(): a unit command of the flow's set runs in this process for the call's worktree, with the client's
+    output, exit code and errors; a unit missing from the set falls back to the client."""
+
+    tags = ("cpu-low", "disk-low")
+
+    def setUp(self):
+        self.p = self.project(units=["matt-flow"],
+                              local={"requires": {"matt-flow": ">=1"}, "commands": {"probe": "probe:run"}},
+                              files={"_echo/local/src/probe.py": PROBE})
+        self.flow = fresh("flow")
+        self.api = self.p.api("matt-flow")
+        self.flow.bind(self.api)
+
+    def normalized(self, text: str) -> str:
+        """The crash output with the artifact roots normalized: the test process and the client use different roots."""
+        roots = [str((self.p.home / "store").resolve())]
+        if os.environ.get("ECHO_TEST_BUILDS"):
+            roots.append(str(Path(os.environ["ECHO_TEST_BUILDS"]).resolve()))
+        for root in roots:
+            text = text.replace(root, "<store>")
+        return text
+
+    def assert_client_same(self, args, **kw):
+        """The flow's echo and the project's client give the same output and exit code."""
+        client = self.p.run(*args, **kw)
+        got = self.flow.echo(*args, check=False, **kw)
+        self.assertEqual((got.returncode, got.stdout, got.stderr),
+                         (client.returncode, client.stdout, client.stderr))
+        return got
+
+    def test_a_command_of_the_set_runs_in_process_with_the_client_s_answer(self):
+        client = self.p.run("local", "probe", "child")
+        seen, original = [], subprocess.run
+
+        def run(cmd, *args, **kwargs):
+            seen.append(cmd)
+            return original(cmd, *args, **kwargs)
+
+        with mock.patch.object(self.flow.subprocess, "run", side_effect=run):
+            got = self.flow.echo("local", "probe", "child")
+        self.assertEqual((got.returncode, got.stdout, got.stderr),
+                         (client.returncode, client.stdout, client.stderr))
+        self.assertEqual(got.returncode, 0)
+        self.assertIn("child out", got.stdout)
+        self.assertIn("child err", got.stderr)
+        self.assertFalse([c for c in seen if any(str(x).replace("\\", "/").endswith("_echo/client/echo.py")
+                                                 for x in c)])
+
+    def test_errors_and_exit_codes_surface_as_by_the_client(self):
+        for args in (("local", "probe", "refuse"), ("local", "probe", "error"), ("local", "probe", "code")):
+            with self.subTest(args=args):
+                self.assert_client_same(args)
+        with self.assertRaises(self.flow.FlowError) as e:
+            self.flow.echo("local", "probe", "refuse")
+        self.assertEqual(str(e.exception), "local probe: echo: local:probe refused:\nlocal:no: not allowed")
+        crash_client = self.p.run("local", "probe", "crash")
+        crash = self.flow.echo("local", "probe", "crash", check=False)
+        self.assertEqual((crash.returncode, crash.stdout),
+                         (crash_client.returncode, crash_client.stdout))
+        self.assertEqual(self.normalized(crash.stderr), self.normalized(crash_client.stderr))
+        self.assertIn("RuntimeError: broken", crash.stderr)
+        bad = self.p.tmp / "bad-ids"
+        bad.write_bytes(b"\xff\xfe\xfd")
+        args = ("tests", "list", "--ids-file", str(bad))
+        client = self.p.run(*args)
+        got = self.flow.echo(*args, check=False)
+        self.assertEqual((got.returncode, got.stdout), (client.returncode, client.stdout))
+        self.assertEqual(self.normalized(got.stderr), self.normalized(client.stderr))
+
+    def test_a_unit_missing_from_the_set_falls_back_to_the_client(self):
+        client = self.p.run("nosuch", "cmd")
+        client_missing = self.p.run("local", "nosuch")
+        seen, original = [], subprocess.run
+
+        def run(cmd, *args, **kwargs):
+            seen.append(cmd)
+            return original(cmd, *args, **kwargs)
+
+        with mock.patch.object(self.flow.subprocess, "run", side_effect=run):
+            got = self.flow.echo("nosuch", "cmd", check=False)
+            missing = self.flow.echo("local", "nosuch", check=False)
+        self.assertEqual((got.returncode, got.stdout, got.stderr),
+                         (client.returncode, client.stdout, client.stderr))
+        self.assertEqual(got.returncode, 1)
+        self.assertIn("no unit or core command 'nosuch'", got.stderr)
+        self.assertEqual(len([c for c in seen if any(str(x).replace("\\", "/").endswith("_echo/client/echo.py")
+                                                      for x in c)]), 2)
+        self.assertEqual((missing.returncode, missing.stdout, missing.stderr),
+                         (client_missing.returncode, client_missing.stdout, client_missing.stderr))
+        self.assertIn("has no command 'nosuch'", missing.stderr)
+
+    def test_the_scope_is_the_slot_s_root_not_the_main_checkout(self):
+        slot = self.p.tmp / "slot"
+        self.p.git("worktree", "add", "-q", "--detach", str(slot))
+        got = self.assert_client_same(("local", "probe", "child"), cwd=slot)
+        self.assertIn(f"root={slot.resolve()}", got.stdout)
+        self.assertNotIn(f"root={self.p.root.resolve()}", got.stdout)
+        self.assertIn(f"err root={slot.resolve()}", got.stderr)
+
+    def test_the_call_gets_the_client_env_out_of_the_task_s_scope_and_restores_it(self):
+        old = {k: os.environ.get(k) for k in ("PROBE_VALUE", "ECHO_TASK_SCOPE")}
+        os.environ["PROBE_VALUE"], os.environ["ECHO_TASK_SCOPE"] = "outer", "9"
+        try:
+            got = self.assert_client_same(("local", "probe"), env={"PROBE_VALUE": "call"})
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertIn("env=call; scope=", got.stdout)
+        self.assertEqual((os.environ.get("PROBE_VALUE"), os.environ.get("ECHO_TASK_SCOPE")),
+                         (old["PROBE_VALUE"], old["ECHO_TASK_SCOPE"]))
+
+    def test_a_slot_s_local_unit_and_settings_are_its_own_and_do_not_leak_back(self):
+        slot = self.p.tmp / "slot"
+        self.p.git("worktree", "add", "-q", "--detach", str(slot))
+        main_first = self.flow.echo("local", "probe")
+        self.assertIn("variant=main; scheme=semver", main_first.stdout)  # fills the main settings cache
+        local_json = slot / "_echo/local/unit.json"
+        doc = json.loads(local_json.read_text(encoding="utf-8"))
+        doc["configure"] = {"versions": {"scheme": "counter"}}
+        local_json.write_text(json.dumps(doc), encoding="utf-8")
+        (slot / "_echo/local/src/probe.py").write_text(PROBE.replace('VARIANT = "main"', 'VARIANT = "slot"'),
+                                                       encoding="utf-8")
+        in_slot = self.flow.echo("local", "probe", cwd=slot)
+        self.assertEqual(in_slot.returncode, 0, in_slot.stderr)
+        self.assertIn(f"root={slot.resolve()}", in_slot.stdout)
+        self.assertIn("variant=slot; scheme=counter", in_slot.stdout)
+        main_again = self.flow.echo("local", "probe")
+        self.assertIn("variant=main; scheme=semver", main_again.stdout)  # its modules and settings are back
+
+    def test_a_same_root_call_reloads_local_its_settings_and_handlers(self):
+        self.flow.echo("local", "probe")  # loads and caches the local files
+        local_json = self.p.root / "_echo/local/unit.json"
+        doc = json.loads(local_json.read_text(encoding="utf-8"))
+        doc["configure"] = {"versions": {"scheme": "counter"}}
+        local_json.write_text(json.dumps(doc), encoding="utf-8")
+        (self.p.root / "_echo/local/src/probe.py").write_text(
+            PROBE.replace('VARIANT = "main"', 'VARIANT = "reloaded"'), encoding="utf-8")
+        got = self.flow.echo("local", "probe")
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn("variant=reloaded; scheme=counter", got.stdout)
+
+    def test_scope_refuses_a_subdirectory_and_blocks_a_parent_local_package(self):
+        slot = self.p.tmp / "slot"
+        self.p.git("worktree", "add", "-q", "--detach", str(slot))
+        sub = slot / "sub"
+        sub.mkdir()
+        with self.assertRaisesRegex(self.api.EchoError, "not a worktree of this clone"):
+            self.api.scope(sub)
+        importlib.import_module("echo_ext.local.probe")  # the parent local package is cached and imported
+        pkg = sys.modules["echo_ext.local"]
+        (slot / "_echo/local").rename(slot / "_elsewhere")
+        scope = self.api.scope(slot)
+        try:
+            with self.assertRaises(ModuleNotFoundError):
+                importlib.import_module("echo_ext.local")
+            with self.assertRaises(ImportError):
+                exec("from echo_ext import local", {})
+        finally:
+            scope.close()
+        self.assertIs(sys.modules["echo_ext.local"], pkg)
+        self.assertIs(__import__("echo_ext", fromlist=["local"]).local, pkg)
+
+    def test_a_scope_setup_oserror_falls_back_to_the_client_before_dispatch(self):
+        client_ok = self.p.run("local", "probe")
+        client_err = self.p.run("local", "probe", "error")
+        with mock.patch.object(self.api, "scope", side_effect=PermissionError(13, "held open")):
+            ok = self.flow.echo("local", "probe", check=False)
+            self.assertEqual((ok.returncode, ok.stdout, ok.stderr),
+                             (client_ok.returncode, client_ok.stdout, client_ok.stderr))
+            err = self.flow.echo("local", "probe", "error", check=False)
+            self.assertEqual((err.returncode, err.stdout, err.stderr),
+                             (client_err.returncode, client_err.stdout, client_err.stderr))
+            with self.assertRaises(self.flow.FlowError) as e:
+                self.flow.echo("local", "probe", "error")
+            self.assertEqual(str(e.exception), "local probe: " + (client_err.stdout + client_err.stderr).strip())
+
+    def test_scope_settings_defaults_are_not_shared_mutably(self):
+        slot = self.p.tmp / "slot"
+        self.p.git("worktree", "add", "-q", "--detach", str(slot))
+        parent = self.api.of("tests").settings
+        scope = self.api.scope(slot)
+        try:
+            scoped = scope.settings("tests")
+            scoped["ignore"].append("marker")
+            self.assertNotIn("marker", parent["ignore"])
+            self.assertNotIn("marker", self.api.of("tests").settings["ignore"])
+        finally:
+            scope.close()
+        self.assertNotIn("marker", self.api.of("tests").settings["ignore"])
+
+
+class HeartbeatTests(TestCase):
+    """The session heartbeat writes to its own duplicate of stdout, so an in-process command's capture leaves it
+    in the runner's log."""
+
+    tags = ("cpu-low", "disk-low")
+
+    def test_the_heartbeat_writes_to_the_stream_it_is_given(self):
+        cli = module("matt-flow.cli")
+
+        class Once:
+            waits = 0
+
+            def wait(self, seconds):
+                self.waits += 1
+                return self.waits > 1
+
+        out = io.StringIO()
+        cli._beat(Once(), out)
+        self.assertIn("tests running, 0 min", out.getvalue())
+
+    def test_the_heartbeat_stream_is_a_duplicate_of_stdout(self):
+        cli = module("matt-flow.cli")
+        stream, own = cli._heartbeat_stream()
+        if own:
+            self.addCleanup(stream.close)
+            self.assertNotEqual(stream.fileno(), sys.stdout.fileno())
+        else:
+            self.assertIs(stream, sys.stdout)
 
 
 class SlotForTests(TestCase):

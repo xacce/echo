@@ -423,6 +423,23 @@ class ProjectTemplateTests(TestCase):
             self.addCleanup(p3.close)
             self.assertEqual(len(built), 2)  # the first combination reuses its first template
 
+    def test_an_explicit_under_store_is_used_not_a_cached_template(self):
+        fixture = self.fixture()
+        p = testkit.Project(units=[], extra=[fixture], local={"requires": {"fixture": ">=1"}})
+        self.addCleanup(p.close)
+        doc = json.loads(p.set_path.read_text(encoding="utf-8"))
+        h = doc["units"]["fixture"]["hash"]
+        artifact = p.home / "store" / "bundles" / "fixture" / h
+        module = artifact / "py" / "echo_ext" / "fixture" / "m.py"
+        self.assertTrue((artifact / "unit.json").is_file())
+        module.chmod(0o666)
+        module.unlink()  # leave the manifest, remove the artifact's module in the supplied private store
+        consumer = testkit.Project(under=(doc, p.home / "store"))
+        self.addCleanup(consumer.close)
+        copied = consumer.home / "store" / "bundles" / "fixture" / h / "py" / "echo_ext" / "fixture" / "m.py"
+        self.assertFalse(copied.exists(), "the explicit store's artifacts are copied, not a cached template's")
+        self.assertNotEqual(consumer.run("fixture", "go").returncode, 0)
+
     def test_one_template_is_built_per_bundle_combination_and_copied_per_project(self):
         fixture = self.fixture()
         built = []

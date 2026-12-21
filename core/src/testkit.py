@@ -54,29 +54,34 @@ def _template_root() -> Path:
     return _TEMPLATES_ROOT
 
 
+def _store_project(base: Path, set_doc: dict, available: dict, fixtures: dict, builds: Path) -> None:
+    """Write one project's store and its empty git project into `base`: the store of `set_doc`, the client and its
+    pin, no commit (every Project commits its own files); fixtures built into the store."""
+    store = base / "home" / "store"
+    store.mkdir(parents=True)
+    trees.build_units(fixtures, available, store, "release:0.0.0")
+    entries = {"core": set_doc["core"], **set_doc["units"]}
+    for n, entry in entries.items():
+        if n not in fixtures:
+            src = build.artifact_dir(builds, available[n], entry["hash"])
+            shutil.copytree(src, build.artifact_dir(store, available[n], entry["hash"]))
+    sets.write(set_doc, store)
+    root = base / "project"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "config", "user.email", "test@echo")
+    _git(root, "config", "user.name", "echo test")
+    client = root / "_echo" / "client"
+    client.mkdir(parents=True)
+    shutil.copyfile(CLIENT, client / "echo.py")
+    (client / "echo.pin").write_text(json.dumps({"client": 1, **set_doc}, indent=1) + "\n", encoding="utf-8")
+
+
 def _build_template(set_doc: dict, available: dict, fixtures: dict, builds: Path) -> Path:
-    """One project template: the store of `set_doc` and an empty git project with the client and its pin, no commit
-    (every Project commits its own files); fixtures built into the store."""
+    """One project template built under the process's template root."""
     base = Path(tempfile.mkdtemp(prefix="tpl-", dir=_template_root()))
     try:
-        store = base / "home" / "store"
-        store.mkdir(parents=True)
-        trees.build_units(fixtures, available, store, "release:0.0.0")
-        entries = {"core": set_doc["core"], **set_doc["units"]}
-        for n, entry in entries.items():
-            if n not in fixtures:
-                src = build.artifact_dir(builds, available[n], entry["hash"])
-                shutil.copytree(src, build.artifact_dir(store, available[n], entry["hash"]))
-        sets.write(set_doc, store)
-        root = base / "project"
-        root.mkdir()
-        _git(root, "init", "-q", "-b", "main")
-        _git(root, "config", "user.email", "test@echo")
-        _git(root, "config", "user.name", "echo test")
-        client = root / "_echo" / "client"
-        client.mkdir(parents=True)
-        shutil.copyfile(CLIENT, client / "echo.py")
-        (client / "echo.pin").write_text(json.dumps({"client": 1, **set_doc}, indent=1) + "\n", encoding="utf-8")
+        _store_project(base, set_doc, available, fixtures, builds)
         return base
     except BaseException:
         remove_tree(base)
@@ -116,13 +121,17 @@ class Project:
         wanted = sets.closure(available, names + list(fixtures) + list((local or {}).get("requires", {})))
         pin_entries = {n: {**entries[n], "from": "release:0.0.0"} for n in wanted}
         set_doc = {"set": 1, "core": pin_entries["core"], "units": {n: e for n, e in pin_entries.items() if n != "core"}}
-        template = _template(set_doc, available, fixtures, builds)
         self.tmp = Path(tempfile.mkdtemp(prefix="echo-test-"))
         self.home = self.tmp / "home"
         self.root = self.tmp / "project"
         try:
-            shutil.copytree(template / "home" / "store", self.home / "store")
-            shutil.copytree(template / "project", self.root)
+            if under is not None:
+                # The supplied store is the test's own: never replace its artifacts with a cached template's.
+                _store_project(self.tmp, set_doc, available, fixtures, builds)
+            else:
+                template = _template(set_doc, available, fixtures, builds)
+                shutil.copytree(template / "home" / "store", self.home / "store")
+                shutil.copytree(template / "project", self.root)
             self.set_path = self.home / "store" / "sets" / f"{sets.set_hash(set_doc)}.json"
             self._runtimes = []
             if local is not None:

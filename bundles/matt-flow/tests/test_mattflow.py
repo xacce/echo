@@ -265,6 +265,11 @@ class EndToEnd(TestCase):
     def task(self, tid: int) -> dict:
         return json.loads(self.run_echo("tasks", "show", str(tid), "--json"))
 
+    def tasks(self, ids) -> dict[int, dict]:
+        """The tasks `ids` by id, from one `tasks list --json` call."""
+        found = {t["id"]: t for t in json.loads(self.run_echo("tasks", "list", "--json"))}
+        return {t: found[t] for t in ids}
+
     def step(self, step: str, tid: int, fails: bool = False):
         """The type's prepare or finish of task `tid`, as the runner calls it. fails: a prepare's block (its reason)
         or a finish's failure (its error text)."""
@@ -386,7 +391,7 @@ class MattFlowTests(EndToEnd):
                          ("chain/login", 7, 8, 9, 10))
         self.assertEqual(made["release"], "python _echo/client/echo.py tasks release 10")  # land: the chain's root
         self.assertNotIn("slow", made)  # no tests-slow task: the chain's end depends on every tests task
-        got = {t: self.task(t) for t in range(1, 11)}  # each read once: a CLI call each
+        got = self.tasks(range(1, 11))  # one CLI read of every task
         self.assertEqual([got[t]["deps"] for t in (2, 3, 4, 7, 8, 9, 10)],  # work, its check, then its tests
                          [[1], [2], [3], [3, 6], [7], [8], [9]])
         self.assertEqual([got[t]["fields"]["check"] for t in (1, 3, 4, 6)], [2, 2, 5, 5])
@@ -405,11 +410,12 @@ class MattFlowTests(EndToEnd):
                              ["one endpoint or form"])
         self.assertEqual([got[t]["type"] for t in (2, 5)], ["owner-check", "owner-check"])
         self.run_echo("tasks", "release", "10")
-        self.assertEqual([self.task(t)["exclusive"]["keys"] for t in (8, 9, 10)],  # out of draft: they claim
+        released = self.tasks((8, 9, 10))
+        self.assertEqual([released[t]["exclusive"]["keys"] for t in (8, 9, 10)],  # out of draft: they claim
                          [["dev"]] * 3)  # their types' exclusive: one merge into dev at a time
         log = self.run_echo("runner", "start", "--once")
 
-        got = {t: self.task(t) for t in range(1, 11)}
+        got = self.tasks(range(1, 11))
         statuses = {t: got[t]["status"] for t in got}
         self.assertEqual(statuses, dict.fromkeys(range(1, 11), "done"), log)
         for tid in (1, 7):  # the incident (2026-12-10): a work and the chain's end are done only after their finish

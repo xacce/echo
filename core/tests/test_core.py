@@ -108,6 +108,48 @@ class SetTests(Tmp):
         with self.assertRaisesRegex(EchoError, "b contributes to a:p without requiring a"):
             sets.check([core, a, b])
 
+    def test_two_concurrent_writers_of_one_set_both_get_its_path(self):
+        """Another writer puts the same set in place before our replace, which Windows refuses: both get its path."""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier, Event, Lock, get_ident
+        from unittest import mock
+        from echo import stores
+        doc = {"set": 1, "core": {"from": "tree:x", "api": 1, "hash": "0" * 64}, "units": {}}
+        expected = self.tmp / "sets" / f"{sets.set_hash(doc)}.json"
+        real = stores.os.replace
+        together = Barrier(2, timeout=10)
+        won = Event()
+        lock, seen, order = Lock(), set(), []
+
+        def replace(src, dst):
+            who = get_ident()
+            with lock:
+                first = who not in seen
+                if first:
+                    seen.add(who)
+                    order.append(who)
+                    n = len(order) - 1
+            if first:
+                together.wait()  # both writers reach the replace before either has written the set
+                if n == 0:
+                    real(src, dst)
+                    won.set()
+                    return
+            won.wait(10)
+            raise PermissionError(13, "another writer put the set in place")
+        with mock.patch.object(stores.os, "replace", replace), mock.patch.object(stores, "REPLACE_TRIES", 1):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                paths = list(pool.map(lambda _: sets.write(doc, self.tmp), range(2)))
+        self.assertEqual(paths, [expected, expected])
+        self.assertEqual(sets.read(expected), doc)
+        self.assertEqual(list(expected.parent.iterdir()), [expected])  # no temp files left behind
+
+    def test_an_invalid_set_document_is_refused_before_any_write(self):
+        doc = {"set": 1, "core": {"from": "tree:x", "api": 1, "hash": "not-a-hash"}, "units": {}}
+        with self.assertRaisesRegex(EchoError, "set document is not valid"):
+            sets.write(doc, self.tmp)
+        self.assertFalse((self.tmp / "sets").exists())
+
 
 GREETER = {
     "name": "greeter",

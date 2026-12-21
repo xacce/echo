@@ -136,14 +136,22 @@ class RunTests(TestsProject, TestCase):
         t1 = next(x for x in runs if x["test"] == "fake:t1" and x["seconds"] == 9.5)
         return r, t1
 
-    def null_load_diagnostics(self, configure: dict | None):
+    def null_load_diagnostics(self, configure: dict | None, deep: bool, load_cap: float):
         """run_selected on a passed test whose adapter reported an explicit null load, under the configured
-        test_deep_performance and load_cap settings (cap counts only with deep performance on, as in cmd_run)."""
-        if configure is not None:
+        test_deep_performance and load_cap settings (deep and load_cap assert the raw settings; cmd_run counts
+        load_cap only with deep performance on). configure None: the project's defaults, without the fixture's
+        deep override."""
+        if configure is None:
+            unit = local_unit(ADAPTERS)
+            unit["configure"] = {}
+            self.write("_echo/local/unit.json", json.dumps(unit, indent=1))
+            git(self.repo, "add", "-A")
+            git(self.repo, "commit", "-q", "-m", "local")
+        else:
             self.local(configure=configure)
         cfg = self.p.api("tests").settings
-        deep = bool(cfg["test_deep_performance"])
-        cap = float(cfg["load_cap"]) if deep else 1.0
+        self.assertEqual((bool(cfg["test_deep_performance"]), float(cfg["load_cap"])), (deep, load_cap))
+        cap = load_cap if deep else 1.0
         test = tests_script.Test("python:t1", "python", "a.py", frozenset(), tests_script.Speed("fast", 0.1, 5))
         run = tests_script.Run(None, dict(tests_script.LIMITS), cap=cap, deep=deep)
         results = {test.id: run.judge(test, {"result": "passed", "seconds": 0.1, "load": None})}
@@ -175,18 +183,20 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(t1["multiplier"], 1.0)
 
     def test_psutil_missing_is_reported_only_with_load_accounting_on(self):
-        for name, configure in (("default", None),
-                                ("deep off with load_cap 5",
-                                 {"tests": {"test_deep_performance": False, "load_cap": 5}}),
-                                ("explicit load_cap 1", {"tests": {"load_cap": 1}})):
+        for name, configure, deep, load_cap in (
+                ("default", None, False, 1.0),
+                ("deep off with load_cap 5", {"tests": {"test_deep_performance": False, "load_cap": 5}}, False, 5.0),
+                ("explicit load_cap 1", {"tests": {"load_cap": 1}}, True, 1.0)):
             with self.subTest(name):
-                rc, out, record = self.null_load_diagnostics(configure)
+                rc, out, record = self.null_load_diagnostics(configure, deep, load_cap)
                 self.assertEqual(rc, 0, out)
-                self.assertNotIn("limits unscaled", out)
+                self.assertNotIn("unscaled", out)
                 record.assert_not_called()
-        rc, out, record = self.null_load_diagnostics({"tests": {"test_deep_performance": True, "load_cap": 5}})
+        rc, out, record = self.null_load_diagnostics(
+            {"tests": {"test_deep_performance": True, "load_cap": 5}}, True, 5.0)
         self.assertEqual(rc, 0, out)
-        self.assertEqual(out.count("limits unscaled for 1 test(s): psutil is missing for"), 1, out)
+        self.assertEqual(out.count("limits unscaled"), 1, out)
+        self.assertIn("limits unscaled for 1 test(s): psutil is missing for", out)
         record.assert_called_once()
         self.assertEqual(record.call_args[0][0], tests_script.NO_PSUTIL)
 

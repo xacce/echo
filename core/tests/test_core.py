@@ -354,14 +354,74 @@ class ProjectTemplateTests(TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="echo-testkit-"))
         self.addCleanup(remove_tree, self.tmp)
 
-    def fixture(self) -> Path:
-        d = self.tmp / f"fixture-{uuid.uuid4().hex[:8]}"
+    def fixture(self, name: str = "fixture") -> Path:
+        d = self.tmp / f"{name}-{uuid.uuid4().hex[:8]}"
         (d / "src").mkdir(parents=True)
-        (d / "unit.json").write_text(json.dumps({"name": "fixture", "description": "fixture.", "api": 1,
+        (d / "unit.json").write_text(json.dumps({"name": name, "description": f"{name}.", "api": 1,
                                                   "commands": {"go": "m:go"}}), encoding="utf-8")
         (d / "src" / "m.py").write_text("def go(api, argv):\n    return 0\n"
                                         f"# {uuid.uuid4().hex}\n", encoding="utf-8")
         return d
+
+    def test_a_mutated_project_does_not_leak_into_the_next_one_or_the_template(self):
+        fixture = self.fixture()
+        built, real = [], testkit._build_template
+
+        def counted(*args, **kwargs):
+            path = real(*args, **kwargs)
+            built.append(path)
+            return path
+
+        with mock.patch.object(testkit, "_build_template", side_effect=counted):
+            p1 = testkit.Project(units=[], extra=[fixture], local={"requires": {"fixture": ">=1"}},
+                                 files={"a.txt": "one\n"})
+            self.addCleanup(p1.close)
+            self.assertEqual(len(built), 1)
+            template = built[0]
+            # mutate both the project and its store copy, and commit the change
+            p1.write("leak.txt", "must not leak\n")
+            p1.git("add", "-A")
+            p1.git("commit", "-q", "-m", "leak")
+            doc = json.loads(p1.set_path.read_text(encoding="utf-8"))
+            h = doc["units"]["fixture"]["hash"]
+            rel = Path("bundles") / "fixture" / h / "py" / "echo_ext" / "fixture" / "m.py"
+            original = (template / "home" / "store" / rel).read_text(encoding="utf-8")
+            (p1.home / "store" / rel).write_text("changed\n", encoding="utf-8")
+            # the template stays as built: no commit, no leaking files, its store untouched
+            head = subprocess.run(["git", "-C", str(template / "project"), "rev-parse", "--verify", "HEAD"],
+                                  capture_output=True, text=True)
+            self.assertNotEqual(head.returncode, 0)
+            self.assertFalse((template / "project" / "leak.txt").exists())
+            self.assertEqual((template / "home" / "store" / rel).read_text(encoding="utf-8"), original)
+            # the next Project of the same combination starts from the untouched template
+            p2 = testkit.Project(units=[], extra=[fixture], local={"requires": {"fixture": ">=1"}})
+            self.addCleanup(p2.close)
+            self.assertEqual(len(built), 1)  # it still uses the same template
+            self.assertFalse((p2.root / "leak.txt").exists())
+            self.assertEqual(p2.git("rev-list", "--count", "HEAD"), "1")
+            self.assertEqual((p2.home / "store" / rel).read_text(encoding="utf-8"), original)
+            self.assertTrue((p1.root / "leak.txt").is_file())  # the first project keeps its own mutation
+
+    def test_two_bundle_combinations_get_two_templates(self):
+        fixture, other = self.fixture(), self.fixture("other")
+        built, real = [], testkit._build_template
+
+        def counted(*args, **kwargs):
+            path = real(*args, **kwargs)
+            built.append(path)
+            return path
+
+        with mock.patch.object(testkit, "_build_template", side_effect=counted):
+            p1 = testkit.Project(units=[], extra=[fixture], local={"requires": {"fixture": ">=1"}})
+            self.addCleanup(p1.close)
+            p2 = testkit.Project(units=[], extra=[fixture, other],
+                                 local={"requires": {"fixture": ">=1", "other": ">=1"}})
+            self.addCleanup(p2.close)
+            self.assertEqual(len(built), 2)
+            self.assertNotEqual(built[0], built[1])
+            p3 = testkit.Project(units=[], extra=[fixture], local={"requires": {"fixture": ">=1"}})
+            self.addCleanup(p3.close)
+            self.assertEqual(len(built), 2)  # the first combination reuses its first template
 
     def test_one_template_is_built_per_bundle_combination_and_copied_per_project(self):
         fixture = self.fixture()

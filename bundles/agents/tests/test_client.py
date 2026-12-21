@@ -1483,7 +1483,7 @@ while not Path('release').exists():
 import sys, time
 name = sys.stdin.read().strip()
 Path("seen-" + name).touch()
-end = time.monotonic() + 8
+end = time.monotonic() + 30  # serialized calls never meet; this outlasts two CLI start-ups under load
 while not (Path("seen-a").exists() and Path("seen-b").exists()):
     if time.monotonic() >= end:
         sys.exit(1)
@@ -1492,7 +1492,7 @@ print("ran-" + name)
 """)
         api = self.configure({"one": {"type": "script", "command": cmd, "home": str(self.p.home)}}, {})
         configs = {name: self.p.write("call-" + name + ".json", json.dumps(
-            {"prompt_file": str(self.p.write("prompt-" + name, name)), "task": 7, "timeout": 15}))
+            {"prompt_file": str(self.p.write("prompt-" + name, name)), "task": 7, "timeout": 45}))
             for name in ("a", "b")}
         with ThreadPoolExecutor(max_workers=2) as pool:
             calls = {name: pool.submit(self.p.run, "agents", "call", "--config", str(path))
@@ -1659,6 +1659,9 @@ if mode == "start" and config.get("start_failure"):
 """
 
 HANG_DEADLINE = 10  # a call cut while a hook hangs (60 s): it outlasts the spawns before the hang on a loaded machine
+# a whole call's safety net (several hops, each a few process spawns; 14 s ran out under a full suite's load), under
+# the workers' 30 s hangs: a linger or note bound that breaks still fails the call instead of waiting the hang out
+CALL_DEADLINE = 25
 
 
 class Handoffs(TestCase):
@@ -1668,7 +1671,7 @@ class Handoffs(TestCase):
         self.p = self.project(units=["agents"], files={"tracked": "baseline"})
         self.p.write("worker.py", WORKER)
         self.job = {"task": 7, "tools": True, "message": "initial input", "agent_tags": ["local", "work"],
-                    "model_tag": "high", "prompt_file": str(self.p.write("task", "private prompt")), "timeout": 14}
+                    "model_tag": "high", "prompt_file": str(self.p.write("task", "private prompt")), "timeout": CALL_DEADLINE}
 
     def configure(self, entries, extra="", **settings):
         adapter = self.p.write("agent.py", HANDOFF + extra)

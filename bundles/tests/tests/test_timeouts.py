@@ -147,7 +147,7 @@ class TimeoutKillTests(unittest.TestCase):
     def test_the_outer_kill_follows_the_calls_bound(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            (root / "slow.py").write_text("import time\ntime.sleep(2)\n", encoding="utf-8")
+            (root / "slow.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
             t = engine.Test("slow:a", "slow", "f.slow", frozenset())
             slow = engine.Adapter("slow", "local", "slow", "local:slow")
             started = time.monotonic()
@@ -157,7 +157,9 @@ class TimeoutKillTests(unittest.TestCase):
             elapsed = time.monotonic() - started
         self.assertEqual((results[t.id]["result"], results[t.id]["hard"]), ("timeout", True))
         self.assertEqual(results[t.id]["bound"], 0.2)
-        self.assertLess(elapsed, 1.5)  # the call's own bound (0.2 + 0.05), not test_timeout 300 + margin
+        # the call's own bound (0.2 + 0.05) killed it: far under the script's 30 s and test_timeout 300 + margin
+        # (with room for a spawn and a kill on a loaded machine)
+        self.assertLess(elapsed, 10)
 
     def test_auto_budget_counts_group_setup_for_each_bound_call_and_keeps_per_call_setups(self):
         tests = [engine.Test(f"fake:{tid}", "fake", "f", frozenset(), engine.Speed("fast", 0.1, 5), "G")

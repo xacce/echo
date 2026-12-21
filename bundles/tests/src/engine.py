@@ -33,8 +33,8 @@
   owners [--task N] [--chain C] [--area A] [--json]
                             each test's owner from the catalog (nothing is listed or run): the task that added it,
                             its chain and areas, or `base` (it was there before the catalog); the filters together
-  owners base               every listed test in no catalog file goes into base.json (once, on the dev branch, when
-                            the catalog ships; again only for tests that came in without an owner)
+  owners base               every listed test in no catalog file goes into base.json (matt-flow runs it when a chain
+                            is merged into dev and commits base.json with the merge; by hand when the catalog ships)
   owners record --task N [--chain C] [--area A ...] [--base REF]
                             the tests listed now that are in no catalog file and in a file the branch changed
                             since its base (--base, else the dev branch) are the task's: added to its file,
@@ -205,14 +205,16 @@ Owners: a catalog in git, the store tests:owners (_echo/data/tests/owners/): a f
 a file the branch changed since its base (--base, else the dev branch) are new and go into the task's file, which
 echo commits there; it travels with the branch into dev like any change. Any other id in no catalog file (a record
 that failed, a branch from before the catalog) is not this task's: it stays unowned, named in the output (`owners:
-unowned ...`), until `owners base` takes it. A renamed test is a new id. Nothing is read from test code: an adapter
-only lists an id and its file. Without base.json `record` refuses (every test would be new): `owners base` on the dev
-branch first. --task: the tests of each catalog file (not base.json) that changed between the branch's fork from the
-dev branch and HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file and those merged into
-the chain's branch before it), plus the new tests `record` would take now. Areas are recorded only; no selection
-reads them. Without base.json every test is unrecorded, so only that new-test rule decides: --task is then the tests
-in the files the branch changed, the old rule, and says so on stderr each time; `owners base` on the dev branch
-starts the catalog.
+unowned ...`), until `owners base` takes it: matt-flow runs it when a chain is merged into dev (on the chain's branch,
+base.json committed with the merge), so tests other chains brought into dev stop being unowned. A renamed test is a
+new id. Nothing is read from test code: an adapter only lists an id and its file. Without base.json `record` refuses
+(every test would be new): `owners base` on the dev branch first (matt-flow's next merge into dev runs it). --task:
+the tests of each catalog file (not base.json) that changed between the branch's fork from the dev branch and HEAD
+(its chain's tasks: on a task's branch off its chain's branch, its own file and those merged into the chain's branch
+before it), plus the new tests `record` would take now. Areas are recorded only; no selection reads them. Without
+base.json every test is unrecorded, so only that new-test rule decides: --task is then the tests in the files the
+branch changed, the old rule, and says so on stderr each time; `owners base` on the dev branch starts the catalog
+(matt-flow's merge into dev runs it too).
 
 versions:report: the journal's verdict at the dev and staging heads for `versions status`: green when every test the
 last discovery listed passed on that code, red when some failed, stale when a test has no run at it; holds the
@@ -2145,7 +2147,8 @@ def cmd_owners(task: int | None, chain: str | None, areas: list[str], as_json: b
 
 
 def cmd_owners_base(tests: list[Test]) -> int:
-    """Every listed test in no catalog file into base.json: no owner. Not committed: run on the dev branch, by hand."""
+    """Every listed test in no catalog file into base.json: no owner. Not committed: matt-flow's merge into dev runs
+    it on the chain's branch and commits base.json with the merge; by hand when the catalog ships."""
     cat = catalog()
     new = {t.id for t in tests} - owned(cat)
     if not new:
@@ -2162,7 +2165,7 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
     cat = catalog()
     if BASE not in cat:
         raise TestsError(f"no {rel(owners_dir())}/{BASE}.json: every test would be new; run `{CMD} owners base` on "
-                         "the dev branch and commit it first")
+                         "the dev branch and commit it first (matt-flow does when a chain is merged into dev)")
     if not fork_point():
         raise TestsError("no base to compare the branch with (--base or the dev branch): without it no new test can "
                          "be told from an unowned one")
@@ -2194,7 +2197,8 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
             print(f"owners: {len(cleared)} test(s) of #{task} out of perma red, committed: " + ", ".join(cleared))
     if others:
         print(f"{UNOWNED}{len(others)} test(s) in no catalog file and in no file this branch changed, so not "
-              f"#{task}'s: {', '.join(others)}; `{CMD} owners base` on the dev branch gives them to {BASE}.json")
+              f"#{task}'s: {', '.join(others)}; `{CMD} owners base` on the dev branch (or matt-flow's next merge into "
+              f"dev) gives them to {BASE}.json")
     return 0
 
 

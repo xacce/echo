@@ -16,7 +16,8 @@ from echo.testkit import STAND_COMMANDS, TestCase, module, stand_in
 
 SOURCE = Path(__file__).resolve().parents[1]  # the unit's sources
 CLIENT = "_echo/client/echo.py"
-TESTS = {"unit": "tests", "perma": "_echo/tests/perma_red.json"}  # what tests_info() answers with a test adapter
+TESTS = {"unit": "tests", "perma": "_echo/tests/perma_red.json",
+         "base": "_echo/data/tests/owners/base.json"}  # what tests_info() answers with a test adapter
 
 
 def git(repo, *args) -> str:
@@ -655,6 +656,7 @@ class TestsInfoTests(TestCase):
         perma = p.api("tests").store("perma").path / "red.json"
         self.assertEqual(info["perma"], perma.relative_to(p.root).as_posix())
         self.assertEqual(info["marks"], p.api("tests").store("marks").path.relative_to(p.root).as_posix())
+        self.assertEqual(info["base"], "_echo/data/tests/owners/base.json")
 
 
 class MarksOffTests(TestCase):
@@ -2133,16 +2135,49 @@ class MergeDevTests(FlowFixture, TestCase):
         self.assertEqual(self.calls[1:], [("sleep", 120.0), ("field", "8", "retry", "--remove"),
                                           ("move", "8", "done")])
 
-    def test_the_finish_is_only_the_merge_check(self):
+    def test_the_finish_checks_the_merge_and_refreshes_owners_base(self):
         self.task["fields"].update(post_merge=9, land=10)
         checked = []
         self.flow.merge_ready = lambda task, cwd: checked.append(cwd) or True
         self.head = "bbb"  # moved: post-merge-tests tests it, not this finish
         self.finish()
         self.assertEqual(checked, [Path(self.slot)])
-        self.assertEqual((self.tested, self.brought, self.moves(), self.runs), ([], 0, [], []))
+        self.assertEqual((self.tested, self.brought, self.moves()), ([], 0, []))
+        self.assertEqual(self.runs, [("tests", "owners", "base")])  # nothing new: no commit
         self.assertFalse(self.merged())
         self.assertNotIn(("field", "8", "slot", "--remove"), self.calls)  # the slot stays for tests and land
+
+    def test_the_finish_commits_base_json_with_its_store_stamp_when_owners_base_added_tests(self):
+        self.task["fields"].update(post_merge=9, land=10)
+        base = TESTS["base"]
+        stamp = "_echo/data/tests/owners/.format"
+        calls = []
+        def fake_git(*a, **k):
+            calls.append(a)
+            if a[:1] == ("status",):
+                return f" M {base}\n"
+            return self.head if a[:1] == ("rev-parse",) else ""
+        self.flow.git = fake_git
+        self.head = "ccc"
+        self.finish()
+        self.assertEqual(self.runs, [("tests", "owners", "base")])
+        self.assertIn(("status", "--porcelain", "--", base, stamp), calls)
+        self.assertIn(("add", "--", base, stamp), calls)
+        self.assertIn(("commit", "-q", "-m", "#8 tests: owners base", "--", base, stamp), calls)
+        self.assertEqual(self.field("merge_head"), ["ccc"])  # the script's commit is not the agent's
+
+    def test_a_finish_that_sends_the_merge_back_does_not_run_owners_base(self):
+        self.task["fields"].update(post_merge=9, land=10)
+        self.flow.merge_ready = lambda task, cwd: False
+        self.finish()
+        self.assertEqual(self.runs, [])
+
+    def test_without_a_tests_unit_the_finish_runs_no_owners_base(self):
+        self.task["fields"].update(post_merge=9, land=10)
+        self.flow.tests_info = lambda: None
+        self.finish()
+        self.assertEqual(self.runs, [])
+        self.assertFalse([a for a in self.gits if a[:1] == ("status",)])
 
     def test_without_the_merge_s_folder_it_is_blocked_never_handed_on(self):
         self.task["fields"].update(post_merge=9, land=10)

@@ -1,0 +1,2 @@
+bump: patch
+When a chain is merged into dev, merge-dev runs `tests owners base` on the chain's branch and commits base.json with its store stamp with the merge (when the project has a tests unit; nothing without one). Every test in no catalog file on the chain or dev side is then base, so later hand-ins of other chains have no unowned note for it. The script's commit updates merge-dev's merge_head, so post-merge-tests does not take it for the agent's change.

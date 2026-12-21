@@ -102,7 +102,10 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   resolve, keeping both sides. finish: the merge concluded (no merge under way, nothing uncommitted, dev's commit
   inside, no conflict marker in the files that were in conflict) and no change lost, the chain's or dev's (a file one
   side changed may not end as the other's version, every line either side added must still be there; a file the agent
-  names in `changed_on_purpose` is spared), or back to the agent. The slot stays for the two tasks after it.
+  names in `changed_on_purpose` is spared), or back to the agent; then, when the project has a tests unit,
+  `tests owners base` runs on the chain's branch and base.json (with its store stamp) is committed there with the
+  merge, so every test in no catalog file on either side is base and no later hand-in names it unowned; nothing
+  without a tests unit. The slot stays for the two tasks after it.
   On the merge rail first (see the rail's functions, sync rides it too): after the merge, rules from the setting `merge` resolve what they
   can (`union`: both sides' lines; `version`: a lone `"version": "N"` conflict takes the higher plus one;
   `regenerate`: files made again by commands once nothing else is open). Nothing left: the merge is committed, the
@@ -258,14 +261,17 @@ def settings() -> dict:
 
 def tests_info() -> dict | None:
     """The tests unit for the flow: {unit (whose commands run the project's tests), perma (the file `tests perma add`
-    writes, from the project's root), marks (the folder of `tests red add`'s marks, from the root)}; None: no test
-    adapter in the set (nothing to run), the flow is the check and the PR."""
+    writes, from the project's root), marks (the folder of `tests red add`'s marks, from the root), base (base.json of
+    the owner catalog, from the root)}; None: no test adapter in the set (nothing to run), the flow is the check and
+    the PR."""
     if not API.point("tests:adapters").values():
         return None
     unit = API.of("tests")
     perma = unit.store("perma").path / tests_engine.PERMA
+    base = unit.store("owners").path / f"{tests_engine.BASE}.json"
     return {"unit": "tests", "perma": perma.relative_to(API.project.root).as_posix(),
-            "marks": unit.store("marks").path.relative_to(API.project.root).as_posix()}
+            "marks": unit.store("marks").path.relative_to(API.project.root).as_posix(),
+            "base": base.relative_to(API.project.root).as_posix()}
 
 
 def deep() -> bool:
@@ -2075,7 +2081,26 @@ def finish_merge(data: dict) -> None:
         tasks("move", tid, "blocked", "--reason", f"no folder of the merge (field slot): the merge of {chain} is "
               f"not to be found; a person decides (`{CLIENT} tasks move {tid} open` merges again)")
         return
-    merge_ready(task, Path(slot))
+    cwd = Path(slot)
+    if merge_ready(task, cwd):
+        refresh_owners_base(task, cwd)
+
+
+def refresh_owners_base(task: dict, cwd: Path) -> None:
+    """At the merge into dev: every listed test in no catalog file goes into base.json (`tests owners base`) and is
+    committed on the chain's branch with the merge, so later hand-ins of other chains find it owned; nothing without
+    a tests unit, and no commit when every test is in the catalog already."""
+    info = tests_info()
+    if not info:
+        return
+    tests_cli("owners", "base", cwd=cwd)
+    base = info.get("base") or f"_echo/data/tests/owners/{tests_engine.BASE}.json"
+    stamp = (Path(base).parent / ".format").as_posix()
+    if not git("status", "--porcelain", "--", base, stamp, cwd=cwd):
+        return
+    git("add", "--", base, stamp, cwd=cwd)
+    git("commit", "-q", "-m", f"#{task['id']} tests: owners base", "--", base, stamp, cwd=cwd)
+    set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
 
 
 def tested_on_dev(task: dict, cwd: Path, tester: dict | None = None) -> bool:

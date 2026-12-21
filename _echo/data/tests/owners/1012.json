@@ -1,0 +1,13 @@
+{
+ "task": 1012,
+ "chain": "chain/matt-flow-plan-and-calls",
+ "areas": [],
+ "tests": [
+  "echo:matt-flow/test_mattflow.PlanExclusiveTests.test_a_bad_key_is_refused_before_any_draft",
+  "echo:matt-flow/test_mattflow.PlanExclusiveTests.test_a_key_with_an_embedded_nul_is_refused_before_any_draft",
+  "echo:matt-flow/test_mattflow.PlanExclusiveTests.test_a_single_key_on_the_plan_is_the_chain_s",
+  "echo:matt-flow/test_mattflow.PlanExclusiveTests.test_keys_starting_with_a_dash_are_keys_not_options",
+  "echo:matt-flow/test_mattflow.PlanExclusiveTests.test_plan_and_task_keys_are_made_into_the_chain_and_its_tasks",
+  "echo:matt-flow/test_mattflow.PlanExclusiveTests.test_plan_keys_are_refused_from_a_task_run_while_task_keys_are_allowed"
+ ]
+}

@@ -41,9 +41,9 @@
                             which ids still exist): the task that added it, its chain and areas, or `base` (it was
                             there before the catalog); an id no adapter lists any more is marked `(no longer listed)`
                             (`listed: false` in --json); the filters together
-  owners base               every listed test in no catalog file goes into base.json (once, on the dev branch, when
-                            the catalog ships; again only for tests that came in without an owner); base.json ids the
-                            adapters no longer list leave it (an adapter error drops nothing)
+  owners base               every listed test in no catalog file goes into base.json (matt-flow runs it when a chain
+                            is merged into dev and commits base.json with the merge; by hand when the catalog ships);
+                            base.json ids the adapters no longer list leave it (an adapter error drops nothing)
   owners record --task N [--chain C] [--area A ...] [--base REF]
                             the tests listed now that are in no catalog file and in a file the branch changed
                             since its base (--base, else the dev branch) are the task's: added to its file,
@@ -82,7 +82,9 @@ not the task's; without base.json it says so on stderr), --no-marked (leave out 
 named with --id: for a caller that runs an ordinary project selection where a mark must not count), --id ID (only these tests, NAME:ID as `list` prints them;
 --ids-file FILE reads a long selection off the command line, one id a line; --allow-missing leaves ids discovery does
 not list out and `run` reports them `missing` instead of refusing the batch; an unknown id is an error otherwise),
---base REF (where the branch's own changes start, for --task: the PR's base; default the dev branch),
+--own (the named ids count as the task's own tests for speed selection: an unmeasured first run is not hidden, a
+measured slow test is still excluded), --base REF (where the branch's own changes start, for --task: the PR's base;
+default the dev branch),
 ECHO_TESTS_NOT=T,T adds `--not` for each (a pipeline that never runs some speed, e.g. very-slow, sets it for the PR
 check; it holds for --id too). A speed selects by the measured speed below. --unmeasured: only the tests without a
 measured run, each with the very-slow limit (a fresh clone measures them once); a selection that leaves unmeasured
@@ -232,18 +234,20 @@ Owners: a catalog in git, the store tests:owners (_echo/data/tests/owners/): a f
 a file the branch changed since its base (--base, else the dev branch) are new and go into the task's file, which
 echo commits there; it travels with the branch into dev like any change. Any other id in no catalog file (a record
 that failed, a branch from before the catalog) is not this task's: it stays unowned, named in the output (`owners:
-unowned ...`), until `owners base` takes it. A renamed test is a new id. Nothing is read from test code: an adapter
-only lists an id and its file. `owners` reads the adapters' list to mark catalog ids they no longer list `(no longer
-listed)` (`listed: false` in --json); invalid adapter output and a failing adapter fail the command, and an incomplete
-listing (an adapter says some tests could not be discovered) is refused: no id is known to be gone. `owners base` also
-drops base.json's ids no longer listed when discovery is complete; `owners record` and `owners` refuse too, while
-`owners bind` still adds the explicit listed ids it is given. Without base.json `record` refuses (every test would be
-new): `owners base` on the dev branch first. --task: the tests of each catalog file (not base.json) that changed between the branch's fork from the
-dev branch and HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file and those merged into
-the chain's branch before it), plus the new tests `record` would take now. Areas are recorded only; no selection
-reads them. Without base.json every test is unrecorded, so only that new-test rule decides: --task is then the tests
-in the files the branch changed, the old rule, and says so on stderr each time; `owners base` on the dev branch
-starts the catalog.
+unowned ...`), until `owners base` takes it: matt-flow runs it when a chain is merged into dev (on the chain's branch,
+base.json committed with the merge), so tests other chains brought into dev stop being unowned. A renamed test is a
+new id. Nothing is read from test code: an adapter only lists an id and its file. `owners` reads the adapters' list to
+mark catalog ids they no longer list `(no longer listed)` (`listed: false` in --json); invalid adapter output and a
+failing adapter fail the command, and an incomplete listing (an adapter says some tests could not be discovered) is
+refused: no id is known to be gone. `owners base` also drops base.json's ids no longer listed when discovery is
+complete; `owners record` and `owners` refuse too, while `owners bind` still adds the explicit listed ids it is given.
+Without base.json `record` refuses (every test would be new): `owners base` on the dev branch first (matt-flow's next
+merge into dev runs it). --task: the tests of each catalog file (not base.json) that changed between the branch's fork
+from the dev branch and HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file and those
+merged into the chain's branch before it), plus the new tests `record` would take now. Areas are recorded only; no
+selection reads them. Without base.json every test is unrecorded, so only that new-test rule decides: --task is then
+the tests in the files the branch changed, the old rule, and says so on stderr each time; `owners base` on the dev
+branch starts the catalog (matt-flow's merge into dev runs it too).
 
 versions:report: the journal's verdict at the dev and staging heads for `versions status`: green when every test the
 last discovery listed passed on that code, red when some failed, stale when a test has no run at it; holds the
@@ -1097,18 +1101,20 @@ def require_known(tests: list[Test], ids: list[str]) -> None:
 
 
 def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
-           ids: list[str] | None = None, new_free: bool = False, perma: set[str] = frozenset()) -> list[Test]:
+           ids: list[str] | None = None, new_free: bool = False, perma: set[str] = frozenset(),
+           own: bool = False) -> list[Test]:
     """mine: only the task's tests (--task: task_tests), None: no such filter. ids None: no id filter; an explicit
     empty list selects nothing. new_free: an unmeasured test has no speed (as the task's own tests), so no speed
-    selection hides it. perma: perma red tests, left out unless the task's own or named with --id."""
+    selection hides it. perma: perma red tests, left out unless the task's own or named with --id. own: the named
+    ids count as the task's own tests (the preserved merge selection: first run not hidden, measured slow still is)."""
     if ids is not None:
         require_known(tests, ids)
     if not deep():  # speeds select nothing: a speed in --tag / --not / ECHO_TESTS_NOT is left out
         tags, nots, new_free = [x for x in tags if x not in SPEED], [x for x in nots if x not in SPEED], True
     out = []
     for t in tests:
-        eff = t.effective_tags(own=new_free or (mine is not None and t.id in mine))
         named = ids is not None and t.id in ids
+        eff = t.effective_tags(own=new_free or (own and named) or (mine is not None and t.id in mine))
         if all(x in eff for x in tags) and not any(x in eff for x in nots) and (mine is None or t.id in mine) \
                 and (ids is None or named) and (t.id not in perma or t.id in (mine or ()) or named):
             out.append(t)
@@ -1116,10 +1122,10 @@ def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] |
 
 
 def hidden_new(tests: list[Test], chosen: list[Test], tags: list[str], nots: list[str], mine: set[str] | None,
-               ids: list[str] | None, perma: set[str] = frozenset()) -> str:
+               ids: list[str] | None, perma: set[str] = frozenset(), own: bool = False) -> str:
     """The line for unmeasured tests the selection left out only for counting as very-slow; empty when none."""
     picked = {t.id for t in chosen}
-    new = [t for t in select(tests, tags, nots, mine, ids, new_free=True, perma=perma)  # --id may name measured ones
+    new = [t for t in select(tests, tags, nots, mine, ids, new_free=True, perma=perma, own=own)  # --id may name measured ones
            if t.speed.name is None and t.id not in picked]
     if not new:
         return ""
@@ -2368,7 +2374,8 @@ def cmd_owners(tests: list[Test], task: int | None, chain: str | None, areas: li
 
 def cmd_owners_base(tests: list[Test]) -> int:
     """Every listed test in no catalog file into base.json: no owner; base.json ids no adapter lists any more leave it.
-    Not committed: run on the dev branch, by hand."""
+    Not committed: matt-flow's merge into dev runs it on the chain's branch and commits base.json with the merge; by
+    hand when the catalog ships."""
     require_complete_discovery(tests)
     cat = catalog()
     listed = {t.id for t in tests}
@@ -2392,7 +2399,7 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
     cat = catalog()
     if BASE not in cat:
         raise TestsError(f"no {rel(owners_dir())}/{BASE}.json: every test would be new; run `{CMD} owners base` on "
-                         "the dev branch and commit it first")
+                         "the dev branch and commit it first (matt-flow does when a chain is merged into dev)")
     if not fork_point():
         raise TestsError("no base to compare the branch with (--base or the dev branch): without it no new test can "
                          "be told from an unowned one")
@@ -2424,7 +2431,8 @@ def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: li
             print(f"owners: {len(cleared)} test(s) of #{task} out of perma red, committed: " + ", ".join(cleared))
     if others:
         print(f"{UNOWNED}{len(others)} test(s) in no catalog file and in no file this branch changed, so not "
-              f"#{task}'s: {', '.join(others)}; `{CMD} owners base` on the dev branch gives them to {BASE}.json")
+              f"#{task}'s: {', '.join(others)}; `{CMD} owners base` on the dev branch (or matt-flow's next merge into "
+              f"dev) gives them to {BASE}.json")
     return 0
 
 
@@ -2449,11 +2457,12 @@ def resolve_ids(tests: list[Test], ids: list[str], allow_missing: bool = False) 
 
 
 def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str] | None, unmeasured: bool,
-           allow_missing: bool = False, no_marked: bool = False) -> Chosen:
+           allow_missing: bool = False, own: bool = False, no_marked: bool = False) -> Chosen:
     """The selection of list, groups, run and check: tags, --not (and ECHO_TESTS_NOT), --task, --id (None: no id
     filter; an explicit empty selection selects nothing; --allow-missing: ids discovery does not list are left out and
-    returned as missing), --unmeasured, --no-marked (every test marked red is left out, even one named with --id).
-    A new test a selection hides is said, never silent: a fresh clone would otherwise select nothing and pass."""
+    returned as missing), --unmeasured, --own (named ids count as the task's own tests for speed selection),
+    --no-marked (every test marked red is left out, even one named with --id). A new test a selection hides is said,
+    never silent: a fresh clone would otherwise select nothing and pass."""
     tests = discover()
     if not KNOWN:
         print(NO_ADAPTERS, file=sys.stderr)
@@ -2472,8 +2481,8 @@ def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str
     perma = set(perma_red())
     present = {t.id for t in tests}
     wanted = None if ids is None else [i for i in known_ids if i in present]
-    picked = select(tests, tags, nots, mine, wanted, new_free=unmeasured, perma=perma)
-    hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, wanted, perma)
+    picked = select(tests, tags, nots, mine, wanted, new_free=unmeasured, perma=perma, own=own)
+    hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, wanted, perma, own=own)
     if no_marked:
         marks = marked_red()
         picked = [t for t in picked if t.id not in marks]

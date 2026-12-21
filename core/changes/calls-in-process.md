@@ -1,0 +1,2 @@
+bump: minor
+`api.scope(root)` gives a runtime of the same set for a worktree root of this clone (installed units reused, the worktree's local unit, settings, handlers and mutable defaults freshly loaded and isolated; parent local packages are blocked while scoped, and non-roots or other clones are refused); `api.dispatch(argv, runtime=None)` runs a command in this process with `echo.boot.run`'s shared dispatch and error mapping, leaving the runtime to its caller.

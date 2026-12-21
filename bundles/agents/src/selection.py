@@ -324,37 +324,58 @@ def explain(facts, filters=None, unmatched=None):
         if tag:
             return f"no instance has model tag {tag}"
         return "no instance matches the call"
-    health, limits, busy, reserved = [], [], [], []
+    names = list(dict.fromkeys(fact["name"] for fact in facts))
+    many = len(names) > 1
+    health = list(dict.fromkeys(fact["name"] for fact in facts if "health" in fact["reasons"]))
+    limits, reserved, busy = {}, {}, []
     for fact in facts:
         name, reasons = fact["name"], fact["reasons"]
-        if "health" in reasons:
-            health.append(name)
         if "limit" in reasons:
-            limits.append((name, fact["limit_at"]))
-        if "busy" in reasons and fact["busy"]:
+            at = fact["limit_at"]
+            limits.setdefault(name, {}).setdefault(at.isoformat() if at else None, at)
+        if "busy" in reasons and fact["busy"] and fact["busy"] not in busy:
             busy.append(fact["busy"])
         if "reserved" in reasons:
-            reserved.append((name, fact["reserved_at"]))
+            at = fact["reserved_at"]
+            reserved.setdefault(name, {}).setdefault(at.isoformat() if at else None, at)
+
+    def times_text(entries):
+        out = []
+        for at in entries.values():
+            clock = _clock(at) if at else "unknown"
+            if clock not in out:
+                out.append(clock)
+        return out
+
+    def named_entries(entries):
+        out = []
+        for name, values in entries.items():
+            clocks = times_text(values)
+            if not clocks:
+                out.append(name)
+            elif len(clocks) == 1:
+                out.append(f"{name} until {clocks[0]}" if clocks[0] != "unknown" else name)
+            else:
+                out.append(f"{name} until " + ", ".join(clocks))
+        return out
+
     parts = []
-    many = len(facts) > 1
     if health:
         parts.append("health: " + ", ".join(health))
     if limits:
-        if len(limits) == 1 and not many:
-            _, at = limits[0]
-            parts.append(f"limit until {_clock(at)}" if at else "limit")
+        if not many:
+            clocks = times_text(next(iter(limits.values())))
+            parts.append("limit until " + ", ".join(clocks) if clocks and clocks != ["unknown"] else "limit")
         else:
-            parts.append("limit: " + ", ".join(
-                f"{name} until {_clock(at)}" if at else name for name, at in limits))
+            parts.append("limit: " + ", ".join(named_entries(limits)))
     if busy:
         parts.append("busy: " + ", ".join(busy))
     if reserved:
-        if len(reserved) == 1 and not many:
-            _, at = reserved[0]
-            parts.append(f"reserved until {_clock(at)}" if at else "reserved")
+        if not many:
+            clocks = times_text(next(iter(reserved.values())))
+            parts.append("reserved until " + ", ".join(clocks) if clocks and clocks != ["unknown"] else "reserved")
         else:
-            parts.append("reserved: " + ", ".join(
-                f"{name} until {_clock(at)}" if at else name for name, at in reserved))
+            parts.append("reserved: " + ", ".join(named_entries(reserved)))
     return "; ".join(parts) or unmatched or "no instance can take the call"
 
 

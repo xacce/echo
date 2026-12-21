@@ -130,7 +130,7 @@ class Invocation:
         self.active = None
         self.redirect = self.grant = self.target = self.transfer = self.wait_until = None
         self.deadline = channel.deadline
-        self.wait_why = None
+        self.wait_reasons = []
 
     def announce(self):
         if self.progress:
@@ -171,13 +171,27 @@ class Invocation:
     def accepted(self, name):
         self.transfer.commit()
         self.skipped = {name}
-        self.wait_until = self.wait_why = None
+        self.wait_until = None
+        self.wait_reasons.clear()
+
+    def add_why(self, why):
+        """Keep each distinct short reason from every decision that led to the wait."""
+        if not isinstance(why, str):
+            return
+        for part in why.split("; "):
+            part = part.strip()
+            if part and part not in self.wait_reasons:
+                self.wait_reasons.append(part)
+
+    def wait_why(self):
+        return "; ".join(self.wait_reasons) or None
 
     def earliest_wait(self, available, why=None):
-        """Keep the earliest release time and the short why that goes with it."""
+        """Keep the earliest release time, and every short why from every decision that produced a wait."""
         if available and (self.wait_until is None
                           or selection.timestamp(available) < selection.timestamp(self.wait_until)):
-            self.wait_until, self.wait_why = available, why
+            self.wait_until = available
+        self.add_why(why)
         return self.wait_until
 
     def expired(self):
@@ -206,6 +220,7 @@ class Invocation:
         if self.grant:
             self.target = choice
             return None, None
+        self.add_why(answer.get("why"))
         return earliest((answer.get("free_at"), answer.get("why")),
                         *((end, "network") for end in self.network_until.values()))
 
@@ -279,7 +294,8 @@ class Invocation:
         if answer["chosen"]:
             self.own(answer)
             return Admission(choice, answer, job, session.get("native") if session else None)
-        self.wait_until, self.wait_why = answer["free_at"], answer.get("why")
+        self.wait_until = answer["free_at"]
+        self.add_why(answer.get("why"))
         if session and job.get("model_tag") and session.get("filters") == selection.filters(job):
             self.redirect = answer.get("redirect")
             self.skipped.add(session["instance"])
@@ -288,8 +304,8 @@ class Invocation:
             if choice.binding_error:
                 raise Rejected(choice.binding_error)
             self.result.update(outcome="no_candidate", free_at=self.wait_until)
-            if self.wait_why:
-                self.result["why"] = self.wait_why
+            if self.wait_why():
+                self.result["why"] = self.wait_why()
             return None
         self.transfer = Transfer(self.channel, job, session["baseline"], self.deadline, session)
         self.transfer.files = session.get("transfer") or {}
@@ -305,8 +321,8 @@ class Invocation:
         item = self.claim(session["instance"], None)
         if not item:
             self.result.update(outcome="limited_wait", free_at=self.wait_until)
-            if self.wait_why:
-                self.result["why"] = self.wait_why
+            if self.wait_why():
+                self.result["why"] = self.wait_why()
         return item
 
     def step(self, item):
@@ -357,15 +373,15 @@ class Invocation:
         if kind == "network":
             if not self.wait_until:
                 self.wait_until = selection.retry_time(selection.now(), choice.registry.retry_seconds)
-            if not self.wait_why:
-                self.wait_why = "network"
+            if not self.wait_reasons:
+                self.add_why("network")
             # Distinguish an exhausted network retry budget on every route
             # from a wait for a busy or quota-limited alternative.
             if all(agent in self.network_until for agent, _ in choice.registry.candidates(self.job)):
                 self.result["reason"] = "network"
         self.result.update(outcome="limited_wait", free_at=self.wait_until)
-        if self.wait_why:
-            self.result["why"] = self.wait_why
+        if self.wait_why():
+            self.result["why"] = self.wait_why()
         self.channel.event("handoff_wait", instance=name, reason=kind, free_at=self.wait_until)
         return None
 

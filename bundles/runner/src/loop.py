@@ -1478,12 +1478,19 @@ class Runner:
 
 
 def waiting_reasons(runs: Runs, r, limits: dict[str, str]) -> dict[str, str]:
-    """Short why of each current client wait, from this runner's own waiting events."""
+    """Short why of each current client wait, from this runner's own waiting events. Only tasks still in
+    work whose latest run is a client wait count, as for dated waits in Runs.waits."""
     if not r or r["pid"] is None or not runs.alive():
+        return {}
+    waiting = {str(row[0]) for row in runs.db.execute(
+        "SELECT r.task FROM runs r JOIN tasks t ON t.id=r.task WHERE t.status='work' "
+        f"AND r.state IN ({','.join('?' * len(CLIENT_WAITS))}) "
+        "AND r.id=(SELECT MAX(id) FROM runs WHERE task=r.task)", CLIENT_WAITS)}
+    if not waiting:
         return {}
     out = {}
     for tid, (event, data) in runs.latest_events(None, r["events"]).items():
-        if event != "waiting":
+        if event != "waiting" or str(tid) not in waiting:
             continue
         try:
             details = json.loads(data)

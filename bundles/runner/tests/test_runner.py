@@ -672,6 +672,9 @@ if step == "finish":
         self.assertIn("busy: stand 1/1 (max_parallel)", self.echo("tasks", "status").stdout)
         self.assertEqual(self.status()["waiting"]["2"], "busy: stand 1/1 (max_parallel)")
         self.assertIn("busy: stand 1/1 (max_parallel)", self.echo("runner", "status").stdout)
+        self.tasks("move", "2", "dropped", "--reason", "no longer needed")
+        self.assertNotIn("2", self.status()["waiting"])
+        self.assertNotIn("busy: stand 1/1 (max_parallel)", self.echo("runner", "status").stdout)
         self.stop(p)
 
     def test_recovery_respects_each_client_deadline_and_preserves_preparation(self):

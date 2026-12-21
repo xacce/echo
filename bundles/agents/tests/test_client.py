@@ -312,6 +312,52 @@ class Calls(TestCase):
                              ("no_candidate", f"limit: b-limit until {reset.strftime('%H:%M')}; "
                                               "busy: a-busy 1/1 (max_parallel)"))
 
+    def test_resume_combines_source_and_alternative_reasons_and_dedupes_models(self):
+        reset = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(minute=5, second=0, microsecond=0)
+        clock = reset.strftime("%H:%M")
+        job = client.normalize(self.config, self.p.root)
+        api = self.configure({"a": self.instance("a", .9),
+                              "b": self.instance("b", limits={"resets_at": reset.isoformat()})})
+        first = client.call(self.config, api=api)
+        self.assertEqual((first["outcome"], first["instance"]), ("done", "a"))
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(api, job, "resume-holder")
+            self.assertEqual(answer["chosen"], ["a", "base"])
+            leases.enter_context(channel.lease(answer["key"]))
+            follow = client.call(dict(self.config, session=first["session"]), api=api)
+            self.assertEqual((follow["outcome"], follow["free_at"], follow["why"]),
+                             ("no_candidate", reset.isoformat(),
+                              f"busy: a 1/1 (max_parallel); limit until {clock}"))
+
+        # Both full: neither named reason is lost merely because it has no release time.
+        api = self.configure({"a": self.instance("a", .9), "b": self.instance("b", .8)})
+        first = client.call(self.config, api=api)
+        with ExitStack() as leases:
+            for name in ("holder-a", "holder-b"):
+                channel, answer = self.decide_call(api, job, name)
+                self.assertEqual(answer["chosen"][0], name[-1])
+                leases.enter_context(channel.lease(answer["key"]))
+            follow = client.call(dict(self.config, session=first["session"]), api=api)
+            self.assertEqual((follow["outcome"], follow["free_at"], follow["why"]),
+                             ("no_candidate", None, "busy: a 1/1 (max_parallel); busy: b 1/1 (max_parallel)"))
+
+        # Two matching models on one full instance are one named reason, not two.
+        models = {**self.models, "other": {"tags": {"high": 1}, "runs_on": {"demo": self.binding}}}
+        api = self.configure({"a": self.instance("a", 1)}, models)
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(api, job, "model-holder")
+            self.assertEqual(answer["chosen"][0], "a")
+            leases.enter_context(channel.lease(answer["key"]))
+            busy = client.call(self.config, api=api)
+            self.assertEqual((busy["outcome"], busy["why"]),
+                             ("no_candidate", "busy: a 1/1 (max_parallel)"))
+        fact = {"name": "a", "reasons": ["limit"], "problem": None, "busy": None, "reserved_at": None}
+        times = [datetime(2030, 1, 1, 14, 5, tzinfo=timezone.utc),
+                 datetime(2030, 1, 1, 14, 5, tzinfo=timezone.utc),
+                 datetime(2030, 1, 1, 15, 0, tzinfo=timezone.utc)]
+        self.assertEqual(selection.explain([{**fact, "limit_at": at} for at in times]),
+                         "limit until 14:05, 15:00")
+
     def test_health_threshold_reservation_and_first_release(self):
         future = datetime.now(timezone.utc) + timedelta(hours=2)
         first = (future - timedelta(hours=1)).isoformat()

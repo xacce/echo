@@ -10,6 +10,7 @@
   "echo:core/test_core.BuildTests.test_imports_of_a_unit_not_required_or_not_exported_are_refused",
   "echo:core/test_core.BuildTests.test_the_hash_ignores_line_ends_and_bom",
   "echo:core/test_core.ProjectTemplateTests.test_a_mutated_project_does_not_leak_into_the_next_one_or_the_template",
+  "echo:core/test_core.ProjectTemplateTests.test_an_explicit_under_store_is_used_not_a_cached_template",
   "echo:core/test_core.ProjectTemplateTests.test_one_template_is_built_per_bundle_combination_and_copied_per_project",
   "echo:core/test_core.ProjectTemplateTests.test_two_bundle_combinations_get_two_templates",
   "echo:core/test_core.ProjectTests.test_a_child_runs_for_another_worktree_of_the_clone_only",

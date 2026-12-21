@@ -26,6 +26,7 @@
   "echo:matt-flow/test_mattflow.SlotForTests.test_no_slot_that_waiting_helps_is_an_error",
   "echo:matt-flow/test_mattflow.TestsRefreshTests.test_deep_performance_off_drafts_no_make_them_faster_and_counts_slow_stale_tests",
   "echo:slots/test_slots.SlotsTest.test_a_borrow_names_an_unprepared_slot_with_its_reason_and_next_try",
+  "echo:slots/test_slots.SlotsTest.test_a_borrow_reads_the_slot_under_its_guard",
   "echo:slots/test_slots.SlotsTest.test_a_branch_without_echo_is_refused_as_such",
   "echo:slots/test_slots.SlotsTest.test_a_damaged_holder_is_reported_and_force_recovers_it",
   "echo:slots/test_slots.SlotsTest.test_a_dirty_slot_is_no_reason_to_wait",

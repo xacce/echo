@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from echo.testkit import STAND_COMMANDS, stand_in, stand_registry
+from echo.testkit import STAND_COMMANDS, module, stand_in, stand_registry
 
 CLIENT = "_echo/client/echo.py"
 
@@ -186,6 +186,7 @@ class RunnerProject:
         stand_registry(self.p, {"medium": self.agent, "low": self.agent, "fail": self.fail_agent})
         self.agent_log = self.tmp / "agent.jsonl"
         self.finish_log, self.gate = self.tmp / "finish.jsonl", self.tmp / "gate"
+        self._held: dict[int, str | None] = {}  # the fake finishes' pids and birth identities
         for name in self.scripts:
             self.p.write(f"_echo/local/types/{name}.py", self.scripts[name])
         self.configure()
@@ -252,20 +253,41 @@ class RunnerProject:
         self.addCleanup(self.kill_tree, p)
         return p
 
-    @staticmethod
-    def kill_tree(p: subprocess.Popen) -> None:
-        """Stop the runner and every process it started."""
-        if os.name == "nt":
-            if p.poll() is None:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
-        else:
-            _stop_descendants(p.pid)
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
-        if p.poll() is None:
+    def kill_tree(self, p: subprocess.Popen) -> None:
+        """Stop the runner, its process tree, and any fake finish held from its test."""
+        self.holding()  # remember the identities of held finishes not seen yet
+        try:
+            if os.name == "nt":
+                if p.poll() is None:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+            else:
+                _stop_descendants(p.pid)
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        finally:
             p.wait()
+        for pid, ident in list(self._held.items()):
+            if ident is None:
+                continue
+            current = _birth(pid)
+            if current is None or current not in (ident, "unknown"):
+                continue  # gone, or the pid now belongs to another process
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+            else:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            self._wait_gone(pid, ident)
+
+    def _wait_gone(self, pid: int, ident: str) -> None:
+        def gone():
+            current = _birth(pid)
+            return current is None or (ident != "unknown" and current not in (ident, "unknown"))
+        self.wait(gone, f"process {pid} to exit cleanup", seconds=10)
 
     def stop(self, p: subprocess.Popen) -> None:
         self.echo("runner", "stop")
@@ -309,7 +331,12 @@ class RunnerProject:
     def holding(self) -> list[dict]:
         if not self.finish_log.exists():
             return []
-        return [json.loads(x) for x in self.finish_log.read_text(encoding="utf-8").splitlines()]
+        held = [json.loads(x) for x in self.finish_log.read_text(encoding="utf-8").splitlines()]
+        for h in held:
+            pid = int(h["pid"])
+            if pid not in self._held:
+                self._held[pid] = _birth(pid)
+        return held
 
     def status(self) -> dict:
         return json.loads(self.echo("runner", "status", "--json").stdout)
@@ -334,6 +361,48 @@ class RunnerProject:
         return True
 
 
+def _birth(pid: int) -> str | None:
+    """The process's birth identity through the agents client, None when it is gone."""
+    global _process
+    if _process is None:
+        _process = module("runner.loop").client.process
+    return _process.birth(pid)
+
+
+_process = None
+
+
+def _children(pid: int) -> list[int]:
+    """The pid's direct children, from /proc on Linux and ps elsewhere."""
+    proc = Path("/proc")
+    if (proc / "self" / "stat").is_file():
+        found = []
+        try:
+            entries = list(proc.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                fields = (entry / "stat").read_text(encoding="utf-8", errors="replace").rsplit(") ", 1)[1].split()
+                if int(fields[1]) == pid:
+                    found.append(int(entry.name))
+            except (OSError, IndexError, ValueError):
+                continue
+        return found
+    try:
+        rows = subprocess.check_output(["ps", "-A", "-o", "pid=,ppid="], text=True)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for row in rows.splitlines():
+        parts = row.split()
+        if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) == pid:
+            found.append(int(parts[0]))
+    return found
+
+
 def _stop_descendants(pid: int) -> None:
     """Kill a process and its children by parentage, even those in a session of their own (a finish step's)."""
     try:
@@ -341,11 +410,8 @@ def _stop_descendants(pid: int) -> None:
     except ProcessLookupError:
         return
     try:
-        rows = subprocess.check_output(["ps", "-A", "-o", "pid=,ppid="], text=True)
-        for row in rows.splitlines():
-            parts = row.split()
-            if len(parts) == 2 and int(parts[1]) == pid:
-                _stop_descendants(int(parts[0]))
+        for child in _children(pid):
+            _stop_descendants(child)
     finally:
         try:
             os.kill(pid, signal.SIGKILL)

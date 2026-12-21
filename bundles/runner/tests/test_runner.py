@@ -1288,12 +1288,26 @@ class SuspendPriorityFinishProblemTests(RunnerTestCase):
         p = self.bg()
         self.wait(lambda: self.holding(), "the finish to start")
         runner, child = self.status()["pid"], self.holding()[0]["pid"]
-        self.assertTrue(self.alive(runner))
-        self.assertTrue(self.alive(child))
+        self.assertIsNotNone(loop.client.process.birth(runner))
+        self.assertIsNotNone(loop.client.process.birth(child))
         self.doCleanups()  # the bg cleanup, before the project is removed
         self.assertIsNotNone(p.poll())
-        self.assertFalse(self.alive(runner))
-        self.wait(lambda: not self.alive(child), "the fake finish child to be gone", seconds=10)
+        self.assertIsNone(loop.client.process.birth(runner))
+        self.wait(lambda: loop.client.process.birth(child) is None, "the fake finish child to be gone", seconds=10)
+
+    def test_bg_cleanup_kills_the_fake_finish_child_after_its_runner_died(self):
+        self.slow_type()
+        self.add("A", "--type", "slow")
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: self.holding(), "the finish to start")
+        child = self.holding()[0]["pid"]
+        p.kill()  # the runner alone dies; its finish still waits at the closed gate
+        p.wait()
+        self.assertFalse(self.gate.exists())
+        self.assertIsNotNone(loop.client.process.birth(child))
+        self.doCleanups()
+        self.wait(lambda: loop.client.process.birth(child) is None, "the fake finish child to be gone", seconds=10)
 
     def test_the_slow_fake_exits_by_itself_past_its_deadline(self):
         self.finish_deadline = 0.5
@@ -1308,7 +1322,7 @@ class SuspendPriorityFinishProblemTests(RunnerTestCase):
         self.assertFalse(self.gate.exists())
         held = self.holding()
         self.assertEqual(len(held), 1)
-        self.assertFalse(self.alive(held[0]["pid"]))
+        self.assertIsNone(loop.client.process.birth(held[0]["pid"]))
 
 
 class HandInTests(RunnerProject, TestCase):

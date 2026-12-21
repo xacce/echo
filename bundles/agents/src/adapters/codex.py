@@ -14,7 +14,14 @@ from . import common, tools
 from .common import events, launch, limits_for, probe
 
 PATTERN = "sessions/*/*/*/rollout-*-{}.jsonl"
-supports_no_tools = False
+# codex has no mode without tools: the model's catalog entry fixes its tool set (exec, apply_patch, collaboration).
+# A call without tools runs where no tool can act: a read-only sandbox, no user config (its MCP servers, plugins),
+# and every feature that runs code, reaches the network or drives the desktop off (checked on codex 0.167).
+NO_TOOLS_FEATURES = ("shell_tool", "unified_exec", "code_mode_host", "apps", "plugins", "browser_use",
+                     "browser_use_external", "in_app_browser", "computer_use", "image_generation", "multi_agent",
+                     "multi_agent_v2", "goals", "tool_suggest", "skill_search", "hooks", "memories")
+NO_TOOLS_ARGS = ["--ignore-user-config", "--ignore-rules", "-s", "read-only", "-c", 'approval_policy="never"',
+                 "-c", 'web_search="disabled"'] + [a for f in NO_TOOLS_FEATURES for a in ("--disable", f)]
 
 
 def env(inst):
@@ -117,9 +124,7 @@ def start(inst, model, call, session=None):
     else:
         argv += ["-m", model["model"]]
     argv += ["--skip-git-repo-check", "--json"]
-    if not call["tools"]:
-        raise ValueError("codex exec cannot disable all tools")
-    argv += ["--dangerously-bypass-approvals-and-sandbox"]
+    argv += ["--dangerously-bypass-approvals-and-sandbox"] if call["tools"] else NO_TOOLS_ARGS
     if model.get("effort"):
         argv += ["-c", "model_reasoning_effort=" + model["effort"]]
     text = common.prompt(inst, call, session, include_context=True)
@@ -183,6 +188,10 @@ def reply(inst, log):
         if event.get("type") == "item.completed" and item.get("type") == "agent_message":
             answer = item.get("text", "")
     return answer
+
+
+def final_event(inst, log):
+    return any(e.get("type") == "turn.completed" for e in events(log))
 
 
 def spend(inst, session, since, until):

@@ -39,6 +39,13 @@ def python_m(module: str) -> list[str]:
     return [sys.executable, "-P", "-m", module]
 
 
+def python_launcher() -> str:
+    """The Python command a generated launcher runs: `python` on Windows (a bare `python3` there is often the
+    Store stub), `python3` elsewhere."""
+    import sys
+    return "python" if sys.platform.startswith("win") else "python3"
+
+
 def alive(pid: int) -> bool:
     import os
     if os.name == "nt":

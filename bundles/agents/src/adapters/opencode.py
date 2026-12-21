@@ -13,12 +13,16 @@ from . import common
 from .common import events, launch, probe
 
 
-supports_no_tools = False
+# opencode has no flag that turns tools off: a call without tools runs as this agent, every permission denied.
+# opencode then sends the model no tool at all (checked on opencode 2.4.5).
+NO_TOOLS_AGENT = "echo-no-tools"
+NO_TOOLS_CONFIG = json.dumps({"agent": {NO_TOOLS_AGENT: {"mode": "primary", "permission": {"*": "deny"}}}})
 
 
 def env(inst):
     return common.environment(inst, {"XDG_DATA_HOME": inst["home"],
-                                     "OPENCODE_DB": str(Path(inst["home"]) / "opencode/opencode.db")},
+                                     "OPENCODE_DB": str(Path(inst["home"]) / "opencode/opencode.db"),
+                                     "OPENCODE_CONFIG_CONTENT": NO_TOOLS_CONFIG},
                               prefixes=("OPENCODE_", "OPENAI_", "ANTHROPIC_", "CODEX_", "CLAUDE_CODE_"),
                               provider_keys=True)
 
@@ -72,7 +76,7 @@ def start(inst, model, call, session=None):
     target = model["model"] + ("#" + model["effort"] if model.get("effort") else "")
     argv = ["opencode", "run", "--standalone", "-m", target, "--session", sid]
     if not call["tools"]:
-        raise ValueError("opencode run cannot disable all tools")
+        argv += ["--agent", NO_TOOLS_AGENT]
     argv += ["--auto", "--format", "json"]
     # A .cmd shim cannot carry a multiline prompt. Never derive the filename from the log.
     text = common.prompt(inst, call, session, include_context=True)
@@ -104,6 +108,11 @@ def opened(inst, session, log):
 
 def reply(inst, log):
     return "".join((e.get("part") or {}).get("text", "") for e in events(log) if e.get("type") == "text").strip()
+
+
+def final_event(inst, log):
+    return any(e.get("type") == "step_finish" and (e.get("part") or {}).get("reason") == "stop"
+               for e in events(log))
 
 
 def safe_point(inst, session):

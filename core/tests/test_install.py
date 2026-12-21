@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from echo import build, echo1, install, release, stores, testkit, trees, units
+from echo import build, echo1, host, install, release, stores, testkit, trees, units
 from echo.errors import EchoError
 from echo.host import remove_tree
 from echo.testkit import under_test
@@ -72,16 +72,67 @@ class InstallTests(unittest.TestCase):
         (d / "unit.json").write_text(json.dumps(data), encoding="utf-8")
         return d
 
-    def publish(self, version: str, notes: Path) -> None:
-        """A signed release of the core under test and `notes`, as `echo release` lays it out."""
+    def publish(self, version: str, notes: Path, core: units.Unit | None = None) -> None:
+        """A signed release of `core` (default: the core under test) and `notes`, as `echo release` lays it out."""
+        core = core or self.core
         out = self.tmp / "relbuild" / version
         u = units.read(notes)
-        u.hash, _ = build.build(u, {"core": self.core, "notes": u}, set(), out)
-        core_dir = build.artifact_dir(out, self.core, self.core.hash)
+        u.hash, _ = build.build(u, {"core": core, "notes": u}, set(), out)
+        core_dir = build.artifact_dir(out, core, core.hash)
         if not core_dir.is_dir():
-            shutil.copytree(self.core.path, core_dir)
-        manifest = release.assets(version, "0" * 40, [self.core, u], out, self.releases / f"v{version}")
+            shutil.copytree(core.path, core_dir)
+        manifest = release.assets(version, "0" * 40, [core, u], out, self.releases / f"v{version}")
         release.sign(manifest, self.key)
+        tree = self.tmp / "release-tree"
+        (tree / "core" / "src").mkdir(parents=True, exist_ok=True)
+        for name in ("get_echo.py", "allowed_signers.txt"):
+            shutil.copyfile(core.path / "py" / "echo" / name, tree / "core" / "src" / name)
+        doc = json.loads(manifest.read_text(encoding="utf-8"))
+        (self.releases / f"v{version}" / "get-echo.py").write_text(
+            release.get_echo(tree, version, doc["core"], str(self.releases)), encoding="utf-8", newline="\n")
+
+    def previous_core(self) -> units.Unit:
+        """The previous release's core: its generated launchers always say `python`."""
+        src = self.tmp / "previous-core"
+        shutil.copytree(self.core.path / "py" / "echo", src / "src")
+        shutil.copyfile(self.core.path / "unit.json", src / "unit.json")
+        host_py = src / "src" / "host.py"
+        host_py.write_text(host_py.read_text(encoding="utf-8").replace(
+            'return "python" if sys.platform.startswith("win") else "python3"', 'return "python"'),
+            encoding="utf-8", newline="\n")
+        u = units.read(src)
+        h, out = build.build(u, {"core": u}, set(), self.tmp / "previous-store")
+        u.hash, u.path, u.origin = h, out, "release:1.0.0"
+        return u
+
+    def install_env(self) -> dict:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ECHO_", "PYTHONPATH"))}
+        env.update(ECHO_HOME=str(self.home), ECHO_RELEASES=str(self.releases), ECHO_OWNER="1")
+        return env
+
+    def run_get_echo(self, version: str, platform: str | None = None) -> subprocess.CompletedProcess:
+        script = self.releases / f"v{version}" / "get-echo.py"
+        if platform is None:
+            argv = [sys.executable, "-P", str(script)]
+        else:
+            code = (f"import runpy, sys\nsys.platform = {platform!r}\n"
+                    "m = runpy.run_path(sys.argv[1], run_name='get_echo')\n"
+                    "sys.exit(m['main']([], confirm=lambda lines: True))\n")
+            argv = [sys.executable, "-P", "-c", code, str(script)]
+        return subprocess.run(argv, cwd=self.tmp, env=self.install_env(), capture_output=True, text=True,
+                              encoding="utf-8")
+
+    def run_echo_install(self, *args: str, platform: str | None = None) -> subprocess.CompletedProcess:
+        script = self.home / "bin" / "echo-install.py"
+        if platform is None:
+            command = [sys.executable, "-P", str(script), *args]
+        else:
+            code = (f"import runpy, sys\nsys.platform = {platform!r}\n"
+                    "script = sys.argv[1]\nsys.argv = [script, *sys.argv[2:]]\n"
+                    "runpy.run_path(script, run_name='__main__')\n")
+            command = [sys.executable, "-P", "-c", code, str(script), *args]
+        return subprocess.run(command, cwd=self.root, env=self.install_env(), capture_output=True, text=True,
+                              encoding="utf-8")
 
     def run_client(self, *argv: str) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if not k.startswith("ECHO_")}
@@ -366,6 +417,89 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("only the owner makes this change", r.stderr)
         self.assertFalse((self.root / "_echo").exists())
+
+    def test_python_launcher_names_the_interpreter_by_platform(self):
+        for platform, want in (("win32", "python"), ("linux", "python3"), ("darwin", "python3")):
+            with self.subTest(platform=platform), mock.patch("sys.platform", platform):
+                self.assertEqual(host.python_launcher(), want)
+
+    def test_the_hook_stub_and_shim_use_the_platforms_python_launcher(self):
+        self.publish("1.0.0", self.notes("a"))
+        for platform, launcher in (("win32", "python"), ("linux", "python3")):
+            with self.subTest(platform=platform), mock.patch("sys.platform", platform):
+                root = self.tmp / f"project-{launcher}"
+                root.mkdir()
+                git(root, "init", "-q", "-b", "main")
+                git(root, "config", "user.email", "t@echo")
+                git(root, "config", "user.name", "t")
+                self.yes.init(root, {"release": "1.0.0"}, ["notes"])
+                stub = (root / ".git" / "hooks" / "pre-commit").read_text(encoding="utf-8")
+                self.assertIn(f'exec {launcher} "$root/_echo/client/echo.py" git-hook pre-commit', stub)
+                install.write_shim(self.home, self.core.hash)
+                self.assertIn(f"exec {launcher} -P",
+                              (self.home / "bin" / "echo-install").read_text(encoding="utf-8"))
+                self.assertIn(f"@{launcher} -P",
+                              (self.home / "bin" / "echo-install.cmd").read_text(encoding="utf-8"))
+
+    def test_a_next_attach_rewrites_an_existing_old_hook_stub(self):
+        self.publish("1.0.0", self.notes("a"))
+        self.yes.init(self.root, {"release": "1.0.0"}, ["notes"])
+        hook = self.root / ".git" / "hooks" / "pre-commit"
+        hook.write_text(f'#!/bin/sh\n{install.STUB_MARK}\n'
+                        'exec python "$root/_echo/client/echo.py" git-hook pre-commit "$@"\n', encoding="utf-8")
+        with mock.patch("sys.platform", "linux"):
+            self.yes.attach(self.root)
+        self.assertIn('exec python3 "$root/_echo/client/echo.py" git-hook pre-commit',
+                      hook.read_text(encoding="utf-8"))
+
+    def test_a_local_hook_still_runs_before_echos_git_hook(self):
+        d = self.notes("order")
+        data = json.loads((d / "unit.json").read_text(encoding="utf-8"))
+        data["contrib"] = {"core:git-pre-commit": [{"id": "order", "run": "cli:order"}]}
+        (d / "unit.json").write_text(json.dumps(data), encoding="utf-8")
+        (d / "src" / "cli.py").write_text(
+            (d / "src" / "cli.py").read_text(encoding="utf-8") +
+            "\n\ndef order(api, payload):\n"
+            "    p = api.project.root / 'order.txt'\n"
+            "    p.write_text((p.read_text(encoding='utf-8') if p.exists() else '') + 'echo\\n', encoding='utf-8')\n",
+            encoding="utf-8", newline="\n")
+        self.publish("1.0.0", d)
+        hooks = self.root / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        local = hooks / "pre-commit"
+        local.write_text('#!/bin/sh\necho local >> "$(git rev-parse --show-toplevel)/order.txt"\n',
+                         encoding="utf-8", newline="\n")
+        local.chmod(0o755)
+        self.yes.init(self.root, {"release": "1.0.0"}, ["notes"])
+        (hooks / "pre-commit.local").chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ECHO_")}
+        env["ECHO_HOME"] = str(self.home)
+        git(self.root, "add", "-A", env=env)
+        git(self.root, "commit", "-q", "-m", "x", env=env)
+        self.assertEqual((self.root / "order.txt").read_text(encoding="utf-8").splitlines(), ["local", "echo"])
+
+    def test_an_existing_install_upgrades_by_get_echo_then_refreshed_echo_install(self):
+        """A non-Windows machine on the previous installer: get-echo.py runs the new writer for the shim, then
+        the refreshed echo-install's `use` runs it for the project's hook stubs."""
+        self.publish("1.0.0", self.notes("a"), core=self.previous_core())
+        self.publish("2.0.0", self.notes("b"))
+        r = self.run_get_echo("1.0.0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.run_echo_install("init", "--release", "1.0.0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        hook = self.root / ".git" / "hooks" / "pre-commit"
+        shim = self.home / "bin" / "echo-install"
+        self.assertIn('exec python "$root/_echo/client/echo.py"', hook.read_text(encoding="utf-8"))
+        self.assertIn("exec python -P", shim.read_text(encoding="utf-8"))
+
+        r = self.run_get_echo("2.0.0", platform="linux")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("exec python3 -P", shim.read_text(encoding="utf-8"))
+        self.assertIn(self.core.hash, (self.home / "bin" / "echo-install.py").read_text(encoding="utf-8"))
+        r = self.run_echo_install("use", "2.0.0", platform="linux")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('exec python3 "$root/_echo/client/echo.py"', hook.read_text(encoding="utf-8"))
+        self.assertEqual(self.pin()["core"]["from"], "release:2.0.0")
 
 
 if __name__ == "__main__":

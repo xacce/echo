@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import schema
 from .errors import Busy, EchoError, Refuse, Refused
-from .host import gh_command, owner_confirm, python_m
+from .host import gh_command, owner_confirm, python_launcher, python_m
 
 __all__ = ["Api", "Busy", "EchoError", "Refuse", "Refused"]
 
@@ -196,6 +196,10 @@ class Api:
 
     def python(self) -> str:
         return sys.executable
+
+    def python_launcher(self) -> str:
+        """The Python command a generated launcher runs: `python` on Windows, `python3` elsewhere (spec/api.md)."""
+        return python_launcher()
 
     def _worktree(self, root: Path | str | None) -> Path:
         """The project root a child runs for: this one, or another worktree of this clone (a borrowed slot)."""

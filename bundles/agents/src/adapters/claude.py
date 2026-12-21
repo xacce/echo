@@ -10,6 +10,7 @@ from . import common
 from .common import events, launch, limits_for, probe
 
 PATTERN = "projects/*/{}.jsonl"
+DISALLOWED_TOOLS = ("ScheduleWakeup", "CronCreate", "CronDelete", "Monitor", "RemoteTrigger")
 
 
 def env(inst):
@@ -80,6 +81,7 @@ def start(inst, model, call, session=None):
     argv += ["--resume" if session else "--session-id", sid]
     if model.get("effort"):
         argv += ["--effort", model["effort"]]
+    argv += ["--disallowedTools", *DISALLOWED_TOOLS]
     return launch(inst, call, env(inst), argv, common.prompt(inst, call, session), sid, session)
 
 
@@ -93,6 +95,10 @@ def opened(inst, session, log):
 
 def reply(inst, log):
     return next((e.get("result", "") for e in events(log) if e.get("type") == "result"), "")
+
+
+def final_event(inst, log):
+    return any(e.get("type") == "result" for e in events(log))
 
 
 def tool_events(record):

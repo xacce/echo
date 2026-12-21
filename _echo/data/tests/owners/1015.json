@@ -4,9 +4,12 @@
  "areas": [],
  "tests": [
   "echo:matt-flow/test_mattflow.EchoInProcessTests.test_a_command_of_the_set_runs_in_process_with_the_client_s_answer",
+  "echo:matt-flow/test_mattflow.EchoInProcessTests.test_a_same_root_call_reloads_local_its_settings_and_handlers",
   "echo:matt-flow/test_mattflow.EchoInProcessTests.test_a_slot_s_local_unit_and_settings_are_its_own_and_do_not_leak_back",
   "echo:matt-flow/test_mattflow.EchoInProcessTests.test_a_unit_missing_from_the_set_falls_back_to_the_client",
   "echo:matt-flow/test_mattflow.EchoInProcessTests.test_errors_and_exit_codes_surface_as_by_the_client",
+  "echo:matt-flow/test_mattflow.EchoInProcessTests.test_scope_refuses_a_subdirectory_and_blocks_a_parent_local_package",
+  "echo:matt-flow/test_mattflow.EchoInProcessTests.test_scope_settings_defaults_are_not_shared_mutably",
   "echo:matt-flow/test_mattflow.EchoInProcessTests.test_the_call_gets_the_client_env_out_of_the_task_s_scope_and_restores_it",
   "echo:matt-flow/test_mattflow.EchoInProcessTests.test_the_scope_is_the_slot_s_root_not_the_main_checkout",
   "echo:matt-flow/test_mattflow.HeartbeatTests.test_the_heartbeat_stream_is_a_duplicate_of_stdout",

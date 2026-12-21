@@ -170,6 +170,7 @@ BACKGROUND_ID = (
     re.compile(r"\b(?:task_id|taskId|shell_id|shellId|backgroundTaskId|background_task_id)\b[\"']?\s*[:=]\s*[\"']?"
                r"([A-Za-z0-9_-]+)", re.IGNORECASE),
     re.compile(r"\b(?:task|shell)\s+(?:ID|Id|id)\s*[:=]\s*[\"']?([A-Za-z0-9_-]+)", re.IGNORECASE),
+    re.compile(r"<(?:task|shell)_id>\s*([A-Za-z0-9_-]+)\s*</(?:task|shell)_id>", re.IGNORECASE),
 )
 TASK_STATUS = re.compile(
     r"(?:<status>\s*([A-Za-z_-]+)\s*</status>|(?:^|[{,:])\s*\"status\"\s*:\s*\"([A-Za-z_-]+)\"|"
@@ -179,8 +180,9 @@ TASK_DONE_STATES = frozenset({"completed", "complete", "success", "succeeded", "
                               "canceled", "killed", "stopped", "terminated", "exited", "done"})
 TASK_DONE_TEXT = re.compile(
     r"(?im)^\s*(?:status\s*[:=]\s*)?(?:completed|complete|failed|error|cancelled|canceled|killed|terminated|"
-    r"stopped|exited)\b|\b(?:task|command|process|background task)\s+(?:has\s+)?(?:completed|finished|failed|"
-    r"exited|was\s+(?:cancelled|canceled|killed|terminated|stopped))\b|exit[ _]?code\s*[:=]?\s*-?\d+")
+    r"stopped|exited|interrupted|aborted)\b|\b(?:task|command|process|background task)\s+(?:has\s+)?(?:completed|"
+    r"finished|failed|exited|cancelled|canceled|killed|terminated|stopped|was\s+(?:cancelled|canceled|killed|"
+    r"terminated|stopped|interrupted|aborted))\b|exit[ _]?code\s*[:=]?\s*-?\d+")
 TASK_RUNNING_TEXT = re.compile(
     r"\b(?:still running|is running|task is running|process is running|running in background|retrieval_status[^\n]*"
     r"timeout)\b", re.IGNORECASE)

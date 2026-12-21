@@ -1,10 +1,8 @@
 """catalog: areas, tags and knowledge of every unit; index, prompt, search, writes of the project's own knowledge,
 hints and requests, stats, catalog skills, the checks."""
 import json
-import tempfile
 from pathlib import Path
 
-from echo.host import remove_tree
 from echo.testkit import TestCase, module
 
 search = module("catalog.search")
@@ -24,9 +22,7 @@ def area(desc: str) -> str:
 
 class Catalog(TestCase):
     def tmpdir(self) -> Path:
-        d = Path(tempfile.mkdtemp(prefix="echo-catalog-"))
-        self.addCleanup(remove_tree, d)
-        return d
+        return self.temp_root()
 
     def kb(self, **files) -> Path:
         d = self.tmpdir() / "kb"

@@ -1,7 +1,6 @@
 """Core: schema, builder, sets, runtime, points, settings, stores, local, client — through real projects."""
 import json
 import shutil
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -21,10 +20,9 @@ def unit_dir(root: Path, data: dict, files: dict | None = None) -> Path:
     return d
 
 
-class Tmp(unittest.TestCase):
+class Tmp(TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="echo-core-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tmp = self.temp_root()
 
 
 class SchemaTests(Tmp):
@@ -192,7 +190,7 @@ def count(api, argv):
 '''
 
 
-class ProjectTests(TestCase, Tmp):
+class ProjectTests(Tmp):
     def greeter(self, **local):
         g = unit_dir(self.tmp / "units", GREETER, {"src/__init__.py": "", "src/cli.py": GREETER_CLI,
                                                    "src/lib.py": "", "notes/a.md": "note a"})

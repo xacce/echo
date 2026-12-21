@@ -2,12 +2,15 @@
 (the core under test + a bundle with a passing, a failing and a broken test module + a bundle that requires it)."""
 import io
 import json
+import os
 import shutil
-import tempfile
+import stat
+import time
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
-from echo import testing, trees
+from echo import testkit, testing, trees
 from echo.errors import EchoError
 from echo.host import common_dir, remove_tree
 from echo.testkit import TestCase, under_test
@@ -24,8 +27,7 @@ def unit(name, requires=()):
 
 class TestingTests(TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="echo-testing-"))
-        self.addCleanup(remove_tree, self.tmp)
+        self.tmp = self.temp_root()
         self.p = p = self.project(units=[])
         doc, builds = under_test()
         core = trees.installed("core", doc["core"], [builds])
@@ -88,3 +90,162 @@ class TestingTests(TestCase):
         self.assertIn("  b/test_broken", out)
         code, out = self.face("c")
         self.assertEqual((code, out.strip().splitlines()[-1]), (0, "test: 1 unit(s) ok"))
+
+    def test_a_run_sweeps_old_testkit_temp_roots_before_the_tests(self):
+        base = self.tmp / "temp"
+        base.mkdir()
+        old, fresh = base / (testkit.TEMP_PREFIX + "old"), base / (testkit.TEMP_PREFIX + "fresh")
+        for d in (old, fresh):
+            d.mkdir()
+        old_time = time.time() - testkit.TEMP_MAX_AGE - 60
+        os.utime(old, (old_time, old_time))
+        ids = self.tmp / "ids"
+        ids.write_text("a/alone", encoding="utf-8")
+        sweep = testkit.sweep_temp_dirs
+        with mock.patch.object(testkit, "sweep_temp_dirs", lambda: sweep(base)):
+            code, out = self.face("--run", str(ids), str(self.tmp / "report.json"))
+        self.assertEqual(code, 0, out)
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())
+
+
+class TempRootTests(TestCase):
+    """The temporary roots testkit hands out, and the sweep of old ones a run leaves behind."""
+    tags = ("cpu-low", "disk-low")
+
+    def old_time(self) -> float:
+        return time.time() - testkit.TEMP_MAX_AGE - 60
+
+    def test_temp_root_is_named_for_testkit_and_removed_with_read_only_git_pack_files(self):
+        root = self.temp_root()
+        self.assertTrue(root.is_dir())
+        self.assertTrue(root.name.startswith(testkit.TEMP_PREFIX))
+        pack = root / ".git" / "objects" / "pack" / "pack-abc.pack"
+        pack.parent.mkdir(parents=True)
+        pack.write_bytes(b"PACK")
+        idx = pack.with_suffix(".idx")
+        idx.write_bytes(b"IDX")
+        for f in (pack, idx):
+            os.chmod(f, stat.S_IREAD)
+        remove_tree(root)
+        self.assertFalse(root.exists())
+
+    def test_sweep_removes_an_old_testkit_root_with_read_only_git_pack_files(self):
+        base = self.temp_root()
+        old = base / (testkit.TEMP_PREFIX + "old")
+        pack = old / ".git" / "objects" / "pack" / "pack-abc.pack"
+        pack.parent.mkdir(parents=True)
+        pack.write_bytes(b"PACK")
+        os.chmod(pack, stat.S_IREAD)
+        old_time = self.old_time()
+        os.utime(old, (old_time, old_time))
+        self.assertEqual(testkit.sweep_temp_dirs(base), 1)
+        self.assertFalse(old.exists())
+
+    def test_a_dir_younger_than_a_day_survives_the_sweep(self):
+        base = self.temp_root()
+        fresh = base / (testkit.TEMP_PREFIX + "fresh")
+        fresh.mkdir()
+        self.assertEqual(testkit.sweep_temp_dirs(base), 0)
+        self.assertTrue(fresh.exists())
+
+    def test_a_dir_without_the_prefix_survives_the_sweep(self):
+        base = self.temp_root()
+        foreign = base / "other-old"
+        foreign.mkdir()
+        old_time = self.old_time()
+        os.utime(foreign, (old_time, old_time))
+        self.assertEqual(testkit.sweep_temp_dirs(base), 0)
+        self.assertTrue(foreign.exists())
+
+    def test_sweep_removes_an_old_legacy_tests_fixture_with_the_clone_layout(self):
+        base = self.temp_root()
+        old, fresh, unrelated = (base / "echo-tests-old", base / "echo-tests-fresh",
+                                 base / "echo-tests-unrelated")
+        for d in (old, fresh):
+            (d / "origin.git").mkdir(parents=True)
+            (d / "project").mkdir()
+        unrelated.mkdir()
+        (unrelated / "notes.txt").write_text("x", encoding="utf-8")
+        old_time = self.old_time()
+        for d in (old, unrelated):
+            os.utime(d, (old_time, old_time))
+        self.assertEqual(testkit.sweep_temp_dirs(base), 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())
+        self.assertTrue(unrelated.exists())
+
+    def test_a_locked_file_does_not_fail_the_sweep(self):
+        base = self.temp_root()
+        locked, other = base / (testkit.TEMP_PREFIX + "locked"), base / (testkit.TEMP_PREFIX + "other")
+        for d in (locked, other):
+            d.mkdir()
+            (d / "held.txt").write_text("x", encoding="utf-8")
+        old_time = self.old_time()
+        for d in (locked, other):
+            os.utime(d, (old_time, old_time))
+        real = testkit.remove_tree
+
+        def fail_locked(path):
+            if Path(path) == locked:
+                raise PermissionError(13, "held by another process")
+            real(path)
+
+        with mock.patch.object(testkit, "remove_tree", fail_locked):
+            self.assertEqual(testkit.sweep_temp_dirs(base), 1)
+        self.assertTrue(locked.exists())
+        self.assertFalse(other.exists())
+
+    def test_temp_root_teardown_leaves_a_locked_root_for_the_sweep(self):
+        case = TestCase()
+        with mock.patch.object(testkit, "remove_tree", side_effect=PermissionError(13, "held by another process")):
+            root = case.temp_root()
+            case.doCleanups()
+        self.assertTrue(root.exists())
+        testkit.cleanup_temp_root(root)
+        self.assertFalse(root.exists())
+
+    def test_a_partially_deleted_legacy_root_is_removed_by_the_next_sweep(self):
+        base = self.temp_root()
+        legacy = base / "echo-tests-partial"
+        (legacy / "origin.git").mkdir(parents=True)
+        (legacy / "project").mkdir()
+        (legacy / "project" / "held.txt").write_text("x", encoding="utf-8")
+        old_time = self.old_time()
+        os.utime(legacy, (old_time, old_time))
+        real = testkit.remove_tree
+
+        def partial(path):
+            real(Path(path) / "origin.git")
+            raise PermissionError(13, "held by another process")
+
+        with mock.patch.object(testkit, "remove_tree", partial):
+            self.assertEqual(testkit.sweep_temp_dirs(base), 0)
+        claimed = list(base.glob(testkit.TEMP_PREFIX + "*"))
+        self.assertEqual(len(claimed), 1)
+        self.assertTrue((claimed[0] / "project").is_dir())
+        self.assertFalse((claimed[0] / "origin.git").exists())
+        self.assertEqual(testkit.sweep_temp_dirs(base), 1)
+        self.assertFalse(claimed[0].exists())
+
+    def test_a_failed_probe_of_a_legacy_root_does_not_stop_other_roots(self):
+        base = self.temp_root()
+        blocked = base / "echo-tests-blocked"
+        (blocked / "origin.git").mkdir(parents=True)
+        (blocked / "project").mkdir()
+        other = base / (testkit.TEMP_PREFIX + "other")
+        other.mkdir()
+        old_time = self.old_time()
+        for d in (blocked, other):
+            os.utime(d, (old_time, old_time))
+        real = Path.is_dir
+
+        def denied(self, *args, **kwargs):
+            if self == blocked / "origin.git":
+                raise PermissionError(13, "access denied")
+            return real(self, *args, **kwargs)
+
+        with mock.patch.object(Path, "is_dir", denied):
+            self.assertEqual(testkit.sweep_temp_dirs(base), 1)
+        self.assertTrue(blocked.exists())
+        self.assertFalse(other.exists())

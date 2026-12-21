@@ -5,12 +5,10 @@ import importlib.util
 import json
 import os
 import sys
-import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from echo.host import remove_tree
 from echo.testkit import TestCase, module
 
 client = module("agents.client")
@@ -38,9 +36,7 @@ CONTEXT = {"name": "ctx", "description": "gives the agent context.", "api": 1, "
 
 class Tmp(TestCase):
     def tmpdir(self) -> Path:
-        d = Path(tempfile.mkdtemp(prefix="echo-agents-"))
-        self.addCleanup(remove_tree, d)
-        return d
+        return self.temp_root()
 
 
 class AgentsTest(Tmp):

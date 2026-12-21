@@ -340,6 +340,118 @@ if step == "finish":
         self.assertFalse(r.finishing)
         self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
 
+    def test_the_branch_tip_is_refreshed_origin_unless_local_is_ahead(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        unit, current = self.newer_unit()
+        old_api = max(1, current - 1)
+        old = self.old_build({unit: old_api}, "release:0.0.0")
+        self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
+        origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
+        self.p.git("remote", "add", "origin", str(origin))
+        self.p.git("push", "-q", "origin", "main")
+        pin = self.p.root / "_echo/client/echo.pin"
+
+        def set_api(api):
+            doc = json.loads(pin.read_text(encoding="utf-8"))
+            doc["units"][unit]["api"] = api
+            pin.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        self.p.git("checkout", "-q", "-b", "chain/alpha")
+        set_api(old_api)
+        self.p.git("add", "--", "_echo/client/echo.pin")
+        self.p.git("commit", "-q", "-m", "old pin")
+        old_tip = self.p.git("rev-parse", "HEAD")
+        set_api(current)
+        self.p.git("add", "--", "_echo/client/echo.pin")
+        self.p.git("commit", "-q", "-m", "new pin")
+        new_tip = self.p.git("rev-parse", "HEAD")
+        self.p.git("checkout", "-q", "main")
+        self.p.git("branch", "-f", "chain/alpha", old_tip)
+        self.p.git("push", "-q", "origin", f"{new_tip}:refs/heads/chain/alpha")
+        self.run_once()  # stale local branch, newer refreshed origin tip
+        self.assertEqual(self.calls(), [])
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        why = next(e["why"] for e in log if e["event"] == "waiting")
+        self.assertIn(f"needs {unit} api {current} (has {old_api})", why)
+        self.p.git("push", "-q", "--force", "origin", f"{old_tip}:refs/heads/chain/alpha")
+        self.p.git("branch", "-f", "chain/alpha", new_tip)
+        self.run_once()  # local merge-dev ahead of origin counts
+        self.assertEqual(self.calls(), [])
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        self.assertTrue(any(e["event"] == "waiting" and f"needs {unit} api {current}" in e.get("why", "")
+                            for e in log))
+
+    def test_a_branchless_root_does_not_inherit_a_prerequisites_branch(self):
+        self.add("Work", "--field", "chain=chain/old")
+        self.tasks("release", "1")
+        self.tasks("move", "1", "work")
+        self.tasks("move", "1", "done")
+        self.add("Follow", "--dep", "1")
+        self.tasks("release", "2")
+        unit, current = self.newer_unit()
+        old = self.old_build({unit: max(1, current - 1)}, "release:0.0.0")
+        self.sql("UPDATE chains SET build=? WHERE root=2", (old,))
+        self.branch_pin("chain/old", lambda path: None)
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [2])
+        self.assertEqual(self.task(2)["status"], "done")
+
+    def test_an_invalid_pin_schema_is_journaled_unchecked_and_does_not_hold(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        self.branch_pin("chain/alpha", lambda path: path.write_text(
+            json.dumps({"core": {"api": 99}, "units": {}}) + "\n", encoding="utf-8"))
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        unchecked = [e for e in log if e["event"] == "build-unchecked"]
+        self.assertEqual(len(unchecked), 1)
+        self.assertIn("not checked", unchecked[0]["why"])
+        self.assertIn("not a pin", unchecked[0]["why"])
+        self.assertNotIn("waiting", [e["event"] for e in log])
+
+    def test_an_undecodable_build_blocks_the_task_instead_of_crashing_the_runner(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        bad = self.tmp / "bad-build.json"
+        bad.write_bytes(b"\xff\xfe\x00")
+        self.sql("UPDATE chains SET build=? WHERE root=1", (str(bad),))
+        self.run_once()
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.task(1)["status"], "blocked")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        reason = next(e["reason"] for e in log if e["event"] == "blocked")
+        self.assertIn("the chain's set cannot run", reason)
+        self.assertNotIn("build-unchecked", [e["event"] for e in log])
+
+    def test_prune_keeps_pending_and_running_finishes_and_their_waiting_reason(self):
+        self.add("A")
+        self.add("B")
+        self.tasks("release", "1")
+        self.tasks("release", "2")
+        r = self.runner(wait_seconds=0)
+        rid1 = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid1, "ended", 0)
+        r.mark_pending(rid1, 1, 0)
+        reason = (f"chain #1 runs on release:0.0.0 but its branch needs tests api 5 (has 4): "
+                  f"python _echo/client/echo.py tasks chain 1 build")
+        r.runs.event("waiting", 1, why=reason)
+        r.runs.event("noise", 1)
+        rid2 = r.runs.add_run(2, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid2, "ended", 0, finish="running")
+        old = "2000-01-01T00:00:00+00:00"
+        self.sql("UPDATE runs SET started=?, ended=? WHERE id IN (?,?)", (old, old, rid1, rid2))
+        self.sql("UPDATE runner_events SET time=?", (old,))
+        r.runs.prune(0)
+        self.assertEqual(r.runs.run(rid1)["finish"], "pending")
+        self.assertEqual(r.runs.run(rid2)["finish"], "running")
+        events = r.runs.events(1)
+        self.assertEqual([e["why"] for e in events if e["event"] == "waiting"], [reason])
+        self.assertNotIn("noise", [e["event"] for e in events])
+        self.assertEqual(r.runs.latest_events([1], None)[1][0], "waiting")
+
     def test_spend_per_run_round_task_model_and_chain(self):
         self.add("A")
         self.add("B", "--dep", "1")

@@ -8,6 +8,7 @@ runner's own set."""
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -145,8 +146,13 @@ def read_client(path: Path) -> dict:
     return {}
 
 
+PIN_FROM = re.compile(r"^(release:[0-9]+\.[0-9]+\.[0-9]+|git:[^@\s]+@[0-9a-f]{40}(#[^\s]+)?)$")
+PIN_UNIT = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
+PIN_HASH = re.compile(r"^[0-9a-f]{64}$")
+
+
 def _apis(doc: dict, what: str) -> dict[str, int]:
-    """Unit and api of a set or pin document; ValueError when it is not one."""
+    """Unit and api of a set document; ValueError when it is not one."""
     if not isinstance(doc, dict):
         raise ValueError(f"{what} is not a JSON object")
     core, units = doc.get("core"), doc.get("units")
@@ -160,6 +166,49 @@ def _apis(doc: dict, what: str) -> dict[str, int]:
         if isinstance(api, bool) or not isinstance(api, int) or api < 1:
             raise ValueError(f"{what}: {name} has no api")
         out[name] = api
+    return out
+
+
+def _pin_apis(doc: dict, what: str) -> dict[str, int]:
+    """Unit and api of a branch pin, validated against the pin schema; ValueError when it is not a pin."""
+    if not isinstance(doc, dict):
+        raise ValueError(f"{what} is not a JSON object")
+    required = {"client", "set", "core", "units"}
+    if set(doc) != required:
+        missing = sorted(required - set(doc))
+        extra = sorted(set(doc) - required)
+        bits = ([f"missing {', '.join(missing)}"] if missing else []) \
+            + ([f"unknown {', '.join(extra)}"] if extra else [])
+        raise ValueError(f"{what}: not a pin ({'; '.join(bits)})")
+    client, set_value = doc["client"], doc["set"]
+    if isinstance(client, bool) or not isinstance(client, int) or client < 1:
+        raise ValueError(f"{what}: client must be a positive integer")
+    if isinstance(set_value, bool) or not isinstance(set_value, int) or set_value != 1:
+        raise ValueError(f"{what}: set must be 1")
+
+    def entry(name, value) -> int:
+        if not isinstance(value, dict):
+            raise ValueError(f"{what}: {name} is not an entry")
+        keys = {"from", "api", "hash"}
+        if set(value) != keys:
+            raise ValueError(f"{what}: {name} entry needs from, api and hash")
+        src, api, digest = value["from"], value["api"], value["hash"]
+        if not isinstance(src, str) or not PIN_FROM.fullmatch(src):
+            raise ValueError(f"{what}: {name} has no valid from")
+        if isinstance(api, bool) or not isinstance(api, int) or api < 1:
+            raise ValueError(f"{what}: {name} has no api")
+        if not isinstance(digest, str) or not PIN_HASH.fullmatch(digest):
+            raise ValueError(f"{what}: {name} has no valid hash")
+        return api
+
+    out = {"core": entry("core", doc["core"])}
+    units = doc["units"]
+    if not isinstance(units, dict):
+        raise ValueError(f"{what}: units is not an object")
+    for name, value in units.items():
+        if not isinstance(name, str) or not PIN_UNIT.fullmatch(name):
+            raise ValueError(f"{what}: {name!r} is not a unit name")
+        out[name] = entry(name, value)
     return out
 
 
@@ -200,10 +249,61 @@ class Runner:
         ref = self.store.workflow.types.get(task["type"])
         return tuple(ref.split(":", 1)) if ref else None
 
+    def chain_branch(self, root: int) -> str | None:
+        """The chain root's branch: its own field `chain`, else along its merge lineage within the chain (as
+        `tasks status` reads the unit's branch), never an arbitrary dependency's branch."""
+        members = self.store.members(root)
+        tasks = {tid: self.store.get(tid) for tid in members}
+        task = tasks.get(root)
+        merge_fields = self.store.workflow.status_merge_fields or ("merge",)
+        seen = set()
+        while task is not None and task["id"] not in seen:
+            seen.add(task["id"])
+            chain = task["fields"].get("chain")
+            if isinstance(chain, str) and chain.strip():
+                return chain.strip()
+            ref = next((task["fields"].get(name) for name in merge_fields
+                        if isinstance(task["fields"].get(name), int)
+                        and not isinstance(task["fields"].get(name), bool)), None)
+            task = tasks.get(ref) if ref is not None else None
+        return None
+
+    def is_ancestor(self, older: str, newer: str) -> bool:
+        try:
+            self.api.git("merge-base", "--is-ancestor", older, newer, cwd=self.root)
+            return True
+        except self.api.EchoError:
+            return False
+
+    def branch_ref(self, branch: str) -> str:
+        """The commit the workflow uses for the chain's branch: the refreshed origin tip when the clone has a
+        remote, except a local branch ahead of origin (local merge-dev commits); the local branch otherwise."""
+        if branch.startswith("-") or not self.api.git("check-ref-format", "--branch", branch, cwd=self.root,
+                                                      check=False):
+            raise ValueError(f"{branch!r} is not a branch name")
+        local = self.api.git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=self.root, check=False)
+        has_origin = "origin" in self.api.git("remote", cwd=self.root, check=False).split()
+        origin = ""
+        if has_origin:
+            self.api.git("fetch", "-q", "origin", branch, cwd=self.root, check=False)
+            origin = self.api.git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}",
+                                  cwd=self.root, check=False)
+            if origin and local:
+                chosen = local if self.is_ancestor(origin, local) else origin
+            else:
+                chosen = origin or local
+        else:
+            chosen = local or self.api.git("rev-parse", "--verify", "--quiet",
+                                           f"refs/remotes/origin/{branch}", cwd=self.root, check=False)
+        if not chosen:
+            raise ValueError(f"the branch {branch} is not in the clone")
+        return chosen
+
     def chain_hold(self, task: dict) -> str | None:
         """Why a chain task may not run on its chain's set now: the branch pin needs a newer core or unit api than
         the set the chain was released on. None when not behind, outside a chain, or not checked. A branch pin that
-        cannot be read is not behind, with a journal event saying why it was not checked."""
+        cannot be read is not behind, with a journal event saying why it was not checked; a bad chain set is left
+        to the task's existing set error path."""
         tid = task["id"]
         roots = self.store.chain_roots(tid)
         build = self.store.chain_build(tid) if roots else None
@@ -211,36 +311,20 @@ class Runner:
             self.unchecked.pop(tid, None)
             return None
         root = roots[0]
-        branch = (self.store.get(root)["fields"].get("chain") or "")
-        if not isinstance(branch, str) or not branch.strip():
-            branch = ""
-            for member in sorted(self.store.members(root)):
-                value = self.store.get(member)["fields"].get("chain")
-                if isinstance(value, str) and value.strip():
-                    branch = value
-                    break
+        branch = self.chain_branch(root)
         if not branch:
             self.unchecked.pop(tid, None)
             return None
-        branch = branch.strip()
         try:
-            text = Path(build).read_text(encoding="utf-8")
-        except OSError as e:
-            return self.not_checked(tid, f"the chain's set cannot be read: {e}")
-        try:
+            text = Path(build).read_bytes().decode("utf-8")
             build_doc = json.loads(text)
             build_api = _apis(build_doc, f"the chain's set {build}")
             release = (build_doc.get("core") or {}).get("from") or str(build)
-        except (ValueError, TypeError, AttributeError) as e:
-            return self.not_checked(tid, str(e))
+        except (OSError, UnicodeError, ValueError, TypeError, AttributeError):
+            self.unchecked.pop(tid, None)
+            return None
         try:
-            if branch.startswith("-") or not self.api.git("check-ref-format", "--branch", branch, cwd=self.root,
-                                                          check=False):
-                raise ValueError(f"{branch!r} is not a branch name")
-            ref = next((r for r in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")
-                        if self.api.git("rev-parse", "--verify", "--quiet", r, cwd=self.root, check=False)), None)
-            if ref is None:
-                raise ValueError(f"the branch {branch} is not in the clone")
+            ref = self.branch_ref(branch)
             try:
                 text = self.api.git("show", f"{ref}:_echo/client/echo.pin", cwd=self.root)
             except self.api.EchoError as e:
@@ -249,7 +333,7 @@ class Runner:
                 pin_doc = json.loads(text)
             except ValueError as e:
                 raise ValueError(f"_echo/client/echo.pin on {branch} is not valid JSON: {e}") from None
-            pin_api = _apis(pin_doc, f"_echo/client/echo.pin on {branch}")
+            pin_api = _pin_apis(pin_doc, f"_echo/client/echo.pin on {branch}")
         except (ValueError, self.api.EchoError) as e:
             return self.not_checked(tid, str(e))
         self.unchecked.pop(tid, None)

@@ -205,12 +205,19 @@ class Runs:
         return self.db.execute("SELECT COUNT(*) FROM runs WHERE task=? AND state=?", (task, state)).fetchone()[0]
 
     def prune(self, days: float) -> list[str]:
-        """Deletes events, ended runs older than `days` and their client results; returns the log files of the deleted runs."""
+        """Deletes events, ended runs older than `days` and their client results; returns the log files of the
+        deleted runs. A pending or running finish stays (with the waiting event that says why it is pending) until
+        it settles or is cancelled."""
         cut = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
         with self.db:
-            self.db.execute("DELETE FROM runner_events WHERE time < ?", (cut,))
-            old = ("ended IS NOT NULL AND ended < ? AND id NOT IN "
-                   "(SELECT MAX(r.id) FROM runs r JOIN tasks t ON t.id=r.task WHERE t.status='work' GROUP BY r.task)")
+            self.db.execute(
+                "DELETE FROM runner_events WHERE time < ? AND id NOT IN ("
+                "SELECT MAX(e.id) FROM runner_events e JOIN runs r ON r.task=e.task "
+                "WHERE e.event='waiting' AND r.finish='pending' GROUP BY e.task)", (cut,))
+            old = ("ended IS NOT NULL AND ended < ? "
+                   "AND (finish IS NULL OR finish NOT IN ('pending','running')) "
+                   "AND id NOT IN (SELECT MAX(r.id) FROM runs r JOIN tasks t ON t.id=r.task "
+                   "WHERE t.status='work' GROUP BY r.task)")
             logs = [r[0] for r in self.db.execute(f"SELECT log FROM runs WHERE {old}", (cut,)) if r[0]]
             self.db.execute(f"DELETE FROM runs WHERE {old}", (cut,))
         return logs

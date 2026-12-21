@@ -89,7 +89,9 @@ in the tree.
 `echo test [unit ...]`: builds the tree's units as `--from` does; runs `unittest` discovery over `tests/` of the
 named units and of every unit that requires them (all units when core is named or none is). A test's id is
 `<unit>/<module.Class.method>`, its group (one process, several at once) `<unit>/<module.Class>`; `<unit>/alone` is the
-unit's alone check (below). The same runner speaks the tests:adapters contract: `test --list [unit ...]` prints
+unit's alone check (below). A run's groups go several at once: the cores shared by the borrowed slots it is split over
+(`ECHO_TEST_SLOTS`, 0 or unset: solo) and this folder, at least 1 and at most 16. The same runner speaks the
+tests:adapters contract: `test --list [unit ...]` prints
 `[{id, file, tags, group}]`, `test --run IDS REPORT` writes `{id: {result, seconds}, "$ordered", "$groups"}`; a project
 that develops echo contributes an adapter whose command calls these. Each test runs
 with the `echo.testkit` environment: temporary `ECHO_HOME` holding the dev set, a temporary git project with a

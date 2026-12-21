@@ -19,8 +19,8 @@ loop = module("runner.loop")
 store_ = module("tasks.store")
 
 
-class RunnerTests(RunnerProject, TestCase):
-    tags = ("cpu-low", "disk-low")
+class RunnerTestCase(RunnerProject, TestCase):
+    """Shared fixture and helpers for the runner's tests."""
 
     def runner(self, **cfg):
         """The runner's loop in this process, on the project's store."""
@@ -61,6 +61,39 @@ class RunnerTests(RunnerProject, TestCase):
                 self.p.git("commit", "-q", "-m", f"pin on {branch}")
         finally:
             self.p.git("checkout", "-q", "main")
+
+    def pending_call(self, r, tid, outcome, until):
+        """A real run and prompt, with the client's last JSON line already on disk."""
+        self.add("A", "--agent-tag", "work", "--model-tag", "high")
+        self.tasks("release", str(tid))
+        r.store.move(tid, "work")
+        with mock.patch.object(loop.client, "start") as start:
+            start.return_value.pid = 123
+            r.launch(tid)
+        active = next(a for a in r.active.values() if a.task == tid)
+        result = {"instance": None, "session": None, "log": active.job["log"], "model": None}
+        lines = []
+        if outcome != "no_candidate":
+            result.update(instance="first", model="initial", session="a" * 32)
+            lines.append(json.dumps(result))
+        if outcome:
+            lines.append(json.dumps(dict(result, outcome=outcome, free_at=until, code=1)))
+        active.output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return active
+
+    def pick_counts(self, ready: list[dict], draws: int) -> dict:
+        """`pick_ready` called `draws` times on `ready` with a seeded generator: {id: how often it was picked}."""
+        rng, count = random.Random(7), {}
+        for _ in range(draws):
+            t = loop.pick_ready(ready, rng)["id"]
+            count[t] = count.get(t, 0) + 1
+        return count
+
+
+class BranchPinFinishHoldTests(RunnerTestCase):
+    """Branch pins and held finishes: a task behind its branch pin or with an unfinished finish waits until it may run."""
+
+    tags = ("cpu-low", "disk-low")
 
     def test_a_chain_behind_its_branch_pin_waits_and_shows_the_fix(self):
         self.configure(threads=1, poll_seconds=0.05, wait_seconds=0.2)
@@ -580,6 +613,12 @@ if step == "finish":
         self.assertEqual([e["why"] for e in r.runs.events(3) if e["event"] == "waiting"], [prepare_wait])
         self.assertEqual(r.runs.latest_events([3], None)[3][0], "waiting")
 
+
+class ClaimRecoveryPrepareTests(RunnerTestCase):
+    """Claims, recovery and preparation: taking tasks, recovering client waits, and filters a prepare step may narrow."""
+
+    tags = ("cpu-low", "disk-low")
+
     def test_spend_per_run_round_task_model_and_chain(self):
         self.add("A")
         self.add("B", "--dep", "1")
@@ -687,25 +726,6 @@ if step == "finish":
             second = start.call_args.args[1]
             self.assertEqual((second["task"], second["session"], second["message"]), (2, sid, "limited_wait"))
             self.assertEqual(r.pending, [])
-
-    def pending_call(self, r, tid, outcome, until):
-        """A real run and prompt, with the client's last JSON line already on disk."""
-        self.add("A", "--agent-tag", "work", "--model-tag", "high")
-        self.tasks("release", str(tid))
-        r.store.move(tid, "work")
-        with mock.patch.object(loop.client, "start") as start:
-            start.return_value.pid = 123
-            r.launch(tid)
-        active = next(a for a in r.active.values() if a.task == tid)
-        result = {"instance": None, "session": None, "log": active.job["log"], "model": None}
-        lines = []
-        if outcome != "no_candidate":
-            result.update(instance="first", model="initial", session="a" * 32)
-            lines.append(json.dumps(result))
-        if outcome:
-            lines.append(json.dumps(dict(result, outcome=outcome, free_at=until, code=1)))
-        active.output.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return active
 
     def test_open_runs_recover_final_waits_but_a_start_record_is_interrupted(self):
         r = self.runner()
@@ -836,25 +856,6 @@ if step == "finish":
         self.assertIn("runs_on", r.stderr)
         self.assertEqual(self.task(1)["status"], "open")
 
-    def test_a_task_without_tags_or_type_defaults_waits_open_until_corrected(self):
-        self.add("A")
-        self.tasks("release", "1")
-        for key in ("model_tag", "agent_tags"):
-            self.tasks("field", "1", key, "--remove")
-        log = self.run_once()
-        self.assertEqual((self.calls(), self.task(1)["status"]), ([], "open"))  # waiting, not blocked
-        self.assertIn("waiting #1", log)
-        texts = [x["text"] for x in self.problems()]
-        self.assertEqual(len(texts), 1)
-        self.assertIn("task #1: give --model-tag", texts[0])
-        self.assertIn("--agent-tag", texts[0])
-        self.run_once()  # a restart: the same problem is not added again
-        self.assertEqual(len(self.problems()), 1)
-        self.tasks("field", "1", "model_tag", "low")
-        self.run_once()
-        self.assertEqual((len(self.calls()), self.task(1)["status"]), (1, "done"))
-        self.assertEqual(self.problems(), [])  # closed with the fix
-
     def test_the_runner_leaves_a_backlog_item_alone(self):
         self.add("Old backlog item", "--label", "backlog")
         self.add("Real")
@@ -863,6 +864,24 @@ if step == "finish":
         self.run_once()
         self.assertEqual([c["task"] for c in self.calls()], [2])
         self.assertEqual(self.task(1)["status"], "open")
+
+    def test_long_prepare_keeps_the_heartbeat(self):
+        self.slow_type()
+        self.add("A", "--type", "slow", "--field", "hold=prepare")
+        self.tasks("release", "1")
+        p = self.bg("--once")
+        self.wait(lambda: self.holding(), "the prepare to hold")
+        self.assert_beats()
+        self.assertIn("already running", self.echo("runner", "start", check=False).stderr)
+        self.gate.touch()
+        p.wait(timeout=RUN_SECONDS)
+        self.assertEqual(self.task(1)["status"], "done")
+
+
+class AgentFailureLimitRestartTests(RunnerTestCase):
+    """Agent failure, limits and restart: network and usage-limit retries, stuck and unfinished sessions, cancellation and resuming."""
+
+    tags = ("cpu-low", "disk-low")
 
     def test_no_agent_left_blocks(self):
         self.add("A", "--model-tag", "fail")
@@ -974,6 +993,27 @@ if step == "finish":
         self.assertIn("previous run stopped unfinished", prompt)
         self.assertIn("## dev merged\nSync #9 merged dev into your branch.", prompt)
 
+    def test_restart_reminds_a_task_whose_session_ended_unfinished(self):
+        self.slow_type()
+        self.add("A", "--type", "slow", "--field", "mode=lazy")  # its agent ends without moving the task
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: self.holding(), "the finish to start")
+        self.echo("runner", "stop")  # the reminder would be made after the loop ended: it is lost with the runner
+        self.gate.touch()
+        p.wait(timeout=RUN_SECONDS)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.task(1)["status"], "work")
+        self.bg("--once").wait(timeout=RUN_SECONDS)  # the new runner reminds it, as it would without the restart
+        self.assertEqual(len(self.calls()), 3)  # the three unfinished sessions in a row are counted across it
+        self.assertEqual(self.task(1)["status"], "blocked")
+
+
+class SuspendPriorityFinishProblemTests(RunnerTestCase):
+    """Suspended chains, the weighted pick, background and recovered finishes, and reported failures."""
+
+    tags = ("cpu-low", "disk-low")
+
     def test_type_step_repeats_the_task_it_checks(self):
         self.type_script("check", CHECK_TYPE)
         self.add("Work")
@@ -1013,13 +1053,24 @@ if step == "finish":
         calls = [c["task"] for c in self.calls()]
         self.assertGreater(calls.index(3), calls.index(4))
 
-    def pick_counts(self, ready: list[dict], draws: int) -> dict:
-        """`pick_ready` called `draws` times on `ready` with a seeded generator: {id: how often it was picked}."""
-        rng, count = random.Random(7), {}
-        for _ in range(draws):
-            t = loop.pick_ready(ready, rng)["id"]
-            count[t] = count.get(t, 0) + 1
-        return count
+    def test_a_task_without_tags_or_type_defaults_waits_open_until_corrected(self):
+        self.add("A")
+        self.tasks("release", "1")
+        for key in ("model_tag", "agent_tags"):
+            self.tasks("field", "1", key, "--remove")
+        log = self.run_once()
+        self.assertEqual((self.calls(), self.task(1)["status"]), ([], "open"))  # waiting, not blocked
+        self.assertIn("waiting #1", log)
+        texts = [x["text"] for x in self.problems()]
+        self.assertEqual(len(texts), 1)
+        self.assertIn("task #1: give --model-tag", texts[0])
+        self.assertIn("--agent-tag", texts[0])
+        self.run_once()  # a restart: the same problem is not added again
+        self.assertEqual(len(self.problems()), 1)
+        self.tasks("field", "1", "model_tag", "low")
+        self.run_once()
+        self.assertEqual((len(self.calls()), self.task(1)["status"]), (1, "done"))
+        self.assertEqual(self.problems(), [])  # closed with the fix
 
     def test_a_higher_priority_is_picked_more_often_and_none_is_left_out(self):
         count = self.pick_counts([{"id": i, "fields": {"priority": p}} for i, p in enumerate((0, 4, -4, 10))], 20000)
@@ -1123,33 +1174,6 @@ if step == "finish":
         self.assertEqual(len(self.calls()), 3)  # reminded twice more, then three in a row
         self.assertEqual(self.task(1)["status"], "blocked")
 
-    def test_restart_reminds_a_task_whose_session_ended_unfinished(self):
-        self.slow_type()
-        self.add("A", "--type", "slow", "--field", "mode=lazy")  # its agent ends without moving the task
-        self.tasks("release", "1")
-        p = self.bg()
-        self.wait(lambda: self.holding(), "the finish to start")
-        self.echo("runner", "stop")  # the reminder would be made after the loop ended: it is lost with the runner
-        self.gate.touch()
-        p.wait(timeout=RUN_SECONDS)
-        self.assertEqual(len(self.calls()), 1)
-        self.assertEqual(self.task(1)["status"], "work")
-        self.bg("--once").wait(timeout=RUN_SECONDS)  # the new runner reminds it, as it would without the restart
-        self.assertEqual(len(self.calls()), 3)  # the three unfinished sessions in a row are counted across it
-        self.assertEqual(self.task(1)["status"], "blocked")
-
-    def test_long_prepare_keeps_the_heartbeat(self):
-        self.slow_type()
-        self.add("A", "--type", "slow", "--field", "hold=prepare")
-        self.tasks("release", "1")
-        p = self.bg("--once")
-        self.wait(lambda: self.holding(), "the prepare to hold")
-        self.assert_beats()
-        self.assertIn("already running", self.echo("runner", "start", check=False).stderr)
-        self.gate.touch()
-        p.wait(timeout=RUN_SECONDS)
-        self.assertEqual(self.task(1)["status"], "done")
-
     def test_stop_waits_for_the_finish(self):
         self.slow_type()
         self.add("A", "--type", "slow")
@@ -1242,7 +1266,7 @@ if step == "finish":
         self.assertEqual([(x["source"], x["task"], x["echo"], x["kind"]) for x in got],
                          [("runner", 1, 1, "ttl-missed")])  # echo's own, and named: one report title for all
         self.assertIn("past its cache TTL 1m", got[0]["text"])
-        self.assertIn("ttl-missed", self.events(1))
+        self.assertIn("ttl-missed", self.events_now(1))
 
     def test_live_gives_runs_waits_and_limits_and_a_slot_note(self):
         self.add("A")
@@ -1256,6 +1280,83 @@ if step == "finish":
         self.assertIsNone(live.slot_note(api, {"slot": 1, "task": "release", "branch": "b"}))
         self.tasks("chain", "2", "resume")
         self.assertIsNone(live.slot_note(api, {"slot": 1, "task": "1", "branch": "b"}))
+
+    def test_bg_cleanup_kills_the_runner_and_its_fake_finish_child(self):
+        self.slow_type()
+        self.add("A", "--type", "slow")
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: self.holding(), "the finish to start")
+        runner, child = self.status()["pid"], self.holding()[0]["pid"]
+        self.assertIsNotNone(loop.client.process.birth(runner))
+        self.assertIsNotNone(loop.client.process.birth(child))
+        self.doCleanups()  # the bg cleanup, before the project is removed
+        self.assertIsNotNone(p.poll())
+        self.assertIsNone(loop.client.process.birth(runner))
+        self.wait(lambda: loop.client.process.birth(child) is None, "the fake finish child to be gone", seconds=10)
+
+    def test_bg_cleanup_kills_the_fake_finish_child_after_its_runner_died(self):
+        self.slow_type()
+        self.add("A", "--type", "slow")
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: self.holding(), "the finish to start")
+        child = self.holding()[0]["pid"]
+        p.kill()  # the runner alone dies; its finish still waits at the closed gate
+        p.wait()
+        self.assertFalse(self.gate.exists())
+        self.assertIsNotNone(loop.client.process.birth(child))
+        self.doCleanups()
+        self.wait(lambda: loop.client.process.birth(child) is None, "the fake finish child to be gone", seconds=10)
+
+    def test_bg_cleanup_stops_a_finish_that_had_not_logged_its_pid(self):
+        self.finish_start_delay = 0.5
+        self.slow_type()
+        self.add("A", "--type", "slow")
+        self.tasks("release", "1")
+        p = self.bg()
+        if os.name != "nt":  # the adapter's process group kills it when a run runs out of budget
+            self.assertEqual(os.getpgid(p.pid), os.getpgid(0))
+        self.wait(lambda: "finishing" in self.events_now(1), "the finishing event")
+        p.kill()
+        p.wait()
+        self.assertEqual(self.holding(), [])  # the runner died before the local step logged its pid
+        self.kill_tree(p)
+        held = self.holding()
+        self.assertEqual(len(held), 1)
+        self.assertIsNone(loop.client.process.birth(held[0]["pid"]))
+        self.assertEqual([a["run"] for a in self._acks()], [held[0]["run"]])
+
+    def test_bg_cleanup_stops_a_prepare_that_had_not_logged_its_pid(self):
+        self.finish_start_delay = 1
+        self.slow_type()
+        self.add("A", "--type", "slow", "--field", "hold=prepare")
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: self.started(), "the prepare step to start")
+        self.assertEqual(self.holding(), [])  # the runner dies before the prepare step logs itself
+        pid = self.started()[0]["pid"]
+        p.kill()
+        p.wait()
+        self.kill_tree(p)
+        self.assertEqual([h["pid"] for h in self.holding()], [pid])
+        self.assertIsNone(loop.client.process.birth(pid))
+        self.assertEqual([a["pid"] for a in self._acks()], [pid])
+
+    def test_the_slow_fake_exits_by_itself_past_its_deadline(self):
+        self.finish_deadline = 0.5
+        self.slow_type()
+        payload = json.dumps({"task": {"id": 1, "type": "slow", "fields": {}}})
+        began = time.monotonic()
+        r = self.echo("local", "step", "finish", check=False, input=payload, timeout=10)
+        elapsed = time.monotonic() - began
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("FINISH_GATE did not open in 0.5s", r.stdout + r.stderr)
+        self.assertGreaterEqual(elapsed, 0.4)
+        self.assertFalse(self.gate.exists())
+        held = self.holding()
+        self.assertEqual(len(held), 1)
+        self.assertIsNone(loop.client.process.birth(held[0]["pid"]))
 
 
 class HandInTests(RunnerProject, TestCase):

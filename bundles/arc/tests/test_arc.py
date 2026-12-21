@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from echo.testkit import stand_registry, TestCase, module
+from echo.testkit import environ, stand_registry, TestCase, module
 
 arc_ = module("arc.arc")
 
@@ -86,7 +86,7 @@ class ArcTests(TestCase):
         def spy(unit, command, args, **kw):
             calls.append((unit, command, list(args)))
             return real(unit, command, args, **kw)
-        with mock.patch.dict(os.environ, {"FAKE_WHERE": str(self.where)}), \
+        with environ({"FAKE_WHERE": str(self.where)}), \
                 mock.patch.object(self.api, "run", spy):
             arc_.execute(self.api, n)
         return calls

@@ -3,7 +3,10 @@
  "chain": "chain/python3-only",
  "areas": [],
  "tests": [
+  "echo:agents/test_agents.SessionTests.test_a_fresh_worktree_syncs_the_ignored_codex_hook_and_stays_clean",
+  "echo:agents/test_agents.SessionTests.test_a_tracked_old_codex_hook_goes_untracked_and_sync_keeps_user_settings",
   "echo:agents/test_agents.SessionTests.test_sync_uses_the_platforms_python_launcher_in_the_hook",
+  "echo:agents/test_agents.SessionTests.test_the_session_hook_launcher_falls_back_on_a_pinned_core_without_the_api_method",
   "echo:core/test_install.InstallTests.test_a_failed_import_keeps_the_projects_own_unit_in_place",
   "echo:core/test_install.InstallTests.test_a_failed_import_puts_echo_1_back",
   "echo:core/test_install.InstallTests.test_a_failed_import_takes_back_the_clone_stores_it_made",

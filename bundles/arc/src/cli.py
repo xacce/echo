@@ -1,20 +1,18 @@
 """arc commands: python _echo/client/echo.py arc <command> [args].
 
   request --commit C (--id ID [--id ID ...] | --list) [--background] [--explicit [--budget S|auto]] [--key K]
-          [--hold NAME] [--json]
+          [--json]
                                                      queue a run; prints its number. --background: it yields to every
                                                      other request (started only when no foreground one is queued,
                                                      never preempted, one slot only). --budget: the explicit run's
                                                      wall seconds (default: the setting explicit_budget; auto: sized
                                                      by the run from its tests). --list: no tests, the run lists the
                                                      commit's tests (`arc rows N`). --key: the caller's idempotency
-                                                     key: the request made with it is printed, never a second one.
-                                                     --hold: who waits for its result (task:ID: that task, while it
-                                                     is not finished): the retention keeps it until NAME lets go; a
-                                                     request made, or returned by --key, with no hold is never
-                                                     removed
-  hold N NAME / release N NAME                       NAME waits for request N's result / lets go (a finished request
-                                                     whose holds all let go goes once the setting retention passed)
+                                                     key: the request made with it is printed, never a second one
+                                                     (until it is taken)
+  take N                                             a finished request's answer as JSON (a listing's with its rows),
+                                                     then the request is removed: its caller saved what it needs. A
+                                                     finished request nobody takes goes after the setting untaken
   show N | --key K                                   a request as JSON: state, slot, background, results; --key:
                                                      the one made with that key (never makes one)
   rows N [--drop]                                    a finished listing request's rows (`tests list --json`);
@@ -62,8 +60,6 @@ def request(api, argv) -> int:
                     help="with --explicit: the run's wall seconds, or auto: sized by the run from its tests "
                          "(default: the setting explicit_budget)")
     ap.add_argument("--key", help="an idempotency key: the request made with it is the answer, never a second one")
-    ap.add_argument("--hold", help="who waits for its result (task:ID: while that task is not finished); the "
-                                   "retention keeps it until `arc release N NAME`")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     ids = list(a.ids or [])
@@ -74,7 +70,7 @@ def request(api, argv) -> int:
         except OSError as e:
             raise arc.ArcError(f"--ids-file: {e}") from None
     n = arc.request(api, a.commit, ids, explicit=a.explicit, background=a.background, budget=a.budget,
-                    key=a.key, listing=a.list, hold=a.hold)
+                    key=a.key, listing=a.list)
     print(json.dumps(arc.load(api, n), ensure_ascii=False) if a.json else n)
     return 0
 
@@ -111,22 +107,11 @@ def rows(api, argv) -> int:
     return 0
 
 
-def hold(api, argv) -> int:
-    ap = _parser("hold")
+def take(api, argv) -> int:
+    ap = _parser("take")
     ap.add_argument("n", type=int)
-    ap.add_argument("name", help="who waits (task:ID: that task, while it is not finished)")
     a = ap.parse_args(argv)
-    req = arc.hold(api, a.n, a.name)
-    print(json.dumps({"id": a.n, "holds": req["holds"]}))
-    return 0
-
-
-def release(api, argv) -> int:
-    ap = _parser("release")
-    ap.add_argument("n", type=int)
-    ap.add_argument("name")
-    a = ap.parse_args(argv)
-    print(json.dumps({"id": a.n, "released": arc.release(api, a.n, a.name)}))
+    print(json.dumps(arc.take(api, a.n), indent=1, ensure_ascii=False))
     return 0
 
 

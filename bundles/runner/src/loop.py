@@ -599,6 +599,14 @@ class Runner:
 
     def take(self) -> None:
         free = self.cfg["threads"] - len(self.active) - len(self.finishing)  # a `finish` runs tests: it takes a place
+        if free <= 0:  # no place: keep the pending queue (first message per task), start nothing and read nothing else
+            kept, seen = [], set()
+            for tid, msg in self.pending:
+                if tid not in seen:
+                    seen.add(tid)
+                    kept.append((tid, msg))
+            self.pending = kept
+            return
         running = self.busy_tasks()
         held = self.store.suspended_tasks()  # a suspended chain starts no task and no next step
         # Use the same snapshot when requeuing. A deadline may pass inside this loop.
@@ -711,7 +719,7 @@ class Runner:
             if code is not None:
                 self.finished(a, code)
                 continue
-            if self.store.get(a.task)["status"] == "dropped":
+            if self.store.status_of(a.task) == "dropped":
                 self.stop(a, "cancelled", "the task was dropped")
                 continue
             if self.handed(a):

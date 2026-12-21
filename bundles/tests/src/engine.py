@@ -561,13 +561,17 @@ def discover() -> list[Test]:
     for a in adapters():
         r = subprocess.run(a.argv("list", ROOT), cwd=ROOT, capture_output=True, env=API.env())
         if r.returncode != 0:
-            detail = (r.stderr or r.stdout).decode("utf-8", errors="replace").strip()
-            raise TestsError(f"adapter {a.name} ({a.cid}): list failed: {detail}")
-        try:
-            listed = r.stdout.decode("utf-8")
-        except UnicodeDecodeError as e:
-            raise TestsError(f"adapter {a.name} ({a.cid}): bad list output: stdout is not UTF-8: {e}")
-        items, why = parse_list(a, listed)
+            detail = (r.stderr or r.stdout)
+            if isinstance(detail, bytes):
+                detail = detail.decode("utf-8", errors="replace")
+            raise TestsError(f"adapter {a.name} ({a.cid}): list failed: {detail.strip()}")
+        out = r.stdout
+        if isinstance(out, bytes):
+            try:
+                out = out.decode("utf-8")
+            except UnicodeDecodeError as e:
+                raise TestsError(f"adapter {a.name} ({a.cid}): bad list output: stdout is not UTF-8: {e}")
+        items, why = parse_list(a, out)
         reasons += [f"adapter {a.name}: {w}" for w in why]
         tests += [Test(f"{a.name}:{t['id']}", a.name, t["file"], frozenset(t.get("tags", [])),
                        group=str(t.get("group") or "")) for t in items]

@@ -194,6 +194,9 @@ echo calls `<unit> C ...` on its set, in the folder (the worktree or a borrowed 
                             Optional per test: "load": machine_load.between() over the test itself, in its
                             process; null: the adapter could not measure it (psutil missing). Without a load
                             the test's limit is not scaled.
+                            Env: ECHO_TEST_TIMEOUT (test_timeout, seconds); ECHO_TEST_SLOTS: the slots this run
+                            borrowed when it split the tests over this folder and them (0: this folder alone),
+                            so the adapter shares the machine's cores among the parts.
 An adapter with no test yet is fine (`list` prints `[]`). `adapter NAME` bounds both calls: list 15s, the one test
 the very-slow limit plus a minute; the whole process tree is killed at the bound (an adapter that starts a build
 holds the pipes, so the kill comes first and the reading after) and the timeout is the problem it names.
@@ -1011,16 +1014,18 @@ class Run:
             self.procs.add(p)
             return p
 
-    def call(self, folder: Path, adapter: str, tests: list[Test]) -> tuple[dict[str, dict], dict[str, dict]]:
+    def call(self, folder: Path, adapter: str, tests: list[Test],
+             slots: int = 0) -> tuple[dict[str, dict], dict[str, dict]]:
         """The adapter of `folder` on the tests: (the tests' results, the groups' times by group id). Over the budget:
-        killed, the tests it did not report time out."""
+        killed, the tests it did not report time out. slots: the borrowed slots the run is split over (0: solo), so
+        the adapter sizes its processes to its share of the cores."""
         got, started, hung = {}, False, False
         if not self.over.is_set():
             with tempfile.TemporaryDirectory() as d:
                 ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
                 ids.write_text("".join(t.local_id + "\n" for t in tests), encoding="utf-8")
                 extra = {} if os.name == "nt" else {"start_new_session": True}
-                env = {**API.env(), TIMEOUT_ENV: f"{self.timeout:g}"}
+                env = {**API.env(), TIMEOUT_ENV: f"{self.timeout:g}", SLOTS_ENV: str(slots)}
                 p = self.start(KNOWN[adapter].argv("run", folder, ids, report), folder, env=env, **extra)
                 if p is not None:
                     started = True
@@ -1194,6 +1199,7 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
     want = cap if clean and total > PARALLEL_FROM else 0
     # a part is worth a slot only while the longest group leaves room for it
     extra = borrow(min(want, len(groups) - 1, math.ceil(total / longest) - 1 if longest else 0))
+    slots = len(extra)
     results: dict[str, dict] = {}
     walls: dict[str, dict] = {}
     lock = threading.Lock()
@@ -1208,7 +1214,7 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
 
         def part(folder: Path, tests: list[Test]) -> None:
             for adapter, group in batches(tests):
-                took(run.call(folder, adapter, group))
+                took(run.call(folder, adapter, group, slots=slots))
         threads = [threading.Thread(target=part, args=(f, p))
                    for f, p in zip([ROOT, *extra], split(shared, 1 + len(extra), cost))]
         for th in threads:
@@ -1522,6 +1528,7 @@ def write_report(path: str | Path | None, results: dict[str, dict]) -> None:
 
 AUTO = "auto"  # run --budget auto: sized by the tests the run takes
 TIMEOUT_ENV = "ECHO_TEST_TIMEOUT"  # the adapter's env: setting test_timeout, one test's hard bound in seconds (0: none)
+SLOTS_ENV = "ECHO_TEST_SLOTS"  # the adapter's env: the borrowed slots a split run shares the cores over (0: solo)
 RUN_MARGIN = 60.0  # seconds an auto budget has beyond the tests' bounds and preparation: adapters' start, discovery
 
 

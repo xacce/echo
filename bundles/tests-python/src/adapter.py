@@ -7,8 +7,9 @@ in such a file; a class also gets the test methods of its bases defined in the s
 arguments of a decorator named `tags` (`@tags("exclusive")`, `@helpers.tags("cpu-high", "exclusive")`) on the method and
 on its class. Id: the unittest name, module.Class.method; the group (tests sharing setUpClass): module.Class.
 
-run FOLDER IDS REPORT: each group in its own `python` process in FOLDER (several at once: setting `jobs`, default the
-CPU count up to 16), or each test (setting `isolate`: "test"); the groups start and their tests run in the order of the ids (the report says
+run FOLDER IDS REPORT: each group in its own `python` process in FOLDER (several at once: setting `jobs` when set;
+else the CPU count shared by this folder and the slots the run is split over — `ECHO_TEST_SLOTS`, at most 16, at
+least 1), or each test (setting `isolate`: "test"); the groups start and their tests run in the order of the ids (the report says
 "$ordered": true). Seconds per test: from setUp to tearDown; setUpClass is the group's. Load per test: the
 machine's CPU and disk load by others than the test over the same span (machine_load of unit tests),
 by which the runner scales the speed limit. The report's "$groups" gives each group's wall time (its process:
@@ -19,6 +20,10 @@ output of a group with failures is printed.
 Hang bound: ECHO_TEST_TIMEOUT (seconds, set by the tests unit from its setting test_timeout; 0 or unset: none). A test
 that runs longer is stopped: its group's process writes what it has, that test `timeout`, and exits; the group's
 tests after it run in a new process.
+
+Slots: ECHO_TEST_SLOTS (set by the tests unit from the split over borrowed slots; 0 or unset: this folder alone): the
+slots shared with this folder, so the automatic `jobs` are the CPU count over slots + 1; setting `jobs` stays the
+override.
 
 A group's process runs this file as a script: FOLDER is first on sys.path, never this file's folder, and only the
 standard library is imported before the project's tests.
@@ -38,7 +43,25 @@ from pathlib import Path
 
 ROOT = Path.cwd()  # the folder of the tests: FOLDER of list and run, the child's cwd
 TIMEOUT_ENV = "ECHO_TEST_TIMEOUT"  # one test's hard bound in seconds (0 or unset: none)
+SLOTS_ENV = "ECHO_TEST_SLOTS"  # borrowed slots the run is split over (0 or unset: solo)
+MAX_JOBS = 16
 machine_load = None  # the child's: machine_load of unit tests, loaded by its path
+
+
+def size_jobs(cfg: dict, cores: int | None = None, slots: int | None = None) -> int:
+    """Processes at once: setting `jobs` when set (0: automatic), else the CPU count shared by this folder and the
+    slots the run borrowed (ECHO_TEST_SLOTS), at least 1, at most 16."""
+    explicit = int(cfg.get("jobs") or 0)
+    if explicit > 0:
+        return explicit
+    if cores is None:
+        cores = os.cpu_count() or 4
+    if slots is None:
+        try:
+            slots = int(os.environ.get(SLOTS_ENV) or 0)
+        except ValueError:
+            slots = 0
+    return max(1, min(cores // (max(0, slots) + 1), MAX_JOBS))
 
 
 def load_machine_load(path: str):
@@ -286,7 +309,7 @@ def cmd_run(cfg: dict, ids_file: str, report: str, load: str) -> int:
     parts: dict[str, list[str]] = {}
     for i in ids:
         parts.setdefault(i if cfg["isolate"] == "test" else i.rsplit(".", 1)[0], []).append(i)
-    jobs = int(cfg["jobs"] or min(os.cpu_count() or 4, 16))
+    jobs = size_jobs(cfg)
     results, groups = {}, {}
     with ThreadPoolExecutor(max(1, jobs)) as pool:
         for got, out, times in pool.map(lambda p: run_part(p, load, cfg["isolate"] != "test"), parts.values()):

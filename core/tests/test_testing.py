@@ -6,6 +6,7 @@ import shutil
 import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from echo import testing, trees
 from echo.errors import EchoError
@@ -43,6 +44,20 @@ class TestingTests(TestCase):
         with redirect_stdout(out):
             code = testing.run_tree(self.p.root, common_dir(self.p.root), list(argv))
         return code, out.getvalue()
+
+    def jobs(self, cores: int | None, slots: None | int | str = None) -> int:
+        env = {testing.SLOTS_ENV: str(slots)} if slots is not None else {}
+        with mock.patch.object(testing.os, "cpu_count", return_value=cores), \
+                mock.patch.dict(testing.os.environ, env):
+            if slots is None:
+                testing.os.environ.pop(testing.SLOTS_ENV, None)
+            return testing.jobs()
+
+    def test_jobs_share_the_cores_over_the_slots_a_run_is_split_over(self):
+        for cores, slots, want in ((16, None, 16), (16, 0, 16), (16, 4, 3), (64, None, 16), (64, 4, 12),
+                                   (2, 4, 1), (None, 1, 2), (16, "bad", 16)):
+            with self.subTest(cores=cores, slots=slots):
+                self.assertEqual(self.jobs(cores, slots), want)
 
     def test_list_names_each_test_by_its_unit_with_its_group(self):
         code, out = self.face("--list", "a")

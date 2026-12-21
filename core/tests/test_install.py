@@ -368,16 +368,14 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.root / "_echo").exists())
 
     def test_python_launcher_names_the_interpreter_by_platform(self):
-        with mock.patch.object(host.os, "name", "nt"):
-            self.assertEqual(host.python_launcher(), "python")
-        with mock.patch.object(host.os, "name", "posix"):
-            self.assertEqual(host.python_launcher(), "python3")
+        for platform, want in (("win32", "python"), ("linux", "python3"), ("darwin", "python3")):
+            with self.subTest(platform=platform), mock.patch("sys.platform", platform):
+                self.assertEqual(host.python_launcher(), want)
 
     def test_the_hook_stub_and_shim_use_the_platforms_python_launcher(self):
         self.publish("1.0.0", self.notes("a"))
-        for launcher in ("python", "python3"):
-            with self.subTest(launcher=launcher), \
-                    mock.patch.object(install, "python_launcher", return_value=launcher):
+        for platform, launcher in (("win32", "python"), ("linux", "python3")):
+            with self.subTest(platform=platform), mock.patch("sys.platform", platform):
                 root = self.tmp / f"project-{launcher}"
                 root.mkdir()
                 git(root, "init", "-q", "-b", "main")
@@ -392,16 +390,42 @@ class InstallTests(unittest.TestCase):
                 self.assertIn(f"@{launcher} -P",
                               (self.home / "bin" / "echo-install.cmd").read_text(encoding="utf-8"))
 
-    def test_a_next_attach_rewrites_an_existing_hook_stub(self):
+    def test_a_next_attach_rewrites_an_existing_old_hook_stub(self):
         self.publish("1.0.0", self.notes("a"))
         self.yes.init(self.root, {"release": "1.0.0"}, ["notes"])
         hook = self.root / ".git" / "hooks" / "pre-commit"
         hook.write_text(f'#!/bin/sh\n{install.STUB_MARK}\n'
                         'exec python "$root/_echo/client/echo.py" git-hook pre-commit "$@"\n', encoding="utf-8")
-        with mock.patch.object(install, "python_launcher", return_value="python3"):
+        with mock.patch("sys.platform", "linux"):
             self.yes.attach(self.root)
         self.assertIn('exec python3 "$root/_echo/client/echo.py" git-hook pre-commit',
                       hook.read_text(encoding="utf-8"))
+
+    def test_a_local_hook_still_runs_before_echos_git_hook(self):
+        d = self.notes("order")
+        data = json.loads((d / "unit.json").read_text(encoding="utf-8"))
+        data["contrib"] = {"core:git-pre-commit": [{"id": "order", "run": "cli:order"}]}
+        (d / "unit.json").write_text(json.dumps(data), encoding="utf-8")
+        (d / "src" / "cli.py").write_text(
+            (d / "src" / "cli.py").read_text(encoding="utf-8") +
+            "\n\ndef order(api, payload):\n"
+            "    p = api.project.root / 'order.txt'\n"
+            "    p.write_text((p.read_text(encoding='utf-8') if p.exists() else '') + 'echo\\n', encoding='utf-8')\n",
+            encoding="utf-8", newline="\n")
+        self.publish("1.0.0", d)
+        hooks = self.root / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        local = hooks / "pre-commit"
+        local.write_text('#!/bin/sh\necho local >> "$(git rev-parse --show-toplevel)/order.txt"\n',
+                         encoding="utf-8", newline="\n")
+        local.chmod(0o755)
+        self.yes.init(self.root, {"release": "1.0.0"}, ["notes"])
+        (hooks / "pre-commit.local").chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ECHO_")}
+        env["ECHO_HOME"] = str(self.home)
+        git(self.root, "add", "-A", env=env)
+        git(self.root, "commit", "-q", "-m", "x", env=env)
+        self.assertEqual((self.root / "order.txt").read_text(encoding="utf-8").splitlines(), ["local", "echo"])
 
 
 if __name__ == "__main__":

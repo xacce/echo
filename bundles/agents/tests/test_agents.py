@@ -299,7 +299,7 @@ class SessionTests(Tmp):
         self.assertIn("agents session", (p.root / "AGENTS.md").read_text(encoding="utf-8"))
         hooks = json.loads((p.root / ".claude/settings.local.json").read_text(encoding="utf-8"))["hooks"]
         self.assertEqual(hooks["SessionStart"][0]["matcher"], "startup|resume|clear|compact")
-        launcher = "python" if os.name == "nt" else "python3"
+        launcher = "python" if sys.platform.startswith("win") else "python3"
         self.assertTrue(hooks["SessionStart"][0]["hooks"][0]["command"].startswith(f'{launcher} -c "'))
         self.assertTrue((p.root / ".claude/skills/hello/SKILL.md").is_file())
         self.assertFalse((p.root / ".codex").exists())  # no Codex folder in the project: none made
@@ -311,9 +311,8 @@ class SessionTests(Tmp):
     def test_sync_uses_the_platforms_python_launcher_in_the_hook(self):
         p = self.ctx_project()
         api = p.api("agents")
-        for launcher in ("python", "python3"):
-            with self.subTest(launcher=launcher), \
-                    mock.patch.object(api, "python_launcher", return_value=launcher):
+        for platform, launcher in (("win32", "python"), ("linux", "python3")):
+            with self.subTest(platform=platform), mock.patch("sys.platform", platform):
                 got = session.sync(api, {})
             fragment = next(f for f in got["fragments"] if f["path"] == ".claude/settings.local.json")
             command = fragment["value"][0]["hooks"][0]["command"]

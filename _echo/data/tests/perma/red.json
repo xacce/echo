@@ -1,0 +1,10 @@
+{
+ "echo:tests/test_machine_load.CloseTests.test_a_run_closes_it_when_psutil_is_importable": {
+  "since": "70c3002db3989adc3e45306a853a30ae8dc7b561",
+  "why": "failed at 1440c9c6c7, before the change of #970 (ARC #994)"
+ },
+ "echo:tests/test_machine_load.CloseTests.test_a_run_without_psutil_keeps_the_problem_open": {
+  "since": "84d8c90b9c413351665cc7076543f6b9a9153b95",
+  "why": "failed at 1440c9c6c7, before the change of #970 (ARC #986)"
+ }
+}

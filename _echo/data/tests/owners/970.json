@@ -1,0 +1,30 @@
+{
+ "task": 970,
+ "chain": "chain/call-ends-on-answer",
+ "areas": [],
+ "tests": [
+  "echo:agents/test_agents.AgentsTest.test_claude_start_disallows_tools_that_defer_work",
+  "echo:agents/test_agents.AgentsTest.test_final_event_is_each_cli_s_terminal_result",
+  "echo:agents/test_client.Calls.test_listed_tags_rank_alike_and_too_many_tags_are_refused",
+  "echo:agents/test_client.Calls.test_priority_belongs_to_the_tag",
+  "echo:agents/test_client.FakeCLI.test_claude_disallows_tools_that_defer_work",
+  "echo:agents/test_client.FakeCLI.test_cli_that_exits_after_its_final_event_is_not_stopped",
+  "echo:agents/test_client.FakeCLI.test_codex_without_tools_runs_where_no_tool_can_act",
+  "echo:agents/test_client.FakeCLI.test_every_cli_is_stopped_after_its_answer_lingers",
+  "echo:agents/test_client.FakeCLI.test_exited_wrapper_lingering_child_is_stopped_after_grace",
+  "echo:agents/test_client.FakeCLI.test_final_error_event_that_lingers_still_classifies_as_failed",
+  "echo:agents/test_client.FakeCLI.test_opencode_model_of_another_provider_runs_on_the_one_connection_that_opencode_lists_it_for",
+  "echo:agents/test_client.FakeCLI.test_opencode_without_tools_runs_as_an_agent_with_every_permission_denied",
+  "echo:agents/test_client.Handoffs.test_answer_timer_is_not_lost_to_a_probe_at_the_grace_boundary",
+  "echo:agents/test_client.Handoffs.test_completed_live_notification_lingering_is_stopped_after_grace",
+  "echo:agents/test_client.Handoffs.test_completed_note_resume_lingers_and_is_stopped_after_grace",
+  "echo:agents/test_client.Handoffs.test_custom_adapter_final_event_is_stopped_within_isolation",
+  "echo:agents/test_client.Handoffs.test_custom_popen_start_new_session_group_is_stopped_after_leader_exit",
+  "echo:agents/test_client.Handoffs.test_dead_leader_tool_after_note_timeout_is_not_forced_before_it_finishes",
+  "echo:agents/test_client.Handoffs.test_failing_wrapper_with_lingering_child_keeps_failure_status",
+  "echo:agents/test_client.Handoffs.test_final_answer_during_reservation_releases_the_grant",
+  "echo:agents/test_client.Handoffs.test_note_deadline_earlier_than_grace_still_times_out",
+  "echo:agents/test_client.Handoffs.test_note_inspection_is_bounded_by_the_early_note_deadline",
+  "echo:agents/test_client.Handoffs.test_one_off_snapshot_error_does_not_stop_the_running_cli"
+ ]
+}

@@ -190,6 +190,10 @@ def reply(inst, log):
     return answer
 
 
+def final_event(inst, log):
+    return any(e.get("type") == "turn.completed" for e in events(log))
+
+
 def spend(inst, session, since, until):
     chat = common.transcript(PATTERN, inst, session)
     return read_spend(chat, since, until) if chat else None

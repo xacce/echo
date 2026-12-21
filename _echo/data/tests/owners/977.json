@@ -13,6 +13,7 @@
   "echo:core/test_install.InstallTests.test_a_migration_missing_from_the_new_unit_is_refused_before_anything",
   "echo:core/test_install.InstallTests.test_a_next_attach_rewrites_an_existing_old_hook_stub",
   "echo:core/test_install.InstallTests.test_a_tampered_manifest_is_refused",
+  "echo:core/test_install.InstallTests.test_an_existing_install_upgrades_by_get_echo_then_refreshed_echo_install",
   "echo:core/test_install.InstallTests.test_attach_on_a_new_machine_installs_what_the_pin_names",
   "echo:core/test_install.InstallTests.test_echo_1_tables_go_into_an_empty_database_by_column_with_ids_kept",
   "echo:core/test_install.InstallTests.test_import_keeps_the_projects_own_unit_and_gives_it_the_settings",

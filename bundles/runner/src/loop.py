@@ -262,10 +262,8 @@ class Runner:
             chain = task["fields"].get("chain")
             if isinstance(chain, str) and chain.strip():
                 return chain.strip()
-            ref = next((task["fields"].get(name) for name in merge_fields
-                        if isinstance(task["fields"].get(name), int)
-                        and not isinstance(task["fields"].get(name), bool)), None)
-            task = tasks.get(ref) if ref is not None else None
+            ref = next((task["fields"].get(name) for name in merge_fields if task["fields"].get(name)), None)
+            task = (tasks.get(ref) if isinstance(ref, int) and not isinstance(ref, bool) else None)
         return None
 
     def is_ancestor(self, older: str, newer: str) -> bool:

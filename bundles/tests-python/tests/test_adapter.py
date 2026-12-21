@@ -10,7 +10,7 @@ from collections import namedtuple
 from pathlib import Path
 from unittest import mock
 
-from echo.testkit import TestCase, module
+from echo.testkit import TestCase, environ, module
 
 python = module("tests-python.adapter")
 machine_load = module("tests.machine_load")
@@ -144,11 +144,8 @@ class JobsTests(unittest.TestCase):
     """The adapter's processes share the cores with the slots a split run borrowed; setting jobs overrides."""
 
     def jobs(self, cfg: dict | None = None, cores: int | None = 16, slots: int | str | None = None) -> int:
-        env = {} if slots is None else {python.SLOTS_ENV: str(slots)}
-        with mock.patch.object(python.os, "cpu_count", return_value=cores), \
-                mock.patch.dict(python.os.environ, env):
-            if slots is None:
-                python.os.environ.pop(python.SLOTS_ENV, None)
+        env = {python.SLOTS_ENV: None if slots is None else str(slots)}
+        with mock.patch.object(python.os, "cpu_count", return_value=cores), environ(env):
             return python.size_jobs(cfg or {"jobs": 0})
 
     def test_jobs_share_the_cores_over_the_slots_and_this_folder(self):
@@ -185,13 +182,10 @@ class JobsTests(unittest.TestCase):
                                             ({"jobs": 7, "isolate": "group"}, 16, 4, 7),
                                             ({"jobs": 0, "isolate": "group"}, 2, 4, 1)):
                 seen.clear()
-                env = {python.SLOTS_ENV: str(slots)} if slots is not None else {}
+                env = {python.SLOTS_ENV: None if slots is None else str(slots)}
                 with mock.patch.object(python, "ThreadPoolExecutor", FakePool), \
                         mock.patch.object(python, "run_part", lambda *a, **k: ({}, "", {})), \
-                        mock.patch.object(python.os, "cpu_count", return_value=cores), \
-                        mock.patch.dict(python.os.environ, env):
-                    if slots is None:
-                        python.os.environ.pop(python.SLOTS_ENV, None)
+                        mock.patch.object(python.os, "cpu_count", return_value=cores), environ(env):
                     rc = python.cmd_run(cfg, str(ids), str(report), "")
                 self.assertEqual((rc, seen), (0, [want]), (cores, slots))
 

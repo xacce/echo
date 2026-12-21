@@ -47,11 +47,8 @@ class TestingTests(TestCase):
         return code, out.getvalue()
 
     def jobs(self, cores: int | None, slots: None | int | str = None) -> int:
-        env = {testing.SLOTS_ENV: str(slots)} if slots is not None else {}
-        with mock.patch.object(testing.os, "cpu_count", return_value=cores), \
-                mock.patch.dict(testing.os.environ, env):
-            if slots is None:
-                testing.os.environ.pop(testing.SLOTS_ENV, None)
+        env = {testing.SLOTS_ENV: None if slots is None else str(slots)}
+        with mock.patch.object(testing.os, "cpu_count", return_value=cores), testkit.environ(env):
             return testing.jobs()
 
     def test_jobs_share_the_cores_over_the_slots_a_run_is_split_over(self):
@@ -82,12 +79,9 @@ class TestingTests(TestCase):
         tree.run_part = lambda unit, ids: ({f"{unit}/{i}": {"result": "passed"} for i in ids}, "", {})
         for slots, cores, want in ((None, 16, 5), (4, 16, 3), (4, 2, 1)):
             seen.clear()
-            env = {testing.SLOTS_ENV: str(slots)} if slots is not None else {}
+            env = {testing.SLOTS_ENV: None if slots is None else str(slots)}
             with mock.patch.object(testing, "ThreadPoolExecutor", FakePool), \
-                    mock.patch.object(testing.os, "cpu_count", return_value=cores), \
-                    mock.patch.dict(testing.os.environ, env):
-                if slots is None:
-                    testing.os.environ.pop(testing.SLOTS_ENV, None)
+                    mock.patch.object(testing.os, "cpu_count", return_value=cores), testkit.environ(env):
                 results, _, _ = tree.run(groups)
             self.assertEqual((seen, len(results)), ([want], len(groups)), (slots, cores))
 

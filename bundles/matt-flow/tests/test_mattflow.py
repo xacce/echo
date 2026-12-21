@@ -757,7 +757,8 @@ class EchoInProcessTests(TestCase):
         self.assertEqual(got.returncode, 0)
         self.assertIn("child out", got.stdout)
         self.assertIn("child err", got.stderr)
-        self.assertFalse([c for c in seen if any("_echo/client/echo.py" in str(x) for x in c)])
+        self.assertFalse([c for c in seen if any(str(x).replace("\\", "/").endswith("_echo/client/echo.py")
+                                                 for x in c)])
 
     def test_errors_and_exit_codes_surface_as_by_the_client(self):
         for args in (("local", "probe", "refuse"), ("local", "probe", "error"), ("local", "probe", "code")):
@@ -786,7 +787,8 @@ class EchoInProcessTests(TestCase):
                          (client.returncode, client.stdout, client.stderr))
         self.assertEqual(got.returncode, 1)
         self.assertIn("no unit or core command 'nosuch'", got.stderr)
-        self.assertEqual(len([c for c in seen if any("_echo/client/echo.py" in str(x) for x in c)]), 2)
+        self.assertEqual(len([c for c in seen if any(str(x).replace("\\", "/").endswith("_echo/client/echo.py")
+                                                      for x in c)]), 2)
         self.assertEqual((missing.returncode, missing.stdout, missing.stderr),
                          (client_missing.returncode, client_missing.stdout, client_missing.stderr))
         self.assertIn("has no command 'nosuch'", missing.stderr)

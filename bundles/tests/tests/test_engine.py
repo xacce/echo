@@ -102,12 +102,12 @@ class GroupTests(unittest.TestCase):
         walls: dict = {}
         engine.add_walls(walls, {"fake:G": {"seconds": 5.0, "setup": 4.0}})  # the shared call
         engine.add_walls(walls, {"fake:G": {"seconds": 20.0, "setup": 19.0}})  # the exclusive test's call
-        self.assertEqual(walls["fake:G"], {"seconds": 25.0, "setup": 23.0})
+        self.assertEqual(walls["fake:G"], {"seconds": 25.0, "setup": 23.0, "setups": [4.0, 19.0]})
         results = {"fake:a": {"result": "passed", "seconds": 0.5}, "fake:b": {"result": "passed", "seconds": 0.5}}
         (cost,) = engine.group_costs(results, tests, walls)
         self.assertEqual((cost["wall"], cost["tests"], cost["setup"]), (25.0, 1.0, 23.0))
         engine.add_walls(walls, {"fake:G": {"seconds": 1.0, "setup": None}})  # a call that does not tell its setup
-        self.assertEqual(walls["fake:G"], {"seconds": 26.0, "setup": 23.0})
+        self.assertEqual(walls["fake:G"], {"seconds": 26.0, "setup": 23.0, "setups": [4.0, 19.0]})
 
     def test_a_group_with_a_test_that_did_not_pass_has_no_cost(self):
         tests = [make("a", "G"), make("b", "G"), make("c", "H"), make("d", "I")]

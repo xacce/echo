@@ -1682,6 +1682,15 @@ class TimeoutWordsTests(TestCase):
         flow.hang_bound = lambda: 0.0
         self.assertEqual(flow.said("timeout"), "timed out")
 
+    def test_a_timeout_at_its_own_test_timeouts_bound_names_that_bound(self):
+        flow = load_flow()
+        flow.hang_bound = lambda: 300.0
+        self.assertEqual(flow.said("timeout", 2.0), "timed out at its bound 2s")
+        ran = flow.Ran(1, "", {"py:a": {"result": "timeout", "bound": 2}})
+        bad = flow.bad_of(ran, set())
+        self.assertEqual(flow.said(bad["py:a"]), "timed out at its bound 2s")
+        self.assertIn("- py:a: timed out at its bound 2s\n", flow.named(bad))
+
 
 class BringChainTests(TestCase):
     """The chain's branch merged into a work's branch before its tests, in a real folder."""

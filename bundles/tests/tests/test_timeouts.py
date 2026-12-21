@@ -3,12 +3,13 @@ auto-budget sizing."""
 import json
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from echo.testkit import TestCase, module
-from fixture import TestsProject, logged, scripts_api
+from fixture import TestsProject, git, logged, scripts_api
 
 engine = module("tests.engine")
 
@@ -100,6 +101,43 @@ class TimeoutTests(TestsProject, TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("budget auto: 3060s", r.stdout)  # 1800 + 900 + 300 + 60
 
+    def test_check_uses_the_journal_bound_not_the_current_setting(self):
+        self.local(configure={"tests": {"test_timeouts": {"fake:t1": 10}}})
+        self.commit("more.fake", "t1\n")
+        r = self.run_tests("run", "--id", "fake:t1", FAKE_TIMEOUT="t1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.local(configure={"tests": {"test_timeouts": {"fake:t1": 0}}})  # ignored by the proof: same code
+        check = self.run_tests("check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("fake:t1: timeout (its bound 10 s)", check.stdout)
+        self.assertNotIn("its bound 0 s", check.stdout)
+
+    def test_check_leaves_the_bound_out_for_an_old_journal_record(self):
+        self.local(configure={"tests": {"test_timeouts": {"fake:t1": 10}}})
+        self.commit("more.fake", "t1\n")
+        head = git(self.repo, "rev-parse", "HEAD")
+        journal = self.journal()
+        journal.mkdir(parents=True, exist_ok=True)
+        (journal / "runs.jsonl").write_text(
+            json.dumps({"test": "fake:t1", "commit": head, "result": "timeout", "seconds": 10.0}) + "\n",
+            encoding="utf-8")
+        check = self.run_tests("check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("  fake:t1: timeout\n", check.stdout)
+        self.assertNotIn("its bound", check.stdout)
+
+    def test_check_excused_timeout_also_uses_the_journal_bound(self):
+        self.local(configure={"tests": {"test_timeouts": {"fake:t1": 10}}})
+        self.commit("more.fake", "t1\n")
+        r = self.run_tests("run", "--id", "fake:t1", "--id", "fake:b1", FAKE_TIMEOUT="t1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        head = git(self.repo, "rev-parse", "HEAD")
+        start = git(self.repo, "merge-base", "origin/main", "HEAD")
+        excuse = json.dumps({"head": head, "start": start, "tests": {"fake:t1": "red at the start too"}})
+        check = self.run_tests("check", ECHO_TESTS_EXCUSED=excuse)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertIn("  fake:t1: timeout (its bound 10 s); red at the start too", check.stdout)
+
 
 class TimeoutKillTests(unittest.TestCase):
     tags = ("cpu-low",)
@@ -116,4 +154,29 @@ class TimeoutKillTests(unittest.TestCase):
                                         timeouts={"slow:a": 0.2}).call(root, "slow", [t])
             elapsed = time.monotonic() - started
         self.assertEqual((results[t.id]["result"], results[t.id]["hard"]), ("timeout", True))
+        self.assertEqual(results[t.id]["bound"], 0.2)
         self.assertLess(elapsed, 1.5)  # the call's own bound (0.2 + 0.05), not test_timeout 300 + margin
+
+    def test_auto_budget_counts_group_setup_for_each_bound_call_and_keeps_per_call_setups(self):
+        tests = [engine.Test(f"fake:{tid}", "fake", "f", frozenset(), engine.Speed("fast", 0.1, 5), "G")
+                 for tid in "abc"]
+        cfg = {"test_deep_performance": False, "test_timeout": 300,
+               "test_timeouts": {"fake:a": 2, "fake:b": 3, "fake:c": 4}}
+        with mock.patch.object(engine, "settings", lambda: cfg):
+            runs = types.SimpleNamespace(by_group={"fake:G": {
+                "group": "fake:G", "wall": 40.3, "tests": 0.3, "count": 3, "setup": 40.0}})
+            self.assertEqual(engine.sized(tests, runs, engine.LIMITS), 189.0)  # 2+3+4 + 3x40 + 60
+            walls = {}
+            for bound in (2.0, 3.0, 4.0):
+                engine.add_walls(walls, {"fake:G": {"seconds": 40.1, "setup": 40.0, "setups": [40.0]}})
+            results = {t.id: {"result": "passed", "seconds": 0.1} for t in tests}
+            (cost,) = engine.group_costs(results, tests, walls)
+            self.assertEqual(cost["setups"], [40.0, 40.0, 40.0])
+            runs.by_group = {"fake:G": cost}
+            self.assertEqual(engine.sized(tests, runs, engine.LIMITS), 189.0)  # set-ups per call, not 3 x total
+
+    def test_filler_lines_counts_a_hard_timeout_as_ran_and_names_its_bound(self):
+        results = {"fake:a": {"result": "timeout", "hard": True, "bound": 2.0}}
+        self.assertEqual(engine.filler_lines("c0ffee", ["fake:a"], results), [
+            "filler at c0ffee: 1 ran, 1 to fix (never red)",
+            "  timeout: fake:a (its bound 2 s)"])

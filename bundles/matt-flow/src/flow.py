@@ -1065,10 +1065,30 @@ def fix() -> str:
 
 class Ran(NamedTuple):
     """A `tests run --report`: its exit code, its whole output and each selected test's entry in the run's report
-    ({result, started?, listed?, cached?}, by its full id; empty: the run wrote none, it broke)."""
+    ({result, started?, listed?, cached?, bound?}, by its full id; empty: the run wrote none, it broke)."""
     rc: int
     out: str
     report: dict[str, dict]
+
+
+class Bad(str):
+    """A bad test's result in an answer, carrying the own test_timeouts bound the run stopped it at (None: none)."""
+    bound: float | None = None
+
+    def __new__(cls, result: str, bound: float | None = None):
+        obj = super().__new__(cls, result)
+        obj.bound = bound
+        return obj
+
+
+def bad_result(result: str, entry: dict | None = None) -> str:
+    """A report entry's result as a bad map value, keeping its applied own bound for a timeout."""
+    bound = None
+    if entry and result == "timeout":
+        b = entry.get("bound")
+        if isinstance(b, (int, float)) and not isinstance(b, bool):
+            bound = float(b)
+    return Bad(result, bound) if bound is not None else result
 
 
 def reported(cwd: Path, *select: str, **kw) -> Ran:
@@ -1111,12 +1131,12 @@ def cut(entry: dict) -> bool:
 
 def bad_of(ran: Ran, marked: set[str]) -> dict[str, str]:
     """The tests of a run not as the tests unit expects them (passed or skipped; a test marked red: failed), each with
-    its result in words; the ones the budget cut are not here."""
+    its result in words (a timeout keeps its applied own bound); the ones the budget cut are not here."""
     bad = {}
     for t, e in ran.report.items():
         res = str(e.get("result"))
         if not cut(e) and not tests_engine.as_expected(res, t in marked):
-            bad[t] = f"{res}, though marked red" if t in marked and res in tests_engine.OK else res
+            bad[t] = f"{res}, though marked red" if t in marked and res in tests_engine.OK else bad_result(res, e)
     return bad
 
 
@@ -1128,7 +1148,7 @@ def at_start(entry: dict | None) -> str:
     res = str(entry.get("result"))
     if cut(entry) or (res == "missing" and entry.get("listed") is not False):
         return "incomplete"
-    return res
+    return bad_result(res, entry)
 
 
 FINE, BEFORE, UNCHECKED = "fine", "before", "unchecked"  # a test at the commit the work started from
@@ -1180,11 +1200,15 @@ def hang_bound() -> float:
         return 0.0
 
 
-def said(result: str) -> str:
-    """A test's result in the words of an answer: a timeout is named as one, at the tests unit's test_timeout (a test
-    stopped there says nothing of its code but that it did not end in time)."""
+def said(result: str, bound: float | None = None) -> str:
+    """A test's result in the words of an answer: a timeout is named as one, at its own test_timeouts bound when the
+    run applied one, else at the tests unit's test_timeout (a test stopped there says nothing of its code but that it
+    did not end in time)."""
     if result != "timeout":
         return result
+    own = bound if bound is not None else getattr(result, "bound", None)
+    if own is not None:
+        return f"timed out at its bound {own:g}s" if own else "timed out"
     bound = hang_bound()
     return f"timed out at test_timeout {bound:g}s" if bound else "timed out"
 
@@ -1519,7 +1543,8 @@ def slow_again(cwd: Path, base: str, ran: Ran, bad: dict[str, str], clock: Clean
         if not again.rc:
             del left[test]
         else:
-            left[test] = str((again.report.get(test) or {}).get("result") or left[test])
+            entry = again.report.get(test) or {}
+            left[test] = bad_result(str(entry.get("result") or left[test]), entry)
     return Ran(ran.rc, out, ran.report), left
 
 
@@ -1675,6 +1700,9 @@ def to_arc(task: dict, work: dict, cwd: Path, arc: Arc) -> None:
     labels = [a for label in task["labels"] for a in ("--label", label)]
     data = {"work": work["id"], "tests_task": task["id"], "out": arc.out, "owners": arc.owners, "bad": arc.bad,
             "mine": arc.mine, "over": arc.over}
+    bounds = {t: r.bound for d in (arc.bad, arc.mine) for t, r in d.items() if getattr(r, "bound", None) is not None}
+    if bounds:
+        data["bounds"] = bounds
     explicit = ["--field", "explicit=true"] if (arc_unit() or {}).get("explicit") else []
     made = tasks("spawn", str(task["id"]), f"ARC: other tests of #{work['id']}", "--type", arc_type(), *labels,
                  "--field", f"chain={work['fields']['chain']}", "--field", "tests=" + json.dumps(arc.ids),
@@ -1703,7 +1731,12 @@ def arc_result(data: dict) -> str:
     check = check_of(old, work)
     cwd = Path(work["fields"]["slot"])
     owners = {t: int(o) for t, o in (given.get("owners") or {}).items()}
-    now, mine = given.get("bad") or {}, given.get("mine") or {}
+    bounds = given.get("bounds") or {}
+
+    def with_bounds(bad: dict) -> dict:
+        return {t: Bad(r, bounds.get(t)) if r == "timeout" and isinstance(bounds.get(t), (int, float)) else r
+                for t, r in bad.items()}
+    now, mine = with_bounds(given.get("bad") or {}), with_bounds(given.get("mine") or {})
     error = req.get("error")
     res = {} if error else req.get("results") or {}
     start = req["commit"]

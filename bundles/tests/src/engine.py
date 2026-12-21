@@ -922,6 +922,17 @@ class Runs:
                 return rec["result"]
         return "stale" if runs else "never"
 
+    def bound(self, test_id: str) -> float | None:
+        """The applied test_timeouts override of the test's latest run at HEAD (None: no override recorded, e.g. an old
+        record or a run without one)."""
+        runs = self.by_test.get(test_id, [])
+        code = self.head_code() if any("code" in r for r in runs) else None
+        for rec in reversed(runs):
+            if (rec["code"] == code) if "code" in rec else self.same_code(rec["commit"]):
+                b = rec.get("bound")
+                return float(b) if isinstance(b, (int, float)) and not isinstance(b, bool) else None
+        return None
+
     def proven(self, test_id: str) -> bool:
         return self.state(test_id) in OK
 
@@ -941,6 +952,8 @@ class Runs:
                 rec.update(load=r["load"], multiplier=r["multiplier"])
             if r.get("moved"):
                 rec.update(moved=r["moved"], speed=r["speed"])
+            if r.get("bound") is not None:  # the applied test_timeouts override when the test timed out at it
+                rec.update(bound=r["bound"])
             if r.get("shuffled"):  # a filler test run again alone: what it gave in the shuffled order
                 rec.update(shuffled=r["shuffled"], **{k: True for k in ("order_dependent", "flaky") if r.get(k)})
             self.store.append(self.path.name, json.dumps(rec))  # a write a line: runs in slots append at once
@@ -990,7 +1003,12 @@ class Runs:
         for c in costs:
             old = kept.get(c["group"])
             if old and c["count"] < sizes.get(c["group"], c["count"]):
-                c = {**old, "setup": old.get("setup") if c.get("setup") is None else c["setup"]}
+                updated = {**old, "setup": old.get("setup") if c.get("setup") is None else c["setup"]}
+                if "setups" in c:
+                    updated["setups"] = c["setups"]
+                elif c.get("setup") is not None:
+                    updated.pop("setups", None)
+                c = updated
             kept[c["group"]] = c
         self.by_group = kept
         replace_json(self.store, self.groups_path.name, kept)
@@ -1281,17 +1299,19 @@ class Run:
         walls = {}
         for g, w in (got.pop(GROUPS_KEY, None) or {}).items():
             if isinstance(w, dict) and isinstance(w.get("seconds"), (int, float)):
-                walls[f"{adapter}:{g}"] = {"seconds": float(w["seconds"]),
-                                           "setup": float(w["setup"]) if isinstance(w.get("setup"), (int, float))
-                                           else None}
+                setup = float(w["setup"]) if isinstance(w.get("setup"), (int, float)) else None
+                walls[f"{adapter}:{g}"] = {"seconds": float(w["seconds"]), "setup": setup,
+                                           **({"setups": [setup]} if setup is not None else {})}
         out = {}
         for t in tests:
             r = got.get(t.local_id)
+            override = self.own_bound(t.id)
+            applied = {"bound": override} if override is not None else {}
             if isinstance(r, dict) and r.get("result") == TIMEOUT:  # the adapter stopped it at its bound
-                out[t.id] = {**r, "hard": True}
+                out[t.id] = {**r, "hard": True, **applied}
                 continue
             if hung and not (isinstance(r, dict) and r.get("result") in ("passed", "failed", "skipped")):
-                out[t.id] = {"result": TIMEOUT, "hard": True}  # the adapter itself passed the hard bound
+                out[t.id] = {"result": TIMEOUT, "hard": True, **applied}  # the adapter itself passed its bound
                 continue
             if not (isinstance(r, dict) and r.get("result") in ("passed", "failed", "skipped")):
                 res = {"result": TIMEOUT if self.over.is_set() else "missing"}
@@ -1413,15 +1433,23 @@ def give_back(folders: list[Path]) -> None:
 
 
 def add_walls(into: dict[str, dict], more: dict[str, dict]) -> None:
-    """A group run in several calls (an exclusive test is a call of its own) costs the sum of them."""
+    """A group run in several calls (an exclusive test or another bound is a call of its own) costs the sum of them;
+    setups keeps each call's setup so the cost of one call is not lost."""
     for g, w in more.items():
         old = into.get(g)
         if old is None:
             into[g] = dict(w)
+            if w.get("setup") is not None and "setups" not in into[g]:
+                into[g]["setups"] = [w["setup"]]
             continue
         old["seconds"] += w["seconds"]
-        if w["setup"] is not None:
-            old["setup"] = w["setup"] + (old["setup"] or 0.0)
+        if w.get("setup") is not None:
+            old_setup = old.get("setup")
+            old["setup"] = w["setup"] + (old_setup or 0.0)
+            setups = old.setdefault("setups", [])
+            if not setups and old_setup is not None:
+                setups.append(old_setup)
+            setups.extend(w["setups"] if isinstance(w.get("setups"), list) else [w["setup"]])
 
 
 def execute(todo: list[Test], runs: "Runs", run: Run,
@@ -1563,7 +1591,8 @@ def confirmed(first: dict, again: dict | None, ordered: bool) -> dict:
 
 
 def filler_lines(head: str, ids: list[str], results: dict[str, dict]) -> list[str]:
-    """The filler's section: `filler at COMMIT: counts (never red)`, then a line per test to fix."""
+    """The filler's section: `filler at COMMIT: counts (never red)`, then a line per test to fix. A test stopped at
+    its own bound ran and is recorded (not a budget kill): its line names the bound when the run recorded one."""
     lines = []
     for tid in ids:
         r = results[tid]
@@ -1575,8 +1604,13 @@ def filler_lines(head: str, ids: list[str], results: dict[str, dict]) -> list[st
             lines.append(f"  failed: {tid}")
         elif r["result"] == TOO_SLOW:
             lines.append(f"  too-slow: {tid}{why_slow(r)}")
+        elif r["result"] == TIMEOUT and r.get("hard"):
+            bound = r.get("bound")
+            lines.append(f"  timeout: {tid}" + (f" (its bound {bound:g} s)" if isinstance(bound, (int, float))
+                                                 and not isinstance(bound, bool) else ""))
     unconfirmed = sum(results[tid].get("unconfirmed") == TOO_SLOW for tid in ids)
-    killed = sum(results[tid]["result"] == TIMEOUT for tid in ids) - unconfirmed
+    hard = sum(results[tid]["result"] == TIMEOUT and bool(results[tid].get("hard")) for tid in ids)
+    killed = sum(results[tid]["result"] == TIMEOUT for tid in ids) - unconfirmed - hard
     ran = len(ids) - killed - unconfirmed
     counts = [f"{ran} ran" + (", all passed" if ran and not lines else "")]
     if lines:
@@ -1600,8 +1634,11 @@ def group_costs(results: dict[str, dict], tests: list[Test], walls: dict[str, di
         rs = [results.get(t.id) or {} for t in ts]
         if not ts or any(r.get("result") not in OK or not isinstance(r.get("seconds"), (int, float)) for r in rs):
             continue
-        costs.append({"group": g, "wall": round(w["seconds"], 3), "tests": round(sum(r["seconds"] for r in rs), 3),
-                      "count": len(ts), "setup": None if w["setup"] is None else round(w["setup"], 3)})
+        cost = {"group": g, "wall": round(w["seconds"], 3), "tests": round(sum(r["seconds"] for r in rs), 3),
+                "count": len(ts), "setup": None if w["setup"] is None else round(w["setup"], 3)}
+        if isinstance(w.get("setups"), list) and w["setups"]:
+            cost["setups"] = [round(float(x), 3) for x in w["setups"] if isinstance(x, (int, float))]
+        costs.append(cost)
     return costs
 
 
@@ -1772,6 +1809,8 @@ def write_report(path: str | Path | None, results: dict[str, dict]) -> None:
             entry["listed"] = False
         if r["result"] == TIMEOUT and "started" in r:
             entry["started"] = bool(r["started"])
+        if r.get("bound") is not None:
+            entry["bound"] = r["bound"]
         data[tid] = entry
     Path(path).write_text(json.dumps(data), encoding="utf-8")
 
@@ -1782,19 +1821,43 @@ SLOTS_ENV = "ECHO_TEST_SLOTS"  # the adapter's env: the borrowed slots a split r
 RUN_MARGIN = 60.0  # seconds an auto budget has beyond the tests' bounds and preparation: adapters' start, discovery
 
 
+def group_calls(tests: list[Test], bound) -> int:
+    """The adapter calls batches() makes for one group's tests: one per distinct bound of its shared tests, and one
+    for each exclusive test."""
+    shared = {bound(t) for t in tests if "exclusive" not in t.tags}
+    return len(shared) + sum("exclusive" in t.tags for t in tests)
+
+
+def per_call_setup(c: dict | None) -> float:
+    """What one call of the group costs to prepare: the largest of its recorded per-call setups, else its recorded
+    preparation (0: unknown)."""
+    if not c:
+        return 0.0
+    setups = c.get("setups")
+    if isinstance(setups, list):
+        vals = [float(x) for x in setups if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        if vals:
+            return max(vals)
+    return preparation(c)
+
+
 def sized(tests: list[Test], runs: "Runs", limits: dict[str, float]) -> float:
-    """An auto budget: each test's too-slow bound (a new test: very-slow's limit), each group's preparation once (its
-    last run's) and RUN_MARGIN, so only a run past all of them is killed."""
-    setups = {t.group_id: overhead(t, runs) for t in tests}
+    """An auto budget: each test's too-slow bound (a new test: very-slow's limit; deep performance off: its own bound
+    when test_timeouts gives it one), each group's preparation once per call and RUN_MARGIN, so only a run past all of
+    them is killed."""
+    timeouts, default = settings().get("test_timeouts") or {}, hard_timeout()
+
+    def call_bound(t: Test) -> float:
+        own = match_timeout(t.id, timeouts)
+        return default if own is None else own
+
     if deep():
         bound = lambda t: t.allowed(limits)  # noqa: E731
     else:
-        timeouts, default = settings().get("test_timeouts") or {}, hard_timeout()
-
-        def bound(t: Test) -> float:
-            own = match_timeout(t.id, timeouts)
-            return (default if own is None else own) or t.limit(limits)
-    return round(sum(map(bound, tests)) + sum(setups.values()) + RUN_MARGIN, 1)
+        bound = lambda t: call_bound(t) or t.limit(limits)  # noqa: E731
+    setup = sum(per_call_setup(runs.by_group.get(g[0].group_id)) * group_calls(g, call_bound)
+                for g in by_group(tests))
+    return round(sum(map(bound, tests)) + setup + RUN_MARGIN, 1)
 
 
 def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | str | None = None,
@@ -1996,16 +2059,21 @@ def cmd_check(tests: list[Test], runs: Runs, argv: list[str]) -> int:
     bad = [t for t in tests if not as_expected(runs.state(t.id), t.id in marks)]
     let = [t for t in bad if t.id in excuse]
     if let:  # not red: shown so the PR's reviewer sees what this branch leaves red, and why
-        print("\n".join(["tests red before this branch's change, not its own (excused):"]
-                         + [f"  {t.id}: {runs.state(t.id)}; {excuse[t.id]}" for t in let]))
+        shown = []
+        for t in let:
+            state = runs.state(t.id)
+            own = runs.bound(t.id) if state == TIMEOUT else None
+            bound = f" (its bound {own:g} s)" if own is not None else ""
+            shown.append(f"  {t.id}: {state}{bound}; {excuse[t.id]}")
+        print("\n".join(["tests red before this branch's change, not its own (excused):"] + shown))
     pending = []
     for t in bad:
         if t.id in excuse:
             continue
         state = runs.state(t.id)
-        own = own_timeout(t.id) if state == TIMEOUT else None
+        own = runs.bound(t.id) if state == TIMEOUT else None
         if t.id in marks and state == TIMEOUT:
-            bound = f"its bound {own:g} s" if own else "test_timeout"
+            bound = f"its bound {own:g} s" if own is not None else "test_timeout"
             pending.append(f"  {t.id}: timeout (marked red but timed out: it proves nothing; make it fail within "
                            f"{bound})")
         else:

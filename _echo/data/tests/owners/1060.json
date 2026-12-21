@@ -3,10 +3,13 @@
  "chain": "chain/arc-retention",
  "areas": [],
  "tests": [
-  "echo:arc/test_arc.ArcTests.test_a_finished_request_past_the_retention_goes_with_its_files_unless_held_or_the_newest",
+  "echo:arc/test_arc.ArcTests.test_a_finished_request_past_the_retention_goes_with_its_files_once_its_holds_let_go",
   "echo:arc/test_arc.ArcTests.test_a_key_whose_request_is_gone_makes_a_new_one_and_a_number_is_never_given_again",
+  "echo:arc/test_arc.ArcTests.test_a_removal_waits_for_an_ask_with_the_key_so_the_ask_never_answers_a_removed_number",
   "echo:arc/test_arc.ArcTests.test_a_request_an_older_copy_numbered_is_found_and_its_number_never_given_again",
   "echo:arc/test_arc.ArcTests.test_a_round_reads_the_live_requests_never_the_history",
+  "echo:arc/test_arc.ArcTests.test_a_task_hold_names_a_task_number_and_a_stored_one_no_task_can_have_waits_for_nothing",
+  "echo:arc/test_arc.ArcTests.test_the_task_holds_a_request_its_field_named_before_holds",
   "echo:arc/test_arc.ArcTests.test_the_task_holds_its_request_until_the_task_is_finished"
  ]
 }

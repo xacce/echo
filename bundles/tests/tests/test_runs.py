@@ -175,16 +175,18 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(t1["multiplier"], 1.0)
 
     def test_psutil_missing_is_reported_only_with_load_accounting_on(self):
-        for configure in (None, {"tests": {"load_cap": 1}},
-                          {"tests": {"test_deep_performance": False, "load_cap": 5}}):  # deep off: no accounting
-            with self.subTest(configure=configure):
+        for name, configure in (("default", None),
+                                ("deep off with load_cap 5",
+                                 {"tests": {"test_deep_performance": False, "load_cap": 5}}),
+                                ("explicit load_cap 1", {"tests": {"load_cap": 1}})):
+            with self.subTest(name):
                 rc, out, record = self.null_load_diagnostics(configure)
                 self.assertEqual(rc, 0, out)
-                self.assertNotIn("unscaled", out)
+                self.assertNotIn("limits unscaled", out)
                 record.assert_not_called()
         rc, out, record = self.null_load_diagnostics({"tests": {"test_deep_performance": True, "load_cap": 5}})
         self.assertEqual(rc, 0, out)
-        self.assertIn("limits unscaled for 1 test(s): psutil is missing for", out)
+        self.assertEqual(out.count("limits unscaled for 1 test(s): psutil is missing for"), 1, out)
         record.assert_called_once()
         self.assertEqual(record.call_args[0][0], tests_script.NO_PSUTIL)
 

@@ -1616,6 +1616,48 @@ class MergeDevGitTests(TestCase):
         self.assertEqual(self.by_script()["agent_tags"], ["matt-flow"])
         self.assertEqual(self.task["fields"]["mechanical"], "no conflicts")
 
+    def test_a_conflicting_base_json_is_regenerated_never_taken_from_one_side(self):
+        base = "_echo/data/tests/owners/base.json"
+        self.base(base, "{\n \"tests\": [\n  \"t:base\"\n ]\n}\n")
+        self.write(base, "{\n \"tests\": [\n  \"t:base\",\n  \"t:chain\"\n ]\n}\n")
+        git(self.repo, "commit", "-q", "-am", "chain's base")
+        self.on_dev(base, "{\n \"tests\": [\n  \"t:base\",\n  \"t:dev\"\n ]\n}\n")
+        asked = []
+        def owners_base(*a, **k):
+            asked.append(a)
+            path = self.repo / base
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["tests"] = sorted(set(data["tests"]) | {"t:listed"})
+            path.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.flow.tests_info = lambda: {"base": base}
+        self.flow.tests_cli = owners_base
+        session = self.by_script()
+        self.assertEqual(session["agent_tags"], ["matt-flow"])  # the script settled it: no agent
+        self.assertFalse([c for c in self.calls if c[0] == "spawn"])
+        self.assertEqual(asked, [("owners", "base")])
+        self.assertFalse(self.flow.merging(self.repo))
+        self.assertEqual(json.loads((self.repo / base).read_text(encoding="utf-8"))["tests"],
+                         ["t:base", "t:chain", "t:dev", "t:listed"])  # both sides and what the merged tree lists
+        self.assertIn("regenerated", self.task["fields"]["mechanical"])
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_a_base_json_conflict_without_a_tests_unit_is_left_to_the_agent_as_before(self):
+        base = "_echo/data/tests/owners/base.json"
+        self.base(base, "{\n \"tests\": [\n  \"t:base\"\n ]\n}\n")
+        self.write(base, "{\n \"tests\": [\n  \"t:base\",\n  \"t:chain\"\n ]\n}\n")
+        git(self.repo, "commit", "-q", "-am", "chain's base")
+        self.on_dev(base, "{\n \"tests\": [\n  \"t:base\",\n  \"t:dev\"\n ]\n}\n")
+        self.task["fields"].update({"post_merge": 9, "land": 10})
+        session = self.by_script()
+        self.assertEqual(session["agent_tags"], ["matt-flow"])  # handed to a spawned agent
+        (spawn,) = [c for c in self.calls if c[0] == "spawn"]
+        self.assertEqual(spawn[:2], ("spawn", "8"))
+        (plan,) = [c for c in self.calls if c[:3] == ("section", "20", "merge plan")]
+        self.assertIn(f"Left to you:\n- chain/x ({self.repo}): {base}", plan[3])
+        self.assertTrue(self.flow.merging(self.repo))
+        self.assertIn("<<<<<<<", (self.repo / base).read_text(encoding="utf-8"))
+
     def test_what_is_left_goes_to_a_spawned_agent_at_the_model_tag_of_its_files(self):
         self.base(self.hits, "")
         self.both(self.hits, "{\"chain\": 1}\n", "{\"dev\": 1}\n")
@@ -2144,6 +2186,7 @@ class MergeDevTests(FlowFixture, TestCase):
         self.assertEqual(checked, [Path(self.slot)])
         self.assertEqual((self.tested, self.brought, self.moves()), ([], 0, []))
         self.assertEqual(self.runs, [("tests", "owners", "base")])  # nothing new: no commit
+        self.assertFalse([a for a in self.gits if a[:1] in (("add",), ("commit",))])  # no empty commit
         self.assertFalse(self.merged())
         self.assertNotIn(("field", "8", "slot", "--remove"), self.calls)  # the slot stays for tests and land
 

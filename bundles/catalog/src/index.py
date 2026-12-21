@@ -40,14 +40,19 @@ def text(api, context: bool = False) -> str:
 
 
 def _worktree(api, root) -> Path:
-    """The worktree a working directory belongs to: its Git top level, or api's project when there is none."""
+    """The worktree of this clone a working directory belongs to: its Git top level when its common directory is
+    this clone's, else api's project (no root, no Git worktree or another clone)."""
     if not root:
         return api.project.root
+    path = str(Path(root).resolve())
     try:
-        top = api.git("rev-parse", "--show-toplevel", cwd=str(Path(root).resolve()))
+        top = api.git("rev-parse", "--show-toplevel", cwd=path)
+        common = api.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=path)
     except api.EchoError:
         return api.project.root
-    return Path(top).resolve() if top else api.project.root
+    if not top or Path(common).resolve() != Path(api.project.common_dir).resolve():
+        return api.project.root
+    return Path(top).resolve()
 
 
 def context(api, payload) -> str:

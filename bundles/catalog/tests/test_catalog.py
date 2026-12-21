@@ -135,6 +135,24 @@ class Reading(Catalog):
                 self.assertIn(want, text)
                 self.assertNotIn(absent, text)
 
+    def test_a_fresh_task_prompt_from_another_clone_uses_the_apis_project_context(self):
+        p = self.project(units=["catalog", "problems"],
+                         local={"requires": {"catalog": ">=1", "problems": ">=1"}},
+                         files={"_echo/local/areas/main.json": area("Main checkout area.")})
+        other = p.tmp / "other"
+        (other / "sub").mkdir(parents=True)
+        p.git("-C", str(other), "init", "-q")
+        prompt = p.tmp / "prompt.md"
+        prompt.write_text("PROMPT", encoding="utf-8")
+        api = p.api("agents")
+        inst = {"_api": api}
+        call = {"job": "task", "cwd": str(other / "sub"), "prompt_file": str(prompt)}
+        text = common.prompt(inst, call, None, include_context=True)
+        self.assertNotIn("_warning", inst)
+        self.assertIn("- `main`: Main checkout area.", text)
+        self.assertIn("echo itself failed", text)
+        self.assertIn("PROMPT", text)
+
     def test_the_agent_index_without_a_root_in_the_payload_uses_the_apis_project(self):
         p = self.proj(files={"_echo/local/areas/main.json": area("Main checkout area.")})
         slot = p.tmp / "slot"

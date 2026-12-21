@@ -813,7 +813,9 @@ class TestsStepTests(TestCase):
         self.flow.bring_chain = lambda work, cwd: self.merge_note
         self.flow.chain_moved = lambda work, cwd: self.moved
         self.flow.slot_for = lambda name, branch, base: Path("slot")
-        self.merge_note, self.moved = "", False
+        self.flow.chain_owners = lambda work, cwd: self.owners  # the owner catalog of the chain: none by default
+        self.flow.start_commit = lambda cwd, base: "5tart0000000"
+        self.merge_note, self.moved, self.owners = "", False, {}
 
     def step(self, *codes: int) -> None:
         self.codes = list(codes)
@@ -822,7 +824,7 @@ class TestsStepTests(TestCase):
     def test_own_tests_then_fast_then_the_pr_merged(self):
         self.step(0, 0)
         self.assertEqual(self.suites, [
-            (("--task",), {"base": "origin/chain/x", "budget": 300.0, "never": ()}),  # every speed, its own
+            (("--task",), {"base": "origin/chain/x", "budget": 300.0, "never": (), "whole": True}),  # every speed
             (("--not", "slow", "--not", "very-slow"),  # FAST: the rest; nothing added by the files it edited
              {"base": "origin/chain/x", "budget": 300.0, "never": (), "whole": True})])
         self.assertEqual((self.backs, len(self.prs), self.accepted), ([], 1, [7]))
@@ -852,7 +854,7 @@ class TestsStepTests(TestCase):
     def test_other_tests_red_go_to_an_arc_task_with_an_arc_unit(self):
         """Not the work's own tests: ARC checks them on the commit the work started from; without one: red."""
         arcs = []
-        self.flow.to_arc = lambda task, work, cwd, base, ids, out: arcs.append((task["id"], base, ids, out))
+        self.flow.to_arc = lambda task, work, cwd, arc: arcs.append((task["id"], arc.base, arc.ids, arc.out))
         outs = ["", "x\nfailed: fake:b2\ntoo-slow: fake:b1 (6.0s > 5s)\nfailed: fake:b2\nnote: too-slow is ...\n"
                     "2 passed or skipped, 2 failed or not run", "too-slow: fake:b1 (6.1s > 5s)\n0 passed, 1 failed"]
         self.flow.suite = lambda cwd, *select, **kw: self.suites.append((select, kw)) or (self.codes.pop(0), outs.pop(0))
@@ -884,7 +886,8 @@ class TestsStepTests(TestCase):
         """A chain that fixes given tests (perma red): those and its new ones, no project's tests."""
         self.work["fields"]["repair_tests"] = ["fake:b1"]
         self.step(0)
-        self.assertEqual(self.suites, [(("--task",), {"base": "origin/chain/x", "budget": 300.0, "never": ()})])
+        self.assertEqual(self.suites, [(("--task",), {"base": "origin/chain/x", "budget": 300.0, "never": (),
+                                                      "whole": True})])
         self.assertEqual((self.backs, len(self.prs)), ([], 1))
 
     def test_the_check_s_changes_and_the_failures_go_back_as_one_answer(self):
@@ -956,7 +959,7 @@ class DeepOffTestsStepTests(TestCase):
     def test_own_tests_then_the_filler_then_the_pr_merged(self):
         self.step(0, 0)
         self.assertEqual(self.suites, [
-            (("--task",), {"base": "origin/chain/x", "never": ()}),
+            (("--task",), {"base": "origin/chain/x", "never": (), "whole": True}),
             (("--task",), {"base": "origin/chain/x", "budget": 120.0, "never": (), "fill": True, "whole": True})])
         self.assertEqual((self.backs, len(self.prs), self.accepted), ([], 1, [7]))
 
@@ -978,6 +981,193 @@ class DeepOffTestsStepTests(TestCase):
         self.step(0)
         self.assertEqual(len(self.suites), 1)
         self.assertEqual(self.backs, [])
+
+
+class ChainRedTests(TestCase):
+    """A red test of another task of the chain (the owner catalog) is run on the commit the work started from: passed
+    there, the work broke it and it goes back naming its owner; red there too, it is not the work's: a finding, the
+    tests task's field chain_red, and the work goes on. The work's own red tests go back as always."""
+
+    OWN, SIB = "py:own.T.test_a", "py:sib.T.test_heavy"
+
+    def setUp(self):
+        TestsStepTests.setUp(self)
+        self.flow.deep = lambda: False
+        self.flow.hang_bound = lambda: 300.0
+        self.owners = {self.OWN: 7, self.SIB: 73}
+        self.checked, self.there, self.calls = [], {self.SIB: "timeout"}, []
+        self.flow.at_commit = lambda cwd, commit, ids: self.checked.append((commit, ids)) or self.there
+        self.tests_task = {"id": 8, "fields": {"work": 7, "check": 9}, "sections": []}
+        shown = {8: self.tests_task, 9: self.check, 7: self.work}
+        self.flow.tasks = lambda *a: self.calls.append(a) or (shown[int(a[1])] if a[0] == "show" else None)
+        self.outs = []
+        self.flow.suite = lambda cwd, *select, **kw: (self.suites.append((select, kw)) or
+                                                      (self.codes.pop(0), self.outs.pop(0)))
+
+    def run_step(self, task_out: str, filler_out: str = "") -> None:
+        self.outs = [task_out, filler_out]
+        self.step(1 if task_out else 0, 0)
+
+    def red(self, *ids: str, result: str = "timeout") -> str:
+        return "".join(f"{result}: {i}\n" for i in ids) + f"3 passed or skipped, {len(ids)} failed or not run"
+
+    def findings(self) -> list[str]:
+        return [c[2] for c in self.calls if c[:2] == ("finding", "7")]
+
+    def test_red_before_the_change_too_is_a_finding_and_the_work_goes_on(self):
+        self.run_step(self.red(self.SIB))
+        self.assertEqual(self.checked, [("5tart0000000", [self.SIB])])
+        self.assertEqual(self.backs, [])
+        self.assertEqual(len(self.suites), 2)  # the filler ran after it: the work went on
+        self.assertEqual((len(self.prs), self.accepted), (1, [7]))
+        (finding,) = self.findings()
+        self.assertIn(f"Test {self.SIB} of #73 is red on the branch of #7 (timed out at test_timeout 300s)", finding)
+        self.assertIn("timed out at test_timeout 300s at 5tart00000 too, where #7 started: not #7's change", finding)
+        self.assertEqual(json.loads(next(c[3] for c in self.calls if c[:3] == ("field", "8", "chain_red"))),
+                         {"commit": "5tart0000000", "tests": {self.SIB: 73}})
+        self.assertFalse(any(c[:2] == ("perma", "add") for c in self.calls))
+
+    def test_passed_before_the_change_goes_back_naming_its_owner_and_the_timeout(self):
+        self.there = {self.SIB: "passed"}
+        self.run_step(self.red(self.SIB))
+        ((_, failed),) = self.backs
+        self.assertIn("Tests of other tasks of this chain fail with your change and pass without it (at 5tart00000",
+                      failed)
+        self.assertIn(f"- {self.SIB}: timed out at test_timeout 300s (a test of #73)", failed)
+        self.assertEqual((self.findings(), self.prs), ([], []))
+        self.assertEqual(len(self.suites), 1)  # no filler on a red round
+
+    def test_the_work_s_own_red_goes_back_and_the_sibling_s_waits_for_them(self):
+        self.run_step(self.red(self.OWN, self.SIB, result="failed"))
+        ((_, failed),) = self.backs
+        self.assertTrue(failed.startswith("The tests of your task fail. "))
+        own, _, rest = failed.partition("Other tests failed too")
+        self.assertIn(f"- {self.OWN}: failed\n", own)
+        self.assertNotIn(self.SIB, own)
+        self.assertIn(f"- {self.SIB}: failed (a test of #73)", rest)
+        self.assertEqual((self.checked, self.findings()), ([], []))
+
+    def test_a_new_test_in_no_catalog_file_is_the_work_s(self):
+        self.run_step(self.red("py:new.T.test_b", result="failed"))
+        ((_, failed),) = self.backs
+        self.assertIn("- py:new.T.test_b: failed\n", failed)
+        self.assertEqual(self.checked, [])
+
+    def test_judged_at_this_commit_is_not_judged_again_another_commit_is(self):
+        self.tests_task["fields"]["chain_red"] = {"commit": "5tart0000000", "tests": {self.SIB: 73}}
+        self.run_step(self.red(self.SIB))
+        self.assertEqual((self.checked, self.backs, self.findings(), len(self.prs)), ([], [], [], 1))
+        self.tests_task["fields"]["chain_red"] = {"commit": "01d000000000", "tests": {self.SIB: 73}}
+        self.run_step(self.red(self.SIB))
+        self.assertEqual(self.checked, [("5tart0000000", [self.SIB])])  # the chain moved: judged again
+
+    def test_not_checkable_at_the_start_does_not_go_back_and_says_so(self):
+        self.there = "the slot has uncommitted changes"
+        self.run_step(self.red(self.SIB, result="failed"))
+        self.assertEqual(self.backs, [])
+        (finding,) = self.findings()
+        self.assertIn("it could not be checked at 5tart00000, where #7 started (the slot has uncommitted changes)",
+                      finding)
+        self.assertIn("#73's to fix", finding)
+
+    def test_a_red_run_that_names_no_test_is_the_work_s(self):
+        self.run_step("the adapter crashed\n")
+        ((_, failed),) = self.backs
+        self.assertIn("The tests of your task fail.", failed)
+        self.assertEqual(self.checked, [])
+
+    def test_with_an_arc_unit_the_chain_s_tests_go_to_it_with_their_owners(self):
+        arcs = []
+        self.flow.arc_type = lambda: "arc"
+        self.flow.to_arc = lambda task, work, cwd, arc: arcs.append(arc)
+        self.run_step(self.red(self.SIB))
+        (arc,) = arcs
+        self.assertEqual((arc.ids, arc.owners, arc.bad), ([self.SIB], {self.SIB: 73}, {self.SIB: "timeout"}))
+        self.assertEqual((self.checked, self.backs, self.prs), ([], [], []))
+
+    def test_a_sibling_s_test_the_filler_finds_is_judged_the_same(self):
+        self.run_step("", "filler at abc: 3 ran, 1 to fix (never red)\n  failed: " + self.SIB + "\n")
+        self.assertEqual(self.checked, [("5tart0000000", [self.SIB])])
+        self.assertEqual((self.backs, len(self.prs)), ([], 1))
+
+    def test_deep_the_project_s_run_skips_a_sibling_judged_not_the_work_s(self):
+        self.flow.deep = lambda: True
+        self.outs = [self.red(self.SIB, result="failed"), self.red(self.SIB, result="failed")]
+        self.step(1, 1)
+        self.assertEqual(self.checked, [("5tart0000000", [self.SIB])])  # once: the FAST run knows it then
+        self.assertEqual((self.backs, len(self.prs)), ([], 1))
+
+
+class AtCommitTests(TestCase):
+    """No ARC unit: the chain's red tests run in the work's slot at the commit it started from; the slot is on the
+    work's branch again after, whatever the run did."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.repo = repo = Path(tmp.name).resolve()
+        git(repo, "init", "-q", "-b", "chain/x")
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(repo, "config", k, v)
+        (repo / "a.py").write_text("old\n", encoding="utf-8")
+        git(repo, "add", "a.py")
+        git(repo, "commit", "-q", "-m", "start")
+        self.start = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "switch", "-q", "-c", "task/7")
+        (repo / "a.py").write_text("new\n", encoding="utf-8")
+        git(repo, "commit", "-q", "-am", "work")
+        self.flow = load_flow()
+        self.flow.ignored = lambda: ()
+        self.seen = []
+
+    def suite(self, out: str, rc: int = 1):
+        def run(cwd, *select, **kw):
+            self.seen.append(((Path(cwd) / "a.py").read_text(encoding="utf-8"), select))
+            return rc, out
+        self.flow.suite = run
+
+    def head(self) -> str:
+        return git(self.repo, "symbolic-ref", "--short", "HEAD").strip()
+
+    def test_the_tests_run_at_the_start_and_the_branch_comes_back(self):
+        self.suite("failed: py:a.T.x\n1 passed or skipped, 1 failed or not run")
+        got = self.flow.at_commit(self.repo, self.start, ["py:a.T.x", "py:a.T.y"])
+        self.assertEqual(got, {"py:a.T.x": "failed", "py:a.T.y": "passed"})
+        self.assertEqual(self.seen, [("old\n", ("--id", "py:a.T.x", "--id", "py:a.T.y"))])
+        self.assertEqual((self.head(), (self.repo / "a.py").read_text(encoding="utf-8")), ("task/7", "new\n"))
+
+    def test_a_run_that_names_none_could_not_check(self):
+        self.suite("adapter: boom")
+        self.assertIn("the run failed naming none of them", self.flow.at_commit(self.repo, self.start, ["py:a.T.x"]))
+        self.assertEqual(self.head(), "task/7")
+
+    def test_a_dirty_slot_or_a_bad_commit_is_not_checked(self):
+        self.suite("")
+        (self.repo / "a.py").write_text("wip\n", encoding="utf-8")
+        self.assertEqual(self.flow.at_commit(self.repo, self.start, ["py:a.T.x"]), "the slot has uncommitted changes")
+        git(self.repo, "checkout", "-q", "--", "a.py")
+        self.assertIn("git checkout 0000000000 failed", self.flow.at_commit(self.repo, "0" * 40, ["py:a.T.x"]))
+        self.assertEqual((self.seen, self.head()), ([], "task/7"))
+
+    def test_the_branch_comes_back_when_the_run_breaks(self):
+        def boom(cwd, *select, **kw):
+            raise self.flow.FlowError("no adapter")
+        self.flow.suite = boom
+        with self.assertRaises(self.flow.FlowError):
+            self.flow.at_commit(self.repo, self.start, ["py:a.T.x"])
+        self.assertEqual(self.head(), "task/7")
+
+
+class TimeoutWordsTests(TestCase):
+    """A timeout is named as one in every answer, at the tests unit's test_timeout."""
+
+    def test_timeout_names_the_bound(self):
+        flow = load_flow()
+        flow.hang_bound = lambda: 300.0
+        self.assertEqual(flow.said("timeout"), "timed out at test_timeout 300s")
+        self.assertEqual(flow.said("failed"), "failed")
+        flow.hang_bound = lambda: 0.0
+        self.assertEqual(flow.said("timeout"), "timed out")
 
 
 class BringChainTests(TestCase):
@@ -1121,7 +1311,8 @@ class ArcStepTests(TestCase):
         return None
 
     def test_the_tests_task_hands_the_failures_to_an_arc_task_in_its_place(self):
-        self.flow.to_arc(self.shown[8], self.shown[7], Path("slot7"), "origin/chain/x", ["fake:b1"], "out")
+        self.flow.to_arc(self.shown[8], self.shown[7], Path("slot7"),
+                         self.flow.Arc(["fake:b1"], "out", "origin/chain/x", {}, {"fake:b1": "failed"}))
         self.assertIn(("merge-base", "HEAD", "origin/chain/x"), self.gits)
         spawn = next(c for c in self.calls if c[0] == "spawn")
         self.assertEqual(spawn[1:5], ("8", "ARC: other tests of #7", "--type", "arc"))
@@ -1129,12 +1320,16 @@ class ArcStepTests(TestCase):
         self.assertEqual(json.loads(fields["tests"]), ["fake:b1"])
         self.assertEqual(fields["commit"], "c1ea2c0mmit")
         self.assertEqual(json.loads(fields["callback"]), ["matt-flow", "arc-result"])
-        self.assertEqual(json.loads(fields["data"]), {"work": 7, "tests_task": 8, "out": "out"})
+        self.assertEqual(json.loads(fields["data"]), {"work": 7, "tests_task": 8, "out": "out", "owners": {},
+                                                      "bad": {"fake:b1": "failed"}})
         self.assertIn("--label", spawn)
         self.assertEqual(self.calls[-1], ("move", "8", "done"))
 
-    def result(self, **results) -> str:
-        arc = {"id": 30, "fields": {"data": {"work": 7, "tests_task": 8, "out": "the run's tail"}}}
+    def result(self, owners=None, bad=None, **results) -> str:
+        data = {"work": 7, "tests_task": 8, "out": "the run's tail"}
+        if owners is not None:
+            data.update(owners=owners, bad=bad or {})
+        arc = {"id": 30, "fields": {"data": data}}
         req = {"commit": "c1ea2c0mmit", "tests": list(results), "results": results}
         return self.flow.arc_result({"task": arc, "request": req})
 
@@ -1182,6 +1377,29 @@ class ArcStepTests(TestCase):
         self.assertIn("Name it login.", back[0][3])
         self.assertIn("they pass", back[0][3])
         self.assertNotIn(("field", "31", "rounds", "2"), self.calls)  # no red round
+
+    def test_a_chain_test_red_before_is_a_finding_never_perma_red(self):
+        self.flow.hang_bound = lambda: 300.0
+        said = self.result(owners={"fake:s1": 73}, bad={"fake:s1": "timeout"}, **{"fake:s1": "timeout"})
+        self.assertEqual(self.echoes, [])  # no `tests perma add`: the chain owns it
+        self.assertNotIn(("move", "7", "repeat"), self.calls)
+        (finding,) = [c for c in self.calls if c[:2] == ("finding", "7")]
+        self.assertIn("Test fake:s1 of #73 is red on the branch of #7 (timed out at test_timeout 300s)", finding[2])
+        spawn = next(c for c in self.calls if c[0] == "spawn")
+        fields = dict(spawn[i + 1].split("=", 1) for i, x in enumerate(spawn) if x == "--field")
+        self.assertEqual(json.loads(fields["chain_red"]), {"commit": "c1ea2c0mmit", "tests": {"fake:s1": 73}})
+        self.assertIn("not #7's, of other tasks of the chain, red at c1ea2c0mmi too (findings): fake:s1 (#73)", said)
+
+    def test_a_chain_test_the_work_broke_goes_back_naming_its_owner(self):
+        self.flow.hang_bound = lambda: 300.0
+        self.result(owners={"fake:s1": 73}, bad={"fake:s1": "timeout", "fake:b2": "failed"},
+                    **{"fake:s1": "passed", "fake:b2": "failed"})
+        (args, _), = self.echoes
+        self.assertEqual(args[:4], ("tests", "perma", "add", "fake:b2"))  # the project's red before: perma red
+        back = next(c for c in self.calls if c[:3] == ("section", "7", "answer"))[3]
+        self.assertIn("a test of another task of this chain names its owner", back)
+        self.assertIn("- fake:s1: timed out at test_timeout 300s (a test of #73)", back)
+        self.assertEqual([c for c in self.calls if c[0] == "finding"], [])
 
     def test_a_tests_task_waits_while_its_work_is_back_with_the_agent(self):
         self.shown[7]["status"] = "repeat"

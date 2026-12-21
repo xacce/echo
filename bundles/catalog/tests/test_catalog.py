@@ -122,6 +122,28 @@ class Writing(Catalog):
         self.ok(p, "unset", "server", "--tag", "code")
         self.assertFalse((p.root / "_echo/local/knowledge").exists())
 
+    def test_set_without_file_writes_where_the_section_is_read(self):
+        """An area kept in one flat file is never split: a set without --file changes that file, a new section joins
+        it; an area with no local file gets the section's own file."""
+        p = self.proj(files={"_echo/local/knowledge/server.md": "server\n\nOLD COMMON\n\n## code\nOLD CODE\n"})
+        self.assertEqual(self.ok(p, "set", "server", "NEW COMMON").strip(), "_echo/local/knowledge/server.md")
+        self.assertEqual(self.ok(p, "set", "server", "--tag", "code", "NEW CODE").strip(),
+                         "_echo/local/knowledge/server.md")
+        self.assertFalse((p.root / "_echo/local/knowledge/server").exists())
+        flat = (p.root / "_echo/local/knowledge/server.md").read_text(encoding="utf-8")
+        self.assertEqual(flat, "server\n\nNEW COMMON\n\n## code\nNEW CODE\n")
+        self.assertEqual(json.loads((p.root / "seen.json").read_text(encoding="utf-8"))["path"],
+                         "_echo/local/knowledge/server.md")
+        self.ok(p, "unset", "server", "--tag", "code")
+        self.assertNotIn("NEW CODE", (p.root / "_echo/local/knowledge/server.md").read_text(encoding="utf-8"))
+
+    def test_a_section_in_two_local_files_needs_file(self):
+        p = self.proj(files={"_echo/local/knowledge/server.md": "server\n\nA\n",
+                             "_echo/local/knowledge/server/_common.md": "server\n\nB\n"})
+        self.assertIn("name one with --file", self.fails(p, "set", "server", "C"))
+        self.assertEqual(self.ok(p, "set", "server", "C", "--file", "server.md").strip(),
+                         "_echo/local/knowledge/server.md")
+
     def test_set_refuses_over_the_limit_and_writes_nothing(self):
         p = self.proj(local={"configure": {"catalog": {"max_lines": 3}}})
         err = self.fails(p, "set", "server", "--tag", "code", "a\nb")

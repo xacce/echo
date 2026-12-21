@@ -263,6 +263,39 @@ class CompressTests(TestCase):
         self.assertIn(hid, self.echo("catalog", "hint", "list"))
         self.assertFalse((self.p.root / "_echo/local/knowledge/billing").exists())
 
+    def test_an_empty_answer_block_is_said_as_empty(self):
+        hid = self.echo("catalog", "hint", "add", "--area", "billing", "Amounts are int cents.")
+        tid = self.echo("compress", "hint", hid, "--area", "billing")
+        self.finish(tid, "<<<TEXT\nTEXT>>>\n")
+        self.assertEqual(self.task(tid)["status"], "blocked")
+        self.assertIn("empty <<<TEXT block", self.reason(tid))
+        self.assertIn(hid, self.echo("catalog", "hint", "list"))
+
+    def test_a_gone_knowledge_file_is_refused_before_the_model(self):
+        self.echo("catalog", "set", "billing", "Amounts are int cents. Never float.", "--tag", "rules")
+        [t] = self.tasks()
+        (self.p.root / KNOWLEDGE).unlink()
+        self.run_once()  # the runner takes the refusal: blocked, the model never asked
+        self.assertEqual(self.task(t["id"])["status"], "blocked")
+        self.assertIn("nothing to compress", self.reason(t["id"]))
+        self.assertIn(KNOWLEDGE, self.reason(t["id"]))
+        self.assertFalse(self.jobs.exists())
+
+    def test_an_empty_text_to_compress_is_refused_before_the_model(self):
+        tid = self.echo("compress", "add", "   ")
+        self.assertIn("description is empty", self.prepare(tid, block=True))
+
+    def test_a_later_set_of_the_section_drops_the_earlier_compression(self):
+        """A section set into one file, then (that file removed) into another: the first compression is stale."""
+        self.echo("catalog", "set", "billing", "First text. X.", "--tag", "rules")
+        [first] = self.tasks()
+        (self.p.root / KNOWLEDGE).unlink()
+        self.echo("catalog", "set", "billing", "Second text. Y.", "--tag", "rules", "--file", "billing.md")
+        old, new = self.of_type("compress")
+        self.assertEqual((old["id"], old["status"]), (first["id"], "dropped"))
+        self.assertEqual((new["status"], new["fields"]["file"]), ("open", "_echo/local/knowledge/billing.md"))
+        self.assertTrue(self.prepare(new["id"]).endswith("\n\n---\n\nSecond text. Y."))
+
     def test_a_hint_is_refused_for_an_unknown_area_or_a_missing_hint(self):
         hid = self.echo("catalog", "hint", "add", "--area", "billing", "x")
         self.assertIn("unknown area", self.echo("compress", "hint", hid, "--area", "nope", ok=False))

@@ -1,12 +1,12 @@
 {
  "name": "tests",
  "description": "Tests by tag and measured speed, run in borrowed slots within a budget; the journal proves the code at HEAD passed them; the owner catalog says whose a test is; a PR needs its task's tests passed.",
- "api": 4,
+ "api": 5,
  "requires": {"catalog": ">=1", "pr": ">=1", "problems": ">=1", "slots": ">=1", "tasks": ">=2", "versions": ">=1"},
  "exports": {"modules": ["machine_load", "engine"]},
  "commands": {"list": "cli:list_", "groups": "cli:groups_", "run": "cli:run_", "check": "cli:check_",
               "lint": "cli:lint_", "merged": "cli:merged_", "adapter": "cli:adapter_", "owners": "cli:owners_",
-              "perma": "cli:perma_", "flaky": "cli:flaky_"},
+              "perma": "cli:perma_", "red": "cli:red_", "flaky": "cli:flaky_"},
  "points": {
   "adapters": {"mode": "data",
                "description": "A test adapter: NAME starts its tests' ids (NAME:ID); COMMAND is a command of the contributing unit, run as `COMMAND list FOLDER` (prints [{id, file, tags, group}]) and `COMMAND run FOLDER IDS REPORT` (IDS a file of the ids, one a line; REPORT the JSON file it writes, {id: {result, seconds}}). `tests adapter NAME` checks the contract.",
@@ -38,6 +38,7 @@
  "data": {
   "journal": {"scope": "clone", "format": 1},
   "owners": {"scope": "git", "format": 1},
-  "perma": {"scope": "git", "format": 1}
+  "perma": {"scope": "git", "format": 1},
+  "marks": {"scope": "git", "format": 1}
  }
 }

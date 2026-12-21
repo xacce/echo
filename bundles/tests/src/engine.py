@@ -49,6 +49,12 @@
   perma add ID ... --why TEXT
                             mark them perma red (store tests:perma, _echo/data/tests/perma/, in git; not committed)
   perma clear ID ...        take the mark off (not committed)
+  red [--json]              the tests marked red on purpose (a chain's test written before the code it proves)
+  red add ID ... --why TEXT mark them red (store tests:marks, _echo/data/tests/marks/, in git; not committed): a
+                            run and a check expect them red: red is as expected, passed or skipped is a failure
+                            (`failed: ID (marked red, but it passed)`); the filler never picks them. matt-flow's
+                            chain end takes every mark off before its tests: there only green passes
+  red clear ID ...          take the mark off (not committed)
   flaky [--json]            the flaky tests: each with the records the journal keeps of it
   flaky add ID ... --passed COMMIT [--red COMMIT] --source TEXT
                             record these tests as flaky: red once (at --red, when the source knows the commit), passed
@@ -253,6 +259,7 @@ LIST_TIMEOUT = 15.0  # `adapter`: seconds its `list` gets; the one test gets the
 BASE = "base"  # owners/base.json: the tests there before the catalog, no owner
 FLAKY = "flaky.jsonl"  # in the journal: {"test", "red", "passed", "source", "at"} per line
 PERMA = "red.json"  # in the store tests:perma: {ID: {"since": COMMIT, "why": TEXT}}, in git
+MARKS = "red.json"  # in the store tests:marks: {ID: {"since": COMMIT, "why": TEXT}}, in git: red on purpose, for now
 UNOWNED = "owners: unowned "  # the line of `owners record` naming listed ids in no catalog file that are not the task's
 NO_CATALOG = ("no owner catalog ({}): --task takes the tests in the files the branch changed, the old rule; "
               f"`{CMD} owners base` on the dev branch starts it")  # stderr, each --task
@@ -269,6 +276,7 @@ HEADROOM = 4  # a run is too-slow over the next speed's limit, at most this time
 LOADS = ("cpu", "gpu", "disk")
 LEVELS = ("low", "mid", "high")
 OK = ("passed", "skipped")
+RED = ("failed", "timeout")  # a marked test's results that are as expected
 GROUPS_KEY = "$groups"  # in an adapter's report: the groups' times
 ORDERED_KEY = "$ordered"  # in an adapter's report: true when the tests ran in the order of the ids
 GROUP_SHOWN, GROUPS_SHOWN = 1.0, 10  # a run prints the costliest groups, those with this many seconds of preparation
@@ -487,6 +495,15 @@ def owners_dir() -> Path:
 
 def perma_path() -> Path:
     return API.store("perma").path / PERMA
+
+
+def marks_path() -> Path:
+    return API.store("marks").path / MARKS
+
+
+def as_expected(result: str, marked: bool) -> bool:
+    """A result on HEAD that needs no run and no fix: passed or skipped, or red for a test marked red."""
+    return result in RED if marked else result in OK
 
 
 def ignore_globs() -> list[str]:
@@ -1531,12 +1548,15 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | str | No
     bad = unclassified(tests)
     if bad:
         raise TestsError("tests without classification; tag them first:\n  " + "\n  ".join(bad))
-    todo = [t for t in tests if force or not runs.proven(t.id)]
+    marks = marked_red()
+    todo = [t for t in tests if force or not as_expected(runs.state(t.id), t.id in marks)]
     todo_ids = {t.id for t in todo}
     cached = {} if force else {t.id: {"result": runs.state(t.id), "cached": True}
                                for t in tests if t.id not in todo_ids}
     if len(todo) < len(tests):
-        print(f"{len(tests) - len(todo)} test(s) already passed on this code; not run again (--force runs them)")
+        as_marked = sum(t.id in marks for t in tests if t.id not in todo_ids)
+        print(f"{len(tests) - len(todo)} test(s) already passed on this code"
+              + (f" ({as_marked} of them red as marked)" if as_marked else "") + "; not run again (--force runs them)")
     if not todo and pool is None and not missing_ids:
         write_report(report, cached)
         return 0
@@ -1586,13 +1606,22 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
     results.update(executed)
     run.finish()
     moved = settle(todo, runs, run.limits, results) if run.deep else []
-    bad = {tid: r for tid, r in results.items() if r["result"] not in OK}
+    marks = marked_red()
+    bad = {tid: r for tid, r in results.items() if not as_expected(r["result"], tid in marks)}
     for tid, r in results.items():
         if r.get("under_load") and not r.get("moved"):
             print(f"passed only under load: {tid}{why_slow(r)}")
     report_moved(moved, runs, changed)
+    for tid, r in results.items():
+        if tid in marks and tid not in bad:
+            print(f"red as marked: {tid} ({r['result']}; {marks[tid].get('why') or 'no reason given'})")
     for tid, r in bad.items():
-        print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}")
+        if tid in marks and r["result"] in OK:
+            print(f"failed: {tid} (marked red, but it {r['result']}: make it catch what it is for, or take the mark "
+                  f"off: `{CMD} red clear {tid}`)")
+            continue
+        print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}"
+              + (" (marked red)" if tid in marks else ""))
     if any(r["result"] == TOO_SLOW for r in bad.values()):
         print("note: too-slow is over the limit of the speed after the test's measured one. One run over it can be "
               "noise (the speed did not move): run it again. When it stays over, make the test (or the code it "
@@ -1661,7 +1690,9 @@ def cmd_check(tests: list[Test], runs: Runs, argv: list[str]) -> int:
     errors = unclassified(tests)
     if errors:
         errors = ["tests without classification; tag them:"] + [f"  {e}" for e in errors]
-    pending = [f"  {t.id}: {runs.state(t.id)}" for t in tests if not runs.proven(t.id)]
+    marks = marked_red()
+    pending = [f"  {t.id}: {runs.state(t.id)}" + (", but marked red" if t.id in marks else "")
+               for t in tests if not as_expected(runs.state(t.id), t.id in marks)]
     if pending:
         cmd = shlex.join(["python", "_echo/client/echo.py", "tests", "run", *argv])
         errors += ["tests not passed on this commit:"] + pending + [
@@ -1927,27 +1958,36 @@ def write_owners(name: str, data: dict) -> Path:
     return path
 
 
-def parse_perma(text: str, where: str) -> dict[str, dict]:
-    """A perma red map from its JSON text (a BOM is allowed; every value is an object): {id: {"since", "why"}}."""
+def parse_perma(text: str, where: str, what: str = "perma red") -> dict[str, dict]:
+    """A perma red (or red marks) map from its JSON text (a BOM is allowed; every value is an object): {id: {"since",
+    "why"}}."""
     try:
         data = json.loads(text.lstrip("\ufeff"))
     except ValueError as e:
         raise TestsError(f"{where}: not JSON ({e}); fix the file")
     if not (isinstance(data, dict) and all(isinstance(v, dict) for v in data.values())):
-        raise TestsError(f"{where}: no perma red map ({{ID: {{\"since\", \"why\"}}}}); fix the file")
+        raise TestsError(f"{where}: no {what} map ({{ID: {{\"since\", \"why\"}}}}); fix the file")
     return data
 
 
-def perma_red() -> dict[str, dict]:
-    """The perma red tests: {id: {"since", "why"}}; none without the file. A file that is no such map is an error."""
-    path = perma_path()
+def _read_map(path: Path, what: str) -> dict[str, dict]:
     if not path.exists():
         return {}
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as e:
         raise TestsError(f"{rel(path)}: {e}")
-    return parse_perma(text, rel(path))
+    return parse_perma(text, rel(path), what)
+
+
+def perma_red() -> dict[str, dict]:
+    """The perma red tests: {id: {"since", "why"}}; none without the file. A file that is no such map is an error."""
+    return _read_map(perma_path(), "perma red")
+
+
+def marked_red() -> dict[str, dict]:
+    """The tests marked red on purpose: {id: {"since", "why"}}; none without the file."""
+    return _read_map(marks_path(), "red marks")
 
 
 def committed(paths: list[Path], message: str) -> None:
@@ -1957,8 +1997,8 @@ def committed(paths: list[Path], message: str) -> None:
     git("commit", "-q", "-m", message, "--", *files)
 
 
-def write_perma(data: dict[str, dict]) -> Path:
-    path = perma_path()
+def write_perma(data: dict[str, dict], path: Path | None = None) -> Path:
+    path = path or perma_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(dict(sorted(data.items())), indent=1) + "\n", encoding="utf-8", newline="\n")
     return path
@@ -1987,6 +2027,34 @@ def cmd_perma(tests: list[Test] | None, action: str | None, ids: list[str], why:
     for r in rows:
         print(f"{r['id']}  {r['file'] or '(not listed)'}  since {(r['since'] or '-')[:10]}  {r['why'] or ''}")
     print(f"{len(rows)} perma red test{'s' * (len(rows) != 1)}")
+    return 0
+
+
+def cmd_red(tests: list[Test] | None, action: str | None, ids: list[str], why: str | None, as_json: bool) -> int:
+    """The tests marked red on purpose: list them, mark (add) or unmark (clear) ids. Not committed."""
+    data, path = marked_red(), marks_path()
+    if action == "add":
+        unknown = set(ids) - {t.id for t in tests}
+        if unknown:
+            raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`{CMD} list` shows the ids)")
+        since = git("rev-parse", "HEAD", check=False)
+        write_perma({**data, **{i: {"since": since, "why": why} for i in ids}}, path)
+        print(f"marked red: {len(ids)} test(s) in {rel(path)}; commit it. A run expects them red now")
+        return 0
+    if action == "clear":
+        left = {i: v for i, v in data.items() if i not in ids}
+        if left or path.exists():
+            write_perma(left, path)
+        print(f"marked red: {len(set(ids) & set(data))} test(s) cleared in {rel(path)}; commit it")
+        return 0
+    files = {t.id: t.file for t in tests or []}
+    rows = [{"id": i, "file": files.get(i), "since": v.get("since"), "why": v.get("why")} for i, v in sorted(data.items())]
+    if as_json:
+        print(json.dumps(rows))
+        return 0
+    for r in rows:
+        print(f"{r['id']}  {r['file'] or '(not listed)'}  since {(r['since'] or '-')[:10]}  {r['why'] or ''}")
+    print(f"{len(rows)} test{'s' * (len(rows) != 1)} marked red")
     return 0
 
 

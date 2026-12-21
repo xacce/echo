@@ -654,6 +654,48 @@ class TestsInfoTests(TestCase):
         self.assertEqual(info["unit"], "tests")
         perma = p.api("tests").store("perma").path / "red.json"
         self.assertEqual(info["perma"], perma.relative_to(p.root).as_posix())
+        self.assertEqual(info["marks"], p.api("tests").store("marks").path.relative_to(p.root).as_posix())
+
+
+class MarksOffTests(TestCase):
+    """The chain's hand-in trusts no red mark: every mark is taken off, committed on the chain's branch."""
+
+    def setUp(self):
+        self.flow = load_flow()
+        self.flow.tests_info = lambda: {**TESTS, "marks": "_echo/data/tests/marks"}
+        self.repo = Path(tempfile.mkdtemp(prefix="echo-marks-"))
+        self.addCleanup(testkit.remove_tree, self.repo)
+        git(self.repo, "init", "-q")
+        for k, v in (("user.email", "test@echo"), ("user.name", "echo test")):
+            git(self.repo, "config", k, v)
+        (self.repo / "a.txt").write_text("a\n", encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "start")
+
+    def test_committed_marks_go_off_in_one_commit(self):
+        marks = self.repo / "_echo/data/tests/marks"
+        marks.mkdir(parents=True)
+        (marks / ".format").write_text('{"format": 1}\n', encoding="utf-8")
+        (marks / "red.json").write_text(json.dumps({"fake:t2": {"why": "x"}, "fake:t1": {"why": "y"}}),
+                                        encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "marks")
+        self.assertEqual(self.flow.marks_off(self.repo), ["fake:t1", "fake:t2"])
+        self.assertFalse(marks.exists())
+        self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), "chain end: the red marks off, every test must pass")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(self.flow.marks_off(self.repo), [])  # nothing left: no commit
+        self.assertEqual(git(self.repo, "rev-list", "--count", "HEAD"), "3")
+
+    def test_uncommitted_marks_go_too_and_no_tests_no_marks(self):
+        marks = self.repo / "_echo/data/tests/marks"
+        marks.mkdir(parents=True)
+        (marks / "red.json").write_text(json.dumps({"fake:t1": {"why": "y"}}), encoding="utf-8")
+        self.assertEqual(self.flow.marks_off(self.repo), ["fake:t1"])
+        self.assertFalse(marks.exists())
+        self.assertEqual(git(self.repo, "rev-list", "--count", "HEAD"), "1")
+        self.flow.tests_info = lambda: None
+        self.assertEqual(self.flow.marks_off(self.repo), [])
 
 
 class GroupNoteTests(TestCase):
@@ -957,8 +999,7 @@ class AnswerTests(TestCase):
                          "own this code) asks for changes:\nName it login.\n\nThe automatic system also ran your "
                          "tests: they pass.")
         text = self.flow.answer("", "red")
-        self.assertTrue(text.startswith("The owner check of your work found nothing to change."))
-        self.assertNotIn("Rework", text)
+        self.assertEqual(text, "The automatic system ran your tests:\nred")  # no word of a check that did not run
 
     def test_back_to_work_sends_one_section_and_opens_the_check_then_the_tests(self):
         work = {"id": 7, "sections": [{"name": "owner notes", "text": "old"}], "fields": {}}
@@ -970,6 +1011,23 @@ class AnswerTests(TestCase):
             ("section", "7", "answer"), ("move", "7", "repeat"), ("move", "9", "open"), ("move", "8", "open")])
         self.assertEqual((self.calls[0][3], self.calls[1][3]), ("5", "2"))
         self.assertIn("Name it login.", self.calls[3][3])
+
+    def test_red_tests_alone_never_run_the_check_again(self):
+        task = {"id": 8, "status": "work", "fields": {"rounds": 4}}
+        self.flow.back_to_work(task, {"id": 7, "sections": [], "fields": {}}, {"id": 9, "fields": {}}, "", "red")
+        self.assertNotIn(("move", "9", "open"), self.calls)
+        self.assertNotIn("9", [c[1] for c in self.calls if c[0] == "field"])
+        self.assertEqual(self.calls[-1], ("move", "8", "open"))
+
+    def test_the_last_round_of_notes_goes_back_without_a_review_after_it(self):
+        """The third CHANGES goes back; a fourth opinion would not: the check does not run for it."""
+        check = {"id": 9, "fields": {"changes": self.flow.MAX_ROUNDS - 1}}
+        self.flow.back_to_work({"id": 8, "status": "work", "fields": {}}, {"id": 7, "sections": [], "fields": {}},
+                               check, "Name it login.", "")
+        self.assertIn(("field", "9", "changes", str(self.flow.MAX_ROUNDS)), self.calls)
+        self.assertIn("Name it login.", next(c for c in self.calls if c[:3] == ("section", "7", "answer"))[3])
+        self.assertNotIn(("move", "9", "open"), self.calls)
+        self.assertEqual(self.calls[-1], ("move", "8", "open"))
 
     def test_too_many_red_rounds_block_the_tests_task(self):
         task = {"id": 8, "status": "work", "fields": {"rounds": self.flow.MAX_TEST_ROUNDS - 1}}
@@ -1041,12 +1099,12 @@ class ArcStepTests(TestCase):
         self.assertEqual(self.gits[0], ("add", "--", "_echo/tests/perma_red.json"))
         self.assertEqual(self.gits[1][:3], ("commit", "-q", "-m"))
         back = [c for c in self.calls if c[:3] == ("section", "7", "answer")]
-        self.assertIn("The owner check of your work found nothing to change.", back[0][3])
+        self.assertTrue(back[0][3].startswith("The automatic system ran your tests:"))
         self.assertIn("pass without it", back[0][3])
         self.assertIn("fake:b1", back[0][3])
         self.assertNotIn("fake:b2", back[0][3])  # perma red: never the agent's
         self.assertIn(("move", "7", "repeat"), self.calls)
-        self.assertIn(("move", "9", "open"), self.calls)  # the check reviews the changed work first
+        self.assertNotIn(("move", "9", "open"), self.calls)  # the check said OK: red tests alone never rerun it
         spawn = next(c for c in self.calls if c[0] == "spawn")
         self.assertEqual(spawn[1:5], ("30", "Tests: Login", "--type", "tests"))
         fields = dict(spawn[i + 1].split("=", 1) for i, x in enumerate(spawn) if x == "--field")

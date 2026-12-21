@@ -87,6 +87,12 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--ids-file", help="a file of test ids, one a line (with the positional ids)")
     s.add_argument("--why")
     s.add_argument("--json", action="store_true")
+    s = sub.add_parser("red", help="the tests marked red on purpose: list (no ACTION), add, clear")
+    s.add_argument("action", nargs="?", choices=("add", "clear"))
+    s.add_argument("ids", nargs="*")
+    s.add_argument("--ids-file", help="a file of test ids, one a line (with the positional ids)")
+    s.add_argument("--why")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("flaky", help="the flaky tests: list (no ACTION), add")
     s.add_argument("action", nargs="?", choices=("add",))
     s.add_argument("ids", nargs="*")
@@ -114,6 +120,10 @@ def main(api, argv: list[str]) -> int:
         p.error(f"perma {args.action} needs the ids")
     if args.cmd == "perma" and args.action == "add" and not args.why:
         p.error("perma add needs --why: where the test failed and why it is no one's now")
+    if args.cmd == "red" and args.action and not args.ids:
+        p.error(f"red {args.action} needs the ids")
+    if args.cmd == "red" and args.action == "add" and not args.why:
+        p.error("red add needs --why: what the test proves and which work makes it green")
     if args.cmd == "flaky" and args.action and not args.ids:
         p.error("flaky add needs the ids")
     if args.cmd == "flaky" and args.action and not (args.passed and args.source):
@@ -147,6 +157,8 @@ def run(args, argv: list[str]) -> int:
         return e.cmd_owners(args.task, args.chain, args.areas, args.json)
     if args.cmd == "perma" and args.action == "clear":
         return e.cmd_perma(None, args.action, args.ids, None, False)
+    if args.cmd == "red":
+        return e.cmd_red(e.discover() if args.action != "clear" else None, args.action, args.ids, args.why, args.json)
     if args.cmd == "flaky":
         return e.cmd_flaky(e.discover() if args.action else None, args.ids, args.passed, args.red, args.source,
                            args.json)
@@ -169,7 +181,7 @@ def run(args, argv: list[str]) -> int:
         return e.cmd_groups(c.tests, c.runs, args.all)
     if args.cmd == "run":
         return e.cmd_run(c.tests, c.runs, args.force, args.budget,
-                         e.filler_pool(c.everything, c.tests, c.perma, by_speed=e.deep()) if args.fill else None,
+                         e.filler_pool(c.everything, c.tests, c.perma | set(e.marked_red()), by_speed=e.deep()) if args.fill else None,
                          missing_ids=c.missing, report=args.report, parallel=args.parallel)
     return e.cmd_check(c.tests, c.runs, argv[1:])
 
@@ -190,4 +202,5 @@ merged_ = _command("merged")
 adapter_ = _command("adapter")
 owners_ = _command("owners")
 perma_ = _command("perma")
+red_ = _command("red")
 flaky_ = _command("flaky")

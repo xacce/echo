@@ -1,7 +1,9 @@
 """The project's own knowledge, areas and tags: files of the local unit (`_echo/local/knowledge|areas|tags/`). These
 commands write only there; a bundle's are its own (local disables or overrides one). A knowledge text written
-without `--file` is the section's own file, `knowledge/<area>/<tag>.md` (`_all` for any area, `_common` for the
-common text): branches that change different sections never touch one file."""
+without `--file` goes where the catalog reads it: the local file that holds the section; else the area's flat file
+(`knowledge/<area>.md`: a local file of the area outside its folder); else the section's own file,
+`knowledge/<area>/<tag>.md` (`_all` for any area, `_common` for the common text): an area is never split into a second
+file by a `set`, and in a folder branches that change different sections never touch one file."""
 import json
 from pathlib import Path
 
@@ -24,12 +26,33 @@ def _is_local(fid: str) -> bool:
     return fid.startswith("local:")
 
 
-def _target(api, area: str, tag: str | None, file: str | None) -> Path:
+def _under(path: Path, folder: Path) -> bool:
+    return folder.resolve() in path.resolve().parents
+
+
+def _target(api, cat, area: str, tag: str | None, file: str | None) -> Path:
     kdir = local_dir(api) / "knowledge"
-    path = kdir / (ANY_DIR if area == ALL else area) / f"{tag or COMMON}.md" if file is None else kdir / file
-    if kdir.resolve() not in path.resolve().parents or path.suffix != ".md":
+    if file is None:
+        return _section_file(api, cat, kdir, area, tag)
+    path = kdir / file
+    if not _under(path, kdir) or path.suffix != ".md":
         raise api.EchoError(f"--file: a .md file under {LOCAL.as_posix()}/knowledge/, got {file!r}")
     return path
+
+
+def _section_file(api, cat, kdir: Path, area: str, tag: str | None) -> Path:
+    """The local file a section's text without `--file` is read from and written to (see the module's doc)."""
+    own = sorted((kf for kf in cat.files if kf.area == area and _under(kf.path, kdir)), key=lambda kf: kf.path.as_posix())
+    holding = [kf for kf in own if (kf.common if tag is None else any(s.tag == tag for s in kf.sections))]
+    if len(holding) > 1:
+        names = ", ".join(kf.path.relative_to(kdir).as_posix() for kf in holding)
+        raise api.EchoError(f"{'the common text' if tag is None else f'tag {tag!r}'} of area {area!r} is in several "
+                            f"local files ({names}): name one with --file")
+    if holding:
+        return holding[0].path
+    folder = kdir / (ANY_DIR if area == ALL else area)
+    flat = [kf for kf in own if not _under(kf.path, folder)]
+    return flat[0].path if flat else folder / f"{tag or COMMON}.md"
 
 
 def _known(api, cat, area: str, tag: str | None) -> None:
@@ -46,7 +69,7 @@ def _file_at(cat, path: Path) -> KnowledgeFile | None:
 def own_text(api, cat, area: str, tag: str | None) -> str:
     """The project's own text of a section, in its own file (what `set` without `--file` replaces)."""
     _known(api, cat, area, tag)
-    kf = _file_at(cat, _target(api, area, tag, None))
+    kf = _file_at(cat, _target(api, cat, area, tag, None))
     return knowledge.text_of(kf, tag) if kf is not None and kf.area == area else ""
 
 
@@ -57,7 +80,7 @@ def set_text(api, cat, area: str, tag: str | None, text: str, ref: str | None, f
     text = text.strip()
     if any(HEADER.match(line) for line in text.split("\n")):
         raise api.EchoError("the text may not hold header lines (# ...)")
-    path = _target(api, area, tag, file)
+    path = _target(api, cat, area, tag, file)
     kf = _file_at(cat, path) or KnowledgeFile(path=path, area=area, fid=f"local:knowledge/{path.name}")
     if kf.area != area:
         raise api.EchoError(f"{path.relative_to(api.project.root).as_posix()} is of area {kf.area!r}, not {area!r}")
@@ -88,7 +111,7 @@ def _commit(api, cat, kf: KnowledgeFile, body: str) -> None:
 
 def unset_text(api, cat, area: str, tag: str | None, ref: str | None, file: str | None) -> Path:
     _known(api, cat, area, tag)
-    path = _target(api, area, tag, file)
+    path = _target(api, cat, area, tag, file)
     kf = _file_at(cat, path)
     if kf is None or kf.area != area or (tag is None and not kf.common) or (
             tag is not None and not any(s.tag == tag for s in kf.sections)):

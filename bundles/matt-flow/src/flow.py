@@ -73,8 +73,9 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   The answer: the owner check asks for changes (CHANGES, within 3 rounds), the chain's merge left conflicts or the
   tests fail (or ARC found tests the work broke): the work gets one section `answer`: the check's notes, then "the automatic system also ran your
   tests" and what failed (rework first, then fix the tests against the new code); the work repeats in its session,
-  the check and the tests open again (the check reviews the changed work, then the tests run); 99 rounds of failed
-  tests: blocked. Neither: the PR into the chain's branch (`pr open`, the slot kept; refused: back to the work, 5
+  the tests open again; the check opens again (it reviews the changed work, then the tests run) only when its notes
+  went back and its next notes still would (fewer than 3 rounds of CHANGES): a round of red tests alone never runs the
+  check again; 99 rounds of failed tests: blocked. Neither: the PR into the chain's branch (`pr open`, the slot kept; refused: back to the work, 5
   times: blocked), merged, the work's slot freed; done. Without a test adapter (no contribution to tests:adapters): only the check and the PR. After
   the work's own tests ran (not when killed) the work gets the section `group cost`: the costliest groups of its
   tests (wall time against the sum of the tests' times, and the groups' setup); a note, never a failure.
@@ -190,6 +191,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -258,12 +260,14 @@ def settings() -> dict:
 
 def tests_info() -> dict | None:
     """The tests unit for the flow: {unit (whose commands run the project's tests), perma (the file `tests perma add`
-    writes, from the project's root)}; None: no test adapter in the set (nothing to run), the flow is the check and
-    the PR."""
+    writes, from the project's root), marks (the folder of `tests red add`'s marks, from the root)}; None: no test
+    adapter in the set (nothing to run), the flow is the check and the PR."""
     if not API.point("tests:adapters").values():
         return None
-    perma = API.of("tests").store("perma").path / tests_engine.PERMA
-    return {"unit": "tests", "perma": perma.relative_to(API.project.root).as_posix()}
+    unit = API.of("tests")
+    perma = unit.store("perma").path / tests_engine.PERMA
+    return {"unit": "tests", "perma": perma.relative_to(API.project.root).as_posix(),
+            "marks": unit.store("marks").path.relative_to(API.project.root).as_posix()}
 
 
 def deep() -> bool:
@@ -607,6 +611,11 @@ def work_input(task: dict, cwd: Path, branch: str, base: str, notes: str) -> str
             "detail open, decide it yourself, leaning on the mature, well-proven way such a feature is built.\n"
             + run_one() + "Write and change tests as the task needs; before you hand in, build the project"
             + (f" and run `{CLIENT} {tests_unit()} lint`" if has_tests() else "") + ".\n"
+            + (f"A test that must be red for now (it proves what a later task of this feature builds): mark it, "
+               f"`{CLIENT} {tests_unit()} red add ID --why \"...\"`, and commit; the tests then expect it red (passed "
+               "is a failure) until a task makes it green and takes the mark off "
+               f"(`{CLIENT} {tests_unit()} red clear ID`). At the feature's end every mark is taken off and every "
+               "test must pass.\n" if has_tests() else "") +
             f"When the work is done and committed: write what was done into the task, "
             f"`{run} section {tid} result \"...\"`, then `{run} move {tid} done`. When you cannot go on: "
             f"`{run} move {tid} blocked --reason \"...\"`. Found something outside the task: "
@@ -988,22 +997,23 @@ def review_changes(check: dict) -> str:
 
 
 def answer(changes: str, failed: str) -> str:
-    """One answer to the work: the owner check's notes, then what the tests said."""
-    text = ("The owner check of your work (a teammate who will own this code) asks for changes:\n" + changes
-            if changes else "The owner check of your work found nothing to change.")
+    """One answer to the work: the owner check's notes (when they go back), then what the tests said."""
+    if not changes:
+        return "The automatic system ran your tests:\n" + failed
+    text = "The owner check of your work (a teammate who will own this code) asks for changes:\n" + changes
     if failed:
-        text += "\n\nThe automatic system also ran your tests:\n" + failed
-        if changes:
-            text += ("\n\nRework what the owner check asks first, then fix the tests against the new code: a failure "
-                     "in code you rewrite anyway is fixed by the rewrite, or after it.")
+        text += ("\n\nThe automatic system also ran your tests:\n" + failed + "\n\nRework what the owner check asks "
+                 "first, then fix the tests against the new code: a failure in code you rewrite anyway is fixed by the "
+                 "rewrite, or after it.")
     else:
         text += "\n\nThe automatic system also ran your tests: they pass."
     return text
 
 
 def back_to_work(task: dict, work: dict, check: dict, changes: str, failed: str) -> None:
-    """The work goes back to its agent with one answer, the check's and the tests'; the check and this tests task
-    open again: the check reviews the changed work, then the tests run."""
+    """The work goes back to its agent with one answer, the check's and the tests'; this tests task opens again. The
+    check opens again (it reviews the changed work before the tests run) only when its notes went back and its next
+    notes would still go back (`review_changes`): a model is never run for an opinion nobody reads."""
     if failed:
         rounds = task["fields"].get("rounds", 0) + 1
         tasks("field", str(task["id"]), "rounds", str(rounds))
@@ -1011,12 +1021,16 @@ def back_to_work(task: dict, work: dict, check: dict, changes: str, failed: str)
             tasks("section", str(task["id"]), "result", failed)
             tasks("move", str(task["id"]), "blocked", "--reason", f"the tests failed {rounds} times")
             return
+    review = False
     if changes:
-        tasks("field", str(check["id"]), "changes", str(check["fields"].get("changes", 0) + 1))
+        count = check["fields"].get("changes", 0) + 1
+        tasks("field", str(check["id"]), "changes", str(count))
+        review = count < MAX_ROUNDS
     for old in ("tests", "other tests", "pick tests", "owner notes"):  # the answers of before matt-flow 39
         settled(work, old)
     send_back(work["id"], "answer", answer(changes, failed))  # the work first: nothing opens before it repeats
-    tasks("move", str(check["id"]), "open")
+    if review:
+        tasks("move", str(check["id"]), "open")
     if task["status"] != "open":
         tasks("move", str(task["id"]), "open")
 
@@ -1278,6 +1292,7 @@ def prepare_end(data: dict) -> dict:
     tasks("field", str(task["id"]), "slot", json.dumps(str(cwd)))
     if data.get("resume"):
         return {"cwd": str(cwd), "env": KEEP}
+    off = marks_off(cwd) if has_tests() else []  # the agent works on the truth from the start
     tid, run = task["id"], f"{CLIENT} tasks"
     budget = float(settings().get("budget_end", BUDGET_END))
     text = (f"Every task of this feature is merged into {chain}. Work only in the folder {cwd} (branch {chain}).\n"
@@ -1287,6 +1302,8 @@ def prepare_end(data: dict) -> dict:
                            "and what fails or is too slow comes back to you" if deep() else
                            "After you hand in the chain's tests run and what fails comes back to you")
             + ": the chain owns its tests. Fix the cause, never loosen or skip a test"
+            + (" (" + MARKS_OFF.format(", ".join(off)).strip().rstrip(".") + "; a mark set again is taken off too)"
+               if off else "")
             + (" (failures of the slow tests of this chain are in `slow tests` below)" if section(task, "slow tests")
                else "") + f". The PR into {dev} is opened for you after that. First write what you found and did, "
             f"`{run} section {tid} result \"...\"`, then `{run} move {tid} done`. When you cannot go on: "
@@ -1324,6 +1341,7 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = No
     merge-dev, give_back); red: `task` blocked after its rounds (counted on `task`). Green: the filler in the time
     left (fill=False: none). True when green."""
     tid, to = str(task["id"]), to or task
+    off = marks_off(cwd)
     budget = float(settings().get("budget_end", BUDGET_END))
     on = deep()  # off: no budget kills the chain's tests (test_timeout bounds each); budget_end is the filler's
     clock = Clean(budget if on else None)
@@ -1349,12 +1367,36 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = No
         if rounds >= MAX_TEST_ROUNDS:
             tasks("move", tid, "blocked", "--reason", f"the tests failed {rounds} times")
         else:
-            give_back(to, "tests", "The chain's tests fail. " + fix() + out[-TAIL:])
+            give_back(to, "tests", "The chain's tests fail. " + (MARKS_OFF.format(", ".join(off)) if off else "")
+                      + fix() + out[-TAIL:])
         return False
     settled(to, "tests")
     if fill:
         fill_end(task, cwd, base, clock.left() if on else budget)
     return True
+
+
+MARKS_OFF = ("The red marks were taken off at the hand-in ({}): here every test must pass, the ones that were "
+             "marked too. ")
+
+
+def marks_off(cwd: Path) -> list[str]:
+    """The chain's hand-in trusts no mark: every test marked red on purpose (`tests red add`) loses its mark,
+    committed on the chain's branch, so its tests run as plain tests and no mark goes into the dev branch. -> the ids
+    that were marked."""
+    marks = (tests_info() or {}).get("marks")
+    if not marks or not (cwd / marks).exists():
+        return []
+    try:
+        marked = sorted(json.loads((cwd / marks / tests_engine.MARKS).read_text(encoding="utf-8-sig")))
+    except (OSError, ValueError):
+        marked = []
+    git("rm", "-r", "-q", "--ignore-unmatch", "--", marks, cwd=cwd)
+    if (cwd / marks).exists():  # never committed: nothing for git to remove
+        shutil.rmtree(cwd / marks)
+    if git("status", "--porcelain", "--", marks, cwd=cwd):
+        git("commit", "-q", "-m", "chain end: the red marks off, every test must pass", "--", marks, cwd=cwd)
+    return marked
 
 
 SLOW_LINE = re.compile(r"^too-slow: (\S*:\S+)", re.M)  # tests.py: `too-slow: ID (...)`, one per test

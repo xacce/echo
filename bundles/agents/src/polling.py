@@ -23,9 +23,6 @@ def probe(registry, names, previous, *, quotas):
         if inst["host"] != "local":
             health[name] = "remote host unavailable"
             continue
-        if not inst["_call"]["tools"] and not getattr(adapter, "supports_no_tools", True):
-            health[name] = f"{inst['type']} cannot disable all tools"
-            continue
         old = previous.get(name)
 
         def due(inst=inst, old=old):

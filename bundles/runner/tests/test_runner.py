@@ -316,6 +316,30 @@ if step == "finish":
         self.assertFalse(r.finishing)
         self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
 
+    def test_a_pending_finish_in_the_table_is_recovered_and_run(self):
+        marker = self.tmp / "finish-ran"
+        self.type_script("quick", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "finish":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        self.add("A", "--type", "quick")
+        self.tasks("release", "1")
+        r = self.runner(wait_seconds=0)
+        rid = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid, "ended", 0, finish="pending")
+        r.recover()
+        self.assertIn(rid, r.pending_finishes)
+        self.assertEqual(r.runs.run(rid)["finish"], "pending")
+        self.assertIn("recover-finish", [e["event"] for e in r.runs.events(1)])
+        r.watch_finishes()
+        deadline = time.time() + 30
+        while r.finishing and time.time() < deadline:
+            r.watch_finishes()
+            time.sleep(0.05)
+        self.assertFalse(r.finishing)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
+
     def test_spend_per_run_round_task_model_and_chain(self):
         self.add("A")
         self.add("B", "--dep", "1")

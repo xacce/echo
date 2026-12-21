@@ -312,3 +312,17 @@ class ExclusionTests(RunnerProject, TestCase):
         self.done(r, a)
         r.take()
         self.assertEqual(r.taken, [a, b])
+
+    def test_a_pending_finish_holds_its_task_s_key_until_it_ends(self):
+        a = self.add("A", exclusive="db")
+        b = self.add("B", exclusive="db")
+        self.release(a)
+        self.release(b)
+        r = self.runner()
+        r.take()
+        self.done(r, a)
+        run = r.runs.last_run(a)
+        r.runs.update_run(run["id"], finish="pending")
+        self.assertEqual(self.waits(b), f"waits for db held by #{a}")
+        r.runs.update_run(run["id"], finish="cancelled")
+        self.assertIsNone(self.waits(b))

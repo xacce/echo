@@ -19,7 +19,11 @@
                             --fill (needs --budget): the time the budget has left after them goes to the filler
                             --report: write every selected test's outcome as JSON {ID: {result, seconds}} (a
                             missing or skipped test is its own outcome, never passed)
-  check [SELECT]            every selected test is classified and passed on HEAD (pr:before runs `check --task`)
+  check [SELECT]            every selected test is classified and passed on HEAD (pr:before runs `check --task`);
+                            ECHO_TESTS_EXCUSED={"head": SHA, "start": SHA, "tests": {ID: WHY}} (a pipeline that
+                            judged those tests red before the branch's change, at `start`): they do not hold the check
+                            and are listed with their why, only while HEAD is `head` and the branch left its base
+                            (--base) at `start`; another HEAD or fork point, and the excusal counts for nothing
   lint  [--staged]          every test is classified and has no speed tag (only tests in staged files with --staged;
                             the git pre-commit runs it)
   merged BRANCH --into B [--conflicts] [--no-decay]
@@ -1686,13 +1690,45 @@ def close(prefix: str) -> None:
         problems.close(API, ids)
 
 
+EXCUSED_ENV = "ECHO_TESTS_EXCUSED"  # check: tests a pipeline judged red before the branch's change (see `check`)
+
+
+def excused() -> tuple[dict[str, str], str]:
+    """ECHO_TESTS_EXCUSED for this HEAD and fork point: ({ID: why}, ""), or ({}, why it counts for nothing); none
+    set: ({}, "")."""
+    raw = os.environ.get(EXCUSED_ENV, "").strip()
+    if not raw:
+        return {}, ""
+    try:
+        given = json.loads(raw)
+        head, start, ids = given["head"], given["start"], given["tests"]
+        if not (isinstance(head, str) and isinstance(start, str) and isinstance(ids, dict)
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in ids.items())):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return {}, f"{EXCUSED_ENV} is not {{\"head\": SHA, \"start\": SHA, \"tests\": {{ID: WHY}}}}: ignored"
+    here, fork = git("rev-parse", "HEAD", check=False), fork_point()
+    if here != head or fork != start:
+        return {}, (f"{EXCUSED_ENV} ignored: it is for HEAD {head[:10]} left at {start[:10]}, this is HEAD "
+                    f"{here[:10]} left at {fork[:10] or 'unknown'}")
+    return ids, ""
+
+
 def cmd_check(tests: list[Test], runs: Runs, argv: list[str]) -> int:
     errors = unclassified(tests)
     if errors:
         errors = ["tests without classification; tag them:"] + [f"  {e}" for e in errors]
     marks = marked_red()
+    excuse, ignored = excused()
+    bad = [t for t in tests if not as_expected(runs.state(t.id), t.id in marks)]
+    let = [t for t in bad if t.id in excuse]
+    if let:  # not red: shown so the PR's reviewer sees what this branch leaves red, and why
+        print("\n".join(["tests red before this branch's change, not its own (excused):"]
+                         + [f"  {t.id}: {runs.state(t.id)}; {excuse[t.id]}" for t in let]))
     pending = [f"  {t.id}: {runs.state(t.id)}" + (", but marked red" if t.id in marks else "")
-               for t in tests if not as_expected(runs.state(t.id), t.id in marks)]
+               for t in bad if t.id not in excuse]
+    if pending and ignored:
+        errors.append(ignored)
     if pending:
         cmd = shlex.join(["python", "_echo/client/echo.py", "tests", "run", *argv])
         errors += ["tests not passed on this commit:"] + pending + [

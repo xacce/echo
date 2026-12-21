@@ -606,6 +606,35 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("refs/heads/task/t1", git(self.origin, "ls-remote", "--heads", "."))
 
+    def test_pr_lets_tests_excused_at_this_head_and_fork_point_only(self):
+        git(self.repo, "switch", "-q", "-c", "task/t1")
+        self.commit("task.fake", "n1\nn2\n")
+        self.assertEqual(self.run_tests("run", "--task", FAKE_FAIL="n2").returncode, 1)
+        head, start = git(self.repo, "rev-parse", "HEAD"), git(self.repo, "merge-base", "origin/main", "HEAD")
+
+        def excusal(head: str, start: str) -> str:
+            return json.dumps({"head": head, "start": start, "tests": {"fake:n2": "failed at the start too"}})
+
+        r = self.echo("pr", "open", "--title", "F", ECHO_TESTS_EXCUSED=excusal("0" * 40, start))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("fake:n2: failed", r.stderr)
+        self.assertIn("ECHO_TESTS_EXCUSED ignored", r.stderr)
+        r = self.echo("pr", "open", "--title", "F", ECHO_TESTS_EXCUSED=excusal(head, head))  # another fork point
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("fake:n2: failed", r.stderr)
+
+        r = self.echo("pr", "open", "--title", "F", ECHO_TESTS_EXCUSED=excusal(head, start))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tests red before this branch's change, not its own (excused):\n"
+                      "  fake:n2: failed; failed at the start too", r.stdout)
+        self.assertIn("refs/heads/task/t1", git(self.origin, "ls-remote", "--heads", "."))
+
+        self.commit("more.txt")  # a later HEAD: the excusal holds no more
+        r = self.echo("pr", "open", "--title", "F", ECHO_TESTS_EXCUSED=excusal(head, start))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("  fake:n2: ", r.stderr)
+        self.assertIn("ECHO_TESTS_EXCUSED ignored", r.stderr)
+
     def actuality(self, values: dict[str, float], branch: str = "main") -> None:
         path = self.journal() / "actuality.json"
         path.parent.mkdir(parents=True, exist_ok=True)

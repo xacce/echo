@@ -1,0 +1,13 @@
+{
+ "task": 1018,
+ "chain": "chain/matt-flow-plan-and-calls",
+ "areas": [],
+ "tests": [
+  "echo:matt-flow/test_mattflow.MergeDevGitTests.test_a_base_json_conflict_without_a_tests_unit_is_left_to_the_agent_as_before",
+  "echo:matt-flow/test_mattflow.MergeDevGitTests.test_a_conflicting_base_json_is_regenerated_never_taken_from_one_side",
+  "echo:matt-flow/test_mattflow.MergeDevTests.test_a_finish_that_sends_the_merge_back_does_not_run_owners_base",
+  "echo:matt-flow/test_mattflow.MergeDevTests.test_the_finish_checks_the_merge_and_refreshes_owners_base",
+  "echo:matt-flow/test_mattflow.MergeDevTests.test_the_finish_commits_base_json_with_its_store_stamp_when_owners_base_added_tests",
+  "echo:matt-flow/test_mattflow.MergeDevTests.test_without_a_tests_unit_the_finish_runs_no_owners_base"
+ ]
+}

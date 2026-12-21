@@ -184,6 +184,11 @@ class Supervisor:
     def request_note(self, proc):
         if not self.sid or not self.confirmed or not self.call.grant:
             return False
+        finished = self.answer_written()
+        if finished is not False:
+            if finished:
+                self.call.release()
+            return False
         if not self.authorized():
             self.call.release()
             return False
@@ -196,11 +201,6 @@ class Supervisor:
         note.command = ("Handoff confirmed. Write a handoff note describing progress, next steps and important details "
                         f"{destination}\nThen exit. Do no other work.")
         if not self.notify_unavailable and hasattr(self.adapter, "notify"):
-            finished = self.answer_written()
-            if finished is not False:
-                if finished:
-                    self.call.release()
-                return False
             self.note = note
             if not self.authorized("notify") or proc.poll() is not None:
                 self.note = Note()
@@ -291,7 +291,7 @@ class Supervisor:
                 else:
                     return process.wait(proc, deadline)
         # A note-only resume has the same file tools as a notified CLI.
-        while self.process_alive(proc) and not self.call.expired():
+        while proc.poll() is None and not self.call.expired():
             if self.stop_at_boundary(proc, require_grant=False, pending=pending):
                 break
             time.sleep(.25)

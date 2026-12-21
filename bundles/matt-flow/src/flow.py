@@ -186,7 +186,9 @@ unit's setting `load_cap` > 1, measured CPU load by other processes discounts it
 does not; without a load sample the wall time counts in full); one budget over several runs (the hand-in and its
 reruns alone, the release's three runs) spends what each run's `budget:` line says.
 """
+import copy
 import fnmatch
+import io
 import json
 import math
 import os
@@ -196,6 +198,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 from typing import NamedTuple
 
@@ -295,14 +298,160 @@ def ignored() -> tuple[str, ...]:
         return ()
 
 
+def _runtime_at(where: Path):
+    """The flow's runtime scoped to the worktree at `where`: the same set and loaded units, the worktree's project
+    root, git directory and common directory. None when there is no runtime or `where` is not a worktree (the client
+    starts instead)."""
+    rt = getattr(API, "_rt", None)
+    if rt is None:
+        return None
+    try:
+        here = Path(where).resolve()
+        current = Path(rt.root).resolve()
+    except OSError:
+        return None
+    if os.path.normcase(str(here)) == os.path.normcase(str(current)):
+        return rt
+    dot = here / ".git"
+    try:
+        if dot.is_dir():
+            git_dir = dot
+        elif dot.is_file():
+            line = dot.read_text(encoding="utf-8", errors="replace").strip()
+            if not line.startswith("gitdir:"):
+                return None
+            target = Path(line[len("gitdir:"):].strip())
+            git_dir = target if target.is_absolute() else here / target
+        else:
+            return None
+        git_dir = git_dir.resolve()
+        common = git_dir
+        marker = git_dir / "commondir"
+        if marker.is_file():
+            target = Path(marker.read_text(encoding="utf-8", errors="replace").strip())
+            common = (target if target.is_absolute() else git_dir / target).resolve()
+    except OSError:
+        return None
+    scope = copy.copy(rt)
+    scope.root, scope.git_dir, scope.common_dir = here, git_dir, common
+    return scope
+
+
+def _in_process(args: tuple[str, ...], where: Path, env: dict):
+    """A unit command of the flow's own set in this process, in the worktree at `where`; None: the client starts it
+    (a unit or command not in the set, no runtime, or a folder that is not a worktree). Returns what a client call
+    does: stdout, stderr and the exit code (a refusal 2, an echo error 1, a crash 1 with its traceback)."""
+    global API
+    rt = getattr(API, "_rt", None)
+    if rt is None or len(args) < 2:
+        return None
+    u = rt.by.get(args[0])
+    if u is None or args[1] not in u.commands:  # the client gives its own message for a name it does not know
+        return None
+    scope = _runtime_at(where)
+    if scope is None:
+        return None
+    try:
+        out_file, err_file = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+    except OSError:
+        return None
+    out_wrap = err_wrap = None
+    saved_fds = []
+    saved_api = API
+    saved_env, saved_cwd = os.environ.copy(), os.getcwd()
+    saved_out, saved_err, saved_argv = sys.stdout, sys.stderr, sys.argv
+    rc, out, err = 1, "", ""
+    try:
+        for stream in (saved_out, saved_err):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        refused, error = API.Refused, API.EchoError
+        out_wrap = io.TextIOWrapper(out_file, encoding="utf-8", errors="replace", newline="\n", write_through=True)
+        err_wrap = io.TextIOWrapper(err_file, encoding="utf-8", errors="replace", newline="\n", write_through=True)
+        for fd, target in ((1, out_file), (2, err_file)):  # children inherit the capture too
+            try:
+                saved = os.dup(fd)
+            except OSError:
+                continue
+            saved_fds.append((fd, saved))
+            try:
+                os.dup2(target.fileno(), fd)
+            except OSError:
+                pass
+        sys.stdout, sys.stderr = out_wrap, err_wrap
+        os.chdir(where)
+        os.environ.clear()
+        os.environ.update(env)
+        sys.argv = [str(Path(where) / "_echo" / "client" / "echo.py"), *args]
+        try:
+            handler = scope.handler(u, u.commands[args[1]])
+            rc = handler(type(API)(scope, u.name), list(args[2:])) or 0
+        except refused as e:
+            print(f"echo: {e.point} refused:\n{e}", file=sys.stderr)
+            rc = 2
+        except error as e:
+            print(f"echo: {e}", file=sys.stderr)
+            rc = 1
+        except KeyboardInterrupt:
+            rc = 130
+        except SystemExit as e:
+            if e.code is None:
+                rc = 0
+            elif isinstance(e.code, int):
+                rc = e.code
+            else:
+                print(e.code, file=sys.stderr)
+                rc = 1
+        except Exception:
+            traceback.print_exc()
+            rc = 1
+        finally:
+            for stream in (out_wrap, err_wrap):
+                try:
+                    stream.flush()
+                except Exception:
+                    pass
+    finally:
+        sys.stdout, sys.stderr, sys.argv = saved_out, saved_err, saved_argv
+        API = saved_api
+        try:
+            os.chdir(saved_cwd)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+            for fd, saved in reversed(saved_fds):
+                try:
+                    os.dup2(saved, fd)
+                finally:
+                    os.close(saved)
+            for wrap in (out_wrap, err_wrap):
+                if wrap is not None:
+                    try:
+                        wrap.detach()
+                    except Exception:
+                        pass
+            out_file.seek(0)
+            out = out_file.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            out_file.close()
+            err_file.seek(0)
+            err = err_file.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            err_file.close()
+    return subprocess.CompletedProcess(list(args), rc, out, err)
+
+
 def echo(*args: str, cwd: Path | None = None, env: dict | None = None, check: bool = True):
-    """A unit's command (`UNIT COMMAND ARGS`) by the client of the folder (default: the main checkout), on this set; out
-    of the task's scope (a step acts for the flow, not as the task's agent)."""
+    """A unit's command (`UNIT COMMAND ARGS`) in the flow's own set in process, scoped to the folder's worktree
+    (default: the main checkout), out of the task's scope (a step acts for the flow, not as the task's agent); a unit
+    or command not in the set runs by the client of the folder."""
     e = {**API.env(), "PYTHONIOENCODING": "utf-8", **(env or {})}
     e.pop(SCOPE_ENV, None)
     where = cwd or root()
-    r = subprocess.run([sys.executable, str(where / "_echo" / "client" / "echo.py"), *args], cwd=where,
-                       capture_output=True, text=True, encoding="utf-8", env=e)
+    r = _in_process(args, where, e)
+    if r is None:
+        r = subprocess.run([sys.executable, str(where / "_echo" / "client" / "echo.py"), *args], cwd=where,
+                           capture_output=True, text=True, encoding="utf-8", env=e)
     if check and r.returncode != 0:
         raise FlowError(f"{' '.join(args[:2])}: {(r.stdout + r.stderr).strip()}")
     return r

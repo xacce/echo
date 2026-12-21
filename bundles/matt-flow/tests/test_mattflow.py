@@ -2345,14 +2345,22 @@ class AfterMergeTests(FlowFixture, TestCase):
         self.flow.run_land(10)
 
     def test_the_required_run_includes_the_tests_owners_base_took_out_of_the_task_selection(self):
+        f = load_flow()  # the real hand_in_tests: FlowFixture's stand-in replaces it on self.flow
         selections = []
-        self.flow.suite = lambda cwd, *select, **kw: selections.append((select, kw)) or (0, "")
-        self.flow.fill_end = lambda *a: None
-        self.flow.marks_off = lambda cwd: []
-        self.task["fields"]["owners_required"] = ["t:new"]
-        self.assertTrue(self.flow.hand_in_tests(self.post, Path(self.slot), fill=False, to=self.task))
+        f.tests_info = lambda: TESTS
+        f.settings = lambda: {}
+        f.deep = lambda: False
+        f.dev_branch = lambda: "develop"
+        f.chain_base = lambda cwd, chain: f"origin/{chain}"
+        f.marks_off = lambda cwd: []
+        f.tasks = lambda *a: None
+        f.fill_end = lambda *a: None
+        f.suite = lambda cwd, *select, **kw: selections.append((select, kw)) or (0, "")
+        post = {"id": 9, "fields": {}, "sections": []}
+        merge = {"id": 8, "fields": {"owners_required": ["t:new"]}, "sections": []}
+        self.assertTrue(f.hand_in_tests(post, Path(self.slot), fill=False, to=merge))
         self.assertEqual([s for s, _ in selections], [("--task",), ("--id", "t:new", "--allow-missing")])
-        self.assertEqual(selections[0][1]["base"], "develop")
+        self.assertEqual(selections[0][1]["base"], "origin/develop")
 
     def test_a_late_clean_dev_advance_refreshes_owners_base_before_the_tests(self):
         called = []
